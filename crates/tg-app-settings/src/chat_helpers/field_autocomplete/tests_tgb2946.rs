@@ -39,41 +39,44 @@ fn near(a: Color32, b: Color32, tolerance: i32) -> bool {
 
 #[test]
 fn a_bot_command_row_paints_the_bots_empty_userpic() {
-    let mut harness = Harness::builder().with_size(SIZE).wgpu().build_ui_state(
-        |ui, view: &mut FieldAutocompleteView| {
-            let palette = Palette::for_mode(ThemeMode::Day);
-            ui.painter()
-                .rect_filled(ui.max_rect(), 0.0, palette.window_bg);
-            let ctx = ui.ctx().clone();
-            let mut backend = MockChatHelpersBackend::new();
-            let mut emoji_cache = EmojiTextureCache::new();
-            let compose =
-                Rect::from_min_size(Pos2::new(0.0, SIZE.y - 50.0), Vec2::new(SIZE.x, 50.0));
-            let _ = view.show(
-                &ctx,
-                compose,
-                "/",
-                1,
-                &mut backend,
-                &mut emoji_cache,
-                &palette,
-            );
-        },
-        {
-            let mut view = FieldAutocompleteView::new();
-            view.rows = AutocompleteRows::BotCommands {
-                query: AutocompleteQuery {
-                    kind: AutocompleteKind::BotCommands,
-                    query: "/".to_owned(),
-                    from_start: true,
-                    start_byte: 0,
-                    end_byte: 1,
-                },
-                rows: vec![row()],
-            };
-            view
-        },
-    );
+    let mut harness = Harness::builder()
+        .with_size(SIZE)
+        .renderer(tg_test_support::serialized_wgpu_renderer())
+        .build_ui_state(
+            |ui, view: &mut FieldAutocompleteView| {
+                let palette = Palette::for_mode(ThemeMode::Day);
+                ui.painter()
+                    .rect_filled(ui.max_rect(), 0.0, palette.window_bg);
+                let ctx = ui.ctx().clone();
+                let mut backend = MockChatHelpersBackend::new();
+                let mut emoji_cache = EmojiTextureCache::new();
+                let compose =
+                    Rect::from_min_size(Pos2::new(0.0, SIZE.y - 50.0), Vec2::new(SIZE.x, 50.0));
+                let _ = view.show(
+                    &ctx,
+                    compose,
+                    "/",
+                    1,
+                    &mut backend,
+                    &mut emoji_cache,
+                    &palette,
+                );
+            },
+            {
+                let mut view = FieldAutocompleteView::new();
+                view.rows = AutocompleteRows::BotCommands {
+                    query: AutocompleteQuery {
+                        kind: AutocompleteKind::BotCommands,
+                        query: "/".to_owned(),
+                        from_start: true,
+                        start_byte: 0,
+                        end_byte: 1,
+                    },
+                    rows: vec![row()],
+                };
+                view
+            },
+        );
     harness.run_steps(30);
     let image = harness.render().expect("render autocomplete");
     if let Some(dir) = std::env::var_os("TGB2946_SNAP_DIR") {

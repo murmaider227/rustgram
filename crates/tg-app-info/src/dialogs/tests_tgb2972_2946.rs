@@ -100,7 +100,7 @@ fn render_rows(rows: Vec<DialogItem>, photos: bool, png: &str) -> image::RgbaIma
                 install_userpic_source(ctx, Arc::new(MagentaPhotos));
             }
         })
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .build_ui(move |ui| {
             let palette = Palette::for_mode(ThemeMode::Day);
             let colors = DialogColors::new(&palette);
@@ -271,7 +271,7 @@ fn the_profile_header_paints_the_emoji_status() {
         let mut harness = Harness::builder()
             .with_size(Vec2::new(420.0, 320.0))
             .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
-            .wgpu()
+            .renderer(tg_test_support::serialized_wgpu_renderer())
             .build_ui(move |ui| {
                 let _ =
                     ProfileCover::show_with_buttons(ui, &profile, &colors, None, None, false, &[]);

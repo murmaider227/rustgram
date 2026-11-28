@@ -867,12 +867,15 @@ impl Session {
     ///
     /// A message seen for the first time is only stored: no "new message" event, no unread,
     /// mention or reaction counter change, no loaded-range, top-message or chat-list change.
-    /// A message the session already had is replaced and announced as edited, like
-    /// [`Self::insert_message`] does, so open views repaint it.
+    /// A message the session already had is replaced and announced as edited, so open views
+    /// repaint it (`Session::updateExistingMessage`), and its loaded ranges stay as they are: an
+    /// older message coming again (the pinned message, a mention) must not mark everything
+    /// between it and the newest message as loaded (TGB-3176).
     pub fn insert_existing_message(&mut self, message: Message) {
         let full_id = message.full_id();
         if self.messages.contains_key(&full_id) {
-            self.insert_message_typed(message, false);
+            self.record_message_peers(&message);
+            self.edit_message(message);
             return;
         }
         if !full_id.peer.is_channel() && full_id.msg.is_server() {

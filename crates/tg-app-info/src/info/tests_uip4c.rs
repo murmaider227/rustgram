@@ -208,7 +208,7 @@ fn capture_profile_column() {
         let mut h = Harness::builder()
             .with_size(egui::Vec2::new(308.0, 576.0))
             .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
-            .wgpu()
+            .renderer(tg_test_support::serialized_wgpu_renderer())
             .build_ui_state(
                 move |ui, st: &mut CaptureState| {
                     let _ = st.wrap.show(ui, &mut st.backend, true, &colors);
@@ -370,7 +370,7 @@ fn capture_w8_unmute_menu() {
         let mut h = Harness::builder()
             .with_size(egui::Vec2::new(420.0, 640.0))
             .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
-            .wgpu()
+            .renderer(tg_test_support::serialized_wgpu_renderer())
             .build_ui_state(
                 move |ui, st: &mut State| {
                     let events = st.wrap.show(ui, &mut st.backend, true, &colors);

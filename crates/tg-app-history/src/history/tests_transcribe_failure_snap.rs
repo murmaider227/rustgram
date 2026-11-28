@@ -25,7 +25,7 @@ fn render(name: &str, dir: &std::path::Path, too_long: bool, old: bool) {
         .with_render_cursor(false)
         .allow_missing_glyphs()
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .with_context_setup(register_tdesktop_fonts)
         .build_ui(move |ui| {
             let bubble = Rect::from_min_size(Pos2::new(12.0, 12.0), Vec2::new(280.0, 60.0));

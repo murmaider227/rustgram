@@ -110,7 +110,7 @@ pub(crate) fn build_with(
         .with_max_steps(8)
         .allow_missing_glyphs()
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .with_context_setup(|ctx| {
             register_tdesktop_fonts(ctx);
             tg_emoji::install_text_emoji(ctx, Arc::new(|| (18.0, 1.0)));

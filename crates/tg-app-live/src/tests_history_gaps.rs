@@ -445,3 +445,94 @@ fn supergroup_plain_scroll_up_from_the_end() {
     view.scroll_to_top(&live, peer);
     assert_whole_history(Kind::Supergroup, "plain scroll up", &view.ids);
 }
+
+/// The pinned message, as the server answers the pinned bar's `messages.search` with
+/// `inputMessagesFilterPinned` (on the test servers: `channelMessages`, `count = 1`, the one
+/// pinned message).
+const PINNED_ID: i32 = 2;
+
+fn serve_pinned(kind: Kind) -> Vec<u8> {
+    let messages = vec![kind.message(PINNED_ID)];
+    match kind {
+        Kind::Supergroup => {
+            tl_enums::messages::Messages::ChannelMessages(tl_types::messages::ChannelMessages {
+                inexact: false,
+                pts: 1,
+                count: 1,
+                offset_id_offset: None,
+                messages,
+                topics: Vec::new(),
+                chats: Vec::new(),
+                users: Vec::new(),
+            })
+            .to_bytes()
+        }
+        Kind::BasicGroup | Kind::Private => {
+            tl_enums::messages::Messages::Messages(tl_types::messages::Messages {
+                messages,
+                topics: Vec::new(),
+                chats: Vec::new(),
+                users: Vec::new(),
+            })
+            .to_bytes()
+        }
+    }
+}
+
+/// The walk's supergroup on the test servers (TGB-3176): its welcome message near the top is
+/// pinned. The chat opens at the end, the pinned bar loads the pinned message, and loads it
+/// again (a reopened chat, a pinned-cache refresh) while only the bottom is loaded. Scrolling
+/// up then went from the bottom page straight to the pinned message and the first one: the
+/// second answer stored the already-known message as a new one at the bottom
+/// (`SparseIdsList::addNew`), which marked everything between it and the newest message as
+/// loaded.
+fn pinned_message_comes_twice_then_scroll_up(kind: Kind) {
+    let (rpc, live, peer) = setup(kind);
+    rpc.set_handler(move |ctor, bytes| {
+        if ctor == tl_fns::messages::Search::CONSTRUCTOR_ID {
+            return Some(serve_pinned(kind));
+        }
+        if ctor != tl_fns::messages::GetHistory::CONSTRUCTOR_ID {
+            return None;
+        }
+        let req = tl_fns::messages::GetHistory::from_bytes(bytes).ok()?;
+        Some(serve_page(kind, &req))
+    });
+    let mut view = View::open(&live, peer, MsgId::SHOW_AT_END);
+    assert!(!view.at_top, "{kind:?}: the first page is not the top");
+    for _ in 0..2 {
+        let pinned: Vec<i32> = live
+            .pinned_full_messages(peer, None)
+            .iter()
+            .map(|m| m.id.0)
+            .collect();
+        assert_eq!(pinned, vec![PINNED_ID], "{kind:?}: the pinned bar");
+        live.invalidate_pinned_cache(peer);
+    }
+    assert_eq!(
+        rpc.calls::<tl_fns::messages::Search>().len(),
+        2,
+        "{kind:?}: the pinned message was loaded twice"
+    );
+    view.scroll_to_top(&live, peer);
+    assert_whole_history(
+        kind,
+        "scrolled up after the pinned message came twice",
+        &view.ids,
+    );
+}
+
+#[test]
+fn supergroup_pinned_message_twice_then_scroll_up() {
+    pinned_message_comes_twice_then_scroll_up(Kind::Supergroup);
+}
+
+#[test]
+fn basic_group_pinned_message_twice_then_scroll_up() {
+    pinned_message_comes_twice_then_scroll_up(Kind::BasicGroup);
+}
+
+#[test]
+fn private_chat_pinned_message_twice_then_scroll_up() {
+    pinned_message_comes_twice_then_scroll_up(Kind::Private);
+}

@@ -510,7 +510,7 @@ fn render_studio_wgpu(size: Vec2, studio: ThemesStudio) -> image::RgbaImage {
         .with_render_cursor(false)
         .allow_missing_glyphs()
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .with_context_setup(|ctx| {
             register_tdesktop_fonts(ctx);
             ctx.all_styles_mut(|style| {
@@ -644,7 +644,7 @@ fn chat_background_tgv_wgpu_snapshot_renders_nonzero_pattern_pixels() {
         .with_step_dt(1.0 / 30.0)
         .with_render_cursor(false)
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .build_ui_state(
             |ui, chat_bg: &mut ChatBackground| {
                 let rect = ui.max_rect();

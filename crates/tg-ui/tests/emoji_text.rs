@@ -60,7 +60,7 @@ fn render(scale: f32, ui_fn: impl FnMut(&mut egui::Ui) + 'static) -> image::Rgba
         .with_pixels_per_point(scale)
         .with_accessibility_check(false)
         .with_context_setup(register_tdesktop_fonts)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .build_ui(move |ui| {
             let canvas = Rect::from_min_size(Pos2::ZERO, CANVAS);
             ui.painter().rect_filled(canvas, 0.0, Color32::WHITE);

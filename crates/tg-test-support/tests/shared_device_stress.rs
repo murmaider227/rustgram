@@ -4,8 +4,8 @@
 //! `egui_kittest` picks WARP, the software D3D12 driver, and WARP devices used from parallel
 //! test threads make `d3d10warp.dll` read or write freed memory on one of its thread-pool
 //! threads: the whole test process dies with `STATUS_ACCESS_VIOLATION`.
-//! `common::serialized_wgpu_renderer` puts every harness on one device that lives for the process
-//! and runs each GPU call under one lock (see `shared_wgpu_device` in `tests/common/mod.rs`).
+//! `tg_test_support::serialized_wgpu_renderer` puts every harness on one device that lives for
+//! the process and runs each GPU call under one lock.
 //!
 //! Both stress tests build 640 harnesses on 16 threads and render each one. They take tens of
 //! seconds, so they only run when asked (`--ignored`).
@@ -18,12 +18,18 @@ fn render_many_harnesses(serialized: bool) {
                     let builder =
                         egui_kittest::Harness::builder().with_size(egui::vec2(320.0, 240.0));
                     let builder = if serialized {
-                        builder.renderer(crate::common::serialized_wgpu_renderer())
+                        builder.renderer(tg_test_support::serialized_wgpu_renderer())
                     } else {
                         builder.wgpu()
                     };
+                    // A shape, not text: this crate's egui has no bundled fonts.
                     let mut harness = builder.build_ui(move |ui| {
-                        ui.label(format!("thread {t} round {round}"));
+                        let shade = (t * 40 + round) as u8;
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(64.0, 32.0)),
+                            4.0,
+                            egui::Color32::from_rgb(shade, 128, 255 - shade),
+                        );
                     });
                     harness.run();
                     harness.render().expect("rendered");

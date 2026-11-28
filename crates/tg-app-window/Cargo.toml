@@ -47,6 +47,7 @@ tracing = "0.1.44"
 
 [dev-dependencies]
 egui_kittest = { version = "0.37.0", features = ["snapshot", "wgpu"] }
+tg-test-support = { path = "../tg-test-support" }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 png = "0.18.1"
 tempfile = "3.27.0"

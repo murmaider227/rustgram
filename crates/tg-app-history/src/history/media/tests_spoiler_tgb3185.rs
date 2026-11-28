@@ -245,7 +245,7 @@ mod shots {
             .with_step_dt(0.05)
             .with_max_steps(4)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(tg_test_support::serialized_wgpu_renderer())
             .build_ui_state(
                 |ui, st: &mut State| {
                     let now = ui.input(|i| i.time);

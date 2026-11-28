@@ -1,0 +1,15 @@
+[package]
+name = "tg-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Test-only helpers shared by the workspace's test code (a dev-dependency only)."
+
+[dependencies]
+egui = { workspace = true }
+# Same features as every crate's own `egui_kittest` dev-dependency, so adding this crate changes
+# no feature set (and no render setting) of a test build.
+egui_kittest = { version = "0.37.0", features = ["snapshot", "wgpu"] }
+egui-wgpu = { version = "0.37.0", default-features = false }
+image = { version = "0.25.9", default-features = false }

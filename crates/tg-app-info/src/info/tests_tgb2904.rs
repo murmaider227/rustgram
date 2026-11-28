@@ -70,7 +70,7 @@ fn render_profile(peer: PeerId, tag: &str, source: &Arc<RecordingSource>) {
             tg_ui::fonts::register_tdesktop_fonts(ctx);
             install_userpic_source(ctx, source.clone());
         })
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .build_ui_state(
             move |ui, st: &mut State| {
                 st.wrap.show(ui, &mut st.backend, true, &colors);

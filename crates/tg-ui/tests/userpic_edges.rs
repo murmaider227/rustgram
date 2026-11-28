@@ -54,7 +54,7 @@ fn render(scale: f32, paint: impl Fn(&Painter, Rect) + 'static) -> image::RgbaIm
         .with_size(Vec2::splat(CANVAS))
         .with_pixels_per_point(scale)
         .with_context_setup(|ctx| install_userpic_source(ctx, Arc::new(WhitePhoto)))
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .build_ui(move |ui| {
             let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::splat(CANVAS));
             ui.painter().rect_filled(canvas, 0.0, Color32::BLACK);

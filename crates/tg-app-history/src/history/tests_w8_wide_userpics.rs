@@ -73,7 +73,7 @@ fn build(mode: ThemeMode, wide: bool) -> Harness<'static, WideState> {
         .with_max_steps(8)
         .allow_missing_glyphs()
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .with_context_setup(register_tdesktop_fonts)
         .build_ui_state(
             |ui, st: &mut WideState| {

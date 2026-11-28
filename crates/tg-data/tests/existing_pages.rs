@@ -112,6 +112,28 @@ fn an_existing_insert_of_a_known_message_repaints_it_as_edited() {
     );
 }
 
+/// The pinned message of a supergroup, far above the loaded bottom, comes with the pinned bar's
+/// `messages.search` each time the bar reloads (seen on the test servers, TGB-3176). The second
+/// time it is already stored: it must not join the bottom range, or scrolling up jumps from
+/// the bottom range straight to it.
+#[test]
+fn an_old_message_that_comes_again_does_not_join_the_bottom_range() {
+    let mut session = session_with_read_bottom();
+    let before = session.history(peer()).cloned().expect("history");
+    session.insert_existing_message(incoming(2, false));
+    session.insert_existing_message(incoming(2, false));
+
+    let after = session.history(peer()).expect("history");
+    assert_eq!(after.loaded_ranges, before.loaded_ranges, "loaded history");
+    assert_eq!(after.top_message_id, before.top_message_id);
+    let page = session.history_page_before(peer(), MsgId(1000), 40);
+    assert!(
+        page.messages.is_empty() && !page.reaches_top,
+        "nothing below the bottom range is loaded: {:?}",
+        page.messages.iter().map(|m| m.id).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn a_live_insert_still_announces_a_new_message() {
     let mut session = session_with_read_bottom();

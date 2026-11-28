@@ -133,6 +133,8 @@ mod tests_history_clear_ticks;
 #[cfg(test)]
 mod tests_history_gaps;
 #[cfg(test)]
+mod tests_history_live_diag;
+#[cfg(test)]
 mod tests_history_sections;
 #[cfg(test)]
 mod tests_layer233_extras;

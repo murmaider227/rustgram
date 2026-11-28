@@ -186,7 +186,7 @@ fn harness(
         .with_render_cursor(false)
         .allow_missing_glyphs()
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .with_context_setup(|ctx| {
             tg_ui::fonts::register_tdesktop_fonts(ctx);
             ctx.all_styles_mut(|s| s.animation_time = 0.0);

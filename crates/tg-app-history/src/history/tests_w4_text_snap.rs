@@ -217,7 +217,7 @@ pub(crate) fn inner_harness(
         .with_max_steps(8)
         .allow_missing_glyphs()
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .with_context_setup(|ctx| {
             register_tdesktop_fonts(ctx);
         })
@@ -270,7 +270,7 @@ pub(crate) fn chat_harness(size: Vec2) -> Harness<'static, ChatState> {
         .with_max_steps(30)
         .allow_missing_glyphs()
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .with_context_setup(|ctx| {
             register_tdesktop_fonts(ctx);
         })

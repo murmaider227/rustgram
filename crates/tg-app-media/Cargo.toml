@@ -42,6 +42,7 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_
 [dev-dependencies]
 tg-ui = { path = "../tg-ui", features = ["soft-raster"] }
 egui_kittest = { version = "0.37.0", features = ["snapshot", "wgpu"] }
+tg-test-support = { path = "../tg-test-support" }
 png = "0.18.1"
 tempfile = "3.27.0"
 winit = "0.30.13"

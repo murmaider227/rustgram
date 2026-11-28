@@ -21,7 +21,7 @@ fn harness(ctrl: WindowController) -> egui_kittest::Harness<'static, WindowContr
         .with_render_cursor(false)
         .allow_missing_glyphs()
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
         .build_ui_state(|ui, ctrl: &mut WindowController| ctrl.show(ui), ctrl)
 }

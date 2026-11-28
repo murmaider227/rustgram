@@ -212,7 +212,7 @@ pub(crate) fn build_photo_harness_with(
         .allow_missing_glyphs()
         .with_accessibility_check(false);
     if wgpu {
-        builder = builder.wgpu();
+        builder = builder.renderer(tg_test_support::serialized_wgpu_renderer());
     }
     builder
         .with_context_setup(|ctx| {

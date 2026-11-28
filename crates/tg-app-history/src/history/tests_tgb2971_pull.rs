@@ -57,7 +57,7 @@ fn open_channel() -> PullHarness {
         .with_step_dt(STEP_DT)
         .allow_missing_glyphs()
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .with_context_setup(|ctx| {
             register_tdesktop_fonts(ctx);
         })

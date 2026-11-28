@@ -301,7 +301,7 @@ fn capture_wire2_editor_snapshots() {
             .with_render_cursor(false)
             .allow_missing_glyphs()
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(tg_test_support::serialized_wgpu_renderer())
             .with_context_setup(|ctx| {
                 register_tdesktop_fonts(ctx);
                 ctx.set_visuals(egui::Visuals::light());

@@ -152,7 +152,7 @@ fn capture_w8_boxes() {
             let mut h = Harness::builder()
                 .with_size(egui::Vec2::new(520.0, 360.0))
                 .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
-                .wgpu()
+                .renderer(tg_test_support::serialized_wgpu_renderer())
                 .build_ui_state(
                     move |ui, stack: &mut LayerStack| {
                         ui.painter()

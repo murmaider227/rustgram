@@ -35,7 +35,7 @@ fn capture(name: &str, size: egui::Vec2, screen: PaymentsScreen, dev: bool) {
     let mut h = Harness::builder()
         .with_size(size)
         .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .build_ui_state(
             move |ui, host: &mut PaymentsScreenHost| {
                 let _ = host.show_at(ui, &palette, true, 1_000);
@@ -134,7 +134,7 @@ fn capture_tgb2892_profile_gifts() {
     let mut h = Harness::builder()
         .with_size(egui::Vec2::new(392.0, 520.0))
         .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
-        .wgpu()
+        .renderer(tg_test_support::serialized_wgpu_renderer())
         .build_ui_state(
             move |ui, st: &mut State| {
                 ui.painter()
