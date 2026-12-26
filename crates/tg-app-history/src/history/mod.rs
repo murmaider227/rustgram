@@ -66,6 +66,7 @@ mod voice_send;
 pub mod voice_view;
 pub use tg_app_info::boxes::welcome_messages;
 
+mod draft_sync;
 #[cfg(test)]
 mod inline_media_tests;
 #[cfg(test)]
@@ -95,6 +96,8 @@ mod tests_chat_search;
 mod tests_chat_search_snap;
 #[cfg(test)]
 mod tests_emoji_status_snap;
+#[cfg(test)]
+mod tests_field_kept;
 #[cfg(test)]
 mod tests_hostile_entities;
 #[cfg(test)]
@@ -253,6 +256,7 @@ use crate::history::sections_ui::{
     SubsectionTabsWidget,
 };
 use crate::history::theme::HistoryColors;
+use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::peer_menu::PeerMenuCaps;
 use tg_app_core::stand_in::strings::Strings;
 use tg_app_core::stand_in::theme::Palette;
@@ -571,6 +575,7 @@ pub struct HistoryWidget {
     /// Forward bars parked with the chat they were set in (`History::forwardDraft`): switching
     /// chats keeps each forward draft with its own chat instead of moving it to the next one.
     forward_drafts: HashMap<PeerId, crate::history::compose::ComposeMode>,
+    draft_sync: draft_sync::DraftSync,
     /// `BotInfo::startToken` per bot chat, set by a `tg://resolve?domain=<bot>&start=<token>`
     /// link and sent with `messages.startBot` when the user presses START.
     bot_start_tokens: HashMap<PeerId, String>,
@@ -748,6 +753,7 @@ impl HistoryWidget {
             pending_inline_prefill: None,
             pending_forward_draft: None,
             forward_drafts: HashMap::new(),
+            draft_sync: draft_sync::DraftSync::default(),
             bot_start_tokens: HashMap::new(),
             bot_start_shown: false,
             pending_game_url_bot: None,
@@ -864,6 +870,7 @@ impl HistoryWidget {
         self.stash_hint
             .track_change(&self.compose.text, false, true, (now_secs * 1000.0) as u64);
         backend.save_rich_draft(ThreadKey::Main(peer_id), self.compose.current_rich_draft());
+        self.draft_sync.saved(self.compose.current_rich_draft());
         true
     }
 
@@ -1799,6 +1806,84 @@ impl HistoryWidget {
         self.render_internal_audio_bar = enabled;
     }
 
+    /// Adds text typed in a notification to the draft of `peer_id` once that chat is shown.
+    pub fn add_text_on_open(&mut self, peer_id: PeerId, text: String) {
+        self.draft_sync.add_when_open(peer_id, text);
+    }
+
+    fn load_draft_into_field(&mut self, stored: Option<RichThreadDraft>) {
+        self.compose.apply_rich_draft(stored.clone());
+        self.draft_sync
+            .loaded(stored, self.compose.current_rich_draft());
+    }
+
+    /// Takes over a draft written on another device and text typed in a notification.
+    fn sync_open_chat_draft(
+        &mut self,
+        peer_id: PeerId,
+        backend: &mut dyn HistoryBackend,
+        now_ms: u64,
+    ) {
+        let busy = matches!(
+            self.compose.mode,
+            crate::history::compose::ComposeMode::Edit { .. }
+                | crate::history::compose::ComposeMode::Forward { .. }
+        ) || self.compose.recording_voice
+            || self.compose.voice_recorder.is_active();
+        if busy {
+            return;
+        }
+        let compose = &self.compose;
+        if let Some(draft) = self.draft_sync.incoming(
+            now_ms,
+            || compose.current_rich_draft(),
+            || backend.load_rich_draft(ThreadKey::Main(peer_id)),
+        ) {
+            self.load_draft_into_field(draft);
+        }
+        if let Some(typed) = self.draft_sync.take_typed_for(peer_id) {
+            self.compose.append_text(&typed);
+        }
+    }
+
+    /// Sends files, places and contacts as the reply that is open, and closes the reply bar once
+    /// something went out. Returns whether everything was sent; a refusal is shown to the user.
+    fn send_attachments(
+        &mut self,
+        peer_id: PeerId,
+        requests: Vec<SendMessageExtended>,
+        backend: &mut dyn HistoryBackend,
+        kind: PeerKind,
+        now_secs: f64,
+    ) -> bool {
+        let (reply_to, reply_quote) = self.compose.reply_target();
+        let mut sent_any = false;
+        let mut sent_all = true;
+        for request in requests {
+            let request = SendMessageExtended {
+                reply_to,
+                reply_quote: reply_quote.clone(),
+                silent: self.compose.silent_mode,
+                send_as: self.compose.send_as.selected,
+                ..request
+            };
+            match backend.send_message_extended(peer_id, request) {
+                Ok(sent) => {
+                    sent_any = true;
+                    self.inner.append_message(sent, kind);
+                }
+                Err(err) => {
+                    sent_all = false;
+                    self.show_send_failure(&err, kind, now_secs);
+                }
+            }
+        }
+        if sent_any && reply_to.is_some() {
+            self.compose.cancel_mode();
+        }
+        sent_all
+    }
+
     /// Returns a mutable reference to the compose controls (for tests / setup).
     pub fn compose_mut(&mut self) -> &mut ComposeControls {
         &mut self.compose
@@ -2243,14 +2328,21 @@ impl HistoryWidget {
             if !self.active_peer.is_zero()
                 && !matches!(
                     self.compose.mode,
-                    crate::history::compose::ComposeMode::Edit { .. }
-                        | crate::history::compose::ComposeMode::Forward { .. }
+                    crate::history::compose::ComposeMode::Forward { .. }
                 )
             {
-                backend.save_rich_draft(
-                    ThreadKey::Main(self.active_peer),
-                    self.compose.current_rich_draft(),
-                );
+                let current = self.compose.current_rich_draft();
+                if self.draft_sync.is_changed(&current) {
+                    backend.save_rich_draft(ThreadKey::Main(self.active_peer), current);
+                }
+            }
+            // Opening a chat hides the boxes of the one before (`hideLayer`): their Send button would
+            // send to the new chat.
+            if !self.active_peer.is_zero() {
+                self.attach_box = None;
+                self.location_box = None;
+                self.contact_box = None;
+                self.poll_box = None;
             }
             // Only the chat on screen keeps its messages loaded (`History::unloadBlocks`).
             if !self.active_peer.is_zero() {
@@ -2270,8 +2362,7 @@ impl HistoryWidget {
             self.poll_voters_modal = None;
             self.compose.send_as.selected = backend.default_send_as_peer(peer_id);
             self.compose.send_as.open = false;
-            self.compose
-                .apply_rich_draft(backend.load_rich_draft(ThreadKey::Main(peer_id)));
+            self.load_draft_into_field(backend.load_rich_draft(ThreadKey::Main(peer_id)));
             if let Some(fwd) = pending_forward {
                 self.compose.mode = fwd;
                 self.compose.focus_requested = true;
@@ -2301,6 +2392,7 @@ impl HistoryWidget {
             // loads they wait: the page includes them.
             self.sync_live_history_updates(peer_id, &peer_info, backend, ui.ctx());
         }
+        self.sync_open_chat_draft(peer_id, backend, now_ms_u64);
 
         // WP-38: Sync active streamed bot drafts, poll interactive emoji sync, and flush due read metrics.
         let streamed_drafts = backend.streamed_draft_messages(peer_id, None);
@@ -3615,6 +3707,7 @@ impl HistoryWidget {
                 ComposeEvent::SendMessageExtended(req) => {
                     let plain_copy = req.text.text.clone();
                     let requested_effect_id = req.effect_id;
+                    let refused = (req.text.clone(), req.reply_to, req.reply_quote.clone());
                     match backend.send_message_extended(peer_id, req) {
                         Ok(sent) => {
                             backend.record_slow_mode_send(peer_id, now_unix_i64);
@@ -3645,25 +3738,35 @@ impl HistoryWidget {
                                 text: plain_copy,
                             });
                         }
-                        Err(err) => self.show_toast(err, now_secs),
+                        Err(err) => {
+                            let (text, reply_to, reply_quote) = refused;
+                            self.compose.restore_refused(text, reply_to, reply_quote);
+                            self.show_toast(err, now_secs);
+                        }
                     }
                 }
                 ComposeEvent::SubmitEdit { msg_id, text } => {
                     let is_media_caption = self
                         .find_loaded_message(msg_id)
                         .is_some_and(|m| m.media.is_some());
+                    let preview = text.text.clone();
                     if is_media_caption && !self.check_caption_length_limit(&text.text) {
                         // Opened PremiumLimitsView(CaptionLength); keep user edit intact.
+                        self.compose.start_edit_rich(msg_id, text, preview);
                     } else {
+                        let refused = text.clone();
                         match backend.edit_message(peer_id, msg_id, text) {
                             Ok(edited) => {
                                 self.inner.update_message_in_place(edited);
                                 self.show_toast("Message updated", now_secs);
                             }
-                            Err(err) => self.show_user_error(
-                                tg_app_core::user_error::edit_message(&err),
-                                now_secs,
-                            ),
+                            Err(err) => {
+                                self.compose.start_edit_rich(msg_id, refused, preview);
+                                self.show_user_error(
+                                    tg_app_core::user_error::edit_message(&err),
+                                    now_secs,
+                                );
+                            }
                         }
                     }
                 }
@@ -3688,6 +3791,7 @@ impl HistoryWidget {
                             )
                         {
                             backend.save_rich_draft(ThreadKey::Main(peer_id), None);
+                            self.draft_sync.saved(self.compose.current_rich_draft());
                             self.inner.append_message(sent, peer_info.summary.kind);
                         }
                         if peer_info.summary.is_saved_messages && !fwd_ids.is_empty() {
@@ -3723,6 +3827,7 @@ impl HistoryWidget {
                             )
                         {
                             backend.save_rich_draft(ThreadKey::Main(peer_id), None);
+                            self.draft_sync.saved(self.compose.current_rich_draft());
                             self.inner.append_message(sent, peer_info.summary.kind);
                         }
                         if peer_info.summary.is_saved_messages && !fwd_ids.is_empty() {
@@ -3820,12 +3925,15 @@ impl HistoryWidget {
                 }
                 ComposeEvent::SaveDraft(draft) => {
                     backend.save_draft(peer_id, draft);
+                    self.draft_sync.saved(self.compose.current_rich_draft());
                 }
                 ComposeEvent::SaveThreadDraft(draft) => {
                     backend.save_thread_draft(ThreadKey::Main(peer_id), draft);
+                    self.draft_sync.saved(self.compose.current_rich_draft());
                 }
                 ComposeEvent::SaveRichDraft(draft) => {
                     backend.save_rich_draft(ThreadKey::Main(peer_id), draft);
+                    self.draft_sync.saved(self.compose.current_rich_draft());
                 }
                 ComposeEvent::EditLastOutgoing => {
                     if let Some(target) =
@@ -3888,13 +3996,16 @@ impl HistoryWidget {
                         self.compose.round_video_recorder.last_captured_mp4.take();
                     let req = SendMessageExtended {
                         media: Some(HistoryMedia::RoundVideo(rv)),
-                        silent: self.compose.silent_mode,
                         round_video_path,
                         ..SendMessageExtended::default()
                     };
-                    if let Ok(sent) = backend.send_message_extended(peer_id, req) {
-                        self.inner.append_message(sent, peer_info.summary.kind);
-                    }
+                    self.send_attachments(
+                        peer_id,
+                        vec![req],
+                        backend,
+                        peer_info.summary.kind,
+                        now_secs,
+                    );
                 }
                 ComposeEvent::SendQuickReply(shortcut) => {
                     let count = self.send_quick_reply_shortcut(
@@ -6520,12 +6631,15 @@ impl HistoryWidget {
                 if let LocationPickerAction::Send(loc) = ev {
                     let req = SendMessageExtended {
                         media: Some(HistoryMedia::Location(loc)),
-                        silent: self.compose.silent_mode,
                         ..SendMessageExtended::default()
                     };
-                    if let Ok(sent) = backend.send_message_extended(peer_id, req) {
-                        self.inner.append_message(sent, peer_info.summary.kind);
-                    }
+                    self.send_attachments(
+                        peer_id,
+                        vec![req],
+                        backend,
+                        peer_info.summary.kind,
+                        now_secs,
+                    );
                 }
                 self.location_box = None;
             }
@@ -6537,12 +6651,15 @@ impl HistoryWidget {
             if let ShareContactAction::Share(contact) = ev {
                 let req = SendMessageExtended {
                     media: Some(HistoryMedia::Contact(contact)),
-                    silent: self.compose.silent_mode,
                     ..SendMessageExtended::default()
                 };
-                if let Ok(sent) = backend.send_message_extended(peer_id, req) {
-                    self.inner.append_message(sent, peer_info.summary.kind);
-                }
+                self.send_attachments(
+                    peer_id,
+                    vec![req],
+                    backend,
+                    peer_info.summary.kind,
+                    now_secs,
+                );
             }
             self.contact_box = None;
         }
@@ -6558,6 +6675,7 @@ impl HistoryWidget {
                         let mut caption_pending = (!sub.caption.is_empty()).then(|| {
                             crate::history::text_bridge::parse_compose_markdown(&sub.caption)
                         });
+                        let mut requests = Vec::new();
                         for group in sub.groups {
                             if group.files.len() > 1
                                 && group.album_type == tg_chat::media_prepare::AlbumType::PhotoVideo
@@ -6579,12 +6697,9 @@ impl HistoryWidget {
                                 let req = SendMessageExtended {
                                     text: caption_pending.take().unwrap_or_default(),
                                     media: Some(HistoryMedia::Album(items)),
-                                    silent: self.compose.silent_mode,
                                     ..SendMessageExtended::default()
                                 };
-                                if let Ok(sent) = backend.send_message_extended(peer_id, req) {
-                                    self.inner.append_message(sent, peer_info.summary.kind);
-                                }
+                                requests.push(req);
                             } else {
                                 for file in group.files {
                                     let media = if sub.way.send_images_as_photos()
@@ -6634,19 +6749,24 @@ impl HistoryWidget {
                                     let req = SendMessageExtended {
                                         text: caption_pending.take().unwrap_or_default(),
                                         media: Some(media),
-                                        silent: self.compose.silent_mode,
                                         ttl_seconds: sub.ttl_seconds,
                                         video_cover_jpeg,
                                         ..SendMessageExtended::default()
                                     };
-                                    if let Ok(sent) = backend.send_message_extended(peer_id, req) {
-                                        self.inner.append_message(sent, peer_info.summary.kind);
-                                    }
+                                    requests.push(req);
                                 }
                             }
                         }
-                        self.show_toast("Files sent", now_secs);
                         self.attach_box = None;
+                        if self.send_attachments(
+                            peer_id,
+                            requests,
+                            backend,
+                            peer_info.summary.kind,
+                            now_secs,
+                        ) {
+                            self.show_toast("Files sent", now_secs);
+                        }
                     }
                 }
                 AttachFilesAction::StashFiles => {
@@ -6674,6 +6794,7 @@ impl HistoryWidget {
                             self.compose.rich_edit.clear();
                             self.compose.cancel_mode();
                             backend.save_rich_draft(ThreadKey::Main(peer_id), None);
+                            self.draft_sync.saved(self.compose.current_rich_draft());
                             backend.set_compose_stash(stash_key, Some(stashed));
                             self.attach_box = None;
                             if let Some(prev) = previous {
@@ -6682,6 +6803,7 @@ impl HistoryWidget {
                                     ThreadKey::Main(peer_id),
                                     self.compose.current_rich_draft(),
                                 );
+                                self.draft_sync.saved(self.compose.current_rich_draft());
                             }
                             self.last_compose_text_for_hint = self.compose.text.clone();
                             self.show_toast("Files stashed (Ctrl+S to restore)", now_secs);

@@ -47,6 +47,11 @@ impl FinalizedReadMetric {
     #[must_use]
     pub const fn to_tl(self) -> tl_enums::InputMessageReadMetric {
         tl_enums::InputMessageReadMetric::InputMessageReadMetric(tl_types::InputMessageReadMetric {
+            recommendation_id: None,
+            recommendation_rank: None,
+            recommendation_role: None,
+            surface: None,
+            event_time: None,
             msg_id: self.msg_id.0,
             view_id: self.view_id,
             time_in_view_ms: self.time_in_view_ms,

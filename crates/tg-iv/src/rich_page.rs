@@ -3779,6 +3779,7 @@ fn serialize_tl_block(
                 serialize_tl_rich_text_with_anchor(&block.caption, &block.anchor_id, ctx)?;
             Some(tl_enums::PageBlock::BlockquoteBlocks(
                 tl_types::PageBlockBlockquoteBlocks {
+                    collapsed: false,
                     blocks: nested,
                     caption,
                 },
@@ -4872,6 +4873,7 @@ fn model_block_to_tl(block: &PageBlock, depth: usize) -> tl_enums::PageBlock {
         }),
         PageBlock::BlockquoteBlocks { blocks, caption } => {
             tl_enums::PageBlock::BlockquoteBlocks(tl_types::PageBlockBlockquoteBlocks {
+                collapsed: false,
                 blocks: blocks.iter().map(|b| model_block_to_tl(b, next)).collect(),
                 caption: model_rich_text_to_tl(caption, next),
             })

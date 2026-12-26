@@ -507,6 +507,7 @@ fn live_peer_saved_gifts_and_save_toggle_rpcs() {
     let peer = ProfileExtrasHarness::contact_peer();
 
     let gift = tl_enums::StarGift::StarGift(tl_types::StarGift {
+        new: false,
         limited: true,
         sold_out: false,
         birthday: false,
@@ -877,6 +878,9 @@ fn live_bot_custom_verification_and_business_bot_bar_rpcs() {
         tl_fns::messages::GetPeerSettings::CONSTRUCTOR_ID,
         &tl_enums::messages::PeerSettings::PeerSettings(tl_types::messages::PeerSettings {
             settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+                spam: false,
+                bot_inviter_id: None,
+                bot_owner_id: None,
                 report_spam: false,
                 add_contact: false,
                 block_contact: false,

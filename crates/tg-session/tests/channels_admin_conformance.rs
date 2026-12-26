@@ -1673,9 +1673,11 @@ async fn channel_difference_too_long_runs_range_difference_and_pending_join_requ
                     assert_eq!(req.pts, 10);
                     ServerAction::ok(&tl_enums::updates::ChannelDifference::TooLong(
                         tl_types::updates::ChannelDifferenceTooLong {
+                            topics: None,
                             r#final: true,
                             timeout: Some(30),
                             dialog: tl_enums::Dialog::Dialog(tl_types::Dialog {
+                                spam: false,
                                 pinned: false,
                                 unread_mark: false,
                                 view_forum_as_messages: false,
@@ -1726,6 +1728,7 @@ async fn channel_difference_too_long_runs_range_difference_and_pending_join_requ
                     // Report msg 11 edited and msg 12 deleted!
                     ServerAction::ok(&tl_enums::updates::ChannelDifference::ChannelDifference(
                         tl_types::updates::ChannelDifference {
+                            topics: None,
                             r#final: true,
                             pts: 500,
                             timeout: None,
@@ -1790,6 +1793,8 @@ async fn channel_difference_too_long_runs_range_difference_and_pending_join_requ
         let too_long_upd = tl_enums::Updates::Updates(tl_types::Updates {
             updates: vec![
                 tl_enums::Update::ChannelTooLong(tl_types::UpdateChannelTooLong {
+                    last_msg_id: None,
+                    last_msg_date: None,
                     channel_id: 3001,
                     pts: Some(500),
                 }),
@@ -1871,6 +1876,7 @@ async fn channel_difference_non_final_loop_and_admin_error_paths() {
             if req.pts == 20 {
                 ServerAction::ok(&tl_enums::updates::ChannelDifference::ChannelDifference(
                     tl_types::updates::ChannelDifference {
+                        topics: None,
                         r#final: false,
                         pts: 21,
                         timeout: None,
@@ -1883,6 +1889,7 @@ async fn channel_difference_non_final_loop_and_admin_error_paths() {
             } else {
                 ServerAction::ok(&tl_enums::updates::ChannelDifference::ChannelDifference(
                     tl_types::updates::ChannelDifference {
+                        topics: None,
                         r#final: true,
                         pts: 22,
                         timeout: Some(15),
@@ -1918,7 +1925,7 @@ async fn channel_difference_non_final_loop_and_admin_error_paths() {
         // Trigger non-final channel difference loop (pts 20 -> 21 (final=false) -> 22 (final=true)).
         let gap = tl_enums::Updates::Updates(tl_types::Updates {
             updates: vec![tl_enums::Update::ChannelTooLong(
-                tl_types::UpdateChannelTooLong {
+                tl_types::UpdateChannelTooLong { last_msg_id: None, last_msg_date: None,
                     channel_id: 3001,
                     pts: Some(22),
                 },

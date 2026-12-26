@@ -432,6 +432,7 @@ fn forum_topics_crud_pin_reorder_delete_and_replies() {
     rpc.enqueue_ok(
         tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID,
         &tl_enums::messages::ForumTopics::ForumTopics(tl_types::messages::ForumTopics {
+            top_icons: None,
             order_by_create_date: false,
             count: 2,
             topics: vec![
@@ -1572,6 +1573,7 @@ fn real_time_updates_for_scheduled_polls_topics_and_discussion_read() {
     rpc.enqueue_ok(
         tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID,
         &tl_enums::messages::ForumTopics::ForumTopics(tl_types::messages::ForumTopics {
+            top_icons: None,
             order_by_create_date: false,
             count: 2,
             topics: vec![
@@ -2015,6 +2017,7 @@ fn real_time_updates_for_scheduled_polls_topics_and_discussion_read() {
             top_msg_id: Some(201),
             saved_peer_id: None,
             draft: tl_enums::DraftMessage::DraftMessage(tl_types::DraftMessage {
+                ai_style: None,
                 no_webpage: true,
                 invert_media: false,
                 reply_to: None,

@@ -401,6 +401,7 @@ async fn session_runtime_gap_fill_and_timeout_get_difference() {
     // Expected for the second (unfilled) gap at pts=104 (missing 103).
     rpc.enqueue_ok::<tl_fns::updates::GetDifference>(&tl_enums::updates::Difference::Difference(
         tl_types::updates::Difference {
+            topics: None,
             new_messages: vec![
                 synthetic_msg(
                     tl_enums::Peer::User(tl_types::PeerUser { user_id: peer_uid }),
@@ -624,6 +625,7 @@ async fn session_runtime_restart_resume_from_file_store_and_tdata_prefs() {
     let rpc2 = ScriptedRpc::new(2);
     rpc2.enqueue_ok::<tl_fns::updates::GetDifference>(&tl_enums::updates::Difference::Difference(
         tl_types::updates::Difference {
+            topics: None,
             new_messages: vec![synthetic_msg(
                 tl_enums::Peer::User(tl_types::PeerUser { user_id: peer_uid }),
                 502,
@@ -890,6 +892,7 @@ async fn on_reconnect_get_difference_increments_unread_for_incoming_messages() {
     rpc.enqueue_ok::<tl_fns::updates::GetState>(&tl_state(20, 0, 1_770_000_000, 1));
     rpc.enqueue_ok::<tl_fns::updates::GetDifference>(&tl_enums::updates::Difference::Difference(
         tl_types::updates::Difference {
+            topics: None,
             new_messages: vec![synthetic_msg(
                 tl_enums::Peer::User(tl_types::PeerUser {
                     user_id: sender_uid,
@@ -987,6 +990,7 @@ async fn startup_catch_up_difference_messages_are_not_new_unread() {
     let rpc = ScriptedRpc::new(2);
     rpc.enqueue_ok::<tl_fns::updates::GetDifference>(&tl_enums::updates::Difference::Difference(
         tl_types::updates::Difference {
+            topics: None,
             new_messages: vec![synthetic_msg(
                 peer.clone(),
                 701,

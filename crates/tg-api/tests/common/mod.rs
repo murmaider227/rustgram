@@ -502,6 +502,7 @@ pub fn sample_tl_message(
 
 pub fn sample_tl_dialog(peer: tl_enums::Peer, top_message: i32) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,

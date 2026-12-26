@@ -1591,6 +1591,7 @@ fn dc_options_serialize_roundtrip_with_secrets_cdn_keys_and_temp_exclusion() {
 fn config_serialize_roundtrip_and_apply_tl_config() {
     let mut cfg = Config::new(Environment::Production);
     let sample_tl = tl_types::Config {
+        fpnv_allowed: false,
         default_p2p_contacts: false,
         preload_featured_stickers: true,
         revoke_pm_inbox: true,
@@ -1889,6 +1890,7 @@ async fn config_loader_loads_help_get_config_and_updates_client() {
                     boxed_pong(m.msg_id, ping.ping_id)
                 } else if ctor == tl_functions::help::GetConfig::CONSTRUCTOR_ID {
                     let tl_cfg = tl_types::Config {
+                        fpnv_allowed: false,
                         default_p2p_contacts: false,
                         preload_featured_stickers: false,
                         revoke_pm_inbox: false,

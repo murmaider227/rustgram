@@ -319,6 +319,7 @@ fn peer_gifts_filter_and_collections_builders_and_validation() {
     let u_tl =
         tl_enums::payments::UniqueStarGift::UniqueStarGift(tl_types::payments::UniqueStarGift {
             gift: tl_enums::StarGift::StarGift(tl_types::StarGift {
+                new: false,
                 limited: false,
                 sold_out: false,
                 birthday: false,
@@ -361,6 +362,7 @@ fn star_gift_auctions_state_position_hash_and_builders() {
     assert_eq!(format_auction_countdown(3_661), "1:01:01");
 
     let gift_tl = tl_enums::StarGift::StarGift(tl_types::StarGift {
+        new: false,
         limited: true,
         sold_out: false,
         birthday: false,

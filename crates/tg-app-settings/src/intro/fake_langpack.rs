@@ -107,6 +107,7 @@ fn lang_code_invalid() -> InvocationError {
 
 fn config(suggested_lang_code: Option<String>, this_dc: i32) -> tl_enums::Config {
     tl_enums::Config::Config(tl_types::Config {
+        fpnv_allowed: false,
         default_p2p_contacts: false,
         preload_featured_stickers: false,
         revoke_pm_inbox: false,

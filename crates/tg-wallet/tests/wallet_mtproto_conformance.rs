@@ -865,6 +865,11 @@ fn synth_web_doc_no_proxy(url: &str) -> tl_enums::WebDocument {
 
 fn synth_unique_gift(id: i64, slug: &str, title: &str) -> tl_enums::StarGift {
     tl_enums::StarGift::Unique(tl_types::StarGiftUnique {
+        onchain_sale: false,
+        fixed_sale: false,
+        my_sale: false,
+        offer_min_amount: None,
+        fee_bps: None,
         require_premium: false,
         resale_ton_only: false,
         theme_available: false,
@@ -1278,6 +1283,7 @@ async fn wallet_state_addresses_transactions_nfts_and_walt_balance_conformance()
             let txs = vec![
                 // 1. Incoming user transfer with encrypted comment & base64url tx_hash.
                 tl_enums::WalletTransaction::WalletTransaction(tl_types::WalletTransaction {
+                    suspected_spam: false,
                     incoming: true,
                     gasless: false,
                     failed: false,
@@ -1300,6 +1306,7 @@ async fn wallet_state_addresses_transactions_nfts_and_walt_balance_conformance()
                 }),
                 // 2. Negative amount + key_change (must fold sign and drop peer, force incoming=false).
                 tl_enums::WalletTransaction::WalletTransaction(tl_types::WalletTransaction {
+                    suspected_spam: false,
                     incoming: true, // intentionally contradictory; key_change + negative sign wins
                     gasless: false,
                     failed: false,
@@ -1321,6 +1328,7 @@ async fn wallet_state_addresses_transactions_nfts_and_walt_balance_conformance()
                 }),
                 // 3. Onramp peer with valid provider + NFT collectible override.
                 tl_enums::WalletTransaction::WalletTransaction(tl_types::WalletTransaction {
+                    suspected_spam: false,
                     incoming: true,
                     gasless: true,
                     failed: false,
@@ -1343,6 +1351,7 @@ async fn wallet_state_addresses_transactions_nfts_and_walt_balance_conformance()
                 }),
                 // 4. TelegramGift peer + Unsupported peer check.
                 tl_enums::WalletTransaction::WalletTransaction(tl_types::WalletTransaction {
+                    suspected_spam: false,
                     incoming: false,
                     gasless: false,
                     failed: true,
@@ -1375,6 +1384,7 @@ async fn wallet_state_addresses_transactions_nfts_and_walt_balance_conformance()
                 balance: 7_500_000_000,
                 transactions: vec![tl_enums::WalletTransaction::WalletTransaction(
                     tl_types::WalletTransaction {
+                        suspected_spam: false,
                         incoming: false,
                         gasless: false,
                         failed: false,
@@ -1406,6 +1416,7 @@ async fn wallet_state_addresses_transactions_nfts_and_walt_balance_conformance()
             let txs = if req.msg_hash == vec!["ambiguous_hash".to_owned()] {
                 vec![
                     tl_enums::WalletTransaction::WalletTransaction(tl_types::WalletTransaction {
+                        suspected_spam: false,
                         incoming: false,
                         gasless: false,
                         failed: false,
@@ -1421,6 +1432,7 @@ async fn wallet_state_addresses_transactions_nfts_and_walt_balance_conformance()
                         nft: None,
                     }),
                     tl_enums::WalletTransaction::WalletTransaction(tl_types::WalletTransaction {
+                        suspected_spam: false,
                         incoming: false,
                         gasless: false,
                         failed: false,
@@ -1440,6 +1452,7 @@ async fn wallet_state_addresses_transactions_nfts_and_walt_balance_conformance()
                 // Self-transfer returns both incoming and outgoing; lookup picks the outgoing one.
                 vec![
                     tl_enums::WalletTransaction::WalletTransaction(tl_types::WalletTransaction {
+                        suspected_spam: false,
                         incoming: true,
                         gasless: false,
                         failed: false,
@@ -1455,6 +1468,7 @@ async fn wallet_state_addresses_transactions_nfts_and_walt_balance_conformance()
                         nft: None,
                     }),
                     tl_enums::WalletTransaction::WalletTransaction(tl_types::WalletTransaction {
+                        suspected_spam: false,
                         incoming: false,
                         gasless: true,
                         failed: false,

@@ -1175,6 +1175,8 @@ pub fn build_get_resale_star_gifts(
         Some(filter.attributes.iter().map(|id| id.to_tl()).collect())
     };
     tl_fn::payments::GetResaleStarGifts {
+        ton_only: false,
+        fragment_only: false,
         sort_by_price: filter.sort == ResaleGiftsSort::Price,
         sort_by_num: filter.sort == ResaleGiftsSort::Number,
         for_craft: filter.for_craft,

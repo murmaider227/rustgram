@@ -304,6 +304,7 @@ fn build_live_session() -> (
     rpc.enqueue_ok(
         tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),
@@ -313,6 +314,7 @@ fn build_live_session() -> (
     rpc.enqueue_ok(
         tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),
@@ -383,6 +385,7 @@ fn live_communities_create_list_link_collapse_and_rollback() {
         tl_fns::channels::GetFullChannel::CONSTRUCTOR_ID,
         &tl_enums::messages::ChatFull::ChatFull(tl_types::messages::ChatFull {
             full_chat: tl_enums::ChatFull::CommunityFull(tl_types::CommunityFull {
+                notify_settings: None,
                 id: 4002,
                 about: "Testing hub".to_owned(),
                 chat_photo: tl_enums::Photo::Empty(tl_types::PhotoEmpty { id: 0 }),

@@ -2953,7 +2953,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     if self.updates.channel_pts(ch_id).is_some() {
                         let too_long = tl_enums::Updates::UpdateShort(tl_types::UpdateShort {
                             update: tl_enums::Update::ChannelTooLong(
-                                tl_types::UpdateChannelTooLong {
+                                tl_types::UpdateChannelTooLong { last_msg_id: None, last_msg_date: None,
                                     channel_id: ch_id.to_tl(),
                                     pts: None,
                                 },

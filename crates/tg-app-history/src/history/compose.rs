@@ -347,6 +347,14 @@ pub struct ComposeBotChrome<'a> {
     pub palette: &'a tg_app_core::stand_in::theme::Palette,
 }
 
+/// The field as it was before Edit mode took it over.
+#[derive(Debug)]
+struct FieldBeforeEdit {
+    draft: Option<RichThreadDraft>,
+    text: TextWithEntities,
+    mode: ComposeMode,
+}
+
 /// Stateful compose area widget (`HistoryView::ComposeControls`).
 #[derive(Debug)]
 pub struct ComposeControls {
@@ -370,6 +378,8 @@ pub struct ComposeControls {
     pub show_format_strip: bool,
     /// Active reply / edit / forward preview mode.
     pub mode: ComposeMode,
+    /// What the field held when Edit mode replaced it (tdesktop keeps it as the local draft).
+    before_edit: Option<FieldBeforeEdit>,
     /// Send shortcut mode (`Enter` vs `Ctrl+Enter`).
     pub send_shortcut: SendShortcut,
     /// Draft debounce timer.
@@ -433,6 +443,7 @@ impl Default for ComposeControls {
             send_shortcut: SendShortcut::Enter,
             draft_scheduler: DraftSaveScheduler::default(),
             typing_throttle: TypingThrottle::default(),
+            before_edit: None,
             voice_recorder: VoiceRecorderController::new(),
             round_video_recorder: RoundVideoRecorderState::default(),
             record_mode: RecordButtonMode::Voice,
@@ -522,6 +533,13 @@ impl ComposeControls {
         current_text: TextWithEntities,
         preview: String,
     ) {
+        if !matches!(self.mode, ComposeMode::Edit { .. }) {
+            self.before_edit = Some(FieldBeforeEdit {
+                draft: self.current_rich_draft(),
+                text: self.field_text(),
+                mode: self.mode.clone(),
+            });
+        }
         self.text = current_text.text.clone();
         self.rich_edit.set_text_with_entities(current_text);
         self.mode = ComposeMode::Edit {
@@ -547,8 +565,46 @@ impl ComposeControls {
         if matches!(self.mode, ComposeMode::Edit { .. }) {
             self.text.clear();
             self.rich_edit.clear();
+            self.mode = ComposeMode::Normal;
+            self.restore_before_edit();
+        } else {
+            self.mode = ComposeMode::Normal;
         }
-        self.mode = ComposeMode::Normal;
+    }
+
+    /// Puts back what the field held before Edit mode (`HistoryWidget::cancelEdit`).
+    fn restore_before_edit(&mut self) {
+        if let Some(before) = self.before_edit.take() {
+            self.text.clone_from(&before.text.text);
+            self.rich_edit.set_text_with_entities(before.text);
+            self.mode = before.mode;
+        }
+    }
+
+    fn field_text(&self) -> TextWithEntities {
+        if self.text != self.rich_edit.text {
+            TextWithEntities::simple(self.text.clone())
+        } else {
+            self.rich_edit.to_text_with_entities()
+        }
+    }
+
+    /// Gives a refused message back to the user, unless the field was used again meanwhile.
+    pub fn restore_refused(
+        &mut self,
+        text: TextWithEntities,
+        reply_to: Option<MsgId>,
+        reply_quote: Option<ReplyQuote>,
+    ) {
+        if !self.text.trim().is_empty() || !matches!(self.mode, ComposeMode::Normal) {
+            return;
+        }
+        self.apply_rich_draft(Some(RichThreadDraft {
+            text,
+            reply_to,
+            reply_quote,
+            no_webpage: self.link_preview.is_disabled(),
+        }));
     }
 
     /// Inserts an emoji or snippet from the `chat_helpers` emoji panel hook.
@@ -589,6 +645,7 @@ impl ComposeControls {
 
     /// Loads a stored per-thread rich draft preserving all `tg-text` entities.
     pub fn apply_rich_draft(&mut self, draft: Option<RichThreadDraft>) {
+        self.before_edit = None;
         self.draft_scheduler.reset();
         self.typing_throttle.reset();
         self.voice_recorder.cancel();
@@ -627,6 +684,17 @@ impl ComposeControls {
         }
     }
 
+    /// Adds `added` after the text in the field, with a space between them (`AppendToLocalDraft`).
+    pub fn append_text(&mut self, added: &str) {
+        let mut text = self.field_text();
+        if !text.text.is_empty() && !text.text.ends_with(char::is_whitespace) {
+            text.text.push(' ');
+        }
+        text.text.push_str(added);
+        self.text.clone_from(&text.text);
+        self.rich_edit.set_text_with_entities(text);
+    }
+
     /// Builds a legacy [`DraftMessage`] snapshot of the current compose state.
     #[must_use]
     pub fn current_draft(&self) -> Option<DraftMessage> {
@@ -642,24 +710,28 @@ impl ComposeControls {
         self.current_rich_draft().map(|d| d.to_legacy())
     }
 
+    /// The message being replied to, for media sent while the reply bar is open.
+    #[must_use]
+    pub fn reply_target(&self) -> (Option<MsgId>, Option<ReplyQuote>) {
+        match &self.mode {
+            ComposeMode::Reply { msg_id, quote, .. } => (Some(*msg_id), quote.clone()),
+            _ => (None, None),
+        }
+    }
+
     /// Builds a per-thread [`RichThreadDraft`] snapshot preserving all `tg-text` entities.
     #[must_use]
     pub fn current_rich_draft(&self) -> Option<RichThreadDraft> {
-        if matches!(
-            self.mode,
-            ComposeMode::Edit { .. } | ComposeMode::Forward { .. }
-        ) {
-            return None;
+        match &self.mode {
+            // The edited text is not a draft; the draft is what waits under the edit.
+            ComposeMode::Edit { .. } => {
+                return self.before_edit.as_ref().and_then(|b| b.draft.clone());
+            }
+            ComposeMode::Forward { .. } => return None,
+            ComposeMode::Normal | ComposeMode::Reply { .. } => {}
         }
-        let (reply_to, reply_quote) = match &self.mode {
-            ComposeMode::Reply { msg_id, quote, .. } => (Some(*msg_id), quote.clone()),
-            _ => (None, None),
-        };
-        let active_text = if self.text != self.rich_edit.text {
-            TextWithEntities::simple(self.text.clone())
-        } else {
-            self.rich_edit.to_text_with_entities()
-        };
+        let (reply_to, reply_quote) = self.reply_target();
+        let active_text = self.field_text();
         if active_text.text.trim().is_empty() && reply_to.is_none() {
             None
         } else {
@@ -1708,6 +1780,7 @@ impl ComposeControls {
                     events.push(ComposeEvent::SendMessageExtended(ext_req));
                 }
                 ComposeMode::Edit { msg_id, .. } => {
+                    self.restore_before_edit();
                     events.push(ComposeEvent::SubmitEdit {
                         msg_id,
                         text: ext_req.text,

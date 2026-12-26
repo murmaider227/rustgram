@@ -21,6 +21,7 @@ const OTHER_SESSION: u64 = 77_001;
 
 fn authorization(hash: u64) -> tl_enums::Authorization {
     tl_enums::Authorization::Authorization(tl_types::Authorization {
+        sim_bind_primary: false,
         current: hash == 0,
         official_app: true,
         password_pending: false,

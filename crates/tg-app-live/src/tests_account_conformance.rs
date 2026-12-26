@@ -798,6 +798,7 @@ fn authorization_date_fallback_single_flag_change_review_and_personal_channel() 
     // `reviewOne` (`api/api_authorizations.cpp:439-495`), and
     // `UpdatePersonalChannel` (`core/local_url_handlers.cpp:205-218`).
     let auth_zero_active = tl_types::Authorization {
+        sim_bind_primary: false,
         current: false,
         official_app: true,
         password_pending: false,

@@ -424,12 +424,13 @@ pub fn apply_tl_dialogs_response_for_folder(
     request_folder: Option<FolderId>,
     now: TimeId,
 ) {
-    let (users, chats, messages, dialogs, count) = match resp {
+    let (users, chats, messages, dialogs, topics, count) = match resp {
         tl_enums::messages::Dialogs::Dialogs(d) => (
             &d.users,
             &d.chats,
             &d.messages,
             &d.dialogs,
+            &d.topics,
             Some(d.dialogs.len()),
         ),
         tl_enums::messages::Dialogs::Slice(d) => (
@@ -437,6 +438,7 @@ pub fn apply_tl_dialogs_response_for_folder(
             &d.chats,
             &d.messages,
             &d.dialogs,
+            &d.topics,
             Some(d.count.max(0) as usize),
         ),
         tl_enums::messages::Dialogs::NotModified(_) => return,
@@ -448,6 +450,7 @@ pub fn apply_tl_dialogs_response_for_folder(
     for dialog in dialogs {
         apply_tl_dialog_in_folder(session, dialog, request_folder, now);
     }
+    crate::forum::apply_response_topics(session, topics.as_deref(), messages, None, now);
     if let Some(c) = count {
         session.set_folder_cloud_list_size(request_folder.unwrap_or(0), c);
     }
@@ -481,6 +484,7 @@ pub fn apply_tl_peer_dialogs_for_folder(
     for dialog in &resp.dialogs {
         apply_tl_dialog_in_folder(session, dialog, request_folder, now);
     }
+    crate::forum::apply_response_topics(session, resp.topics.as_deref(), &resp.messages, None, now);
 }
 
 /// Converts a TL `SendMessageAction` into `tg_data::TypingAction`.

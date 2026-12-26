@@ -782,7 +782,7 @@ async fn forum_topics_and_affected_history_interleaved_with_pushed_channel_updat
             tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID => {
                 let pts = *forum_pts_srv.lock().unwrap();
                 ServerAction::ok(&tl_enums::messages::ForumTopics::ForumTopics(
-                    tl_types::messages::ForumTopics {
+                    tl_types::messages::ForumTopics { top_icons: None,
                         order_by_create_date: false,
                         count: 0,
                         topics: Vec::new(),
@@ -807,7 +807,7 @@ async fn forum_topics_and_affected_history_interleaved_with_pushed_channel_updat
                 assert_eq!(req.pts, 55, "getChannelDifference must start from good pts=55");
                 assert!(req.force, "gap-triggered getChannelDifference must set force=true");
                 ServerAction::ok(&tl_enums::updates::ChannelDifference::ChannelDifference(
-                    tl_types::updates::ChannelDifference {
+                    tl_types::updates::ChannelDifference { topics: None,
                         r#final: true,
                         pts: 58,
                         timeout: None,
@@ -825,7 +825,7 @@ async fn forum_topics_and_affected_history_interleaved_with_pushed_channel_updat
                 ))
             }
             x if x == tl_fns::messages::GetPeerDialogs::CONSTRUCTOR_ID => ServerAction::ok(
-                &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs { topics: None,
                     dialogs: vec![],
                     messages: vec![],
                     chats: vec![],
@@ -877,7 +877,7 @@ async fn forum_topics_and_affected_history_interleaved_with_pushed_channel_updat
         // --------------------------------------------------------------------
         let tl_enums::messages::ForumTopics::ForumTopics(ft_resp) = runtime
             .rpc()
-            .invoke(&tl_fns::messages::GetForumTopics {
+            .invoke(&tl_fns::messages::GetForumTopics { icon_emoji_id: None, closed: None,
                 peer: tl_enums::InputPeer::Channel(tl_types::InputPeerChannel {
                     channel_id: 500,
                     access_hash: 5005,
@@ -1022,7 +1022,7 @@ async fn forum_topics_and_affected_history_interleaved_with_pushed_channel_updat
         *forum_pts_reply.lock().unwrap() = 58;
         let tl_enums::messages::ForumTopics::ForumTopics(ft_gap) = runtime
             .rpc()
-            .invoke(&tl_fns::messages::GetForumTopics {
+            .invoke(&tl_fns::messages::GetForumTopics { icon_emoji_id: None, closed: None,
                 peer: tl_enums::InputPeer::Channel(tl_types::InputPeerChannel {
                     channel_id: 500,
                     access_hash: 5005,
@@ -1130,7 +1130,7 @@ async fn common_affected_history_interleaved_with_pushed_updates_and_real_gap() 
                 let req = tl_fns::updates::GetDifference::from_bytes(&rpc.body).unwrap();
                 assert_eq!(req.pts, 103, "getDifference must request from good pts=103");
                 ServerAction::ok(&tl_enums::updates::Difference::Difference(
-                    tl_types::updates::Difference {
+                    tl_types::updates::Difference { topics: None,
                         new_messages: vec![tl_message(
                             802,
                             tl_user_srv.clone(),
@@ -1153,7 +1153,7 @@ async fn common_affected_history_interleaved_with_pushed_updates_and_real_gap() 
                 ))
             }
             x if x == tl_fns::messages::GetPeerDialogs::CONSTRUCTOR_ID => ServerAction::ok(
-                &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs { topics: None,
                     dialogs: vec![],
                     messages: vec![],
                     chats: vec![],

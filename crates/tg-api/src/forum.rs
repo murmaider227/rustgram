@@ -174,6 +174,69 @@ pub fn apply_tl_forum_topic(
     }
 }
 
+/// Applies the forum topics that come with dialogs and differences (`Data::ApplyResponseTopics` in
+/// `data/data_forum.cpp`). Call it after the messages: the topics hold the current counters.
+///
+/// `channel` is the forum when the response is about one channel. A deleted topic carries no peer,
+/// so without `channel` it is looked up through the messages that refer to it.
+pub fn apply_response_topics(
+    session: &mut Session,
+    topics: Option<&[tl_enums::ForumTopic]>,
+    messages: &[tl_enums::Message],
+    channel: Option<PeerId>,
+    now: TimeId,
+) {
+    for topic in topics.unwrap_or_default() {
+        let peer_id = match topic {
+            tl_enums::ForumTopic::ForumTopic(t) => Some(peer_id_from_tl(&t.peer)),
+            tl_enums::ForumTopic::Deleted(d) => {
+                channel.or_else(|| single_peer_referring_to(messages, d.id))
+            }
+        };
+        if let Some(peer_id) = peer_id
+            && session.peer(peer_id).is_some()
+        {
+            apply_tl_forum_topic(session, peer_id, topic, now);
+        }
+    }
+}
+
+/// The only chat whose messages belong to the topic `root_id`, or `None` when there are several.
+fn single_peer_referring_to(messages: &[tl_enums::Message], root_id: i32) -> Option<PeerId> {
+    let mut found = None;
+    for message in messages {
+        if topic_root_from_message(message) != Some(root_id) {
+            continue;
+        }
+        let peer_id = crate::convert::tl_message_meta(message).map(|(peer_id, _, _)| peer_id)?;
+        if found.is_some_and(|other| other != peer_id) {
+            return None;
+        }
+        found = Some(peer_id);
+    }
+    found
+}
+
+fn topic_root_from_message(message: &tl_enums::Message) -> Option<i32> {
+    let reply_root = |reply: Option<&tl_enums::MessageReplyHeader>, topic_action: bool| match reply?
+    {
+        tl_enums::MessageReplyHeader::MessageReplyHeader(h) => h
+            .reply_to_msg_id
+            .filter(|_| topic_action || h.forum_topic)
+            .map(|id| h.reply_to_top_id.unwrap_or(id)),
+        _ => None,
+    };
+    match message {
+        tl_enums::Message::Message(m) => reply_root(m.reply_to.as_ref(), false),
+        tl_enums::Message::Service(m) => {
+            let created = matches!(m.action, tl_enums::MessageAction::TopicCreate(_));
+            let edited = matches!(m.action, tl_enums::MessageAction::TopicEdit(_));
+            reply_root(m.reply_to.as_ref(), created || edited).or_else(|| created.then_some(m.id))
+        }
+        tl_enums::Message::Empty(_) => None,
+    }
+}
+
 /// Applies an entire `messages.ForumTopics` response into `session` (users, chats, messages,
 /// channel PTS, and topics) and computes updated pagination offsets
 /// (`Forum::applyReceivedTopics` in `data/data_forum.cpp:368-452`).
@@ -274,6 +337,8 @@ pub async fn load_forum_topics_page<C: RpcClient>(
     };
     let peer = input_peer_for(session, peer_id);
     let req = tl_fns::messages::GetForumTopics {
+        icon_emoji_id: None,
+        closed: None,
         peer,
         q: query.clone().filter(|q| !q.is_empty()),
         offset_date: prev_offset.date,

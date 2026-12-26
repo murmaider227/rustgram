@@ -1702,6 +1702,24 @@ impl SessionState {
                 SessionAction::Continue
             }
 
+            // The server may answer `destroy_auth_key` without an `rpc_result` around it.
+            mtp_types::DestroyAuthKeyOk::CONSTRUCTOR_ID
+            | mtp_types::DestroyAuthKeyNone::CONSTRUCTOR_ID
+            | mtp_types::DestroyAuthKeyFail::CONSTRUCTOR_ID
+                if body.len() == 4
+                    && !info.bad_time
+                    && let Some((msg_id, request_id)) = self.destroy_key_request() =>
+            {
+                self.requests_acked(&[msg_id], true);
+                self.req_to_msg.remove(&request_id);
+                events.push(SessionEvent::RpcResult {
+                    request_id,
+                    outer_msg_id: info.outer_msg_id,
+                    body: body.to_vec(),
+                });
+                SessionAction::Continue
+            }
+
             _ => {
                 if info.bad_time {
                     return SessionAction::ResetSession;
@@ -1762,6 +1780,19 @@ impl SessionState {
             }
             DcKeyBindState::Failed => SessionAction::FlushOutbound,
         }
+    }
+
+    /// The `destroy_auth_key` request that waits for its answer: (message id, request id).
+    fn destroy_key_request(&self) -> Option<(u64, RequestId)> {
+        let id = mtp_functions::DestroyAuthKey::CONSTRUCTOR_ID.to_le_bytes();
+        let sent = self.have_sent.iter();
+        let resending = self
+            .resending_ids
+            .iter()
+            .filter_map(|(msg_id, request_id)| Some((msg_id, self.to_send.get(request_id)?)));
+        sent.chain(resending)
+            .find(|(_, request)| request.body.starts_with(&id))
+            .map(|(&msg_id, request)| (msg_id, request.request_id))
     }
 
     fn was_sent(&self, msg_id: u64) -> Option<SentKind> {
@@ -2335,6 +2366,7 @@ impl SessionRunner {
                 }
                 ConnectOutcome::Shutdown => {
                     self.set_connection_state(ConnectionState::Disconnected);
+                    self.release_pending_bind(&mut state);
                     self.fail_all_waiters();
                     return;
                 }
@@ -2352,6 +2384,7 @@ impl SessionRunner {
                     self.retry_ms = next_retry_backoff_ms(self.retry_ms);
                     if self.sleep_or_commands(wait, &mut state).await {
                         self.set_connection_state(ConnectionState::Disconnected);
+                        self.release_pending_bind(&mut state);
                         self.fail_all_waiters();
                         return;
                     }
@@ -2380,6 +2413,7 @@ impl SessionRunner {
                 Ok(KeySetup::Shutdown) => {
                     conn.close().await;
                     self.set_connection_state(ConnectionState::Disconnected);
+                    self.release_pending_bind(&mut state);
                     self.fail_all_waiters();
                     return;
                 }
@@ -2406,6 +2440,7 @@ impl SessionRunner {
                     self.retry_ms = next_retry_backoff_ms(self.retry_ms);
                     if self.sleep_or_commands(wait, &mut state).await {
                         self.set_connection_state(ConnectionState::Disconnected);
+                        self.release_pending_bind(&mut state);
                         self.fail_all_waiters();
                         return;
                     }
@@ -2438,6 +2473,7 @@ impl SessionRunner {
             match exit {
                 DriveExit::Shutdown => {
                     self.set_connection_state(ConnectionState::Disconnected);
+                    self.release_pending_bind(&mut state);
                     self.fail_all_waiters();
                     return;
                 }
@@ -2456,6 +2492,7 @@ impl SessionRunner {
             self.retry_ms = next_retry_backoff_ms(self.retry_ms);
             if self.sleep_or_commands(wait, &mut state).await {
                 self.set_connection_state(ConnectionState::Disconnected);
+                self.release_pending_bind(&mut state);
                 self.fail_all_waiters();
                 return;
             }
@@ -3005,6 +3042,14 @@ impl SessionRunner {
                     }
                 }
             }
+        }
+    }
+
+    /// Gives back the DC's key-creation lock when the session stops during a temporary key bind
+    /// (`~SessionPrivate` in `mtproto/session_private.cpp`); other sessions of the DC wait for it.
+    fn release_pending_bind(&self, state: &mut SessionState) {
+        if let Some(creating) = state.abort_pending_bind() {
+            self.dcenter.release_key_creation_on_fail(creating);
         }
     }
 

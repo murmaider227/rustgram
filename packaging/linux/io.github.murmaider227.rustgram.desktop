@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Rustgram
+Comment=Unofficial Telegram desktop client written in Rust
+TryExec=rustgram
+Exec=rustgram -- %U
+Icon=io.github.murmaider227.rustgram
+Terminal=false
+StartupWMClass=io.github.murmaider227.rustgram
+Categories=Chat;Network;InstantMessaging;
+MimeType=x-scheme-handler/tg;x-scheme-handler/tonsite;
+Keywords=tg;chat;im;messaging;messenger;telegram;
+SingleMainWindow=true
+X-GNOME-UsesNotifications=true
+X-GNOME-SingleWindow=true

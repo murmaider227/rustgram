@@ -602,6 +602,7 @@ fn live_sponsored_messages_view_click_report_and_premium_hide_ads() {
     let ad_id = b"rnd_ad_233".to_vec();
     let tl_ads = tl_enums::messages::SponsoredMessages::SponsoredMessages(
         tl_types::messages::SponsoredMessages {
+            first_after_posts: None,
             posts_between: Some(5),
             start_delay: None,
             between_delay: None,

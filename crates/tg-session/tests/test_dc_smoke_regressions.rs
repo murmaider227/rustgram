@@ -581,6 +581,7 @@ async fn edit_message_message_not_modified_syncs_channel_difference() {
     rpc.enqueue_ok::<tl_fns::updates::GetChannelDifference>(
         &tl_enums::updates::ChannelDifference::ChannelDifference(
             tl_types::updates::ChannelDifference {
+                topics: None,
                 r#final: true,
                 pts: 4,
                 timeout: None,
@@ -771,6 +772,8 @@ async fn forbidden_and_private_channel_stops_refetch_and_channel_difference_loop
     }));
     let too_long = tl_enums::Updates::UpdateShort(tl_types::UpdateShort {
         update: tl_enums::Update::ChannelTooLong(tl_types::UpdateChannelTooLong {
+            last_msg_id: None,
+            last_msg_date: None,
             channel_id: 7030,
             pts: None,
         }),

@@ -142,6 +142,7 @@ fn top_message_id(index: usize) -> i32 {
 
 fn tl_dialog(index: usize) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -405,6 +406,7 @@ fn empty_state() -> tl_enums::updates::State {
 fn peer_dialogs(indices: &[usize]) -> tl_enums::messages::PeerDialogs {
     let p = payload(indices);
     tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+        topics: None,
         dialogs: p.dialogs,
         messages: p.messages,
         chats: p.chats,
@@ -512,6 +514,7 @@ impl FakeServer {
             let p = payload(&page);
             return Ok(
                 tl_enums::messages::Dialogs::Slice(tl_types::messages::DialogsSlice {
+                    topics: None,
                     count,
                     dialogs: p.dialogs,
                     messages: p.messages,

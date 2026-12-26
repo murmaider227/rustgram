@@ -104,6 +104,11 @@ fn boost_months_do_not_overflow() {
 
 fn unique_gift(issued: i32, total: i32) -> e::StarGift {
     e::StarGift::Unique(t::StarGiftUnique {
+        onchain_sale: false,
+        fixed_sale: false,
+        my_sale: false,
+        offer_min_amount: None,
+        fee_bps: None,
         require_premium: false,
         resale_ton_only: false,
         theme_available: false,

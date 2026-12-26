@@ -4248,7 +4248,20 @@ impl LiveCallsController {
                     out
                 })
             }
-            Err(_) => vec![default_self],
+            // Joining as somebody else than the user meant shows who they are, so there is no
+            // fallback to the personal account (`ChooseJoinAsProcess::start`), and nothing is
+            // remembered: the next try asks the server again.
+            Err(err) => {
+                if let Some(text) = tg_app_core::user_error::error_type_toast(
+                    "phone.getGroupCallJoinAs",
+                    &err.to_string(),
+                )
+                .into_text()
+                {
+                    self.toast_queue.push(text);
+                }
+                return Vec::new();
+            }
         };
         self.join_as_cache.insert(group_peer_id, candidates.clone());
         candidates
@@ -6429,6 +6442,7 @@ mod tests {
                 .collect();
             return Ok(
                 tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                    topics: None,
                     dialogs: Vec::new(),
                     messages: Vec::new(),
                     chats: Vec::new(),
@@ -6440,6 +6454,7 @@ mod tests {
         if ctor == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID {
             return Ok(tl_enums::messages::PeerDialogs::PeerDialogs(
                 tl_types::messages::PeerDialogs {
+                    topics: None,
                     dialogs: Vec::new(),
                     messages: Vec::new(),
                     chats: Vec::new(),

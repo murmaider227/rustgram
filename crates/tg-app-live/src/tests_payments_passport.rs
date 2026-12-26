@@ -278,6 +278,7 @@ fn make_live_session() -> (
     );
     let make_dialog = |peer: tl_enums::Peer| {
         tl_enums::Dialog::Dialog(tl_types::Dialog {
+            spam: false,
             pinned: false,
             unread_mark: false,
             view_forum_as_messages: false,
@@ -313,6 +314,7 @@ fn make_live_session() -> (
     rpc.enqueue_ok(
         tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+            topics: None,
             dialogs: vec![
                 make_dialog(tl_enums::Peer::User(tl_types::PeerUser {
                     user_id: 100_002,
@@ -332,6 +334,7 @@ fn make_live_session() -> (
     rpc.enqueue_ok(
         tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),
@@ -387,6 +390,11 @@ fn sample_saved_gift_tl(id: i64, msg_id: i32, slug: &str) -> tl_enums::SavedStar
         })),
         date: 1_750_000_000,
         gift: tl_enums::StarGift::Unique(tl_types::StarGiftUnique {
+            onchain_sale: false,
+            fixed_sale: false,
+            my_sale: false,
+            offer_min_amount: None,
+            fee_bps: None,
             require_premium: false,
             resale_ton_only: false,
             theme_available: true,

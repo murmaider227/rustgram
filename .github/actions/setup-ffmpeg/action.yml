@@ -5,12 +5,12 @@ description: >
   exports FFMPEG_DIR and the library directory (PATH on Windows, LD_LIBRARY_PATH on Linux) for
   tg-video.
 
-# Pinned build (TGB-3146): BtbN FFmpeg-Builds release autobuild-2026-11-27-12-42, FFmpeg master
-# N-129333-g7fdb4c2341 with dav1d 1.5.5 (6c7bee6). It contains the upstream fixes tdesktop 7.4.6
+# Pinned build (TGB-3146): BtbN FFmpeg-Builds release autobuild-2026-11-30-12-45, FFmpeg master
+# N-129410-g7deb6639f9 with dav1d 1.5.5 (6c7bee6). It contains the upstream fixes tdesktop 7.4.6
 # backports (desktop-app/patches ffmpeg/0019-0024 and dav1d.patch): FFmpeg 694934cc, 7442df24,
 # 1436f560, 0260f625, 5647739d, 5e8f97c4 and dav1d d7a83f6e. The release/8.1 branch has none of
 # the FFmpeg ones. BtbN deletes daily autobuilds after about two weeks and keeps the month-end
-# ones; move this pin to the month-end build (autobuild-2026-11-30-*) once it is published.
+# ones for two years: pin only a month-end build (TGB-3155).
 # Updating the pin: change the tag, both archive names, both SHA-256 values and the expected ids.
 
 runs:
@@ -21,9 +21,9 @@ runs:
       shell: pwsh
       # Writes only FFMPEG_DIR and the DLL folder of the archive verified above, never untrusted input.
       run: | # zizmor: ignore[github-env]
-        $releaseTag = "autobuild-2026-11-27-12-42"
-        $ffmpegArchive = "ffmpeg-N-129333-g7fdb4c2341-win64-gpl-shared.zip"
-        $expectedHash = "b0b227ae7345d8a9bb5ff3ba82d6527fbe0e30346cb86b2701de3f82b24fb8d7"
+        $releaseTag = "autobuild-2026-11-30-12-45"
+        $ffmpegArchive = "ffmpeg-N-129410-g7deb6639f9-win64-gpl-shared.zip"
+        $expectedHash = "0cad1b18be7c4b2f33bca6f64d2218259a04758fce08b0f7ca590b128176000e"
         $baseUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$releaseTag"
         $workDir = Join-Path $env:RUNNER_TEMP "ffmpeg-download"
         New-Item -ItemType Directory -Force -Path $workDir | Out-Null
@@ -50,9 +50,9 @@ runs:
       # Writes only FFMPEG_DIR, the library folder and the bin folder of the archive verified above.
       run: | # zizmor: ignore[github-env]
         set -euo pipefail
-        release_tag="autobuild-2026-11-27-12-42"
-        archive="ffmpeg-N-129333-g7fdb4c2341-linux64-gpl-shared.tar.xz"
-        expected="a6e427082ac0e66135bd0c1907e3fa3365cdd97cbe83ad9d16dd2c45deec5534"
+        release_tag="autobuild-2026-11-30-12-45"
+        archive="ffmpeg-N-129410-g7deb6639f9-linux64-gpl-shared.tar.xz"
+        expected="c34bda5c041442856f393e67cf437f892cc753e16f64391b274a606447c2a54d"
         base_url="https://github.com/BtbN/FFmpeg-Builds/releases/download/$release_tag"
         work_dir="$RUNNER_TEMP/ffmpeg-download"
         mkdir -p "$work_dir"
@@ -80,7 +80,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        expected_ffmpeg="N-129333-g7fdb4c2341"
+        expected_ffmpeg="N-129410-g7deb6639f9"
         expected_dav1d="6c7bee6"
         # The previous step put the pinned bin folder first on PATH (and LD_LIBRARY_PATH on Linux).
         version_text="$(ffmpeg -hide_banner -version)"

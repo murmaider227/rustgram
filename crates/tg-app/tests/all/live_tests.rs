@@ -182,6 +182,7 @@ fn synthetic_tl_message(
 
 fn synthetic_tl_dialog(peer_uid: i64, top_message: i32, unread_count: i32) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -367,6 +368,7 @@ impl LiveTestHarness {
         fake.enqueue_ok(
             tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
             &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                topics: None,
                 dialogs: vec![bob_dialog],
                 messages: vec![bob_top_msg.clone()],
                 chats: Vec::new(),
@@ -376,6 +378,7 @@ impl LiveTestHarness {
         fake.enqueue_ok(
             tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
             &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                topics: None,
                 dialogs: Vec::new(),
                 messages: Vec::new(),
                 chats: Vec::new(),
@@ -809,6 +812,7 @@ fn live_session_peer_info_and_settings_rpcs() {
             authorization_ttl_days: 90,
             authorizations: vec![
                 tl_enums::Authorization::Authorization(tl_types::Authorization {
+                    sim_bind_primary: false,
                     current: true,
                     official_app: true,
                     password_pending: false,
@@ -829,6 +833,7 @@ fn live_session_peer_info_and_settings_rpcs() {
                     region: String::new(),
                 }),
                 tl_enums::Authorization::Authorization(tl_types::Authorization {
+                    sim_bind_primary: false,
                     current: false,
                     official_app: true,
                     password_pending: false,
@@ -1134,6 +1139,7 @@ async fn drive_mtproto_fake_server(
             } else if ctor == tl_fns::messages::GetDialogs::CONSTRUCTOR_ID {
                 Some(
                     tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                        topics: None,
                         dialogs: vec![bob_dialog.clone()],
                         messages: vec![bob_msg.clone()],
                         chats: Vec::new(),
@@ -1144,6 +1150,7 @@ async fn drive_mtproto_fake_server(
             } else if ctor == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID {
                 Some(
                     tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                        topics: None,
                         dialogs: Vec::new(),
                         messages: Vec::new(),
                         chats: Vec::new(),
@@ -1452,6 +1459,7 @@ fn live_session_business_backend_rpcs() {
 
     // 1. Enqueue responses for `load_overview`.
     let full_user = tl_types::UserFull {
+        bot_profile_widget: None,
         blocked: false,
         phone_calls_available: false,
         phone_calls_private: false,
@@ -1475,6 +1483,9 @@ fn live_session_business_backend_rpcs() {
         id: h.self_uid,
         about: Some("Studio account".to_owned()),
         settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+            spam: false,
+            bot_inviter_id: None,
+            bot_owner_id: None,
             report_spam: false,
             add_contact: false,
             block_contact: false,
@@ -2503,6 +2514,7 @@ fn live_session_payments_stars_gifts_promo_giveaway_rpcs() {
 
     // 8. Star Gifts (`getStarGifts`, `getSavedStarGifts`, `convertStarGift`).
     let tl_gift = tl_enums::StarGift::StarGift(tl_types::StarGift {
+        new: false,
         limited: true,
         sold_out: false,
         birthday: false,
@@ -3328,6 +3340,7 @@ fn live_session_admin_2fa_and_export_rpcs() {
             return Some(Ok(tl_enums::users::UserFull::UserFull(
                 tl_types::users::UserFull {
                     full_user: tl_enums::UserFull::UserFull(tl_types::UserFull {
+                        bot_profile_widget: None,
                         blocked: false,
                         phone_calls_available: false,
                         phone_calls_private: false,
@@ -3351,6 +3364,9 @@ fn live_session_admin_2fa_and_export_rpcs() {
                         id: self_user_for_export.id,
                         about: Some("Export bio".to_owned()),
                         settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+                            spam: false,
+                            bot_inviter_id: None,
+                            bot_owner_id: None,
                             report_spam: false,
                             add_contact: false,
                             block_contact: false,
@@ -3703,6 +3719,7 @@ fn live_session_bots_backend_all_rpcs() {
     // 1. Bot commands & menu button from UserFull.bot_info via users.getFullUser
     let full_user_resp = tl_enums::users::UserFull::UserFull(tl_types::users::UserFull {
         full_user: tl_enums::UserFull::UserFull(tl_types::UserFull {
+            bot_profile_widget: None,
             blocked: false,
             phone_calls_available: false,
             phone_calls_private: false,
@@ -3726,6 +3743,9 @@ fn live_session_bots_backend_all_rpcs() {
             id: bot_uid,
             about: Some("Test catalog bot".to_owned()),
             settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+                spam: false,
+                bot_inviter_id: None,
+                bot_owner_id: None,
                 report_spam: false,
                 add_contact: false,
                 block_contact: false,

@@ -69,7 +69,7 @@ mod tests {
     fn parse_and_verify_crc32_api_tl() {
         let src = include_str!("../../../schema/api.tl");
         let schema = parse_schema(src).expect("api.tl must parse");
-        assert_eq!(schema.layer, Some(233));
+        assert_eq!(schema.layer, Some(237));
         assert!(schema.definitions.len() > 2500);
 
         for def in &schema.definitions {

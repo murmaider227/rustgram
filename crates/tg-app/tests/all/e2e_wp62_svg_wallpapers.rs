@@ -151,6 +151,7 @@ fn synthetic_user(id: i64, first_name: &str, username: &str, is_self: bool) -> t
 
 fn synthetic_dialog(peer_uid: i64, top_message: i32) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -242,6 +243,11 @@ fn synthetic_message(id: i32, peer_uid: i64, text: &str) -> tl_enums::Message {
 
 fn synthetic_unique_star_gift(id: i64, slug: &str, title: &str, num: i32) -> tl_enums::StarGift {
     tl_enums::StarGift::Unique(tl_types::StarGiftUnique {
+        onchain_sale: false,
+        fixed_sale: false,
+        my_sale: false,
+        offer_min_amount: None,
+        fee_bps: None,
         require_premium: false,
         resale_ton_only: false,
         theme_available: true,
@@ -414,6 +420,7 @@ impl LiveThemesHarness {
         fake.enqueue_ok(
             tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
             &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                topics: None,
                 dialogs: vec![dialog],
                 messages: vec![top_msg],
                 chats: Vec::new(),
@@ -423,6 +430,7 @@ impl LiveThemesHarness {
         fake.enqueue_ok(
             tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
             &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                topics: None,
                 dialogs: Vec::new(),
                 messages: Vec::new(),
                 chats: Vec::new(),

@@ -1003,6 +1003,7 @@ fn session_runtime_end_to_end_with_fake_rpc_and_dedicated_tokio_thread() {
         rich_message: None,
     });
     let dialog = tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -1037,6 +1038,7 @@ fn session_runtime_end_to_end_with_fake_rpc_and_dedicated_tokio_thread() {
     fake.enqueue_ok(
         tg_tl::functions::messages::GetDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+            topics: None,
             dialogs: vec![dialog],
             messages: vec![top_msg.clone()],
             chats: Vec::new(),
@@ -1046,6 +1048,7 @@ fn session_runtime_end_to_end_with_fake_rpc_and_dedicated_tokio_thread() {
     fake.enqueue_ok(
         tg_tl::functions::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),

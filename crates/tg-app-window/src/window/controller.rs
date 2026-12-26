@@ -1798,7 +1798,9 @@ impl WindowController {
             session.show_peer_history(peer_id, SectionShow::clear_stack(), msg_id);
         }
         if let Some(draft_text) = draft {
-            self.main_widget.history_mut().compose_mut().text = draft_text;
+            self.main_widget
+                .history_mut()
+                .add_text_on_open(peer_id, draft_text);
         }
         self.main_widget
             .notify_external_message(peer_id, &*self.session_backend);

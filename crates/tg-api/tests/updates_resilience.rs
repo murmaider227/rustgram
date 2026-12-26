@@ -185,6 +185,7 @@ async fn gap_unfilled_triggers_get_difference_after_wait_window() {
     )));
     client.enqueue_ok::<tl_fns::updates::GetDifference>(
         &tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+            topics: None,
             new_messages: vec![
                 sample_tl_message(user_peer(1), Some(user_peer(1)), 101, 1_700_000_010, "m101"),
                 sample_tl_message(user_peer(1), Some(user_peer(1)), 102, 1_700_000_011, "m102"),
@@ -279,6 +280,7 @@ async fn difference_slice_chain_applies_all_slices_and_handles_channel_too_long_
     // Slice 1: pts 10 -> 11
     client.enqueue_ok::<tl_fns::updates::GetDifference>(&tl_enums::updates::Difference::Slice(
         tl_types::updates::DifferenceSlice {
+            topics: None,
             new_messages: vec![sample_tl_message(
                 user_peer(1),
                 Some(user_peer(1)),
@@ -296,6 +298,7 @@ async fn difference_slice_chain_applies_all_slices_and_handles_channel_too_long_
     // Slice 2: pts 11 -> 12, carries UpdateChannelTooLong(ch=77, pts=35) in other_updates!
     client.enqueue_ok::<tl_fns::updates::GetDifference>(&tl_enums::updates::Difference::Slice(
         tl_types::updates::DifferenceSlice {
+            topics: None,
             new_messages: vec![sample_tl_message(
                 user_peer(1),
                 Some(user_peer(1)),
@@ -306,6 +309,8 @@ async fn difference_slice_chain_applies_all_slices_and_handles_channel_too_long_
             new_encrypted_messages: Vec::new(),
             other_updates: vec![tl_enums::Update::ChannelTooLong(
                 tl_types::UpdateChannelTooLong {
+                    last_msg_id: None,
+                    last_msg_date: None,
                     channel_id: 77,
                     pts: Some(35),
                 },
@@ -318,6 +323,7 @@ async fn difference_slice_chain_applies_all_slices_and_handles_channel_too_long_
     // Final diff: pts 12 -> 13
     client.enqueue_ok::<tl_fns::updates::GetDifference>(
         &tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+            topics: None,
             new_messages: vec![sample_tl_message(
                 user_peer(1),
                 Some(user_peer(1)),
@@ -336,6 +342,7 @@ async fn difference_slice_chain_applies_all_slices_and_handles_channel_too_long_
     client.enqueue_ok::<tl_fns::updates::GetChannelDifference>(
         &tl_enums::updates::ChannelDifference::ChannelDifference(
             tl_types::updates::ChannelDifference {
+                topics: None,
                 r#final: true,
                 pts: 35,
                 timeout: Some(15),
@@ -515,6 +522,7 @@ async fn channel_too_long_resets_history_bottom_without_merging_across_gap() {
     client.enqueue_ok::<tl_fns::updates::GetChannelDifference>(
         &tl_enums::updates::ChannelDifference::TooLong(
             tl_types::updates::ChannelDifferenceTooLong {
+                topics: None,
                 r#final: true,
                 timeout: Some(20),
                 dialog,
@@ -544,6 +552,8 @@ async fn channel_too_long_resets_history_bottom_without_merging_across_gap() {
             &mut session,
             tl_enums::Updates::UpdateShort(tl_types::UpdateShort {
                 update: tl_enums::Update::ChannelTooLong(tl_types::UpdateChannelTooLong {
+                    last_msg_id: None,
+                    last_msg_date: None,
                     channel_id: 88,
                     pts: Some(50),
                 }),
@@ -592,6 +602,7 @@ async fn short_message_with_unknown_and_min_user_triggers_get_difference() {
     // First getDifference: for completely unknown user 55.
     client.enqueue_ok::<tl_fns::updates::GetDifference>(
         &tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+            topics: None,
             new_messages: vec![sample_tl_message(
                 user_peer(55),
                 Some(user_peer(55)),
@@ -612,6 +623,7 @@ async fn short_message_with_unknown_and_min_user_triggers_get_difference() {
     // Second getDifference: for `min: true` user 66 -> upgrades to non-min user 66!
     client.enqueue_ok::<tl_fns::updates::GetDifference>(
         &tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+            topics: None,
             new_messages: vec![sample_tl_message(
                 user_peer(66),
                 Some(user_peer(66)),
@@ -1047,6 +1059,7 @@ async fn resume_from_persisted_state_and_fallback_on_pts_expired() {
     let mut session = Session::new(UserId(1000));
     client.enqueue_ok::<tl_fns::updates::GetDifference>(
         &tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+            topics: None,
             new_messages: vec![sample_tl_message(
                 user_peer(1),
                 Some(user_peer(1)),

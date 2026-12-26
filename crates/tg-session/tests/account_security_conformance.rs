@@ -1810,6 +1810,7 @@ async fn sessions_authorizations_ttl_flags_and_new_auth_updates_over_mtproto() {
             let unconf = !*ucos.lock().unwrap();
             let auths = vec![
                 tl_enums::Authorization::Authorization(tl_types::Authorization {
+                    sim_bind_primary: false,
                     current: true,
                     official_app: true,
                     password_pending: false,
@@ -1830,6 +1831,7 @@ async fn sessions_authorizations_ttl_flags_and_new_auth_updates_over_mtproto() {
                     region: "TestCity".to_owned(),
                 }),
                 tl_enums::Authorization::Authorization(tl_types::Authorization {
+                    sim_bind_primary: false,
                     current: false,
                     official_app: true,
                     password_pending: false,
@@ -1850,6 +1852,7 @@ async fn sessions_authorizations_ttl_flags_and_new_auth_updates_over_mtproto() {
                     region: String::new(),
                 }),
                 tl_enums::Authorization::Authorization(tl_types::Authorization {
+                    sim_bind_primary: false,
                     current: false,
                     official_app: false,
                     password_pending: true, // incomplete -> excluded from total()
@@ -2338,6 +2341,7 @@ async fn notify_settings_scopes_topics_sounds_stories_exceptions_and_updates_ove
         }
         x if x == tl_fns::messages::GetPeerDialogs::CONSTRUCTOR_ID => ServerAction::ok(
             &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                topics: None,
                 dialogs: vec![],
                 messages: vec![],
                 chats: vec![],
@@ -3443,6 +3447,7 @@ async fn presence_update_status_timing_self_updates_and_local_settings_mirror_ov
         apply_tl_user_full(
             &mut s,
             &tl_enums::UserFull::UserFull(tl_types::UserFull {
+                bot_profile_widget: None,
                 blocked: false,
                 phone_calls_available: false,
                 phone_calls_private: false,
@@ -3466,6 +3471,9 @@ async fn presence_update_status_timing_self_updates_and_local_settings_mirror_ov
                 id: SELF_UID,
                 about: Some("Old bio".to_owned()),
                 settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+                    spam: false,
+                    bot_inviter_id: None,
+                    bot_owner_id: None,
                     report_spam: false,
                     add_contact: false,
                     block_contact: false,

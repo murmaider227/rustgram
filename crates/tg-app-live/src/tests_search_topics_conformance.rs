@@ -611,6 +611,7 @@ fn item7_forum_topics_pagination_pts_deleted_by_id_and_forum_missing() {
     rpc.enqueue_ok(
         tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID,
         &tl_enums::messages::ForumTopics::ForumTopics(tl_types::messages::ForumTopics {
+            top_icons: None,
             order_by_create_date: false,
             count: 3,
             topics: vec![
@@ -660,6 +661,7 @@ fn item7_forum_topics_pagination_pts_deleted_by_id_and_forum_missing() {
     rpc.enqueue_ok(
         tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID,
         &tl_enums::messages::ForumTopics::ForumTopics(tl_types::messages::ForumTopics {
+            top_icons: None,
             order_by_create_date: false,
             count: 3,
             topics: vec![
@@ -712,6 +714,7 @@ fn item7_forum_topics_pagination_pts_deleted_by_id_and_forum_missing() {
     rpc.enqueue_ok(
         tl_fns::messages::GetForumTopicsByID::CONSTRUCTOR_ID,
         &tl_enums::messages::ForumTopics::ForumTopics(tl_types::messages::ForumTopics {
+            top_icons: None,
             order_by_create_date: false,
             count: 1,
             topics: vec![synthetic_tl_forum_topic(

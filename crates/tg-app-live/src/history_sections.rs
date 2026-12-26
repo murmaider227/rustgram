@@ -1144,6 +1144,8 @@ impl LiveSession {
         };
         let data_peer = to_data_peer(peer_id);
         let req = tl_fns::messages::GetForumTopics {
+            icon_emoji_id: None,
+            closed: None,
             peer,
             q,
             offset_date,
@@ -3158,11 +3160,10 @@ impl LiveSession {
     #[must_use]
     pub fn load_rich_draft_live(&self, thread: ThreadKey) -> Option<RichThreadDraft> {
         let state = sections_state_for(self);
-        if let Ok(g) = state.lock()
-            && let Some(d) = g.rich_thread_drafts.get(&thread)
-        {
-            return Some(d.clone());
-        }
+        let saved_here = state
+            .lock()
+            .ok()
+            .and_then(|g| g.rich_thread_drafts.get(&thread).cloned());
 
         let (data_peer, key_top, key_saved) = match thread {
             ThreadKey::Main(p) => (to_data_peer(p), DataMsgId::ZERO, DataPeerId::ZERO),
@@ -3203,9 +3204,15 @@ impl LiveSession {
 
         read_session(self, |session| {
             let h = session.history(data_peer)?;
-            let d = h
-                .draft(DraftKey::local(key_top, key_saved))
-                .or_else(|| h.draft(DraftKey::cloud(key_top, key_saved)))?;
+            // Both drafts get one date when this device saves them, so a newer cloud draft was
+            // written on another device (`History::applyCloudDraft`).
+            let local = h.draft(DraftKey::local(key_top, key_saved));
+            let cloud = h.draft(DraftKey::cloud(key_top, key_saved));
+            let d = match (local, cloud) {
+                (Some(local), Some(cloud)) if cloud.date > local.date => cloud,
+                (Some(local), _) => local,
+                (None, cloud) => cloud?,
+            };
             if d.is_empty() {
                 return None;
             }
@@ -3214,6 +3221,13 @@ impl LiveSession {
                 .as_ref()
                 .and_then(|r| r.reply_to_msg_id)
                 .map(from_data_msg);
+            let text = data_text_to_ui_text(&d.text);
+            if let Some(saved) = saved_here
+                && saved.text.text == text.text
+                && saved.reply_to == reply_to
+            {
+                return Some(saved);
+            }
             let reply_quote = d.reply.as_ref().and_then(|r| {
                 let qt = r.quote_text.as_ref()?;
                 let ui_qt = data_text_to_ui_text(qt);
@@ -3224,7 +3238,7 @@ impl LiveSession {
                 })
             });
             Some(RichThreadDraft {
-                text: data_text_to_ui_text(&d.text),
+                text,
                 reply_to,
                 reply_quote,
                 no_webpage: d.webpage.removed,

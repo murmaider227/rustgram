@@ -1202,6 +1202,7 @@ fn empty_dialog_filters() -> tl_enums::messages::DialogFilters {
 fn tl_config_with_options(this_dc: DcId, dc_options: Vec<tl_enums::DcOption>) -> tl_enums::Config {
     let now = now_unix_secs();
     tl_enums::Config::Config(tl_types::Config {
+        fpnv_allowed: false,
         default_p2p_contacts: false,
         preload_featured_stickers: false,
         revoke_pm_inbox: true,
@@ -1424,7 +1425,7 @@ async fn conformance_1_init_connection_wrapping_reconnect_and_new_key() {
     assert_eq!(inits.len(), 3, "expected exactly 3 initConnection wrappers");
     for init in &inits {
         assert_eq!(init.layer, LAYER);
-        assert_eq!(init.layer, 233);
+        assert_eq!(init.layer, 237);
         assert_eq!(init.api_id, FAKE_API_ID);
         assert_eq!(init.device_model, "ConformanceBox");
         assert_eq!(init.system_version, "Linux 6.12");
@@ -2205,6 +2206,7 @@ async fn conformance_6_post_login_updates_state_diff_gaps_and_channel_diff() {
         Arc::new(Mutex::new(VecDeque::from([
             // Diff 1 (startup slice): pts 100 -> 102 with msg #1.
             tl_enums::updates::Difference::Slice(tl_types::updates::DifferenceSlice {
+                topics: None,
                 new_messages: vec![tl_message(
                     tl_enums::Peer::User(tl_types::PeerUser { user_id: 200 }),
                     1,
@@ -2219,6 +2221,7 @@ async fn conformance_6_post_login_updates_state_diff_gaps_and_channel_diff() {
             }),
             // Diff 2 (startup final): pts 102 -> 103 with msg #2.
             tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+                topics: None,
                 new_messages: vec![tl_message(
                     tl_enums::Peer::User(tl_types::PeerUser { user_id: 200 }),
                     2,
@@ -2242,6 +2245,7 @@ async fn conformance_6_post_login_updates_state_diff_gaps_and_channel_diff() {
             }),
             // Diff 5 (after qts gap): catches up qts to 10.
             tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+                topics: None,
                 new_messages: vec![],
                 new_encrypted_messages: vec![],
                 other_updates: vec![],
@@ -2257,6 +2261,7 @@ async fn conformance_6_post_login_updates_state_diff_gaps_and_channel_diff() {
             // Non-final channel diff (pts 50 -> 55, final=false).
             tl_enums::updates::ChannelDifference::ChannelDifference(
                 tl_types::updates::ChannelDifference {
+                    topics: None,
                     r#final: false,
                     pts: 55,
                     timeout: Some(30),
@@ -2274,6 +2279,7 @@ async fn conformance_6_post_login_updates_state_diff_gaps_and_channel_diff() {
             // Final channel diff (pts 55 -> 60, final=true).
             tl_enums::updates::ChannelDifference::ChannelDifference(
                 tl_types::updates::ChannelDifference {
+                    topics: None,
                     r#final: true,
                     pts: 60,
                     timeout: Some(30),

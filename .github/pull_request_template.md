@@ -26,4 +26,4 @@ commit them. -->
 ## AI use
 
 <!-- If an AI agent wrote or changed any of this, name the model and the harness, for example
-"Claude Opus 5.5 in Claude Code" or "GPT-6 in Codex CLI". Otherwise write "None". -->
+"Claude Opus 5.6 in Claude Code" or "GPT-6 in Codex CLI". Otherwise write "None". -->

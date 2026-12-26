@@ -151,7 +151,7 @@ section per field, in this order:
 - **Related issues**: similar issues and why this is not a duplicate.
 - **Fix applied or workaround**: anything you ran to unblock the person.
 - **Filed by**: the agent and model that wrote the report, for example
-  `Claude Code, Claude Opus 5.5`.
+  `Claude Code, Claude Opus 5.6`.
 
 Use a plain, specific title with no prefix ("Chat list freezes after switching folders with
 Ctrl+Tab"). One problem per issue.

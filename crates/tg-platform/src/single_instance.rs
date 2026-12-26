@@ -1,10 +1,11 @@
-//! Single-instance lock and activation IPC over Windows named mutex + named pipe.
+//! Single-instance lock and activation IPC over Windows named mutex + named pipe
+//! (Linux: lock file + Unix socket, `linux::single_instance`).
 //!
 //! Port of `Telegram/SourceFiles/core/sandbox.cpp` (local socket single-instance protocol
 //! and 7-bit escaping) and `Telegram/SourceFiles/platform/win/specific_win.cpp`
 //! (`SingleInstanceLocalServerName`, `ActivateOtherProcess`, `WaitForProcessExit`).
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,6 +57,13 @@ pub enum AcquireResult {
 pub struct SingleInstanceGuard {
     #[cfg(windows)]
     inner: Option<win_ipc::GuardInner>,
+    /// Held only for its `Drop`.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        dead_code,
+        reason = "the lock and the listener live as long as the guard"
+    )]
+    pub(crate) inner: Option<crate::linux::single_instance::GuardInner>,
 }
 
 impl std::fmt::Debug for SingleInstanceGuard {
@@ -245,7 +253,15 @@ where
     {
         win_ipc::acquire(instance_name, activation_to_send, Arc::new(on_activate))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::single_instance::acquire(
+            instance_name,
+            activation_to_send,
+            Arc::new(on_activate),
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (instance_name, activation_to_send, on_activate);
         Ok(AcquireResult::Primary(SingleInstanceGuard {}))
@@ -300,7 +316,11 @@ pub fn wait_for_process_exit(process_id: u32, timeout: Duration) -> bool {
     {
         win_ipc::wait_for_process_exit(process_id, timeout)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::single_instance::wait_for_process_exit(process_id, timeout)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (process_id, timeout);
         false

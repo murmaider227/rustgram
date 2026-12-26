@@ -902,6 +902,7 @@ fn tl_dialog(
     folder_id: Option<i32>,
 ) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -1082,6 +1083,7 @@ async fn dialogs_pagination_offset_pinned_order_and_end_of_list_conformance() {
                 // plus trailing Dialog::Folder(archive=1) which MUST be skipped
                 // when computing next pagination offset (`apiwrap.cpp:1075-1103`).
                 let resp = tl_enums::messages::Dialogs::Slice(tl_types::messages::DialogsSlice {
+                    topics: None,
                     count: 3,
                     dialogs: vec![
                         tl_dialog(tl_peer_user(101), 50, 48, 50, 2, false, Some(0)),
@@ -1152,6 +1154,7 @@ async fn dialogs_pagination_offset_pinned_order_and_end_of_list_conformance() {
 
                 // Final page returns `messages.dialogs` (end-of-list).
                 let resp = tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                    topics: None,
                     dialogs: vec![tl_dialog(tl_peer_user(102), 30, 30, 30, 0, false, Some(0))],
                     messages: vec![tl_message(
                         30,
@@ -1175,6 +1178,7 @@ async fn dialogs_pagination_offset_pinned_order_and_end_of_list_conformance() {
             // Server sends pinned dialogs in order [201, 202, 203].
             let resp =
                 tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                    topics: None,
                     dialogs: vec![
                         tl_dialog(tl_peer_user(201), 10, 10, 10, 0, true, Some(0)),
                         tl_dialog(tl_peer_user(202), 11, 11, 11, 0, true, Some(0)),
@@ -1317,6 +1321,7 @@ async fn dialogs_archive_folder_inheritance_stale_pins_empty_slice_and_not_modif
                     // Archive dialog intentionally omits `folder_id: None` — must inherit folder 1!
                     let resp =
                         tl_enums::messages::Dialogs::Slice(tl_types::messages::DialogsSlice {
+                            topics: None,
                             count: 1,
                             dialogs: vec![tl_dialog(tl_peer_user(401), 70, 70, 70, 0, false, None)],
                             messages: vec![tl_message(
@@ -1335,6 +1340,7 @@ async fn dialogs_archive_folder_inheritance_stale_pins_empty_slice_and_not_modif
                     // Empty slice terminates pagination cleanly (`apiwrap.cpp:1097-1103`).
                     let resp =
                         tl_enums::messages::Dialogs::Slice(tl_types::messages::DialogsSlice {
+                            topics: None,
                             count: 1,
                             dialogs: vec![],
                             messages: vec![],
@@ -1357,6 +1363,7 @@ async fn dialogs_archive_folder_inheritance_stale_pins_empty_slice_and_not_modif
                 // Pinned archive dialog also omits `folder_id: None` — must land in folder 1.
                 let resp =
                     tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                        topics: None,
                         dialogs: vec![tl_dialog(tl_peer_user(402), 71, 71, 71, 0, true, None)],
                         messages: vec![tl_message(
                             71,
@@ -1374,6 +1381,7 @@ async fn dialogs_archive_folder_inheritance_stale_pins_empty_slice_and_not_modif
             } else {
                 let resp =
                     tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                        topics: None,
                         dialogs: vec![],
                         messages: vec![],
                         chats: vec![],
@@ -1459,6 +1467,7 @@ async fn dialogs_updates_folder_peers_pinned_unread_and_read_history_conformance
                 // Return [502, 501] on refetch.
                 let resp =
                     tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                        topics: None,
                         dialogs: vec![
                             tl_dialog(tl_peer_user(502), 20, 20, 20, 0, true, Some(0)),
                             tl_dialog(tl_peer_user(501), 10, 5, 4, 5, true, Some(0)),
@@ -1492,6 +1501,7 @@ async fn dialogs_updates_folder_peers_pinned_unread_and_read_history_conformance
             } else {
                 let resp =
                     tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                        topics: None,
                         dialogs: vec![tl_dialog(tl_peer_user(503), 30, 30, 30, 0, true, Some(1))],
                         messages: vec![tl_message(
                             30,
@@ -1895,6 +1905,7 @@ async fn dialog_filters_chatlists_exceptions_and_updates_conformance() {
         }
         tl_fns::messages::GetDialogs::CONSTRUCTOR_ID => {
             let resp = tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                topics: None,
                 dialogs: vec![tl_dialog(tl_peer_user(601), 1, 1, 1, 0, false, Some(0))],
                 messages: vec![tl_message(
                     1,
@@ -1912,6 +1923,7 @@ async fn dialog_filters_chatlists_exceptions_and_updates_conformance() {
         tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID => {
             let resp =
                 tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                    topics: None,
                     dialogs: vec![],
                     messages: vec![],
                     chats: vec![],
@@ -1926,6 +1938,7 @@ async fn dialog_filters_chatlists_exceptions_and_updates_conformance() {
             assert_eq!(req.peers.len(), 2);
             let resp =
                 tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                    topics: None,
                     dialogs: vec![
                         tl_dialog(tl_peer_user(602), 2, 2, 2, 0, false, Some(0)),
                         tl_dialog(tl_peer_user(603), 3, 3, 3, 0, false, Some(0)),

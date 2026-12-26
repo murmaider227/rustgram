@@ -62,6 +62,7 @@ impl RpcClient for FakeRpc {
             vec![tl_enums::User::User(self.self_user.clone())].to_bytes()
         } else if ctor == tl_fns::messages::GetDialogs::CONSTRUCTOR_ID {
             tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                topics: None,
                 dialogs: Vec::new(),
                 messages: Vec::new(),
                 chats: Vec::new(),
@@ -70,6 +71,7 @@ impl RpcClient for FakeRpc {
             .to_bytes()
         } else if ctor == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID {
             tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                topics: None,
                 dialogs: Vec::new(),
                 messages: Vec::new(),
                 chats: Vec::new(),

@@ -34,6 +34,11 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/STACK:16777216");
     }
 
+    // The portable build keeps the FFmpeg libraries in lib/ next to the program.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN/lib");
+    }
+
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         win_resources::embed_windows_resources();

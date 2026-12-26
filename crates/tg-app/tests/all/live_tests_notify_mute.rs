@@ -151,6 +151,7 @@ fn notify_settings(mute_until: Option<i32>) -> tl_enums::PeerNotifySettings {
 
 fn tl_dialog(peer: tl_enums::Peer, top_message: i32, mute_until: Option<i32>) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,

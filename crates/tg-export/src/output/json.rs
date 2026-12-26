@@ -1869,6 +1869,11 @@ fn serialize_message(
             push_str(&mut values, "action", "change_creator");
             push_bare(&mut values, "new_creator", wrap_user_name(*new_creator_id));
         }
+        ServiceAction::BotInvite { inviter_id } => {
+            push_from(&mut values, "actor");
+            push_str(&mut values, "action", "bot_invite");
+            push_bare(&mut values, "inviter", wrap_user_name(*inviter_id));
+        }
         ServiceAction::ManagedBotCreated { bot_id } => {
             push_from(&mut values, "actor");
             push_str(&mut values, "action", "managed_bot_created");

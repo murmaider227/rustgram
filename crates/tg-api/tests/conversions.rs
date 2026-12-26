@@ -155,6 +155,7 @@ fn peer_conversions_min_merge_migration_and_access_hash_bookkeeping() {
     apply_tl_user_full(
         &mut session,
         &tl_enums::UserFull::UserFull(tl_types::UserFull {
+            bot_profile_widget: None,
             blocked: true,
             phone_calls_available: true,
             phone_calls_private: false,
@@ -178,6 +179,9 @@ fn peer_conversions_min_merge_migration_and_access_hash_bookkeeping() {
             id: 10,
             about: Some("Test bio".into()),
             settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+                spam: false,
+                bot_inviter_id: None,
+                bot_owner_id: None,
                 report_spam: true,
                 add_contact: false,
                 block_contact: false,
@@ -1009,6 +1013,7 @@ fn dialog_folder_filter_draft_reply_and_typing_conversions() {
 
     let parsed_draft = draft_from_tl(&tl_enums::DraftMessage::DraftMessage(
         tl_types::DraftMessage {
+            ai_style: None,
             no_webpage: false,
             invert_media: false,
             reply_to: input_reply_to_from_reply_info(draft.reply.as_ref().unwrap(), &session),

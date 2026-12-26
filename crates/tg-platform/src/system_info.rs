@@ -329,7 +329,11 @@ pub fn system_version_pretty() -> String {
     {
         win_sys::system_version_pretty()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::system::system_version_pretty()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         std::env::consts::OS.to_string()
     }
@@ -341,7 +345,11 @@ pub fn device_model_pretty() -> String {
     {
         win_sys::device_model_pretty()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::system::device_model_pretty()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         "Desktop".to_string()
     }
@@ -353,7 +361,11 @@ pub fn system_country() -> String {
     {
         win_sys::system_country()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::system::system_country()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         String::new()
     }
@@ -378,7 +390,11 @@ pub fn system_language() -> String {
     {
         win_sys::system_language()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::system::system_language()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         "en".to_string()
     }
@@ -545,7 +561,11 @@ pub fn power_status() -> Option<PowerStatus> {
     {
         win_sys::power_status()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::system::power_status()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
     }
@@ -557,7 +577,11 @@ pub fn show_in_folder(path: &Path) -> Result<()> {
     {
         win_sys::show_in_folder(path)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::system::show_in_folder(path)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = path;
         Err(crate::error::PlatformError::Unsupported)
@@ -577,7 +601,11 @@ pub fn open_url(url: &str) -> Result<()> {
     {
         win_sys::shell_open(&validated)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::system::xdg_open(validated.as_ref())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = validated;
         Err(crate::error::PlatformError::Unsupported)
@@ -597,7 +625,11 @@ pub fn open_file(path: &Path) -> Result<()> {
     {
         win_sys::shell_open(&path.to_string_lossy())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::system::open_file(path)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = path;
         Err(crate::error::PlatformError::Unsupported)

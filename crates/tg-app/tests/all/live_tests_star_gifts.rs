@@ -260,6 +260,11 @@ fn synthetic_unique_tl_gift(
     resell_stars: i64,
 ) -> tl_enums::StarGift {
     tl_enums::StarGift::Unique(tl_types::StarGiftUnique {
+        onchain_sale: false,
+        fixed_sale: false,
+        my_sale: false,
+        offer_min_amount: None,
+        fee_bps: None,
         require_premium: false,
         resale_ton_only: false,
         theme_available: true,
@@ -405,6 +410,7 @@ fn start_harness() -> (
     );
     let make_dialog = |peer: tl_enums::Peer, top_msg: i32| {
         tl_enums::Dialog::Dialog(tl_types::Dialog {
+            spam: false,
             pinned: false,
             unread_mark: false,
             view_forum_as_messages: false,
@@ -440,6 +446,7 @@ fn start_harness() -> (
     fake.enqueue_ok(
         tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+            topics: None,
             dialogs: vec![
                 make_dialog(
                     tl_enums::Peer::Channel(tl_types::PeerChannel {
@@ -467,6 +474,7 @@ fn start_harness() -> (
     fake.enqueue_ok(
         tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),
@@ -515,6 +523,7 @@ fn live_unique_gifts_collections_wear_transfer_and_filters() {
 
     let u1 = synthetic_unique_tl_gift(88_001, 10_002, "AuroraGem-1", 1, 0);
     let regular = tl_enums::StarGift::StarGift(tl_types::StarGift {
+        new: false,
         limited: true,
         sold_out: false,
         birthday: false,
@@ -831,6 +840,7 @@ fn live_resale_auctions_and_crafting_rpcs() {
 
     // 2. Auctions: active auctions, single state, acquired gifts, place bid
     let auction_gift = tl_enums::StarGift::StarGift(tl_types::StarGift {
+        new: false,
         limited: true,
         sold_out: false,
         birthday: false,

@@ -72,6 +72,7 @@ async fn dialogs_pagination_pinned_archive_filters_and_session_apply() {
     // Page 1 (Slice) + pinned dialogs.
     client.enqueue_ok::<tl_fns::messages::GetDialogs>(&tl_enums::messages::Dialogs::Slice(
         tl_types::messages::DialogsSlice {
+            topics: None,
             count: 3,
             dialogs: vec![
                 sample_tl_dialog(user_peer(1), 100),
@@ -87,6 +88,7 @@ async fn dialogs_pagination_pinned_archive_filters_and_session_apply() {
     ));
     client.enqueue_ok::<tl_fns::messages::GetPinnedDialogs>(
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),
@@ -97,6 +99,7 @@ async fn dialogs_pagination_pinned_archive_filters_and_session_apply() {
     // Page 2 (Complete).
     client.enqueue_ok::<tl_fns::messages::GetDialogs>(&tl_enums::messages::Dialogs::Dialogs(
         tl_types::messages::Dialogs {
+            topics: None,
             dialogs: vec![sample_tl_dialog(user_peer(3), 50)],
             messages: vec![sample_tl_message(
                 user_peer(3),
@@ -144,6 +147,7 @@ async fn dialogs_pagination_pinned_archive_filters_and_session_apply() {
     );
     client.enqueue_ok::<tl_fns::messages::GetPeerDialogs>(
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: vec![sample_tl_dialog(user_peer(99), 7)],
             messages: vec![sample_tl_message(
                 user_peer(99),
@@ -850,6 +854,7 @@ async fn updates_handler_session_mutations_pts_gap_channel_diff_stream_and_force
     // 2. getDifference returns Slice (pts 11) then Full (pts 12), with UpdateMessageID(777 -> 101).
     client.enqueue_ok::<tl_fns::updates::GetDifference>(&tl_enums::updates::Difference::Slice(
         tl_types::updates::DifferenceSlice {
+            topics: None,
             new_messages: vec![sample_tl_message(
                 user_peer(1),
                 Some(user_peer(1)),
@@ -874,6 +879,7 @@ async fn updates_handler_session_mutations_pts_gap_channel_diff_stream_and_force
     ));
     client.enqueue_ok::<tl_fns::updates::GetDifference>(
         &tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+            topics: None,
             new_messages: vec![sample_tl_message(
                 user_peer(1),
                 Some(user_peer(1)),
@@ -896,6 +902,7 @@ async fn updates_handler_session_mutations_pts_gap_channel_diff_stream_and_force
     client.enqueue_ok::<tl_fns::updates::GetChannelDifference>(
         &tl_enums::updates::ChannelDifference::ChannelDifference(
             tl_types::updates::ChannelDifference {
+                topics: None,
                 r#final: false,
                 pts: 20,
                 timeout: Some(15),
@@ -917,6 +924,7 @@ async fn updates_handler_session_mutations_pts_gap_channel_diff_stream_and_force
     client.enqueue_ok::<tl_fns::updates::GetChannelDifference>(
         &tl_enums::updates::ChannelDifference::TooLong(
             tl_types::updates::ChannelDifferenceTooLong {
+                topics: None,
                 r#final: true,
                 timeout: Some(30),
                 dialog: sample_tl_dialog(channel_peer(88), 25),
@@ -1129,6 +1137,8 @@ async fn updates_handler_session_mutations_pts_gap_channel_diff_stream_and_force
             &mut session,
             tl_enums::Updates::UpdateShort(tl_types::UpdateShort {
                 update: tl_enums::Update::ChannelTooLong(tl_types::UpdateChannelTooLong {
+                    last_msg_id: None,
+                    last_msg_date: None,
                     channel_id: 88,
                     pts: Some(25),
                 }),

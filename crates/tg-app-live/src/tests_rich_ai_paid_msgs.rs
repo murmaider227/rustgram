@@ -296,6 +296,7 @@ fn make_wp60_harness() -> Wp60Harness {
     );
 
     let dialog = tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -353,6 +354,7 @@ fn make_wp60_harness() -> Wp60Harness {
     fake.enqueue_ok(
         tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+            topics: None,
             dialogs: vec![dialog],
             messages: vec![top_msg],
             chats: Vec::new(),
@@ -362,6 +364,7 @@ fn make_wp60_harness() -> Wp60Harness {
     fake.enqueue_ok(
         tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),

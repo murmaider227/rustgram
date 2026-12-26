@@ -601,7 +601,8 @@ pub trait CallsBackend {
     /// Returns active group calls available to join from the Recent Calls box.
     fn active_chat_group_calls(&self) -> &[CallPeerInfo];
 
-    /// Returns selectable `join_as` identity candidates for a group/channel.
+    /// Returns selectable `join_as` identity candidates for a group/channel; empty when they could
+    /// not be loaded, and then nobody may join.
     fn join_as_candidates(&self, group_peer_id: PeerId) -> Vec<JoinAsCandidate>;
 
     /// Drains queued sound events emitted since the last frame.

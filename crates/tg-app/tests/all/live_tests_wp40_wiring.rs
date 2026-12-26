@@ -549,6 +549,7 @@ fn wp40_wiring_bot_earn_affiliate_opens_affiliate_screen_for_bot() {
 fn user_full(uid: i64, profile_photo: Option<tl_enums::Photo>) -> tl_enums::users::UserFull {
     tl_enums::users::UserFull::UserFull(tl_types::users::UserFull {
         full_user: tl_enums::UserFull::UserFull(tl_types::UserFull {
+            bot_profile_widget: None,
             blocked: false,
             phone_calls_available: false,
             phone_calls_private: false,
@@ -572,6 +573,9 @@ fn user_full(uid: i64, profile_photo: Option<tl_enums::Photo>) -> tl_enums::user
             id: uid,
             about: None,
             settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+                spam: false,
+                bot_inviter_id: None,
+                bot_owner_id: None,
                 report_spam: false,
                 add_contact: false,
                 block_contact: false,

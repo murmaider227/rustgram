@@ -73,7 +73,7 @@ pub fn ffmpeg_versions() -> FfmpegVersions {
 }
 
 /// Build identifier of the linked FFmpeg (`av_version_info()`), e.g.
-/// `N-129333-g7fdb4c2341-20261127` for a BtbN master build. It names the exact FFmpeg commit,
+/// `N-129410-g7deb6639f9-20261130` for a BtbN master build. It names the exact FFmpeg commit,
 /// so release checks can tell whether the shipped libraries contain a given upstream fix.
 #[must_use]
 pub fn ffmpeg_build_id() -> String {
