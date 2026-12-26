@@ -101,38 +101,6 @@ pub fn app_version_from(release: Option<&str>, crate_version: &str) -> Version {
         .unwrap_or_else(|| Version::new(0, 1, 0))
 }
 
-#[cfg(test)]
-mod app_version_tests {
-    use super::*;
-
-    #[test]
-    fn release_builds_use_the_release_version() {
-        let v = app_version_from(Some("0.1.0-alpha.3"), "0.1.0");
-        assert_eq!(v, Version::parse("0.1.0-alpha.3").expect("version"));
-        assert!(v.is_prerelease());
-        assert_eq!(
-            app_version_from(Some("v0.2.0"), "0.1.0"),
-            Version::parse("0.2.0").expect("version")
-        );
-    }
-
-    #[test]
-    fn dev_builds_fall_back_to_the_crate_version() {
-        assert_eq!(
-            app_version_from(None, "0.1.0"),
-            Version::parse("0.1.0").expect("version")
-        );
-        assert_eq!(
-            app_version_from(Some("  "), "0.1.0"),
-            Version::parse("0.1.0").expect("version")
-        );
-        assert_eq!(
-            app_version_from(Some("not a version"), "0.1.0"),
-            Version::parse("0.1.0").expect("version")
-        );
-    }
-}
-
 /// High-level update state readable by the Main Menu and Settings > Advanced.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateState {
@@ -314,5 +282,37 @@ impl IncomingActivation {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.urls.is_empty() && self.send_paths.is_empty() && !self.show && !self.quit
+    }
+}
+
+#[cfg(test)]
+mod app_version_tests {
+    use super::*;
+
+    #[test]
+    fn release_builds_use_the_release_version() {
+        let v = app_version_from(Some("0.1.0-alpha.3"), "0.1.0");
+        assert_eq!(v, Version::parse("0.1.0-alpha.3").expect("version"));
+        assert!(v.is_prerelease());
+        assert_eq!(
+            app_version_from(Some("v0.2.0"), "0.1.0"),
+            Version::parse("0.2.0").expect("version")
+        );
+    }
+
+    #[test]
+    fn dev_builds_fall_back_to_the_crate_version() {
+        assert_eq!(
+            app_version_from(None, "0.1.0"),
+            Version::parse("0.1.0").expect("version")
+        );
+        assert_eq!(
+            app_version_from(Some("  "), "0.1.0"),
+            Version::parse("0.1.0").expect("version")
+        );
+        assert_eq!(
+            app_version_from(Some("not a version"), "0.1.0"),
+            Version::parse("0.1.0").expect("version")
+        );
     }
 }

@@ -130,15 +130,13 @@ impl<C: RpcClient + Clone + 'static> TelegramBroadcastChunkLoader<C> {
     }
 
     fn current_call(&self) -> tl_enums::InputGroupCall {
-        self.call.lock().map_or_else(
-            |_| {
-                tl_enums::InputGroupCall::InputGroupCall(tl_types::InputGroupCall {
-                    id: 0,
-                    access_hash: 0,
-                })
-            },
-            |g| g.clone(),
-        )
+        match self.call.lock() {
+            Ok(call) => call.clone(),
+            Err(_) => tl_enums::InputGroupCall::InputGroupCall(tl_types::InputGroupCall {
+                id: 0,
+                access_hash: 0,
+            }),
+        }
     }
 }
 

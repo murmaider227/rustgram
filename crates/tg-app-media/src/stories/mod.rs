@@ -1587,6 +1587,8 @@ mod tests {
                     use winit::platform::windows::EventLoopBuilderExtWindows as _;
                     builder.with_any_thread(true);
                 }
+                #[cfg(not(target_os = "windows"))]
+                let _ = builder;
             })),
             ..Default::default()
         };

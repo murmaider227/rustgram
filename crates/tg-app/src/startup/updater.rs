@@ -557,7 +557,8 @@ impl UpdateController {
         prefs: &StartupPrefs,
     ) -> Self {
         let current_version = current_app_version();
-        let disabled_by_cli = parsed_args.no_update;
+        // Update packages hold Windows programs only; on Linux the package manager updates the app.
+        let disabled_by_cli = parsed_args.no_update || cfg!(not(windows));
         let auto_update = prefs.auto_update;
         let allow_beta = effective_allow_beta(prefs.install_beta, &current_version);
         let last_check_unix = prefs.last_update_check_unix;

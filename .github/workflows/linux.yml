@@ -95,7 +95,17 @@ jobs:
         run: cargo build --release -p tg-app
 
       - name: Package
-        run: bash packaging/linux/package.sh target/release dist
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          bash packaging/linux/package.sh target/release dist
+          bash packaging/linux/deb.sh dist/rustgram-linux-x64.tar.gz "0.2.0-dev.$RUN_NUMBER" dist
+
+      - name: Install the package and run it
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          env -u LD_LIBRARY_PATH -u FFMPEG_DIR rustgram --smoke-test -workdir "$PWD/smoke-deb"
+          cat smoke-deb/smoke_test_report.txt
 
       # Without the FFmpeg folder of the build: a user's system does not have it.
       - name: Smoke test the packaged app
@@ -108,6 +118,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustgram-linux-x64
-          path: dist/rustgram-linux-x64.tar.gz
+          path: |
+            dist/rustgram-linux-x64.tar.gz
+            dist/*.deb
           if-no-files-found: error
           retention-days: 14

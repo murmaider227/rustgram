@@ -1,5 +1,6 @@
 //! Headless `wgpu` image snapshot tests for Main Window in Day and Night modes.
 
+use egui_kittest::{OsThreshold, SnapshotOptions};
 use std::sync::Mutex;
 
 use egui::Vec2;
@@ -46,6 +47,11 @@ fn build_deterministic_snapshot_harness() -> egui_kittest::Harness<'static, AppT
     harness
 }
 
+/// The software renderer on Linux rounds a few edge pixels of round pictures differently.
+fn main_window_options() -> SnapshotOptions {
+    SnapshotOptions::new().threshold(OsThreshold::new(0.6).linux(1.0))
+}
+
 #[test]
 fn snapshot_main_window_day() {
     let _guard = WGPU_TEST_LOCK
@@ -59,7 +65,7 @@ fn snapshot_main_window_day() {
         "Day theme background must be bright"
     );
 
-    harness.snapshot("main_window_day");
+    harness.snapshot_options("main_window_day", &main_window_options());
 }
 
 #[test]
@@ -81,7 +87,7 @@ fn snapshot_main_window_night() {
     );
     settle_layout(&mut harness);
 
-    harness.snapshot("main_window_night");
+    harness.snapshot_options("main_window_night", &main_window_options());
 }
 
 #[test]
