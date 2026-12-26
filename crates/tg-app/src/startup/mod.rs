@@ -322,6 +322,8 @@ pub fn run_from_cli() -> anyhow::Result<()> {
         is_live_mode_env_enabled(),
         tg_session::api_credentials_available(),
     );
+    quit_when_the_session_ends(&crash_manager, &activation_queue);
+
     let native_window_frame = std::env::var("RUSTGRAM_NATIVE_FRAME")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -423,6 +425,30 @@ fn refuse_without_single_instance(
 #[cfg(test)]
 #[path = "sec3_single_instance_tests.rs"]
 mod sec3_single_instance_tests;
+
+/// How long the end of the session waits for the app to quit by itself. Windows kills it after 5 s.
+const SESSION_END_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Logging out and shutting down quit the app like Quit in its menu, so settings are saved and the
+/// next start does not report a crash.
+fn quit_when_the_session_ends(crash_manager: &Arc<CrashReportManager>, queue: &ActivationQueue) {
+    let crash_manager = Arc::clone(crash_manager);
+    let queue = queue.clone();
+    let watching = tg_platform::session_end::watch(move || {
+        // First, because the system may not leave enough time for the rest.
+        crash_manager.finish_if_started();
+        queue.push(IncomingActivation {
+            quit: true,
+            ..IncomingActivation::default()
+        });
+        std::thread::sleep(SESSION_END_GRACE);
+        // A stuck window must not hold up the shutdown.
+        std::process::exit(0);
+    });
+    if let Err(err) = watching {
+        tracing::warn!(%err, "cannot watch for the end of the session");
+    }
+}
 
 #[cfg(test)]
 mod tests {

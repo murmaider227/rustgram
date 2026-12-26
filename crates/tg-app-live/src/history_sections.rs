@@ -2992,11 +2992,10 @@ impl LiveSession {
     // 8. Rich per-thread drafts (`messages.saveDraft` preserving entities & quotes)
     // -------------------------------------------------------------------------
 
-    /// Saves or clears a per-thread compose draft preserving `tg-text` UTF-16 entities,
-    /// reply target, quoted text/entities, `no_webpage`, and forum/replies `top_msg_id`.
-    pub fn save_rich_draft_live(&mut self, thread: ThreadKey, draft: Option<RichThreadDraft>) {
+    /// The peer, topic and sublist whose draft slot `thread` writes to.
+    fn draft_target(&self, thread: ThreadKey) -> (PeerId, Option<MsgId>, Option<PeerId>) {
         let state = sections_state_for(self);
-        let (target_peer, top_msg_id, saved_peer_id) = match thread {
+        match thread {
             ThreadKey::Main(p) => (p, None, None),
             ThreadKey::Topic {
                 peer_id,
@@ -3019,9 +3018,21 @@ impl LiveSession {
                 peer_id,
                 sublist_peer_id,
             } => (peer_id, None, Some(sublist_peer_id)),
-        };
+        }
+    }
 
-        let effective = draft.filter(|d| !d.text.text.is_empty() || d.reply_to.is_some());
+    /// Saves or clears a per-thread compose draft preserving `tg-text` UTF-16 entities,
+    /// reply target, quoted text/entities, `no_webpage`, and forum/replies `top_msg_id`.
+    pub fn save_rich_draft_live(&mut self, thread: ThreadKey, draft: Option<RichThreadDraft>) {
+        let (target_peer, top_msg_id, sublist_peer) = self.draft_target(thread);
+        let effective = draft
+            .filter(|d| !d.text.text.is_empty() || d.reply_to.is_some() || d.suggest.is_some());
+        let saved = self.store_draft(thread, effective.as_ref());
+        let sublist = sublist_peer.and_then(|p| input_peer(self, p)).map(|peer| {
+            tl_enums::InputReplyTo::MonoForum(tl_types::InputReplyToMonoForum {
+                monoforum_peer_id: peer,
+            })
+        });
 
         if let Some(tl_peer) = input_peer(self, target_peer) {
             let (message, tl_entities, no_webpage, reply_to) =
@@ -3041,7 +3052,7 @@ impl LiveSession {
                                 d.reply_quote.as_ref(),
                                 session,
                             )),
-                            (None, None) => None,
+                            (None, None) => sublist.clone(),
                         };
                         (
                             d.text.text.clone(),
@@ -3052,7 +3063,8 @@ impl LiveSession {
                     }
                     None => {
                         let reply = top_msg_id
-                            .map(|top| make_reply_to_message(top.0, Some(top.0), None, session));
+                            .map(|top| make_reply_to_message(top.0, Some(top.0), None, session))
+                            .or_else(|| sublist.clone());
                         (String::new(), None, false, reply)
                     }
                 });
@@ -3066,14 +3078,72 @@ impl LiveSession {
                 entities: tl_entities,
                 media: None,
                 effect: None,
-                suggested_post: None,
+                suggested_post: effective
+                    .as_ref()
+                    .and_then(|d| d.suggest.as_ref())
+                    .map(crate::layer233_extras::suggest_options_to_tl),
                 rich_message: None,
             };
             // Sent from the session's ordered queue (`ApiWrap::saveDraftToCloudDelayed`): the
             // chat switch that saves the draft does not wait for it, and drafts keep their order.
-            self.queue_background_rpc(req, move |err| {
-                debug!(peer = target_peer.0, error = %err, "messages.saveDraft (rich) failed");
-            });
+            self.queue_background_rpc_then(
+                req,
+                move |taken| {
+                    if taken {
+                        saved.in_cloud();
+                    }
+                },
+                move |err| {
+                    debug!(peer = target_peer.0, error = %err, "messages.saveDraft (rich) failed");
+                },
+            );
+        }
+        self.bridge_state().notify_ui();
+    }
+
+    /// The text of `thread` went out: its draft goes here and on disk. The request that sent it
+    /// carries `clear_draft`, which removes the server's copy.
+    pub(crate) fn forget_sent_draft_live(&mut self, thread: ThreadKey) {
+        drop(self.store_draft(thread, None));
+        self.bridge_state().notify_ui();
+    }
+
+    /// Puts the draft of `thread` into the session, the caches and the drafts file.
+    fn store_draft(
+        &self,
+        thread: ThreadKey,
+        draft: Option<&RichThreadDraft>,
+    ) -> crate::local_drafts::SavedDraft {
+        let state = sections_state_for(self);
+        let (target_peer, top_msg_id, saved_peer_id) = self.draft_target(thread);
+        if let Ok(mut guard) = state.lock() {
+            match draft {
+                Some(d) => {
+                    if let ThreadKey::Topic {
+                        peer_id,
+                        topic_root_id,
+                    } = thread
+                        && let Some(list) = guard.forum_topics.get_mut(&peer_id)
+                        && let Some(topic) = list.iter_mut().find(|t| t.root_id == topic_root_id)
+                    {
+                        topic.draft_preview =
+                            (!d.text.text.trim().is_empty()).then(|| d.text.text.clone());
+                    }
+                    guard.rich_thread_drafts.insert(thread, d.clone());
+                }
+                None => {
+                    guard.rich_thread_drafts.remove(&thread);
+                    if let ThreadKey::Topic {
+                        peer_id,
+                        topic_root_id,
+                    } = thread
+                        && let Some(list) = guard.forum_topics.get_mut(&peer_id)
+                        && let Some(topic) = list.iter_mut().find(|t| t.root_id == topic_root_id)
+                    {
+                        topic.draft_preview = None;
+                    }
+                }
+            }
         }
 
         let data_peer = to_data_peer(target_peer);
@@ -3083,7 +3153,13 @@ impl LiveSession {
         let cloud_key = DraftKey::cloud(key_top, key_saved);
         let now = now_unix_i32();
 
-        write_session(self, |session| match &effective {
+        let local_drafts = self.local_drafts.clone();
+        if local_key == DraftKey::NONE {
+            // Direct messages of a channel or group: there is no key for them, so they would all
+            // share one draft. The cache above keeps them apart.
+            return local_drafts.untracked();
+        }
+        write_session(self, |session| match draft {
             Some(d) => {
                 let data_text = ui_text_to_data_text(&d.text);
                 let quote_data = d.reply_quote.as_ref().map(|q| {
@@ -3114,46 +3190,22 @@ impl LiveSession {
                     cursor_position: 0,
                     cursor_anchor: 0,
                     effect_id: None,
+                    suggest: d
+                        .suggest
+                        .as_ref()
+                        .map(crate::convert::draft_suggest_from_ui),
                 };
+                let saved = local_drafts.set(session, data_peer, local_key, Some(&data_draft));
                 session.set_draft(data_peer, local_key, data_draft.clone());
                 session.set_draft(data_peer, cloud_key, data_draft);
+                saved
             }
             None => {
                 let _ = session.clear_draft(data_peer, local_key);
                 let _ = session.clear_draft(data_peer, cloud_key);
+                local_drafts.set(session, data_peer, local_key, None)
             }
-        });
-
-        if let Ok(mut guard) = state.lock() {
-            match effective {
-                Some(d) => {
-                    if let ThreadKey::Topic {
-                        peer_id,
-                        topic_root_id,
-                    } = thread
-                        && let Some(list) = guard.forum_topics.get_mut(&peer_id)
-                        && let Some(topic) = list.iter_mut().find(|t| t.root_id == topic_root_id)
-                    {
-                        topic.draft_preview =
-                            (!d.text.text.trim().is_empty()).then(|| d.text.text.clone());
-                    }
-                    guard.rich_thread_drafts.insert(thread, d);
-                }
-                None => {
-                    guard.rich_thread_drafts.remove(&thread);
-                    if let ThreadKey::Topic {
-                        peer_id,
-                        topic_root_id,
-                    } = thread
-                        && let Some(list) = guard.forum_topics.get_mut(&peer_id)
-                        && let Some(topic) = list.iter_mut().find(|t| t.root_id == topic_root_id)
-                    {
-                        topic.draft_preview = None;
-                    }
-                }
-            }
-        }
-        self.bridge_state().notify_ui();
+        })
     }
 
     /// Loads a saved per-thread compose draft preserving `tg-text` UTF-16 entities.
@@ -3202,6 +3254,9 @@ impl LiveSession {
             ),
         };
 
+        if DraftKey::local(key_top, key_saved) == DraftKey::NONE {
+            return saved_here;
+        }
         read_session(self, |session| {
             let h = session.history(data_peer)?;
             // Both drafts get one date when this device saves them, so a newer cloud draft was
@@ -3216,6 +3271,7 @@ impl LiveSession {
             if d.is_empty() {
                 return None;
             }
+            let suggest = d.suggest.as_ref().map(crate::convert::draft_suggest_to_ui);
             let reply_to = d
                 .reply
                 .as_ref()
@@ -3225,6 +3281,7 @@ impl LiveSession {
             if let Some(saved) = saved_here
                 && saved.text.text == text.text
                 && saved.reply_to == reply_to
+                && saved.suggest == suggest
             {
                 return Some(saved);
             }
@@ -3242,6 +3299,7 @@ impl LiveSession {
                 reply_to,
                 reply_quote,
                 no_webpage: d.webpage.removed,
+                suggest,
             })
         })
     }
@@ -3905,7 +3963,7 @@ fn apply_draft_update_to_section_caches(
                 }
                 _ => (None, None),
             };
-            if ui_text.text.is_empty() && reply_to.is_none() {
+            if ui_text.text.is_empty() && reply_to.is_none() && dm.suggested_post.is_none() {
                 None
             } else {
                 Some(RichThreadDraft {
@@ -3913,6 +3971,10 @@ fn apply_draft_update_to_section_caches(
                     reply_to,
                     reply_quote,
                     no_webpage: dm.no_webpage,
+                    suggest: dm
+                        .suggested_post
+                        .as_ref()
+                        .map(crate::layer233_extras::suggest_options_from_tl),
                 })
             }
         }

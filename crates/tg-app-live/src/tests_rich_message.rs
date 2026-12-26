@@ -431,7 +431,10 @@ fn live_send_and_edit_rich_message_request_shape_with_fake_rpc() {
     let decoded_send =
         tl_fns::messages::SendMessage::from_bytes(&send_req_bytes).expect("decode SendMessage");
     assert!(decoded_send.silent);
-    assert!(decoded_send.clear_draft);
+    assert!(
+        !decoded_send.clear_draft,
+        "text typed in the field is still a draft"
+    );
     assert_eq!(decoded_send.message, "");
     assert!(decoded_send.reply_to.is_some());
     let Some(tl_enums::InputRichMessage::InputRichMessage(sent_irm)) = decoded_send.rich_message

@@ -318,6 +318,30 @@ pub enum SendTarget {
     Channel,
 }
 
+/// Sending an Article (`ApiWrap::sendRichMessage`, `recoverRichFailure`, `apiwrap.cpp:4701-4732`):
+/// a failure without an error type shows `lng_edit_error`, any other goes through [`send_message`].
+#[must_use]
+pub fn send_rich_message(raw: &str, target: SendTarget) -> UserFacingError {
+    if ApiFailure::parse("messages.sendMessage", raw)
+        .error_type()
+        .is_none()
+    {
+        return toast(tr::lng_edit_error());
+    }
+    send_message(raw, target)
+}
+
+/// Saving an edited Article (`iv/editor/iv_editor_session.cpp:1194-1206`): the error type, or
+/// `lng_edit_error` without one; an unchanged Article shows nothing.
+#[must_use]
+pub fn edit_rich_message(raw: &str) -> UserFacingError {
+    match ApiFailure::parse("messages.editMessage", raw).error_type() {
+        Some("MESSAGE_NOT_MODIFIED") => UserFacingError::Silent,
+        Some(name) => toast(name.to_owned()),
+        None => toast(tr::lng_edit_error()),
+    }
+}
+
 /// `ApiWrap::sendMessageFail` (`apiwrap.cpp:561-663`) for a message, sticker or GIF send.
 /// The flood texts link "Learn more" to @SpamBot, `PREMIUM_ACCOUNT_REQUIRED` opens the Premium
 /// screen. `BALANCE_TOO_LOW` opens the TON top-up box only for a dice stake, which Rustgram

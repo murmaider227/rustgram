@@ -1031,6 +1031,8 @@ impl SettingsWidget {
 }
 
 #[cfg(test)]
+mod tests_proxy_note;
+#[cfg(test)]
 mod tests_w8_loading;
 #[cfg(test)]
 mod tests_w8_scale;

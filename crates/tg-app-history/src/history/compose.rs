@@ -604,6 +604,7 @@ impl ComposeControls {
             reply_to,
             reply_quote,
             no_webpage: self.link_preview.is_disabled(),
+            suggest: None,
         }));
     }
 
@@ -727,8 +728,8 @@ impl ComposeControls {
             ComposeMode::Edit { .. } => {
                 return self.before_edit.as_ref().and_then(|b| b.draft.clone());
             }
-            ComposeMode::Forward { .. } => return None,
-            ComposeMode::Normal | ComposeMode::Reply { .. } => {}
+            // The forward itself is kept apart; the comment typed under it is a draft.
+            ComposeMode::Forward { .. } | ComposeMode::Normal | ComposeMode::Reply { .. } => {}
         }
         let (reply_to, reply_quote) = self.reply_target();
         let active_text = self.field_text();
@@ -740,6 +741,7 @@ impl ComposeControls {
                 reply_to,
                 reply_quote,
                 no_webpage: self.link_preview.is_disabled(),
+                suggest: None,
             })
         }
     }
@@ -773,6 +775,7 @@ impl ComposeControls {
             round_video_path: None,
             video_cover_jpeg: None,
             voice_ogg: None,
+            clear_draft: true,
         }
     }
 
@@ -1808,7 +1811,15 @@ impl ComposeControls {
             DraftSaveDue::Local | DraftSaveDue::Cloud => {
                 events.push(ComposeEvent::SaveRichDraft(self.current_rich_draft()));
             }
-            DraftSaveDue::None => {}
+            DraftSaveDue::None => {
+                // The window may get no other frame, for example behind another application.
+                if self.draft_scheduler.is_dirty() {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(
+                            SAVE_DRAFT_TIMEOUT_MS,
+                        ));
+                }
+            }
         }
 
         events

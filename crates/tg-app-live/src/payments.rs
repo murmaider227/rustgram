@@ -97,8 +97,12 @@ pub struct ReqwestPaymentHttpClient {
 impl ReqwestPaymentHttpClient {
     /// Creates a new blocking `reqwest`-backed payment HTTP client with bounded timeout.
     pub fn new(timeout: Duration) -> Result<Self, String> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(timeout)
+        let mut builder = reqwest::blocking::Client::builder().timeout(timeout);
+        if let Some(url) = tg_transport::http_proxy::current() {
+            let proxy = reqwest::Proxy::all(url).map_err(|e| format!("bad proxy address: {e}"))?;
+            builder = builder.proxy(proxy);
+        }
+        let client = builder
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
         Ok(Self { client })

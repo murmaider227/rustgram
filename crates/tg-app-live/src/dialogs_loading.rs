@@ -204,13 +204,15 @@ async fn run_loading(
             }
             Step::Page(folder_id) => {
                 match with_rpc_timeout(PAGE_TIMEOUT, runtime.load_dialogs_page(folder_id)).await {
-                    Ok(Some(page)) => {
-                        if page.dialogs.is_empty() && !page.folder_done {
+                    Ok(page) => {
+                        if page.is_none_or(|p| p.dialogs.is_empty() && !p.folder_done) {
                             mark_exhausted(cache, folder_id);
+                        }
+                        if folder_id == MAIN_FOLDER_ID {
+                            main_list_arrived(cache, bridge);
                         }
                         bridge.notify_ui();
                     }
-                    Ok(None) => mark_exhausted(cache, folder_id),
                     Err(err) => {
                         // The loader retries by itself after a pause (TGB-2919); before, only
                         // the next chat-list read from the UI did, so the window polled it.
@@ -224,6 +226,17 @@ async fn run_loading(
                 }
             }
         }
+    }
+}
+
+/// Ends the main list's "Loading..." state when the first request failed and a later one answered.
+fn main_list_arrived(cache: &Mutex<LiveSessionCache>, bridge: &LiveBridgeState) {
+    let was_pending = cache
+        .lock()
+        .is_ok_and(|mut c| std::mem::take(&mut c.main_dialogs_pending));
+    if was_pending {
+        // An account without chats changes nothing else the list could notice.
+        bridge.mark_views_changed();
     }
 }
 

@@ -8,7 +8,7 @@ license.workspace = true
 anyhow = "1.0.104"
 eframe = { workspace = true }
 egui = { workspace = true }
-reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls", "socks"] }
 resvg = "0.45.1"
 serde_json = "1.0.154"
 tg-api = { path = "../tg-api" }
@@ -28,6 +28,7 @@ tg-session = { path = "../tg-session" }
 tg-storage = { path = "../tg-storage" }
 tg-stories = { path = "../tg-stories" }
 tg-tl = { path = "../tg-tl" }
+tg-transport = { path = "../tg-transport" }
 tg-ui = { path = "../tg-ui" }
 tg-updater = { path = "../tg-updater" }
 tg-video = { path = "../tg-video" }
@@ -71,7 +72,6 @@ tg-stats = { path = "../tg-stats" }
 tg-text = { path = "../tg-text" }
 tg-tgw = { path = "../tg-tgw" }
 tg-theme = { path = "../tg-theme" }
-tg-transport = { path = "../tg-transport" }
 tg-voip = { path = "../tg-voip" }
 tg-wallet = { path = "../tg-wallet" }
 tg-webview = { path = "../tg-webview" }

@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tg_api::{DcId, InvocationError, RpcClient, RpcError};
 use tg_data::{
@@ -410,6 +410,17 @@ fn make_wp60_harness() -> Wp60Harness {
         }
     });
 
+    // Startup does not wait for the pinned dialogs: without this their request could land among
+    // the ones a test looks at.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !fake
+        .captured()
+        .iter()
+        .any(|rpc| rpc.ctor == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID)
+    {
+        assert!(Instant::now() < deadline, "no pinned dialogs request");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     fake.clear_captured();
     let live = LiveSession::new(Arc::clone(&runtime), 60);
     Wp60Harness {

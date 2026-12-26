@@ -2,6 +2,7 @@
 //! chats than one `messages.getDialogs` page (the server caps pages at 100 like Telegram).
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use tg_tl::{
     Deserializable, Identifiable, RemoteCall, Serializable, enums as tl_enums, functions as tl_fns,
     types as tl_types,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::convert::to_data_peer;
 use crate::session::LiveSession;
@@ -450,6 +451,10 @@ struct FakeServer {
     updates_tx: broadcast::Sender<tl_enums::Updates>,
     /// The main-list `messages.getDialogs` call (1-based) that fails once.
     fail_main_page: Arc<Mutex<Option<usize>>>,
+    /// Every main-list page fails while this is set.
+    main_list_down: Arc<AtomicBool>,
+    /// `messages.getPinnedDialogs` gets no answer until this says `false`.
+    pinned_held: Arc<watch::Sender<bool>>,
 }
 
 impl FakeServer {
@@ -460,6 +465,8 @@ impl FakeServer {
             peer_dialog_requests: Arc::new(Mutex::new(Vec::new())),
             updates_tx,
             fail_main_page: Arc::new(Mutex::new(None)),
+            main_list_down: Arc::new(AtomicBool::new(false)),
+            pinned_held: Arc::new(watch::Sender::new(false)),
         }
     }
 
@@ -495,6 +502,9 @@ impl FakeServer {
                 .expect("calls")
                 .push((ctor, req.folder_id));
             if req.folder_id != Some(1) {
+                if self.main_list_down.load(Ordering::SeqCst) {
+                    return Err(InvocationError::Transport("server is down".to_owned()));
+                }
                 let mut fail = self.fail_main_page.lock().expect("fail");
                 if *fail == Some(self.get_dialogs_calls(0)) {
                     *fail = None;
@@ -571,6 +581,10 @@ impl RpcClient for FakeServer {
     ) -> Result<R::Return, Self::Error> {
         let bytes = req.to_bytes();
         let ctor = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if ctor == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID {
+            let mut held = self.pinned_held.subscribe();
+            let _ = held.wait_for(|held| !held).await;
+        }
         let raw = self.answer(ctor, &bytes)?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
     }
@@ -587,12 +601,15 @@ impl RpcClient for FakeServer {
 }
 
 fn start() -> (tokio::runtime::Runtime, FakeServer, LiveSession) {
+    start_with(FakeServer::new())
+}
+
+fn start_with(server: FakeServer) -> (tokio::runtime::Runtime, FakeServer, LiveSession) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let server = FakeServer::new();
     let runtime = SessionRuntime::start_on(
         DataUserId(100),
         crate::ErasedRpcClient::new(server.clone()),
@@ -768,6 +785,59 @@ fn a_fully_loaded_list_is_not_requested_again() {
 
 /// TGB-2919: a page that failed is requested again by the loader itself; nothing reads the
 /// chat list after the start (the window no longer polls it for this).
+/// Seen on the test servers, which answered every `messages.getDialogs` with 500: the window said
+/// that there were no chats.
+#[test]
+fn the_list_says_loading_until_the_server_answers() {
+    let server = FakeServer::new();
+    server.main_list_down.store(true, Ordering::SeqCst);
+    let (_rt, server, live) = start_with(server);
+    live.start_chats_list_request(|| {});
+    // The startup sync, the first request and the loader have all failed by then.
+    wait_until("several failed requests", || {
+        server.get_dialogs_calls(0) >= 5
+    });
+    assert!(!live.chats_list_loaded());
+
+    server.main_list_down.store(false, Ordering::SeqCst);
+    wait_until("the list to load", || live.chats_list_loaded());
+    assert!(
+        !list_peers(&live, DialogListQuery::Filter(FilterId::ALL))
+            .0
+            .is_empty()
+    );
+}
+
+/// Seen on the test servers: `messages.getPinnedDialogs` of one account failed on every try, and
+/// nothing else of the session started.
+#[test]
+fn the_rest_of_the_list_does_not_wait_for_the_pinned_chats() {
+    let server = FakeServer::new();
+    server.pinned_held.send_replace(true);
+    let (rt, server, live) = start_with(server);
+    live.start_chats_list_request(|| {});
+
+    wait_until("the chats that are not pinned", || {
+        live.chats_list_loaded()
+            && list_peers(&live, DialogListQuery::Filter(FilterId::ALL))
+                .0
+                .len()
+                == MAIN_CHATS
+    });
+    // The startup is over: the session handles updates and commands. (It reports an error, because
+    // this server refuses `updates.getState`.)
+    let startup = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), live.runtime().wait_ready()).await
+    });
+    assert!(startup.is_ok(), "the startup ended");
+    assert!(!live.read_session(|s| s.main_list().loaded()));
+
+    server.pinned_held.send_replace(false);
+    wait_until("the whole list", || {
+        live.read_session(|s| s.main_list().loaded())
+    });
+}
+
 #[test]
 fn a_failed_page_is_retried_without_any_chat_list_read() {
     let (_rt, server, live) = start();

@@ -27,9 +27,14 @@ use tg_data::{
 use tg_tl::enums as tl_enums;
 use tokio::sync::oneshot;
 
+use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::backend::{HistoryLiveUpdate, HistoryMedia, HistoryMessage};
+use tg_app_core::history::sections_model::{ReplyQuote, ThreadKey};
 
-use crate::convert::{from_data_msg, message_to_history_message, now_unix_i32, to_data_msg};
+use crate::convert::{
+    data_text_to_ui_text, from_data_msg, from_data_peer, message_to_history_message, now_unix_i32,
+    to_data_msg,
+};
 
 /// First client index of the local ids the UI allocates. The runtime's own sender counts from
 /// 0; both stay below `MsgId::LOCAL_COUNT`, so every local id has a UI id.
@@ -162,6 +167,14 @@ impl OptimisticSends {
             .insert(local, media);
     }
 
+    /// Whether `local` is a media message (its caption is not a text to give back).
+    fn is_local_media(&self, local: DataFullMsgId) -> bool {
+        self.local_media
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&local)
+    }
+
     /// Forgets the media of `local` (its local message is gone).
     pub(crate) fn take_local_media(&self, local: DataFullMsgId) -> Option<HistoryMedia> {
         self.local_media
@@ -272,6 +285,60 @@ impl OptimisticSends {
             bridge.mark_views_changed();
             bridge.notify_ui();
         });
+    }
+}
+
+impl crate::LiveSession {
+    /// Makes the text the server refused the draft of its chat again, unless there is a newer one
+    /// (`ApiWrap::sendMessage`, `fail`). The open chat does that itself: only the field knows
+    /// whether something new is typed in it.
+    pub(crate) fn give_back_refused(&mut self, resolution: &SendResolution) {
+        let thread = ThreadKey::Main(from_data_peer(resolution.peer));
+        if resolution.outcome.is_ok()
+            || resolution.cancelled
+            || self.load_rich_draft_live(thread).is_some()
+        {
+            return;
+        }
+        let sends = self.sends.clone();
+        let draft = self.write_session(|s| {
+            let mut draft = RichThreadDraft::default();
+            let mut taken = Vec::new();
+            for &local in &resolution.local_ids {
+                let id = DataFullMsgId::new(resolution.peer, local);
+                let Some(message) = s.message(id) else {
+                    continue;
+                };
+                if !message.flags.contains(MessageFlags::SENDING_FAILED) || sends.is_local_media(id)
+                {
+                    continue;
+                }
+                let Some(text) = message.text() else {
+                    continue;
+                };
+                draft.text.append(data_text_to_ui_text(text));
+                if let Some(reply) = &message.reply_to {
+                    draft.reply_to = reply.reply_to_msg_id.map(from_data_msg);
+                    draft.reply_quote = reply.quote_text.as_ref().map(|quote| {
+                        let quote = data_text_to_ui_text(quote);
+                        ReplyQuote {
+                            text: quote.text,
+                            entities: quote.entities,
+                            offset_utf16: reply.quote_offset.unwrap_or(0),
+                        }
+                    });
+                }
+                taken.push(local);
+            }
+            if draft.text.text.is_empty() {
+                return None;
+            }
+            s.delete_messages(resolution.peer, &taken);
+            Some(draft)
+        });
+        if draft.is_some() {
+            self.save_rich_draft_live(thread, draft);
+        }
     }
 }
 

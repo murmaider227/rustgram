@@ -204,6 +204,7 @@ impl LiveProxyController {
 
         let controller = Self { inner };
         let initial_effective = resolve_effective_proxy(&controller.proxy_settings());
+        tg_transport::http_proxy::set_current(&initial_effective);
         controller.sync_web_proxy_bridge(&initial_effective);
         controller
     }
@@ -264,6 +265,7 @@ impl LiveProxyController {
             runner.update_settings(next.clone());
         }
         let effective = resolve_effective_proxy(next);
+        tg_transport::http_proxy::set_current(&effective);
         self.sync_web_proxy_bridge(&effective);
 
         if let Some(ref rpc) = self.inner.rpc {

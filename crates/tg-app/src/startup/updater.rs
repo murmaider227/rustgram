@@ -66,20 +66,28 @@ pub use crate::core_types::startup_types::{
 
 /// Pure-Rust TLS (`reqwest` + `rustls-tls`, zero OpenSSL) implementation of
 /// [`tg_updater::github::HttpClient`].
+///
+/// Every request takes the proxy that is chosen at that moment; checks are hours apart.
 #[derive(Debug, Clone)]
-pub struct RustlsHttpClient {
-    client: reqwest::blocking::Client,
-}
+pub struct RustlsHttpClient;
 
 impl RustlsHttpClient {
     /// Constructs a new rustls-backed blocking HTTP client with sensible timeouts.
     pub fn new() -> Result<Self, UpdateError> {
-        let client = reqwest::blocking::Client::builder()
+        Self::client().map(|_| Self)
+    }
+
+    fn client() -> Result<reqwest::blocking::Client, UpdateError> {
+        let failed = |e: reqwest::Error| {
+            UpdateError::Network(format!("failed to initialize HTTP client: {e}"))
+        };
+        let mut builder = reqwest::blocking::Client::builder()
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .timeout(HTTP_REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| UpdateError::Network(format!("failed to initialize HTTP client: {e}")))?;
-        Ok(Self { client })
+            .timeout(HTTP_REQUEST_TIMEOUT);
+        if let Some(url) = tg_transport::http_proxy::current() {
+            builder = builder.proxy(reqwest::Proxy::all(url).map_err(failed)?);
+        }
+        builder.build().map_err(failed)
     }
 }
 
@@ -90,7 +98,7 @@ impl HttpClient for RustlsHttpClient {
         headers: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<Vec<u8>, UpdateError> {
-        let mut req = self.client.get(url);
+        let mut req = Self::client()?.get(url);
         for &(k, v) in headers {
             req = req.header(k, v);
         }
@@ -668,6 +676,20 @@ impl UpdateController {
                     last_check_unix,
                 );
                 publish_snapshot(&snap_shared, &machine.snapshot());
+
+                // The proxy comes from the settings, which are read while this thread starts.
+                let give_up = std::time::Instant::now() + Duration::from_secs(60);
+                while !tg_transport::http_proxy::is_known() && std::time::Instant::now() < give_up {
+                    match rx.recv_timeout(Duration::from_millis(250)) {
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Ok(WorkerCommand::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                        Ok(WorkerCommand::CheckNow) => break,
+                        Ok(WorkerCommand::UpdatePrefs {
+                            auto_update,
+                            allow_beta,
+                        }) => machine.set_preferences(auto_update, allow_beta),
+                    }
+                }
 
                 // Initial startup check if periodic schedule says it is due.
                 let now = current_unix_secs();

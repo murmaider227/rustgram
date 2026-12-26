@@ -79,6 +79,24 @@ impl FakeRpcClient {
     fn clear_recorded(&self) {
         self.recorded.lock().expect("lock recorded").clear();
     }
+
+    /// Startup does not wait for the pinned dialogs: a test that counts requests waits for theirs.
+    fn wait_for_pinned_request(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !self
+            .recorded
+            .lock()
+            .expect("lock recorded")
+            .iter()
+            .any(|(ctor, _)| *ctor == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no pinned dialogs request"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
 }
 
 impl RpcClient for FakeRpcClient {
@@ -258,6 +276,7 @@ fn start_live_session() -> (FakeRpcClient, LiveSession) {
         .expect("wait_ready timeout")
         .expect("startup ready");
 
+    fake.wait_for_pinned_request();
     fake.clear_recorded();
     let live = LiveSession::new(runtime, 1);
     (fake, live)

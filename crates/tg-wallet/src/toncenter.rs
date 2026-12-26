@@ -831,7 +831,7 @@ pub enum ToncenterTransportKind {
 #[derive(Debug, Clone)]
 pub struct HttpToncenterTransport {
     config: ToncenterConfig,
-    http: reqwest::Client,
+    http: crate::http_client::ProxiedClient,
 }
 
 impl HttpToncenterTransport {
@@ -842,9 +842,7 @@ impl HttpToncenterTransport {
                 "toncenter base_url must be configured".to_owned(),
             ));
         }
-        let http = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .build()
+        let http = crate::http_client::ProxiedClient::new(config.timeout)
             .map_err(|e| WalletError::Toncenter(format!("HTTP client build failed: {e}")))?;
         Ok(Self { config, http })
     }
@@ -866,13 +864,16 @@ impl HttpToncenterTransport {
 
     async fn execute_http(&self, req: GramHttpRequest) -> Result<Vec<u8>, WalletError> {
         let full_url = self.url(&req.endpoint, &req.query);
+        let http = self
+            .http
+            .get()
+            .map_err(|e| WalletError::Toncenter(format!("HTTP client build failed: {e}")))?;
         let mut builder = if req.post {
-            self.http
-                .post(&full_url)
+            http.post(&full_url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(req.payload)
         } else {
-            self.http.get(&full_url)
+            http.get(&full_url)
         };
         if let Some(key) = &self.config.api_key
             && !key.is_empty()

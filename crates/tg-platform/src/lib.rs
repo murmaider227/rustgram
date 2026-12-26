@@ -41,6 +41,7 @@ pub mod notifications;
 pub mod ocr;
 pub mod registration;
 pub mod screenshot_protection;
+pub mod session_end;
 pub mod single_instance;
 pub mod smtc;
 pub mod spellcheck;

@@ -273,3 +273,31 @@ fn e2e_monoforum_channel_direct_messages_and_suggested_post_approval() {
         "Approve button must disappear once suggested post is approved"
     );
 }
+
+#[test]
+fn e2e_suggest_changes_sends_the_same_post_with_the_new_terms() {
+    let mut harness = build_history_harness(session_peers::CHANNEL_DEV_LOG);
+    harness.state_mut().widget.open_monoforum_section(
+        session_peers::CHANNEL_DEV_LOG,
+        "Rustgram Dev Log",
+        true,
+    );
+    step_settle(&mut harness);
+    harness.get_by_label("Mira Vance").click();
+    step_settle(&mut harness);
+
+    harness.get_by_label("Change").click();
+    step_settle(&mut harness);
+    harness.get_by_label("Save Offer").click();
+    step_settle(&mut harness);
+    let texts: Vec<String> = harness
+        .state_mut()
+        .session
+        .monoforum_sublist_messages(session_peers::CHANNEL_DEV_LOG, session_peers::USER_MIRA)
+        .into_iter()
+        .filter(|m| m.id == MsgId(480) || m.outgoing)
+        .map(|m| m.text.text)
+        .collect();
+    assert!(texts.len() >= 2, "the changed post must be sent at once");
+    assert_eq!(texts.first(), texts.last(), "it is the same post");
+}

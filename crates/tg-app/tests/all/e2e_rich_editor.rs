@@ -257,6 +257,51 @@ fn rich_editor_limit_error_toast_markdown_import_and_preview() {
 }
 
 #[test]
+fn closing_a_changed_article_asks_first() {
+    let mut harness = build_widget_harness(EditorTestState::new(), EDITOR_SIZE, |ui, st| {
+        if let Some(act) = st.editor.show_window(ui.ctx(), false) {
+            st.last_action = Some(act);
+        }
+    });
+    harness.step();
+    let _ = harness
+        .state_mut()
+        .editor
+        .state_mut()
+        .insert_text("two hours of work");
+    harness.step();
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(3);
+    let question = tg_lang::tr::lng_theme_editor_sure_close();
+    assert!(harness.query_by_label(&question).is_some());
+    assert!(harness.state().last_action.is_none());
+
+    // Cancel of the question, then the question again and Close.
+    harness
+        .get_all_by_label("Cancel")
+        .last()
+        .expect("the question's Cancel")
+        .click();
+    harness.run_steps(3);
+    assert!(harness.query_by_label(&question).is_none());
+    assert!(harness.state().editor.is_open());
+    assert!(harness.state_mut().editor.is_changed());
+
+    assert!(!harness.state_mut().editor.request_close());
+    harness.run_steps(3);
+    harness
+        .get_all_by_label(&tg_lang::tr::lng_close())
+        .last()
+        .expect("the question's Close")
+        .click();
+    harness.run_steps(3);
+    assert!(!harness.state().editor.is_open());
+
+    let mut untouched = RichEditorWindow::new_compose(session_peers::GROUP_CORE);
+    assert!(untouched.request_close(), "nothing to lose, nothing to ask");
+}
+
+#[test]
 fn formula_widget_size_and_baseline_in_kittest() {
     struct FormulaTestState {
         engine: MathLayoutEngine,

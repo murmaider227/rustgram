@@ -102,7 +102,8 @@ pub use contacts_extras::{
 };
 pub use dialogs::{
     DIALOGS_FIRST_LOAD, DIALOGS_PER_PAGE, DialogsLoader, DialogsPageResult, FolderDialogsState,
-    LOAD_EXCEPTIONS_AFTER, LOAD_EXCEPTIONS_PER_REQUEST, PreparedDialogsPage, fetch_dialogs_page,
+    LOAD_EXCEPTIONS_AFTER, LOAD_EXCEPTIONS_PER_REQUEST, PinnedDialogsResult, PreparedDialogsPage,
+    fetch_dialogs_page,
 };
 pub use error::{
     ApiError, LoginErrorKind, SendMessageErrorKind, map_login_error, map_send_message_error,

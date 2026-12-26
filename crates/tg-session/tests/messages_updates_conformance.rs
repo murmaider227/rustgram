@@ -1474,7 +1474,7 @@ async fn send_message_options_reply_to_chunks_and_pending_merge_over_wire() {
         schedule_repeat_period: None,
         send_as: Some(input_peer_for(&session, send_as_peer_id)),
         effect_id: Some(5_104_841_245_755_180_586),
-        allow_paid_stars: None,
+        ..SendOptions::default()
     };
 
     let full_text = "  😀123456789abcdefghij";
@@ -1513,6 +1513,7 @@ async fn send_message_options_reply_to_chunks_and_pending_merge_over_wire() {
                 chunk,
                 Some(tl_rich_reply.clone()),
                 &send_opts,
+                true,
             )
             .await
             .expect("send chunk ok");
@@ -1617,6 +1618,7 @@ async fn send_message_options_reply_to_chunks_and_pending_merge_over_wire() {
             sc,
             None,
             &SendOptions::default(),
+            true,
         )
         .await
         .expect("short send ok");

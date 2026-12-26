@@ -267,6 +267,13 @@ impl CrashReportManager {
         CrashStatus::Started
     }
 
+    /// [`Self::finish`], unless this launch still shows the previous crash: that report has to stay.
+    pub fn finish_if_started(&self) {
+        if self.active.load(Ordering::SeqCst) {
+            self.finish();
+        }
+    }
+
     /// Cleanly finishes crash reporting by closing and removing `tdata/working`
     /// (`CrashReports::Finish`).
     pub fn finish(&self) {

@@ -2526,7 +2526,11 @@ impl HistoryBackend for MockHistoryStore {
 
     fn save_rich_draft(&mut self, thread: ThreadKey, draft: Option<RichThreadDraft>) {
         match draft {
-            Some(d) if !d.text.text.trim().is_empty() || d.reply_to.is_some() => {
+            Some(d)
+                if !d.text.text.trim().is_empty()
+                    || d.reply_to.is_some()
+                    || d.suggest.is_some() =>
+            {
                 self.save_thread_draft(thread, Some(d.to_legacy()));
                 self.rich_drafts.insert(thread, d);
             }

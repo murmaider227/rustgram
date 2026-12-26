@@ -10,6 +10,7 @@
 pub mod connection;
 pub mod error;
 pub mod framing;
+pub mod http_proxy;
 pub mod http_transport;
 pub mod obfuscated;
 pub mod proxy;

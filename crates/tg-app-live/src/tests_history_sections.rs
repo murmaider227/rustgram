@@ -1518,6 +1518,7 @@ fn forward_messages_with_options_and_rich_draft_roundtrip() {
             offset_utf16: 0,
         }),
         no_webpage: true,
+        ..RichThreadDraft::default()
     };
     live.save_rich_draft(thread, Some(draft.clone()));
     // `messages.saveDraft` goes out from the background queue.

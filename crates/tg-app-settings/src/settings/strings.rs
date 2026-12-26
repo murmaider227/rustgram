@@ -275,6 +275,8 @@ pub const PROXY_CHECK_ALL_BTN: &str = "Check All";
 pub const PROXY_REMOVED_TOAST: &str = "Proxy removed";
 pub const PROXY_UPDATED_TOAST: &str = "Proxy updated";
 pub const PROXY_SHARED_TOAST: &str = "Proxy link copied to clipboard";
+/// Owner's decision of 2026-12-26: updates keep coming with such a proxy, and the settings say what it costs.
+pub const PROXY_ONLY_TELEGRAM_NOTE: &str = "MTProto and Web proxies carry only Telegram itself. Updates are downloaded from GitHub directly, so GitHub sees your real IP address. The wallet, card payments and mini apps connect directly too.";
 pub const PROXY_ADD_BTN: &str = "Add Proxy";
 pub const PROXY_EDIT_TITLE: &str = "Edit Proxy";
 pub const PROXY_HIDE_ADD_BTN: &str = "Hide Add Proxy Form";

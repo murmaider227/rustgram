@@ -551,7 +551,11 @@ pub fn paint_voice_recording_bar(
     let tenths = (elapsed.fract() * 10.0).floor() as u32;
 
     // Pulsing red recording dot.
-    let pulse = ((now_secs * 4.0).sin() * 0.5 + 0.5) as f32;
+    let pulse = if controller.is_paused() {
+        0.0
+    } else {
+        ((now_secs * 4.0).sin() * 0.5 + 0.5) as f32
+    };
     let dot_r = 4.5 + pulse * 1.5;
     let dot_col = if controller.is_paused() {
         colors.sub_text_fg
@@ -702,7 +706,11 @@ pub fn paint_voice_recording_bar(
         );
     }
 
-    ui.ctx().request_repaint();
+    // The clock, the dot and the bars move while recording only; 30 frames a second is enough for them.
+    if !controller.is_paused() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
     action
 }
 

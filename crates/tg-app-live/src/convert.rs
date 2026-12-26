@@ -21,6 +21,7 @@ use tg_text::{EntityInText, EntityType, TextWithEntities as UiText};
 use tg_tl::{enums as tl_enums, types as tl_types};
 
 use tg_app_core::calls::backend::CallPeerInfo;
+use tg_app_core::core_types::dto::monoforum::{SuggestOptions, SuggestedCurrency, SuggestedPrice};
 use tg_app_core::dialogs::backend::{
     ChatFolder as DialogChatFolder, DialogDraft, DialogItem, DialogListQuery, DialogPeerKind,
     FolderIconKind, FolderTagBadge, FolderUnreadState, SpecialRowKind,
@@ -3878,6 +3879,36 @@ pub fn notify_settings_to_tl(settings: &ScopeNotifySettings) -> tl_enums::InputP
         stories_sound: None,
     };
     full.to_tl()
+}
+
+/// Offer of a suggested post as the field shows it.
+#[must_use]
+pub fn draft_suggest_to_ui(suggest: &tg_data::DraftSuggest) -> SuggestOptions {
+    SuggestOptions {
+        price: suggest.price.map(|p| SuggestedPrice {
+            currency: if p.is_ton {
+                SuggestedCurrency::Ton
+            } else {
+                SuggestedCurrency::Stars
+            },
+            whole: p.amount,
+            nanos: p.nanos,
+        }),
+        schedule_date: suggest.date,
+    }
+}
+
+/// Offer of a suggested post as a draft keeps it.
+#[must_use]
+pub fn draft_suggest_from_ui(suggest: &SuggestOptions) -> tg_data::DraftSuggest {
+    tg_data::DraftSuggest {
+        price: suggest.price.map(|p| tg_data::StarsAmount {
+            amount: p.whole,
+            nanos: p.nanos,
+            is_ton: p.currency == SuggestedCurrency::Ton,
+        }),
+        date: suggest.schedule_date,
+    }
 }
 
 /// Extracts a `DraftMessage` from `History`.

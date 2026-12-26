@@ -34,7 +34,7 @@ use tg_mtproto::salts::SaltManager;
 use tg_mtproto::session::{
     CHECK_SENT_REQUEST_TIMEOUT, CheckSentOutcome, HTTP_WAIT_MAX_DELAY_MS, HTTP_WAIT_MAX_WAIT_MS,
     HTTP_WAIT_WAIT_AFTER_MS, QueuedRequest, SENT_CONTAINER_LIVES, SessionAction, SessionEvent,
-    SessionState, next_retry_backoff_ms,
+    SessionState, next_retry_backoff_ms, retry_wait_ms,
 };
 use tg_mtproto::special_config::{
     DNS_TYPE_TXT, DnsEntry, SpecialConfigError, SpecialEndpoint, check_phone_by_prefixes_rules,
@@ -894,6 +894,13 @@ fn dc_options_transports_and_backoff_sequence() {
         seq,
         vec![1, 2, 3, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 64000]
     );
+
+    // An outage never pauses longer than 4 s from the start of the last attempt; -429 keeps the backoff.
+    assert_eq!(retry_wait_ms(1, false, 0), 1);
+    assert_eq!(retry_wait_ms(4_000, false, 3_000), 4_000);
+    assert_eq!(retry_wait_ms(64_000, false, 1_500), 2_500);
+    assert_eq!(retry_wait_ms(64_000, false, 9_000), 1);
+    assert_eq!(retry_wait_ms(64_000, true, 1_500), 64_000);
 
     // Dedicated file downloader out-of-order chunk reassembly & resume alignment.
     let mut dl_mgr = DedicatedFileDownloader::new(2, 1000, 350, 256).unwrap();

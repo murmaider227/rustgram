@@ -217,3 +217,24 @@ fn screen_sites_follow_tdesktop() {
         UserFacingError::Toast("Intro title is too long.".to_owned())
     );
 }
+
+#[test]
+fn a_refused_article_never_shows_the_raw_failure() {
+    for map in [
+        (|raw| send_rich_message(raw, SendTarget::User)) as fn(&str) -> UserFacingError,
+        edit_rich_message,
+    ] {
+        assert_eq!(
+            map("RPC error 400: RICH_MESSAGE_INVALID"),
+            UserFacingError::Toast("RICH_MESSAGE_INVALID".to_owned())
+        );
+        assert_eq!(
+            map("the connection was closed"),
+            UserFacingError::Toast(tr::lng_edit_error())
+        );
+    }
+    assert_eq!(
+        edit_rich_message("RPC error 400: MESSAGE_NOT_MODIFIED"),
+        UserFacingError::Silent
+    );
+}

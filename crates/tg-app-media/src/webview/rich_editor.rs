@@ -88,6 +88,26 @@ pub enum RichEditorAction {
     Cancel,
 }
 
+/// Asks whether to close the editor and lose the changes
+/// (`WindowHost::Impl::showCloseConfirmation`); `None` while there is no answer.
+fn show_close_question(ctx: &egui::Context) -> Option<bool> {
+    let mut answer = None;
+    egui::Modal::new(Id::unique("tg_rich_editor_close_question")).show(ctx, |ui| {
+        ui.set_max_width(320.0);
+        ui.label(tr::lng_theme_editor_sure_close());
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(tr::lng_close()).clicked() {
+                answer = Some(true);
+            }
+            if ui.button(tr::lng_cancel()).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
+}
+
 /// Abstraction over the native OS folder chooser for `"Save as HTML"` (`rfd::FileDialog`).
 ///
 /// Production app startup injects [`NativeExportFolderDialog`]; headless tests inject a fake
@@ -138,6 +158,10 @@ pub struct RichEditorWindow {
     // Whether the document canvas currently has logical keyboard focus
     canvas_focused: bool,
     open: bool,
+    /// The document as it was opened (`WindowHost::Impl::_initialPage`).
+    initial_page: RichPage,
+    /// "Your changes won't be saved" is on screen.
+    close_question: bool,
 }
 
 impl std::fmt::Debug for RichEditorWindow {
@@ -174,6 +198,8 @@ impl RichEditorWindow {
     ) -> Self {
         let markdown_buffer = state.to_markdown();
         Self {
+            initial_page: state.rich_page().clone(),
+            close_question: false,
             peer_id,
             edit_msg_id,
             state,
@@ -223,6 +249,20 @@ impl RichEditorWindow {
             self.markdown_buffer = self.state.to_markdown();
         }
         self.tab = tab;
+    }
+
+    /// Whether closing would lose something (`WindowHost::Impl::articleChanged`).
+    #[must_use]
+    pub fn is_changed(&self) -> bool {
+        self.markdown_dirty || *self.state.rich_page() != self.initial_page
+    }
+
+    /// The user asked to close the window: closes it, or asks first when there are changes
+    /// (`WindowHost::Impl::confirmCancel`). Returns whether it is closed.
+    pub fn request_close(&mut self) -> bool {
+        self.close_question = self.is_changed();
+        self.open = self.close_question;
+        !self.open
     }
 
     /// Returns whether the editor window is still open.
@@ -467,7 +507,8 @@ impl RichEditorWindow {
         }
     }
 
-    fn show_toast(&mut self, msg: impl Into<String>, now_secs: f64) {
+    /// Shows a message inside the window.
+    pub fn show_toast(&mut self, msg: impl Into<String>, now_secs: f64) {
         let Some(msg) = tg_app_core::user_error::visible_toast_text(msg.into()) else {
             return;
         };
@@ -484,6 +525,9 @@ impl RichEditorWindow {
     }
 
     /// Renders the editor as a floating `egui::Window` overlay (used inside `HistoryWidget`).
+    ///
+    /// The window stays open after a `Submit`: the host drops it once the server took the
+    /// document, and leaves it when the server refused (`ReopenRefused`).
     pub fn show_window(&mut self, ctx: &egui::Context, is_night: bool) -> Option<RichEditorAction> {
         if !self.open {
             return None;
@@ -510,14 +554,24 @@ impl RichEditorWindow {
                 action = self.show_contents(ui, is_night);
             });
 
-        if !still_open {
-            self.open = false;
+        let mut closed = false;
+        if !still_open || matches!(action, Some(RichEditorAction::Cancel)) {
+            closed = self.request_close();
+        }
+        if self.close_question {
+            match show_close_question(ctx) {
+                Some(true) => {
+                    self.open = false;
+                    closed = true;
+                }
+                Some(false) => self.close_question = false,
+                None => {}
+            }
+        }
+        if closed {
             return Some(RichEditorAction::Cancel);
         }
-        if action.is_some() {
-            self.open = false;
-        }
-        action
+        action.filter(|a| matches!(a, RichEditorAction::Submit { .. }))
     }
 
     /// Renders the complete rich document editor UI directly inside `ui`.

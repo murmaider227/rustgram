@@ -872,6 +872,11 @@ impl WindowController {
         }
     }
 
+    /// Saves the text in the open chat's field before the window goes away.
+    pub fn save_open_draft(&mut self) {
+        self.main_widget.save_open_draft(&mut *self.session_backend);
+    }
+
     /// Switches into the authenticated main workspace (`Controller::setupMain`).
     pub fn setup_main(&mut self) {
         let mut session =

@@ -759,6 +759,15 @@ impl MultiAccountWorkspaceHost {
         self.sync_tray_and_menus();
     }
 
+    /// Gives the account in `slot_index` its drafts file, so unsent text survives a restart.
+    pub fn attach_drafts(&self, slot_index: i32, manager: &tg_session::AccountManager) {
+        if let Some(entry) = self.accounts.get(&slot_index)
+            && let Some(store) = manager.drafts_store(slot_index)
+        {
+            entry.workspace.live_session().attach_drafts_store(store);
+        }
+    }
+
     /// Removes an account slot, shutting down its auxiliary hosts and `SessionRuntime`.
     ///
     /// If the removed slot was active, automatically switches `active_slot` to another remaining
@@ -780,6 +789,7 @@ impl MultiAccountWorkspaceHost {
                 .workspace
                 .live_session()
                 .cleanup_account_temp_files();
+            removed.workspace.live_session().close_drafts_store();
             removed.workspace.on_exit();
             let runtime = removed.runtime;
             drop(removed.workspace);

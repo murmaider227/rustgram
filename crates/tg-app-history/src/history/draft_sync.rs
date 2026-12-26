@@ -18,6 +18,7 @@ pub(crate) struct DraftSync {
     /// The stored draft as last seen.
     stored: Option<RichThreadDraft>,
     next_check_ms: u64,
+    next_unsaved_check_ms: u64,
     /// Text typed in a notification, waiting for its chat to open.
     typed_in_notification: Option<(PeerId, String)>,
 }
@@ -42,6 +43,20 @@ impl DraftSync {
     /// Whether the user changed the field since it was loaded or saved.
     pub(crate) fn is_changed(&self, current: &Option<RichThreadDraft>) -> bool {
         self.shown != *current
+    }
+
+    /// Whether the field changed without the save timer knowing (a sent, returned or restored text,
+    /// a reply that was opened or closed). Looks as often as [`Self::incoming`].
+    pub(crate) fn has_unsaved_change(
+        &mut self,
+        now_ms: u64,
+        current: impl FnOnce() -> Option<RichThreadDraft>,
+    ) -> bool {
+        if now_ms < self.next_unsaved_check_ms {
+            return false;
+        }
+        self.next_unsaved_check_ms = now_ms + CHECK_INTERVAL_MS;
+        self.is_changed(&current())
     }
 
     /// The draft to put into the field when another device changed it (`Some(None)` empties the
@@ -149,6 +164,16 @@ mod tests {
         sync.loaded(draft("sent"), draft("sent"));
         sync.saved(None);
         assert_eq!(sync.incoming(0, || None, || draft("sent")), None);
+    }
+
+    #[test]
+    fn a_change_the_save_timer_missed_is_found_until_it_is_saved() {
+        let mut sync = DraftSync::default();
+        sync.loaded(draft("old"), draft("old"));
+        assert!(!sync.has_unsaved_change(0, || draft("old")));
+        assert!(sync.has_unsaved_change(1000, || draft("given back")));
+        sync.saved(draft("given back"));
+        assert!(!sync.has_unsaved_change(2000, || draft("given back")));
     }
 
     #[test]

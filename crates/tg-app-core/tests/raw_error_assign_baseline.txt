@@ -7,7 +7,7 @@ tg-app-history/src/bots/mod.rs 2
 tg-app-history/src/business/working_hours.rs 4
 tg-app-history/src/history/compose_boxes.rs 1
 tg-app-history/src/history/edit_caption.rs 1
-tg-app-history/src/history/mod.rs 18
+tg-app-history/src/history/mod.rs 17
 tg-app-history/src/history/monoforum.rs 1
 tg-app-history/src/history/sponsored.rs 1
 tg-app-history/src/history/video_cover.rs 2

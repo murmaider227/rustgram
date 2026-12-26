@@ -89,6 +89,41 @@ pub struct PreparedDialogsPage {
     pub need_pinned: bool,
 }
 
+impl PreparedDialogsPage {
+    /// Takes the pinned chats' request out of the page, for a caller that sends the two apart
+    /// like `ApiWrap::requestMoreDialogs`: neither answer waits for the other. The answer goes to
+    /// [`DialogsLoader::finish_pinned`].
+    pub fn take_pinned_request(&mut self) -> Option<tl_fns::messages::GetPinnedDialogs> {
+        std::mem::take(&mut self.need_pinned).then_some(tl_fns::messages::GetPinnedDialogs {
+            folder_id: self.folder_id,
+        })
+    }
+}
+
+/// Pinned chats of a folder that arrived apart from its pages ([`DialogsLoader::finish_pinned`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinnedDialogsResult {
+    /// Folder ID (`0` = main, `1` = archive).
+    pub folder_id: FolderId,
+    /// The answer, `None` when the server refused.
+    pub pinned: Option<tl_types::messages::PeerDialogs>,
+    /// Whether both the pages and the pinned chats of the folder are finished.
+    pub folder_done: bool,
+}
+
+impl PinnedDialogsResult {
+    /// Applies the pinned chats to `session` (`ApiWrap::sendPinnedDialogsRequest`).
+    pub fn apply_to_session(&self, session: &mut Session, now: TimeId) {
+        if let Some(pinned) = &self.pinned {
+            let request_folder = (self.folder_id != 0).then_some(self.folder_id);
+            apply_tl_peer_dialogs_for_folder(session, pinned, request_folder, true, now);
+        }
+        if self.folder_done {
+            session.set_folder_loaded(self.folder_id, true);
+        }
+    }
+}
+
 /// Sends a prepared page: `messages.getDialogs` and, when needed, `messages.getPinnedDialogs`
 /// together, like `ApiWrap::requestDialogs` and `ApiWrap::requestPinnedDialogs` (apiwrap.cpp),
 /// instead of one round trip after the other.
@@ -387,6 +422,38 @@ impl DialogsLoader {
         }
     }
 
+    /// Clears the in-flight mark of a [`PreparedDialogsPage::take_pinned_request`] whose task
+    /// was lost; the next page asks for the pinned chats again.
+    pub fn abandon_pinned(&mut self, folder_id: FolderId) {
+        if let Some(st) = self.folders.get_mut(&folder_id) {
+            st.pinned_in_flight = false;
+        }
+    }
+
+    /// Applies the answer of a `messages.getPinnedDialogs` to the pagination state. A refusal
+    /// ends the pinned part too, like the fail handler of `ApiWrap::requestPinnedDialogs`.
+    pub fn finish_pinned(
+        &mut self,
+        folder_id: FolderId,
+        response: Result<tl_types::messages::PeerDialogs, InvocationError>,
+    ) -> PinnedDialogsResult {
+        let pinned = response.ok();
+        if let Some(p) = &pinned {
+            self.register_peers_from_tl(&p.users, &p.chats);
+            self.known_folder_peers
+                .extend(p.dialogs.iter().filter_map(dialog_peer_id));
+        }
+        if let Some(st) = self.folders.get_mut(&folder_id) {
+            st.pinned_in_flight = false;
+            st.pinned_received = true;
+        }
+        PinnedDialogsResult {
+            folder_id,
+            pinned,
+            folder_done: self.is_folder_done(folder_id),
+        }
+    }
+
     /// Applies the answers of a [`Self::prepare_next_page`] request to the pagination state.
     pub fn finish_page(
         &mut self,
@@ -407,33 +474,7 @@ impl DialogsLoader {
             }
         };
 
-        let pinned = if let Some(pinned_response) = pinned_response {
-            match pinned_response {
-                Ok(p) => {
-                    self.register_peers_from_tl(&p.users, &p.chats);
-                    for d in &p.dialogs {
-                        if let Some(pid) = dialog_peer_id(d) {
-                            self.known_folder_peers.insert(pid);
-                        }
-                    }
-                    if let Some(st) = self.folders.get_mut(&folder_id) {
-                        st.pinned_in_flight = false;
-                        st.pinned_received = true;
-                    }
-                    Some(p)
-                }
-                Err(_) => {
-                    // Matches apiwrap.cpp:1186: fail handler still finishes pinned state.
-                    if let Some(st) = self.folders.get_mut(&folder_id) {
-                        st.pinned_in_flight = false;
-                        st.pinned_received = true;
-                    }
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let pinned = pinned_response.and_then(|r| self.finish_pinned(folder_id, r).pinned);
 
         let (dialogs, messages, users, chats, total_count, finished_list) = match response {
             tl_enums::messages::Dialogs::Dialogs(d) => {

@@ -19,9 +19,9 @@ use tg_chat::emoji::{EmojiKeywords, EmojiVariants, LegacyEmojiCompleter, RecentE
 use tg_chat::{BotCommand, UserId as ChatUserId, UserInfo};
 use tg_data::rights::{ChatAdminRights, ChatBannedRights};
 use tg_data::{
-    ARCHIVE_FOLDER_ID, BlockStatus, ChatFilter, ChatFilterFlags, DialogKey, Draft, DraftKey,
-    FolderId, FullMsgId as DataFullMsgId, MessageContent, MessageMedia, MsgId as DataMsgId, Peer,
-    PeerId as DataPeerId, ReplyInfo, Session, TextWithEntities as DataText, WebPageDraft,
+    ARCHIVE_FOLDER_ID, BlockStatus, ChatFilter, ChatFilterFlags, DialogKey, FolderId,
+    FullMsgId as DataFullMsgId, MessageContent, MessageMedia, MsgId as DataMsgId, Peer,
+    PeerId as DataPeerId, Session, TextWithEntities as DataText,
 };
 use tg_history::LocalDateTime;
 use tg_lang::LangPackLanguageInfo;
@@ -116,8 +116,10 @@ pub(super) struct LiveSessionCache {
     active_language: String,
     // Lazy RPC fetch guards so egui's 60fps rendering doesn't spam identical read RPCs.
     dialogs_loaded_folders: HashSet<FolderId>,
-    /// `true` while [`LiveSession::start_chats_list_request`]'s first main-list page is in flight.
-    main_dialogs_pending: bool,
+    /// `true` from [`LiveSession::start_chats_list_request`] until the main list's first page is
+    /// here. A failed request leaves it set: the loader asks again, and until then an empty list
+    /// says "Loading...", not that there are no chats (`Data::Folder::chatsListLoaded`).
+    pub(crate) main_dialogs_pending: bool,
     /// Background loading of the remaining chat-list pages ([`crate::dialogs_loading`]).
     pub(crate) dialogs_preload: crate::dialogs_loading::DialogsPreload,
     /// Requests started together for opened chats ([`crate::open_chat_prefetch`]).
@@ -372,6 +374,8 @@ pub struct LiveSession {
     pub(crate) ui_rpc: crate::ui_rpc_queue::UiRpcQueue,
     /// Text sends shown before the server answers (TGB-2931).
     pub(crate) sends: crate::optimistic_send::OptimisticSends,
+    /// Unsent text on disk.
+    pub(crate) local_drafts: crate::local_drafts::LocalDrafts,
     /// Last answers of per-frame UI reads, served while the session is being written (TGB-2932).
     pub(crate) ui_reads: crate::ui_reads::UiReadCache,
     /// Account id stamped on this session's notifications (`session->uniqueId()`).
@@ -399,6 +403,7 @@ impl Clone for LiveSession {
             promo_state: Arc::clone(&self.promo_state),
             ui_rpc: self.ui_rpc.clone(),
             sends: self.sends.clone(),
+            local_drafts: self.local_drafts.clone(),
             ui_reads: self.ui_reads.clone(),
             session_id: self.session_id,
         }
@@ -438,6 +443,7 @@ impl LiveSession {
             promo_state,
             ui_rpc,
             sends: crate::optimistic_send::OptimisticSends::default(),
+            local_drafts: crate::local_drafts::LocalDrafts::default(),
             ui_reads: crate::ui_reads::UiReadCache::default(),
             session_id,
         };
@@ -975,14 +981,17 @@ impl LiveSession {
                 let session = rt.session().read().await;
                 !session.main_dialogs().is_empty() || session.main_list().loaded()
             };
-            if !has_first_page {
-                let res =
-                    with_rpc_timeout(LIVE_RPC_TIMEOUT, rt.load_dialogs_page(MAIN_FOLDER_ID)).await;
-                if let Err(err) = res {
-                    debug!(error = %err, "background load_dialogs_page returned error");
-                }
-            }
-            if let Ok(mut c) = cache.lock() {
+            let arrived = has_first_page
+                || match with_rpc_timeout(LIVE_RPC_TIMEOUT, rt.load_dialogs_page(MAIN_FOLDER_ID))
+                    .await
+                {
+                    Ok(_) => true,
+                    Err(err) => {
+                        debug!(error = %err, "background load_dialogs_page returned error");
+                        false
+                    }
+                };
+            if arrived && let Ok(mut c) = cache.lock() {
                 c.main_dialogs_pending = false;
             }
             live.bridge.state().mark_views_changed();
@@ -3659,60 +3668,14 @@ impl HistoryBackend for LiveSession {
     }
 
     fn save_draft(&mut self, peer_id: PeerId, draft: Option<DraftMessage>) {
-        let data_peer = to_data_peer(peer_id);
-        let (text, reply_to_id) = match &draft {
-            Some(d) if !d.text.is_empty() || d.reply_to.is_some() => (d.text.clone(), d.reply_to),
-            _ => (String::new(), None),
-        };
-        if let Some(input_peer) = self.input_peer(peer_id) {
-            let reply_to = reply_to_id.map(|mid| make_input_reply_to(mid, None));
-            let req = tl_fns::messages::SaveDraft {
-                no_webpage: false,
-                invert_media: false,
-                reply_to,
-                peer: input_peer,
-                message: text.clone(),
-                entities: None,
-                media: None,
-                effect: None,
-                suggested_post: None,
-                rich_message: None,
-            };
-            // `ApiWrap::saveDraftToCloudDelayed`: the request goes out in the background.
-            let rpc = self.runtime.rpc().clone();
-            self.ui_rpc.push(async move {
-                let res =
-                    with_rpc_timeout(LIVE_RPC_TIMEOUT, async move { rpc.invoke(&req).await }).await;
-                if let Err(err) = res {
-                    debug!(peer = peer_id.0, error = %err, "messages.saveDraft failed");
-                }
-            });
-        }
-        let now = now_unix_i32();
-        let local_key = DraftKey::local(DataMsgId::ZERO, DataPeerId::ZERO);
-        let cloud_key = DraftKey::cloud(DataMsgId::ZERO, DataPeerId::ZERO);
-        self.write_session(|s| {
-            if text.is_empty() && reply_to_id.is_none() {
-                let _ = s.clear_draft(data_peer, local_key);
-                let _ = s.clear_draft(data_peer, cloud_key);
-            } else {
-                let data_draft = Draft {
-                    date: now,
-                    text: DataText::plain(text),
-                    reply: reply_to_id.map(|mid| ReplyInfo {
-                        reply_to_msg_id: Some(to_data_msg(mid)),
-                        ..ReplyInfo::default()
-                    }),
-                    webpage: WebPageDraft::default(),
-                    cursor_position: 0,
-                    cursor_anchor: 0,
-                    effect_id: None,
-                };
-                s.set_draft(data_peer, local_key, data_draft.clone());
-                s.set_draft(data_peer, cloud_key, data_draft);
-            }
-        });
-        self.bridge.state().notify_ui();
+        self.save_rich_draft_live(
+            ThreadKey::Main(peer_id),
+            draft.map(|d| RichThreadDraft {
+                text: TextWithEntities::simple(d.text),
+                reply_to: d.reply_to,
+                ..RichThreadDraft::default()
+            }),
+        );
     }
 
     fn load_draft(&self, peer_id: PeerId) -> Option<DraftMessage> {
@@ -4176,6 +4139,10 @@ impl HistoryBackend for LiveSession {
 
     fn save_rich_draft(&mut self, thread: ThreadKey, draft: Option<RichThreadDraft>) {
         self.save_rich_draft_live(thread, draft);
+    }
+
+    fn forget_sent_draft(&mut self, thread: ThreadKey) {
+        self.forget_sent_draft_live(thread);
     }
 
     fn load_rich_draft(&self, thread: ThreadKey) -> Option<RichThreadDraft> {
@@ -7667,6 +7634,9 @@ impl LiveSession {
                 }
                 Err(err) => {
                     self.apply_slowmode_wait_from_error(from_data_peer(resolution.peer), err);
+                    if from_data_peer(resolution.peer) != peer_id {
+                        self.give_back_refused(resolution);
+                    }
                 }
             }
         }

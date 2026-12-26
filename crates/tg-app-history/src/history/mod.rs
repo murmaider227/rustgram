@@ -848,6 +848,13 @@ impl HistoryWidget {
         backend: &mut dyn HistoryBackend,
         now_secs: f64,
     ) -> bool {
+        if matches!(
+            self.compose.mode,
+            crate::history::compose::ComposeMode::Edit { .. }
+        ) {
+            // The field holds the edited message, not a draft.
+            return false;
+        }
         let key = compose_stash::ComposeStashKey::main(peer_id);
         let existing = backend.compose_stash(key);
         let current = self.take_current_compose_for_stash();
@@ -872,6 +879,96 @@ impl HistoryWidget {
         backend.save_rich_draft(ThreadKey::Main(peer_id), self.compose.current_rich_draft());
         self.draft_sync.saved(self.compose.current_rich_draft());
         true
+    }
+
+    /// Sends everything the stash holds: the files with the text as their caption, or the text,
+    /// and then the forwarded messages (`StashManager::send`). Returns what could not be sent, to
+    /// stay stashed.
+    fn send_compose_stash(
+        &mut self,
+        peer_id: PeerId,
+        peer_info: &crate::history::backend::HistoryPeerInfo,
+        mut stash: compose_stash::ComposeStash,
+        silent: bool,
+        backend: &mut dyn HistoryBackend,
+        now_secs: f64,
+    ) -> Option<compose_stash::ComposeStash> {
+        let kind = peer_info.summary.kind;
+        let had_files = stash.has_files();
+        let mut sent = false;
+        let failure = loop {
+            let media = stash.files.first().map(compose_stash::stashed_file_media);
+            if media.is_none() && !stash.has_text() {
+                break None;
+            }
+            let request = SendMessageExtended {
+                text: stash.draft.text.clone(),
+                reply_to: stash.draft.reply_to,
+                reply_quote: stash.draft.reply_quote.clone(),
+                no_webpage: stash.draft.no_webpage,
+                silent,
+                media,
+                ..SendMessageExtended::default()
+            };
+            match backend.send_message_extended(peer_id, request) {
+                Ok(message) => {
+                    self.inner.append_message(message, kind);
+                    sent = true;
+                    // The text went with this message, the reply is for every file.
+                    stash.draft.text = tg_text::TextWithEntities::default();
+                    if had_files {
+                        stash.files.remove(0);
+                    }
+                }
+                Err(err) => break Some(err),
+            }
+        };
+        if let Some(err) = failure {
+            self.show_send_failure_to(&err, peer_id, &*backend, now_secs);
+            return Some(stash);
+        }
+        let mut forwarded = Vec::new();
+        if let Some(fwd) = stash.forward.as_ref().filter(|f| !f.msg_ids.is_empty()) {
+            match backend.forward_messages_with_options(
+                fwd.from_peer,
+                &fwd.msg_ids,
+                peer_id,
+                fwd.options,
+            ) {
+                Ok(messages) => {
+                    for message in messages {
+                        forwarded.push(message.id);
+                        self.inner.append_message(message, kind);
+                    }
+                }
+                Err(err) => {
+                    self.show_send_failure_to(&err, peer_id, &*backend, now_secs);
+                    if sent {
+                        stash.draft = RichThreadDraft::default();
+                    }
+                    return Some(stash);
+                }
+            }
+        } else if !sent {
+            // Only a reply is stashed: there is nothing to send yet.
+            return Some(stash);
+        }
+        if !forwarded.is_empty() && peer_info.summary.is_saved_messages {
+            self.self_forwards_tagger
+                .show_for_forwarded(peer_id, forwarded, now_secs);
+            return None;
+        }
+        self.show_toast(
+            match (had_files, sent, silent) {
+                (true, _, true) => "Sent stashed files silently",
+                (true, _, false) => "Sent stashed files",
+                (false, true, true) => "Sent stashed message silently",
+                (false, true, false) => "Sent stashed message",
+                (false, false, _) => "Forwarded stashed messages",
+            },
+            now_secs,
+        );
+        None
     }
 
     fn take_current_compose_for_stash(&self) -> Option<compose_stash::ComposeStash> {
@@ -1174,6 +1271,75 @@ impl HistoryWidget {
         editor.set_export_dir(self.rich_export_dir.clone());
         editor.set_export_dialog(self.rich_export_dialog.clone());
         self.rich_editor = Some(editor);
+    }
+
+    /// Sends or saves the submitted Article. The editor closes only when that worked: a refused
+    /// Article stays in it (`ApiWrap::sendRichMessage`, `recoverRichFailure`).
+    fn finish_rich_editor(
+        &mut self,
+        action: tg_app_media::webview::rich_editor::RichEditorAction,
+        open_peer: PeerId,
+        backend: &mut dyn HistoryBackend,
+        kind: PeerKind,
+        now_secs: f64,
+    ) {
+        let tg_app_media::webview::rich_editor::RichEditorAction::Submit {
+            peer_id: target_peer,
+            edit_msg_id,
+            input,
+            page,
+        } = action
+        else {
+            self.rich_editor = None;
+            return;
+        };
+        // The editor stays open while the user looks at other chats.
+        let in_open_chat = target_peer == open_peer;
+        let reply_to = if in_open_chat && edit_msg_id.is_none() {
+            self.compose.reply_target().0
+        } else {
+            None
+        };
+        let result = if let Some(msg_id) = edit_msg_id {
+            backend.edit_rich_message(target_peer, msg_id, input, page)
+        } else {
+            backend.send_rich_message(target_peer, input, page, reply_to, self.compose.silent_mode)
+        };
+        match result {
+            Ok(message) => {
+                self.rich_editor = None;
+                if reply_to.is_some() {
+                    self.compose.cancel_mode();
+                }
+                if edit_msg_id.is_some() {
+                    if in_open_chat {
+                        self.inner.update_message_in_place(message);
+                    }
+                    self.show_toast("Rich message updated", now_secs);
+                } else {
+                    if in_open_chat {
+                        self.inner.append_message(message, kind);
+                    }
+                    self.show_toast("Rich message sent", now_secs);
+                }
+            }
+            Err(err) => {
+                let failure = if edit_msg_id.is_some() {
+                    tg_app_core::user_error::edit_rich_message(&err)
+                } else {
+                    let kind = backend
+                        .peer_info(target_peer)
+                        .map_or(kind, |info| info.summary.kind);
+                    tg_app_core::user_error::send_rich_message(&err, user_errors::send_target(kind))
+                };
+                match (failure, self.rich_editor.as_mut()) {
+                    (tg_app_core::user_error::UserFacingError::Toast(text), Some(editor)) => {
+                        editor.show_toast(text, now_secs);
+                    }
+                    (failure, _) => self.show_user_error(failure, now_secs),
+                }
+            }
+        }
     }
 
     /// Returns immutable access to the open [`tg_app_media::webview::rich_editor::RichEditorWindow`], if any.
@@ -1514,6 +1680,7 @@ impl HistoryWidget {
             return;
         }
         let mut reply_markup_dirty = false;
+        let mut failed = Vec::new();
         for upd in updates {
             match upd {
                 tg_app_core::history::backend::HistoryLiveUpdate::ReloadRequired => {
@@ -1611,13 +1778,18 @@ impl HistoryWidget {
                     local_id,
                     error,
                 } => {
-                    self.inner.mark_local_message_failed(local_id);
+                    if self.inner.mark_local_message_failed(local_id) {
+                        failed.push(local_id);
+                    }
                     if let Some(error) = error {
                         let now_secs = ctx.input(|i| i.time);
                         self.show_send_failure(&error, peer_info.summary.kind, now_secs);
                     }
                 }
             }
+        }
+        if !failed.is_empty() {
+            self.take_back_refused(peer_id, &failed, backend, peer_info.summary.kind);
         }
         if reply_markup_dirty {
             self.sync_reply_keyboard_from_loaded(peer_id, backend);
@@ -1844,6 +2016,104 @@ impl HistoryWidget {
         if let Some(typed) = self.draft_sync.take_typed_for(peer_id) {
             self.compose.append_text(&typed);
         }
+        let compose = &self.compose;
+        if !compose.draft_scheduler.is_dirty()
+            && self
+                .draft_sync
+                .has_unsaved_change(now_ms, || compose.current_rich_draft())
+        {
+            self.compose.draft_scheduler.mark_edited(now_ms);
+        }
+    }
+
+    /// Saves the field of the open chat now, before it goes away.
+    pub fn save_open_draft(&mut self, backend: &mut dyn HistoryBackend) {
+        self.monoforum_section.save_field(backend);
+        let current = self.compose.current_rich_draft();
+        if !self.active_peer.is_zero() && self.draft_sync.is_changed(&current) {
+            backend.save_rich_draft(ThreadKey::Main(self.active_peer), current.clone());
+            self.draft_sync.saved(current);
+        }
+    }
+
+    /// Sends the text typed under a forward; a refused one goes back into the field.
+    fn send_forward_comment(
+        &mut self,
+        peer_id: PeerId,
+        text: tg_text::TextWithEntities,
+        backend: &mut dyn HistoryBackend,
+        kind: PeerKind,
+        now_secs: f64,
+    ) {
+        let request = SendMessageExtended {
+            text: text.clone(),
+            clear_draft: true,
+            ..SendMessageExtended::default()
+        };
+        match backend.send_message_extended(peer_id, request) {
+            Ok(sent) => {
+                self.forget_sent_draft(peer_id, backend);
+                self.inner.append_message(sent, kind);
+            }
+            Err(err) => {
+                self.compose.restore_refused(text, None, None);
+                self.show_send_failure(&err, kind, now_secs);
+            }
+        }
+    }
+
+    /// Puts the text of messages the server refused back into an empty field and removes the
+    /// messages (`ApiWrap::sendMessage`, `fail`). With something else in the field, or a file
+    /// among them, they stay in the chat as they are.
+    fn take_back_refused(
+        &mut self,
+        peer_id: PeerId,
+        failed: &[MsgId],
+        backend: &mut dyn HistoryBackend,
+        kind: PeerKind,
+    ) {
+        let messages: Vec<&HistoryMessage> = self
+            .inner
+            .messages()
+            .iter()
+            .filter(|m| failed.contains(&m.id))
+            .collect();
+        let only_text = messages
+            .iter()
+            .all(|m| m.media.is_none() && m.extra.rich_message.is_none());
+        let field_is_free = self.compose.text.trim().is_empty()
+            && matches!(
+                self.compose.mode,
+                crate::history::compose::ComposeMode::Normal
+            )
+            && !self.compose.recording_voice;
+        let Some(first) = messages.first().filter(|_| only_text && field_is_free) else {
+            return;
+        };
+        let mut text = tg_text::TextWithEntities::default();
+        for message in &messages {
+            text.append_ref(&message.text);
+        }
+        let reply_to = first.reply.as_ref().map(|r| r.reply_to_msg_id);
+        let reply_quote = first
+            .reply
+            .as_ref()
+            .and_then(|r| r.quote_text.clone())
+            .map(|quote| tg_app_core::history::sections_model::ReplyQuote {
+                text: quote,
+                entities: Vec::new(),
+                offset_utf16: 0,
+            });
+        let ids: Vec<MsgId> = messages.iter().map(|m| m.id).collect();
+        self.compose.restore_refused(text, reply_to, reply_quote);
+        let _ = backend.delete_messages(peer_id, &ids, false);
+        self.inner.remove_messages(&ids, kind);
+    }
+
+    /// The text of the field went out as a message.
+    fn forget_sent_draft(&mut self, peer_id: PeerId, backend: &mut dyn HistoryBackend) {
+        backend.forget_sent_draft(ThreadKey::Main(peer_id));
+        self.draft_sync.saved(self.compose.current_rich_draft());
     }
 
     /// Sends files, places and contacts as the reply that is open, and closes the reply bar once
@@ -2204,13 +2474,24 @@ impl HistoryWidget {
 
         // Dispatch Channel Direct Messages (monoforum) section if active.
         if let Some((mf_peer, ref mf_title, mf_admin)) = self.monoforum_active.clone()
-            && let Some(ex) = backend.as_layer233_extras_mut()
+            && backend.as_layer233_extras_mut().is_some()
         {
-            let now_unix = DEFAULT_SECTION_NOW_UNIX + now_secs.floor() as i32;
-            if let Some(ev) = self
+            let now_unix = backend
+                .current_unix_time()
+                .and_then(|now| i32::try_from(now).ok())
+                .unwrap_or(DEFAULT_SECTION_NOW_UNIX + now_secs.floor() as i32);
+            self.monoforum_section.sync_field_owner(mf_peer, backend);
+            let event = backend.as_layer233_extras_mut().and_then(|ex| {
+                self.monoforum_section
+                    .show(ui, rect, mf_peer, mf_title, mf_admin, now_unix, &colors, ex)
+            });
+            if let Some(wait) = self
                 .monoforum_section
-                .show(ui, rect, mf_peer, mf_title, mf_admin, now_unix, &colors, ex)
+                .save_field_when_due(backend, now_ms_u64)
             {
+                ui.ctx().request_repaint_after(wait);
+            }
+            if let Some(ev) = event {
                 match ev {
                     monoforum::MonoforumSectionAction::Back => self.monoforum_active = None,
                     monoforum::MonoforumSectionAction::Toast(msg) => {
@@ -2325,17 +2606,7 @@ impl HistoryWidget {
             if let Some(fwd) = self.forward_drafts.remove(&peer_id) {
                 pending_forward = Some(fwd);
             }
-            if !self.active_peer.is_zero()
-                && !matches!(
-                    self.compose.mode,
-                    crate::history::compose::ComposeMode::Forward { .. }
-                )
-            {
-                let current = self.compose.current_rich_draft();
-                if self.draft_sync.is_changed(&current) {
-                    backend.save_rich_draft(ThreadKey::Main(self.active_peer), current);
-                }
-            }
+            self.save_open_draft(backend);
             // Opening a chat hides the boxes of the one before (`hideLayer`): their Send button would
             // send to the new chat.
             if !self.active_peer.is_zero() {
@@ -3437,100 +3708,10 @@ impl HistoryWidget {
                 compose_stash::StashMenuAction::Send
                 | compose_stash::StashMenuAction::SendSilent => {
                     let silent = matches!(stash_act, compose_stash::StashMenuAction::SendSilent);
-                    backend.set_compose_stash(stash_key, None);
-                    if stashed.has_files() {
-                        let mut caption_pending =
-                            stashed.has_text().then(|| stashed.draft.text.clone());
-                        for file in &stashed.files {
-                            let media = if file.mime_type.starts_with("image/") {
-                                HistoryMedia::Photo(PhotoAttachment {
-                                    width: 1920,
-                                    height: 1080,
-                                    stripped_thumb: None,
-                                    fallback_rgb: ([0x4E, 0x90, 0xC8], [0x26, 0x4D, 0x73]),
-                                    file_name: file.name.clone(),
-                                    size_bytes: file.size_bytes,
-                                })
-                            } else if file.mime_type.starts_with("video/") {
-                                HistoryMedia::Video(VideoAttachment {
-                                    width: 1280,
-                                    height: 720,
-                                    duration_secs: 12,
-                                    size_bytes: file.size_bytes,
-                                    is_gif: false,
-                                    stripped_thumb: None,
-                                    fallback_rgb: ([0x3D, 0x6E, 0x9E], [0x1D, 0x35, 0x52]),
-                                    file_name: file.name.clone(),
-                                })
-                            } else {
-                                HistoryMedia::Document(DocumentAttachment {
-                                    file_name: file.name.clone(),
-                                    size_bytes: file.size_bytes,
-                                    mime_type: file.mime_type.clone(),
-                                    thumb_rgb: None,
-                                })
-                            };
-                            let req = SendMessageExtended {
-                                text: caption_pending.take().unwrap_or_default(),
-                                media: Some(media),
-                                reply_to: stashed.draft.reply_to,
-                                silent,
-                                ..SendMessageExtended::default()
-                            };
-                            if let Ok(sent) = backend.send_message_extended(peer_id, req) {
-                                self.inner.append_message(sent, peer_info.summary.kind);
-                            }
-                        }
-                        self.show_toast(
-                            if silent {
-                                "Sent stashed files silently"
-                            } else {
-                                "Sent stashed files"
-                            },
-                            now_secs,
-                        );
-                    } else if stashed.has_text() {
-                        let req = SendMessageRequest {
-                            text: stashed.draft.text.clone(),
-                            reply_to: stashed.draft.reply_to,
-                            silent,
-                        };
-                        match backend.send_message(peer_id, req) {
-                            Ok(sent) => {
-                                self.inner.append_message(sent, peer_info.summary.kind);
-                                self.show_toast(
-                                    if silent {
-                                        "Sent stashed message silently"
-                                    } else {
-                                        "Sent stashed message"
-                                    },
-                                    now_secs,
-                                );
-                            }
-                            Err(err) => {
-                                backend.set_compose_stash(stash_key, Some(stashed));
-                                self.show_send_failure_to(&err, peer_id, &*backend, now_secs);
-                            }
-                        }
-                    } else if let Some(ref fwd) = stashed.forward
-                        && let Ok(fwds) = backend.forward_messages_with_options(
-                            fwd.from_peer,
-                            &fwd.msg_ids,
-                            peer_id,
-                            fwd.options,
-                        )
-                    {
-                        let fwd_ids: Vec<MsgId> = fwds.iter().map(|m| m.id).collect();
-                        for m in fwds {
-                            self.inner.append_message(m, peer_info.summary.kind);
-                        }
-                        if peer_info.summary.is_saved_messages && !fwd_ids.is_empty() {
-                            self.self_forwards_tagger
-                                .show_for_forwarded(peer_id, fwd_ids, now_secs);
-                        } else {
-                            self.show_toast("Forwarded stashed messages", now_secs);
-                        }
-                    }
+                    let left = self.send_compose_stash(
+                        peer_id, &peer_info, stashed, silent, backend, now_secs,
+                    );
+                    backend.set_compose_stash(stash_key, left);
                 }
                 compose_stash::StashMenuAction::Schedule => {
                     let _ = self.exchange_compose_stash(peer_id, backend, now_secs);
@@ -3692,6 +3873,7 @@ impl HistoryWidget {
                     };
                     match backend.send_message(peer_id, req) {
                         Ok(sent) => {
+                            self.forget_sent_draft(peer_id, backend);
                             backend.record_slow_mode_send(peer_id, now_unix_i64);
                             let sent_id = sent.id;
                             self.inner.append_message(sent, peer_info.summary.kind);
@@ -3710,6 +3892,7 @@ impl HistoryWidget {
                     let refused = (req.text.clone(), req.reply_to, req.reply_quote.clone());
                     match backend.send_message_extended(peer_id, req) {
                         Ok(sent) => {
+                            self.forget_sent_draft(peer_id, backend);
                             backend.record_slow_mode_send(peer_id, now_unix_i64);
                             let sent_id = sent.id;
                             let effect_to_play = sent.extra.effect_id.or(requested_effect_id);
@@ -3780,19 +3963,14 @@ impl HistoryWidget {
                         for m in fwds {
                             self.inner.append_message(m, peer_info.summary.kind);
                         }
-                        if let Some(extra) = comment
-                            && let Ok(sent) = backend.send_message(
+                        if let Some(text) = comment {
+                            self.send_forward_comment(
                                 peer_id,
-                                SendMessageRequest {
-                                    text: extra,
-                                    reply_to: None,
-                                    silent: false,
-                                },
-                            )
-                        {
-                            backend.save_rich_draft(ThreadKey::Main(peer_id), None);
-                            self.draft_sync.saved(self.compose.current_rich_draft());
-                            self.inner.append_message(sent, peer_info.summary.kind);
+                                text,
+                                backend,
+                                peer_info.summary.kind,
+                                now_secs,
+                            );
                         }
                         if peer_info.summary.is_saved_messages && !fwd_ids.is_empty() {
                             self.self_forwards_tagger
@@ -3816,19 +3994,14 @@ impl HistoryWidget {
                         for m in fwds {
                             self.inner.append_message(m, peer_info.summary.kind);
                         }
-                        if let Some(extra) = comment
-                            && let Ok(sent) = backend.send_message(
+                        if let Some(text) = comment {
+                            self.send_forward_comment(
                                 peer_id,
-                                SendMessageRequest {
-                                    text: extra,
-                                    reply_to: None,
-                                    silent: false,
-                                },
-                            )
-                        {
-                            backend.save_rich_draft(ThreadKey::Main(peer_id), None);
-                            self.draft_sync.saved(self.compose.current_rich_draft());
-                            self.inner.append_message(sent, peer_info.summary.kind);
+                                text,
+                                backend,
+                                peer_info.summary.kind,
+                                now_secs,
+                            );
                         }
                         if peer_info.summary.is_saved_messages && !fwd_ids.is_empty() {
                             self.self_forwards_tagger
@@ -3899,8 +4072,17 @@ impl HistoryWidget {
                     ));
                 }
                 ComposeEvent::SendWhenOnline(req) => {
-                    if backend.send_message_extended(peer_id, req).is_ok() {
-                        self.show_toast("Scheduled to send when online", now_secs);
+                    let refused = (req.text.clone(), req.reply_to, req.reply_quote.clone());
+                    match backend.send_message_extended(peer_id, req) {
+                        Ok(_) => {
+                            self.forget_sent_draft(peer_id, backend);
+                            self.show_toast("Scheduled to send when online", now_secs);
+                        }
+                        Err(err) => {
+                            let (text, reply_to, reply_quote) = refused;
+                            self.compose.restore_refused(text, reply_to, reply_quote);
+                            self.show_send_failure(&err, peer_info.summary.kind, now_secs);
+                        }
                     }
                 }
                 ComposeEvent::SendInlineResult(res) => {
@@ -6363,13 +6545,21 @@ impl HistoryWidget {
             if let ScheduleBoxAction::Confirmed { target, .. } = ev {
                 let mut req = self.compose.build_pending_extended(None);
                 req.schedule_date = Some(target.to_time_id());
-                if !req.text.text.is_empty() && backend.send_message_extended(peer_id, req).is_ok()
-                {
-                    self.compose.clear_after_send();
-                    self.show_toast(
-                        crate::history::sections_model::format_schedule_badge(target.to_time_id()),
-                        now_secs,
-                    );
+                if !req.text.text.is_empty() {
+                    match backend.send_message_extended(peer_id, req) {
+                        Ok(_) => {
+                            self.compose.clear_after_send();
+                            self.forget_sent_draft(peer_id, backend);
+                            self.show_toast(
+                                crate::history::sections_model::format_schedule_badge(
+                                    target.to_time_id(),
+                                ),
+                                now_secs,
+                            );
+                        }
+                        // The text is still in the field.
+                        Err(err) => self.show_send_failure(&err, peer_info.summary.kind, now_secs),
+                    }
                 }
             }
             self.schedule_box = None;
@@ -6567,42 +6757,7 @@ impl HistoryWidget {
         if let Some(ref mut editor) = self.rich_editor
             && let Some(ev) = editor.show_window(ui.ctx(), colors.is_night)
         {
-            if let tg_app_media::webview::rich_editor::RichEditorAction::Submit {
-                peer_id: target_peer,
-                edit_msg_id,
-                input,
-                page,
-            } = ev
-            {
-                let res = if let Some(mid) = edit_msg_id {
-                    backend.edit_rich_message(target_peer, mid, input, page)
-                } else {
-                    let reply_to = match self.compose.mode {
-                        crate::history::compose::ComposeMode::Reply { msg_id, .. } => Some(msg_id),
-                        _ => None,
-                    };
-                    backend.send_rich_message(
-                        target_peer,
-                        input,
-                        page,
-                        reply_to,
-                        self.compose.silent_mode,
-                    )
-                };
-                match res {
-                    Ok(msg) => {
-                        if edit_msg_id.is_some() {
-                            self.inner.update_message_in_place(msg);
-                            self.show_toast("Rich message updated", now_secs);
-                        } else {
-                            self.inner.append_message(msg, peer_info.summary.kind);
-                            self.show_toast("Rich message sent", now_secs);
-                        }
-                    }
-                    Err(err) => self.show_toast(err, now_secs),
-                }
-            }
-            self.rich_editor = None;
+            self.finish_rich_editor(ev, peer_id, backend, peer_info.summary.kind, now_secs);
         }
 
         if let Some(ref mut box_state) = self.location_box {

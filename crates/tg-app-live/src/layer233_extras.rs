@@ -348,7 +348,7 @@ fn suggested_post_from_tl(
     }
 }
 
-fn suggest_options_to_tl(opts: &SuggestOptions) -> tl_enums::SuggestedPost {
+pub(crate) fn suggest_options_to_tl(opts: &SuggestOptions) -> tl_enums::SuggestedPost {
     tl_enums::SuggestedPost::SuggestedPost(tl_types::SuggestedPost {
         accepted: false,
         rejected: false,
@@ -359,6 +359,45 @@ fn suggest_options_to_tl(opts: &SuggestOptions) -> tl_enums::SuggestedPost {
             .map(stars_amount_to_tl),
         schedule_date: opts.schedule_date,
     })
+}
+
+pub(crate) fn suggest_options_from_tl(post: &tl_enums::SuggestedPost) -> SuggestOptions {
+    let post = suggested_post_from_tl(post, false, false);
+    SuggestOptions {
+        price: post.price,
+        schedule_date: post.schedule_date,
+    }
+}
+
+/// Adds the message a direct-messages request created to the thread on screen.
+fn add_sent_monoforum_message(
+    live: &LiveSession,
+    updates: &tl_enums::Updates,
+    monoforum_peer_id: PeerId,
+    sublist_peer_id: PeerId,
+    suggest: Option<&SuggestOptions>,
+) -> Option<HistoryMessage> {
+    let (peer, id) = apply_updates_to_session(live, updates).last().copied()?;
+    let msg = read_session(live, |s| {
+        s.message(DataFullMsgId::new(to_data_peer(peer), to_data_msg(id)))
+            .map(|m| message_to_history_message(s, m))
+    })?;
+    with_state(live, |st| {
+        if let Some(opts) = suggest {
+            st.suggested_posts
+                .entry((monoforum_peer_id, msg.id))
+                .or_insert_with(|| SuggestedPostData {
+                    price: opts.price,
+                    schedule_date: opts.schedule_date,
+                    ..SuggestedPostData::default()
+                });
+        }
+        st.monoforum_messages
+            .entry((monoforum_peer_id, sublist_peer_id))
+            .or_default()
+            .push(msg.clone());
+    });
+    Some(msg)
 }
 
 fn sponsored_message_from_tl(msg: &tl_enums::SponsoredMessage) -> SponsoredMessageItem {
@@ -980,6 +1019,17 @@ impl Layer233ExtrasBackend for LiveSession {
         let mut msg_previews: HashMap<i32, (String, i32)> = HashMap::new();
         write_session(self, |s| {
             apply_tl_users_and_chats(s, &users, &chats);
+            for dialog in &dialogs {
+                if let tl_enums::SavedDialog::MonoForumDialog(mf) = dialog
+                    && let Some(draft) = mf.draft.as_ref().and_then(tg_api::convert::draft_from_tl)
+                {
+                    let sublist = data_peer_from_tl(&mf.peer);
+                    let key = tg_data::DraftKey::cloud(tg_data::MsgId::ZERO, sublist);
+                    if key != tg_data::DraftKey::NONE {
+                        s.set_draft(to_data_peer(monoforum_peer_id), key, draft);
+                    }
+                }
+            }
             let self_uid = s.self_user_id();
             for tl_msg in &messages {
                 if let Some(m) = message_from_tl(tl_msg, self_uid) {
@@ -1223,34 +1273,92 @@ impl Layer233ExtrasBackend for LiveSession {
             rich_message: None,
         };
         let updates = invoke_rpc(self, req)?;
-        let touched = apply_updates_to_session(self, &updates);
-        if let Some((tp, tm)) = touched.last().copied()
-            && let Some(msg) = read_session(self, |s| {
-                s.message(DataFullMsgId::new(to_data_peer(tp), to_data_msg(tm)))
-                    .map(|m| message_to_history_message(s, m))
-            })
-        {
-            with_state(self, |st| {
-                if let Some(ref opts) = suggest {
-                    st.suggested_posts
-                        .entry((monoforum_peer_id, msg.id))
-                        .or_insert(SuggestedPostData {
-                            price: opts.price,
-                            schedule_date: opts.schedule_date,
-                            accepted: false,
-                            rejected: false,
-                            paid_stars: false,
-                            paid_ton: false,
-                        });
-                }
-                st.monoforum_messages
-                    .entry((monoforum_peer_id, sublist_peer_id))
-                    .or_default()
-                    .push(msg.clone());
-            });
-            return Ok(msg);
-        }
-        Err("Monoforum message sent but server returned no message object.".to_owned())
+        add_sent_monoforum_message(
+            self,
+            &updates,
+            monoforum_peer_id,
+            sublist_peer_id,
+            suggest.as_ref(),
+        )
+        .ok_or_else(|| "Monoforum message sent but server returned no message object.".to_owned())
+    }
+
+    fn suggest_post_changes(
+        &mut self,
+        monoforum_peer_id: PeerId,
+        sublist_peer_id: PeerId,
+        is_admin: bool,
+        msg_id: MsgId,
+        suggest: SuggestOptions,
+    ) -> Result<(), String> {
+        let parent = resolve_input_peer(self, monoforum_peer_id)
+            .ok_or_else(|| "Monoforum peer not found.".to_owned())?;
+        let sublist = if is_admin {
+            Some(
+                resolve_input_peer(self, sublist_peer_id)
+                    .ok_or_else(|| "Sublist peer not found.".to_owned())?,
+            )
+        } else {
+            None
+        };
+        // Port of `Api::SendSuggest`: the post is forwarded into its own chat as an answer to
+        // itself, with the new terms; the sender's name stays only on a forwarded post.
+        let is_forward = read_session(self, |s| {
+            s.message(DataFullMsgId::new(
+                to_data_peer(monoforum_peer_id),
+                to_data_msg(msg_id),
+            ))
+            .is_some_and(|m| m.forward_from.is_some())
+        });
+        let random_id = with_state(self, Layer233LiveState::next_random_id);
+        let req = tl_fns::messages::ForwardMessages {
+            silent: false,
+            background: false,
+            with_my_score: false,
+            drop_author: !is_forward,
+            drop_media_captions: false,
+            noforwards: false,
+            allow_paid_floodskip: false,
+            from_ephemeral: false,
+            from_peer: parent.clone(),
+            id: vec![msg_id.0],
+            random_id: vec![random_id],
+            to_peer: parent,
+            top_msg_id: None,
+            reply_to: Some(tl_enums::InputReplyTo::Message(
+                tl_types::InputReplyToMessage {
+                    reply_to_msg_id: msg_id.0,
+                    top_msg_id: None,
+                    reply_to_peer_id: None,
+                    quote_text: None,
+                    quote_entities: None,
+                    quote_offset: None,
+                    monoforum_peer_id: sublist,
+                    todo_item_id: None,
+                    poll_option: None,
+                    quote_rich: None,
+                },
+            )),
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            video_timestamp: None,
+            allow_paid_stars: None,
+            suggested_post: Some(suggest_options_to_tl(&suggest)),
+        };
+        let updates = invoke_rpc(self, req)?;
+        // The answer may come without the message itself: then the update stream brings it.
+        let _ = add_sent_monoforum_message(
+            self,
+            &updates,
+            monoforum_peer_id,
+            sublist_peer_id,
+            Some(&suggest),
+        );
+        self.bridge_state().notify_ui();
+        Ok(())
     }
 
     fn suggested_post_for(&self, peer_id: PeerId, msg_id: MsgId) -> Option<SuggestedPostData> {

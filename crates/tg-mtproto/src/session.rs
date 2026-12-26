@@ -62,6 +62,9 @@ pub const SENT_CONTAINER_LIVES: Duration = Duration::from_secs(600);
 pub const FAST_REQUEST_DURATION: Duration = Duration::from_millis(500);
 /// Maximum reconnect backoff delay (`64000ms` from `SessionPrivate::retryByTimer`).
 pub const MAX_RETRY_BACKOFF_MS: u64 = 64_000;
+/// Longest pause between connection attempts while the network is out (`kOutageRetryInterval`), counted from
+/// the start of the last attempt. Only a server that asks for less traffic (-429) gets the full backoff.
+pub const OUTAGE_RETRY_INTERVAL_MS: u64 = 4_000;
 /// Number of future salts requested in `get_future_salts`.
 pub const DEFAULT_FUTURE_SALTS_COUNT: i32 = 32;
 /// `http_wait.max_delay` in milliseconds (`MTP_http_wait(100, 30, 25000)` in `session_private.cpp`).
@@ -1970,6 +1973,18 @@ pub const fn next_retry_backoff_ms(current_ms: u64) -> u64 {
     }
 }
 
+/// The pause before the next connection attempt (`SessionPrivate::restart`): the backoff while it is short or
+/// after a transport flood, else what is left of [`OUTAGE_RETRY_INTERVAL_MS`] since the last attempt began.
+pub const fn retry_wait_ms(backoff_ms: u64, transport_flood: bool, attempt_took_ms: u64) -> u64 {
+    if transport_flood || backoff_ms <= OUTAGE_RETRY_INTERVAL_MS {
+        return backoff_ms;
+    }
+    match OUTAGE_RETRY_INTERVAL_MS.saturating_sub(attempt_took_ms) {
+        0 => 1,
+        left => left,
+    }
+}
+
 /// Sleeps until `deadline`, or forever when there is none (a disabled `select!` timer).
 async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
@@ -2136,6 +2151,7 @@ impl SessionHandle {
             waiters: HashMap::new(),
             ping_waiters: HashMap::new(),
             retry_ms: 1,
+            transport_flood: false,
         };
         tokio::spawn(runner.run());
         Self {
@@ -2250,6 +2266,8 @@ struct SessionRunner {
     waiters: HashMap<RequestId, oneshot::Sender<Result<Vec<u8>, InvocationError>>>,
     ping_waiters: HashMap<u64, oneshot::Sender<Result<mtp_types::Pong, InvocationError>>>,
     retry_ms: u64,
+    /// The server answered -429 since the last working connection.
+    transport_flood: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2284,6 +2302,32 @@ impl SessionRunner {
         }
     }
 
+    /// The connection works again (`SessionPrivate::resetRetryTimeout`).
+    fn reset_retry(&mut self) {
+        self.retry_ms = 1;
+        self.transport_flood = false;
+    }
+
+    fn note_transport_error(&mut self, err: &TransportError) {
+        if matches!(
+            err,
+            TransportError::ServerError(TransportErrorCode::TransportFlood)
+        ) {
+            self.transport_flood = true;
+        }
+    }
+
+    /// Announces the pause before the next attempt and moves the backoff on.
+    fn plan_retry(&mut self, attempt_started: Instant) -> Duration {
+        let took = u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let wait = retry_wait_ms(self.retry_ms, self.transport_flood, took);
+        self.set_connection_state(ConnectionState::Waiting {
+            retry_after_ms: wait,
+        });
+        self.retry_ms = next_retry_backoff_ms(self.retry_ms);
+        Duration::from_millis(wait)
+    }
+
     async fn run(mut self) {
         let dc_type = self.dc_options.dc_type(self.shifted_dc_id);
         let mut state = SessionState::new(
@@ -2298,6 +2342,7 @@ impl SessionRunner {
         let mut watchdog = ReceiveWatchdog::new();
 
         loop {
+            let attempt_started = Instant::now();
             // Drain any immediately queued commands before connecting (including Shutdown).
             while let Ok(cmd) = self.cmd_rx.try_recv() {
                 if self.apply_command(cmd, &mut state) {
@@ -2344,7 +2389,7 @@ impl SessionRunner {
                             match cmd {
                                 None | Some(SessionCommand::Shutdown) => break ConnectOutcome::Shutdown,
                                 Some(SessionCommand::Restart) => {
-                                    self.retry_ms = 1;
+                                    self.reset_retry();
                                     break ConnectOutcome::Restart;
                                 }
                                 Some(other) => {
@@ -2371,17 +2416,14 @@ impl SessionRunner {
                     return;
                 }
                 ConnectOutcome::Failed(err) => {
+                    self.note_transport_error(&err);
                     debug!(
                         dc = self.shifted_dc_id,
                         error = %err,
                         retry_ms = self.retry_ms,
                         "transport connect failed"
                     );
-                    let wait = Duration::from_millis(self.retry_ms);
-                    self.set_connection_state(ConnectionState::Waiting {
-                        retry_after_ms: self.retry_ms,
-                    });
-                    self.retry_ms = next_retry_backoff_ms(self.retry_ms);
+                    let wait = self.plan_retry(attempt_started);
                     if self.sleep_or_commands(wait, &mut state).await {
                         self.set_connection_state(ConnectionState::Disconnected);
                         self.release_pending_bind(&mut state);
@@ -2425,19 +2467,18 @@ impl SessionRunner {
                         "no reply during auth key creation, reconnecting"
                     );
                     conn.close().await;
-                    self.retry_ms = 1;
+                    self.reset_retry();
                     self.set_connection_state(ConnectionState::Connecting);
                     continue;
                 }
                 Err(err) => {
+                    if let InvocationError::Transport(err) = &err {
+                        self.note_transport_error(err);
+                    }
                     warn!(dc = self.shifted_dc_id, error = %err, "auth key setup failed");
                     watchdog.connection_closed();
                     conn.close().await;
-                    let wait = Duration::from_millis(self.retry_ms);
-                    self.set_connection_state(ConnectionState::Waiting {
-                        retry_after_ms: self.retry_ms,
-                    });
-                    self.retry_ms = next_retry_backoff_ms(self.retry_ms);
+                    let wait = self.plan_retry(attempt_started);
                     if self.sleep_or_commands(wait, &mut state).await {
                         self.set_connection_state(ConnectionState::Disconnected);
                         self.release_pending_bind(&mut state);
@@ -2478,18 +2519,14 @@ impl SessionRunner {
                     return;
                 }
                 DriveExit::Restart => {
-                    self.retry_ms = 1;
+                    self.reset_retry();
                     self.set_connection_state(ConnectionState::Connecting);
                     continue;
                 }
                 DriveExit::Disconnected => {}
             }
 
-            let wait = Duration::from_millis(self.retry_ms);
-            self.set_connection_state(ConnectionState::Waiting {
-                retry_after_ms: self.retry_ms,
-            });
-            self.retry_ms = next_retry_backoff_ms(self.retry_ms);
+            let wait = self.plan_retry(attempt_started);
             if self.sleep_or_commands(wait, &mut state).await {
                 self.set_connection_state(ConnectionState::Disconnected);
                 self.release_pending_bind(&mut state);
@@ -2534,7 +2571,7 @@ impl SessionRunner {
                     cmd = self.cmd_rx.recv() => match cmd {
                         None | Some(SessionCommand::Shutdown) => return Ok(KeySetup::Shutdown),
                         Some(SessionCommand::Restart) => {
-                            self.retry_ms = 1;
+                            self.reset_retry();
                             return Ok(KeySetup::Restart);
                         }
                         Some(other) => {
@@ -2740,7 +2777,7 @@ impl SessionRunner {
                     match cmd {
                         None | Some(SessionCommand::Shutdown) => return DriveExit::Shutdown,
                         Some(SessionCommand::Restart) => {
-                            self.retry_ms = 1;
+                            self.reset_retry();
                             return DriveExit::Restart;
                         }
                         Some(other) => {
@@ -2773,7 +2810,7 @@ impl SessionRunner {
                                     return DriveExit::Disconnected;
                                 }
                             };
-                            self.retry_ms = 1;
+                            self.reset_retry();
                             let outcome = state.handle_decrypted(envelope);
                             self.dispatch_events(outcome.events, state);
                             match outcome.action {
@@ -2835,6 +2872,7 @@ impl SessionRunner {
                             return DriveExit::Disconnected;
                         }
                         Err(err) => {
+                            self.note_transport_error(&err);
                             debug!(dc = self.shifted_dc_id, error = %err, "connection receive error");
                             return DriveExit::Disconnected;
                         }
@@ -3031,7 +3069,7 @@ impl SessionRunner {
                     match cmd {
                         None | Some(SessionCommand::Shutdown) => return true,
                         Some(SessionCommand::Restart) => {
-                            self.retry_ms = 1;
+                            self.reset_retry();
                             return false;
                         }
                         Some(other) => {

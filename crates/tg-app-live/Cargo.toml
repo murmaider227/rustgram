@@ -11,7 +11,7 @@ egui = { workspace = true }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 num-bigint = "0.4"
 raw-window-handle = "0.6.2"
-reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls", "socks"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tg-api = { path = "../tg-api" }

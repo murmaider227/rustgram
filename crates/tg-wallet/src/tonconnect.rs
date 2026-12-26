@@ -1495,7 +1495,7 @@ pub fn parse_sse_events(body: &str) -> Vec<BridgeEvent> {
 #[derive(Debug, Clone)]
 pub struct HttpTonConnectBridge {
     config: TonConnectBridgeConfig,
-    http: reqwest::Client,
+    http: crate::http_client::ProxiedClient,
 }
 
 impl HttpTonConnectBridge {
@@ -1506,9 +1506,7 @@ impl HttpTonConnectBridge {
                 "bridge_url must be configured".to_owned(),
             ));
         }
-        let http = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .build()
+        let http = crate::http_client::ProxiedClient::new(config.timeout)
             .map_err(|e| WalletError::TonConnect(format!("bridge HTTP build: {e}")))?;
         Ok(Self { config, http })
     }
@@ -1529,6 +1527,8 @@ impl TonConnectBridge for HttpTonConnectBridge {
             );
             let resp = self
                 .http
+                .get()
+                .map_err(|e| WalletError::TonConnect(format!("bridge HTTP build: {e}")))?
                 .post(&url)
                 .header(reqwest::header::CONTENT_TYPE, "text/plain")
                 .body(encrypted_base64.to_owned())
@@ -1558,6 +1558,8 @@ impl TonConnectBridge for HttpTonConnectBridge {
             };
             let resp = self
                 .http
+                .get()
+                .map_err(|e| WalletError::TonConnect(format!("bridge HTTP build: {e}")))?
                 .get(&url)
                 .header(reqwest::header::ACCEPT, "text/event-stream")
                 .send()
@@ -1584,6 +1586,8 @@ impl TonConnectBridge for HttpTonConnectBridge {
         Box::pin(async move {
             let resp = self
                 .http
+                .get()
+                .map_err(|e| WalletError::TonConnect(format!("bridge HTTP build: {e}")))?
                 .get(manifest_url)
                 .send()
                 .await

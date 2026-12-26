@@ -1,8 +1,12 @@
 //! Text typed before an edit, and text of a refused message, stay with the user
 //! (`HistoryWidget::cancelEdit`, `ApiWrap::sendMessageFail`).
 
+use super::HistoryWidget;
 use super::compose::{ComposeControls, ComposeMode};
-use tg_app_core::stand_in::types::MsgId;
+use super::mock::MockHistoryStore;
+use tg_app_core::history::backend::HistoryBackend;
+use tg_app_core::history::sections_model::ThreadKey;
+use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_text::TextWithEntities;
 
 fn typed(text: &str) -> ComposeControls {
@@ -61,4 +65,40 @@ fn a_refused_message_returns_with_its_reply_but_never_over_new_text() {
     let mut busy = typed("new text");
     busy.restore_refused(TextWithEntities::simple("sorry"), None, None);
     assert_eq!(busy.text, "new text");
+}
+
+#[test]
+fn a_comment_typed_under_a_forward_is_a_draft() {
+    let mut compose = typed("look at this");
+    compose.start_forward(PeerId(5), vec![MsgId(1)], "1 message".to_owned());
+    let draft = compose.current_rich_draft().expect("the comment");
+    assert_eq!(draft.text.text, "look at this");
+}
+
+#[test]
+fn closing_the_window_saves_the_text_of_the_open_chat_once() {
+    let peer = PeerId(4242);
+    let stored = |backend: &MockHistoryStore| {
+        backend
+            .load_rich_draft(ThreadKey::Main(peer))
+            .map(|d| d.text.text)
+    };
+    let mut backend = MockHistoryStore::new();
+    let mut widget = HistoryWidget::new();
+    widget.compose.text = "nothing open".to_owned();
+    widget.save_open_draft(&mut backend);
+    assert_eq!(stored(&backend), None);
+
+    widget.active_peer = peer;
+    widget.compose.text = "typed a moment ago".to_owned();
+    widget.save_open_draft(&mut backend);
+    assert_eq!(stored(&backend).as_deref(), Some("typed a moment ago"));
+
+    backend.save_rich_draft(ThreadKey::Main(peer), None);
+    widget.save_open_draft(&mut backend);
+    assert_eq!(
+        stored(&backend),
+        None,
+        "an untouched field is not saved again"
+    );
 }

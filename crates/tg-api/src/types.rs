@@ -66,6 +66,9 @@ pub struct SendOptions {
     pub effect_id: Option<i64>,
     /// Optional approved paid stars (`allow_paid_stars`).
     pub allow_paid_stars: Option<i64>,
+    /// Link preview the user chose (`Data::WebPageDraft`): the message goes out through
+    /// `messages.sendMedia` with it.
+    pub web_page: Option<tl_types::InputMediaWebPage>,
 }
 
 /// Returns the exact default `tg_tl::types::CodeSettings` sent by Telegram Desktop

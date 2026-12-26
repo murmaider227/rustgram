@@ -720,6 +720,8 @@ impl LiveActiveWorkspace {
             notify_tray.on_exit();
         }
         self.live_session.stop_all_prolong_web_views();
+        self.controller.save_open_draft();
+        self.live_session.finish_drafts();
         self.controller.flush_settings();
     }
 
@@ -2558,6 +2560,9 @@ impl LiveAppHost {
             true,
             true,
         );
+        with_manager(&intro_phase.manager, |mgr| {
+            host.attach_drafts(intro_phase.active_index, mgr);
+        });
         if let Some(ctx) = self.egui_ctx.as_ref() {
             with_manager(&intro_phase.manager, |mgr| {
                 crate::live::wallet::install_live_wallet_for_account(
@@ -3017,6 +3022,7 @@ fn build_phase_after_unlock_with(
                 slot == target_active,
                 true,
             );
+            host.attach_drafts(slot, &manager);
             if let Some(ctx) = egui_ctx.as_ref() {
                 crate::live::wallet::install_live_wallet_for_account(ctx, slot, &host, &manager);
             }
