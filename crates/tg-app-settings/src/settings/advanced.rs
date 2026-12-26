@@ -1163,7 +1163,10 @@ pub fn render_advanced_section(
     );
 
     let send_to_lbl = tr::lng_settings_add_sendto();
-    if settings_checkbox_row(ui, &mut global.send_to_menu, &send_to_lbl, true, colors).changed() {
+    // The "Send to" menu exists in Windows Explorer only.
+    if cfg!(windows)
+        && settings_checkbox_row(ui, &mut global.send_to_menu, &send_to_lbl, true, colors).changed()
+    {
         let res = apply_send_to_shortcut(global.send_to_menu);
         out.toast = Some(match res {
             Ok(()) => strings::SEND_TO_UPDATED_TOAST.to_owned(),
@@ -1627,7 +1630,24 @@ fn toggle_panel(slot: &mut AdvancedSubPanel, target: AdvancedSubPanel) {
     }
 }
 
-fn render_proxy_editor(
+/// MTProto and Web proxies cannot carry web requests (`tg_transport::http_proxy`).
+fn carries_only_telegram(proxy_type: CoreProxyType) -> bool {
+    matches!(proxy_type, CoreProxyType::Mtproto | CoreProxyType::Web)
+}
+
+fn proxy_only_telegram_note(ui: &mut Ui, colors: &dyn Colors) {
+    ui.add_space(6.0);
+    ui.add(
+        Label::new(
+            egui::RichText::new(strings::PROXY_ONLY_TELEGRAM_NOTE)
+                .font(font_id_from_style(st::normal_font))
+                .color(colors.color("windowSubTextFg")),
+        )
+        .wrap(),
+    );
+}
+
+pub(super) fn render_proxy_editor(
     ui: &mut Ui,
     state: &mut AdvancedState,
     core: &mut CoreSettings,
@@ -1709,6 +1729,12 @@ fn render_proxy_editor(
                 out.proxy_enabled = Some(mode == ProxySettingsMode::Enabled);
                 proxy_dirty = true;
             }
+        }
+
+        let note_shown =
+            core.proxy.is_enabled() && carries_only_telegram(core.proxy.selected().proxy_type);
+        if note_shown {
+            proxy_only_telegram_note(ui, colors);
         }
 
         ui.add_space(6.0);
@@ -2031,6 +2057,9 @@ fn render_proxy_editor(
                     .show(ui);
                 }
                 CoreProxyType::None => {}
+            }
+            if !note_shown && carries_only_telegram(state.proxy_form.proxy_type) {
+                proxy_only_telegram_note(ui, colors);
             }
             if let Some(err) = &state.proxy_form.error {
                 ui.add_space(4.0);

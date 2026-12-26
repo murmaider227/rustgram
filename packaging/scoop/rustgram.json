@@ -1,5 +1,5 @@
 {
-    "version": "0.1.0-alpha.2",
+    "version": "0.2.0-alpha.7",
     "description": "An unofficial Telegram desktop client written in Rust, ported from Telegram Desktop (pre-release).",
     "homepage": "https://github.com/murmaider227/rustgram",
     "license": {
@@ -12,8 +12,8 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/murmaider227/rustgram/releases/download/v0.1.0-alpha.2/rustgram-0.1.0-alpha.2-win-x64-portable.zip",
-            "hash": "1c21a82878ebba33799930001a898a6d9057e8c278616a139896229f1b19255e"
+            "url": "https://github.com/murmaider227/rustgram/releases/download/v0.2.0-alpha.7/rustgram-0.2.0-alpha.7-win-x64-portable.zip",
+            "hash": "947eb8850f3b89d0b0f5788c97df6f1972d1ede52540e19c6fea65d5b598c060"
         }
     },
     "bin": "rustgram.exe",

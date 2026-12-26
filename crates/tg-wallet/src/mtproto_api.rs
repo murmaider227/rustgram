@@ -2701,7 +2701,10 @@ pub fn parse_server_transaction(tx: tl_enums::WalletTransaction) -> ServerWallet
                     },
                 }
             }
-            tl_enums::WalletTransactionPeer::Unsupported => ServerTransactionPeer::Unsupported,
+            // Gifts sold on-chain and staking are not ported.
+            tl_enums::WalletTransactionPeer::OnchainGift(_)
+            | tl_enums::WalletTransactionPeer::Staking(_)
+            | tl_enums::WalletTransactionPeer::Unsupported => ServerTransactionPeer::Unsupported,
         });
 
         if let Some(raw_nft) = data.nft

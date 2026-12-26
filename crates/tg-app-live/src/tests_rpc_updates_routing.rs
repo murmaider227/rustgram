@@ -857,6 +857,7 @@ fn edit_message_message_not_modified_after_retry_syncs_difference_and_converges(
     rpc.enqueue_ok(
         tl_fns::updates::GetDifference::CONSTRUCTOR_ID,
         &tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+            topics: None,
             new_messages: Vec::new(),
             new_encrypted_messages: Vec::new(),
             other_updates: vec![tl_enums::Update::EditMessage(tl_types::UpdateEditMessage {

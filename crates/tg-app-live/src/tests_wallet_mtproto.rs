@@ -273,6 +273,7 @@ fn refresh_uses_mtproto_wallet_rpcs_and_shifted_webfile_dc_toncenter() {
             balance: 12_500_000_000,
             transactions: vec![tl_enums::WalletTransaction::WalletTransaction(
                 tl_types::WalletTransaction {
+                    suspected_spam: false,
                     incoming: true,
                     gasless: false,
                     failed: false,
@@ -482,6 +483,11 @@ fn card_stickers_and_move_to_gifts_require_confirmation_and_call_mtproto_rpcs() 
         attributes: None,
         extra: None,
         gift: Some(tl_enums::StarGift::Unique(tl_types::StarGiftUnique {
+            onchain_sale: false,
+            fixed_sale: false,
+            my_sale: false,
+            offer_min_amount: None,
+            fee_bps: None,
             require_premium: false,
             resale_ton_only: false,
             theme_available: false,

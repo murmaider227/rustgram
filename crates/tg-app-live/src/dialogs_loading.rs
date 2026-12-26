@@ -57,6 +57,8 @@ pub(crate) struct DialogsPreload {
     archive_page_wanted: bool,
     /// Folders were (re)loaded and their include/pinned peers still have to be checked.
     exceptions_pending: bool,
+    /// Their request is on its way; the pages do not wait for it.
+    exceptions_running: bool,
     /// Filters to hand to the runtime's loader with the next exceptions request.
     pending_filters: Option<tl_types::messages::DialogFilters>,
     /// No new request before this moment after a failed one.
@@ -84,7 +86,11 @@ impl DialogsPreload {
     /// Picks the next request like `ApiWrap::requestMoreDialogsIfNeeded`.
     fn next_step(&mut self, lists: ListsSnapshot) -> Step {
         let main_done = lists.main_loaded || self.main_exhausted;
-        if self.exceptions_pending && (main_done || lists.main_count >= LOAD_EXCEPTIONS_AFTER) {
+        if self.exceptions_pending
+            && !self.exceptions_running
+            && (main_done || lists.main_count >= LOAD_EXCEPTIONS_AFTER)
+        {
+            self.exceptions_running = true;
             return Step::Exceptions(self.pending_filters.take());
         }
         if !main_done {
@@ -152,7 +158,7 @@ impl LiveSession {
     pub fn dialogs_preload_running(&self) -> bool {
         self.cache
             .lock()
-            .map(|c| c.dialogs_preload.running)
+            .map(|c| c.dialogs_preload.running || c.dialogs_preload.exceptions_running)
             .unwrap_or(false)
     }
 }
@@ -168,10 +174,46 @@ fn spawn_loading_task(
     });
 }
 
+/// Requests one batch of the chats that folders name and no page brought.
+fn spawn_exceptions(
+    runtime: Arc<SessionRuntime<ErasedRpcClient>>,
+    cache: Arc<Mutex<LiveSessionCache>>,
+    bridge: Arc<LiveBridgeState>,
+    filters: Option<tl_types::messages::DialogFilters>,
+) {
+    let handle = runtime.tokio_handle().clone();
+    handle.spawn(async move {
+        let res = with_rpc_timeout(PAGE_TIMEOUT, runtime.load_filter_exceptions(filters)).await;
+        let go_on = match cache.lock() {
+            Ok(mut c) => {
+                let state = &mut c.dialogs_preload;
+                state.exceptions_running = false;
+                // Folders that were loaded again meanwhile still have to be checked. A failed
+                // batch is dropped from the queue like in `loadNextExceptions`'s fail handler; the
+                // chats still show once a page brings them.
+                if !matches!(res, Ok(true)) && state.pending_filters.is_none() {
+                    state.exceptions_pending = false;
+                }
+                state.settled = false;
+                !std::mem::replace(&mut state.running, true)
+            }
+            Err(_) => return,
+        };
+        match res {
+            Ok(true) => bridge.notify_ui(),
+            Ok(false) => {}
+            Err(err) => debug!(error = %err, "messages.getPeerDialogs for folder chats failed"),
+        }
+        if go_on {
+            spawn_loading_task(runtime, cache, bridge);
+        }
+    });
+}
+
 async fn run_loading(
-    runtime: &SessionRuntime<ErasedRpcClient>,
-    cache: &Mutex<LiveSessionCache>,
-    bridge: &LiveBridgeState,
+    runtime: &Arc<SessionRuntime<ErasedRpcClient>>,
+    cache: &Arc<Mutex<LiveSessionCache>>,
+    bridge: &Arc<LiveBridgeState>,
 ) {
     loop {
         let lists = lists_snapshot(runtime).await;
@@ -188,29 +230,23 @@ async fn run_loading(
         };
         match step {
             Step::Idle => return,
-            Step::Exceptions(filters) => {
-                let res =
-                    with_rpc_timeout(PAGE_TIMEOUT, runtime.load_filter_exceptions(filters)).await;
-                match res {
-                    Ok(true) => bridge.notify_ui(),
-                    Ok(false) => set_state(cache, |s| s.exceptions_pending = false),
-                    Err(err) => {
-                        // The batch is dropped from the queue like in `loadNextExceptions`'s
-                        // fail handler; the chats still show once a page brings them.
-                        debug!(error = %err, "messages.getPeerDialogs for folder chats failed");
-                        set_state(cache, |s| s.exceptions_pending = false);
-                    }
-                }
-            }
+            Step::Exceptions(filters) => spawn_exceptions(
+                Arc::clone(runtime),
+                Arc::clone(cache),
+                Arc::clone(bridge),
+                filters,
+            ),
             Step::Page(folder_id) => {
                 match with_rpc_timeout(PAGE_TIMEOUT, runtime.load_dialogs_page(folder_id)).await {
-                    Ok(Some(page)) => {
-                        if page.dialogs.is_empty() && !page.folder_done {
+                    Ok(page) => {
+                        if page.is_none_or(|p| p.dialogs.is_empty() && !p.folder_done) {
                             mark_exhausted(cache, folder_id);
+                        }
+                        if folder_id == MAIN_FOLDER_ID {
+                            main_list_arrived(cache, bridge);
                         }
                         bridge.notify_ui();
                     }
-                    Ok(None) => mark_exhausted(cache, folder_id),
                     Err(err) => {
                         // The loader retries by itself after a pause (TGB-2919); before, only
                         // the next chat-list read from the UI did, so the window polled it.
@@ -224,6 +260,17 @@ async fn run_loading(
                 }
             }
         }
+    }
+}
+
+/// Ends the main list's "Loading..." state when the first request failed and a later one answered.
+fn main_list_arrived(cache: &Mutex<LiveSessionCache>, bridge: &LiveBridgeState) {
+    let was_pending = cache
+        .lock()
+        .is_ok_and(|mut c| std::mem::take(&mut c.main_dialogs_pending));
+    if was_pending {
+        // An account without chats changes nothing else the list could notice.
+        bridge.mark_views_changed();
     }
 }
 
@@ -283,8 +330,13 @@ mod tests {
             state.next_step(lists(false, LOAD_EXCEPTIONS_AFTER)),
             Step::Exceptions(None)
         ));
-        state.exceptions_pending = false;
+        // The folder chats are on their way: the pages go on.
         assert!(matches!(state.next_step(lists(true, 300)), Step::Page(1)));
+        state.exceptions_running = false;
+        assert!(matches!(
+            state.next_step(lists(true, 300)),
+            Step::Exceptions(None)
+        ));
     }
 
     #[test]

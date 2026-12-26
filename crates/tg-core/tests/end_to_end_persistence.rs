@@ -151,6 +151,7 @@ fn end_to_end_two_accounts_passcode_settings_langpack_mtp_drafts_restart() {
             anchor: 13,
             scroll: 0,
         },
+        ..StoredDraft::default()
     };
 
     let mut expected_settings = CoreSettings {

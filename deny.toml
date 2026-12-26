@@ -8,7 +8,11 @@ all-features = false
 # RustSec advisory database: known vulnerabilities, unmaintained and yanked crates fail the check.
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # curve25519-dalek 4.1.3 (through ed25519-dalek 2 and crypto_box): its AVX-512 code is compiled only by a
+    # nightly compiler. Rustgram is built with stable Rust. Remove when those two move to version 5.1 or newer.
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 # Every dependency must be usable in a GPL-3.0-or-later program. GPL-2.0-only is not in the list:

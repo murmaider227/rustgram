@@ -620,7 +620,15 @@ impl AutostartProvider for WindowsRunKeyAutostartProvider {
                 StartupTaskState::Disabled
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let dir = crate::linux::desktop::autostart_dir()?;
+            Ok(match crate::linux::desktop::autostart_command_in(&dir)? {
+                Some(_) => StartupTaskState::Enabled,
+                None => StartupTaskState::Disabled,
+            })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             Err(PlatformError::Unsupported)
         }
@@ -652,7 +660,17 @@ impl AutostartProvider for WindowsRunKeyAutostartProvider {
                 Ok(StartupTaskState::Disabled)
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux::desktop::set_autostart_in(
+                &crate::linux::desktop::autostart_dir()?,
+                &self.entry.executable,
+                &self.entry.arguments,
+                enabled,
+            )?;
+            self.query_state()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = enabled;
             Err(PlatformError::Unsupported)
@@ -683,7 +701,11 @@ impl AutostartProvider for WindowsRunKeyAutostartProvider {
                 Some(self.entry.app_name.as_str()),
             ))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux::desktop::autostart_command_in(&crate::linux::desktop::autostart_dir()?)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             Err(PlatformError::Unsupported)
         }

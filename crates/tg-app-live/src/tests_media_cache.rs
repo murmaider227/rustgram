@@ -1778,11 +1778,12 @@ fn live_inline_gif_video_sticker_static_sticker_audio_and_reopened_tgs_disk_cach
     assert_eq!(d_audio.music_duration_secs, Some(187));
 
     // Reopen MediaCache from disk with cold in-memory Lottie map and confirm .tgs reloads from disk.
-    let cold_cache = LiveMediaCache::open(dir.path().join("media_cache")).expect("reopen cache");
-    assert_eq!(
-        cold_cache.cached_lottie_json_for_doc(&tgs_doc).as_deref(),
-        Some(expected_json)
-    );
+    // The bytes reach the disk after they are in memory, so it may take several tries.
+    assert!(wait_until(|| {
+        let cold_cache =
+            LiveMediaCache::open(dir.path().join("media_cache")).expect("reopen cache");
+        cold_cache.cached_lottie_json_for_doc(&tgs_doc).as_deref() == Some(expected_json)
+    }));
 }
 
 mod file_reference_refresh;

@@ -179,7 +179,12 @@ pub fn check_url_scheme(root: &RegistryRoot, desc: &UrlSchemeDescriptor) -> Resu
     {
         win_reg::full_register(root, desc, false)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = root;
+        crate::linux::desktop::check_url_scheme(desc)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (root, desc);
         Err(PlatformError::Unsupported)
@@ -201,7 +206,12 @@ pub fn register_url_scheme(root: &RegistryRoot, desc: &UrlSchemeDescriptor) -> R
             )))
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = root;
+        crate::linux::desktop::register_url_scheme(desc)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (root, desc);
         Err(PlatformError::Unsupported)
@@ -222,7 +232,12 @@ pub fn unregister_url_scheme(root: &RegistryRoot, desc: &UrlSchemeDescriptor) ->
         win_reg::unregister_legacy(root, desc);
         Ok(true)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = root;
+        crate::linux::desktop::unregister_url_scheme(desc)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (root, desc);
         Err(PlatformError::Unsupported)
@@ -294,7 +309,11 @@ pub fn startup_folder_dir() -> Result<PathBuf> {
     {
         crate::app_id::win_impl::known_folder_path(&windows::Win32::UI::Shell::FOLDERID_Startup)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::desktop::autostart_dir()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Err(PlatformError::Unsupported)
     }
@@ -317,6 +336,14 @@ pub fn send_to_folder_dir() -> Result<PathBuf> {
 /// Mirrors `AutostartToggle` / `ManageAppLink(FOLDERID_Startup, L"-autostart", ...)`
 /// in `specific_win.cpp`.
 pub fn set_autostart_in(startup_dir: &Path, config: &AppLinkConfig, enabled: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::desktop::set_autostart_in(
+        startup_dir,
+        &config.executable,
+        &["-autostart".to_owned()],
+        enabled,
+    );
+    #[cfg(not(target_os = "linux"))]
     manage_app_link_in(
         startup_dir,
         config,
@@ -328,6 +355,15 @@ pub fn set_autostart_in(startup_dir: &Path, config: &AppLinkConfig, enabled: boo
 
 /// Check whether the autostart shortcut exists inside `startup_dir`.
 pub fn is_autostart_enabled_in(startup_dir: &Path, shortcut_name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = shortcut_name;
+        matches!(
+            crate::linux::desktop::autostart_command_in(startup_dir),
+            Ok(Some(_))
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
     startup_dir.join(shortcut_name).exists()
 }
 

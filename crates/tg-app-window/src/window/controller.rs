@@ -872,6 +872,11 @@ impl WindowController {
         }
     }
 
+    /// Saves the text in the open chat's field before the window goes away.
+    pub fn save_open_draft(&mut self) {
+        self.main_widget.save_open_draft(&mut *self.session_backend);
+    }
+
     /// Switches into the authenticated main workspace (`Controller::setupMain`).
     pub fn setup_main(&mut self) {
         let mut session =
@@ -1798,7 +1803,9 @@ impl WindowController {
             session.show_peer_history(peer_id, SectionShow::clear_stack(), msg_id);
         }
         if let Some(draft_text) = draft {
-            self.main_widget.history_mut().compose_mut().text = draft_text;
+            self.main_widget
+                .history_mut()
+                .add_text_on_open(peer_id, draft_text);
         }
         self.main_widget
             .notify_external_message(peer_id, &*self.session_backend);

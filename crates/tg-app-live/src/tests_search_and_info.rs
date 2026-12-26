@@ -358,6 +358,7 @@ fn syn_webpage_media(url: &str, title: &str) -> tl_enums::MessageMedia {
 
 fn syn_dialog(peer_uid: i64, top_message: i32) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -587,6 +588,7 @@ impl Harness {
         fake.enqueue_ok(
             tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
             &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                topics: None,
                 dialogs: vec![syn_dialog(uid_alpha, 10)],
                 messages: vec![top_msg],
                 chats: Vec::new(),
@@ -596,6 +598,7 @@ impl Harness {
         fake.enqueue_ok(
             tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
             &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                topics: None,
                 dialogs: Vec::new(),
                 messages: Vec::new(),
                 chats: Vec::new(),

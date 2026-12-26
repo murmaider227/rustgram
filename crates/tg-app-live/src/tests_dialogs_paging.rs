@@ -2,6 +2,7 @@
 //! chats than one `messages.getDialogs` page (the server caps pages at 100 like Telegram).
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use tg_tl::{
     Deserializable, Identifiable, RemoteCall, Serializable, enums as tl_enums, functions as tl_fns,
     types as tl_types,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::convert::to_data_peer;
 use crate::session::LiveSession;
@@ -142,6 +143,7 @@ fn top_message_id(index: usize) -> i32 {
 
 fn tl_dialog(index: usize) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -405,6 +407,7 @@ fn empty_state() -> tl_enums::updates::State {
 fn peer_dialogs(indices: &[usize]) -> tl_enums::messages::PeerDialogs {
     let p = payload(indices);
     tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+        topics: None,
         dialogs: p.dialogs,
         messages: p.messages,
         chats: p.chats,
@@ -448,6 +451,13 @@ struct FakeServer {
     updates_tx: broadcast::Sender<tl_enums::Updates>,
     /// The main-list `messages.getDialogs` call (1-based) that fails once.
     fail_main_page: Arc<Mutex<Option<usize>>>,
+    /// Every main-list page fails while this is set.
+    main_list_down: Arc<AtomicBool>,
+    /// `messages.getPinnedDialogs` gets no answer until this says `false`.
+    pinned_held: Arc<watch::Sender<bool>>,
+    peer_dialogs_held: Arc<watch::Sender<bool>>,
+    /// `messages.getPeerDialogs` requests that arrived, answered or not.
+    peer_dialogs_asked: Arc<AtomicUsize>,
 }
 
 impl FakeServer {
@@ -458,6 +468,10 @@ impl FakeServer {
             peer_dialog_requests: Arc::new(Mutex::new(Vec::new())),
             updates_tx,
             fail_main_page: Arc::new(Mutex::new(None)),
+            main_list_down: Arc::new(AtomicBool::new(false)),
+            pinned_held: Arc::new(watch::Sender::new(false)),
+            peer_dialogs_held: Arc::new(watch::Sender::new(false)),
+            peer_dialogs_asked: Arc::default(),
         }
     }
 
@@ -493,6 +507,9 @@ impl FakeServer {
                 .expect("calls")
                 .push((ctor, req.folder_id));
             if req.folder_id != Some(1) {
+                if self.main_list_down.load(Ordering::SeqCst) {
+                    return Err(InvocationError::Transport("server is down".to_owned()));
+                }
                 let mut fail = self.fail_main_page.lock().expect("fail");
                 if *fail == Some(self.get_dialogs_calls(0)) {
                     *fail = None;
@@ -512,6 +529,7 @@ impl FakeServer {
             let p = payload(&page);
             return Ok(
                 tl_enums::messages::Dialogs::Slice(tl_types::messages::DialogsSlice {
+                    topics: None,
                     count,
                     dialogs: p.dialogs,
                     messages: p.messages,
@@ -568,6 +586,15 @@ impl RpcClient for FakeServer {
     ) -> Result<R::Return, Self::Error> {
         let bytes = req.to_bytes();
         let ctor = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if ctor == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID {
+            let mut held = self.pinned_held.subscribe();
+            let _ = held.wait_for(|held| !held).await;
+        }
+        if ctor == tl_fns::messages::GetPeerDialogs::CONSTRUCTOR_ID {
+            self.peer_dialogs_asked.fetch_add(1, Ordering::SeqCst);
+            let mut held = self.peer_dialogs_held.subscribe();
+            let _ = held.wait_for(|held| !held).await;
+        }
         let raw = self.answer(ctor, &bytes)?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
     }
@@ -584,12 +611,15 @@ impl RpcClient for FakeServer {
 }
 
 fn start() -> (tokio::runtime::Runtime, FakeServer, LiveSession) {
+    start_with(FakeServer::new())
+}
+
+fn start_with(server: FakeServer) -> (tokio::runtime::Runtime, FakeServer, LiveSession) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let server = FakeServer::new();
     let runtime = SessionRuntime::start_on(
         DataUserId(100),
         crate::ErasedRpcClient::new(server.clone()),
@@ -765,6 +795,89 @@ fn a_fully_loaded_list_is_not_requested_again() {
 
 /// TGB-2919: a page that failed is requested again by the loader itself; nothing reads the
 /// chat list after the start (the window no longer polls it for this).
+/// Seen on the test servers, which answered every `messages.getDialogs` with 500: the window said
+/// that there were no chats.
+#[test]
+fn the_list_says_loading_until_the_server_answers() {
+    let server = FakeServer::new();
+    server.main_list_down.store(true, Ordering::SeqCst);
+    let (_rt, server, live) = start_with(server);
+    live.start_chats_list_request(|| {});
+    // The startup sync, the first request and the loader have all failed by then.
+    wait_until("several failed requests", || {
+        server.get_dialogs_calls(0) >= 5
+    });
+    assert!(!live.chats_list_loaded());
+
+    server.main_list_down.store(false, Ordering::SeqCst);
+    wait_until("the list to load", || live.chats_list_loaded());
+    assert!(
+        !list_peers(&live, DialogListQuery::Filter(FilterId::ALL))
+            .0
+            .is_empty()
+    );
+}
+
+/// Seen on the test servers: `messages.getPinnedDialogs` of one account failed on every try, and
+/// nothing else of the session started.
+#[test]
+fn the_rest_of_the_list_does_not_wait_for_the_pinned_chats() {
+    let server = FakeServer::new();
+    server.pinned_held.send_replace(true);
+    let (rt, server, live) = start_with(server);
+    live.start_chats_list_request(|| {});
+
+    wait_until("the chats that are not pinned", || {
+        live.chats_list_loaded()
+            && list_peers(&live, DialogListQuery::Filter(FilterId::ALL))
+                .0
+                .len()
+                == MAIN_CHATS
+    });
+    // The startup is over: the session handles updates and commands. (It reports an error, because
+    // this server refuses `updates.getState`.)
+    let startup = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), live.runtime().wait_ready()).await
+    });
+    assert!(startup.is_ok(), "the startup ended");
+    assert!(!live.read_session(|s| s.main_list().loaded()));
+
+    server.pinned_held.send_replace(false);
+    wait_until("the whole list", || {
+        live.read_session(|s| s.main_list().loaded())
+    });
+}
+
+/// Seen on the test servers: `messages.getPeerDialogs` for a folder failed on every try, and no
+/// chat showed its messages, because the session waited for that one answer.
+#[test]
+fn an_unanswered_folder_request_holds_back_neither_chats_nor_the_archive() {
+    let server = FakeServer::new();
+    server.peer_dialogs_held.send_replace(true);
+    let (rt, server, live) = start_with(server);
+    live.start_chats_list_request(|| {});
+    let _ = live.chat_folders();
+
+    wait_until("the folder request", || {
+        server.peer_dialogs_asked.load(Ordering::SeqCst) > 0
+    });
+    let opened = rt.block_on(async {
+        let open =
+            live.runtime()
+                .open_history(data_peer(0), MsgId(0), tg_api::LoadDirection::Before);
+        tokio::time::timeout(Duration::from_secs(10), open).await
+    });
+    assert!(opened.is_ok(), "the session answers while the folder waits");
+    wait_until("the archive", || {
+        live.read_session(|s| !s.archive_dialogs().is_empty())
+    });
+
+    server.peer_dialogs_held.send_replace(false);
+    wait_until("the folder's chat", || {
+        live.read_session(|s| s.history(data_peer(LATE_ARCHIVED_USER)).is_some())
+    });
+}
+
 #[test]
 fn a_failed_page_is_retried_without_any_chat_list_read() {
     let (_rt, server, live) = start();

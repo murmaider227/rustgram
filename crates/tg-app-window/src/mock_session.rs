@@ -6102,6 +6102,24 @@ impl tg_app_history::history::backend::Layer233ExtrasBackend for SharedSessionHa
         Ok(msg)
     }
 
+    fn suggest_post_changes(
+        &mut self,
+        monoforum_peer_id: PeerId,
+        sublist_peer_id: PeerId,
+        _is_admin: bool,
+        msg_id: MsgId,
+        suggest: tg_app_history::history::monoforum::SuggestOptions,
+    ) -> Result<(), String> {
+        let text = self
+            .monoforum_sublist_messages(monoforum_peer_id, sublist_peer_id)
+            .into_iter()
+            .find(|m| m.id == msg_id)
+            .map(|m| m.text)
+            .ok_or_else(|| "The suggested post is gone.".to_owned())?;
+        self.send_monoforum_message(monoforum_peer_id, sublist_peer_id, text, Some(suggest))
+            .map(|_| ())
+    }
+
     fn suggested_post_for(
         &self,
         peer_id: PeerId,
@@ -6269,6 +6287,22 @@ impl tg_app_history::history::backend::Layer233ExtrasBackend for MockSession {
     ) -> Result<HistoryMessage, String> {
         self.handle
             .send_monoforum_message(monoforum_peer_id, sublist_peer_id, text, suggest)
+    }
+    fn suggest_post_changes(
+        &mut self,
+        monoforum_peer_id: PeerId,
+        sublist_peer_id: PeerId,
+        is_admin: bool,
+        msg_id: MsgId,
+        suggest: tg_app_history::history::monoforum::SuggestOptions,
+    ) -> Result<(), String> {
+        self.handle.suggest_post_changes(
+            monoforum_peer_id,
+            sublist_peer_id,
+            is_admin,
+            msg_id,
+            suggest,
+        )
     }
     fn suggested_post_for(
         &self,

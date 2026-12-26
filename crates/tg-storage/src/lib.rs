@@ -22,6 +22,7 @@ pub mod account;
 pub mod cache;
 pub mod cloud_blob;
 pub mod domain;
+pub mod drafts_store;
 pub mod encrypted_file;
 pub mod error;
 pub mod folder_archive;
@@ -45,6 +46,7 @@ pub use cloud_blob::{
     unpack_blob, unpack_blob_bytes, verify_sha256,
 };
 pub use domain::{AccountsInfo, DomainStorage, KeyData, PasscodeVerification, PasscodeWrap};
+pub use drafts_store::DraftsStore;
 pub use encrypted_file::{EncryptedFile, OpenMode};
 pub use error::{Result, StorageError};
 pub use folder_archive::{

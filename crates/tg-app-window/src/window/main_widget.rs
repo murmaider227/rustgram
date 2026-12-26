@@ -692,6 +692,11 @@ impl MainWidget {
             .play_external_audio_track(backend, audio_id, effective_hw)
     }
 
+    /// Saves the text in the open chat's field before the window goes away.
+    pub fn save_open_draft(&mut self, backend: &mut dyn HistoryBackend) {
+        self.history.save_open_draft(backend);
+    }
+
     /// Reloads the active chat view when an external event (e.g. notification quick-reply)
     /// added a message to `peer_id`.
     pub fn notify_external_message(&mut self, peer_id: PeerId, backend: &dyn HistoryBackend) {

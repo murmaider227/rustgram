@@ -77,7 +77,7 @@ body:
     attributes:
       label: Filed by
       description: Which agent and model wrote this report.
-      placeholder: Claude Code, Claude Opus 5.5
+      placeholder: Claude Code, Claude Opus 5.6
     validations:
       required: true
 

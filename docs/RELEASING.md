@@ -1,6 +1,6 @@
 # Releasing Rustgram
 
-Releases are built by `.github/workflows/release.yml` on GitHub-hosted Windows runners and staged as
+Releases are built by `.github/workflows/release.yml` on GitHub-hosted Windows and Linux runners and staged as
 **draft** GitHub releases. A maintainer publishes each draft by hand. Installed copies only ever see
 published releases.
 
@@ -86,8 +86,9 @@ published releases.
    dav1d build ids of the libraries that go into the package (pinned in
    `.github/actions/setup-ffmpeg/action.yml`) and fails the run if they are not the pinned build.
 5. Open the draft and check:
-   - four files: `Rustgram-Setup-<v>-win-x64.exe`, `rustgram-<v>-win-x64-portable.zip`,
-     `rustgram-<v>-win-x64.tupdate`, `SHA256SUMS.txt`;
+   - six files: `Rustgram-Setup-<v>-win-x64.exe`, `rustgram-<v>-win-x64-portable.zip`,
+     `rustgram-<v>-win-x64.tupdate`, `rustgram-<v>-linux-x64.tar.gz`, `rustgram-<v>-linux-amd64.deb`,
+     `SHA256SUMS.txt` (Linux copies do not update themselves);
    - the pre-release box matches the tag (ticked for `-alpha` / `-beta`);
    - the notes render correctly;
    - provenance: download a file and run

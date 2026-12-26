@@ -916,6 +916,7 @@ fn tl_dialog(
     pts: Option<i32>,
 ) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -1473,7 +1474,7 @@ async fn send_message_options_reply_to_chunks_and_pending_merge_over_wire() {
         schedule_repeat_period: None,
         send_as: Some(input_peer_for(&session, send_as_peer_id)),
         effect_id: Some(5_104_841_245_755_180_586),
-        allow_paid_stars: None,
+        ..SendOptions::default()
     };
 
     let full_text = "  😀123456789abcdefghij";
@@ -1512,6 +1513,7 @@ async fn send_message_options_reply_to_chunks_and_pending_merge_over_wire() {
                 chunk,
                 Some(tl_rich_reply.clone()),
                 &send_opts,
+                true,
             )
             .await
             .expect("send chunk ok");
@@ -1616,6 +1618,7 @@ async fn send_message_options_reply_to_chunks_and_pending_merge_over_wire() {
             sc,
             None,
             &SendOptions::default(),
+            true,
         )
         .await
         .expect("short send ok");
@@ -2093,6 +2096,7 @@ async fn updates_pts_qts_seq_gap_fill_timeout_slice_too_long_and_combined_over_w
         let mut q = diff_responses.lock().unwrap();
         q.push_back(tl_enums::updates::Difference::Slice(
             tl_types::updates::DifferenceSlice {
+                topics: None,
                 new_messages: vec![tl_message(
                     104,
                     tl_enums::Peer::User(tl_types::PeerUser {
@@ -2115,6 +2119,7 @@ async fn updates_pts_qts_seq_gap_fill_timeout_slice_too_long_and_combined_over_w
         ));
         q.push_back(tl_enums::updates::Difference::Difference(
             tl_types::updates::Difference {
+                topics: None,
                 new_messages: vec![tl_message(
                     105,
                     tl_enums::Peer::User(tl_types::PeerUser {
@@ -2137,6 +2142,7 @@ async fn updates_pts_qts_seq_gap_fill_timeout_slice_too_long_and_combined_over_w
         ));
         q.push_back(tl_enums::updates::Difference::Difference(
             tl_types::updates::Difference {
+                topics: None,
                 new_messages: vec![tl_message(
                     106,
                     tl_enums::Peer::User(tl_types::PeerUser {
@@ -2159,6 +2165,7 @@ async fn updates_pts_qts_seq_gap_fill_timeout_slice_too_long_and_combined_over_w
         ));
         q.push_back(tl_enums::updates::Difference::Difference(
             tl_types::updates::Difference {
+                topics: None,
                 new_messages: vec![tl_message(
                     107,
                     tl_enums::Peer::User(tl_types::PeerUser {
@@ -2198,6 +2205,7 @@ async fn updates_pts_qts_seq_gap_fill_timeout_slice_too_long_and_combined_over_w
         }
         x if x == tl_fns::messages::GetDialogs::CONSTRUCTOR_ID => ServerAction::ok(
             &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                topics: None,
                 dialogs: vec![tl_dialog(
                     tl_enums::Peer::User(tl_types::PeerUser {
                         user_id: peer_uid.0 as i64,
@@ -2227,6 +2235,7 @@ async fn updates_pts_qts_seq_gap_fill_timeout_slice_too_long_and_combined_over_w
         ),
         x if x == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID => ServerAction::ok(
             &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                topics: None,
                 dialogs: vec![],
                 messages: vec![],
                 chats: vec![],
@@ -2236,6 +2245,7 @@ async fn updates_pts_qts_seq_gap_fill_timeout_slice_too_long_and_combined_over_w
         ),
         x if x == tl_fns::messages::GetPeerDialogs::CONSTRUCTOR_ID => ServerAction::ok(
             &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                topics: None,
                 dialogs: vec![],
                 messages: vec![],
                 chats: vec![],
@@ -2643,6 +2653,7 @@ async fn per_channel_pts_get_channel_difference_too_long_timeout_final_and_force
         let mut q = ch_diffs.lock().unwrap();
         q.push_back(tl_enums::updates::ChannelDifference::ChannelDifference(
             tl_types::updates::ChannelDifference {
+                topics: None,
                 r#final: false,
                 pts: 53,
                 timeout: None,
@@ -2669,6 +2680,7 @@ async fn per_channel_pts_get_channel_difference_too_long_timeout_final_and_force
         ));
         q.push_back(tl_enums::updates::ChannelDifference::TooLong(
             tl_types::updates::ChannelDifferenceTooLong {
+                topics: None,
                 r#final: true,
                 timeout: Some(30),
                 dialog: tl_dialog(ch_tl_peer.clone(), 300, 290, 290, 5, Some(120)),

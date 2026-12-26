@@ -1780,7 +1780,10 @@ impl WebViewBackend for LiveSession {
 
     fn join_channel(&mut self, channel_id: i64) -> Result<(), WebViewBackendError> {
         let channel = self.wv_input_channel(channel_id)?;
-        let res = self.wv_invoke_rpc(tl_fns::channels::JoinChannel { channel })?;
+        let res = self.wv_invoke_rpc(tl_fns::channels::JoinChannel {
+            for_news: false,
+            channel,
+        })?;
         match res {
             tl_enums::messages::ChatInviteJoinResult::Ok(ok) => {
                 self.wv_apply_updates(&ok.updates);

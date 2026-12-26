@@ -3,7 +3,7 @@
 //!
 //! ## Expected FFmpeg version
 //! - **Supported series:** FFmpeg 7.x, 8.x or master (GPL shared build). Shipped and tested:
-//!   BtbN master build `N-129333-g7fdb4c2341` (pinned in `.github/actions/setup-ffmpeg`), which
+//!   BtbN master build `N-129410-g7deb6639f9` (pinned in `.github/actions/setup-ffmpeg`), which
 //!   has the October 2026 MOV and AAC-USAC memory-safety fixes that FFmpeg 8.1.x lacks.
 //! - **Tested ABI major versions:** `libavformat 63.x`, `libavcodec 63.x`, `libavutil 61.x`,
 //!   `libswscale 10.x`, `libswresample 7.x` (master); earlier also 62/62/60/9/6 (FFmpeg 8.1.x).

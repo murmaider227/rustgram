@@ -1,4 +1,6 @@
-//! `tg-platform`: Windows platform integration for Rustgram (with non-Windows no-op fallbacks).
+//! `tg-platform`: Windows and Linux platform integration for Rustgram (no-op fallbacks elsewhere).
+//!
+//! The Linux versions are in `linux`; what Linux does not have yet still falls back to a no-op there.
 //!
 //! Ports the Windows platform layer from Telegram Desktop (`Telegram/SourceFiles/platform/win/`,
 //! `Telegram/lib_base/base/platform/win/`, and `Telegram/lib_spellcheck/spellcheck/platform/win/`):
@@ -33,10 +35,13 @@ pub mod error;
 pub mod file_safety;
 pub mod frameless;
 pub mod geolocation;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod notifications;
 pub mod ocr;
 pub mod registration;
 pub mod screenshot_protection;
+pub mod session_end;
 pub mod single_instance;
 pub mod smtc;
 pub mod spellcheck;

@@ -35,6 +35,7 @@ pub mod inline_reactions;
 pub mod langpack;
 pub mod layer233_extras;
 pub mod live_extras;
+mod local_drafts;
 pub mod media;
 pub mod media_cache;
 pub mod media_download;
@@ -140,6 +141,8 @@ mod tests_history_sections;
 mod tests_layer233_extras;
 #[cfg(test)]
 mod tests_live_wiring_gaps;
+#[cfg(test)]
+mod tests_local_drafts;
 #[cfg(test)]
 mod tests_lock_order;
 #[cfg(test)]

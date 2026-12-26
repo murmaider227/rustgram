@@ -512,6 +512,11 @@ fn sample_tl_payment_form(title: &str) -> tl_enums::payments::PaymentForm {
 fn sample_tl_unique_star_gift(slug: &str) -> tl_enums::payments::UniqueStarGift {
     tl_enums::payments::UniqueStarGift::UniqueStarGift(tl_types::payments::UniqueStarGift {
         gift: tl_enums::StarGift::Unique(tl_types::StarGiftUnique {
+            onchain_sale: false,
+            fixed_sale: false,
+            my_sale: false,
+            offer_min_amount: None,
+            fee_bps: None,
             require_premium: false,
             resale_ton_only: false,
             theme_available: false,
@@ -548,6 +553,7 @@ fn sample_tl_unique_star_gift(slug: &str) -> tl_enums::payments::UniqueStarGift 
 fn sample_tl_user_full(user_id: i64) -> tl_enums::users::UserFull {
     tl_enums::users::UserFull::UserFull(tl_types::users::UserFull {
         full_user: tl_enums::UserFull::UserFull(tl_types::UserFull {
+            bot_profile_widget: None,
             blocked: false,
             phone_calls_available: false,
             phone_calls_private: false,
@@ -571,6 +577,9 @@ fn sample_tl_user_full(user_id: i64) -> tl_enums::users::UserFull {
             id: user_id,
             about: Some("Business bio".to_owned()),
             settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+                spam: false,
+                bot_inviter_id: None,
+                bot_owner_id: None,
                 report_spam: false,
                 add_contact: false,
                 block_contact: false,

@@ -31,6 +31,7 @@ fn notify(mute_until: Option<i32>) -> tl_enums::PeerNotifySettings {
 
 fn user_full(id: i64, mute_until: Option<i32>) -> tl_enums::UserFull {
     tl_enums::UserFull::UserFull(tl_types::UserFull {
+        bot_profile_widget: None,
         blocked: false,
         phone_calls_available: false,
         phone_calls_private: false,
@@ -54,6 +55,9 @@ fn user_full(id: i64, mute_until: Option<i32>) -> tl_enums::UserFull {
         id,
         about: None,
         settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+            spam: false,
+            bot_inviter_id: None,
+            bot_owner_id: None,
             report_spam: false,
             add_contact: false,
             block_contact: false,

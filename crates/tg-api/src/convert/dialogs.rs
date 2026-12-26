@@ -114,9 +114,40 @@ pub fn draft_from_tl(draft: &tl_enums::DraftMessage) -> Option<Draft> {
                 cursor_position: 0,
                 cursor_anchor: 0,
                 effect_id: d.effect.map(EffectId::from_tl),
+                suggest: d.suggested_post.as_ref().map(|s| {
+                    let tl_enums::SuggestedPost::SuggestedPost(s) = s;
+                    tg_data::DraftSuggest {
+                        price: s.price.as_ref().map(super::stars_amount_from_tl),
+                        date: s.schedule_date,
+                    }
+                }),
             })
         }
     }
+}
+
+/// `Api::SuggestToMTP`.
+fn draft_suggest_to_tl(suggest: &tg_data::DraftSuggest) -> tl_enums::SuggestedPost {
+    tl_enums::SuggestedPost::SuggestedPost(tl_types::SuggestedPost {
+        accepted: false,
+        rejected: false,
+        price: suggest.price.map(|p| {
+            if p.is_ton {
+                tl_enums::StarsAmount::StarsTonAmount(tl_types::StarsTonAmount {
+                    amount: p
+                        .amount
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(i64::from(p.nanos)),
+                })
+            } else {
+                tl_enums::StarsAmount::StarsAmount(tl_types::StarsAmount {
+                    amount: p.amount,
+                    nanos: p.nanos,
+                })
+            }
+        }),
+        schedule_date: suggest.date,
+    })
 }
 
 /// Converts a domain `tg_data::Draft` into a `messages.saveDraft` TL function call.
@@ -149,7 +180,7 @@ pub fn draft_to_save_request(
         entities: (!entities.is_empty()).then_some(entities),
         media,
         effect: draft.effect_id.map(EffectId::to_tl),
-        suggested_post: None,
+        suggested_post: draft.suggest.as_ref().map(draft_suggest_to_tl),
         rich_message: None,
     }
 }
@@ -424,12 +455,13 @@ pub fn apply_tl_dialogs_response_for_folder(
     request_folder: Option<FolderId>,
     now: TimeId,
 ) {
-    let (users, chats, messages, dialogs, count) = match resp {
+    let (users, chats, messages, dialogs, topics, count) = match resp {
         tl_enums::messages::Dialogs::Dialogs(d) => (
             &d.users,
             &d.chats,
             &d.messages,
             &d.dialogs,
+            &d.topics,
             Some(d.dialogs.len()),
         ),
         tl_enums::messages::Dialogs::Slice(d) => (
@@ -437,6 +469,7 @@ pub fn apply_tl_dialogs_response_for_folder(
             &d.chats,
             &d.messages,
             &d.dialogs,
+            &d.topics,
             Some(d.count.max(0) as usize),
         ),
         tl_enums::messages::Dialogs::NotModified(_) => return,
@@ -448,6 +481,7 @@ pub fn apply_tl_dialogs_response_for_folder(
     for dialog in dialogs {
         apply_tl_dialog_in_folder(session, dialog, request_folder, now);
     }
+    crate::forum::apply_response_topics(session, topics.as_deref(), messages, None, now);
     if let Some(c) = count {
         session.set_folder_cloud_list_size(request_folder.unwrap_or(0), c);
     }
@@ -481,6 +515,7 @@ pub fn apply_tl_peer_dialogs_for_folder(
     for dialog in &resp.dialogs {
         apply_tl_dialog_in_folder(session, dialog, request_folder, now);
     }
+    crate::forum::apply_response_topics(session, resp.topics.as_deref(), &resp.messages, None, now);
 }
 
 /// Converts a TL `SendMessageAction` into `tg_data::TypingAction`.

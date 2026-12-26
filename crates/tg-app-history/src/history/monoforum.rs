@@ -15,8 +15,11 @@ use egui::{
 };
 use tg_text::TextWithEntities;
 
-use crate::history::backend::{HistoryMessage, Layer233ExtrasBackend};
+use crate::history::backend::{HistoryBackend, HistoryMessage, Layer233ExtrasBackend};
+use crate::history::compose::{DraftSaveDue, DraftSaveScheduler, SAVE_DRAFT_TIMEOUT_MS};
 use crate::history::theme::HistoryColors;
+use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
+use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 pub use tg_app_core::core_types::dto::monoforum::*;
@@ -315,6 +318,8 @@ pub struct SuggestOptionsBoxState {
     pub now_unix: i32,
     /// Optional validation error message.
     pub error: Option<String>,
+    /// The post the new terms are for (`SuggestMode::Change`).
+    pub change_of: Option<MsgId>,
 }
 
 impl SuggestOptionsBoxState {
@@ -350,6 +355,7 @@ impl SuggestOptionsBoxState {
             delay_hours,
             now_unix,
             error: None,
+            change_of: None,
         }
     }
 
@@ -652,9 +658,96 @@ pub struct MonoforumSectionWidget {
     pub suggest_box: Option<SuggestOptionsBoxState>,
     /// Open decline-reason modal for rejecting a suggested post.
     pub decline_box: Option<DeclineSuggestBoxState>,
+    /// The person the field, the offer and the boxes above belong to.
+    field_of: Option<ThreadKey>,
+    /// What is stored as the draft of `field_of`.
+    stored: Option<RichThreadDraft>,
+    /// The field at the last frame.
+    seen: Option<RichThreadDraft>,
+    save_timer: DraftSaveScheduler,
+    /// The field of `field_of` went out this frame.
+    sent: bool,
 }
 
 impl MonoforumSectionWidget {
+    fn field_draft(&self) -> Option<RichThreadDraft> {
+        (!self.compose_text.trim().is_empty() || self.pending_suggest.is_some()).then(|| {
+            RichThreadDraft {
+                text: TextWithEntities::simple(self.compose_text.clone()),
+                suggest: self.pending_suggest.clone(),
+                ..RichThreadDraft::default()
+            }
+        })
+    }
+
+    /// Text and offer are drafts of one person (`DraftKey::Local` with a monoforum peer): this
+    /// stores those of the person left and loads those of the person opened. Call before
+    /// [`Self::show`].
+    pub fn sync_field_owner(
+        &mut self,
+        monoforum_peer_id: PeerId,
+        backend: &mut dyn HistoryBackend,
+    ) {
+        let open = self
+            .active_sublist
+            .map(|sublist_peer_id| ThreadKey::SavedSublist {
+                peer_id: monoforum_peer_id,
+                sublist_peer_id,
+            });
+        if self.field_of == open {
+            return;
+        }
+        self.save_field(backend);
+        let draft = open
+            .and_then(|key| backend.load_rich_draft(key))
+            .unwrap_or_default();
+        self.field_of = open;
+        self.compose_text = draft.text.text;
+        self.pending_suggest = draft.suggest;
+        self.suggest_box = None;
+        self.decline_box = None;
+        self.stored = self.field_draft();
+        self.seen.clone_from(&self.stored);
+        self.save_timer.reset();
+    }
+
+    /// Stores the field if it changed since the last time.
+    pub fn save_field(&mut self, backend: &mut dyn HistoryBackend) {
+        let current = self.field_draft();
+        if let Some(key) = self.field_of
+            && current != self.stored
+        {
+            backend.save_rich_draft(key, current.clone());
+            self.stored = current;
+        }
+    }
+
+    /// Stores the field a moment after the typing stops, like the field of a chat. Call after
+    /// [`Self::show`]; returns when to look again.
+    pub fn save_field_when_due(
+        &mut self,
+        backend: &mut dyn HistoryBackend,
+        now_ms: u64,
+    ) -> Option<std::time::Duration> {
+        if std::mem::take(&mut self.sent)
+            && let Some(key) = self.field_of
+        {
+            backend.forget_sent_draft(key);
+            self.stored = None;
+        }
+        let current = self.field_draft();
+        if current != self.seen {
+            self.seen = current;
+            self.save_timer.mark_edited(now_ms);
+        }
+        if self.save_timer.poll(now_ms) != DraftSaveDue::None {
+            self.save_field(backend);
+        }
+        self.save_timer
+            .is_dirty()
+            .then(|| std::time::Duration::from_millis(SAVE_DRAFT_TIMEOUT_MS))
+    }
+
     /// Renders the Channel Direct Messages (monoforum) section inside `rect`.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
@@ -829,17 +922,15 @@ impl MonoforumSectionWidget {
             if let Some(mid) = decline_msg {
                 self.decline_box = Some(DeclineSuggestBoxState::new(mid));
             }
-            if let Some((_mid, sp)) = change_msg {
+            if let Some((mid, sp)) = change_msg {
                 let opts = SuggestOptions {
                     price: sp.price,
                     schedule_date: sp.schedule_date,
                 };
-                self.suggest_box = Some(SuggestOptionsBoxState::new(
-                    SuggestMode::Change,
-                    is_admin,
-                    &opts,
-                    now_unix,
-                ));
+                self.suggest_box = Some(SuggestOptionsBoxState {
+                    change_of: Some(mid),
+                    ..SuggestOptionsBoxState::new(SuggestMode::Change, is_admin, &opts, now_unix)
+                });
             }
 
             // Optional SuggestOptionsBar above compose
@@ -904,6 +995,7 @@ impl MonoforumSectionWidget {
                                 Ok(_) => {
                                     self.compose_text.clear();
                                     self.pending_suggest = None;
+                                    self.sent = true;
                                 }
                                 Err(err) => {
                                     action = Some(MonoforumSectionAction::Toast(err));
@@ -1045,20 +1137,34 @@ impl MonoforumSectionWidget {
         }
 
         // Modals
-        if let Some(ref mut box_state) = self.suggest_box
+        if let Some(sublist_peer_id) = self.active_sublist
+            && let Some(ref mut box_state) = self.suggest_box
             && let Some(ev) = box_state.show(ui, colors)
         {
             match ev {
-                SuggestOptionsBoxAction::Confirmed(opts) => {
-                    self.pending_suggest = Some(opts);
-                    self.suggest_box = None;
-                }
+                SuggestOptionsBoxAction::Confirmed(opts) => match box_state.change_of {
+                    Some(msg_id) => match backend.suggest_post_changes(
+                        monoforum_peer_id,
+                        sublist_peer_id,
+                        is_admin,
+                        msg_id,
+                        opts,
+                    ) {
+                        Ok(()) => self.suggest_box = None,
+                        Err(err) => action = Some(MonoforumSectionAction::Toast(err)),
+                    },
+                    None => {
+                        self.pending_suggest = Some(opts);
+                        self.suggest_box = None;
+                    }
+                },
                 SuggestOptionsBoxAction::Cancelled => {
                     self.suggest_box = None;
                 }
             }
         }
-        if let Some(ref mut decline_state) = self.decline_box
+        if self.active_sublist.is_some()
+            && let Some(ref mut decline_state) = self.decline_box
             && let Some(ev) = decline_state.show(ui, colors)
         {
             match ev {
@@ -1118,6 +1224,74 @@ mod tests {
         assert!(!monoforum_reply_required(true, false, true, false));
         assert!(!monoforum_reply_required(true, true, false, false));
         assert!(!monoforum_reply_required(false, false, false, false));
+    }
+
+    #[test]
+    fn text_and_price_stay_with_the_person_they_were_typed_for() {
+        let channel = PeerId::from_channel(3099);
+        let (mira, sam) = (PeerId::from_user(1001), PeerId::from_user(1002));
+        let mut backend = crate::history::mock::MockHistoryStore::new();
+        let mut section = MonoforumSectionWidget::default();
+        let offer = SuggestOptions {
+            price: Some(SuggestedPrice::stars(250)),
+            schedule_date: None,
+        };
+        let mut open = |section: &mut MonoforumSectionWidget, who: Option<PeerId>| {
+            section.active_sublist = who;
+            section.sync_field_owner(channel, &mut backend);
+        };
+
+        open(&mut section, Some(mira));
+        section.compose_text = "for Mira".to_owned();
+        section.pending_suggest = Some(offer.clone());
+        section.suggest_box = Some(SuggestOptionsBoxState::new(
+            SuggestMode::New,
+            true,
+            &offer,
+            0,
+        ));
+
+        open(&mut section, None);
+        open(&mut section, Some(sam));
+        assert_eq!(section.compose_text, "");
+        assert_eq!(section.pending_suggest, None);
+        assert!(section.suggest_box.is_none());
+        section.compose_text = "for Sam".to_owned();
+
+        // Straight to the other person, without the list between.
+        open(&mut section, Some(mira));
+        assert_eq!(section.compose_text, "for Mira");
+        assert_eq!(section.pending_suggest, Some(offer));
+        open(&mut section, Some(sam));
+        assert_eq!(section.compose_text, "for Sam");
+        assert_eq!(section.pending_suggest, None);
+    }
+
+    #[test]
+    fn an_offer_without_text_is_saved_and_a_sent_one_is_gone() {
+        let channel = PeerId::from_channel(3099);
+        let mira = PeerId::from_user(1001);
+        let key = ThreadKey::SavedSublist {
+            peer_id: channel,
+            sublist_peer_id: mira,
+        };
+        let mut backend = crate::history::mock::MockHistoryStore::new();
+        let mut section = MonoforumSectionWidget {
+            active_sublist: Some(mira),
+            ..MonoforumSectionWidget::default()
+        };
+        section.sync_field_owner(channel, &mut backend);
+        section.pending_suggest = Some(SuggestOptions::default());
+        assert!(section.save_field_when_due(&mut backend, 0).is_some());
+        assert!(backend.load_rich_draft(key).is_none(), "not on every frame");
+        let _ = section.save_field_when_due(&mut backend, SAVE_DRAFT_TIMEOUT_MS);
+        let saved = backend.load_rich_draft(key).expect("the offer");
+        assert_eq!(saved.suggest, Some(SuggestOptions::default()));
+
+        section.pending_suggest = None;
+        section.sent = true;
+        let _ = section.save_field_when_due(&mut backend, SAVE_DRAFT_TIMEOUT_MS + 1);
+        assert!(backend.load_rich_draft(key).is_none());
     }
 
     #[test]

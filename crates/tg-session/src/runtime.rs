@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use tg_api::convert::{apply_tl_users_and_chats, entities_from_tl_with_self, input_peer_for};
-use tg_api::messaging::{DueRead, PreparedTextChunk};
+use tg_api::messaging::{DueRead, PreparedChunkRequest, PreparedTextChunk};
 use tg_api::updates::{SessionAccess, SharedSession};
 use tg_api::{
     DialogsLoader, DialogsPageResult, DraftManager, FlushedRead, HistorySlice, InvocationError,
@@ -1524,8 +1524,8 @@ fn unauthorized_logout(error: String) -> SessionEvent {
 
 enum InFlightKind {
     History(HistoryKey),
-    /// A dialogs page of the folder; `true` when `messages.getPinnedDialogs` went with it.
-    DialogsPage(FolderId, bool),
+    DialogsPage(FolderId),
+    PinnedDialogs(FolderId),
     Ping,
     Other,
 }
@@ -1573,9 +1573,16 @@ enum Completion {
     DialogsPage {
         prepared: tg_api::PreparedDialogsPage,
         response: std::result::Result<tl_enums::messages::Dialogs, InvocationError>,
-        pinned: Option<std::result::Result<tl_types::messages::PeerDialogs, InvocationError>>,
         /// `None` for the refetch after `updates.differenceTooLong`.
         reply: Option<DialogsPageReply>,
+    },
+    PinnedDialogs {
+        folder_id: FolderId,
+        response: std::result::Result<tl_types::messages::PeerDialogs, InvocationError>,
+    },
+    FilterExceptions {
+        response: std::result::Result<tl_types::messages::PeerDialogs, InvocationError>,
+        reply: oneshot::Sender<Result<bool>>,
     },
 }
 
@@ -1902,6 +1909,15 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         let init_updates_state = self.config.init_updates_state;
         let run_get_difference_on_start = self.config.run_get_difference_on_start;
         let load_initial_dialogs = self.config.load_initial_dialogs;
+        let mut first_page = load_initial_dialogs
+            .then(|| self.dialogs.prepare_next_page(0))
+            .flatten();
+        // The startup does not wait for the pinned chats: while the server fails that one request,
+        // the rest of the list shows and updates run (`ApiWrap::requestMoreDialogs` sends the two
+        // apart as well).
+        if let Some(page) = &mut first_page {
+            self.start_pinned_request(page);
+        }
         let started_at = self.started_at;
         let rpc = &self.rpc;
         let session_lock = &self.session;
@@ -1956,11 +1972,11 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             Ok::<(), tg_api::ApiError>(())
         };
         let dialogs_fut = async move {
-            if load_initial_dialogs {
-                dialogs.load_next_page(rpc, 0).await
-            } else {
-                Ok(None)
-            }
+            let Some(page) = first_page else {
+                return Ok(None);
+            };
+            let (response, _) = tg_api::fetch_dialogs_page(rpc, &page).await;
+            dialogs.finish_page(page, response, None).map(Some)
         };
         let self_fut = async move {
             if need_self {
@@ -1992,6 +2008,10 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         self.drain_update_events().await;
         if let Ok(Some(page)) = &dialogs_res {
             self.apply_dialogs_page(page).await;
+        }
+        // Pinned chats that are here already show together with the rest.
+        while let Some(done) = self.in_flight.try_join_next_with_id() {
+            self.on_request_done(done).await;
         }
         self.persist_updates_state_if_changed();
         updates_res?;
@@ -2026,26 +2046,19 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     self.folder_peers
                         .folders_loaded(&*self.session.read().await);
                 }
-                let res = match self.dialogs.load_next_filter_exceptions(&self.rpc).await {
-                    Ok(Some(resp)) => {
-                        let now_unix = now_unix_secs();
-                        let mut session = self.session.write().await;
-                        tg_api::convert::apply_tl_peer_dialogs_for_folder(
-                            &mut session,
-                            &resp,
-                            None,
-                            false,
-                            now_unix,
-                        );
-                        drop(session);
-                        self.init_channel_pts_from_dialogs(&resp.dialogs);
-                        self.persist_updates_state_if_changed();
-                        Ok(true)
-                    }
-                    Ok(None) => Ok(false),
-                    Err(err) => Err(SessionError::Api(err)),
+                // Beside the loop, like the pages: while the server is slow with this one, chats
+                // still open and updates still arrive.
+                let Some(request) = self.dialogs.prepare_filter_exceptions() else {
+                    let _ = reply.send(Ok(false));
+                    return;
                 };
-                let _ = reply.send(res);
+                let rpc = self.rpc.clone();
+                self.spawn_request(InFlightKind::Other, async move {
+                    Completion::FilterExceptions {
+                        response: rpc.messages_get_peer_dialogs(request).await,
+                        reply,
+                    }
+                });
             }
             SessionCommand::OpenHistory {
                 peer_id,
@@ -2343,22 +2356,36 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             }
             return;
         }
-        let Some(prepared) = self.dialogs.prepare_next_page(folder_id) else {
+        let Some(mut prepared) = self.dialogs.prepare_next_page(folder_id) else {
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(None));
             }
             return;
         };
         self.dialogs_pages.insert(folder_id, VecDeque::new());
+        self.start_pinned_request(&mut prepared);
         let rpc = self.rpc.clone();
-        let kind = InFlightKind::DialogsPage(folder_id, prepared.need_pinned);
-        self.spawn_request(kind, async move {
-            let (response, pinned) = tg_api::fetch_dialogs_page(&rpc, &prepared).await;
+        self.spawn_request(InFlightKind::DialogsPage(folder_id), async move {
+            let (response, _) = tg_api::fetch_dialogs_page(&rpc, &prepared).await;
             Completion::DialogsPage {
                 prepared,
                 response,
-                pinned,
                 reply,
+            }
+        });
+    }
+
+    /// Sends the pinned chats' request of a page beside it, when the page needs one.
+    fn start_pinned_request(&mut self, page: &mut tg_api::PreparedDialogsPage) {
+        let Some(request) = page.take_pinned_request() else {
+            return;
+        };
+        let folder_id = page.folder_id;
+        let rpc = self.rpc.clone();
+        self.spawn_request(InFlightKind::PinnedDialogs(folder_id), async move {
+            Completion::PinnedDialogs {
+                folder_id,
+                response: rpc.messages_get_pinned_dialogs(request).await,
             }
         });
     }
@@ -2464,9 +2491,12 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                         self.history_requests.remove(&key);
                     }
                     Some(InFlightKind::Ping) => self.ping_in_flight = false,
-                    Some(InFlightKind::DialogsPage(folder_id, need_pinned)) => {
-                        self.dialogs.abandon_page(folder_id, need_pinned);
+                    Some(InFlightKind::DialogsPage(folder_id)) => {
+                        self.dialogs.abandon_page(folder_id, false);
                         self.next_waiting_dialogs_page(folder_id);
+                    }
+                    Some(InFlightKind::PinnedDialogs(folder_id)) => {
+                        self.dialogs.abandon_pinned(folder_id);
                     }
                     Some(InFlightKind::Other) | None => {}
                 }
@@ -2505,14 +2535,50 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     warn!(error = %err, "flushing cloud drafts failed");
                 }
             }
+            Completion::PinnedDialogs {
+                folder_id,
+                response,
+            } => {
+                if let Err(err) = &response {
+                    warn!(folder = folder_id, error = %err, "messages.getPinnedDialogs failed");
+                }
+                let res = self.dialogs.finish_pinned(folder_id, response);
+                let mut session = self.session.write().await;
+                res.apply_to_session(&mut session, now_unix_secs());
+                drop(session);
+                if let Some(pinned) = &res.pinned {
+                    self.init_channel_pts_from_dialogs(&pinned.dialogs);
+                }
+                self.persist_updates_state_if_changed();
+            }
+            Completion::FilterExceptions { response, reply } => {
+                let res = match response {
+                    Ok(resp) => {
+                        self.dialogs.finish_filter_exceptions(&resp);
+                        let mut session = self.session.write().await;
+                        tg_api::convert::apply_tl_peer_dialogs_for_folder(
+                            &mut session,
+                            &resp,
+                            None,
+                            false,
+                            now_unix_secs(),
+                        );
+                        drop(session);
+                        self.init_channel_pts_from_dialogs(&resp.dialogs);
+                        self.persist_updates_state_if_changed();
+                        Ok(true)
+                    }
+                    Err(err) => Err(SessionError::Api(tg_api::ApiError::Invocation(err))),
+                };
+                let _ = reply.send(res);
+            }
             Completion::DialogsPage {
                 prepared,
                 response,
-                pinned,
                 reply,
             } => {
                 let folder_id = prepared.folder_id;
-                let res = match self.dialogs.finish_page(prepared, response, pinned) {
+                let res = match self.dialogs.finish_page(prepared, response, None) {
                     Ok(page) => {
                         self.apply_dialogs_page(&page).await;
                         Ok(Some(page))
@@ -2817,16 +2883,15 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             }));
             return;
         };
-        let req = <MessageSender>::prepared_chunk_request(
+        let request = PreparedChunkRequest::new(
             send.input_peer.clone(),
             chunk,
             send.reply_to.clone(),
             &send.options,
+            send.next + 1 == send.prepared.len(),
         );
         let rpc = self.rpc.clone();
-        self.spawn_mutation(async move {
-            MutationDone::SendChunk(rpc.messages_send_message(req).await)
-        });
+        self.spawn_mutation(async move { MutationDone::SendChunk(request.send(&rpc).await) });
         self.active_send = Some(send);
     }
 
@@ -2953,7 +3018,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     if self.updates.channel_pts(ch_id).is_some() {
                         let too_long = tl_enums::Updates::UpdateShort(tl_types::UpdateShort {
                             update: tl_enums::Update::ChannelTooLong(
-                                tl_types::UpdateChannelTooLong {
+                                tl_types::UpdateChannelTooLong { last_msg_id: None, last_msg_date: None,
                                     channel_id: ch_id.to_tl(),
                                     pts: None,
                                 },

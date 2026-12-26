@@ -166,6 +166,7 @@ fn synthetic_tl_message(
 
 fn synthetic_tl_dialog(peer_uid: i64, top_message: i32, unread_count: i32) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -385,6 +386,7 @@ impl LiveWindowTestState {
         fake.enqueue_ok(
             tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
             &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                topics: None,
                 dialogs: vec![bob_dialog, carol_dialog],
                 messages: vec![bob_msg.clone(), carol_msg.clone()],
                 chats: Vec::new(),
@@ -397,6 +399,7 @@ impl LiveWindowTestState {
         fake.enqueue_ok(
             tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
             &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                topics: None,
                 dialogs: Vec::new(),
                 messages: Vec::new(),
                 chats: Vec::new(),

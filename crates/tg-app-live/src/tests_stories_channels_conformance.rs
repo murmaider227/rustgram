@@ -1054,6 +1054,7 @@ fn stories_consumes_session_event_story_update_from_get_difference_without_doubl
     rpc.enqueue_ok(
         tl_fns::updates::GetDifference::CONSTRUCTOR_ID,
         &tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+            topics: None,
             new_messages: Vec::new(),
             new_encrypted_messages: Vec::new(),
             other_updates: vec![
@@ -1164,6 +1165,7 @@ fn stories_consumes_session_event_story_update_from_get_difference_without_doubl
     rpc.enqueue_ok(
         tl_fns::updates::GetDifference::CONSTRUCTOR_ID,
         &tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+            topics: None,
             new_messages: Vec::new(),
             new_encrypted_messages: Vec::new(),
             other_updates: vec![tl_enums::Update::Story(tl_types::UpdateStory {

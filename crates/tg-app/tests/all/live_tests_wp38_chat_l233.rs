@@ -524,8 +524,7 @@ fn wp38_compose_stash_save_exchange_hint_and_ui() {
         draft: RichThreadDraft {
             text: TextWithEntities::simple("Important stashed draft"),
             reply_to: Some(MsgId(42)),
-            reply_quote: None,
-            no_webpage: false,
+            ..RichThreadDraft::default()
         },
         reply_author: Some("Nadia".to_owned()),
         reply_preview: Some("Original message".to_owned()),

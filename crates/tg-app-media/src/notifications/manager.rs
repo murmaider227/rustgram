@@ -577,7 +577,7 @@ impl NotificationSystem {
     #[must_use]
     pub fn new(prefs: NotificationPreferences, settings_store: NotifySettingsStore) -> Self {
         let native_backend = NativeToastBackend::new(DEFAULT_APP_USER_MODEL_ID).ok();
-        let native_supported = cfg!(windows) && native_backend.is_some();
+        let native_supported = cfg!(any(windows, target_os = "linux")) && native_backend.is_some();
         let mut system = Self::with_components(
             prefs,
             settings_store,

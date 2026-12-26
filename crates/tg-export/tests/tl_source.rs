@@ -339,6 +339,7 @@ fn tl_parse_conversions_unit() {
     assert_eq!(peers.len(), 2);
 
     let dlg = tl_e::Dialog::Dialog(tl_t::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -552,6 +553,7 @@ impl FakeExportRpc {
         if ctor == tl_f::users::GetFullUser::CONSTRUCTOR_ID {
             let resp = tl_e::users::UserFull::UserFull(tl_t::users::UserFull {
                 full_user: tl_e::UserFull::UserFull(tl_t::UserFull {
+                    bot_profile_widget: None,
                     blocked: false,
                     phone_calls_available: false,
                     phone_calls_private: false,
@@ -575,6 +577,9 @@ impl FakeExportRpc {
                     id: 1001,
                     about: Some("Fake TL Bio".to_string()),
                     settings: tl_e::PeerSettings::PeerSettings(tl_t::PeerSettings {
+                        spam: false,
+                        bot_inviter_id: None,
+                        bot_owner_id: None,
                         report_spam: false,
                         add_contact: false,
                         block_contact: false,
@@ -691,6 +696,7 @@ impl FakeExportRpc {
                 tl_e::account::Authorizations::Authorizations(tl_t::account::Authorizations {
                     authorization_ttl_days: 180,
                     authorizations: vec![tl_e::Authorization::Authorization(tl_t::Authorization {
+                        sim_bind_primary: false,
                         current: true,
                         official_app: true,
                         password_pending: false,
@@ -750,8 +756,10 @@ impl FakeExportRpc {
                         stories_other_sound: None,
                     });
                 let resp = tl_e::messages::Dialogs::Dialogs(tl_t::messages::Dialogs {
+                    topics: None,
                     dialogs: vec![
                         tl_e::Dialog::Dialog(tl_t::Dialog {
+                            spam: false,
                             pinned: false,
                             unread_mark: false,
                             view_forum_as_messages: false,
@@ -770,6 +778,7 @@ impl FakeExportRpc {
                             ttl_period: None,
                         }),
                         tl_e::Dialog::Dialog(tl_t::Dialog {
+                            spam: false,
                             pinned: false,
                             unread_mark: false,
                             view_forum_as_messages: false,
@@ -795,6 +804,7 @@ impl FakeExportRpc {
                 return Ok(resp.to_bytes());
             } else {
                 let resp = tl_e::messages::Dialogs::Dialogs(tl_t::messages::Dialogs {
+                    topics: None,
                     dialogs: Vec::new(),
                     messages: Vec::new(),
                     chats: Vec::new(),

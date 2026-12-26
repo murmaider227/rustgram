@@ -602,6 +602,7 @@ fn live_sponsored_messages_view_click_report_and_premium_hide_ads() {
     let ad_id = b"rnd_ad_233".to_vec();
     let tl_ads = tl_enums::messages::SponsoredMessages::SponsoredMessages(
         tl_types::messages::SponsoredMessages {
+            first_after_posts: None,
             posts_between: Some(5),
             start_delay: None,
             between_delay: None,
@@ -991,4 +992,33 @@ fn live_monoforum_sublists_history_send_and_suggest_approval() {
         Some(tl_enums::InputReplyTo::MonoForum(_))
     ));
     assert!(decoded_send.suggested_post.is_some());
+
+    // 6. New terms for Mira's post -> messages.forwardMessages of that post as an answer to it
+    rpc.enqueue_ok(
+        tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID,
+        &empty_updates,
+    );
+    live.suggest_post_changes(
+        mf_peer,
+        mira,
+        true,
+        MsgId(55),
+        SuggestOptions {
+            price: Some(SuggestedPrice::stars(700)),
+            schedule_date: None,
+        },
+    )
+    .expect("suggest_post_changes");
+    let bytes = rpc
+        .recorded_payloads(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID)
+        .pop()
+        .expect("forwardMessages payload");
+    let change = tl_fns::messages::ForwardMessages::from_bytes(&bytes).expect("decode");
+    assert_eq!(change.id, vec![55]);
+    assert!(change.suggested_post.is_some());
+    let Some(tl_enums::InputReplyTo::Message(reply)) = change.reply_to else {
+        panic!("the new terms must answer the post");
+    };
+    assert_eq!(reply.reply_to_msg_id, 55);
+    assert!(reply.monoforum_peer_id.is_some());
 }

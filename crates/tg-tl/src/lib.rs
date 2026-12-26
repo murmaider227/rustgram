@@ -1,4 +1,4 @@
-//! `tg-tl`: Telegram TL runtime and generated Layer 233 API + MTProto schemas.
+//! `tg-tl`: Telegram TL runtime and generated Layer 237 API + MTProto schemas.
 //!
 //! Port of `Telegram/lib_tl` (`tl_basic_types.h`, `tl_boxed.h`) and
 //! `Telegram/SourceFiles/mtproto/core_types.h` + generated `scheme.h`/`scheme.cpp`.
@@ -43,8 +43,8 @@ mod tests {
     include!(concat!(env!("OUT_DIR"), "/roundtrip_mtproto.rs"));
 
     #[test]
-    fn layer_constant_is_233() {
-        assert_eq!(LAYER, 233);
+    fn layer_constant_is_237() {
+        assert_eq!(LAYER, 237);
     }
 
     #[test]
@@ -309,9 +309,9 @@ mod tests {
         assert_return_is_config(&call);
 
         let bytes = call.to_bytes();
-        // Starts with invokeWithLayer#da9b0d0d, layer=233, initConnection#c1cd5ea9
+        // Starts with invokeWithLayer#da9b0d0d, layer=237, initConnection#c1cd5ea9
         assert_eq!(&bytes[0..4], &0xda9b_0d0du32.to_le_bytes());
-        assert_eq!(&bytes[4..8], &233i32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &237i32.to_le_bytes());
         assert_eq!(&bytes[8..12], &0xc1cd_5ea9u32.to_le_bytes());
 
         type NestedCall =

@@ -977,6 +977,11 @@ pub fn parse_service_action(action: &tl_e::MessageAction, self_id: PeerId) -> Se
         tl_e::MessageAction::ChangeCreator(a) => ServiceAction::ChangeCreator {
             new_creator_id: UserId(a.new_creator_id as u64),
         },
+        // tdesktop's export has no text for it either.
+        tl_e::MessageAction::StarGiftOnchainOffer(_) => ServiceAction::None,
+        tl_e::MessageAction::BotInvite(a) => ServiceAction::BotInvite {
+            inviter_id: UserId(a.inviter_id as u64),
+        },
         tl_e::MessageAction::ManagedBotCreated(a) => ServiceAction::ManagedBotCreated {
             bot_id: UserId(a.bot_id as u64),
         },

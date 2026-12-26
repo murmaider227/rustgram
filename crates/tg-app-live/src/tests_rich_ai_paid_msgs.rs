@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tg_api::{DcId, InvocationError, RpcClient, RpcError};
 use tg_data::{
@@ -296,6 +296,7 @@ fn make_wp60_harness() -> Wp60Harness {
     );
 
     let dialog = tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -353,6 +354,7 @@ fn make_wp60_harness() -> Wp60Harness {
     fake.enqueue_ok(
         tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+            topics: None,
             dialogs: vec![dialog],
             messages: vec![top_msg],
             chats: Vec::new(),
@@ -362,6 +364,7 @@ fn make_wp60_harness() -> Wp60Harness {
     fake.enqueue_ok(
         tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),
@@ -407,6 +410,17 @@ fn make_wp60_harness() -> Wp60Harness {
         }
     });
 
+    // Startup does not wait for the pinned dialogs: without this their request could land among
+    // the ones a test looks at.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !fake
+        .captured()
+        .iter()
+        .any(|rpc| rpc.ctor == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID)
+    {
+        assert!(Instant::now() < deadline, "no pinned dialogs request");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     fake.clear_captured();
     let live = LiveSession::new(Arc::clone(&runtime), 60);
     Wp60Harness {

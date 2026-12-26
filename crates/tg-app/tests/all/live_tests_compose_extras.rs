@@ -1045,6 +1045,7 @@ fn link_preview_resolves_debounces_and_sends_media_options() {
             },
         )
         .expect("send with webpage options");
+    let sent = crate::send_wait::wait_sent(&mut live, chan_peer, sent.id);
     assert_eq!(sent.id, MsgId(510));
 
     let send_media_bytes = rpc

@@ -1971,6 +1971,7 @@ async fn forum_topics_paging_get_by_id_deleted_min_and_channel_forum_missing() {
                     assert_eq!(req.offset_topic, 0);
                     ServerAction::ok(&tl_enums::messages::ForumTopics::ForumTopics(
                         tl_types::messages::ForumTopics {
+                            top_icons: None,
                             order_by_create_date: false,
                             count: 3,
                             topics: vec![
@@ -2026,6 +2027,7 @@ async fn forum_topics_paging_get_by_id_deleted_min_and_channel_forum_missing() {
                     assert_eq!(req.offset_topic, 20);
                     ServerAction::ok(&tl_enums::messages::ForumTopics::ForumTopics(
                         tl_types::messages::ForumTopics {
+                            top_icons: None,
                             order_by_create_date: false,
                             count: 3,
                             topics: vec![
@@ -2081,6 +2083,7 @@ async fn forum_topics_paging_get_by_id_deleted_min_and_channel_forum_missing() {
                 };
                 ServerAction::ok(&tl_enums::messages::ForumTopics::ForumTopics(
                     tl_types::messages::ForumTopics {
+                        top_icons: None,
                         order_by_create_date: false,
                         count: topics.len() as i32,
                         topics,

@@ -102,9 +102,6 @@ struct ComposeExtrasLiveState {
     available_effects: Vec<AvailableMessageEffect>,
     effect_documents: HashMap<i64, tl_types::Document>,
     effect_lottie_cache: HashMap<u64, Option<String>>,
-
-    // Monotonic random id counter for direct `messages.sendMedia` calls
-    next_random_id: u64,
 }
 
 impl Default for ComposeExtrasLiveState {
@@ -133,16 +130,7 @@ impl Default for ComposeExtrasLiveState {
             available_effects: Vec::new(),
             effect_documents: HashMap::new(),
             effect_lottie_cache: HashMap::new(),
-            next_random_id: 1,
         }
-    }
-}
-
-impl ComposeExtrasLiveState {
-    fn next_random_id(&mut self) -> i64 {
-        let now = now_unix_i32() as u64;
-        self.next_random_id = self.next_random_id.wrapping_add(1);
-        ((now << 24) ^ self.next_random_id ^ 0x6C5A_9001_CAFE) as i64
     }
 }
 
@@ -247,12 +235,11 @@ fn input_channel(live: &LiveSession, peer_id: PeerId) -> Option<tl_enums::InputC
 }
 
 struct AppliedUpdates {
-    new_ids: Vec<DataMsgId>,
     reaction_updates: HashSet<DataFullMsgId>,
 }
 
 fn apply_updates(live: &LiveSession, updates: &tl_enums::Updates) -> AppliedUpdates {
-    let new_ids = live.apply_updates_to_session(updates);
+    live.apply_updates_to_session(updates);
     let mut reaction_updates = HashSet::new();
     let mut poll_updates: Vec<&tl_types::UpdateMessagePoll> = Vec::new();
     let list: &[tl_enums::Update] = match updates {
@@ -282,10 +269,7 @@ fn apply_updates(live: &LiveSession, updates: &tl_enums::Updates) -> AppliedUpda
             }
         });
     }
-    AppliedUpdates {
-        new_ids,
-        reaction_updates,
-    }
+    AppliedUpdates { reaction_updates }
 }
 
 fn apply_poll_update(session: &mut Session, upd: &tl_types::UpdateMessagePoll) {
@@ -828,61 +812,18 @@ impl LiveSession {
                 .as_ref()
                 .is_some_and(|lp| lp.above_text);
 
-        // When the user attached an explicit link preview (with large/small media or above/below),
-        // use `messages.sendMedia` with `InputMediaWebPage` per Telegram Layer 233.
-        if !request.no_webpage
-            && let Some(ref lp) = request.link_preview
-        {
-            let Some(peer) = input_peer(self, peer_id) else {
-                return Err("Peer not found in session.".to_owned());
-            };
-            let random_id = with_compose_extras(self, ComposeExtrasLiveState::next_random_id);
-            let req = tl_fns::messages::SendMedia {
-                silent: request.silent,
-                background: false,
-                clear_draft: true,
-                noforwards: false,
-                update_stickersets_order: false,
-                invert_media,
-                allow_paid_floodskip: false,
-                peer,
-                reply_to,
-                media: tl_enums::InputMedia::WebPage(tl_types::InputMediaWebPage {
-                    force_large_media: lp.large_media,
-                    force_small_media: !lp.large_media,
-                    optional: true,
-                    url: lp.url.clone(),
-                }),
-                message: request.text.text.clone(),
-                random_id,
-                reply_markup: None,
-                entities: (!entities.is_empty()).then_some(entities),
-                schedule_date: request.schedule_date,
-                schedule_repeat_period: None,
-                send_as: send_as_tl,
-                quick_reply_shortcut: None,
-                effect: request.effect_id.map(|id| id as i64),
-                allow_paid_stars: None,
-                suggested_post: None,
-            };
-            let updates = match invoke_rpc(self, req) {
-                Ok(u) => u,
-                Err(err) => {
-                    self.apply_slowmode_wait_from_error(peer_id, &err);
-                    return Err(err);
-                }
-            };
-            let applied = apply_updates(self, &updates);
-            if request.schedule_date.is_none() {
-                self.record_slow_mode_send_live(peer_id, now);
-            }
-            let msg_id = applied.new_ids.last().copied().unwrap_or(DataMsgId(0));
-            return read_session(self, |s| {
-                s.message(DataFullMsgId::new(data_peer, msg_id))
-                    .map(|m| message_to_history_message(s, m))
-            })
-            .ok_or_else(|| "sent message was not stored in session".to_owned());
-        }
+        // A link preview the user sees (large or small media, above or below the text) goes as
+        // `InputMediaWebPage`, in the same ordered queue as a text.
+        let web_page = request
+            .link_preview
+            .as_ref()
+            .filter(|_| !request.no_webpage)
+            .map(|lp| tl_types::InputMediaWebPage {
+                force_large_media: lp.large_media,
+                force_small_media: !lp.large_media,
+                optional: true,
+                url: lp.url.clone(),
+            });
 
         let options = SendOptions {
             silent: request.silent,
@@ -891,6 +832,8 @@ impl LiveSession {
             schedule_date: request.schedule_date,
             send_as: send_as_tl,
             effect_id: request.effect_id.map(|id| id as i64),
+            clear_draft: request.clear_draft,
+            web_page,
             ..SendOptions::default()
         };
         if request.schedule_date.is_none() {

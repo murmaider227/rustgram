@@ -503,7 +503,9 @@ pub fn unregister_toast_activator_com_in(root: &RegistryRoot, clsid: &str) -> Re
 pub struct ToastManager {
     #[cfg(windows)]
     inner: win_notif::WinToastManager,
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    inner: crate::linux::notifications::Toasts,
+    #[cfg(not(any(windows, target_os = "linux")))]
     active: std::sync::Mutex<
         std::collections::BTreeMap<ContextId, std::collections::BTreeMap<i32, ()>>,
     >,
@@ -536,7 +538,14 @@ impl ToastManager {
                 )?,
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let _ = app_user_model_id;
+            Ok(Self {
+                inner: crate::linux::notifications::Toasts::new(on_activate)?,
+            })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (app_user_model_id, on_activate);
             Ok(Self {
@@ -553,7 +562,11 @@ impl ToastManager {
         {
             self.inner.show(content)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.show(content)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             if let Ok(mut map) = self.active.lock() {
                 map.entry(content.id.context)
@@ -570,7 +583,12 @@ impl ToastManager {
         {
             self.inner.clear_item(context, msg_id);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .clear(|id| id.context == context && id.msg_id == msg_id);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             if let Ok(mut map) = self.active.lock()
                 && let Some(inner) = map.get_mut(&context)
@@ -589,7 +607,15 @@ impl ToastManager {
         {
             self.inner.clear_topic(session_id, peer_id, topic_root_id);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.clear(|id| {
+                id.context.session_id == session_id
+                    && id.context.peer_id == peer_id
+                    && id.context.topic_root_id == topic_root_id
+            });
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             if let Ok(mut map) = self.active.lock() {
                 map.retain(|k, _| {
@@ -607,7 +633,12 @@ impl ToastManager {
         {
             self.inner.clear_chat(session_id, peer_id);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .clear(|id| id.context.session_id == session_id && id.context.peer_id == peer_id);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             if let Ok(mut map) = self.active.lock() {
                 map.retain(|k, _| !(k.session_id == session_id && k.peer_id == peer_id));
@@ -621,7 +652,11 @@ impl ToastManager {
         {
             self.inner.clear_session(session_id);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.clear(|id| id.context.session_id == session_id);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             if let Ok(mut map) = self.active.lock() {
                 map.retain(|k, _| k.session_id != session_id);
@@ -635,7 +670,11 @@ impl ToastManager {
         {
             self.inner.clear_all();
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.clear(|_| true);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             if let Ok(mut map) = self.active.lock() {
                 map.clear();
@@ -649,7 +688,11 @@ impl ToastManager {
         {
             self.inner.active_count()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.active_count()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             self.active
                 .lock()

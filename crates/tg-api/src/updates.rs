@@ -2644,6 +2644,13 @@ impl UpdatesHandler {
                         false,
                         now_ms,
                     );
+                    crate::forum::apply_response_topics(
+                        session,
+                        d.topics.as_deref(),
+                        &d.new_messages,
+                        None,
+                        (now_ms / 1000) as i32,
+                    );
                     follow_up_actions = fu;
                     post_rpcs = rpcs;
                     self.machine.on_difference_final(
@@ -2665,6 +2672,13 @@ impl UpdatesHandler {
                         s.other_updates,
                         false,
                         now_ms,
+                    );
+                    crate::forum::apply_response_topics(
+                        session,
+                        s.topics.as_deref(),
+                        &s.new_messages,
+                        None,
+                        (now_ms / 1000) as i32,
                     );
                     follow_up_actions = fu;
                     post_rpcs = rpcs;
@@ -2788,6 +2802,13 @@ impl UpdatesHandler {
                         true,
                         now_ms,
                     );
+                    crate::forum::apply_response_topics(
+                        session,
+                        d.topics.as_deref(),
+                        &d.new_messages,
+                        Some(PeerId::from_channel(channel_id)),
+                        (now_ms / 1000) as i32,
+                    );
                     post_rpcs = rpcs;
                     self.machine.on_channel_difference(
                         channel_id,
@@ -2823,6 +2844,13 @@ impl UpdatesHandler {
                         apply_tl_message(s, msg);
                     }
                     apply_tl_dialog(s, &t.dialog, now_secs);
+                    crate::forum::apply_response_topics(
+                        s,
+                        t.topics.as_deref(),
+                        &t.messages,
+                        Some(peer_id),
+                        now_secs,
+                    );
                     let actions = self.machine.on_channel_difference_too_long(
                         channel_id, dialog_pts, t.r#final, t.timeout, now_ms,
                     );
@@ -2930,6 +2958,13 @@ impl UpdatesHandler {
                         d.other_updates,
                         true,
                         now_ms,
+                    );
+                    crate::forum::apply_response_topics(
+                        session,
+                        d.topics.as_deref(),
+                        &d.new_messages,
+                        Some(PeerId::from_channel(channel_id)),
+                        (now_ms / 1000) as i32,
                     );
                     (d.r#final, d.pts)
                 }

@@ -27,6 +27,7 @@ fn notify() -> e::PeerNotifySettings {
 
 fn dialog(user_id: i64, unread_count: i32) -> e::Dialog {
     e::Dialog::Dialog(t::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -68,6 +69,7 @@ fn archive_folder(muted: i32, unmuted: i32, muted_peers: i32, unmuted_peers: i32
 
 fn apply(dialogs: Vec<e::Dialog>) {
     let resp = e::messages::Dialogs::Dialogs(t::messages::Dialogs {
+        topics: None,
         dialogs,
         messages: Vec::new(),
         chats: Vec::new(),
@@ -157,6 +159,11 @@ fn boost_expires_minus_date() {
 #[test]
 fn unique_gift_availability_left() {
     let gift = e::StarGift::Unique(t::StarGiftUnique {
+        onchain_sale: false,
+        fixed_sale: false,
+        my_sale: false,
+        offer_min_amount: None,
+        fee_bps: None,
         require_premium: false,
         resale_ton_only: false,
         theme_available: false,

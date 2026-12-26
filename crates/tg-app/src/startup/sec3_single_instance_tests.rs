@@ -1,10 +1,13 @@
 //! Security review #3, D5: a launch that cannot take or reach the single-instance lock refuses
 //! to start a second full instance on the same `tdata`.
 
+#[cfg(windows)]
 use super::ipc::acquire_or_forward_single_instance;
 use super::refuse_without_single_instance;
+#[cfg(windows)]
 use tg_platform::single_instance::InstanceActivation;
 
+#[cfg(windows)]
 fn unique_instance_name() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

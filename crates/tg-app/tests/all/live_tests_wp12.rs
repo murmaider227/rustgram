@@ -436,6 +436,7 @@ fn synthetic_password_settings(
 
 fn synthetic_saved_star_gift(msg_id: i32, gift_id: i64) -> tl_enums::SavedStarGift {
     let gift = tl_enums::StarGift::StarGift(tl_types::StarGift {
+        new: false,
         limited: true,
         sold_out: false,
         birthday: false,

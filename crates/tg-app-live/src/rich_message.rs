@@ -227,7 +227,8 @@ pub fn send_rich_message_live(
         no_webpage: false,
         silent,
         background: false,
-        clear_draft: true,
+        // The Article was written in its own window: text in the field stays a draft.
+        clear_draft: false,
         noforwards: false,
         update_stickersets_order: false,
         invert_media: false,

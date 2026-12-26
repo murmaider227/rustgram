@@ -15,6 +15,7 @@ use egui::{
     WidgetInfo,
 };
 
+use crate::history::backend::{DocumentAttachment, HistoryMedia, PhotoAttachment, VideoAttachment};
 use crate::history::rich_compose::RichThreadDraft;
 use crate::history::theme::HistoryColors;
 
@@ -89,6 +90,40 @@ pub fn take_stash_from_box(
         forward: None,
         files,
     })
+}
+
+/// The attachment a stashed file is sent as. Uploads read the file from `file_name`, so it is the
+/// path, as in the send files box.
+pub(crate) fn stashed_file_media(file: &StashedFile) -> HistoryMedia {
+    let file_name = file.path.clone().unwrap_or_else(|| file.name.clone());
+    if file.mime_type.starts_with("image/") {
+        HistoryMedia::Photo(PhotoAttachment {
+            width: 1920,
+            height: 1080,
+            stripped_thumb: None,
+            fallback_rgb: ([0x4E, 0x90, 0xC8], [0x26, 0x4D, 0x73]),
+            file_name,
+            size_bytes: file.size_bytes,
+        })
+    } else if file.mime_type.starts_with("video/") {
+        HistoryMedia::Video(VideoAttachment {
+            width: 1280,
+            height: 720,
+            duration_secs: 12,
+            size_bytes: file.size_bytes,
+            is_gif: false,
+            stripped_thumb: None,
+            fallback_rgb: ([0x3D, 0x6E, 0x9E], [0x1D, 0x35, 0x52]),
+            file_name,
+        })
+    } else {
+        HistoryMedia::Document(DocumentAttachment {
+            file_name,
+            size_bytes: file.size_bytes,
+            mime_type: file.mime_type.clone(),
+            thumb_rgb: None,
+        })
+    }
 }
 
 /// Actions emitted by the corner stash button and its right-click menu (`FillStashMenu`).

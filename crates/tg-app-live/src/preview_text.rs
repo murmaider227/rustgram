@@ -657,6 +657,18 @@ pub fn known_service_text(
         ServiceAction::ChatJoinedByRequest => tr::lng_action_user_joined_by_request(&from),
         ServiceAction::PinMessage => pinned_text(session, msg, &from),
         ServiceAction::ContactSignUp => tr::lng_action_user_registered(&from),
+        ServiceAction::BotInvite { inviter_id } => {
+            let inviter = first_user_name(session, *inviter_id);
+            let from_bot = session
+                .peer(from_id)
+                .and_then(tg_data::Peer::as_user)
+                .is_some_and(tg_data::User::is_bot);
+            if from_bot {
+                tr::lng_action_bot_invited_you(&inviter)
+            } else {
+                tr::lng_action_bot_invited_user(&from, &inviter)
+            }
+        }
         ServiceAction::CustomAction { message } => message.clone(),
         ServiceAction::ScreenshotTaken => {
             if msg.is_outgoing() {

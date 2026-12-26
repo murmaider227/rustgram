@@ -310,6 +310,9 @@ impl TdataDomainStorage {
     }
 
     fn remove_account_files(&self, index: i32) {
+        if let Some(acc) = self.accounts.get(&index) {
+            acc.drafts_store().close();
+        }
         let acc_data_name = compose_data_string(&self.data_name, index);
         let key = compute_data_name_key(&acc_data_name);
         clear_key(key, &self.tdata_path);
@@ -427,8 +430,8 @@ impl DomainStorage for TdataDomainStorage {
     }
 
     fn account_removed(&mut self, index: i32) -> Result<(), DomainStorageError> {
-        self.accounts.remove(&index);
         self.remove_account_files(index);
+        self.accounts.remove(&index);
         Ok(())
     }
 

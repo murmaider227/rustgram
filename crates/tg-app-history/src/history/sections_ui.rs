@@ -638,6 +638,9 @@ impl PinnedSectionWidget {
 #[derive(Debug, Default)]
 pub struct RepliesSectionWidget {
     loaded_thread: Option<(PeerId, MsgId)>,
+    /// The stored draft was not found yet: it is filed under the discussion group, which is
+    /// known only once the comments are loaded.
+    draft_wanted: bool,
     /// Compose input text for this comments thread.
     pub compose_text: String,
     /// Optional reply target comment id inside this thread.
@@ -679,19 +682,23 @@ impl RepliesSectionWidget {
                 backend.save_thread_draft(prev_key, draft);
             }
             self.loaded_thread = Some((peer_id, root_msg_id));
-            if let Some(d) = backend.load_thread_draft(thread_key) {
-                self.compose_text = d.text;
-                self.reply_to_comment = d.reply_to.map(|id| (id, format!("Comment #{}", id.0)));
-            } else {
-                self.compose_text.clear();
-                self.reply_to_comment = None;
-            }
+            self.compose_text.clear();
+            self.reply_to_comment = None;
+            self.draft_wanted = true;
         }
 
         let peer_title = backend
             .peer_info(peer_id)
             .map_or_else(|| "Channel".to_owned(), |p| p.summary.title);
         let data = backend.replies_root_and_comments(peer_id, root_msg_id);
+        if self.draft_wanted {
+            let found = backend.load_thread_draft(thread_key);
+            self.draft_wanted = found.is_none() && data.is_none() && self.compose_text.is_empty();
+            if let Some(d) = found {
+                self.compose_text = d.text;
+                self.reply_to_comment = d.reply_to.map(|id| (id, format!("Comment #{}", id.0)));
+            }
+        }
         let comment_count = data.as_ref().map_or(0, |(_, c)| c.len());
 
         // Top bar

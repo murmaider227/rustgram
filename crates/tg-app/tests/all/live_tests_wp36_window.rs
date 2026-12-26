@@ -260,6 +260,7 @@ fn wp36_live_window_forum_icons_subsection_tabs_and_peer_tags() {
     fake.enqueue_ok(
         tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID,
         &tl_enums::messages::ForumTopics::ForumTopics(tl_types::messages::ForumTopics {
+            top_icons: None,
             order_by_create_date: false,
             count: 2,
             topics: vec![

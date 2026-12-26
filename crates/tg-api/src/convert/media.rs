@@ -727,7 +727,7 @@ fn star_gift_id_and_stars(gift: &tl_enums::StarGift) -> (u64, i64, String) {
     }
 }
 
-/// Converts any TL `MessageAction` (all 72 Layer 233 constructors) into `tg_data::ServiceAction`.
+/// Converts any TL `MessageAction` (all 74 Layer 237 constructors) into `tg_data::ServiceAction`.
 #[must_use]
 pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction {
     match action {
@@ -1058,6 +1058,12 @@ pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction
                 expired: a.expired,
             }
         }
+        tl_enums::MessageAction::StarGiftOnchainOffer(a) => ServiceAction::StarGiftOnchainOffer {
+            offer_id: a.offer_id,
+        },
+        tl_enums::MessageAction::BotInvite(a) => ServiceAction::BotInvite {
+            inviter_id: UserId::from_tl(a.inviter_id),
+        },
         tl_enums::MessageAction::NewCreatorPending(a) => ServiceAction::NewCreatorPending {
             new_creator_id: UserId::from_tl(a.new_creator_id),
         },

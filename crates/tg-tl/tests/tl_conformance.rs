@@ -114,7 +114,7 @@ const TDESKTOP_CRC_EXCEPTIONS: &[(&str, u32)] = &[
 
 #[test]
 fn conformance_all_schema_constructor_ids_match_normalized_crc32_and_audit_skipped() {
-    assert_eq!(LAYER, 233);
+    assert_eq!(LAYER, 237);
 
     let mut api_active = 0usize;
     let mut api_skipped_builtins: Vec<String> = Vec::new();
@@ -521,7 +521,7 @@ fn conformance_flags_flags2_true_flags_and_conditional_fields() {
     let wrapped_wire = wrapped.to_bytes();
     // Constructor IDs and initConnection flags == 0x03 (bits 0 and 1).
     assert_eq!(&wrapped_wire[0..4], &0xda9b_0d0du32.to_le_bytes());
-    assert_eq!(&wrapped_wire[4..8], &233i32.to_le_bytes());
+    assert_eq!(&wrapped_wire[4..8], &237i32.to_le_bytes());
     assert_eq!(&wrapped_wire[8..12], &0xc1cd_5ea9u32.to_le_bytes());
     assert_eq!(&wrapped_wire[12..16], &0x0000_0003u32.to_le_bytes());
     let decoded_wrapped =

@@ -9,9 +9,9 @@
 From the MTProto protocol and its encryption up to every screen of the interface — no TDLib, no Qt, no C++.
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
+![Platform: Windows and Linux](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20%7C%20Linux%20(experimental)-0078D6)
 ![Rust](https://img.shields.io/badge/Rust-2024%20edition-orange)
-![API layer](https://img.shields.io/badge/Telegram%20API-layer%20233-2CA5E0)
+![API layer](https://img.shields.io/badge/Telegram%20API-layer%20237-2CA5E0)
 ![Status](https://img.shields.io/badge/status-pre--release-yellow)
 [![CI](https://github.com/murmaider227/rustgram/actions/workflows/ci.yml/badge.svg)](https://github.com/murmaider227/rustgram/actions/workflows/ci.yml)
 [![Coverage](https://codecov.io/gh/murmaider227/rustgram/graph/badge.svg)](https://codecov.io/gh/murmaider227/rustgram)
@@ -24,7 +24,8 @@ From the MTProto protocol and its encryption up to every screen of the interface
 
 ## What is Rustgram?
 
-Rustgram is a full Telegram client for Windows, written from scratch in Rust as a faithful port of
+Rustgram is a full Telegram client for Windows, with a first experimental build for Linux, written from scratch in
+Rust as a faithful port of
 [Telegram Desktop](https://github.com/telegramdesktop/tdesktop). To our knowledge it is the first
 complete Telegram client in which **everything is Rust**: the MTProto 2.0 network protocol, the
 cryptography, the update and sync engine, local storage and the entire user interface.
@@ -36,7 +37,7 @@ checked line by line against Telegram Desktop.
 > **Status: pre-release.** Rustgram is under active development and not yet ready for daily use.
 > Read [Project status](#project-status) before you try it with a real account.
 
-[Code signing policy](#code-signing-policy) · [Privacy](docs/PRIVACY.md)
+[Install](#install) · [Code signing policy](#code-signing-policy) · [Privacy](docs/PRIVACY.md)
 
 ## Highlights
 
@@ -55,6 +56,20 @@ checked line by line against Telegram Desktop.
 - **Fast and light.** Starts faster and uses less than half the memory of Telegram Desktop 7.4.6 in our
   measurements ([Performance](#performance)).
 - **About a million lines of Rust** across some 1,200 source files.
+
+## Install
+
+Rustgram is pre-release software. All files are on the [releases page](https://github.com/murmaider227/rustgram/releases).
+
+| System | How |
+|---|---|
+| **Windows 10 / 11, x64** | The installer `Rustgram-Setup-<version>-win-x64.exe`, or the portable `.zip` |
+| **Windows, with [Scoop](https://scoop.sh)** | `scoop bucket add rustgram https://github.com/rustgram-app/scoop-rustgram`, then `scoop install rustgram` |
+| **Debian 12+, Ubuntu 22.04+, x64** | `sudo apt install ./rustgram-<version>-linux-amd64.deb` |
+| **Other Linux, x64** | Unpack `rustgram-<version>-linux-x64.tar.gz` and run `rustgram/rustgram` (needs glibc 2.35 or newer) |
+
+The Linux build is experimental: Mini Apps, Instant View and screen sharing do not work there yet, it does not update
+itself, and Wayland has not been tested.
 
 ## Features
 
@@ -99,9 +114,9 @@ Telegram Desktop yet.
 | | |
 |---|---|
 | **Feature parity** | about 94% of Telegram Desktop's features by our own code audit (an estimate, not a measurement) |
-| **Platform** | Windows 10/11 x64; the platform layer is isolated so other systems can follow |
+| **Platform** | Windows 10/11 x64; Linux x64 as an experimental build |
 | **Tested on live servers** | QR login, sync, Saved Messages, groups, channels, file transfer and reconnects on Telegram's test servers, plus two-account messaging: live delivery, read receipts, typing, reactions and files |
-| **Not done yet** | long-running use on production servers, signed release builds, macOS and Linux |
+| **Not done yet** | long-running use on production servers, signed release builds, macOS, Mini Apps, Instant View and screen sharing on Linux |
 
 ## Building
 
@@ -111,6 +126,9 @@ Telegram Desktop yet.
 - [Rust](https://rustup.rs) stable (2024 edition) with the MSVC toolchain
 - Visual Studio Build Tools (MSVC) and the Windows SDK
 - [FFmpeg](https://ffmpeg.org) shared libraries for video and audio, with `FFMPEG_DIR` pointing at them
+
+On Linux you need Rust stable, the same FFmpeg libraries (version 7 or newer), `pkg-config` and the ALSA headers
+(`libasound2-dev`); `packaging/linux` holds the scripts that make the release files.
 
 ### Telegram API credentials
 
@@ -154,7 +172,7 @@ tg-theme · tg-style ─▶ tg-ui ──────┘
 
 | Layer | Crates |
 |---|---|
-| Protocol | `tg-tl` (generated layer-233 schema), `tg-crypto`, `tg-transport`, `tg-mtproto` |
+| Protocol | `tg-tl` (generated layer-237 schema), `tg-crypto`, `tg-transport`, `tg-mtproto` |
 | Data & API | `tg-data`, `tg-api`, `tg-session`, `tg-storage`, `tg-core` |
 | Features | `tg-calls`, `tg-voip`, `tg-media`, `tg-video`, `tg-audio`, `tg-lottie`, `tg-iv`, `tg-webview`, `tg-wallet`, `tg-payments`, `tg-stories`, `tg-export`, … |
 | Interface | `tg-style`, `tg-theme`, `tg-ui`, and the `tg-app-*` crates |

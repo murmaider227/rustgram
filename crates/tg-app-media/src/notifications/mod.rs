@@ -1408,10 +1408,13 @@ mod tests {
             auto.set_autostart(false).expect("remove autostart lnk");
             assert!(!auto.flags().autostart_enabled);
 
-            auto.set_send_to_menu(true).expect("create sendto lnk");
-            assert!(auto.flags().send_to_menu_enabled);
-            auto.set_send_to_menu(false).expect("remove sendto lnk");
-            assert!(!auto.flags().send_to_menu_enabled);
+            // The "Send to" menu exists in Windows Explorer only.
+            if cfg!(windows) {
+                auto.set_send_to_menu(true).expect("create sendto lnk");
+                assert!(auto.flags().send_to_menu_enabled);
+                auto.set_send_to_menu(false).expect("remove sendto lnk");
+                assert!(!auto.flags().send_to_menu_enabled);
+            }
         }
 
         let _ = std::fs::remove_dir_all(&startup_dir);

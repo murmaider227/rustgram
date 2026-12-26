@@ -1320,6 +1320,17 @@ pub enum ServiceAction {
         /// Whether expired rather than explicitly declined.
         expired: bool,
     },
+    /// `messageActionStarGiftOnchainOffer`. Only recognized: buying and selling gifts on-chain is
+    /// not ported.
+    StarGiftOnchainOffer {
+        /// Offer ID.
+        offer_id: i64,
+    },
+    /// `messageActionBotInvite`: the user was invited to a private chat with a bot.
+    BotInvite {
+        /// Who invited.
+        inviter_id: UserId,
+    },
     /// `messageActionNewCreatorPending`.
     NewCreatorPending {
         /// Pending successor creator user ID.

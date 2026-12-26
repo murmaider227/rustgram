@@ -1009,6 +1009,11 @@ fn credits_amount_tracker_and_pagination() {
 #[test]
 fn star_gifts_unique_attributes_and_resale_states() {
     let unique_tl = tl_enums::StarGift::Unique(tl_types::StarGiftUnique {
+        onchain_sale: false,
+        fixed_sale: false,
+        my_sale: false,
+        offer_min_amount: None,
+        fee_bps: None,
         require_premium: false,
         resale_ton_only: false,
         theme_available: true,

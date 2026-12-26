@@ -1301,6 +1301,9 @@ pub struct SendMessageExtended {
     /// Encoded OGG/Opus bytes of a just-recorded voice message (`HistoryMedia::Voice`),
     /// the `result.bytes` tdesktop hands to `ApiWrap::sendVoiceMessage`.
     pub voice_ogg: Option<Vec<u8>>,
+    /// The message is the text of the field, so the server drops the chat's draft with it
+    /// (`SendAction::clearDraft`).
+    pub clear_draft: bool,
 }
 
 /// Windowed slice returned by [`HistoryBackend::load_slice_around`], `before`, or `after`.
@@ -2301,6 +2304,11 @@ pub trait HistoryBackend: Send {
     /// Saves or clears a per-thread compose draft preserving `tg-text` UTF-16 entities.
     fn save_rich_draft(&mut self, thread: ThreadKey, draft: Option<RichThreadDraft>) {
         self.save_thread_draft(thread, draft.map(|d| d.to_legacy()));
+    }
+
+    /// Drops the draft of `thread` after its text was sent.
+    fn forget_sent_draft(&mut self, thread: ThreadKey) {
+        self.save_rich_draft(thread, None);
     }
 
     /// Loads a saved per-thread compose draft preserving `tg-text` UTF-16 entities.
@@ -3315,6 +3323,17 @@ pub trait Layer233ExtrasBackend {
         text: TextWithEntities,
         suggest: Option<SuggestOptions>,
     ) -> Result<HistoryMessage, String>;
+
+    /// Offers new terms for the suggested post `msg_id` (`Api::SendSuggest`): the post goes out
+    /// again as an answer to itself, with `suggest` attached.
+    fn suggest_post_changes(
+        &mut self,
+        monoforum_peer_id: PeerId,
+        sublist_peer_id: PeerId,
+        is_admin: bool,
+        msg_id: MsgId,
+        suggest: SuggestOptions,
+    ) -> Result<(), String>;
 
     /// Returns suggested-post metadata attached to `(peer_id, msg_id)`, if any.
     fn suggested_post_for(&self, peer_id: PeerId, msg_id: MsgId) -> Option<SuggestedPostData>;

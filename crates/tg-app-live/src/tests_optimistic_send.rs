@@ -17,8 +17,9 @@ use super::tests_reply_targets::{
 use crate::LiveSession;
 use crate::convert::{from_data_msg, to_data_msg};
 use tg_app_core::history::backend::{
-    HistoryBackend, HistoryLiveUpdate, HistoryMessage, SendMessageRequest,
+    HistoryBackend, HistoryLiveUpdate, HistoryMessage, SendMessageExtended, SendMessageRequest,
 };
+use tg_app_core::history::sections_model::{LinkPreviewData, ThreadKey};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// Simulated network round trip of the fake server.
@@ -397,4 +398,86 @@ fn a_delete_while_a_send_is_in_flight_goes_out_after_it_and_is_not_dropped() {
     let after = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
     let ids: Vec<i32> = after.messages.iter().map(|m| m.id.0).collect();
     assert_eq!(ids, vec![10, 12, 600]);
+}
+
+#[test]
+fn a_message_with_a_link_preview_goes_out_in_the_background_and_in_order() {
+    let (rpc, mut live) = chat(10..=11);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&order);
+    rpc.set_handler(move |ctor, _| {
+        let kind = match ctor {
+            tl_fns::messages::SendMedia::CONSTRUCTOR_ID => "preview",
+            tl_fns::messages::SendMessage::CONSTRUCTOR_ID => "text",
+            _ => return None,
+        };
+        std::thread::sleep(ROUND_TRIP);
+        if let Ok(mut log) = log.lock() {
+            log.push(kind);
+        }
+        None
+    });
+    let _ = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    let started = Instant::now();
+    let pending = live
+        .send_message_extended(
+            peer(),
+            SendMessageExtended {
+                text: TextWithEntities::simple("see https://example.org/a"),
+                link_preview: Some(LinkPreviewData {
+                    url: "https://example.org/a".to_owned(),
+                    site_name: String::new(),
+                    title: "A".to_owned(),
+                    description: String::new(),
+                    thumb_rgb: None,
+                    large_media: true,
+                    above_text: true,
+                }),
+                clear_draft: true,
+                ..SendMessageExtended::default()
+            },
+        )
+        .expect("send");
+    let next = live.send_message(peer(), request("next")).expect("send");
+    let ui_wait = started.elapsed();
+    assert!(ui_wait < ROUND_TRIP / 2, "the UI waited {ui_wait:?}");
+    assert!(pending.id.is_local() && pending.is_sending);
+
+    collect_updates(&mut live, |u| {
+        u.iter()
+            .any(|x| matches!(x, HistoryLiveUpdate::LocalMessageFailed { local_id, .. } if *local_id == next.id))
+    });
+    assert_eq!(
+        order.lock().map(|o| o.clone()).unwrap_or_default(),
+        ["preview", "text"]
+    );
+    let sent = rpc.calls::<tl_fns::messages::SendMedia>();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].invert_media && sent[0].clear_draft);
+    assert_eq!(sent[0].message, "see https://example.org/a");
+    let tl_enums::InputMedia::WebPage(page) = &sent[0].media else {
+        panic!("the chosen preview must be sent");
+    };
+    assert_eq!(page.url, "https://example.org/a");
+    assert!(page.force_large_media);
+}
+
+#[test]
+fn text_refused_in_a_chat_that_is_not_open_becomes_its_draft_again() {
+    let (rpc, mut live) = chat(10..=11);
+    rpc.set_handler(|_, _| None);
+    let pending = live.send_message(peer(), request("refused")).expect("send");
+    let other = PeerId(DataPeerId::from_channel(tg_data::ChannelId(700)).0);
+    let thread = ThreadKey::Main(peer());
+    assert!(
+        wait_until(|| {
+            let _ = live.drain_history_updates(other);
+            live.load_rich_draft(thread).is_some()
+        }),
+        "the text must not be only in a failed message"
+    );
+    let draft = live.load_rich_draft(thread).expect("draft");
+    assert_eq!(draft.text.text, "refused");
+    let slice = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
+    assert!(slice.messages.iter().all(|m| m.id != pending.id));
 }

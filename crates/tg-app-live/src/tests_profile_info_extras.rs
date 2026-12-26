@@ -197,6 +197,7 @@ fn make_user_full_with_personal_channel(
 ) -> tl_enums::users::UserFull {
     tl_enums::users::UserFull::UserFull(tl_types::users::UserFull {
         full_user: tl_enums::UserFull::UserFull(tl_types::UserFull {
+            bot_profile_widget: None,
             blocked: false,
             phone_calls_available: false,
             phone_calls_private: false,
@@ -220,6 +221,9 @@ fn make_user_full_with_personal_channel(
             id: user_id,
             about: None,
             settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+                spam: false,
+                bot_inviter_id: None,
+                bot_owner_id: None,
                 report_spam: false,
                 add_contact: false,
                 block_contact: false,

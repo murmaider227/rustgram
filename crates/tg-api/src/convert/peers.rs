@@ -1853,6 +1853,9 @@ pub fn apply_tl_chat_full(session: &mut Session, tl_full: &tl_enums::ChatFull) -
             }
             ch.common.loaded_status = LoadedStatus::Full;
             session.upsert_channel(ch, PeerUpdateFlags::FULL_INFO | PeerUpdateFlags::ABOUT);
+            if let Some(settings) = &f.notify_settings {
+                apply_full_notify(session, peer_id, peer_notify_settings_from_tl(settings));
+            }
             peer_id
         }
     }

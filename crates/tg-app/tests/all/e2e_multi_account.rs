@@ -194,6 +194,7 @@ fn synthetic_tl_dialog(
     muted: bool,
 ) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -365,6 +366,7 @@ fn start_fake_account(
     fake.enqueue_ok(
         tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+            topics: None,
             dialogs: vec![dialog],
             messages: vec![peer_msg.clone()],
             chats: Vec::new(),
@@ -374,6 +376,7 @@ fn start_fake_account(
     fake.enqueue_ok(
         tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),

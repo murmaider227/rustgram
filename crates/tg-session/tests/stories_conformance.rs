@@ -1430,6 +1430,7 @@ async fn story_updates_delivered_both_live_and_via_get_difference_in_session_run
         }
         x if x == tl_fns::updates::GetDifference::CONSTRUCTOR_ID => ServerAction::ok(
             &tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+                topics: None,
                 new_messages: vec![],
                 new_encrypted_messages: vec![],
                 other_updates: vec![
@@ -1455,6 +1456,7 @@ async fn story_updates_delivered_both_live_and_via_get_difference_in_session_run
         ),
         x if x == tl_fns::messages::GetDialogs::CONSTRUCTOR_ID => ServerAction::ok(
             &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                topics: None,
                 dialogs: vec![],
                 messages: vec![],
                 chats: vec![],

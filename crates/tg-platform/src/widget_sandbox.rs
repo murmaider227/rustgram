@@ -2567,10 +2567,10 @@ mod tests {
     #[test]
     fn resolve_widget_helper_path_and_serve_framed_ipc_loop() {
         let resolved =
-            resolve_widget_helper_path(Path::new(r"C:\Program Files\Rustgram\rustgram.exe"));
+            resolve_widget_helper_path(&Path::new("Program Files/Rustgram").join("rustgram.exe"));
         assert_eq!(
             resolved,
-            PathBuf::from(r"C:\Program Files\Rustgram").join(WIDGET_HELPER_EXE_NAME)
+            Path::new("Program Files/Rustgram").join(WIDGET_HELPER_EXE_NAME)
         );
         let fallback = resolve_widget_helper_path_with_fallback(
             Some(Path::new("rustgram.exe")),

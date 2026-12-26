@@ -35,13 +35,17 @@ fn run() -> Result<(), XtaskError> {
         "dist" => run_dist_cli(&args[1..]),
         "icon" => run_icon_cli(&args[1..]),
         "keygen" => run_keygen_cli(),
+        "notices" => {
+            print!("{}", tg_xtask::dist::generate_third_party_notices());
+            Ok(())
+        }
         "update-path-check" => run_update_path_check_cli(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
         }
         other => Err(XtaskError::InvalidArgument(format!(
-            "unknown subcommand '{other}' (expected dist, icon, keygen, or update-path-check)"
+            "unknown subcommand '{other}' (expected dist, icon, keygen, notices, or update-path-check)"
         ))),
     }
 }

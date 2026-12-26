@@ -5169,6 +5169,14 @@ impl HtmlWrap {
                 "{service_from} made {} the new main admin of the group",
                 peers.wrap_user_name(*new_creator_id)
             ),
+            ServiceAction::BotInvite { inviter_id } => {
+                let inviter = peers.wrap_user_name(*inviter_id);
+                if dialog.kind == DialogType::Bot {
+                    format!("{inviter} invited you to this bot")
+                } else {
+                    format!("{service_from} was invited by {inviter}")
+                }
+            }
             ServiceAction::ManagedBotCreated { bot_id } => {
                 format!(
                     "{service_from} created a bot {}",

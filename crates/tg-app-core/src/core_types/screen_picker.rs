@@ -1,5 +1,6 @@
 //! Screen-sharing source enumeration (Windows monitors and visible windows).
 
+#[cfg(windows)]
 use tg_voip::list_displays;
 
 /// Whether a screen-sharing source represents an entire display or an application window.
@@ -50,7 +51,7 @@ impl ScreenShareSource {
 /// `EnumWindows` + `GetWindowTextW` + `MonitorFromWindow`.
 #[must_use]
 pub fn enumerate_screen_sources() -> Vec<ScreenShareSource> {
-    let mut sources = Vec::new();
+    let mut sources: Vec<ScreenShareSource> = Vec::new();
 
     #[cfg(windows)]
     {

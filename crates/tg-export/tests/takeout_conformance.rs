@@ -871,6 +871,7 @@ fn tl_notify_empty() -> tl_e::PeerNotifySettings {
 
 fn tl_dialog(peer: tl_e::Peer, top_message: i32) -> tl_e::Dialog {
     tl_e::Dialog::Dialog(tl_t::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -1203,6 +1204,7 @@ async fn mtproto2_end_to_end_takeout_conformance_and_html_json_integrity() {
                         None,
                     );
                     ServerAction::ok(&tl_e::messages::Dialogs::Dialogs(tl_t::messages::Dialogs {
+                        topics: None,
                         dialogs: vec![
                             tl_dialog(tl_e::Peer::User(tl_t::PeerUser { user_id: 1002 }), 5),
                             tl_dialog(
@@ -1216,6 +1218,7 @@ async fn mtproto2_end_to_end_takeout_conformance_and_html_json_integrity() {
                     }))
                 } else {
                     ServerAction::ok(&tl_e::messages::Dialogs::Dialogs(tl_t::messages::Dialogs {
+                        topics: None,
                         dialogs: Vec::new(),
                         messages: Vec::new(),
                         chats: Vec::new(),
@@ -1863,6 +1866,7 @@ async fn mtproto2_empty_splits_pagination_date_bounds_and_cancel_finish() {
                     .expect("synthesized [1, i32::MAX] split range must be sent");
                 st.dialog_ranges.push(range);
                 ServerAction::ok(&tl_e::messages::Dialogs::Dialogs(tl_t::messages::Dialogs {
+                    topics: None,
                     dialogs: vec![tl_dialog(
                         tl_e::Peer::Channel(tl_t::PeerChannel { channel_id: 6001 }),
                         2,
@@ -2028,6 +2032,7 @@ async fn mtproto2_use_only_last_split_and_single_peer_date_offset() {
             c if c == tl_f::messages::GetDialogs::CONSTRUCTOR_ID => {
                 dr_srv.lock().unwrap().push(call.split_range.unwrap());
                 ServerAction::ok(&tl_e::messages::Dialogs::Dialogs(tl_t::messages::Dialogs {
+                    topics: None,
                     dialogs: vec![tl_dialog(
                         tl_e::Peer::Channel(tl_t::PeerChannel { channel_id: 6002 }),
                         150,
@@ -2131,6 +2136,7 @@ async fn mtproto2_file_ref_refresh_failure_does_not_abort_export() {
             }
             c if c == tl_f::messages::GetDialogs::CONSTRUCTOR_ID => {
                 ServerAction::ok(&tl_e::messages::Dialogs::Dialogs(tl_t::messages::Dialogs {
+                    topics: None,
                     dialogs: vec![tl_dialog(
                         tl_e::Peer::User(tl_t::PeerUser { user_id: 1002 }),
                         2,

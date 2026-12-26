@@ -1,0 +1,128 @@
+name: Linux build
+
+# Builds the desktop app for Linux from the `linux-build` branch. It never creates a release.
+on:
+  push:
+    branches: [linux-build]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # The tg-app* crates build at opt-level 0 in dev; their test threads overflow the default 2 MB stack.
+  RUST_MIN_STACK: "16777216"
+  # Runners have no audio device; tests must not open real audio output.
+  RUSTGRAM_HEADLESS_AUDIO: "1"
+
+jobs:
+  check:
+    name: Lint and test (x86_64)
+    # The oldest supported runner, so the build runs on older distributions too (glibc 2.35).
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config xvfb xdg-utils mesa-vulkan-drivers dbus
+
+      - name: Setup FFmpeg shared development build
+        uses: ./.github/actions/setup-ffmpeg
+
+      - name: Check every crate and target
+        run: cargo check --workspace --all-targets --keep-going
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
+
+      - name: Run workspace tests
+        if: ${{ !cancelled() }}
+        env:
+          # A private session bus: the notification test runs its own server there.
+          RUSTGRAM_TEST_DBUS: "1"
+        run: dbus-run-session -- xvfb-run -a cargo test --workspace --no-fail-fast
+
+  build:
+    name: Portable build (x86_64)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - name: Setup FFmpeg shared development build
+        uses: ./.github/actions/setup-ffmpeg
+
+      - name: Build release binaries
+        env:
+          RUSTGRAM_API_ID: ${{ secrets.RUSTGRAM_API_ID }}
+          RUSTGRAM_API_HASH: ${{ secrets.RUSTGRAM_API_HASH }}
+        run: cargo build --release -p tg-app
+
+      - name: Package
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          bash packaging/linux/package.sh target/release dist
+          bash packaging/linux/deb.sh dist/rustgram-linux-x64.tar.gz "0.2.0-dev.$RUN_NUMBER" dist
+
+      - name: Install the package and run it
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          env -u LD_LIBRARY_PATH -u FFMPEG_DIR rustgram --smoke-test -workdir "$PWD/smoke-deb"
+          cat smoke-deb/smoke_test_report.txt
+
+      # Without the FFmpeg folder of the build: a user's system does not have it.
+      - name: Smoke test the packaged app
+        run: |
+          mkdir smoke && tar -xzf dist/rustgram-linux-x64.tar.gz -C smoke
+          env -u LD_LIBRARY_PATH -u FFMPEG_DIR smoke/rustgram/rustgram --smoke-test -workdir "$PWD/smoke/profile"
+          cat smoke/profile/smoke_test_report.txt
+
+      - name: Upload the portable build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rustgram-linux-x64
+          path: |
+            dist/rustgram-linux-x64.tar.gz
+            dist/*.deb
+          if-no-files-found: error
+          retention-days: 14

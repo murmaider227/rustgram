@@ -468,6 +468,15 @@ pub struct WebPageDraft {
     pub removed: bool,
 }
 
+/// Offer of a suggested post typed under a draft (`SuggestOptions`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DraftSuggest {
+    /// Offered price (`None` = free).
+    pub price: Option<crate::message::StarsAmount>,
+    /// Requested publication time (`None` = any time).
+    pub date: Option<TimeId>,
+}
+
 /// Local or cloud message draft (`Data::Draft`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Draft {
@@ -485,12 +494,14 @@ pub struct Draft {
     pub cursor_anchor: i32,
     /// Effect ID attached to draft (if any).
     pub effect_id: Option<crate::id::EffectId>,
+    /// Offer of a suggested post, kept even without a text.
+    pub suggest: Option<DraftSuggest>,
 }
 
 impl Draft {
-    /// Returns `true` if this draft has no visible text and no reply target.
+    /// Returns `true` if this draft has no visible text, no reply target and no offer.
     pub fn is_empty(&self) -> bool {
-        self.text.text.trim().is_empty() && self.reply.is_none()
+        self.text.text.trim().is_empty() && self.reply.is_none() && self.suggest.is_none()
     }
 }
 

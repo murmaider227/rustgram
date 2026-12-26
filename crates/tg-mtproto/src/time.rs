@@ -86,16 +86,14 @@ impl MtprotoClock {
             return false;
         }
         guard.updated = true;
-        if guard.shift_secs == new_shift {
-            // Even if shift_secs did not change, a forced correction (e.g. after
-            // bad_msg_notification(17) when local clock ran ahead before initial sync)
-            // must allow msg_id generation to re-anchor to server time.
-            // See tdesktop: Telegram/SourceFiles/mtproto/session_private.cpp:1636, 2175-2178.
-            if force {
-                guard.last_msg_id = 0;
-            }
+        let changed = guard.shift_secs != new_shift;
+        if !changed && !force {
             return false;
         }
+        // A forced correction re-anchors the `msg_id` clock also when the shift is right: `Instant`
+        // stands still while a Linux computer sleeps, so after a wake the ids lag behind and the
+        // server rejects them (tdesktop 7.5.4 `6d2415e8`); and an id made while the local clock ran
+        // ahead must not pin the next ones (`mtproto/session_private.cpp:1636, 2175-2178`).
         guard.shift_secs = new_shift;
         guard.start_instant = Instant::now();
         guard.start_unix_secs = local + new_shift;
@@ -103,7 +101,7 @@ impl MtprotoClock {
         // server_time sync in mtproto_dc_key_creator.cpp:665) so future msg_ids immediately
         // reflect the corrected server time instead of remaining pinned to an ahead local clock.
         guard.last_msg_id = 0;
-        true
+        changed
     }
 
     /// Updates HTTP-derived unix time from an HTTPS `Date` response header
@@ -172,4 +170,20 @@ pub const fn is_valid_server_msg_id(msg_id: u64) -> bool {
 pub const fn is_bad_server_time(server_time: i32, client_time: i32) -> bool {
     (server_time as i64) > (client_time as i64) + 60
         || (server_time as i64) + 300 < (client_time as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forced_correction_catches_up_after_sleep_when_the_shift_was_right() {
+        let clock = MtprotoClock::new();
+        let now = local_unix_secs();
+        // What a sleep of ten minutes does to a clock that stops with the computer.
+        clock.inner.lock().start_unix_secs = now - 600;
+        assert!((clock.next_msg_id() >> 32) as i64 <= now - 599);
+        assert!(!clock.update_server_time(now as i32, true));
+        assert!((clock.next_msg_id() >> 32) as i64 >= now);
+    }
 }

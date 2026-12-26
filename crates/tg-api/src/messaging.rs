@@ -90,6 +90,89 @@ pub struct SendMessageOutcome {
     pub updates: Vec<tl_enums::Updates>,
 }
 
+/// The request that sends one prepared text chunk (`ApiWrap::sendMessage`): for callers that run it
+/// themselves and then call [`MessageSender::finish_prepared_chunk`].
+#[derive(Debug, Clone)]
+pub enum PreparedChunkRequest {
+    /// `messages.sendMessage`.
+    Text(Box<tl_fns::messages::SendMessage>),
+    /// `messages.sendMedia` with the link preview the user chose.
+    WebPage(Box<tl_fns::messages::SendMedia>),
+}
+
+impl PreparedChunkRequest {
+    /// Builds the request for `chunk`. A chosen link preview goes with the last chunk; the ones
+    /// before it get none (`ignoreWebPage`).
+    #[must_use]
+    pub fn new(
+        peer: tl_enums::InputPeer,
+        chunk: &PreparedTextChunk,
+        reply_to: Option<tl_enums::InputReplyTo>,
+        options: &SendOptions,
+        is_last: bool,
+    ) -> Self {
+        let entities = (!chunk.entities.is_empty()).then(|| chunk.entities.clone());
+        let web_page = options.web_page.as_ref().filter(|_| !options.no_webpage);
+        if is_last && let Some(web_page) = web_page {
+            return Self::WebPage(Box::new(tl_fns::messages::SendMedia {
+                silent: options.silent,
+                background: false,
+                clear_draft: options.clear_draft,
+                noforwards: options.noforwards,
+                update_stickersets_order: false,
+                invert_media: options.invert_media,
+                allow_paid_floodskip: false,
+                peer,
+                reply_to,
+                media: tl_enums::InputMedia::WebPage(web_page.clone()),
+                message: chunk.text.clone(),
+                random_id: chunk.random_id,
+                reply_markup: None,
+                entities,
+                schedule_date: options.schedule_date,
+                schedule_repeat_period: options.schedule_repeat_period,
+                send_as: options.send_as.clone(),
+                quick_reply_shortcut: None,
+                effect: options.effect_id,
+                allow_paid_stars: options.allow_paid_stars,
+                suggested_post: None,
+            }));
+        }
+        Self::Text(Box::new(tl_fns::messages::SendMessage {
+            no_webpage: options.no_webpage || web_page.is_some(),
+            silent: options.silent,
+            background: false,
+            clear_draft: options.clear_draft,
+            noforwards: options.noforwards,
+            update_stickersets_order: false,
+            invert_media: options.invert_media,
+            allow_paid_floodskip: false,
+            peer,
+            reply_to,
+            message: chunk.text.clone(),
+            random_id: chunk.random_id,
+            reply_markup: None,
+            entities,
+            schedule_date: options.schedule_date,
+            schedule_repeat_period: options.schedule_repeat_period,
+            send_as: options.send_as.clone(),
+            quick_reply_shortcut: None,
+            effect: options.effect_id,
+            allow_paid_stars: options.allow_paid_stars,
+            suggested_post: None,
+            rich_message: None,
+        }))
+    }
+
+    /// Runs the request.
+    pub async fn send<I: Invoker>(self, invoker: &I) -> Result<tl_enums::Updates, InvocationError> {
+        match self {
+            Self::Text(req) => invoker.messages_send_message(*req).await,
+            Self::WebPage(req) => invoker.messages_send_media(*req).await,
+        }
+    }
+}
+
 /// Prepared local text chunk with allocated `local_id`, unique 64-bit `random_id`,
 /// trimmed text, and UTF-16-aligned TL entities ready for `messages.sendMessage`.
 #[derive(Debug, Clone, PartialEq)]
@@ -347,7 +430,8 @@ impl<R: RandomIdSource> MessageSender<R> {
         prepared
     }
 
-    /// Sends a single previously prepared text chunk via `messages.sendMessage`.
+    /// Sends a single previously prepared text chunk; `is_last` as in
+    /// [`PreparedChunkRequest::new`].
     pub async fn send_prepared_chunk<I: Invoker>(
         &mut self,
         invoker: &I,
@@ -355,46 +439,12 @@ impl<R: RandomIdSource> MessageSender<R> {
         chunk: &PreparedTextChunk,
         reply_to: Option<tl_enums::InputReplyTo>,
         options: &SendOptions,
+        is_last: bool,
     ) -> Result<(PendingMessage, tl_enums::Updates), SendMessageErrorKind> {
-        let req = Self::prepared_chunk_request(peer, chunk, reply_to, options);
-        let result = invoker.messages_send_message(req).await;
+        let result = PreparedChunkRequest::new(peer, chunk, reply_to, options, is_last)
+            .send(invoker)
+            .await;
         self.finish_prepared_chunk(chunk, result)
-    }
-
-    /// Builds the `messages.sendMessage` request for a prepared chunk, for callers that run the
-    /// request themselves and then call [`Self::finish_prepared_chunk`].
-    #[must_use]
-    pub fn prepared_chunk_request(
-        peer: tl_enums::InputPeer,
-        chunk: &PreparedTextChunk,
-        reply_to: Option<tl_enums::InputReplyTo>,
-        options: &SendOptions,
-    ) -> tl_fns::messages::SendMessage {
-        let chunk_entities = (!chunk.entities.is_empty()).then(|| chunk.entities.clone());
-        tl_fns::messages::SendMessage {
-            no_webpage: options.no_webpage,
-            silent: options.silent,
-            background: false,
-            clear_draft: options.clear_draft,
-            noforwards: options.noforwards,
-            update_stickersets_order: false,
-            invert_media: options.invert_media,
-            allow_paid_floodskip: false,
-            peer,
-            reply_to,
-            message: chunk.text.clone(),
-            random_id: chunk.random_id,
-            reply_markup: None,
-            entities: chunk_entities,
-            schedule_date: options.schedule_date,
-            schedule_repeat_period: options.schedule_repeat_period,
-            send_as: options.send_as.clone(),
-            quick_reply_shortcut: None,
-            effect: options.effect_id,
-            allow_paid_stars: options.allow_paid_stars,
-            suggested_post: None,
-            rich_message: None,
-        }
     }
 
     /// Records the outcome of a prepared chunk's `messages.sendMessage`: resolves the server id
@@ -457,10 +507,17 @@ impl<R: RandomIdSource> MessageSender<R> {
         let mut out_messages = Vec::with_capacity(prepared.len());
         let mut out_updates = Vec::with_capacity(prepared.len());
 
-        for chunk in &prepared {
+        for (i, chunk) in prepared.iter().enumerate() {
             // Preserve `reply_to` on every split chunk (`apiwrap.cpp:4866-4870`).
             let (entry, batch) = self
-                .send_prepared_chunk(invoker, peer.clone(), chunk, reply_to.clone(), &options)
+                .send_prepared_chunk(
+                    invoker,
+                    peer.clone(),
+                    chunk,
+                    reply_to.clone(),
+                    &options,
+                    i + 1 == prepared.len(),
+                )
                 .await?;
             out_messages.push(entry);
             out_updates.push(batch);

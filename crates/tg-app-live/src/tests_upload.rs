@@ -1841,6 +1841,10 @@ fn recorded_voice_bytes_are_uploaded_and_sent_with_the_voice_attribute_only() {
         .recorded_calls_of(tl_fns::messages::SendMedia::CONSTRUCTOR_ID);
     assert_eq!(sends.len(), 1);
     let send = tl_fns::messages::SendMedia::from_bytes(&sends[0]).expect("SendMedia");
+    assert!(
+        !send.clear_draft,
+        "text typed in the field is still a draft"
+    );
     let tl_enums::InputMedia::UploadedDocument(doc) = send.media else {
         panic!("expected an uploaded document");
     };

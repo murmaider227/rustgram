@@ -5,15 +5,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::drafts_store::DraftsStore;
 use crate::error::{Result, StorageError};
 use crate::mtp_auth::MtpAuthorization;
 use crate::peer_id::{DraftKey, PeerId, deserialize_peer_id, serialize_peer_id};
 use crate::qdatastream::{QDataStreamReader, QDataStreamWriter, QtDateTime};
+use crate::serialize::TextTag;
 use crate::serialize::document::SerializedDocument;
 use crate::serialize::image_location::{DownloadLocation, ImageLocation, StorageFileLocationType};
 use crate::serialize::peer::SerializedPeer;
-use crate::serialize::{TextTag, deserialize_tags, serialize_tags};
 use crate::session_settings::StoredSessionSettings;
 use crate::settings_scheme::{
     DEFAULT_CACHE_TOTAL_SIZE_LIMIT, DEFAULT_CACHE_TOTAL_TIME_LIMIT, ReadSettingsContext,
@@ -577,7 +579,7 @@ pub struct SuggestOptions {
 }
 
 impl SuggestOptions {
-    fn serialize(self) -> (u64, u64) {
+    pub(crate) fn serialize(self) -> (u64, u64) {
         let first = (u64::from(u8::from(self.exists)) << 63) | u64::from(self.date);
         let second = (u64::from(u8::from(self.ton)) << 63)
             | (u64::from(self.price_whole & 0x7FFF_FFFF) << 32)
@@ -585,7 +587,7 @@ impl SuggestOptions {
         (first, second)
     }
 
-    fn deserialize(first: u64, second: u64) -> Self {
+    pub(crate) fn deserialize(first: u64, second: u64) -> Self {
         Self {
             exists: (first >> 63) != 0,
             date: (first & 0xFFFF_FFFF) as u32,
@@ -634,6 +636,27 @@ impl Default for DraftCursor {
     }
 }
 
+/// What a draft's reply points at besides the message id (`Serialize::writeDraftReplies`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredReplyDetails {
+    /// Quoted text.
+    pub quote: String,
+    /// Entities of the quote as a serialized TL `Vector<MessageEntity>` (empty without entities).
+    pub quote_entities: Vec<u8>,
+    /// Offset of the quote in the replied-to message, in UTF-16 code units.
+    pub quote_offset: i32,
+    /// Checklist item replied to.
+    pub todo_item_id: i32,
+    /// Poll option replied to.
+    pub poll_option: Vec<u8>,
+}
+
+impl StoredReplyDetails {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.quote.is_empty() && self.todo_item_id == 0 && self.poll_option.is_empty()
+    }
+}
+
 /// Stored draft entry for a single [`DraftKey`] within a peer's draft file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoredDraft {
@@ -653,6 +676,10 @@ pub struct StoredDraft {
     pub webpage: WebPageDraft,
     /// Optional cursor restored from `lskDraftPosition`.
     pub cursor: DraftCursor,
+    /// Quote, checklist item or poll option of the reply.
+    pub reply_details: StoredReplyDetails,
+    /// Unix time of the last change, `0` in files written by Telegram Desktop.
+    pub date: i32,
 }
 
 /// Local downloaded file location record (`Core::FileLocation`).
@@ -837,6 +864,47 @@ pub struct AccountStorage {
     local_key: AuthKey,
     map: AccountMap,
     old_map_version: i32,
+    shared_map: Arc<SharedMap>,
+}
+
+/// The `map` file as it is on disk. The account's owner and its [`DraftsStore`] both write that
+/// file from different threads: the lock keeps the writes apart, and the draft keys live here.
+#[derive(Debug, Default)]
+pub(crate) struct SharedMap {
+    state: Mutex<SharedMapState>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SharedMapState {
+    pub(crate) map: AccountMap,
+    /// The account's files are being removed: a late draft must not bring them back.
+    pub(crate) closed: bool,
+}
+
+impl SharedMap {
+    fn new(map: AccountMap) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SharedMapState { map, closed: false }),
+        })
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, SharedMapState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Builds the encrypted `<base_path>/maps` file (`Account::writeMap`).
+pub(crate) fn map_descriptor(
+    map: &AccountMap,
+    base_path: &Path,
+    local_key: &AuthKey,
+) -> Result<FileWriteDescriptor> {
+    let mut file = FileWriteDescriptor::new("map", base_path);
+    // Modern maps write two empty/null QByteArrays for legacySalt and legacyKeyEncrypted.
+    file.write_data(&[]);
+    file.write_data(&[]);
+    file.write_encrypted(&map.serialize(), local_key)?;
+    Ok(file)
 }
 
 impl AccountStorage {
@@ -866,6 +934,7 @@ impl AccountStorage {
             local_key,
             map: AccountMap::default(),
             old_map_version: 0,
+            shared_map: Arc::default(),
         };
 
         match account.read_map() {
@@ -927,6 +996,7 @@ impl AccountStorage {
             temp_path,
             database_path,
             local_key,
+            shared_map: SharedMap::new(map.clone()),
             map,
             old_map_version: file.version,
         })
@@ -1016,29 +1086,41 @@ impl AccountStorage {
 
         let map_inner = decrypt_local(&map_encrypted, &self.local_key)?;
         self.map = AccountMap::deserialize(&map_inner)?;
+        self.shared_map.lock().map = self.map.clone();
         self.old_map_version = file.version;
         Ok(())
     }
 
-    /// Encrypt and write `<base_path>/maps` (`Account::writeMap`).
-    pub fn write_map(&self) -> Result<()> {
-        let mut file = self.build_map_descriptor()?;
-        file.finish()
+    /// The drafts of this account, writable from another thread.
+    #[must_use]
+    pub fn drafts_store(&self) -> DraftsStore {
+        DraftsStore::new(
+            self.base_path.clone(),
+            self.local_key.clone(),
+            Arc::clone(&self.shared_map),
+        )
     }
 
-    /// Build a [`FileWriteDescriptor`] for `<base_path>/maps` ready for immediate or deferred write.
-    pub(crate) fn build_map_descriptor(&self) -> Result<FileWriteDescriptor> {
-        let mut file = FileWriteDescriptor::new("map", &self.base_path);
-        // Modern maps write two empty/null QByteArrays for legacySalt and legacyKeyEncrypted.
-        file.write_data(&[]);
-        file.write_data(&[]);
-        file.write_encrypted(&self.map.serialize(), &self.local_key)?;
-        Ok(file)
+    /// Encrypt and write `<base_path>/maps` (`Account::writeMap`).
+    pub fn write_map(&self) -> Result<()> {
+        let mut shared = self.shared_map.lock();
+        self.build_map_descriptor(&mut shared)?.finish()
+    }
+
+    /// Build a [`FileWriteDescriptor`] for `<base_path>/maps`: this handle's keys and the draft
+    /// keys of [`SharedMap`].
+    fn build_map_descriptor(&self, shared: &mut SharedMapState) -> Result<FileWriteDescriptor> {
+        let mut map = self.map.clone();
+        map.drafts_map = std::mem::take(&mut shared.map.drafts_map);
+        map.draft_cursors_map = std::mem::take(&mut shared.map.draft_cursors_map);
+        shared.map = map;
+        map_descriptor(&shared.map, &self.base_path, &self.local_key)
     }
 
     /// Build a [`crate::write_manager::WriteEntry`] for `<base_path>/maps`.
     pub fn prepare_map_write_entry(&self) -> Result<crate::write_manager::WriteEntry> {
-        self.build_map_descriptor()?.into_write_entry()
+        self.build_map_descriptor(&mut self.shared_map.lock())?
+            .into_write_entry()
     }
 
     /// Serialize `locations` into an encrypted [`crate::write_manager::WriteEntry`] (or file keys
@@ -1272,165 +1354,21 @@ impl AccountStorage {
 
     /// Write drafts for `peer_id` in `kDraftsTag2` format (`Account::writeDrafts`).
     pub fn write_drafts(&mut self, peer_id: PeerId, drafts: &[StoredDraft]) -> Result<()> {
-        if drafts.is_empty() {
-            if let Some(key) = self.map.drafts_map.remove(&peer_id) {
-                clear_key(key, &self.base_path);
-                self.write_map()?;
-            }
-            return Ok(());
-        }
-        let file_key = *self
-            .map
-            .drafts_map
-            .entry(peer_id)
-            .or_insert_with(|| generate_key(&self.base_path));
-        self.write_map()?;
-
-        let mut w = QDataStreamWriter::new();
-        w.write_u64(DRAFTS_TAG_2);
-        w.write_u64(serialize_peer_id(peer_id));
-        w.write_u32(drafts.len() as u32);
-        for d in drafts {
-            let (s1, s2) = d.suggest.serialize();
-            w.write_i64(d.key.serialize());
-            w.write_qstring(&d.text);
-            w.write_byte_array(&serialize_tags(&d.tags));
-            w.write_i64(d.reply_peer_id.0 as i64);
-            w.write_i64(d.reply_msg_id);
-            w.write_u64(s1);
-            w.write_u64(s2);
-            w.write_qstring(&d.webpage.url);
-            w.write_i32(i32::from(d.webpage.force_large_media));
-            w.write_i32(i32::from(d.webpage.force_small_media));
-            w.write_i32(i32::from(d.webpage.invert));
-            w.write_i32(i32::from(d.webpage.manual));
-            w.write_i32(i32::from(d.webpage.removed));
-        }
-        write_encrypted_file_by_key(file_key, &self.base_path, w.as_bytes(), &self.local_key)
+        self.drafts_store().write(peer_id, drafts)?;
+        self.map.drafts_map = self.shared_map.lock().map.drafts_map.clone();
+        self.write_map()
     }
 
     /// Write draft cursor positions for `peer_id` in `kMultiDraftCursorsTag` format (`Account::writeDraftCursors`).
     pub fn write_draft_cursors(&mut self, peer_id: PeerId, drafts: &[StoredDraft]) -> Result<()> {
-        if drafts.is_empty() {
-            if let Some(key) = self.map.draft_cursors_map.remove(&peer_id) {
-                clear_key(key, &self.base_path);
-                self.write_map()?;
-            }
-            return Ok(());
-        }
-        let file_key = *self
-            .map
-            .draft_cursors_map
-            .entry(peer_id)
-            .or_insert_with(|| generate_key(&self.base_path));
-        self.write_map()?;
-
-        let mut w = QDataStreamWriter::new();
-        w.write_u64(MULTI_DRAFT_CURSORS_TAG);
-        w.write_u64(serialize_peer_id(peer_id));
-        w.write_u32(drafts.len() as u32);
-        for d in drafts {
-            w.write_i64(d.key.serialize());
-            w.write_i32(d.cursor.position);
-            w.write_i32(d.cursor.anchor);
-            w.write_i32(d.cursor.scroll);
-        }
-        write_encrypted_file_by_key(file_key, &self.base_path, w.as_bytes(), &self.local_key)
+        self.drafts_store().write_cursors(peer_id, drafts)?;
+        self.map.draft_cursors_map = self.shared_map.lock().map.draft_cursors_map.clone();
+        self.write_map()
     }
 
     /// Read drafts and their cursors for `peer_id` (`Account::readDraftsWithCursors`).
     pub fn read_drafts_with_cursors(&self, peer_id: PeerId) -> Result<Vec<StoredDraft>> {
-        let Some(&file_key) = self.map.drafts_map.get(&peer_id) else {
-            return Ok(Vec::new());
-        };
-        let file = read_encrypted_file_by_key(file_key, &self.base_path, &self.local_key)?;
-        let mut r = file.stream();
-        let tag = r.read_u64()?;
-
-        let mut drafts = if tag != RICH_DRAFTS_TAG
-            && tag != DRAFTS_TAG_2
-            && tag != MULTI_DRAFT_TAG
-            && tag != MULTI_DRAFT_TAG_OLD
-        {
-            read_drafts_legacy(peer_id, tag, file.version, &mut r)?
-        } else {
-            let draft_peer_raw = r.read_u64()?;
-            let count = r.read_u32()?;
-            if count == 0 || count > 1000 || deserialize_peer_id(draft_peer_raw) != peer_id {
-                return Err(StorageError::CorruptData("invalid drafts header".into()));
-            }
-            let keys_old = tag == MULTI_DRAFT_TAG_OLD;
-            let with_suggest = tag == DRAFTS_TAG_2;
-            let rich = tag == RICH_DRAFTS_TAG || with_suggest;
-
-            let mut out = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                let key = if keys_old {
-                    DraftKey::from_serialized_old(r.read_i32()?)
-                } else {
-                    DraftKey::from_serialized(r.read_i64()?)
-                };
-
-                let text;
-                let tags_bytes;
-                let reply_peer_id;
-                let reply_msg_id;
-                let mut suggest = SuggestOptions::default();
-                let mut webpage = WebPageDraft::default();
-
-                if !rich {
-                    text = r.read_qstring()?;
-                    tags_bytes = r.read_byte_array()?;
-                    reply_msg_id = r.read_i64()?;
-                    let preview_state = r.read_i32()?;
-                    if preview_state == 1 {
-                        webpage.removed = true;
-                    }
-                    reply_peer_id = peer_id;
-                } else {
-                    text = r.read_qstring()?;
-                    tags_bytes = r.read_byte_array()?;
-                    reply_peer_id = PeerId(r.read_i64()? as u64);
-                    reply_msg_id = r.read_i64()?;
-                    if with_suggest {
-                        let s1 = r.read_u64()?;
-                        let s2 = r.read_u64()?;
-                        suggest = SuggestOptions::deserialize(s1, s2);
-                    }
-                    webpage.url = r.read_qstring()?;
-                    webpage.force_large_media = r.read_i32()? == 1;
-                    webpage.force_small_media = r.read_i32()? == 1;
-                    webpage.invert = r.read_i32()? == 1;
-                    webpage.manual = r.read_i32()? == 1;
-                    webpage.removed = r.read_i32()? == 1;
-                }
-
-                let tags = deserialize_tags(&tags_bytes, text.encode_utf16().count());
-                if key.is_valid() && !key.is_cloud() {
-                    out.push(StoredDraft {
-                        key,
-                        text,
-                        tags,
-                        reply_peer_id,
-                        reply_msg_id,
-                        suggest,
-                        webpage,
-                        cursor: DraftCursor::default(),
-                    });
-                }
-            }
-            out
-        };
-
-        // Overlay cursors if present
-        if let Some(&cursor_key) = self.map.draft_cursors_map.get(&peer_id)
-            && let Ok(cfile) =
-                read_encrypted_file_by_key(cursor_key, &self.base_path, &self.local_key)
-        {
-            let _ = apply_draft_cursors(peer_id, &cfile.data, &mut drafts);
-        }
-
-        Ok(drafts)
+        self.drafts_store().read(peer_id)
     }
 
     /// Read downloaded file locations and aliases (`Account::readLocations`).
@@ -2400,148 +2338,6 @@ fn serialize_search_suggestions_payload(data: &SearchSuggestionsBlobs) -> Vec<u8
     w.into_bytes()
 }
 
-fn read_drafts_legacy(
-    peer_id: PeerId,
-    draft_peer_raw: u64,
-    version: i32,
-    r: &mut QDataStreamReader<'_>,
-) -> Result<Vec<StoredDraft>> {
-    let msg_text = r.read_qstring()?;
-    let msg_tags_bytes = if version >= 9048 {
-        r.read_byte_array()?
-    } else {
-        Vec::new()
-    };
-    let mut msg_reply_to = 0i32;
-    let mut msg_preview_cancelled = 0i32;
-    let mut edit_text = String::new();
-    let mut edit_tags_bytes = Vec::new();
-    let mut edit_msg_id = 0i32;
-    let mut edit_preview_cancelled = 0i32;
-
-    if version >= 7021 {
-        msg_reply_to = r.read_i32()?;
-        if version >= 8001 {
-            msg_preview_cancelled = r.read_i32()?;
-            if !r.at_end() {
-                edit_text = r.read_qstring()?;
-                if version >= 9048 {
-                    edit_tags_bytes = r.read_byte_array()?;
-                }
-                edit_msg_id = r.read_i32()?;
-                edit_preview_cancelled = r.read_i32()?;
-            }
-        }
-    }
-
-    if deserialize_peer_id(draft_peer_raw) != peer_id {
-        return Err(StorageError::CorruptData(
-            "legacy draft peer mismatch".into(),
-        ));
-    }
-
-    let mut out = Vec::new();
-    if !msg_text.is_empty() || msg_reply_to != 0 {
-        let tags = deserialize_tags(&msg_tags_bytes, msg_text.encode_utf16().count());
-        out.push(StoredDraft {
-            key: DraftKey::local(0, PeerId::ZERO),
-            text: msg_text,
-            tags,
-            reply_peer_id: peer_id,
-            reply_msg_id: i64::from(msg_reply_to),
-            suggest: SuggestOptions::default(),
-            webpage: WebPageDraft {
-                removed: msg_preview_cancelled == 1,
-                ..Default::default()
-            },
-            cursor: DraftCursor::default(),
-        });
-    }
-    if edit_msg_id != 0 {
-        let tags = deserialize_tags(&edit_tags_bytes, edit_text.encode_utf16().count());
-        out.push(StoredDraft {
-            key: DraftKey::local_edit(0, PeerId::ZERO),
-            text: edit_text,
-            tags,
-            reply_peer_id: peer_id,
-            reply_msg_id: i64::from(edit_msg_id),
-            suggest: SuggestOptions::default(),
-            webpage: WebPageDraft {
-                removed: edit_preview_cancelled == 1,
-                ..Default::default()
-            },
-            cursor: DraftCursor::default(),
-        });
-    }
-    Ok(out)
-}
-
-fn apply_draft_cursors(peer_id: PeerId, data: &[u8], drafts: &mut [StoredDraft]) -> Result<()> {
-    let mut r = QDataStreamReader::new(data);
-    let tag = r.read_u64()?;
-    if tag != MULTI_DRAFT_CURSORS_TAG
-        && tag != MULTI_DRAFT_CURSORS_TAG_OLD
-        && tag != MULTI_DRAFT_TAG_OLD
-    {
-        // Legacy format: tag was serialized peer id
-        let local_pos = r.read_i32()?;
-        let local_anc = r.read_i32()?;
-        let local_scr = r.read_i32()?;
-        let edit_cursor = if !r.at_end() {
-            Some(DraftCursor {
-                position: r.read_i32()?,
-                anchor: r.read_i32()?,
-                scroll: r.read_i32()?,
-            })
-        } else {
-            None
-        };
-        if deserialize_peer_id(tag) != peer_id {
-            return Ok(());
-        }
-        for d in drafts.iter_mut() {
-            if d.key == DraftKey::local(0, PeerId::ZERO) {
-                d.cursor = DraftCursor {
-                    position: local_pos,
-                    anchor: local_anc,
-                    scroll: local_scr,
-                };
-            } else if d.key == DraftKey::local_edit(0, PeerId::ZERO)
-                && let Some(ec) = edit_cursor
-            {
-                d.cursor = ec;
-            }
-        }
-        return Ok(());
-    }
-
-    let draft_peer_raw = r.read_u64()?;
-    let count = r.read_u32()?;
-    if count == 0 || count > 1000 || deserialize_peer_id(draft_peer_raw) != peer_id {
-        return Ok(());
-    }
-    let keys_written = tag == MULTI_DRAFT_CURSORS_TAG;
-    let keys_old = tag == MULTI_DRAFT_CURSORS_TAG_OLD;
-    for _ in 0..count {
-        let key = if keys_written {
-            DraftKey::from_serialized(r.read_i64()?)
-        } else if keys_old {
-            DraftKey::from_serialized_old(r.read_i32()?)
-        } else {
-            DraftKey::local(0, PeerId::ZERO)
-        };
-        let cursor = DraftCursor {
-            position: r.read_i32()?,
-            anchor: r.read_i32()?,
-            scroll: r.read_i32()?,
-        };
-        if let Some(d) = drafts.iter_mut().find(|d| d.key == key) {
-            d.cursor = cursor;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2630,6 +2426,7 @@ mod tests {
                 anchor: 0,
                 scroll: 12,
             },
+            ..StoredDraft::default()
         };
         account
             .write_drafts(peer, std::slice::from_ref(&draft))

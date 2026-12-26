@@ -1,10 +1,10 @@
 # Rustgram architecture
 
 Rustgram is a Rust port of [Telegram Desktop](https://github.com/telegramdesktop/tdesktop)
-(C++/Qt, API layer 233). Behaviour, wire formats and algorithms follow the original; the code is
+(C++/Qt, API layer 237). Behaviour, wire formats and algorithms follow the original; the code is
 idiomatic Rust (no Qt, no reactive-library clone).
 
-Target platform: Windows 10/11 x64 (`x86_64-pc-windows-msvc`). All operating-system code lives in
+Target platforms: Windows 10/11 x64 (`x86_64-pc-windows-msvc`) and, experimentally, Linux x64. All operating-system code lives in
 `tg-platform`, so other systems can be added later.
 
 ## Runtime stack
@@ -24,7 +24,7 @@ Target platform: Windows 10/11 x64 (`x86_64-pc-windows-msvc`). All operating-sys
 
 | Crate | Owns | Telegram Desktop source |
 |---|---|---|
-| `tg-tl-gen`, `tg-tl` | `.tl` schema parser and generated types/functions for layer 233 | `lib_tl`, `codegen/scheme` |
+| `tg-tl-gen`, `tg-tl` | `.tl` schema parser and generated types/functions for layer 237 | `lib_tl`, `codegen/scheme` |
 | `tg-crypto` | AES-IGE/CTR, SHA, PBKDF2, RSA, DH checks, MTProto 2.0 KDF, SRP | `mtproto/`, `base/openssl_help` |
 | `tg-transport` | Abridged / intermediate / padded / full transports, obfuscation, MTProxy, SOCKS5/HTTP | `mtproto/connection_*` |
 | `tg-mtproto` | Auth keys, PFS, encrypted sessions, acks, resends, salts, DC options and migration | `mtproto/` |

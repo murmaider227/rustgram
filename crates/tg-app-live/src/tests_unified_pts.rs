@@ -277,6 +277,7 @@ fn forum_topics_and_search_feed_session_runtime_actor_pts() {
     rpc.enqueue_ok(
         tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID,
         &tl_enums::messages::ForumTopics::ForumTopics(tl_types::messages::ForumTopics {
+            top_icons: None,
             order_by_create_date: false,
             count: 1,
             topics: vec![synthetic_tl_forum_topic(1, "General", 10, 1_795_340_100)],
@@ -310,6 +311,7 @@ fn forum_topics_and_search_feed_session_runtime_actor_pts() {
     rpc2.enqueue_ok(
         tl_fns::messages::GetForumTopicsByID::CONSTRUCTOR_ID,
         &tl_enums::messages::ForumTopics::ForumTopics(tl_types::messages::ForumTopics {
+            top_icons: None,
             order_by_create_date: false,
             count: 1,
             topics: vec![synthetic_tl_forum_topic(201, "Alpha", 210, 1_795_340_200)],
@@ -345,6 +347,7 @@ fn forum_topics_and_search_feed_session_runtime_actor_pts() {
     rpc3.enqueue_ok(
         tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID,
         &tl_enums::messages::ForumTopics::ForumTopics(tl_types::messages::ForumTopics {
+            top_icons: None,
             order_by_create_date: false,
             count: 1,
             topics: vec![synthetic_tl_forum_topic(301, "Search", 310, 1_795_340_300)],

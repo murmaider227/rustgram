@@ -32,6 +32,10 @@ use crate::window::platform_shell::{
     PlatformWindowShell, apply_initial_viewport_frame, extract_eframe_hwnd,
 };
 
+/// Ties the window to its desktop entry on Linux (`packaging/linux`), so the panel shows the right name
+/// and icon. Windows ignores it.
+const APP_ID: &str = "io.github.murmaider227.rustgram";
+
 /// Launch configuration for [`run_app`].
 #[derive(Debug, Default)]
 pub struct AppConfig {
@@ -397,6 +401,17 @@ impl TgforkApp {
             } else if let Some(demo) = self.demo.as_deref_mut() {
                 demo.controller.open_settings();
             }
+        }
+
+        if self.started_hidden_to_tray
+            && self
+                .notify_tray_host_mut()
+                .is_some_and(|host| host.tray().icon_failed())
+        {
+            // Nothing would bring the window back, so it starts minimized instead.
+            self.started_hidden_to_tray = false;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
 
         for act in incoming_batch {
@@ -896,6 +911,7 @@ pub fn run_app(mut config: AppConfig) -> anyhow::Result<()> {
     crate::startup::profiler::mark("load_window_icon");
     let mut viewport = apply_initial_viewport_frame(
         ViewportBuilder::default()
+            .with_app_id(APP_ID)
             .with_icon(icon)
             .with_min_inner_size(Vec2::new(WINDOW_MIN_WIDTH as f32, WINDOW_MIN_HEIGHT as f32)),
         initial_native_frame,

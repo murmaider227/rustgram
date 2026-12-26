@@ -143,10 +143,14 @@ pub fn split_stem_and_ext(file_name: &str) -> (&str, &str) {
     }
 }
 
-/// Returns `true` if `path` contains any `..` (`Component::ParentDir`) segment.
+/// Returns `true` if `path` contains any `..` segment. A backslash separates segments on every
+/// system: a name with one can come from Windows, or end up there on a shared drive.
 #[must_use]
 pub fn path_has_parent_traversal(path: &Path) -> bool {
-    path.components().any(|c| matches!(c, Component::ParentDir))
+    path.as_os_str()
+        .as_encoded_bytes()
+        .split(|b| matches!(b, b'/' | b'\\'))
+        .any(|segment| segment == b"..")
 }
 
 fn ensure_single_normal_component(name: &str) -> Result<()> {

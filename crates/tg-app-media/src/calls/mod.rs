@@ -180,13 +180,24 @@ impl AppCallsHost {
         }
         if let Some(pid) = peer_id {
             let candidates = self.backend.join_as_candidates(pid);
-            let join_as = candidates
-                .iter()
-                .find(|c| c.is_personal)
-                .or_else(|| candidates.first())
-                .map_or(MockCallsBackend::PEER_SELF, |c| c.peer.id);
-            self.backend.join_group_call(pid, join_as, now_ms);
-            self.group_panel.visible = true;
+            match candidates.as_slice() {
+                [] => {}
+                [only] => {
+                    let join_as = only.peer.id;
+                    self.backend.join_group_call(pid, join_as, now_ms);
+                    self.group_panel.visible = true;
+                }
+                [first, ..] => {
+                    let initial = first.peer.id;
+                    self.join_as_box.open_for(
+                        pid,
+                        false,
+                        ChooseJoinAsContext::Join,
+                        candidates,
+                        initial,
+                    );
+                }
+            }
             return;
         }
         self.open_recent_calls();
@@ -343,13 +354,15 @@ impl AppCallsHost {
                 let is_broadcast = group.group_peer.is_broadcast;
                 let current_join_as = group.join_as;
                 let cands = self.backend.join_as_candidates(group_id);
-                self.join_as_box.open_for(
-                    group_id,
-                    is_broadcast,
-                    ChooseJoinAsContext::Switch,
-                    cands,
-                    current_join_as,
-                );
+                if !cands.is_empty() {
+                    self.join_as_box.open_for(
+                        group_id,
+                        is_broadcast,
+                        ChooseJoinAsContext::Switch,
+                        cands,
+                        current_join_as,
+                    );
+                }
             }
         }
 
@@ -373,16 +386,15 @@ impl AppCallsHost {
                 RecentCallsAction::JoinGroupCall(group_peer_id) => {
                     self.recent_calls_box.open = false;
                     let cands = self.backend.join_as_candidates(group_peer_id);
-                    let initial = cands
-                        .first()
-                        .map_or(MockCallsBackend::PEER_SELF, |c| c.peer.id);
-                    self.join_as_box.open_for(
-                        group_peer_id,
-                        false,
-                        ChooseJoinAsContext::Join,
-                        cands,
-                        initial,
-                    );
+                    if let Some(initial) = cands.first().map(|c| c.peer.id) {
+                        self.join_as_box.open_for(
+                            group_peer_id,
+                            false,
+                            ChooseJoinAsContext::Join,
+                            cands,
+                            initial,
+                        );
+                    }
                 }
                 RecentCallsAction::CreateConferenceCall => {
                     self.recent_calls_box.open = false;

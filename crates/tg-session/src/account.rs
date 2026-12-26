@@ -1024,6 +1024,7 @@ impl AccountManager {
 
     fn apply_proxy_to_live_accounts(&self) {
         let effective = resolve_effective_proxy(&self.core_settings.proxy);
+        tg_transport::http_proxy::set_current(&effective);
         let try_ipv6 = self.core_settings.proxy.try_ipv6();
         for live in self.live_accounts.values() {
             live.client.set_try_ipv6(try_ipv6);
@@ -1713,6 +1714,15 @@ impl AccountManager {
         Ok(auth)
     }
 
+    /// The drafts file of account slot `index`, for the live session to write to.
+    #[must_use]
+    pub fn drafts_store(&self, index: i32) -> Option<tg_storage::DraftsStore> {
+        self.domain
+            .storage()
+            .account_storage(index)
+            .map(tg_storage::AccountStorage::drafts_store)
+    }
+
     /// Loads the persisted [`PersistedUpdatesState`] for account slot `index` from
     /// encrypted `tdata` account preferences, returning `Ok(None)` if not yet saved.
     pub fn load_updates_state(&self, index: i32) -> Result<Option<PersistedUpdatesState>> {
@@ -2093,6 +2103,7 @@ impl AccountManager {
         );
         client_cfg.use_pfs = self.options.use_pfs;
         client_cfg.proxy = resolve_effective_proxy(&self.core_settings.proxy);
+        tg_transport::http_proxy::set_current(&client_cfg.proxy);
         client_cfg.use_ipv6 = self.core_settings.proxy.try_ipv6();
 
         let (client, _updates_rx) = match &self.options.transport_factory {
@@ -2163,6 +2174,9 @@ impl AccountManager {
     }
 
     fn wipe_account_files_for(&self, index: i32, user_id: Option<UserId>, is_last_account: bool) {
+        if let Some(acc) = self.domain.storage().account_storage(index) {
+            acc.drafts_store().close();
+        }
         let tdata = self.domain.storage().tdata_path();
         let data_name = self.domain.storage().data_name();
         let acc_data_name = compose_data_string(data_name, index);

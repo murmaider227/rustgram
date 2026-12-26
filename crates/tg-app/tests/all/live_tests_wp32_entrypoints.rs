@@ -327,6 +327,7 @@ fn boot_wp32_live_controller() -> (
     fake.enqueue_ok(
         tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),
@@ -336,6 +337,7 @@ fn boot_wp32_live_controller() -> (
     fake.enqueue_ok(
         tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),
@@ -1010,6 +1012,11 @@ fn unique_gift_deeplink_routes_to_star_gifts_overlay() {
         tl_fns::payments::GetUniqueStarGift::CONSTRUCTOR_ID,
         &tl_enums::payments::UniqueStarGift::UniqueStarGift(tl_types::payments::UniqueStarGift {
             gift: tl_enums::StarGift::Unique(tl_types::StarGiftUnique {
+                onchain_sale: false,
+                fixed_sale: false,
+                my_sale: false,
+                offer_min_amount: None,
+                fee_bps: None,
                 require_premium: false,
                 resale_ton_only: false,
                 theme_available: false,

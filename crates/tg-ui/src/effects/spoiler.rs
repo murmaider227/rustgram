@@ -7,6 +7,9 @@ use egui::{Color32, CornerRadius, Painter, Pos2, Rect};
 
 use crate::anim::{disabled, with_alpha};
 
+/// The particles move at 30 frames a second, like tdesktop's (60 frames of 33 ms).
+const PARTICLE_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+
 /// Deterministic LCG-generated sparkling particles for a spoiler region.
 ///
 /// Mirrors the particle lifecycle (fade-in 200ms, shown 200ms, fade-out 200ms,
@@ -20,6 +23,9 @@ pub fn paint_spoiler_particles(
     bg_color: Color32,
     seed: u64,
 ) {
+    if !painter.clip_rect().intersects(rect) {
+        return; // Off screen: nothing to draw and no reason to redraw the window.
+    }
     // Soft translucent backing so hidden text isn't legible underneath.
     painter.rect_filled(rect, CornerRadius::same(3), bg_color);
 
@@ -29,7 +35,7 @@ pub fn paint_spoiler_particles(
     let now_ms = if disabled() {
         0.0
     } else {
-        ctx.request_repaint();
+        ctx.request_repaint_after(PARTICLE_FRAME);
         ctx.input(|i| i.time) * 1000.0
     };
 

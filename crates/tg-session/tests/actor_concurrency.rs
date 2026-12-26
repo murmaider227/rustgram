@@ -332,6 +332,7 @@ fn difference(
     seq: i32,
 ) -> tl_enums::updates::Difference {
     tl_enums::updates::Difference::Difference(tl_types::updates::Difference {
+        topics: None,
         new_messages: messages,
         new_encrypted_messages: Vec::new(),
         other_updates: Vec::new(),
@@ -858,6 +859,7 @@ fn tl_folder(id: i32, include: &[i64]) -> tl_enums::DialogFilter {
 
 fn peer_dialog(uid: i64) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -927,6 +929,7 @@ async fn a_folder_edited_during_the_session_requests_the_chats_it_now_includes()
 
     rpc.enqueue_ok::<tl_fns::messages::GetPeerDialogs>(
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: vec![peer_dialog(OTHER_UID)],
             messages: vec![synthetic_msg(user_peer(OTHER_UID), 5, 1_749_999_000, "hi")],
             chats: Vec::new(),
@@ -974,6 +977,7 @@ async fn a_dialogs_page_in_flight_does_not_hold_updates_or_commands() {
     rpc.gate::<tl_fns::messages::GetDialogs>();
     rpc.enqueue_ok::<tl_fns::messages::GetDialogs>(&tl_enums::messages::Dialogs::Slice(
         tl_types::messages::DialogsSlice {
+            topics: None,
             count: 1_000,
             dialogs: vec![peer_dialog(OTHER_UID)],
             messages: vec![synthetic_msg(user_peer(OTHER_UID), 5, 1_749_999_000, "hi")],
@@ -985,6 +989,7 @@ async fn a_dialogs_page_in_flight_does_not_hold_updates_or_commands() {
     ));
     rpc.enqueue_ok::<tl_fns::messages::GetPinnedDialogs>(
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),
@@ -1027,6 +1032,7 @@ async fn a_dialogs_page_in_flight_does_not_hold_updates_or_commands() {
     assert_eq!(rpc.count::<tl_fns::messages::GetDialogs>(), 1);
     rpc.enqueue_ok::<tl_fns::messages::GetDialogs>(&tl_enums::messages::Dialogs::Slice(
         tl_types::messages::DialogsSlice {
+            topics: None,
             count: 1_000,
             dialogs: Vec::new(),
             messages: Vec::new(),

@@ -2127,6 +2127,11 @@ pub enum ServiceAction {
         /// Created bot user ID.
         bot_id: UserId,
     },
+    /// Invitation to a private chat with a bot.
+    BotInvite {
+        /// Who invited.
+        inviter_id: UserId,
+    },
     /// Gram/TON transfer.
     GramTransfer {
         /// Amount in nano-Grams.

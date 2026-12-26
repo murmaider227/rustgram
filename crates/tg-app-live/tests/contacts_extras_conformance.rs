@@ -834,6 +834,7 @@ fn default_bootstrap_reply(ctor: u32) -> Option<ServerAction> {
     if ctor == tl_fns::messages::GetDialogs::CONSTRUCTOR_ID {
         return Some(ServerAction::ok(&tl_enums::messages::Dialogs::Dialogs(
             tl_types::messages::Dialogs {
+                topics: None,
                 dialogs: Vec::new(),
                 messages: Vec::new(),
                 chats: Vec::new(),
@@ -844,6 +845,7 @@ fn default_bootstrap_reply(ctor: u32) -> Option<ServerAction> {
     if ctor == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID {
         return Some(ServerAction::ok(
             &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                topics: None,
                 dialogs: Vec::new(),
                 messages: Vec::new(),
                 chats: Vec::new(),

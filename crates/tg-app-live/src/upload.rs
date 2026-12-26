@@ -2613,7 +2613,7 @@ pub(super) fn send_history_media_extended(
         send_as: request.send_as,
         effect_id: request.effect_id,
         invert_media: false,
-        clear_draft: true,
+        clear_draft: request.clear_draft,
     };
 
     let req_ttl_seconds = request.ttl_seconds;

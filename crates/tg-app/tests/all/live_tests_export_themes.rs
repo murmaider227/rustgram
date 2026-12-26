@@ -168,6 +168,7 @@ fn synthetic_message(
 
 fn synthetic_dialog(peer_uid: i64, top_message: i32) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -203,6 +204,7 @@ fn synthetic_dialog(peer_uid: i64, top_message: i32) -> tl_enums::Dialog {
 
 fn synthetic_user_full(user_id: i64, bio: &str) -> tl_enums::UserFull {
     tl_enums::UserFull::UserFull(tl_types::UserFull {
+        bot_profile_widget: None,
         blocked: false,
         phone_calls_available: false,
         phone_calls_private: false,
@@ -226,6 +228,9 @@ fn synthetic_user_full(user_id: i64, bio: &str) -> tl_enums::UserFull {
         id: user_id,
         about: Some(bio.to_owned()),
         settings: tl_enums::PeerSettings::PeerSettings(tl_types::PeerSettings {
+            spam: false,
+            bot_inviter_id: None,
+            bot_owner_id: None,
             report_spam: false,
             add_contact: false,
             block_contact: false,
@@ -547,6 +552,7 @@ impl TestHarness {
         fake.enqueue_ok(
             tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
             &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+                topics: None,
                 dialogs: vec![bob_dialog],
                 messages: vec![bob_top_msg],
                 chats: Vec::new(),
@@ -556,6 +562,7 @@ impl TestHarness {
         fake.enqueue_ok(
             tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
             &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+                topics: None,
                 dialogs: Vec::new(),
                 messages: Vec::new(),
                 chats: Vec::new(),
@@ -705,6 +712,7 @@ fn install_takeout_handler(
         if inner_ctor == tl_fns::messages::GetDialogs::CONSTRUCTOR_ID {
             return Some(Ok(tl_enums::messages::Dialogs::Dialogs(
                 tl_types::messages::Dialogs {
+                    topics: None,
                     dialogs: vec![synthetic_dialog(bob_uid, top_msg_id)],
                     messages: bob_messages.clone(),
                     chats: Vec::new(),

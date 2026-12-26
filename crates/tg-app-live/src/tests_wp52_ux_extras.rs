@@ -64,6 +64,22 @@ impl FakeRpcClient {
     fn recorded_calls(&self) -> Vec<(u32, Vec<u8>)> {
         self.recorded.lock().expect("lock recorded").clone()
     }
+
+    /// Startup does not wait for the pinned dialogs: a test that counts requests waits for theirs.
+    fn wait_for_pinned_request(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !self
+            .recorded_calls()
+            .iter()
+            .any(|(ctor, _)| *ctor == tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no pinned dialogs request"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
 }
 
 impl RpcClient for FakeRpcClient {
@@ -174,6 +190,7 @@ fn synthetic_user(
 
 fn synthetic_dialog(peer_uid: i64, top_message: i32, unread_count: i32) -> tl_enums::Dialog {
     tl_enums::Dialog::Dialog(tl_types::Dialog {
+        spam: false,
         pinned: false,
         unread_mark: false,
         view_forum_as_messages: false,
@@ -251,6 +268,7 @@ fn build_live_session() -> (
     rpc.enqueue_ok(
         tl_fns::messages::GetDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
+            topics: None,
             dialogs: vec![synthetic_dialog(201, 50, 3)],
             messages: Vec::new(),
             chats: Vec::new(),
@@ -260,6 +278,7 @@ fn build_live_session() -> (
     rpc.enqueue_ok(
         tl_fns::messages::GetPinnedDialogs::CONSTRUCTOR_ID,
         &tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+            topics: None,
             dialogs: Vec::new(),
             messages: Vec::new(),
             chats: Vec::new(),
@@ -300,6 +319,7 @@ fn build_live_session() -> (
             &[],
         );
     });
+    rpc.wait_for_pinned_request();
     let live = LiveSession::new(Arc::clone(&runtime), 52);
     (runtime, rpc, live)
 }

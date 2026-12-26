@@ -1,4 +1,4 @@
-# Builds the Windows release files and stages them as a DRAFT GitHub release (see docs/RELEASING.md).
+# Builds the Windows and Linux release files and stages them as a DRAFT GitHub release (see docs/RELEASING.md).
 #
 # - A tag push `v<version>`, or a run dispatched ON that tag (`gh workflow run release.yml --ref v<version>
 #   -f version=<version>`, the re-run of a failed tag build), builds the release and creates the draft.
@@ -75,11 +75,89 @@ jobs:
             sleep 60
           done
 
+  # The Linux files are built apart and join the draft in the Windows job. This job publishes nothing, so
+  # it does not wait for the CI check.
+  linux-package:
+    name: Build Linux packages
+    # The oldest supported runner, so the build runs on older distributions too (glibc 2.35).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the version
+        id: meta
+        env:
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: |
+          version="${VERSION#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then echo "::error::Bad version"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - name: Setup FFmpeg shared development build
+        uses: ./.github/actions/setup-ffmpeg
+
+      - name: Build release binaries
+        env:
+          RUSTGRAM_API_ID: ${{ secrets.RUSTGRAM_API_ID }}
+          RUSTGRAM_API_HASH: ${{ secrets.RUSTGRAM_API_HASH }}
+          RUSTGRAM_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if [ -z "$RUSTGRAM_API_ID" ] || [ -z "$RUSTGRAM_API_HASH" ]; then echo "::error::API credentials are not set"; exit 1; fi
+          cargo build --release -p tg-app
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          bash packaging/linux/package.sh target/release dist
+          bash packaging/linux/deb.sh dist/rustgram-linux-x64.tar.gz "$VERSION" dist
+          mv dist/rustgram-linux-x64.tar.gz "dist/rustgram-$VERSION-linux-x64.tar.gz"
+          mv dist/rustgram_*_amd64.deb "dist/rustgram-$VERSION-linux-amd64.deb"
+
+      # Without the FFmpeg folder of the build: a user's system does not have it.
+      - name: Smoke test both packages
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir smoke && tar -xzf "dist/rustgram-$VERSION-linux-x64.tar.gz" -C smoke
+          sudo apt-get install -y "./dist/rustgram-$VERSION-linux-amd64.deb"
+          check() {
+            env -u LD_LIBRARY_PATH -u FFMPEG_DIR "$1" --smoke-test -workdir "$2"
+            cat "$2/smoke_test_report.txt"
+            grep -qF "$VERSION" "$2/smoke_test_report.txt" || { echo "::error::$1 does not report $VERSION"; exit 1; }
+          }
+          check smoke/rustgram/rustgram "$PWD/smoke/profile-portable"
+          check /usr/bin/rustgram "$PWD/smoke/profile-deb"
+
+      - name: Hand the packages to the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-packages
+          path: |
+            dist/rustgram-*-linux-x64.tar.gz
+            dist/rustgram-*-linux-amd64.deb
+          if-no-files-found: error
+          retention-days: 7
+
   release-windows:
-    name: Build & Stage Windows Release Draft
-    needs: ci-green
+    name: Build Windows files & stage the release draft
+    needs: [ci-green, linux-package]
     # Runs after a green CI check, or without it for a branch test build (ci-green skipped).
-    if: ${{ !cancelled() && (needs.ci-green.result == 'success' || needs.ci-green.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.linux-package.result == 'success' && (needs.ci-green.result == 'success' || needs.ci-green.result == 'skipped') }}
     runs-on: windows-latest
     permissions:
       contents: write
@@ -238,6 +316,24 @@ jobs:
             --require-iscc `
             --require-api-credentials
 
+      - name: Fetch the Linux packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-packages
+          path: dist
+
+      - name: Add the Linux packages to the checksums
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          cd dist
+          for f in "rustgram-$RELEASE_VERSION-linux-x64.tar.gz" "rustgram-$RELEASE_VERSION-linux-amd64.deb"; do
+            echo "$(sha256sum < "$f" | cut -d ' ' -f 1)  $f" >> SHA256SUMS.txt
+          done
+          cat SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+
       - name: Verify expected release artifacts exist
         shell: pwsh
         env:
@@ -248,6 +344,8 @@ jobs:
             "dist/Rustgram-Setup-$v-win-x64.exe",
             "dist/rustgram-$v-win-x64-portable.zip",
             "dist/rustgram-$v-win-x64.tupdate",
+            "dist/rustgram-$v-linux-x64.tar.gz",
+            "dist/rustgram-$v-linux-amd64.deb",
             "dist/SHA256SUMS.txt"
           )
           foreach ($f in $required) {
@@ -346,6 +444,8 @@ jobs:
             dist/Rustgram-Setup-${{ steps.meta.outputs.version }}-win-x64.exe
             dist/rustgram-${{ steps.meta.outputs.version }}-win-x64-portable.zip
             dist/rustgram-${{ steps.meta.outputs.version }}-win-x64.tupdate
+            dist/rustgram-${{ steps.meta.outputs.version }}-linux-x64.tar.gz
+            dist/rustgram-${{ steps.meta.outputs.version }}-linux-amd64.deb
 
       - name: Create Draft GitHub Release
         if: steps.meta.outputs.publish == 'true'
@@ -362,4 +462,6 @@ jobs:
             dist/Rustgram-Setup-${{ steps.meta.outputs.version }}-win-x64.exe
             dist/rustgram-${{ steps.meta.outputs.version }}-win-x64-portable.zip
             dist/rustgram-${{ steps.meta.outputs.version }}-win-x64.tupdate
+            dist/rustgram-${{ steps.meta.outputs.version }}-linux-x64.tar.gz
+            dist/rustgram-${{ steps.meta.outputs.version }}-linux-amd64.deb
             dist/SHA256SUMS.txt
