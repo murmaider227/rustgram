@@ -259,6 +259,10 @@ fn activation(
 }
 
 #[cfg(test)]
+#[path = "notifications_bus_tests.rs"]
+mod bus_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::notifications::{ContextId, ToastAction};

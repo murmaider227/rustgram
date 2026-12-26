@@ -469,6 +469,7 @@ pub struct TrayController {
     last_badge: UnreadBadgeResult,
     last_click_ms: Option<i64>,
     last_menu_signature: Option<(bool, bool, bool)>,
+    icon_failed: bool,
     accounts: Vec<TrayAccountEntry>,
     autostart: Option<AutostartController>,
 }
@@ -523,6 +524,7 @@ impl TrayController {
             last_badge: UnreadBadgeResult::default(),
             last_click_ms: None,
             last_menu_signature: None,
+            icon_failed: false,
             accounts: Vec::new(),
             autostart,
         }
@@ -545,9 +547,19 @@ impl TrayController {
             menu,
         };
         if let Err(err) = self.platform.create_icon(config) {
-            tracing::warn!(%err, "Failed to create Windows system tray icon");
+            tracing::warn!(%err, "Failed to create the tray icon");
+            self.icon_failed = true;
+        } else {
+            self.icon_failed = false;
         }
         self.last_menu_signature = Some(self.menu_signature(prefs, now_unix));
+    }
+
+    /// Returns `true` when this desktop refused the tray icon (GNOME has no tray of its own): a window
+    /// hidden to the tray could not be brought back from there.
+    #[must_use]
+    pub const fn icon_failed(&self) -> bool {
+        self.icon_failed
     }
 
     /// Returns `true` if a system tray icon is currently active (`Tray::has`).

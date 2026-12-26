@@ -46,7 +46,7 @@ jobs:
       - name: Install system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config xvfb xdg-utils mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config xvfb xdg-utils mesa-vulkan-drivers dbus
 
       - name: Setup FFmpeg shared development build
         uses: ./.github/actions/setup-ffmpeg
@@ -59,7 +59,10 @@ jobs:
 
       - name: Run workspace tests
         if: ${{ !cancelled() }}
-        run: xvfb-run -a cargo test --workspace --no-fail-fast
+        env:
+          # A private session bus: the notification test runs its own server there.
+          RUSTGRAM_TEST_DBUS: "1"
+        run: dbus-run-session -- xvfb-run -a cargo test --workspace --no-fail-fast
 
   build:
     name: Portable build (x86_64)

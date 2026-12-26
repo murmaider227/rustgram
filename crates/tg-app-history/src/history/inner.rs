@@ -680,8 +680,8 @@ impl HistoryInnerWidget {
         &self.painted_msg_ids
     }
 
-    /// Voice playback state, to put a message into a playing state (tests).
-    #[cfg(test)]
+    /// Voice playback state, to put a message into a playing state (the snapshot test on Windows).
+    #[cfg(all(test, windows))]
     pub(crate) fn voice_state_mut(&mut self) -> &mut VoicePlaybackState {
         &mut self.voice_state
     }

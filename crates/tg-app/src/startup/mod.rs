@@ -1190,8 +1190,6 @@ mod tests {
         assert_eq!(fake_disabled.request_count(), 0);
     }
 
-    // Windows paths: elsewhere a backslash does not separate folders.
-    #[cfg(windows)]
     #[test]
     fn updater_launch_plan_includes_finishprocess_and_forwarded_flags() {
         let mut parsed = tg_core::launcher::parse_arguments(&[
@@ -1203,18 +1201,16 @@ mod tests {
             "work".to_owned(),
         ]);
         parsed.launch_mode = LaunchMode::AutoStart;
+        let install_dir = Path::new("Apps/Rustgram");
         let plan = build_updater_launch_plan(
-            Path::new(r"C:\Apps\Rustgram\rustgram.exe"),
+            &install_dir.join("rustgram.exe"),
             Path::new(r"D:\CustomData"),
             true,
             &parsed,
             Some(9876),
             Some(133_000_000_000),
         );
-        assert_eq!(
-            plan.updater_exe,
-            PathBuf::from(r"C:\Apps\Rustgram\rustgram-updater.exe")
-        );
+        assert_eq!(plan.updater_exe, install_dir.join("rustgram-updater.exe"));
         assert_eq!(
             plan.args,
             vec![

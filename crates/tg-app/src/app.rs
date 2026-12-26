@@ -403,6 +403,17 @@ impl TgforkApp {
             }
         }
 
+        if self.started_hidden_to_tray
+            && self
+                .notify_tray_host_mut()
+                .is_some_and(|host| host.tray().icon_failed())
+        {
+            // Nothing would bring the window back, so it starts minimized instead.
+            self.started_hidden_to_tray = false;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+
         for act in incoming_batch {
             if act.quit {
                 tg_app_media::tray::window_close::request_quit(ctx);
