@@ -1163,7 +1163,10 @@ pub fn render_advanced_section(
     );
 
     let send_to_lbl = tr::lng_settings_add_sendto();
-    if settings_checkbox_row(ui, &mut global.send_to_menu, &send_to_lbl, true, colors).changed() {
+    // The "Send to" menu exists in Windows Explorer only.
+    if cfg!(windows)
+        && settings_checkbox_row(ui, &mut global.send_to_menu, &send_to_lbl, true, colors).changed()
+    {
         let res = apply_send_to_shortcut(global.send_to_menu);
         out.toast = Some(match res {
             Ok(()) => strings::SEND_TO_UPDATED_TOAST.to_owned(),

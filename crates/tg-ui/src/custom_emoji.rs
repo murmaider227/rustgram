@@ -595,7 +595,7 @@ impl CustomEmojiRenderer {
                 frames,
                 total_duration_ms,
                 ..
-            } => (frames.len() > 1).then(|| *total_duration_ms as f64 / 1000.0),
+            } => (frames.len() > 1).then_some(*total_duration_ms as f64 / 1000.0),
             LoadedEmoji::Static { .. } => None,
         }
     }

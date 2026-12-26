@@ -1190,6 +1190,8 @@ mod tests {
         assert_eq!(fake_disabled.request_count(), 0);
     }
 
+    // Windows paths: elsewhere a backslash does not separate folders.
+    #[cfg(windows)]
     #[test]
     fn updater_launch_plan_includes_finishprocess_and_forwarded_flags() {
         let mut parsed = tg_core::launcher::parse_arguments(&[

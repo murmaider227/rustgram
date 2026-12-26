@@ -6,7 +6,7 @@
 //! `ConvertIconToBlack`), and `Telegram/SourceFiles/platform/win/main_window_win.cpp`
 //! (`ITaskbarList3::SetOverlayIcon`, `FlashWindowEx`).
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::Arc;
 
 use crate::error::{PlatformError, Result};
@@ -758,6 +758,8 @@ impl Default for TrayConfig {
 pub struct TrayIcon {
     #[cfg(windows)]
     inner: win_tray::WinTrayIcon,
+    #[cfg(target_os = "linux")]
+    inner: crate::linux::tray::LinuxTray,
 }
 
 impl std::fmt::Debug for TrayIcon {
@@ -778,7 +780,13 @@ impl TrayIcon {
                 inner: win_tray::WinTrayIcon::new(config, Arc::new(on_event))?,
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Self {
+                inner: crate::linux::tray::LinuxTray::new(config, Arc::new(on_event))?,
+            })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (config, on_event);
             Ok(Self {})
@@ -791,7 +799,15 @@ impl TrayIcon {
         {
             self.inner.set_unread(count, muted)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.update(|config| {
+                config.unread_count = count;
+                config.muted = muted;
+            });
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (count, muted);
             Ok(())
@@ -804,7 +820,12 @@ impl TrayIcon {
         {
             self.inner.set_monochrome(monochrome)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.update(|config| config.monochrome = monochrome);
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = monochrome;
             Ok(())
@@ -817,7 +838,13 @@ impl TrayIcon {
         {
             self.inner.set_tooltip(tooltip.into())
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .update(|config| config.tooltip = Some(tooltip.into()));
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = tooltip;
             Ok(())
@@ -830,7 +857,12 @@ impl TrayIcon {
         {
             self.inner.set_menu(items)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.update(|config| config.menu = items);
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = items;
             Ok(())
@@ -843,7 +875,12 @@ impl TrayIcon {
         {
             self.inner.set_base_icon(icon)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.update(|config| config.base_icon = Some(icon));
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = icon;
             Ok(())

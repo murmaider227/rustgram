@@ -14,6 +14,7 @@ app="$stage/rustgram"
 mkdir -p "$app/lib" "$out_dir"
 
 install -m 755 "$release_dir/rustgram" "$app/rustgram"
+strip "$app/rustgram"
 # The program looks for its libraries in lib/ next to itself (rpath set in crates/tg-app/build.rs).
 for name in avformat avcodec avutil swscale swresample; do
   soname=$(objdump -p "$app/rustgram" | awk -v lib="lib$name.so" '$1 == "NEEDED" && index($2, lib) == 1 { print $2 }')

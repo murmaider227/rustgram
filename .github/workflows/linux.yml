@@ -46,7 +46,7 @@ jobs:
       - name: Install system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config xvfb xdg-utils
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config xvfb xdg-utils mesa-vulkan-drivers
 
       - name: Setup FFmpeg shared development build
         uses: ./.github/actions/setup-ffmpeg

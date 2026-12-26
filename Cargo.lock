@@ -326,6 +326,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1152,6 +1161,15 @@ name = "crossbeam-epoch"
 version = "0.9.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -3004,6 +3022,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ksni"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a8d7f1e0780c380123b30566c46f273a42612eb54b607724ed99a6f7dedb332"
+dependencies = [
+ "arc-swap",
+ "async-executor",
+ "async-io",
+ "async-lock",
+ "crossbeam-queue",
+ "futures-channel",
+ "futures-lite",
+ "futures-util",
+ "pastey",
+ "serde",
+ "task-local",
+ "zbus",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3972,6 +4010,12 @@ dependencies = [
  "rand_core 0.6.4",
  "subtle",
 ]
+
+[[package]]
+name = "pastey"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a28d003a040eac4d70a6c40185593e79451f27a6e870dcdfb90b53fa7b2083b"
 
 [[package]]
 name = "pbkdf2"
@@ -5758,6 +5802,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "task-local"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2972044a9e5e448a506a7ff6f0d03b566d8ef4cd6918a58fc59835a0f8666626"
+dependencies = [
+ "pin-project-lite",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5803,7 +5856,6 @@ dependencies = [
  "ed25519-dalek",
  "eframe",
  "egui",
- "egui-wgpu",
  "egui_kittest",
  "ico",
  "image",
@@ -5844,6 +5896,7 @@ dependencies = [
  "tg-stats",
  "tg-storage",
  "tg-stories",
+ "tg-test-support",
  "tg-text",
  "tg-tgw",
  "tg-theme",
@@ -5943,6 +5996,7 @@ dependencies = [
  "tg-media",
  "tg-platform",
  "tg-session",
+ "tg-test-support",
  "tg-text",
  "tg-tgw",
  "tg-theme",
@@ -5984,6 +6038,7 @@ dependencies = [
  "tg-payments",
  "tg-platform",
  "tg-stats",
+ "tg-test-support",
  "tg-text",
  "tg-theme",
  "tg-tl",
@@ -6077,6 +6132,7 @@ dependencies = [
  "tg-platform",
  "tg-storage",
  "tg-stories",
+ "tg-test-support",
  "tg-text",
  "tg-tgw",
  "tg-theme",
@@ -6122,6 +6178,7 @@ dependencies = [
  "tg-lang",
  "tg-lottie",
  "tg-platform",
+ "tg-test-support",
  "tg-text",
  "tg-theme",
  "tg-tl",
@@ -6171,6 +6228,7 @@ dependencies = [
  "tg-session",
  "tg-stats",
  "tg-stories",
+ "tg-test-support",
  "tg-text",
  "tg-tgw",
  "tg-theme",
@@ -6466,6 +6524,7 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
  "hmac 0.12.1",
+ "ksni",
  "p256",
  "png 0.18.1",
  "rustls",
@@ -6473,12 +6532,14 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "tempfile",
  "tg-fuzz",
  "thiserror 2.0.21",
  "tracing",
  "webpki-roots",
  "windows",
  "windows-core",
+ "zbus",
 ]
 
 [[package]]
@@ -6552,6 +6613,16 @@ dependencies = [
  "image",
  "resvg",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tg-test-support"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "egui_kittest",
+ "image",
 ]
 
 [[package]]
@@ -6643,6 +6714,7 @@ dependencies = [
  "tg-emoji",
  "tg-lottie",
  "tg-style",
+ "tg-test-support",
  "tg-text",
  "tg-theme",
  "tg-video",

@@ -240,7 +240,6 @@ mod tests {
 
         let open = InstanceActivation {
             urls: vec!["tg://resolve?domain=test".to_owned()],
-            show: true,
             ..InstanceActivation::default()
         };
         let AcquireResult::Secondary { response } =
