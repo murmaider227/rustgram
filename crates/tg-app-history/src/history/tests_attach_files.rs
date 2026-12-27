@@ -102,19 +102,18 @@ fn send(files: AttachFilesBoxState) -> (HistoryWidget, Vec<SendMessageExtended>)
         }
         button = frame(&mut widget, Vec::new());
     }
-    // The button moves when a file that was read changes the box: then the click is repeated.
-    while let Some(pos) = button {
-        frame(&mut widget, vec![egui::Event::PointerMoved(pos)]);
-        for pressed in [true, false] {
-            let click = egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            button = frame(&mut widget, vec![click]);
-        }
-        button = button.filter(|now| *now != pos);
+    // Move, press and release are one frame: egui tests them against the frame the position is
+    // from. A file that is read changes the height of the box, and a click spread over several
+    // frames could then land on a preview and open the editor.
+    if let Some(pos) = button {
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![egui::Event::PointerMoved(pos), click(true), click(false)];
+        frame(&mut widget, events);
     }
     let deadline = Instant::now() + Duration::from_secs(20);
     while widget.is_attach_box_open()

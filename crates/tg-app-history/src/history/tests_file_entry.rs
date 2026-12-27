@@ -161,14 +161,18 @@ fn note(window: &mut Window) -> String {
         .to_owned()
 }
 
-/// Presses the button `label`, the last one if there are more: the box is over the chat.
-fn press(window: &mut Window, label: &str) {
-    // The box is laid out again after a change, also when its files are read, and moves with its size.
+fn files_are_read(window: &mut Window) {
     until(window, "the files are read", |c| {
         c.widget
             .attach_box()
             .is_none_or(|files| !files.checks.is_reading())
     });
+}
+
+/// Presses the button `label`, the last one if there are more: the box is over the chat.
+fn press(window: &mut Window, label: &str) {
+    // The box is laid out again after a change, also when its files are read, and moves with its size.
+    files_are_read(window);
     for _ in 0..3 {
         window.step();
     }
@@ -935,6 +939,8 @@ fn a_file_that_vanished_is_left_out_with_a_note_and_the_rest_goes() {
     let stays = file(dir.path(), "stays.txt", b"stays");
     drop_files(&mut window, &[gone.clone(), stays, changed.clone()]);
     box_opens(&mut window);
+    // A file that vanishes before it was read leaves the box at once, with its own note.
+    files_are_read(&mut window);
     std::fs::remove_file(gone).expect("remove");
     std::fs::write(changed, b"much longer now").expect("change");
     press(&mut window, "Send");
