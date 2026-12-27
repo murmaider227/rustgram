@@ -39,6 +39,7 @@ pub fn install_live_wallet_for_account(
         session.runtime().rpc().clone(),
     )));
     backend.spawn_app_config_sync(session);
+    tg_app_live::app_config::start(session);
     AppWalletHost::set_account_backend(ctx, slot, Box::new(backend), slot == host.active_slot());
 }
 

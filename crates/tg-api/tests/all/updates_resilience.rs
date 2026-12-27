@@ -13,9 +13,7 @@
 //! - restart resume from `PersistedUpdatesState` (and fallback on `PTS_EXPIRED`)
 //! - duplicate updates (common PTS, buffered-gap PTS, channel PTS, seq, qts)
 
-mod common;
-
-use common::{
+use crate::common::{
     FakeRpcClient, rpc_err, sample_tl_channel, sample_tl_dialog, sample_tl_message, sample_tl_user,
 };
 use tg_api::convert::{apply_tl_chat, apply_tl_user};

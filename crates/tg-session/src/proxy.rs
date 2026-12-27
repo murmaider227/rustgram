@@ -104,11 +104,28 @@ pub fn resolve_effective_proxy(settings: &SettingsProxy) -> TransportProxyData {
     }
 }
 
+/// Tells wallet, payment and update requests which proxy to take: `effective`, which
+/// [`resolve_effective_proxy`] gave for `settings`.
+pub fn use_proxy_for_web_requests(settings: &SettingsProxy, effective: &TransportProxyData) {
+    let from_system = matches!(settings.settings(), ProxySettingsMode::System);
+    tg_transport::http_proxy::set_current(effective, from_system);
+}
+
 /// Resolves system proxy configuration from standard environment variables
 /// (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and lowercase variants).
+///
+/// `NO_PROXY=*` switches it off. The other entries of `NO_PROXY` count for each web request
+/// ([`tg_transport::http_proxy`]): Telegram's own connections go to addresses the server names.
 #[must_use]
 pub fn resolve_system_proxy() -> TransportProxyData {
-    for var in [
+    system_proxy_from(|name| std::env::var(name).ok())
+}
+
+fn system_proxy_from(var: impl Fn(&str) -> Option<String>) -> TransportProxyData {
+    if tg_transport::http_proxy::excludes_everything(&var) {
+        return TransportProxyData::none();
+    }
+    for name in [
         "ALL_PROXY",
         "all_proxy",
         "HTTPS_PROXY",
@@ -116,7 +133,7 @@ pub fn resolve_system_proxy() -> TransportProxyData {
         "HTTP_PROXY",
         "http_proxy",
     ] {
-        if let Ok(raw) = std::env::var(var)
+        if let Some(raw) = var(name)
             && let Some(proxy) = parse_system_proxy_url(&raw)
             && proxy.valid()
         {
@@ -950,6 +967,15 @@ fn apply_rotation_switch(
     in_flight.abort_all();
     state.on_settings_changed(&snapshot, false, Instant::now());
     let effective = resolve_effective_proxy(&snapshot);
+    // MTProto and Web proxies carry only Telegram. The user did not choose this one now, so web
+    // requests keep the proxy they had, even if it is gone: without one they would show the
+    // user's address.
+    if matches!(
+        effective.proxy_type,
+        TransportProxyType::Socks5 | TransportProxyType::Http
+    ) {
+        use_proxy_for_web_requests(&snapshot, &effective);
+    }
     client.set_proxy(effective);
     if let Some(cb) = on_rotated {
         cb(&snapshot, &target);
@@ -993,6 +1019,69 @@ mod tests {
             port,
             user: String::new(),
             password: String::new(),
+        }
+    }
+
+    #[test]
+    fn no_proxy_with_a_star_switches_the_system_proxy_off() {
+        let resolve = |no_proxy: &str| {
+            system_proxy_from(|name| match name {
+                "HTTPS_PROXY" => Some("http://proxy.example:8080".to_owned()),
+                "NO_PROXY" => Some(no_proxy.to_owned()),
+                _ => None,
+            })
+        };
+        assert_eq!(resolve("example.com, *"), TransportProxyData::none());
+        assert_eq!(resolve("*.example.com").host, "proxy.example");
+    }
+
+    /// Wallet, payment and update requests ask `http_proxy::current()` for their proxy.
+    #[tokio::test]
+    async fn web_requests_follow_an_automatic_switch_to_another_proxy() {
+        let (dead, alive) = (
+            sample_socks("dead.example", 1080),
+            sample_socks("alive.example", 1081),
+        );
+        let mut settings = SettingsProxy::new();
+        settings.set_list(vec![dead.clone(), alive.clone()]);
+        settings.set_selected(dead.clone());
+        settings.set_settings(ProxySettingsMode::Enabled);
+        use_proxy_for_web_requests(&settings, &core_proxy_to_transport(&dead));
+
+        // Read while the switch goes on: other tests share the proxy of this process.
+        let seen = Arc::new(Mutex::new(None));
+        let seen_by_app = Arc::clone(&seen);
+        let on_rotated: Option<ProxyRotatedCallback> = Some(Arc::new(move |_, _| {
+            *seen_by_app.lock() = tg_transport::http_proxy::current();
+        }));
+        let (client, _updates_rx) = MtprotoClient::new(tg_mtproto::ClientConfig::default());
+        let settings = Arc::new(Mutex::new(settings));
+        let rotate_to = |target| {
+            apply_rotation_switch(
+                &client,
+                &settings,
+                &mut ProxyRotationState::new(),
+                &mut JoinSet::new(),
+                target,
+                &on_rotated,
+            );
+        };
+        rotate_to(alive);
+        let web = seen.lock().clone().expect("a proxy for web requests");
+        assert_eq!(web.https.as_deref(), Some("socks5h://alive.example:1081"));
+        assert_eq!(web.http, web.https);
+
+        // MTProto and Web proxies cannot carry web requests: they do not go out directly then.
+        for proxy_type in [CoreProxyType::Mtproto, CoreProxyType::Web] {
+            let telegram_only = CoreProxyData {
+                proxy_type,
+                password: "0123456789abcdef0123456789abcdef".to_owned(),
+                ..sample_socks("telegram.example", 443)
+            };
+            assert!(core_proxy_to_transport(&telegram_only).valid());
+            rotate_to(telegram_only);
+            let web = seen.lock().clone().expect("a proxy for web requests");
+            assert_eq!(web.https.as_deref(), Some("socks5h://alive.example:1081"));
         }
     }
 

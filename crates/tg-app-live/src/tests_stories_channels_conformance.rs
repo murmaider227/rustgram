@@ -36,6 +36,7 @@ use tg_tl::{
 };
 use tokio::sync::broadcast;
 
+use super::tests_reply_targets::is_background_request;
 use crate::LiveSession;
 use tg_app_core::info::backend::InfoBackend;
 use tg_app_core::stand_in::types::PeerId;
@@ -105,6 +106,9 @@ impl RpcClient for FakeRpcClient {
             .expect("lock recorded")
             .push((ctor, bytes));
 
+        if is_background_request(ctor) {
+            return Err(InvocationError::Dropped);
+        }
         let next = self.responses.lock().expect("lock responses").pop_front();
         match next {
             Some((expected, res)) => {

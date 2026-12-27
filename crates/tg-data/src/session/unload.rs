@@ -44,6 +44,12 @@ impl Session {
         }
     }
 
+    /// Whether a chat view shows `peer_id`'s history ([`Self::set_history_open`]).
+    #[must_use]
+    pub fn is_history_open(&self, peer_id: PeerId) -> bool {
+        self.open_histories.contains(&peer_id)
+    }
+
     /// Number of stored messages across all chats.
     #[must_use]
     pub fn stored_message_count(&self) -> usize {

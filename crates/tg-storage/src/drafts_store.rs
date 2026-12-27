@@ -13,8 +13,8 @@ use tg_crypto::AuthKey;
 
 use crate::account::{
     AccountMap, DRAFTS_TAG_2, DraftCursor, MULTI_DRAFT_CURSORS_TAG, MULTI_DRAFT_CURSORS_TAG_OLD,
-    MULTI_DRAFT_TAG, MULTI_DRAFT_TAG_OLD, RICH_DRAFTS_TAG, SharedMap, StoredDraft,
-    StoredReplyDetails, SuggestOptions, WebPageDraft, map_descriptor,
+    MULTI_DRAFT_TAG, MULTI_DRAFT_TAG_OLD, RICH_DRAFTS_TAG, SharedMap, StoredArticle, StoredDraft,
+    StoredForward, StoredReplyDetails, SuggestOptions, WebPageDraft, map_descriptor,
 };
 use crate::error::{Result, StorageError};
 use crate::peer_id::{DraftKey, PeerId, deserialize_peer_id, serialize_peer_id};
@@ -26,6 +26,8 @@ use crate::tdf::{
 
 /// Marks the dates after the replies. Telegram Desktop stops reading before them.
 const DRAFT_DATES_TAG: u64 = 0x5275_7374_4472_4474;
+/// Marks the unsent Articles, forward bars and the texts that may have been sent, after the dates.
+const UNSENT_TAG: u64 = 0x5275_7374_4472_556E;
 
 /// Draft files of one account. Clones share the account's file map.
 #[derive(Debug, Clone)]
@@ -49,6 +51,16 @@ impl DraftsStore {
     /// Stops every later write: the account logs out and its files go.
     pub fn close(&self) {
         self.shared_map.lock().closed = true;
+    }
+
+    /// The viewed media of the same account that the server has to hear of.
+    #[must_use]
+    pub fn viewed_media(&self) -> crate::ViewedMediaStore {
+        crate::ViewedMediaStore::new(
+            self.base_path.clone(),
+            self.local_key.clone(),
+            Arc::clone(&self.shared_map),
+        )
     }
 
     /// Chats that have a drafts file.
@@ -185,7 +197,7 @@ fn read_drafts(
             webpage.removed = r.read_i32()? == 1;
         }
         let tags = deserialize_tags(&tags_bytes, text.encode_utf16().count());
-        if key.is_valid() && !key.is_cloud() {
+        if key.is_valid() {
             out.push(StoredDraft {
                 key,
                 text,
@@ -200,6 +212,13 @@ fn read_drafts(
     }
     // The text is read by now: a damaged tail costs the quotes and dates, not the drafts.
     let _ = read_draft_details(r, &mut out);
+    // The server keeps the cloud drafts; the file has only what it did not take yet.
+    out.retain(|d| {
+        !d.key.is_cloud()
+            || d.article.is_some()
+            || d.forward.is_some()
+            || d.key == DraftKey::unsent_note()
+    });
     Ok(out)
 }
 
@@ -230,7 +249,11 @@ fn serialize_drafts(peer_id: PeerId, drafts: &[StoredDraft]) -> Vec<u8> {
         .filter(|d| !d.reply_details.is_empty())
         .collect();
     let dated: Vec<&StoredDraft> = drafts.iter().filter(|d| d.date != 0).collect();
-    if replies.is_empty() && dated.is_empty() {
+    let unsent: Vec<&StoredDraft> = drafts
+        .iter()
+        .filter(|d| d.article.is_some() || d.forward.is_some() || d.maybe_sent)
+        .collect();
+    if replies.is_empty() && dated.is_empty() && unsent.is_empty() {
         return w.into_bytes();
     }
     w.write_u32(replies.len() as u32);
@@ -242,12 +265,33 @@ fn serialize_drafts(peer_id: PeerId, drafts: &[StoredDraft]) -> Vec<u8> {
         w.write_i32(d.reply_details.todo_item_id);
         w.write_byte_array(&d.reply_details.poll_option);
     }
-    if !dated.is_empty() {
+    if !dated.is_empty() || !unsent.is_empty() {
         w.write_u64(DRAFT_DATES_TAG);
         w.write_u32(dated.len() as u32);
         for d in dated {
             w.write_i64(d.key.serialize());
             w.write_i32(d.date);
+        }
+    }
+    if !unsent.is_empty() {
+        w.write_u64(UNSENT_TAG);
+        w.write_u32(unsent.len() as u32);
+        for d in unsent {
+            w.write_i64(d.key.serialize());
+            w.write_i32(i32::from(d.maybe_sent));
+            let article = d.article.as_ref();
+            w.write_byte_array(article.map_or(&[], |a| a.message.as_slice()));
+            w.write_byte_array(article.map_or(&[], |a| a.input.as_slice()));
+            let forward = d.forward.as_ref();
+            w.write_u32(forward.map_or(0, |f| f.msg_ids.len() as u32));
+            if let Some(forward) = forward.filter(|f| !f.msg_ids.is_empty()) {
+                w.write_u64(serialize_peer_id(forward.from_peer_id));
+                w.write_i32(i32::from(forward.drop_author));
+                w.write_i32(i32::from(forward.drop_captions));
+                for &id in &forward.msg_ids {
+                    w.write_i64(id);
+                }
+            }
         }
     }
     w.into_bytes()
@@ -279,6 +323,33 @@ fn read_draft_details(r: &mut QDataStreamReader<'_>, drafts: &mut [StoredDraft])
         let date = r.read_i32()?;
         if let Some(draft) = drafts.iter_mut().find(|d| d.key == key) {
             draft.date = date;
+        }
+    }
+    if r.at_end() || r.read_u64()? != UNSENT_TAG {
+        return Ok(());
+    }
+    for _ in 0..r.read_u32()? {
+        let key = DraftKey::from_serialized(r.read_i64()?);
+        let maybe_sent = r.read_i32()? == 1;
+        let article = StoredArticle {
+            message: r.read_byte_array()?,
+            input: r.read_byte_array()?,
+        };
+        let forward = match r.read_u32()? {
+            0 => None,
+            count => Some(StoredForward {
+                from_peer_id: deserialize_peer_id(r.read_u64()?),
+                drop_author: r.read_i32()? == 1,
+                drop_captions: r.read_i32()? == 1,
+                msg_ids: (0..count)
+                    .map(|_| Ok(r.read_i64()?))
+                    .collect::<Result<_>>()?,
+            }),
+        };
+        if let Some(draft) = drafts.iter_mut().find(|d| d.key == key) {
+            draft.maybe_sent = maybe_sent;
+            draft.article = (!article.input.is_empty()).then_some(article);
+            draft.forward = forward;
         }
     }
     Ok(())
@@ -519,6 +590,64 @@ mod tests {
             .write(peer, &[quoted.clone(), dated.clone()])
             .expect("write");
         assert_eq!(store.read(peer).expect("read"), [quoted, dated]);
+    }
+
+    #[test]
+    fn an_unsent_article_and_the_doubt_about_a_text_come_back() {
+        let store = Profile::new();
+        let store = store.open().drafts_store();
+        let peer = PeerId::from_user(1);
+        let doubtful = StoredDraft {
+            maybe_sent: true,
+            ..draft("sent or not")
+        };
+        let article = StoredDraft {
+            key: DraftKey::cloud(0, PeerId::ZERO),
+            article: Some(StoredArticle {
+                message: vec![1, 2, 3],
+                input: vec![4, 5],
+            }),
+            date: 1_700_000_000,
+            ..StoredDraft::default()
+        };
+        store
+            .write(peer, &[doubtful.clone(), article.clone()])
+            .expect("write");
+        assert_eq!(store.read(peer).expect("read"), [doubtful, article]);
+
+        let cloud_text = StoredDraft {
+            key: DraftKey::cloud(0, PeerId::ZERO),
+            ..draft("the server has it")
+        };
+        store
+            .write(peer, &[draft("here"), cloud_text])
+            .expect("write");
+        assert_eq!(store.read(peer).expect("read"), [draft("here")]);
+    }
+
+    #[test]
+    fn a_forward_bar_and_the_note_about_unsent_messages_come_back() {
+        let store = Profile::new();
+        let store = store.open().drafts_store();
+        let peer = PeerId::from_user(1);
+        let forward = StoredDraft {
+            key: DraftKey::forward_bar(),
+            forward: Some(StoredForward {
+                from_peer_id: PeerId::from_user(2),
+                msg_ids: vec![7, 9],
+                drop_author: true,
+                drop_captions: false,
+            }),
+            ..StoredDraft::default()
+        };
+        let note = StoredDraft {
+            key: DraftKey::unsent_note(),
+            ..draft("a poll was not sent")
+        };
+        let all = [forward, note, draft("typed")];
+        assert!(all[0].key.is_cloud() && all[1].key.is_cloud());
+        store.write(peer, &all).expect("write");
+        assert_eq!(store.read(peer).expect("read"), all);
     }
 
     #[test]

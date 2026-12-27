@@ -44,6 +44,7 @@ use crate::history::sections_model::{
 use crate::history::send_flight::SendingFieldText;
 use crate::history::text_bridge::parse_compose_markdown;
 use crate::history::theme::HistoryColors;
+use tg_app_core::history::pending_sends::EditDraft;
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind};
 
 /// Local draft debounce delay after typing stops (`kSaveDraftTimeout = 1000ms` in `history_widget.cpp:239`).
@@ -380,6 +381,9 @@ pub struct ComposeControls {
     pub mode: ComposeMode,
     /// What the field held when Edit mode replaced it (tdesktop keeps it as the local draft).
     before_edit: Option<FieldBeforeEdit>,
+    /// The edit the server was asked to save, with the field as it was then
+    /// (`_saveEditMsgRequestId`).
+    saving_edit: Option<(MsgId, String)>,
     /// Send shortcut mode (`Enter` vs `Ctrl+Enter`).
     pub send_shortcut: SendShortcut,
     /// Draft debounce timer.
@@ -444,6 +448,7 @@ impl Default for ComposeControls {
             draft_scheduler: DraftSaveScheduler::default(),
             typing_throttle: TypingThrottle::default(),
             before_edit: None,
+            saving_edit: None,
             voice_recorder: VoiceRecorderController::new(),
             round_video_recorder: RoundVideoRecorderState::default(),
             record_mode: RecordButtonMode::Voice,
@@ -540,6 +545,7 @@ impl ComposeControls {
                 mode: self.mode.clone(),
             });
         }
+        self.saving_edit = None;
         self.text = current_text.text.clone();
         self.rich_edit.set_text_with_entities(current_text);
         self.mode = ComposeMode::Edit {
@@ -563,12 +569,46 @@ impl ComposeControls {
     /// Cancels reply / edit / forward mode.
     pub fn cancel_mode(&mut self) {
         if matches!(self.mode, ComposeMode::Edit { .. }) {
+            self.saving_edit = None;
             self.text.clear();
             self.rich_edit.clear();
             self.mode = ComposeMode::Normal;
             self.restore_before_edit();
         } else {
             self.mode = ComposeMode::Normal;
+        }
+    }
+
+    /// The edit in the field, not saved yet.
+    #[must_use]
+    pub fn edit_draft(&self) -> Option<EditDraft> {
+        let ComposeMode::Edit { msg_id, .. } = self.mode else {
+            return None;
+        };
+        Some(EditDraft {
+            msg_id,
+            text: self.field_text(),
+        })
+    }
+
+    /// Opens an unfinished edit again. `saving`: the server was asked to save this very text.
+    pub fn resume_edit(&mut self, edit: EditDraft, preview: String, saving: bool) {
+        let EditDraft { msg_id, text } = edit;
+        self.start_edit_rich(msg_id, text, preview);
+        if saving {
+            self.saving_edit = Some((msg_id, self.text.clone()));
+        }
+    }
+
+    /// The server answered the edit of `msg_id`: a saved one leaves Edit mode, unless the text
+    /// was changed again meanwhile (`finishSave` in `HistoryWidget::saveEditMessage`).
+    pub fn edit_answered(&mut self, msg_id: MsgId, saved: bool) {
+        let Some((_, submitted)) = self.saving_edit.take_if(|(id, _)| *id == msg_id) else {
+            return;
+        };
+        let editing = matches!(self.mode, ComposeMode::Edit { msg_id: id, .. } if id == msg_id);
+        if saved && editing && self.text == submitted {
+            self.cancel_mode();
         }
     }
 
@@ -647,6 +687,7 @@ impl ComposeControls {
     /// Loads a stored per-thread rich draft preserving all `tg-text` entities.
     pub fn apply_rich_draft(&mut self, draft: Option<RichThreadDraft>) {
         self.before_edit = None;
+        self.saving_edit = None;
         self.draft_scheduler.reset();
         self.typing_throttle.reset();
         self.voice_recorder.cancel();
@@ -772,6 +813,7 @@ impl ComposeControls {
             media: None,
             thread_key: None,
             ttl_seconds: None,
+            spoiler: false,
             round_video_path: None,
             video_cover_jpeg: None,
             voice_ogg: None,
@@ -1767,9 +1809,19 @@ impl ComposeControls {
         }
 
         // 8. Dispatch submission if triggered by shortcut or Send click.
-        let slowmode_blocks_submit =
-            slow_mode_remaining_secs > 0 && !matches!(self.mode, ComposeMode::Edit { .. });
-        if submit_now && has_sendable_content && !slowmode_blocks_submit {
+        if submit_now
+            && has_sendable_content
+            && let ComposeMode::Edit { msg_id, .. } = self.mode
+        {
+            // One save at a time; the field keeps the text until the server has it.
+            if self.saving_edit.is_none() {
+                self.saving_edit = Some((msg_id, self.text.clone()));
+                events.push(ComposeEvent::SubmitEdit {
+                    msg_id,
+                    text: self.build_pending_extended(submit_silent_override).text,
+                });
+            }
+        } else if submit_now && has_sendable_content && slow_mode_remaining_secs == 0 {
             let ext_req = self.build_pending_extended(submit_silent_override);
             let mode = std::mem::replace(&mut self.mode, ComposeMode::Normal);
             self.sent_field_text = match mode {
@@ -1782,13 +1834,7 @@ impl ComposeControls {
                 ComposeMode::Normal | ComposeMode::Reply { .. } => {
                     events.push(ComposeEvent::SendMessageExtended(ext_req));
                 }
-                ComposeMode::Edit { msg_id, .. } => {
-                    self.restore_before_edit();
-                    events.push(ComposeEvent::SubmitEdit {
-                        msg_id,
-                        text: ext_req.text,
-                    });
-                }
+                ComposeMode::Edit { .. } => {}
                 ComposeMode::Forward {
                     from_peer,
                     msg_ids,

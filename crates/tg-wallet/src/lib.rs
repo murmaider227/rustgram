@@ -9,6 +9,7 @@ pub mod cell;
 pub mod contract;
 pub mod emulate;
 mod http_client;
+pub use http_client::reqwest_proxies;
 pub mod jettons;
 pub mod mnemonic;
 pub mod mtproto_api;

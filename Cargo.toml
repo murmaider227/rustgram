@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/walk/peer"]
+# A package of its own for crates.io, with its own Cargo.lock.
+exclude = ["packaging/crates-io/rustgram-desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -46,6 +48,111 @@ opt-level = 0
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# The full check (`python3 tools/check.py`): everything is compiled once and run once, so compile time counts more
+# than the speed of the result. The checks of the dev profile stay (debug assertions, overflow checks).
+[profile.verify]
+inherits = "dev"
+opt-level = 0
+debug = false
+incremental = false
+
+# Unoptimized except for the crates the tests spend their time in (found with perf): without these the tests
+# take many times longer. Raise a level only after measuring both sides: tg-app-media takes 187 s of CPU to compile
+# at 2 and 80 s at 1, far more than its tests win.
+[profile.verify.package]
+"*".opt-level = 0
+# Our pixel, parser, media and key derivation code. tg-voip runs calls in real time.
+tg-app-media.opt-level = 1
+tg-audio.opt-level = 1
+tg-emoji.opt-level = 1
+tg-lang.opt-level = 1
+tg-lottie.opt-level = 1
+tg-media.opt-level = 1
+tg-stats.opt-level = 1
+tg-style.opt-level = 1
+tg-text.opt-level = 1
+tg-tgw.opt-level = 1
+tg-theme.opt-level = 1
+tg-transport.opt-level = 1
+tg-video.opt-level = 1
+tg-voip.opt-level = 1
+tg-wallet.opt-level = 1
+tg-crypto.opt-level = 2
+# Images, fonts, audio, text search.
+aho-corasick.opt-level = 1
+epaint.opt-level = 1
+fontdb.opt-level = 1
+harfrust.opt-level = 1
+image.opt-level = 1
+nom.opt-level = 1
+num-complex.opt-level = 1
+opus-pure.opt-level = 1
+polycool.opt-level = 1
+read-fonts.opt-level = 1
+regex-automata.opt-level = 1
+skrifa.opt-level = 1
+ttf-parser.opt-level = 1
+unicode-script.opt-level = 1
+zopfli.opt-level = 1
+# Crypto, checksums, compression, pixel loops: small crates, very slow without optimization.
+ab_glyph.opt-level = 2
+adler2.opt-level = 2
+aes.opt-level = 2
+argon2.opt-level = 2
+base64.opt-level = 2
+blake2.opt-level = 2
+block-buffer.opt-level = 2
+bytemuck.opt-level = 2
+bytes.opt-level = 2
+chacha20.opt-level = 2
+cipher.opt-level = 2
+cpufeatures.opt-level = 2
+crc32fast.opt-level = 2
+crypto-common.opt-level = 2
+curve25519-dalek.opt-level = 2
+digest.opt-level = 2
+ecolor.opt-level = 2
+ed25519-dalek.opt-level = 2
+emath.opt-level = 2
+fdeflate.opt-level = 2
+fearless_simd.opt-level = 2
+flate2.opt-level = 2
+generic-array.opt-level = 2
+gif.opt-level = 2
+hashbrown.opt-level = 2
+hmac.opt-level = 2
+image-webp.opt-level = 2
+kurbo.opt-level = 2
+md-5.opt-level = 2
+memchr.opt-level = 2
+miniz_oxide.opt-level = 2
+num-bigint.opt-level = 2
+num-integer.opt-level = 2
+num-traits.opt-level = 2
+p256.opt-level = 2
+pbkdf2.opt-level = 2
+png.opt-level = 2
+poly1305.opt-level = 2
+roxmltree.opt-level = 2
+rustfft.opt-level = 2
+salsa20.opt-level = 2
+scrypt.opt-level = 2
+sha1.opt-level = 2
+sha2.opt-level = 2
+simd-adler32.opt-level = 2
+subtle.opt-level = 2
+svgtypes.opt-level = 2
+tiny-skia.opt-level = 2
+tiny-skia-path.opt-level = 2
+typed-path.opt-level = 2
+typenum.opt-level = 2
+vello_common.opt-level = 2
+weezl.opt-level = 2
+zeroize.opt-level = 2
+zlib-rs.opt-level = 2
+zune-core.opt-level = 2
+zune-jpeg.opt-level = 2
 
 [profile.release]
 lto = "thin"

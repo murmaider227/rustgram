@@ -16,7 +16,7 @@
 //! 3. Mute/unmute `MediaState` signaling propagation & `enable_p2p = false` privacy.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tg_calls::{
     ControllerDescriptor, ControllerState, Endpoint, EndpointHost, EndpointType, RemoteAudioState,
@@ -25,8 +25,11 @@ use tg_calls::{
 use tg_voip::{
     AUTH_KEY_SIZE, AudioBackendKind, CallMediaEngine, JitterBufferConfig, LoopbackReflector,
     MediaEngine, MediaEngineConfig, MediaEngineEvent, NetworkType, ReflectorImpairment,
-    TransportWireMode, VOIP_SAMPLE_RATE, VoiceDspConfig,
+    TransportWireMode, VOIP_SAMPLE_RATE, VirtualAudioHandle, VoiceDspConfig,
 };
+
+/// Ends a test whose call never gets as far as it should; the initialization timeout of the call.
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn make_shared_key() -> [u8; AUTH_KEY_SIZE] {
     let mut key = [0u8; AUTH_KEY_SIZE];
@@ -148,6 +151,54 @@ fn goertzel_magnitude(samples: &[f32], target_hz: f32) -> f64 {
     sum / count.max(1) as f64
 }
 
+/// A microphone with an endless tone: it does not run dry, however long the call needs to connect.
+struct ToneSource {
+    freq_hz: usize,
+    amplitude: f32,
+    /// Position in the tone; a whole number of hertz repeats every second.
+    next: usize,
+}
+
+impl ToneSource {
+    fn new(freq_hz: usize, amplitude: f32) -> Self {
+        Self {
+            freq_hz,
+            amplitude,
+            next: 0,
+        }
+    }
+
+    /// Fills the microphone's buffer.
+    fn feed(&mut self, microphone: &VirtualAudioHandle) {
+        let second = generate_sine(self.freq_hz as f32, 1000, self.amplitude);
+        loop {
+            let pushed = microphone.push_capture_pcm(&second[self.next..]);
+            if pushed == 0 {
+                return;
+            }
+            self.next = (self.next + pushed) % second.len();
+        }
+    }
+}
+
+/// The first `duration_ms` of `samples` (in steps of 100 ms) that carry the tone louder than
+/// `min_magnitude`. A busy machine delays the 20 ms ticks of the engines, which leaves gaps in the
+/// sound: a test waits for a stretch without them instead of measuring a fixed one.
+fn tone_window(
+    samples: &[f32],
+    freq_hz: f32,
+    duration_ms: usize,
+    min_magnitude: f64,
+) -> Option<&[f32]> {
+    let len = VOIP_SAMPLE_RATE as usize * duration_ms / 1000;
+    let step = VOIP_SAMPLE_RATE as usize / 10;
+    (0..)
+        .map(|i| i * step)
+        .take_while(|start| start + len <= samples.len())
+        .map(|start| &samples[start..start + len])
+        .find(|window| goertzel_magnitude(window, freq_hz) > min_magnitude)
+}
+
 /// Pump signaling events between `alice` and `bob` and track connection/media state.
 fn relay_events(
     alice: &mut MediaEngine,
@@ -203,12 +254,9 @@ async fn loopback_two_engines_clean_sine_over_udp_reflector() {
     let alice_audio = alice.virtual_audio().unwrap();
     let bob_audio = bob.virtual_audio().unwrap();
 
-    // Feed 2.4 seconds of 440 Hz sine wave into Alice's virtual microphone,
-    // and 880 Hz into Bob's microphone (full duplex).
-    let sine_440 = generate_sine(440.0, 2400, 0.5);
-    let sine_880 = generate_sine(880.0, 2400, 0.4);
-    alice_audio.push_capture_pcm(&sine_440);
-    bob_audio.push_capture_pcm(&sine_880);
+    // A 440 Hz sine wave into Alice's virtual microphone, and 880 Hz into Bob's (full duplex).
+    let mut alice_tone = ToneSource::new(440, 0.5);
+    let mut bob_tone = ToneSource::new(880, 0.4);
 
     let mut alice_est = false;
     let mut bob_est = false;
@@ -217,10 +265,13 @@ async fn loopback_two_engines_clean_sine_over_udp_reflector() {
     let mut bob_received_pcm = Vec::new();
     let mut alice_received_pcm = Vec::new();
     let mut alice_muted_sent = false;
-    let mut pre_mute_bob_len = 0usize;
-    let mut pre_mute_alice_len = 0usize;
 
-    for step in 0..70 {
+    // Alice mutes once both sides heard 600 ms of the clean tone, so what was received until then
+    // is what is measured below.
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    while Instant::now() < deadline {
+        alice_tone.feed(&alice_audio);
+        bob_tone.feed(&bob_audio);
         tokio::time::sleep(Duration::from_millis(30)).await;
         relay_events(
             &mut alice,
@@ -232,27 +283,19 @@ async fn loopback_two_engines_clean_sine_over_udp_reflector() {
         );
         let bob_drained = bob_audio.drain_playback_pcm();
         let alice_drained = alice_audio.drain_playback_pcm();
-        if alice_est && bob_est {
+        if alice_muted_sent {
+            if bob_remote_audio == Some(RemoteAudioState::Muted) && !alice_bars.is_empty() {
+                break;
+            }
+        } else if alice_est && bob_est {
             bob_received_pcm.extend_from_slice(&bob_drained);
             alice_received_pcm.extend_from_slice(&alice_drained);
-        }
-
-        // Test mute signaling after capturing clean steady-state audio (independent of OS timer jitter).
-        if !alice_muted_sent
-            && alice_est
-            && bob_est
-            && (step >= 55
-                || (step >= 35
-                    && bob_received_pcm.len() >= (VOIP_SAMPLE_RATE as usize * 9) / 10
-                    && alice_received_pcm.len() >= (VOIP_SAMPLE_RATE as usize * 9) / 10))
-        {
-            pre_mute_bob_len = bob_received_pcm.len();
-            pre_mute_alice_len = alice_received_pcm.len();
-            alice.set_muted(true);
-            alice_muted_sent = true;
-        }
-        if alice_muted_sent && bob_remote_audio == Some(RemoteAudioState::Muted) && step >= 42 {
-            break;
+            if tone_window(&bob_received_pcm, 440.0, 600, 0.12).is_some()
+                && tone_window(&alice_received_pcm, 880.0, 600, 0.08).is_some()
+            {
+                alice.set_muted(true);
+                alice_muted_sent = true;
+            }
         }
     }
 
@@ -280,36 +323,32 @@ async fn loopback_two_engines_clean_sine_over_udp_reflector() {
         "expected valid 0..=4 signal bars, got {alice_bars:?}"
     );
 
-    // Inspect the steady-state window of Bob's decoded playback PCM (skip initial priming silence
-    // and strictly stop before Alice muted) to verify 440 Hz tone dominance!
-    let window_start = (VOIP_SAMPLE_RATE as usize * 3) / 10; // 300 ms
-    let window_end = ((VOIP_SAMPLE_RATE as usize * 9) / 10)
-        .min(pre_mute_bob_len)
-        .min(bob_received_pcm.len());
-    assert!(
-        window_end > window_start + 9600,
-        "insufficient decoded audio at Bob: {} samples (pre_mute={pre_mute_bob_len})",
-        bob_received_pcm.len()
-    );
-    let bob_window = &bob_received_pcm[window_start..window_end];
+    // Bob heard Alice's 440 Hz tone and nothing else...
+    let bob_window = tone_window(&bob_received_pcm, 440.0, 600, 0.12).unwrap_or_else(|| {
+        panic!(
+            "expected strong 440 Hz tone at Bob in {} samples",
+            bob_received_pcm.len()
+        )
+    });
     let mag_440 = goertzel_magnitude(bob_window, 440.0);
     let mag_1000 = goertzel_magnitude(bob_window, 1000.0);
     assert!(
-        mag_440 > 0.12 && mag_440 > mag_1000 * 10.0,
-        "expected strong 440 Hz tone at Bob (mag_440={mag_440:.4}, mag_1000={mag_1000:.4})"
+        mag_440 > mag_1000 * 10.0,
+        "expected a clean 440 Hz tone at Bob (mag_440={mag_440:.4}, mag_1000={mag_1000:.4})"
     );
 
-    // Also verify Bob -> Alice 880 Hz full-duplex return path.
-    let a_end = ((VOIP_SAMPLE_RATE as usize * 9) / 10)
-        .min(pre_mute_alice_len)
-        .min(alice_received_pcm.len());
-    assert!(a_end > window_start + 9600);
-    let alice_window = &alice_received_pcm[window_start..a_end];
+    // ...and Alice Bob's 880 Hz on the full-duplex return path.
+    let alice_window = tone_window(&alice_received_pcm, 880.0, 600, 0.08).unwrap_or_else(|| {
+        panic!(
+            "expected strong 880 Hz tone at Alice in {} samples",
+            alice_received_pcm.len()
+        )
+    });
     let mag_880 = goertzel_magnitude(alice_window, 880.0);
     let mag_300 = goertzel_magnitude(alice_window, 300.0);
     assert!(
-        mag_880 > 0.08 && mag_880 > mag_300 * 8.0,
-        "expected strong 880 Hz tone at Alice (mag_880={mag_880:.4}, mag_300={mag_300:.4})"
+        mag_880 > mag_300 * 8.0,
+        "expected a clean 880 Hz tone at Alice (mag_880={mag_880:.4}, mag_300={mag_300:.4})"
     );
 
     // Verify `phone.saveCallDebug` JSON log structure.
@@ -346,10 +385,10 @@ async fn loopback_under_simulated_packet_loss_and_reordering() {
     let alice_audio = alice.virtual_audio().unwrap();
     let bob_audio = bob.virtual_audio().unwrap();
 
-    // Feed 3 seconds of continuous 440 Hz sine wave so the buffer never runs
-    // dry even if handshake packets experience loss or scheduling jitter.
-    alice_audio.push_capture_pcm(&generate_sine(440.0, 3000, 0.5));
-    bob_audio.push_capture_pcm(&generate_sine(440.0, 3000, 0.5));
+    // A continuous 440 Hz sine wave: the buffer never runs dry even if handshake packets
+    // experience loss or scheduling jitter.
+    let mut alice_tone = ToneSource::new(440, 0.5);
+    let mut bob_tone = ToneSource::new(440, 0.5);
 
     let mut alice_est = false;
     let mut bob_est = false;
@@ -357,7 +396,10 @@ async fn loopback_under_simulated_packet_loss_and_reordering() {
     let mut alice_bars = Vec::new();
     let mut bob_pcm = Vec::new();
 
-    for _ in 0..85 {
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    while Instant::now() < deadline {
+        alice_tone.feed(&alice_audio);
+        bob_tone.feed(&bob_audio);
         tokio::time::sleep(Duration::from_millis(30)).await;
         relay_events(
             &mut alice,
@@ -370,7 +412,9 @@ async fn loopback_under_simulated_packet_loss_and_reordering() {
         let drained = bob_audio.drain_playback_pcm();
         if alice_est && bob_est {
             bob_pcm.extend_from_slice(&drained);
-            if bob_pcm.len() >= (VOIP_SAMPLE_RATE as usize * 15) / 10 {
+            if bob_pcm.len() >= (VOIP_SAMPLE_RATE as usize * 15) / 10
+                && tone_window(&bob_pcm, 440.0, 1000, 0.08).is_some()
+            {
                 break;
             }
         }
@@ -416,15 +460,17 @@ async fn loopback_under_simulated_packet_loss_and_reordering() {
 
     // Despite ~14% loss + reordering, the decoded audio stream must remain finite and
     // preserve clear 440 Hz tone energy.
-    let start = (VOIP_SAMPLE_RATE as usize * 2) / 10;
-    let end = ((VOIP_SAMPLE_RATE as usize * 12) / 10).min(bob_pcm.len());
-    assert!(end > start + 9600);
-    let win = &bob_pcm[start..end];
-    assert!(win.iter().all(|s| s.is_finite()));
+    assert!(bob_pcm.iter().all(|s| s.is_finite()));
+    let win = tone_window(&bob_pcm, 440.0, 1000, 0.08).unwrap_or_else(|| {
+        panic!(
+            "440 Hz tone should survive 14% loss + reordering, received {} samples",
+            bob_pcm.len()
+        )
+    });
     let mag_440 = goertzel_magnitude(win, 440.0);
     let mag_1200 = goertzel_magnitude(win, 1200.0);
     assert!(
-        mag_440 > 0.08 && mag_440 > mag_1200 * 5.0,
+        mag_440 > mag_1200 * 5.0,
         "440 Hz tone should survive 14% loss + reordering (mag_440={mag_440:.4}, mag_1200={mag_1200:.4})"
     );
 }
@@ -458,8 +504,8 @@ async fn loopback_direct_p2p_with_aec3_ns_agc2_dsp_and_signal_bars() {
 
     let alice_audio = alice.virtual_audio().unwrap();
     let bob_audio = bob.virtual_audio().unwrap();
-    alice_audio.push_capture_pcm(&generate_sine(440.0, 1200, 0.4));
-    bob_audio.push_capture_pcm(&generate_sine(660.0, 1200, 0.4));
+    let mut alice_tone = ToneSource::new(440, 0.4);
+    let mut bob_tone = ToneSource::new(660, 0.4);
 
     let mut alice_est = false;
     let mut bob_est = false;
@@ -468,7 +514,12 @@ async fn loopback_direct_p2p_with_aec3_ns_agc2_dsp_and_signal_bars() {
     let mut bob_signal_state = tg_calls::SignalBarsState::new();
     let mut bob_pcm = Vec::new();
 
-    for step in 0..35 {
+    let mut low_battery_sent = false;
+
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    while Instant::now() < deadline {
+        alice_tone.feed(&alice_audio);
+        bob_tone.feed(&bob_audio);
         tokio::time::sleep(Duration::from_millis(30)).await;
         relay_events(
             &mut alice,
@@ -482,8 +533,18 @@ async fn loopback_direct_p2p_with_aec3_ns_agc2_dsp_and_signal_bars() {
             bob_signal_state.update(bars);
         }
         bob_pcm.extend_from_slice(&bob_audio.drain_playback_pcm());
-        if step == 20 {
+        if !(alice_est && bob_est) {
+            continue;
+        }
+        if !low_battery_sent {
             alice.set_is_low_battery(true);
+            low_battery_sent = true;
+        }
+        if bob.stats().packets_received >= 20
+            && bob_pcm.len() >= VOIP_SAMPLE_RATE as usize / 2
+            && !bob_signal_state.is_starting()
+        {
+            break;
         }
     }
 

@@ -34,7 +34,7 @@ use tokio::sync::broadcast;
 
 use tg_app::boxes::calendar::{CalendarBoxAction, CalendarBoxState, month_start_unix_utc};
 use tg_app::dialogs::backend::{DialogsBackend, SearchRequest, SearchTab};
-use tg_app::history::backend::{HistoryBackend, HistoryMedia, PhotoAttachment};
+use tg_app::history::backend::{EditStart, HistoryBackend, HistoryMedia, PhotoAttachment};
 use tg_app::history::edit_caption::{
     EditCaptionBoxState, EditMediaCaptionRequest, ReplacementMediaFile, media_supports_edit_caption,
 };
@@ -405,14 +405,11 @@ impl RpcClient for FakeRpcClient {
 
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
-            if let Some(pos) = q.iter().position(|(c, _)| *c == ctor) {
-                q.remove(pos).map(|(_, r)| r)
-            } else if crate::common::is_background_list_request(ctor) {
-                // Never the answer a test queued for another request (TGB-2941).
-                None
-            } else {
-                q.pop_front().map(|(_, r)| r)
-            }
+            // Never the answer a test queued for another request (TGB-2941).
+            q.iter()
+                .position(|(c, _)| *c == ctor)
+                .and_then(|pos| q.remove(pos))
+                .map(|(_, r)| r)
         };
 
         let raw = next.unwrap_or(Err(InvocationError::Dropped))?;
@@ -1424,7 +1421,7 @@ fn history_edit_caption_and_replace_media_live() {
         }),
     );
 
-    let updated = HistoryBackend::edit_message_media(
+    let start = HistoryBackend::edit_message_media(
         &mut h.live,
         h.peer_alpha,
         MsgId(msg_id),
@@ -1436,6 +1433,10 @@ fn history_edit_caption_and_replace_media_live() {
         },
     )
     .expect("caption edit");
+    assert_eq!(start, EditStart::Saving);
+    let updated = crate::send_wait::wait_submit(&mut h.live)
+        .message
+        .expect("the edited message");
     assert_eq!(updated.text.text, "Updated caption");
     assert!(updated.edited);
 
@@ -1470,7 +1471,7 @@ fn history_edit_caption_and_replace_media_live() {
         }),
     );
 
-    let replaced = HistoryBackend::edit_message_media(
+    let start = HistoryBackend::edit_message_media(
         &mut h.live,
         h.peer_alpha,
         MsgId(msg_id),
@@ -1485,6 +1486,10 @@ fn history_edit_caption_and_replace_media_live() {
         },
     )
     .expect("replace media edit");
+    assert_eq!(start, EditStart::Saving);
+    let replaced = crate::send_wait::wait_submit(&mut h.live)
+        .message
+        .expect("the edited message");
     assert_eq!(replaced.text.text, "Replaced photo caption");
 
     let edit_reqs: Vec<tl_fns::messages::EditMessage> = h.fake.recorded_requests();

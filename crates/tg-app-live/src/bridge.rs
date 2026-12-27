@@ -539,6 +539,13 @@ impl LiveBridgeState {
         });
     }
 
+    /// Asks an open view of `peer_id` to load its messages again.
+    pub fn record_reload(&self, peer_id: DataPeerId) {
+        self.with_peer_delta(peer_id, |delta| {
+            delta.reload_required = true;
+        });
+    }
+
     /// Records that outgoing messages were read by the recipient in `peer_id`.
     pub fn record_outbox_read(&self, peer_id: DataPeerId) {
         self.with_peer_delta(peer_id, |delta| {

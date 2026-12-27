@@ -7,7 +7,7 @@ tg-app-history/src/bots/mod.rs 2
 tg-app-history/src/business/working_hours.rs 4
 tg-app-history/src/history/compose_boxes.rs 1
 tg-app-history/src/history/edit_caption.rs 1
-tg-app-history/src/history/mod.rs 17
+tg-app-history/src/history/mod.rs 16
 tg-app-history/src/history/monoforum.rs 1
 tg-app-history/src/history/sponsored.rs 1
 tg-app-history/src/history/video_cover.rs 2
@@ -52,7 +52,6 @@ tg-app-info/src/statistics/earn.rs 3
 tg-app-info/src/statistics/mod.rs 8
 tg-app-live/src/calls.rs 1
 tg-app-live/src/contacts_extras.rs 1
-tg-app-live/src/optimistic_send.rs 1
 tg-app-live/src/web_proxy_carrier.rs 2
 tg-app-media/src/calls/group_panel.rs 1
 tg-app-media/src/calls/group_settings.rs 2

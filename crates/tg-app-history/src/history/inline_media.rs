@@ -38,7 +38,9 @@ use crate::history::photo_frame::{PhotoFit, photo_frame};
 use crate::history::theme::HistoryColors;
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
-use tg_app_media::media::backend::{AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId};
+use tg_app_media::media::backend::{
+    AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId, MediaRef,
+};
 use tg_app_media::media::inline::{
     InlineDocumentData, InlineFrameState, InlineMediaSource, InlinePlayback, InlinePlaybackKind,
 };
@@ -458,6 +460,13 @@ impl SharedAudioBackend {
             .insert_streamed(audio_id.document_id, open);
     }
 
+    fn forget_track(&self, audio_id: AudioMsgId) {
+        self.overlay_source.remove(audio_id.document_id);
+        if let Ok(mut guard) = self.metadata.lock() {
+            guard.remove(&audio_id);
+        }
+    }
+
     fn set_playlist(&self, peer_id: PeerId, audio_type: AudioType, entries: Vec<PlaylistEntry>) {
         let ctx = PlaylistContext {
             peer_id: AudioPeerId(peer_id.0),
@@ -481,7 +490,7 @@ impl MediaBackend for CompositeMetadataBackend<'_> {
             .map_or_else(Vec::new, |b| b.siblings_in_chat(peer_id, item_id))
     }
 
-    fn get_item(&self, id: MediaItemId) -> Option<MediaItem> {
+    fn get_item(&self, id: MediaRef) -> Option<MediaItem> {
         self.base.and_then(|b| b.get_item(id))
     }
 
@@ -501,11 +510,7 @@ impl MediaBackend for CompositeMetadataBackend<'_> {
         }
     }
 
-    fn save_to_disk(
-        &self,
-        id: MediaItemId,
-        destination: &std::path::Path,
-    ) -> anyhow::Result<PathBuf> {
+    fn save_to_disk(&self, id: MediaRef, destination: &std::path::Path) -> anyhow::Result<PathBuf> {
         if let Some(base) = self.base {
             base.save_to_disk(id, destination)
         } else {
@@ -513,7 +518,7 @@ impl MediaBackend for CompositeMetadataBackend<'_> {
         }
     }
 
-    fn copy_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn copy_item(&self, id: MediaRef) -> anyhow::Result<()> {
         if let Some(base) = self.base {
             base.copy_item(id)
         } else {
@@ -521,7 +526,7 @@ impl MediaBackend for CompositeMetadataBackend<'_> {
         }
     }
 
-    fn forward_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn forward_item(&self, id: MediaRef) -> anyhow::Result<()> {
         if let Some(base) = self.base {
             base.forward_item(id)
         } else {
@@ -529,7 +534,7 @@ impl MediaBackend for CompositeMetadataBackend<'_> {
         }
     }
 
-    fn delete_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn delete_item(&self, id: MediaRef) -> anyhow::Result<()> {
         if let Some(base) = self.base {
             base.delete_item(id)
         } else {
@@ -543,7 +548,7 @@ impl MediaBackend for CompositeMetadataBackend<'_> {
         }
     }
 
-    fn open_in_external_app(&self, id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app(&self, id: MediaRef) -> anyhow::Result<PathBuf> {
         if let Some(base) = self.base {
             base.open_in_external_app(id)
         } else {
@@ -553,7 +558,7 @@ impl MediaBackend for CompositeMetadataBackend<'_> {
 
     // The trait default would call `open_in_external_app` again, re-running the launch
     // warning check the user just confirmed, so the confirmed launch must reach the base.
-    fn open_in_external_app_confirmed(&self, id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app_confirmed(&self, id: MediaRef) -> anyhow::Result<PathBuf> {
         if let Some(base) = self.base {
             base.open_in_external_app_confirmed(id)
         } else {
@@ -561,7 +566,7 @@ impl MediaBackend for CompositeMetadataBackend<'_> {
         }
     }
 
-    fn forward_item_to(&self, id: MediaItemId, to_peer: i64) -> anyhow::Result<()> {
+    fn forward_item_to(&self, id: MediaRef, to_peer: i64) -> anyhow::Result<()> {
         if let Some(base) = self.base {
             base.forward_item_to(id, to_peer)
         } else {
@@ -589,7 +594,7 @@ impl MediaBackend for SharedAudioBackend {
         Vec::new()
     }
 
-    fn get_item(&self, _id: MediaItemId) -> Option<MediaItem> {
+    fn get_item(&self, _item: MediaRef) -> Option<MediaItem> {
         None
     }
 
@@ -606,27 +611,27 @@ impl MediaBackend for SharedAudioBackend {
 
     fn save_to_disk(
         &self,
-        _id: MediaItemId,
+        _item: MediaRef,
         destination: &std::path::Path,
     ) -> anyhow::Result<PathBuf> {
         Ok(destination.to_path_buf())
     }
 
-    fn copy_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+    fn copy_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
 
-    fn forward_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+    fn forward_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
 
-    fn delete_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+    fn delete_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
 
     fn show_in_chat(&self, _peer_id: i64, _msg_id: i32) {}
 
-    fn open_in_external_app(&self, _id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app(&self, _item: MediaRef) -> anyhow::Result<PathBuf> {
         Ok(PathBuf::new())
     }
 
@@ -853,6 +858,28 @@ impl HistoryMediaRuntime {
         self.attach_shared_media_backend(base, enable_hardware_audio);
         self.unmuted_round_msg = None;
         self.audio_player_bar.play_item(audio_id, None)
+    }
+
+    /// Stops the view-once voice or round video message `msg_id` and drops everything kept to
+    /// play it ([`crate::history::view_once`]).
+    pub fn forget_view_once(&mut self, msg_id: MsgId) {
+        if let Some(audio_id) = self.registered_audio.remove(&msg_id) {
+            if self.audio_player_bar.player().current(AudioType::Voice) == audio_id {
+                self.audio_player_bar.stop_and_close();
+            }
+            self.audio_backend.forget_track(audio_id);
+        }
+        if self.unmuted_round_msg == Some(msg_id) {
+            self.unmuted_round_msg = None;
+            self.round_sound_seen_active = false;
+        }
+        self.drop_voice_stream(msg_id);
+        self.inline.remove(media_item_id_for_msg(msg_id));
+        self.descriptors.remove(&msg_id);
+        self.round_thumbs.remove(&msg_id);
+        self.round_seeks.remove(&msg_id);
+        self.round_seek_positions.remove(&msg_id);
+        self.bump_media_revision(msg_id);
     }
 
     /// Clears the unmuted round-video marker (e.g. when the shared audio bar is closed).
@@ -1299,6 +1326,11 @@ impl HistoryMediaRuntime {
             let Some(ref media) = msg.media else {
                 continue;
             };
+            if msg.extra.ttl_seconds.is_some_and(|ttl| ttl > 0) {
+                // View-once messages play only in their own layer (`Instance::moveInPlaylist`
+                // skips `media->ttlSeconds()`).
+                continue;
+            }
             match media {
                 HistoryMedia::Voice(v) => {
                     let audio_id = self.ensure_voice_registered(
@@ -2561,7 +2593,7 @@ mod tests_sec2a {
     }
 
     impl MediaBackend for RecordingBase {
-        fn get_item(&self, _id: MediaItemId) -> Option<MediaItem> {
+        fn get_item(&self, _item: MediaRef) -> Option<MediaItem> {
             None
         }
         fn siblings_in_chat(&self, _peer_id: i64, _item_id: MediaItemId) -> Vec<MediaItem> {
@@ -2578,26 +2610,26 @@ mod tests_sec2a {
         }
         fn save_to_disk(
             &self,
-            _id: MediaItemId,
+            _item: MediaRef,
             _destination: &std::path::Path,
         ) -> anyhow::Result<PathBuf> {
             anyhow::bail!("unused")
         }
-        fn copy_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+        fn copy_item(&self, _item: MediaRef) -> anyhow::Result<()> {
             Ok(())
         }
-        fn forward_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+        fn forward_item(&self, _item: MediaRef) -> anyhow::Result<()> {
             Ok(())
         }
-        fn delete_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+        fn delete_item(&self, _item: MediaRef) -> anyhow::Result<()> {
             Ok(())
         }
         fn show_in_chat(&self, _peer_id: i64, _msg_id: i32) {}
-        fn open_in_external_app(&self, _id: MediaItemId) -> anyhow::Result<PathBuf> {
+        fn open_in_external_app(&self, _item: MediaRef) -> anyhow::Result<PathBuf> {
             self.calls.lock().expect("calls").push("open");
             Ok(PathBuf::from("warned"))
         }
-        fn open_in_external_app_confirmed(&self, _id: MediaItemId) -> anyhow::Result<PathBuf> {
+        fn open_in_external_app_confirmed(&self, _item: MediaRef) -> anyhow::Result<PathBuf> {
             self.calls.lock().expect("calls").push("confirmed");
             Ok(PathBuf::from("launched"))
         }
@@ -2620,7 +2652,7 @@ mod tests_sec2a {
             overlay: &overlay,
             base: Some(&base),
         };
-        let id = MediaItemId::default();
+        let id = MediaRef::new(0, 0, MediaItemId::default());
         let launched = composite
             .open_in_external_app_confirmed(id)
             .expect("launch");

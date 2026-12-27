@@ -379,8 +379,8 @@ pub enum BoxEvent {
     /// User confirmed forwarding a fullscreen media viewer item to `targets` via
     /// [`tg_app_core::media::backend::MediaBackend::forward_item_to`].
     ForwardMediaItem {
-        /// Media viewer item ID.
-        item_id: tg_app_core::media::backend::MediaItemId,
+        /// Media viewer item.
+        item: tg_app_core::media::backend::MediaRef,
         /// Selected destination peers.
         targets: Vec<PeerId>,
         /// Optional accompanying comment.
@@ -530,8 +530,8 @@ pub enum BoxEvent {
     },
     /// User confirmed launching a risky external file in [`BoxKind::LaunchFileConfirm`].
     LaunchExternalFileConfirmed {
-        /// Target media item ID.
-        item_id: tg_app_core::media::backend::MediaItemId,
+        /// Target media item.
+        item: tg_app_core::media::backend::MediaRef,
         /// Optional extension to add to `no_warning_extensions` when the user checked "Remember".
         remember_extension: Option<String>,
         /// `true` if the user opted out of future IP-reveal warnings.
@@ -1334,13 +1334,13 @@ impl BoxHost {
                         )));
                     }
                 } else if action_id == "send" {
-                    if let Some(item_id) = s.media_item_id {
+                    if let Some(item) = s.media_item() {
                         if s.selected.is_empty() {
                             s.error = Some(strings::SHARE_SELECT_ONE_ERROR.to_owned());
                         } else {
                             s.error = None;
                             events.push(BoxEvent::ForwardMediaItem {
-                                item_id,
+                                item,
                                 targets: s.selected.clone(),
                                 comment: s.comment.clone(),
                             });
@@ -1875,7 +1875,7 @@ impl BoxHost {
             },
             BoxKind::LaunchFileConfirm(s) if action_id == "launch" => {
                 events.push(BoxEvent::LaunchExternalFileConfirmed {
-                    item_id: s.item_id,
+                    item: s.item,
                     remember_extension: s.remembered_extension().map(ToOwned::to_owned),
                     disable_ip_reveal_warning: s.should_disable_ip_reveal_warning(),
                 });

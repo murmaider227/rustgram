@@ -224,6 +224,19 @@ pub fn toggle_saved_ringtone(
     Ok(res)
 }
 
+/// A view-once or timed message is not kept anywhere else.
+fn refuse_timed_media(
+    live: &LiveSession,
+    peer_id: PeerId,
+    msg_id: MsgId,
+    saved: bool,
+) -> Result<(), String> {
+    if saved && live.has_timed_media(peer_id, &[msg_id]) {
+        return Err("Media with a self-destruct timer can't be saved.".to_owned());
+    }
+    Ok(())
+}
+
 /// Resolves the GIF document on `(peer_id, msg_id)` and toggles its saved status with
 /// automatic `FILE_REFERENCE_*` refresh & retry.
 pub fn toggle_saved_gif_from_message(
@@ -232,6 +245,7 @@ pub fn toggle_saved_gif_from_message(
     msg_id: MsgId,
     saved: bool,
 ) -> Result<bool, String> {
+    refuse_timed_media(live, peer_id, msg_id, saved)?;
     let doc = document_from_session_message(live, peer_id, msg_id)
         .ok_or_else(|| "GIF document not found in message.".to_owned())?;
     toggle_saved_gif(live, &doc, saved)
@@ -271,6 +285,7 @@ pub fn toggle_saved_ringtone_from_message(
     msg_id: MsgId,
     saved: bool,
 ) -> Result<bool, String> {
+    refuse_timed_media(live, peer_id, msg_id, saved)?;
     let doc = document_from_session_message(live, peer_id, msg_id)
         .ok_or_else(|| "Audio document not found in message.".to_owned())?;
     let _ = toggle_saved_ringtone(live, &doc, saved)?;

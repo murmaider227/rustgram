@@ -257,8 +257,64 @@ fn rich_editor_limit_error_toast_markdown_import_and_preview() {
 }
 
 #[test]
-fn closing_a_changed_article_asks_first() {
-    let mut harness = build_widget_harness(EditorTestState::new(), EDITOR_SIZE, |ui, st| {
+fn send_and_save_use_the_text_typed_in_the_markdown_tab() {
+    let sent = RichPage {
+        blocks: vec![RichBlock::paragraph("the sent Article")],
+        ..RichPage::default()
+    };
+    for (editor, button) in [
+        (
+            RichEditorWindow::new_compose(session_peers::GROUP_CORE),
+            "Send Rich Message",
+        ),
+        (
+            RichEditorWindow::new_edit(session_peers::GROUP_CORE, MsgId(1), sent),
+            "Save Changes",
+        ),
+    ] {
+        let mut state = EditorTestState::new();
+        state.editor = editor;
+        let mut harness = build_editor_harness(state);
+        harness.step();
+        harness.get_by_label("Markdown").click();
+        harness.step();
+        harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .focus();
+        harness.step();
+        type_text(&mut harness, "typed as Markdown ");
+        harness.step();
+        harness.get_by_label(button).click();
+        harness.step();
+        let Some(RichEditorAction::Submit { input, page, .. }) = &harness.state().last_action
+        else {
+            panic!("{button}: nothing was submitted");
+        };
+        assert!(
+            format!("{page:?}").contains("typed as Markdown"),
+            "{button}: {page:?}"
+        );
+        assert!(
+            format!("{input:?}").contains("typed as Markdown"),
+            "{button}: {input:?}"
+        );
+        // The editor keeps the text in case the server refuses.
+        assert!(format!("{:?}", harness.state().editor.page()).contains("typed as Markdown"));
+    }
+}
+
+#[test]
+fn closing_a_changed_edit_of_an_article_asks_first() {
+    let mut state = EditorTestState::new();
+    state.editor = RichEditorWindow::new_edit(
+        session_peers::GROUP_CORE,
+        MsgId(1),
+        RichPage {
+            blocks: vec![RichBlock::paragraph("the sent Article")],
+            ..RichPage::default()
+        },
+    );
+    let mut harness = build_widget_harness(state, EDITOR_SIZE, |ui, st| {
         if let Some(act) = st.editor.show_window(ui.ctx(), false) {
             st.last_action = Some(act);
         }
@@ -299,6 +355,9 @@ fn closing_a_changed_article_asks_first() {
 
     let mut untouched = RichEditorWindow::new_compose(session_peers::GROUP_CORE);
     assert!(untouched.request_close(), "nothing to lose, nothing to ask");
+    let mut new = RichEditorWindow::new_compose(session_peers::GROUP_CORE);
+    let _ = new.state_mut().insert_text("two hours of work");
+    assert!(new.request_close(), "it stays as the draft of the chat");
 }
 
 #[test]

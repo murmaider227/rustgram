@@ -256,7 +256,8 @@ pub fn round_remaining_secs(duration_secs: u32, progress: f32) -> u32 {
 }
 
 /// Paints a round video message into `rect` (a bare circle of `rect`'s smaller side at its
-/// top-left, `Gif::draw` with `isRound`) and handles click / seek input.
+/// top-left, `Gif::draw` with `isRound`) and handles click / seek input. Returns the state of
+/// its video frame, `None` while there is no video to decode.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_round_video_inline(
     ui: &mut Ui,
@@ -267,7 +268,7 @@ pub fn paint_round_video_inline(
     rect: Rect,
     colors: &HistoryColors,
     runtime: &mut HistoryMediaRuntime,
-) {
+) -> Option<InlineFrameState> {
     let ctx = ui.ctx().clone();
     let now_secs = ctx.input(|i| i.time);
     let now_ms = (now_secs * 1000.0).max(0.0) as i64;
@@ -523,4 +524,5 @@ pub fn paint_round_video_inline(
             runtime.click_round_video(peer_id, msg_id, sender_name, rv.duration_secs, now_ms);
         }
     }
+    clip
 }

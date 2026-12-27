@@ -26,6 +26,7 @@ use tg_tl::{
 };
 use tokio::sync::broadcast;
 
+use super::tests_background_sends::wait_submit;
 use crate::session::LiveSession;
 use tg_app_core::core_types::dto::moderate_messages::ModerateMessagesRequest;
 use tg_app_core::history::backend::{HistoryBackend, HistoryLiveUpdate, SendMessageExtended};
@@ -414,8 +415,8 @@ fn returned_updates_applied_once_advances_pts_and_covers_all_cases() {
     );
     let forwarded = HistoryBackend::forward_messages(&mut live, user_peer, &[MsgId(10)], user_peer)
         .expect("forward_messages");
-    assert_eq!(forwarded.len(), 1);
-    assert_eq!(forwarded[0].id, MsgId(201));
+    assert!(forwarded.is_empty(), "the original is not loaded");
+    assert_eq!(wait_submit(&mut live).sent, [MsgId(201)]);
     assert_eq!(live.updates_common_pts(), 101);
     let evs = drain_changes(&mut changes);
     let new_added_count = evs
@@ -658,7 +659,10 @@ fn returned_updates_applied_once_advances_pts_and_covers_all_cases() {
     );
     HistoryBackend::delete_messages(&mut live, user_peer, &[MsgId(201)], true)
         .expect("delete_messages user");
-    assert_eq!(live.updates_common_pts(), 106);
+    // The answer comes in the background.
+    assert!(super::tests_reply_targets::wait_until(|| live
+        .updates_common_pts()
+        == 106));
     live.read_session(|s| {
         assert!(
             s.message(DataFullMsgId::new(data_user_peer, DataMsgId(201)))
@@ -807,7 +811,9 @@ fn returned_updates_applied_once_advances_pts_and_covers_all_cases() {
     );
     HistoryBackend::delete_messages(&mut live, ch_peer, &[MsgId(401)], true)
         .expect("delete channel msg");
-    assert_eq!(live.updates_channel_pts(ch_id), Some(54));
+    assert!(super::tests_reply_targets::wait_until(|| {
+        live.updates_channel_pts(ch_id) == Some(54)
+    }));
     assert!(live.read_session(|s| {
         s.message(DataFullMsgId::new(data_ch_peer, DataMsgId(401)))
             .is_none()
@@ -1102,7 +1108,10 @@ fn moderate_messages_uses_kicked_restrictions_for_peer_per_peer_and_deletes_via_
     assert_eq!(res.banned_peers, 2);
 
     // Selected messages removed locally from Session AND channel pts advanced 82 -> 84.
-    assert_eq!(live.updates_channel_pts(group_ch_id), Some(84));
+    // The deletion goes out in the background, the messages are gone at once.
+    assert!(super::tests_reply_targets::wait_until(|| {
+        live.updates_channel_pts(group_ch_id) == Some(84)
+    }));
     assert!(live.read_session(|s| {
         s.message(DataFullMsgId::new(data_group_peer, DataMsgId(41)))
             .is_none()

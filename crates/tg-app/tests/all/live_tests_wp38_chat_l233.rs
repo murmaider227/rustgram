@@ -137,7 +137,7 @@ impl RpcClient for FakeRpcClient {
 
         // Background work (chat-list preloads, peer refreshes) may send requests this test did not
         // queue, in any order. They get no answer and leave the queue alone; only the queued request
-        // type takes the queued answer (same rule as `common::is_background_list_request`, TGB-2941).
+        // type takes the queued answer (TGB-2941).
         let next = {
             let mut responses = self.responses.lock().expect("lock responses");
             match responses.front() {
@@ -540,6 +540,7 @@ fn wp38_compose_stash_save_exchange_hint_and_ui() {
             size_bytes: 12_345,
             mime_type: "application/pdf".to_owned(),
         }],
+        files_ttl_seconds: None,
     };
     assert!(rich_stash.has_files());
     assert!(rich_stash.has_text());

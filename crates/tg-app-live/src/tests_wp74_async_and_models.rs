@@ -89,6 +89,7 @@ struct GatedFakeRpcClient {
     upload_gate: Arc<Mutex<Option<Arc<Notify>>>>,
     /// Optional signal notified as soon as `upload.getFile` starts executing on a background task.
     upload_started: Arc<Mutex<Option<Arc<Notify>>>>,
+    emoji_groups_gate: Arc<Mutex<Option<Arc<Notify>>>>,
     updates_tx: broadcast::Sender<tl_enums::Updates>,
 }
 
@@ -101,6 +102,7 @@ impl GatedFakeRpcClient {
             responses: Arc::new(Mutex::new(VecDeque::new())),
             upload_gate: Arc::new(Mutex::new(None)),
             upload_started: Arc::new(Mutex::new(None)),
+            emoji_groups_gate: Arc::new(Mutex::new(None)),
             updates_tx,
         }
     }
@@ -108,6 +110,10 @@ impl GatedFakeRpcClient {
     fn set_upload_gate(&self, gate: Option<Arc<Notify>>, started: Option<Arc<Notify>>) {
         *self.upload_gate.lock().expect("lock gate") = gate;
         *self.upload_started.lock().expect("lock started") = started;
+    }
+
+    fn set_emoji_groups_gate(&self, gate: Option<Arc<Notify>>) {
+        *self.emoji_groups_gate.lock().expect("lock gate") = gate;
     }
 
     fn enqueue_ok<T: Serializable>(&self, expected_ctor: u32, resp: &T) {
@@ -158,6 +164,12 @@ impl RpcClient for GatedFakeRpcClient {
                 sig.notify_waiters();
             }
             let gate = self.upload_gate.lock().expect("lock gate").clone();
+            if let Some(g) = gate {
+                g.notified().await;
+            }
+        }
+        if ctor == tl_fns::messages::GetEmojiGroups::CONSTRUCTOR_ID {
+            let gate = self.emoji_groups_gate.lock().expect("lock gate").clone();
             if let Some(g) = gate {
                 g.notified().await;
             }
@@ -298,7 +310,7 @@ fn sticker_media_cache_miss_returns_none_without_blocking_dedups_and_notifies_ui
     fake.clear_recorded();
 
     // Gate upload.getFile behind an async Notify: if sticker_media blocked on the calling thread,
-    // this test would hang forever because nobody can call `gate.notify_waiters()` until after
+    // this test would hang forever because nobody can call `gate.notify_one()` until after
     // `live.sticker_media(...)` returns!
     let gate = Arc::new(Notify::new());
     let started = Arc::new(Notify::new());
@@ -345,7 +357,8 @@ fn sticker_media_cache_miss_returns_none_without_blocking_dedups_and_notifies_ui
         "in_flight deduplication must spawn exactly one upload.getFile RPC"
     );
 
-    gate.notify_waiters();
+    // `notify_one` also reaches a request that is recorded but does not wait at the gate yet.
+    gate.notify_one();
 
     // Poll until background task populates cache and wakes UI via notify_ui().
     let media = loop {
@@ -410,12 +423,17 @@ fn emoji_groups_fetches_server_mood_groups_and_caches_hash() {
         &server_groups,
     );
 
-    // The first call starts the background refresh and returns the (empty) cache at once.
+    // The first call starts the background refresh and returns the (empty) cache at once: the
+    // server answers only after it returned.
+    let gate = Arc::new(Notify::new());
+    fake.set_emoji_groups_gate(Some(Arc::clone(&gate)));
     assert!(
         live.emoji_groups()
             .expect("initial emoji_groups")
             .is_empty()
     );
+    fake.set_emoji_groups_gate(None);
+    gate.notify_one();
     assert!(live.wait_panel_background_idle(std::time::Duration::from_secs(10)));
     let groups = live.emoji_groups().expect("loaded emoji_groups");
     assert_eq!(

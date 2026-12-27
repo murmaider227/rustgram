@@ -19,29 +19,31 @@ use std::sync::{Arc, Mutex};
 
 use tg_api::convert::entities_from_tl_for_text;
 use tg_api::messaging::{MessageSender, PreparedTextChunk};
-use tg_api::{PendingMessageState, SendMessageOutcome, SendOptions};
+use tg_api::{PendingMessageState, SendMessageErrorKind, SendMessageOutcome, SendOptions};
 use tg_data::{
     EffectId, FullMsgId as DataFullMsgId, Message, MessageFlags, MsgId as DataMsgId,
     PeerId as DataPeerId, ReplyInfo, Session,
 };
+use tg_session::SessionError;
 use tg_tl::enums as tl_enums;
 use tokio::sync::oneshot;
 
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::backend::{HistoryLiveUpdate, HistoryMedia, HistoryMessage};
-use tg_app_core::history::sections_model::{ReplyQuote, ThreadKey};
+use tg_app_core::history::sections_model::ThreadKey;
 
+use crate::article_saves::Article;
 use crate::convert::{
-    data_text_to_ui_text, from_data_msg, from_data_peer, message_to_history_message, now_unix_i32,
-    to_data_msg,
+    from_data_msg, from_data_peer, message_to_history_message, now_unix_i32, to_data_msg,
 };
+use crate::exit_drafts::draft_of;
 
 /// First client index of the local ids the UI allocates. The runtime's own sender counts from
 /// 0; both stay below `MsgId::LOCAL_COUNT`, so every local id has a UI id.
 pub const UI_FIRST_LOCAL_INDEX: i32 = 1 << 29;
 
 /// A finished background send, waiting for the next history drain.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SendResolution {
     /// Chat the message was sent to.
     pub peer: DataPeerId,
@@ -55,9 +57,14 @@ pub(crate) struct SendResolution {
     pub effect_id: Option<u64>,
     /// Message to show for each sent chunk when the session does not hold the server message
     /// (media sends only; empty for text).
-    pub fallback: Vec<HistoryMessage>,
+    pub fallback: Vec<Option<HistoryMessage>>,
     /// The user cancelled the send: the local message goes without an error.
     pub cancelled: bool,
+    /// An Article: the view that sent it shows the error and gives it back in the editor.
+    pub article: bool,
+    /// The view hears how it ended from [`crate::background_edits::Submits`]; a refused message
+    /// stays in the chat and holds no text to give back.
+    pub reported: bool,
 }
 
 /// What the caller asks for besides the text.
@@ -69,6 +76,10 @@ pub(crate) struct QueuedSendExtras {
     pub reply_quote: Option<(String, i32)>,
     /// Effect id for the local message and the resolution.
     pub effect_id: Option<u64>,
+    /// Peer the message is sent as, when that is not the user.
+    pub send_as: Option<DataPeerId>,
+    /// The message is an Article.
+    pub article: bool,
 }
 
 /// Shared state of the optimistic sends of one session (cloned with the `LiveSession`).
@@ -81,6 +92,10 @@ pub(crate) struct OptimisticSends {
     local_media: Arc<Mutex<HashMap<DataFullMsgId, HistoryMedia>>>,
     /// Media sends whose upload or `messages.sendMedia` is still running.
     media_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    /// The Articles being sent or refused, to make drafts of them.
+    articles: Arc<Mutex<HashMap<DataFullMsgId, Article>>>,
+    /// Sends without an answer, except files.
+    texts_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Ends when the last media send queued so far has finished: the next one starts after
     /// it (TGB-3168).
     media_queue_tail: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
@@ -95,9 +110,66 @@ impl Default for OptimisticSends {
             resolved: Arc::new(Mutex::new(Vec::new())),
             local_media: Arc::new(Mutex::new(HashMap::new())),
             media_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            articles: Arc::new(Mutex::new(HashMap::new())),
+            texts_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             media_queue_tail: Arc::new(Mutex::new(None)),
         }
     }
+}
+
+/// Counts one send until it is dropped.
+pub(crate) struct TextInFlight(Arc<std::sync::atomic::AtomicUsize>);
+
+impl TextInFlight {
+    fn new(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for TextInFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// The text of a failed send with the server's error name in it, which the views and the slow
+/// mode look for ([`tg_api::RpcError::find_in_text`]).
+pub(crate) fn send_error_text(error: &SessionError) -> String {
+    let (SessionError::SendMessage(kind) | SessionError::SendMessagePartly { kind, .. }) = error
+    else {
+        return error.to_string();
+    };
+    let (code, name) = match kind {
+        SendMessageErrorKind::MessageEmpty => (400, "MESSAGE_EMPTY".to_owned()),
+        SendMessageErrorKind::PeerFlood => (400, "PEER_FLOOD".to_owned()),
+        SendMessageErrorKind::UserBannedInChannel => (400, "USER_BANNED_IN_CHANNEL".to_owned()),
+        SendMessageErrorKind::SlowmodeWait { seconds } => (420, format!("SLOWMODE_WAIT_{seconds}")),
+        SendMessageErrorKind::ScheduleStatusPrivate => (400, "SCHEDULE_STATUS_PRIVATE".to_owned()),
+        SendMessageErrorKind::ChatForwardsRestricted => {
+            (400, "CHAT_FORWARDS_RESTRICTED".to_owned())
+        }
+        SendMessageErrorKind::PremiumAccountRequired => {
+            (403, "PREMIUM_ACCOUNT_REQUIRED".to_owned())
+        }
+        SendMessageErrorKind::ScheduleTooMuch => (400, "SCHEDULE_TOO_MUCH".to_owned()),
+        SendMessageErrorKind::PaymentRequired { stars } => {
+            (403, format!("ALLOW_PAYMENT_REQUIRED_{stars}"))
+        }
+        SendMessageErrorKind::TopicClosed => (400, "TOPIC_CLOSED".to_owned()),
+        SendMessageErrorKind::FloodWait { seconds } => (420, format!("FLOOD_WAIT_{seconds}")),
+        SendMessageErrorKind::Other(name) => {
+            let is_name = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if !is_name {
+                return name.clone();
+            }
+            (400, name.clone())
+        }
+    };
+    format!("RPC error {code}: {name}")
 }
 
 impl OptimisticSends {
@@ -112,6 +184,14 @@ impl OptimisticSends {
             .lock()
             .map(|mut s| s.prepare_text_chunks(peer, text, entities))
             .unwrap_or_default()
+    }
+
+    /// The one part an Article, or a message with media, is sent in.
+    pub(crate) fn prepare_textless(&self, peer: DataPeerId) -> PreparedTextChunk {
+        self.sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prepare_textless_chunk(peer)
     }
 
     /// A fresh local message id from the UI's range.
@@ -167,8 +247,39 @@ impl OptimisticSends {
             .insert(local, media);
     }
 
+    fn articles(&self) -> std::sync::MutexGuard<'_, HashMap<DataFullMsgId, Article>> {
+        self.articles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Remembers the Article `local` is sending.
+    pub(crate) fn set_article(&self, local: DataFullMsgId, article: Article) {
+        self.articles().insert(local, article);
+    }
+
+    pub(crate) fn is_article(&self, local: DataFullMsgId) -> bool {
+        self.articles().contains_key(&local)
+    }
+
+    /// Forgets the Article of `local` (it was sent, or its local message is gone).
+    pub(crate) fn take_article(&self, local: DataFullMsgId) -> Option<Article> {
+        self.articles().remove(&local)
+    }
+
+    /// Counts a send without typed text among those the exit waits for, until it is dropped.
+    pub(crate) fn begin_text_send(&self) -> TextInFlight {
+        TextInFlight::new(&self.texts_in_flight)
+    }
+
+    /// Sends into the chats themselves still without an answer, except files.
+    pub(crate) fn texts_in_flight(&self) -> usize {
+        self.texts_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Whether `local` is a media message (its caption is not a text to give back).
-    fn is_local_media(&self, local: DataFullMsgId) -> bool {
+    pub(crate) fn is_local_media(&self, local: DataFullMsgId) -> bool {
         self.local_media
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -206,6 +317,17 @@ impl OptimisticSends {
         }
     }
 
+    /// The refused sends no view has taken yet.
+    pub(crate) fn failed(&self) -> Vec<SendResolution> {
+        self.resolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|r| r.outcome.is_err() && !r.article && !r.reported)
+            .cloned()
+            .collect()
+    }
+
     /// Takes every resolution recorded so far.
     pub(crate) fn take_resolved(&self) -> Vec<SendResolution> {
         self.resolved
@@ -229,13 +351,19 @@ impl OptimisticSends {
         let random_ids: Vec<i64> = chunks.iter().map(|c| c.random_id).collect();
         let runtime = &live.runtime;
         let bridge = live.bridge.state();
-        let reply = runtime.queue_prepared_send(peer, chunks, reply_to, options);
+        let turns = &live.submits.turns;
+        let (mut turn, reply) =
+            turns.enter(|| runtime.queue_prepared_send(peer, chunks, reply_to, options));
         let session = Arc::clone(runtime.session());
         let resolved = Arc::clone(&self.resolved);
         let bridge = Arc::clone(bridge);
         let effect_id = extras.effect_id;
+        let article = extras.article;
+        let in_flight = TextInFlight::new(&self.texts_in_flight);
         runtime.tokio_handle().spawn(async move {
-            let outcome = reply.await.map_err(|e| e.to_string());
+            let _in_flight = in_flight;
+            let outcome = reply.await.map_err(|e| send_error_text(&e));
+            turn.come().await;
             let sent_ids = match &outcome {
                 Ok(outcome) => sent_ids(outcome, &local_ids),
                 Err(_) => vec![None; local_ids.len()],
@@ -280,8 +408,11 @@ impl OptimisticSends {
                     effect_id,
                     fallback: Vec::new(),
                     cancelled: false,
+                    article,
+                    reported: false,
                 });
             }
+            drop(turn);
             bridge.mark_views_changed();
             bridge.notify_ui();
         });
@@ -296,6 +427,8 @@ impl crate::LiveSession {
         let thread = ThreadKey::Main(from_data_peer(resolution.peer));
         if resolution.outcome.is_ok()
             || resolution.cancelled
+            || resolution.article
+            || resolution.reported
             || self.load_rich_draft_live(thread).is_some()
         {
             return;
@@ -313,20 +446,13 @@ impl crate::LiveSession {
                 {
                     continue;
                 }
-                let Some(text) = message.text() else {
+                let Some(part) = draft_of(message) else {
                     continue;
                 };
-                draft.text.append(data_text_to_ui_text(text));
-                if let Some(reply) = &message.reply_to {
-                    draft.reply_to = reply.reply_to_msg_id.map(from_data_msg);
-                    draft.reply_quote = reply.quote_text.as_ref().map(|quote| {
-                        let quote = data_text_to_ui_text(quote);
-                        ReplyQuote {
-                            text: quote.text,
-                            entities: quote.entities,
-                            offset_utf16: reply.quote_offset.unwrap_or(0),
-                        }
-                    });
+                draft.text.append(part.text);
+                if message.reply_to.is_some() {
+                    draft.reply_to = part.reply_to;
+                    draft.reply_quote = part.reply_quote;
                 }
                 taken.push(local);
             }
@@ -373,7 +499,10 @@ impl Drop for MediaSendGuard {
 
 /// Server id of each chunk: the id `updateMessageID` resolved, else the new message in that
 /// chunk's own reply.
-fn sent_ids(outcome: &SendMessageOutcome, local_ids: &[DataMsgId]) -> Vec<Option<DataMsgId>> {
+pub(crate) fn sent_ids(
+    outcome: &SendMessageOutcome,
+    local_ids: &[DataMsgId],
+) -> Vec<Option<DataMsgId>> {
     local_ids
         .iter()
         .enumerate()
@@ -396,6 +525,48 @@ fn sent_ids(outcome: &SendMessageOutcome, local_ids: &[DataMsgId]) -> Vec<Option
         .collect()
 }
 
+/// The local message of `chunk` while it is being sent.
+pub(crate) fn local_message(
+    session: &Session,
+    peer: DataPeerId,
+    chunk: &PreparedTextChunk,
+    options: &SendOptions,
+    extras: &QueuedSendExtras,
+) -> Message {
+    let mut local = Message::new_text(
+        peer,
+        chunk.local_id.msg,
+        Some(extras.send_as.unwrap_or_else(|| session.self_peer_id())),
+        now_unix_i32(),
+        tg_data::TextWithEntities::new(
+            chunk.text.clone(),
+            entities_from_tl_for_text(&chunk.text, &chunk.entities, session.self_user_id()),
+        ),
+    );
+    local
+        .flags
+        .insert(MessageFlags::OUTGOING | MessageFlags::BEING_SENT);
+    local.flags.set(MessageFlags::SILENT, options.silent);
+    local
+        .flags
+        .set(MessageFlags::NO_FORWARDS, options.noforwards);
+    local
+        .flags
+        .set(MessageFlags::INVERT_MEDIA, options.invert_media);
+    local.effect_id = extras.effect_id.map(EffectId);
+    local.reply_to = extras.reply_to_msg_id.map(|id| ReplyInfo {
+        reply_to_msg_id: Some(id),
+        quote: extras.reply_quote.is_some(),
+        quote_text: extras
+            .reply_quote
+            .as_ref()
+            .map(|(text, _)| tg_data::TextWithEntities::new(text.clone(), Vec::new())),
+        quote_offset: extras.reply_quote.as_ref().map(|(_, offset)| *offset),
+        ..ReplyInfo::default()
+    });
+    local
+}
+
 /// Stores the local message of each chunk and registers its random id (`ApiWrap::sendMessage`
 /// creates the local item before `messages.sendMessage`), then returns the first chunk as the
 /// view shows it.
@@ -406,41 +577,8 @@ pub(crate) fn store_local_messages(
     options: &SendOptions,
     extras: &QueuedSendExtras,
 ) -> Option<HistoryMessage> {
-    let self_user_id = session.self_user_id();
-    let self_peer_id = session.self_peer_id();
-    let now = now_unix_i32();
     for chunk in chunks {
-        let mut local = Message::new_text(
-            peer,
-            chunk.local_id.msg,
-            Some(self_peer_id),
-            now,
-            tg_data::TextWithEntities::new(
-                chunk.text.clone(),
-                entities_from_tl_for_text(&chunk.text, &chunk.entities, self_user_id),
-            ),
-        );
-        local
-            .flags
-            .insert(MessageFlags::OUTGOING | MessageFlags::BEING_SENT);
-        local.flags.set(MessageFlags::SILENT, options.silent);
-        local
-            .flags
-            .set(MessageFlags::NO_FORWARDS, options.noforwards);
-        local
-            .flags
-            .set(MessageFlags::INVERT_MEDIA, options.invert_media);
-        local.effect_id = extras.effect_id.map(EffectId);
-        local.reply_to = extras.reply_to_msg_id.map(|id| ReplyInfo {
-            reply_to_msg_id: Some(id),
-            quote: extras.reply_quote.is_some(),
-            quote_text: extras
-                .reply_quote
-                .as_ref()
-                .map(|(text, _)| tg_data::TextWithEntities::new(text.clone(), Vec::new())),
-            quote_offset: extras.reply_quote.as_ref().map(|(_, offset)| *offset),
-            ..ReplyInfo::default()
-        });
+        let local = local_message(session, peer, chunk, options, extras);
         session.register_random_id(chunk.random_id, chunk.local_id);
         session.insert_message(local);
     }
@@ -485,7 +623,7 @@ pub(crate) fn resolution_updates(
                 let Some(mut message) = session
                     .message(DataFullMsgId::new(peer, server_id))
                     .map(|m| message_to_history_message(session, m))
-                    .or_else(|| resolution.fallback.get(i).cloned())
+                    .or_else(|| resolution.fallback.get(i).cloned().flatten())
                 else {
                     continue;
                 };
@@ -511,13 +649,15 @@ pub(crate) fn resolution_updates(
             ));
         }
         Err(error) => {
-            let mut error = Some(error.clone());
+            let mut error = (!resolution.article && !resolution.reported).then(|| error.clone());
             let mut gone = Vec::new();
             for &local in &resolution.local_ids {
                 let failed = session
                     .message(DataFullMsgId::new(peer, local))
                     .is_some_and(|m| m.flags.contains(MessageFlags::SENDING_FAILED));
-                if failed {
+                if failed && resolution.reported {
+                    out.push(HistoryLiveUpdate::LocalMessageNotSent(from_data_msg(local)));
+                } else if failed {
                     out.push(HistoryLiveUpdate::LocalMessageFailed {
                         local_id: from_data_msg(local),
                         error: error.take(),

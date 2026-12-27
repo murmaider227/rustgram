@@ -46,6 +46,7 @@ pub fn take_stash_from_box(
     // Match `SendFilesBox::stash()` (`send_files_box.cpp:2972-2992`): reset spoiler flag and
     // move files + caption out of the box.
     box_state.spoiler = false;
+    let files_ttl_seconds = std::mem::take(&mut box_state.ttl_preset).to_ttl_seconds();
     let caption = std::mem::take(&mut box_state.caption);
     let prepared_files = std::mem::take(&mut box_state.prepared.files);
     box_state.prepared.files_to_process.clear();
@@ -89,6 +90,7 @@ pub fn take_stash_from_box(
         reply_preview: None,
         forward: None,
         files,
+        files_ttl_seconds,
     })
 }
 

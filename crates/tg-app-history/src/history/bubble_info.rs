@@ -159,19 +159,33 @@ pub fn paint_bottom_info(
     }
 }
 
+/// The clock of a message that is still being sent, `ty` is its middle.
+fn paint_clock(painter: &Painter, tx: f32, ty: f32, fg: Color32) {
+    let stroke = Stroke::new(1.4, fg);
+    painter.circle_stroke(Pos2::new(tx + 5.0, ty), 4.2, stroke);
+    painter.line_segment(
+        [Pos2::new(tx + 5.0, ty - 2.2), Pos2::new(tx + 5.0, ty)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(tx + 5.0, ty), Pos2::new(tx + 7.2, ty + 1.0)],
+        stroke,
+    );
+}
+
+/// Adds the clock to a row of a section while `msg` is being sent.
+pub(crate) fn sending_clock(ui: &mut egui::Ui, msg: &HistoryMessage, fg: Color32) {
+    if msg.is_sending {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+        paint_clock(ui.painter(), rect.left() + 1.0, rect.center().y, fg);
+    }
+}
+
 /// Outgoing send / read ticks painted as crisp vector strokes.
 fn paint_ticks(painter: &Painter, msg: &HistoryMessage, tx: f32, ty: f32, fg: Color32) {
     let stroke = Stroke::new(1.4, fg);
     if msg.is_sending {
-        painter.circle_stroke(Pos2::new(tx + 5.0, ty), 4.2, stroke);
-        painter.line_segment(
-            [Pos2::new(tx + 5.0, ty - 2.2), Pos2::new(tx + 5.0, ty)],
-            stroke,
-        );
-        painter.line_segment(
-            [Pos2::new(tx + 5.0, ty), Pos2::new(tx + 7.2, ty + 1.0)],
-            stroke,
-        );
+        paint_clock(painter, tx, ty, fg);
         return;
     }
     painter.add(Shape::line(

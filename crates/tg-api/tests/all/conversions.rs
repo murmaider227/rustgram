@@ -3,9 +3,7 @@
 //! Photo/Document/WebPage, Message/MessageService/MessageEmpty, all 20 MessageMedia variants,
 //! MessageAction variants, all 25 MessageEntity constructors + round-trip, Dialog/Folder/Filter/Draft.
 
-mod common;
-
-use common::{sample_tl_channel, sample_tl_dialog, sample_tl_message, sample_tl_user};
+use crate::common::{sample_tl_channel, sample_tl_dialog, sample_tl_message, sample_tl_user};
 use tg_api::convert::{
     apply_tl_chat, apply_tl_chat_full, apply_tl_dialog, apply_tl_message, apply_tl_user,
     apply_tl_user_full, dialog_filter_from_tl, document_from_tl, draft_from_tl,

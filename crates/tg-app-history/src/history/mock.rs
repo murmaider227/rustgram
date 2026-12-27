@@ -224,6 +224,9 @@ pub struct MockHistoryStore {
     pending_first_loads: HashSet<PeerId>,
     drafts: HashMap<PeerId, DraftMessage>,
     rich_drafts: HashMap<ThreadKey, RichThreadDraft>,
+    edit_drafts: HashMap<PeerId, tg_app_core::history::backend::EditDraft>,
+    local_fields: HashMap<tg_app_core::history::backend::LocalField, String>,
+    article_drafts: HashMap<PeerId, tg_app_core::core_types::dto::rich_message::RichMessagePayload>,
     media_descriptors: RefCell<HashMap<(PeerId, MsgId), InlineMediaDescriptor>>,
     /// Voice files `start_media_download` "downloads" at once (tests).
     voice_files: HashMap<(PeerId, MsgId), Vec<u8>>,
@@ -244,6 +247,8 @@ pub struct MockHistoryStore {
         Vec<tg_app_core::core_types::dto::contacts_extras::BlockFromRepliesRequest>,
     /// Chats with "Restrict saving content" (`peer_allows_forwarding` is false), for tests.
     copy_restricted: HashSet<PeerId>,
+    /// `mark_ttl_media_viewed` ("viewed") and `expire_ttl_media` ("expired") calls.
+    ttl_calls: Vec<(&'static str, MsgId)>,
 }
 
 impl Default for MockHistoryStore {
@@ -1188,6 +1193,9 @@ impl MockHistoryStore {
             pending_first_loads: HashSet::new(),
             drafts: HashMap::new(),
             rich_drafts: HashMap::new(),
+            edit_drafts: HashMap::new(),
+            local_fields: HashMap::new(),
+            article_drafts: HashMap::new(),
             media_descriptors: RefCell::new(HashMap::new()),
             voice_files: HashMap::new(),
             download_calls: RefCell::new(Vec::new()),
@@ -1203,6 +1211,7 @@ impl MockHistoryStore {
             hidden_settings_bars: Vec::new(),
             blocked_from_replies: Vec::new(),
             copy_restricted: HashSet::new(),
+            ttl_calls: Vec::new(),
         }
     }
 
@@ -2541,6 +2550,55 @@ impl HistoryBackend for MockHistoryStore {
         }
     }
 
+    fn save_edit_draft(
+        &mut self,
+        peer_id: PeerId,
+        draft: Option<tg_app_core::history::backend::EditDraft>,
+    ) {
+        match draft {
+            Some(draft) => self.edit_drafts.insert(peer_id, draft),
+            None => self.edit_drafts.remove(&peer_id),
+        };
+    }
+
+    fn save_local_field(&mut self, field: tg_app_core::history::backend::LocalField, text: &str) {
+        if text.trim().is_empty() {
+            self.local_fields.remove(&field);
+        } else {
+            self.local_fields.insert(field, text.to_owned());
+        }
+    }
+
+    fn load_local_field(&self, field: tg_app_core::history::backend::LocalField) -> String {
+        self.local_fields.get(&field).cloned().unwrap_or_default()
+    }
+
+    fn save_article_draft(
+        &mut self,
+        peer_id: PeerId,
+        article: Option<(tg_tl::types::InputRichMessage, tg_iv::rich_page::RichPage)>,
+    ) {
+        use tg_app_core::core_types::dto::rich_message::RichMessagePayload;
+        match article {
+            Some((input, page)) => self.article_drafts.insert(
+                peer_id,
+                RichMessagePayload::from_page_and_input(page, &input),
+            ),
+            None => self.article_drafts.remove(&peer_id),
+        };
+    }
+
+    fn load_article_draft(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::core_types::dto::rich_message::RichMessagePayload> {
+        self.article_drafts.get(&peer_id).cloned()
+    }
+
+    fn load_edit_draft(&self, peer_id: PeerId) -> Option<tg_app_core::history::backend::EditDraft> {
+        self.edit_drafts.get(&peer_id).cloned()
+    }
+
     fn load_rich_draft(&self, thread: ThreadKey) -> Option<RichThreadDraft> {
         if let Some(d) = self.rich_drafts.get(&thread) {
             return Some(d.clone());
@@ -2591,6 +2649,16 @@ impl HistoryBackend for MockHistoryStore {
             .borrow()
             .get(&(peer_id, msg_id))
             .cloned()
+    }
+
+    fn mark_ttl_media_viewed(&mut self, _peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
+        self.ttl_calls.push(("viewed", msg_id));
+        Ok(())
+    }
+
+    fn expire_ttl_media(&mut self, _peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
+        self.ttl_calls.push(("expired", msg_id));
+        Ok(())
     }
 
     fn start_media_download(&self, peer_id: PeerId, msg_id: MsgId) {
@@ -2816,6 +2884,12 @@ impl MockHistoryStore {
     /// Sets the thumbnail `reply_preview_thumb` serves for replies to `msg_id`.
     pub fn set_reply_preview_thumb(&mut self, peer_id: PeerId, msg_id: MsgId, bytes: Vec<u8>) {
         self.reply_preview_thumbs.insert((peer_id, msg_id), bytes);
+    }
+
+    /// View-once messages reported as viewed or expired so far.
+    #[must_use]
+    pub fn ttl_calls(&self) -> &[(&'static str, MsgId)] {
+        &self.ttl_calls
     }
 
     /// Turns "Restrict saving content" on or off for `peer_id` (tests).

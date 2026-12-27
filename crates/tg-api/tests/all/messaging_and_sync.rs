@@ -1,11 +1,9 @@
 //! Integration tests for dialogs pagination, history slices, messaging,
 //! read throttling, typing actions, drafts, and `UpdatesHandler` + `tg_data::Session`.
 
-mod common;
-
 use std::time::{Duration, Instant};
 
-use common::{
+use crate::common::{
     FakeRpcClient, SeqRandomIdSource, rpc_err, sample_tl_channel, sample_tl_dialog,
     sample_tl_message, sample_tl_user,
 };

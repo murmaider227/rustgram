@@ -49,6 +49,7 @@ use tg_app_core::chat_helpers::backend::{
 use tg_app_core::core_types::dto::rich_compose::MentionCandidate;
 use tg_app_core::core_types::erased_rpc::ErasedRpcClient;
 use tg_app_core::dialogs::backend::DialogsBackend;
+use tg_app_core::history::backend::{HistoryMedia, StickerAttachment, VideoAttachment};
 use tg_app_core::settings::backend::StickerSetInfo;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_session::SessionRuntime;
@@ -2518,7 +2519,8 @@ impl LiveSession {
             silent,
             ..Default::default()
         };
-        let msg = self.send_existing_document(peer_id, input_doc, true, options)?;
+        let shown = self.shown_sticker(doc_id);
+        let msg = self.send_existing_document(peer_id, input_doc, shown, true, options)?;
         let now_secs = self
             .ch_state()
             .inner
@@ -2557,7 +2559,53 @@ impl LiveSession {
             silent,
             ..Default::default()
         };
-        self.send_existing_document(peer_id, input_doc, false, options)
+        let shown = self.shown_gif(doc_id);
+        self.send_existing_document(peer_id, input_doc, shown, false, options)
+    }
+
+    /// What the message with this sticker shows while it is being sent.
+    fn shown_sticker(&self, id: ChatDocId) -> HistoryMedia {
+        let state = self.ch_state();
+        let guard = state.inner.lock().ok();
+        let store = guard.as_ref().map(|g| &g.store);
+        let doc = store.and_then(|store| store.documents.get(&id));
+        let set = store.zip(doc).and_then(|(store, doc)| {
+            let set = store.sets.get(&doc.set_id?)?;
+            Some(tg_app_core::history::backend::StickerSetId {
+                id: set.id.0,
+                access_hash: set.access_hash,
+            })
+        });
+        HistoryMedia::Sticker(StickerAttachment {
+            sticker_id: id.0,
+            emoji: doc.map(|d| d.alt_emoji.clone()).unwrap_or_default(),
+            set_title: String::new(),
+            width: doc.map_or(512, |d| d.dimensions.width.max(1)),
+            height: doc.map_or(512, |d| d.dimensions.height.max(1)),
+            lottie_json: String::new(),
+            set,
+        })
+    }
+
+    /// What the message with this GIF shows while it is being sent.
+    fn shown_gif(&self, id: ChatDocId) -> HistoryMedia {
+        let meta = self
+            .ch_state()
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| g.doc_meta.get(&id).cloned());
+        let (width, height) = meta.as_ref().map_or((320, 240), |m| (m.width, m.height));
+        HistoryMedia::Video(VideoAttachment {
+            width: width.max(1) as i32,
+            height: height.max(1) as i32,
+            duration_secs: meta.as_ref().map_or(0, |m| m.duration_secs as u32),
+            size_bytes: meta.as_ref().map_or(0, |m| m.size),
+            is_gif: true,
+            stripped_thumb: meta.as_ref().and_then(|m| m.stripped_thumb.clone()),
+            fallback_rgb: ([0x4E, 0x90, 0xC8], [0x26, 0x4D, 0x73]),
+            file_name: meta.map(|m| m.file_name).unwrap_or_default(),
+        })
     }
 
     /// Ingests a full `messages.stickerSet` response into [`LiveChatHelpersState`] and builds

@@ -57,6 +57,7 @@ pub(crate) fn seed(live: &LiveSession, peer: DataPeerId, msg_id: DataMsgId, byte
         }
         _ => MediaCacheTag::Document,
     };
+    live.media_cache().keep_ttl_document_off_disk(&doc);
     let key = document_cache_key(document_to_location(&doc).dc_id, doc.id.0);
     if let Err(err) = live.media_cache().put_blob(&key, tag, bytes) {
         tracing::warn!("sent document not cached: {err}");

@@ -15,7 +15,7 @@ use tg_app::boxes::BoxKind;
 use tg_app::boxes::security_confirm::LaunchWarningKind;
 use tg_app::history::backend::{HistoryMessage, MessageExtra};
 use tg_app::media::{
-    MediaBackend, MediaItem, MediaItemId, MediaItemKind, MediaOverlayWidget, OverlayEvent,
+    MediaBackend, MediaItem, MediaItemId, MediaItemKind, MediaOverlayWidget, MediaRef, OverlayEvent,
 };
 use tg_app::stand_in::mock_session::session_peers;
 use tg_app::stand_in::types::MsgId;
@@ -223,12 +223,12 @@ fn seca_a3_launch_exe_and_extensionless_ask_before_launching() {
     let exe_id = MediaItemId(770_001);
     h.state_mut()
         .controller
-        .request_open_external_item(exe_id, "x.exe");
+        .request_open_external_item(MediaRef::new(1, 0, exe_id), "x.exe");
     step_frames(&mut h, 8);
     assert!(matches!(
         h.state().controller.box_host().top_kind(),
         Some(BoxKind::LaunchFileConfirm(b))
-            if b.item_id == exe_id
+            if b.item.id == exe_id
                 && b.file_name == "x.exe"
                 && b.kind == LaunchWarningKind::Executable { extension: "exe".to_owned() }
                 && b.can_remember()
@@ -244,12 +244,12 @@ fn seca_a3_launch_exe_and_extensionless_ask_before_launching() {
     let noext_id = MediaItemId(770_002);
     h.state_mut()
         .controller
-        .request_open_external_item(noext_id, "README");
+        .request_open_external_item(MediaRef::new(1, 0, noext_id), "README");
     step_frames(&mut h, 8);
     assert!(matches!(
         h.state().controller.box_host().top_kind(),
         Some(BoxKind::LaunchFileConfirm(b))
-            if b.item_id == noext_id
+            if b.item.id == noext_id
                 && b.kind == LaunchWarningKind::Extensionless
                 && !b.can_remember()
     ));
@@ -259,7 +259,7 @@ fn seca_a3_launch_exe_and_extensionless_ask_before_launching() {
     // 3. Confirming `x.exe` via "Run" button triggers launch and closes the modal.
     h.state_mut()
         .controller
-        .request_open_external_item(exe_id, "x.exe");
+        .request_open_external_item(MediaRef::new(1, 0, exe_id), "x.exe");
     step_frames(&mut h, 8);
     h.get_by_label(&tg_lang::tr::lng_launch_exe_sure()).click();
     step_frames(&mut h, 6);
@@ -368,13 +368,16 @@ fn seca_a4_overlay_rejects_oversized_image_area() {
     overlay.request_open_external_current(&backend, 1_100, &mut events);
     assert!(events.iter().any(|e| matches!(
         e,
-        OverlayEvent::ConfirmOpenExternal { item_id, file_name }
-            if *item_id == exe_id && file_name == "installer.exe"
+        OverlayEvent::ConfirmOpenExternal { item, file_name }
+            if item.id == exe_id && file_name == "installer.exe"
     )));
     // And verify backend save_to_disk rejects `..` traversal.
     assert!(
         backend
-            .save_to_disk(exe_id, Path::new(r"..\..\Startup\evil.exe"))
+            .save_to_disk(
+                MediaRef::new(1, 0, exe_id),
+                Path::new(r"..\..\Startup\evil.exe")
+            )
             .is_err()
     );
 }
@@ -465,9 +468,10 @@ fn capture_seca_snapshots() {
 
             let mut h = build_wgpu_harness(state, size);
             settle_layout(&mut h);
-            h.state_mut()
-                .controller
-                .request_open_external_item(MediaItemId(980_002), "installer.exe");
+            h.state_mut().controller.request_open_external_item(
+                MediaRef::new(1, 0, MediaItemId(980_002)),
+                "installer.exe",
+            );
             step_frames(&mut h, 14);
             save_harness_png(
                 &mut h,

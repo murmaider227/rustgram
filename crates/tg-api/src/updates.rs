@@ -22,6 +22,13 @@ use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tokio::sync::broadcast;
 use tracing::warn;
 
+mod background;
+
+pub use background::{
+    MAX_CHANNEL_REQUESTS, MAX_HELD_CHANNEL_UPDATES, MAX_HELD_UPDATES, MAX_RELOAD_REQUESTS,
+    RequestId, UpdatesLane, UpdatesRequest, UpdatesResponse,
+};
+
 use crate::account::DefaultNotifyScope;
 use crate::contacts::{
     PrivacyKey, PrivacyRule, privacy_key_from_tl, privacy_key_to_tl,
@@ -307,8 +314,8 @@ pub enum UpdateEvent {
 }
 
 /// Follow-up RPC scheduled by applying an update (executed via [`Invoker`] immediately after
-/// applying the update).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// applying the update, or beside the loop: [`UpdatesHandler::in_background`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PostUpdateRpc {
     ReloadPinnedDialogs { folder_id: FolderId },
     ReloadDialogFilters,
@@ -416,6 +423,107 @@ pub struct UpdatesHandler {
     /// `updates.getState` on start (`Api::Updates::Updates`, `api/api_updates.cpp`) and loads
     /// those messages with the dialogs list, which does not notify either.
     startup_catch_up: bool,
+    /// The machine's `date` before the updates that are being handled.
+    date_before: TimeId,
+    /// Set for a handler that hands its requests out instead of awaiting them.
+    background: Option<Box<background::Background>>,
+}
+
+/// An answer of `updates.getDifference` that [`UpdatesHandler::apply_difference`] applied.
+struct DifferenceOutcome {
+    post_rpcs: Vec<PostUpdateRpc>,
+    deferred: Vec<UpdateAction<UpdatePayload>>,
+    /// The request for the next slice.
+    next: Option<tl_fns::updates::GetDifference>,
+}
+
+/// An answer of `updates.getChannelDifference` that
+/// [`UpdatesHandler::apply_channel_difference`] applied.
+enum ChannelDifferenceOutcome {
+    Applied {
+        post_rpcs: Vec<PostUpdateRpc>,
+        actions: Vec<UpdateAction<UpdatePayload>>,
+    },
+    /// `updates.channelDifferenceTooLong`: its messages are applied, the channel's `pts` is not.
+    TooLong {
+        pts: Option<i32>,
+        is_final: bool,
+        timeout: Option<i32>,
+        /// Loaded messages `[from, till)` whose edits and deletions have to be asked for.
+        range: Option<(MsgId, MsgId)>,
+    },
+}
+
+/// A [`PostUpdateRpc`] with what it needs from the session.
+#[derive(Debug)]
+enum ReloadRequest {
+    PinnedDialogs(FolderId),
+    DialogFilters,
+    Channel(tl_enums::InputChannel),
+    FullChat(ChatId),
+    Privacy(PrivacyKey),
+}
+
+#[derive(Debug)]
+enum ReloadResponse {
+    PinnedDialogs(Result<tl_types::messages::PeerDialogs, InvocationError>),
+    DialogFilters(Result<tl_types::messages::DialogFilters, InvocationError>),
+    Channel(Result<tl_enums::messages::Chats, InvocationError>),
+    FullChat(Box<Result<tl_types::messages::ChatFull, InvocationError>>),
+    Privacy(Result<tl_types::account::PrivacyRules, InvocationError>),
+}
+
+impl ReloadRequest {
+    /// `None` if there is nothing to ask for.
+    fn prepare(session: &Session, rpc: &PostUpdateRpc) -> Option<Self> {
+        Some(match rpc {
+            PostUpdateRpc::ReloadPinnedDialogs { folder_id } => Self::PinnedDialogs(*folder_id),
+            PostUpdateRpc::ReloadDialogFilters => Self::DialogFilters,
+            PostUpdateRpc::RefetchChannel { channel_id } => {
+                if session
+                    .channel(*channel_id)
+                    .is_some_and(|ch| ch.is_forbidden())
+                {
+                    return None;
+                }
+                Self::Channel(input_channel_for(session, *channel_id))
+            }
+            PostUpdateRpc::ReloadFullChat { chat_id } => Self::FullChat(*chat_id),
+            PostUpdateRpc::ReloadPrivacy { key } => Self::Privacy(*key),
+        })
+    }
+
+    async fn send<I: Invoker>(self, invoker: &I) -> ReloadResponse {
+        match self {
+            Self::PinnedDialogs(folder_id) => ReloadResponse::PinnedDialogs(
+                invoker
+                    .messages_get_pinned_dialogs(tl_fns::messages::GetPinnedDialogs { folder_id })
+                    .await,
+            ),
+            Self::DialogFilters => {
+                ReloadResponse::DialogFilters(invoker.messages_get_dialog_filters().await)
+            }
+            Self::Channel(input) => ReloadResponse::Channel(
+                invoker
+                    .channels_get_channels(tl_fns::channels::GetChannels { id: vec![input] })
+                    .await,
+            ),
+            Self::FullChat(chat_id) => ReloadResponse::FullChat(Box::new(
+                invoker
+                    .messages_get_full_chat(tl_fns::messages::GetFullChat {
+                        chat_id: chat_id.to_tl(),
+                    })
+                    .await,
+            )),
+            Self::Privacy(key) => ReloadResponse::Privacy(
+                invoker
+                    .account_get_privacy(tl_fns::account::GetPrivacy {
+                        key: privacy_key_to_tl(key),
+                    })
+                    .await,
+            ),
+        }
+    }
 }
 
 impl Default for UpdatesHandler {
@@ -441,6 +549,8 @@ impl UpdatesHandler {
             is_idle: false,
             other_online: 0,
             startup_catch_up: false,
+            date_before: 0,
+            background: None,
         }
     }
 
@@ -487,7 +597,17 @@ impl UpdatesHandler {
     }
 
     /// Initializes the PTS watermark for a channel (e.g. from `Dialog::pts` or `ChannelMessages::pts`).
+    ///
+    /// While the channel's difference runs beside the loop, `pts` stays as it is, like
+    /// `PtsWaiter::updateAndApply` does nothing while requesting: the answer starts from it. An
+    /// answer older than what is applied does not take `pts` back either.
     pub fn init_channel_pts(&mut self, channel_id: ChannelId, pts: i32) {
+        if self.is_background()
+            && (self.is_channel_held(channel_id)
+                || self.channel_pts(channel_id).is_some_and(|cur| pts < cur))
+        {
+            return;
+        }
         self.machine.init_channel_pts(channel_id, pts);
     }
 
@@ -499,7 +619,11 @@ impl UpdatesHandler {
     /// Returns the earliest pending timer deadline in milliseconds, if any.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
-        self.machine.next_deadline()
+        self.machine
+            .next_deadline()
+            .into_iter()
+            .chain(self.state_retry_deadline())
+            .min()
     }
 
     /// Returns `true` if `NO_UPDATES_TIMEOUT_MS` (60s) has elapsed since the last update.
@@ -587,17 +711,7 @@ impl UpdatesHandler {
         self.machine.restore_persisted_state(state, now_ms);
         match self.on_new_session_created(invoker, session, now_ms).await {
             Ok(()) => Ok(true),
-            Err(ApiError::Invocation(InvocationError::Rpc(ref rpc)))
-                if rpc.code == 400
-                    && (rpc.name.contains("PTS")
-                        || rpc.name.contains("DATE")
-                        || rpc.name.contains("PERSISTENT_TIMESTAMP")) =>
-            {
-                warn!(
-                    code = rpc.code,
-                    error = %rpc.name,
-                    "saved updates state rejected by server; falling back to updates.getState"
-                );
+            Err(err) if is_saved_state_rejected(&err) => {
                 self.initialize(invoker, session, now_ms).await?;
                 Ok(false)
             }
@@ -613,6 +727,10 @@ impl UpdatesHandler {
         session: &mut A,
         now_ms: u64,
     ) -> Result<(), ApiError> {
+        if self.machine.requesting_difference() {
+            self.repeat_difference(true);
+        }
+        self.repeat_active_channels();
         let actions = self.machine.on_reconnect(now_ms);
         self.process_actions(invoker, session, actions, now_ms)
             .await
@@ -668,6 +786,17 @@ impl UpdatesHandler {
         pts_count: i32,
         now_ms: u64,
     ) -> Result<(), ApiError> {
+        if self.is_background() && self.machine.requesting_difference() {
+            self.hold_pts(channel_id, pts, pts_count);
+            return Ok(());
+        }
+        if let Some(channel_id) = channel_id
+            && self.is_channel_held(channel_id)
+        {
+            return self
+                .apply_channel_pts(invoker, session, channel_id, pts, pts_count, now_ms)
+                .await;
+        }
         let actions = match channel_id {
             None => self.machine.on_common_update(
                 CommonUpdateEnvelope {
@@ -711,15 +840,19 @@ impl UpdatesHandler {
         if pts <= 0 {
             return Ok(());
         }
-        let actions = self.machine.on_channel_update_from_difference(
-            ChannelUpdateEnvelope {
-                channel_id,
-                pts,
-                pts_count,
-                payload: UpdatePayload::PtsOnly,
-            },
-            now_ms,
-        );
+        let envelope = ChannelUpdateEnvelope {
+            channel_id,
+            pts,
+            pts_count,
+            payload: UpdatePayload::PtsOnly,
+        };
+        if self.is_channel_held(channel_id) {
+            self.hold_channel_update(envelope);
+            return Ok(());
+        }
+        let actions = self
+            .machine
+            .on_channel_update_from_difference(envelope, now_ms);
         self.process_actions(invoker, session, actions, now_ms)
             .await
     }
@@ -732,6 +865,9 @@ impl UpdatesHandler {
         session: &mut A,
         now_ms: u64,
     ) -> Result<(), ApiError> {
+        if self.machine.requesting_difference() {
+            self.repeat_difference(true);
+        }
         let actions = self.machine.on_new_session_created();
         self.process_actions(invoker, session, actions, now_ms)
             .await
@@ -745,6 +881,7 @@ impl UpdatesHandler {
         session: &mut A,
         now_ms: u64,
     ) -> Result<bool, ApiError> {
+        self.retry_state_if_due(now_ms);
         let actions = self.machine.on_tick(now_ms);
         self.process_actions(invoker, session, actions, now_ms)
             .await?;
@@ -766,8 +903,13 @@ impl UpdatesHandler {
         if self.machine.requesting_difference() {
             let session = session.get().await;
             self.extract_force_logouts_and_group_call_updates(session, &updates);
+            if self.is_background() {
+                self.hold_updates(session, updates, sent_random_id, now_ms);
+            }
             return Ok(());
         }
+        self.start_batch();
+        self.date_before = self.machine.date();
 
         match updates {
             tl_enums::Updates::TooLong => {
@@ -808,7 +950,10 @@ impl UpdatesHandler {
             tl_enums::Updates::UpdateShort(s) => {
                 self.route_single_update(invoker, session, s.update, Some(s.date), now_ms)
                     .await?;
-                self.machine.advance_date(s.date);
+                // A difference this update asked for starts from the date before it.
+                if !self.machine.requesting_difference() {
+                    self.machine.advance_date(s.date);
+                }
             }
             tl_enums::Updates::UpdateShortMessage(s) => {
                 let self_user_id = session.get().await.self_user_id();
@@ -855,46 +1000,10 @@ impl UpdatesHandler {
                     .await?;
             }
             tl_enums::Updates::UpdateShortSentMessage(s) => {
-                let is_server_msg_id = s.id > 0 && i64::from(s.id) < SERVER_MAX_MSG_ID.0;
                 let msg_id = MsgId(i64::from(s.id));
-                if !is_server_msg_id {
-                    warn!(msg_id = s.id, "bad msg_id in updateShortSentMessage");
-                } else if let Some(random_id) = sent_random_id {
+                {
                     let session = session.get().await;
-                    let self_id = session.self_user_id();
-                    if let Some(local_full_id) = session.resolve_random_id(random_id, msg_id) {
-                        let promoted_id = FullMsgId::new(local_full_id.peer, msg_id);
-                        if let Some(msg) = session.message_mut(promoted_id) {
-                            // Match `HistoryItem::applySentMessage(MTPDupdateShortSentMessage)`
-                            // (`history/history_item.cpp:2958-2976`): always replace entities
-                            // with server-returned entities (empty when `None`) and clear
-                            // pending/failed send flags.
-                            msg.date = s.date;
-                            msg.flags
-                                .remove(MessageFlags::BEING_SENT | MessageFlags::SENDING_FAILED);
-                            msg.flags.set(MessageFlags::OUTGOING, s.out);
-                            if let Some(ttl) = s.ttl_period {
-                                msg.ttl_period = Some(ttl);
-                            }
-                            if let MessageContent::Regular { text, media } = &mut msg.content {
-                                text.entities = s
-                                    .entities
-                                    .as_deref()
-                                    .map(|e| entities_from_tl_for_text(&text.text, e, self_id))
-                                    .unwrap_or_default();
-                                if let Some(tl_media) = &s.media {
-                                    *media = message_media_from_tl(tl_media);
-                                }
-                            }
-                        }
-                        session
-                            .changes()
-                            .message_updated(promoted_id, MessageUpdateFlags::EDITED);
-                    }
-                    self.events.push(UpdateEvent::MessageIdMapped {
-                        random_id,
-                        server_id: msg_id,
-                    });
+                    self.apply_short_sent(session, &s, sent_random_id);
                 }
                 let actions = self.machine.on_common_update(
                     CommonUpdateEnvelope {
@@ -914,6 +1023,56 @@ impl UpdatesHandler {
             }
         }
         Ok(())
+    }
+
+    /// The answer to a sent message: the local message gets its server id
+    /// (`Updates::applyUpdates`, `mtpc_updateShortSentMessage`).
+    fn apply_short_sent(
+        &mut self,
+        session: &mut Session,
+        s: &tl_types::UpdateShortSentMessage,
+        sent_random_id: Option<i64>,
+    ) {
+        let is_server_msg_id = s.id > 0 && i64::from(s.id) < SERVER_MAX_MSG_ID.0;
+        let msg_id = MsgId(i64::from(s.id));
+        if !is_server_msg_id {
+            warn!(msg_id = s.id, "bad msg_id in updateShortSentMessage");
+        } else if let Some(random_id) = sent_random_id {
+            let self_id = session.self_user_id();
+            if let Some(local_full_id) = session.resolve_random_id(random_id, msg_id) {
+                let promoted_id = FullMsgId::new(local_full_id.peer, msg_id);
+                if let Some(msg) = session.message_mut(promoted_id) {
+                    // Match `HistoryItem::applySentMessage(MTPDupdateShortSentMessage)`
+                    // (`history/history_item.cpp:2958-2976`): always replace entities
+                    // with server-returned entities (empty when `None`) and clear
+                    // pending/failed send flags.
+                    msg.date = s.date;
+                    msg.flags
+                        .remove(MessageFlags::BEING_SENT | MessageFlags::SENDING_FAILED);
+                    msg.flags.set(MessageFlags::OUTGOING, s.out);
+                    if let Some(ttl) = s.ttl_period {
+                        msg.ttl_period = Some(ttl);
+                    }
+                    if let MessageContent::Regular { text, media } = &mut msg.content {
+                        text.entities = s
+                            .entities
+                            .as_deref()
+                            .map(|e| entities_from_tl_for_text(&text.text, e, self_id))
+                            .unwrap_or_default();
+                        if let Some(tl_media) = &s.media {
+                            *media = message_media_from_tl(tl_media);
+                        }
+                    }
+                }
+                session
+                    .changes()
+                    .message_updated(promoted_id, MessageUpdateFlags::EDITED);
+            }
+            self.events.push(UpdateEvent::MessageIdMapped {
+                random_id,
+                server_id: msg_id,
+            });
+        }
     }
 
     /// Drains all currently queued `Updates` from a `tokio::sync::broadcast::Receiver`
@@ -1130,8 +1289,40 @@ impl UpdatesHandler {
         now_ms: u64,
     ) -> Result<(), ApiError> {
         for action in actions {
+            // A PTS gap has closed and one of the messages that waited is in a chat that is not
+            // loaded (`api/api_updates.cpp:1651-1660` asks for the difference then). `pts` counts
+            // the message and what follows it here already: ask from before it, so that the
+            // server sends all of them.
+            if let UpdateAction::Apply(UpdatePayload::Single(update)) = &action
+                && let tl_enums::Update::NewMessage(u) = &**update
+                && !self.machine.requesting_difference()
+                && !message_peer_loaded(session.get().await, &u.message)
+            {
+                let actions = self
+                    .machine
+                    .on_update_not_applicable(u.pts.saturating_sub(u.pts_count), now_ms);
+                return Box::pin(self.process_actions(invoker, session, actions, now_ms)).await;
+            }
             match action {
                 UpdateAction::Skip | UpdateAction::Buffer => {}
+                UpdateAction::Apply(payload) if self.is_background() => {
+                    // An earlier payload of this list asked for the difference. A batch waits
+                    // for it; the `pts` of anything else is confirmed, the difference will not
+                    // bring it again.
+                    match payload {
+                        UpdatePayload::SeqBatch {
+                            updates,
+                            users,
+                            chats,
+                        } if self.machine.requesting_difference() => {
+                            self.hold_rest_of_batch(updates, users, chats);
+                        }
+                        payload => {
+                            self.apply_payload(invoker, session, payload, now_ms)
+                                .await?;
+                        }
+                    }
+                }
                 UpdateAction::Apply(payload) => {
                     let prev_diff_seq = self.machine.seq();
                     self.apply_payload(invoker, session, payload, now_ms)
@@ -1226,8 +1417,16 @@ impl UpdatesHandler {
                         self.apply_message_id(s, m.random_id, MsgId(i64::from(m.id)));
                     }
                 }
-                for u in updates {
+                let mut updates = updates.into_iter();
+                while let Some(u) = updates.next() {
                     if self.machine.requesting_difference() {
+                        if self.is_background() {
+                            let rest = std::iter::once(u)
+                                .chain(updates)
+                                .filter(|u| !matches!(u, tl_enums::Update::MessageID(_)))
+                                .collect();
+                            self.hold_rest_of_batch(rest, Vec::new(), Vec::new());
+                        }
                         break;
                     }
                     if !matches!(u, tl_enums::Update::MessageID(_)) {
@@ -1237,16 +1436,6 @@ impl UpdatesHandler {
                 }
             }
             UpdatePayload::Single(update) => {
-                // Re-check unloaded/min peer after a PTS gap fills (`api/api_updates.cpp:1651-1660`):
-                // if a forward-gapped `updateNewMessage` had an unloaded peer and the gap filled,
-                // trigger `getDifference` instead of inserting a message for an unknown peer.
-                if let tl_enums::Update::NewMessage(ref u) = *update
-                    && !self.machine.requesting_difference()
-                    && !message_peer_loaded(session.get().await, &u.message)
-                {
-                    let actions = self.machine.on_updates_too_long(now_ms);
-                    return Box::pin(self.process_actions(invoker, session, actions, now_ms)).await;
-                }
                 let confirmed = self.apply_confirmed_update(session.get().await, *update, now_ms);
                 if let Some(rpc) = confirmed {
                     self.execute_post_update_rpcs(invoker, session, vec![rpc], now_ms)
@@ -1274,6 +1463,7 @@ impl UpdatesHandler {
             && u.pts <= self.machine.pts().saturating_add(u.pts_count)
             && !message_peer_loaded(session.get().await, &u.message)
         {
+            self.machine.hold_back_date(self.date_before);
             let actions = self.machine.on_updates_too_long(now_ms);
             return Box::pin(self.process_actions(invoker, session, actions, now_ms)).await;
         }
@@ -1299,6 +1489,7 @@ impl UpdatesHandler {
             && !self.machine.requesting_difference()
             && !session.get().await.channel_loaded(cid)
         {
+            self.machine.hold_back_date(self.date_before);
             self.machine.on_missing_channel(now_ms);
             return Ok(());
         }
@@ -1308,31 +1499,43 @@ impl UpdatesHandler {
                 .await
                 .channel_loaded(ChannelId::from_tl(u.channel_id))
         {
+            self.machine.hold_back_date(self.date_before);
             self.machine.on_missing_channel(now_ms);
             return Ok(());
         }
 
         // Channel PTS-bearing updates -> UpdatesStateMachine::on_channel_update.
         if let Some((channel_id, pts, pts_count)) = channel_pts_of(&update) {
-            let actions = self.machine.on_channel_update(
-                ChannelUpdateEnvelope {
-                    channel_id,
-                    pts,
-                    pts_count,
-                    payload: UpdatePayload::Single(Box::new(update)),
-                },
-                now_ms,
-            );
+            let held = self.is_channel_held(channel_id);
+            let payload = if held && self.show_own_change(session.get().await, &update, now_ms) {
+                UpdatePayload::PtsOnly
+            } else {
+                UpdatePayload::Single(Box::new(update))
+            };
+            let envelope = ChannelUpdateEnvelope {
+                channel_id,
+                pts,
+                pts_count,
+                payload,
+            };
+            if held {
+                self.hold_channel_update(envelope);
+                return Ok(());
+            }
+            let actions = self.machine.on_channel_update(envelope, now_ms);
             return Box::pin(self.process_actions(invoker, session, actions, now_ms)).await;
         }
 
         // `updateChannelTooLong` -> UpdatesStateMachine::on_channel_too_long.
         if let tl_enums::Update::ChannelTooLong(ctl) = update {
-            let actions = self.machine.on_channel_too_long(
-                ChannelId::from_tl(ctl.channel_id),
-                ctl.pts,
-                now_ms,
-            );
+            let channel_id = ChannelId::from_tl(ctl.channel_id);
+            if self.is_channel_held(channel_id) {
+                self.hold_channel_too_long(channel_id, ctl.pts);
+                return Ok(());
+            }
+            let actions = self
+                .machine
+                .on_channel_too_long(channel_id, ctl.pts, now_ms);
             return Box::pin(self.process_actions(invoker, session, actions, now_ms)).await;
         }
 
@@ -1367,18 +1570,20 @@ impl UpdatesHandler {
             }
             tl_enums::Update::NewMessage(u) => {
                 crate::saved_side_log::log_server_message(session, &u.message, "update");
+                let is_new = self.is_new_message(session, &u.message);
                 if let Some(msg) = message_from_tl(&u.message, session.self_user_id()) {
-                    session.apply_sent_or_new_message_typed(msg, !self.startup_catch_up);
+                    session.apply_sent_or_new_message_typed(msg, is_new);
                 }
             }
             tl_enums::Update::NewChannelMessage(u) => {
+                let is_new = self.is_new_message(session, &u.message);
                 if let Some(msg) = message_from_tl(&u.message, session.self_user_id()) {
                     let peer_id = msg.peer_id;
                     let msg_id = msg.id;
                     let date = msg.date;
                     let outgoing = msg.is_outgoing();
                     let topic_root = msg.topic_root_id();
-                    session.apply_sent_or_new_message_typed(msg, !self.startup_catch_up);
+                    session.apply_sent_or_new_message_typed(msg, is_new);
                     if let Some(root_id) = topic_root
                         && let Some(topic) = session
                             .forum_mut(peer_id)
@@ -1430,7 +1635,7 @@ impl UpdatesHandler {
                     .into_iter()
                     .map(|id| MsgId(i64::from(id)))
                     .collect();
-                let _ = session.mark_messages_contents_read(None, &ids);
+                let _ = session.apply_contents_read_elsewhere(None, &ids, u.date, now_secs);
             }
             tl_enums::Update::ChannelReadMessagesContents(u) => {
                 let peer_id = PeerId::from_channel(ChannelId::from_tl(u.channel_id));
@@ -1439,7 +1644,7 @@ impl UpdatesHandler {
                     .into_iter()
                     .map(|id| MsgId(i64::from(id)))
                     .collect();
-                let _ = session.mark_messages_contents_read(Some(peer_id), &ids);
+                let _ = session.apply_contents_read_elsewhere(Some(peer_id), &ids, None, now_secs);
             }
             tl_enums::Update::ReadHistoryInbox(u) => {
                 let peer_id = peer_id_from_tl(&u.peer);
@@ -1645,7 +1850,7 @@ impl UpdatesHandler {
                     .channel(channel_id)
                     .is_some_and(|ch| ch.is_forbidden());
                 if already_forbidden {
-                    self.machine.remove_channel(channel_id);
+                    self.forget_channel(channel_id);
                 } else if !channel_id.is_zero() {
                     post_rpc = Some(PostUpdateRpc::RefetchChannel { channel_id });
                 }
@@ -2470,132 +2675,93 @@ impl UpdatesHandler {
         rpcs: Vec<PostUpdateRpc>,
         now_ms: u64,
     ) {
-        let now_secs = (now_ms / 1_000) as TimeId;
         for rpc in rpcs {
-            match rpc {
-                PostUpdateRpc::ReloadPinnedDialogs { folder_id } => {
-                    session.release();
-                    match invoker
-                        .messages_get_pinned_dialogs(tl_fns::messages::GetPinnedDialogs {
-                            folder_id,
-                        })
-                        .await
-                    {
-                        Ok(pd) => {
-                            let req_folder = (folder_id != 0).then_some(folder_id);
-                            apply_tl_peer_dialogs_for_folder(
-                                session.get().await,
-                                &pd,
-                                req_folder,
-                                true,
-                                now_secs,
-                            );
-                        }
-                        Err(err) => {
-                            warn!(folder_id, error = %err, "messages.getPinnedDialogs after update failed");
-                        }
+            if self.is_background() {
+                self.request_reload(session.get().await, rpc);
+                continue;
+            }
+            let Some(request) = ReloadRequest::prepare(session.get().await, &rpc) else {
+                continue;
+            };
+            session.release();
+            let response = request.send(invoker).await;
+            self.apply_reload(session, &rpc, response, now_ms).await;
+        }
+    }
+
+    async fn apply_reload<A: SessionAccess>(
+        &mut self,
+        session: &mut A,
+        rpc: &PostUpdateRpc,
+        response: ReloadResponse,
+        now_ms: u64,
+    ) {
+        let now_secs = (now_ms / 1_000) as TimeId;
+        let session = session.get().await;
+        match response {
+            ReloadResponse::PinnedDialogs(Ok(pd)) => {
+                let req_folder = match rpc {
+                    PostUpdateRpc::ReloadPinnedDialogs { folder_id } if *folder_id != 0 => {
+                        Some(*folder_id)
                     }
+                    _ => None,
+                };
+                apply_tl_peer_dialogs_for_folder(session, &pd, req_folder, true, now_secs);
+            }
+            ReloadResponse::DialogFilters(Ok(resp)) => {
+                let self_id = Some(session.self_user_id());
+                let parsed: Vec<_> = resp
+                    .filters
+                    .iter()
+                    .filter_map(|f| dialog_filter_from_tl(f, self_id))
+                    .collect();
+                session.sync_filters_from_list(parsed, resp.tags_enabled);
+            }
+            ReloadResponse::Channel(Ok(chats_resp)) => {
+                let chats = match chats_resp {
+                    tl_enums::messages::Chats::Chats(c) => c.chats,
+                    tl_enums::messages::Chats::Slice(c) => c.chats,
+                };
+                apply_tl_users_and_chats(session, &[], &chats);
+            }
+            ReloadResponse::FullChat(full) => match *full {
+                Ok(full) => {
+                    apply_tl_users_and_chats(session, &full.users, &full.chats);
+                    apply_tl_chat_full(session, &full.full_chat);
                 }
-                PostUpdateRpc::ReloadDialogFilters => {
-                    session.release();
-                    match invoker.messages_get_dialog_filters().await {
-                        Ok(resp) => {
-                            let session = session.get().await;
-                            let self_id = Some(session.self_user_id());
-                            let parsed: Vec<_> = resp
-                                .filters
-                                .iter()
-                                .filter_map(|f| dialog_filter_from_tl(f, self_id))
-                                .collect();
-                            session.sync_filters_from_list(parsed, resp.tags_enabled);
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "messages.getDialogFilters after update failed");
-                        }
+                Err(err) => {
+                    warn!(?rpc, error = %err, "messages.getFullChat after version skip failed");
+                }
+            },
+            ReloadResponse::Privacy(Ok(resp)) => {
+                apply_tl_users_and_chats(session, &resp.users, &resp.chats);
+                let rule = privacy_rules_from_tl(&resp.rules, session);
+                if let PostUpdateRpc::ReloadPrivacy { key } = rpc {
+                    self.events
+                        .push(UpdateEvent::PrivacyUpdated { key: *key, rule });
+                }
+            }
+            ReloadResponse::Channel(Err(err)) => {
+                // Match `Updates::applyUpdateNoPtsCheck(mtpc_updateChannel)`
+                // (`api/api_updates.cpp:2539-2562`) and `ChatParticipants::requestSelf`
+                // (`api/api_chat_participants.cpp:748`): a `CHANNEL_PRIVATE` /
+                // `CHANNEL_INVALID` response means the channel is no longer accessible
+                // (deleted or kicked), so mark it forbidden and stop short-polling it.
+                if let PostUpdateRpc::RefetchChannel { channel_id } = rpc
+                    && is_channel_inaccessible(&err)
+                {
+                    if let Some(ch) = session.channel_mut(*channel_id) {
+                        ch.flags.insert(ChannelFlags::FORBIDDEN);
                     }
+                    self.forget_channel(*channel_id);
+                } else {
+                    warn!(?rpc, error = %err, "channels.getChannels after updateChannel failed");
                 }
-                PostUpdateRpc::RefetchChannel { channel_id } => {
-                    let input = {
-                        let session = session.get().await;
-                        if session
-                            .channel(channel_id)
-                            .is_some_and(|ch| ch.is_forbidden())
-                        {
-                            continue;
-                        }
-                        input_channel_for(session, channel_id)
-                    };
-                    session.release();
-                    match invoker
-                        .channels_get_channels(tl_fns::channels::GetChannels { id: vec![input] })
-                        .await
-                    {
-                        Ok(chats_resp) => {
-                            let chats = match chats_resp {
-                                tl_enums::messages::Chats::Chats(c) => c.chats,
-                                tl_enums::messages::Chats::Slice(c) => c.chats,
-                            };
-                            apply_tl_users_and_chats(session.get().await, &[], &chats);
-                        }
-                        Err(err) => {
-                            // Match `Updates::applyUpdateNoPtsCheck(mtpc_updateChannel)`
-                            // (`api/api_updates.cpp:2539-2562`) and `ChatParticipants::requestSelf`
-                            // (`api/api_chat_participants.cpp:748`): a `CHANNEL_PRIVATE` /
-                            // `CHANNEL_INVALID` response means the channel is no longer accessible
-                            // (deleted or kicked), so mark it forbidden and stop short-polling it.
-                            let is_inaccessible = matches!(
-                                &err,
-                                InvocationError::Rpc(r)
-                                    if r.name == "CHANNEL_PRIVATE" || r.name == "CHANNEL_INVALID"
-                            );
-                            if is_inaccessible {
-                                if let Some(ch) = session.get().await.channel_mut(channel_id) {
-                                    ch.flags.insert(ChannelFlags::FORBIDDEN);
-                                }
-                                self.machine.remove_channel(channel_id);
-                            } else {
-                                warn!(channel_id = channel_id.0, error = %err, "channels.getChannels after updateChannel failed");
-                            }
-                        }
-                    }
-                }
-                PostUpdateRpc::ReloadFullChat { chat_id } => {
-                    session.release();
-                    match invoker
-                        .messages_get_full_chat(tl_fns::messages::GetFullChat {
-                            chat_id: chat_id.to_tl(),
-                        })
-                        .await
-                    {
-                        Ok(full) => {
-                            let session = session.get().await;
-                            apply_tl_users_and_chats(session, &full.users, &full.chats);
-                            apply_tl_chat_full(session, &full.full_chat);
-                        }
-                        Err(err) => {
-                            warn!(chat_id = chat_id.0, error = %err, "messages.getFullChat after version skip failed");
-                        }
-                    }
-                }
-                PostUpdateRpc::ReloadPrivacy { key } => {
-                    session.release();
-                    match invoker
-                        .account_get_privacy(tl_fns::account::GetPrivacy {
-                            key: privacy_key_to_tl(key),
-                        })
-                        .await
-                    {
-                        Ok(resp) => {
-                            let session = session.get().await;
-                            apply_tl_users_and_chats(session, &resp.users, &resp.chats);
-                            let rule = privacy_rules_from_tl(&resp.rules, session);
-                            self.events.push(UpdateEvent::PrivacyUpdated { key, rule });
-                        }
-                        Err(err) => {
-                            warn!(?key, error = %err, "account.getPrivacy after updatePrivacy failed");
-                        }
-                    }
-                }
+            }
+            ReloadResponse::PinnedDialogs(Err(err))
+            | ReloadResponse::DialogFilters(Err(err))
+            | ReloadResponse::Privacy(Err(err)) => {
+                warn!(?rpc, error = %err, "reload after an update failed");
             }
         }
     }
@@ -2604,20 +2770,17 @@ impl UpdatesHandler {
         &mut self,
         invoker: &I,
         session: &mut A,
-        mut pts: i32,
-        mut date: TimeId,
-        mut qts: i32,
+        pts: i32,
+        date: TimeId,
+        qts: i32,
         now_ms: u64,
     ) -> Result<(), ApiError> {
+        let mut req = difference_request(pts, date, qts);
+        if self.is_background() {
+            self.enqueue_difference(req);
+            return Ok(());
+        }
         loop {
-            let req = tl_fns::updates::GetDifference {
-                pts,
-                pts_limit: None,
-                pts_total_limit: None,
-                date,
-                qts,
-                qts_limit: None,
-            };
             session.release();
             let diff = match invoker.updates_get_difference(req).await {
                 Ok(d) => d,
@@ -2626,107 +2789,109 @@ impl UpdatesHandler {
                     return Err(ApiError::Invocation(err));
                 }
             };
-
-            let mut follow_up_actions = Vec::new();
-            let mut post_rpcs = Vec::new();
-            let actions = match diff {
-                tl_enums::updates::Difference::Empty(e) => {
-                    self.machine.on_difference_empty(e.date, e.seq, now_ms)
-                }
-                tl_enums::updates::Difference::Difference(d) => {
-                    let tl_enums::updates::State::State(st) = d.state;
-                    let session = session.get().await;
-                    apply_tl_users_and_chats(session, &d.users, &d.chats);
-                    let (fu, rpcs) = self.feed_difference_payload(
-                        session,
-                        &d.new_messages,
-                        d.other_updates,
-                        false,
-                        now_ms,
-                    );
-                    crate::forum::apply_response_topics(
-                        session,
-                        d.topics.as_deref(),
-                        &d.new_messages,
-                        None,
-                        (now_ms / 1000) as i32,
-                    );
-                    follow_up_actions = fu;
-                    post_rpcs = rpcs;
-                    self.machine.on_difference_final(
-                        st.pts,
-                        st.date,
-                        st.qts,
-                        st.seq,
-                        Vec::new(),
-                        now_ms,
-                    )
-                }
-                tl_enums::updates::Difference::Slice(s) => {
-                    let tl_enums::updates::State::State(st) = s.intermediate_state;
-                    let session = session.get().await;
-                    apply_tl_users_and_chats(session, &s.users, &s.chats);
-                    let (fu, rpcs) = self.feed_difference_payload(
-                        session,
-                        &s.new_messages,
-                        s.other_updates,
-                        false,
-                        now_ms,
-                    );
-                    crate::forum::apply_response_topics(
-                        session,
-                        s.topics.as_deref(),
-                        &s.new_messages,
-                        None,
-                        (now_ms / 1000) as i32,
-                    );
-                    follow_up_actions = fu;
-                    post_rpcs = rpcs;
-                    self.machine.on_difference_slice(
-                        st.pts,
-                        st.date,
-                        st.qts,
-                        st.seq,
-                        Vec::new(),
-                        now_ms,
-                    )
-                }
-                tl_enums::updates::Difference::TooLong(t) => {
-                    warn!(
-                        pts = t.pts,
-                        "updates.differenceTooLong received; resetting local pts"
-                    );
-                    self.machine.on_difference_too_long(t.pts, now_ms)
-                }
+            let outcome = {
+                let session = session.get().await;
+                self.apply_difference(session, diff, now_ms)
             };
-
-            let mut next_diff = None;
-            let mut deferred = follow_up_actions;
-            for action in actions {
-                if let UpdateAction::RequestDifference {
-                    pts: np,
-                    date: nd,
-                    qts: nq,
-                } = action
-                {
-                    next_diff = Some((np, nd, nq));
-                } else {
-                    deferred.push(action);
-                }
-            }
-            if !post_rpcs.is_empty() {
-                self.execute_post_update_rpcs(invoker, session, post_rpcs, now_ms)
+            if !outcome.post_rpcs.is_empty() {
+                self.execute_post_update_rpcs(invoker, session, outcome.post_rpcs, now_ms)
                     .await;
             }
-            Box::pin(self.process_actions(invoker, session, deferred, now_ms)).await?;
+            Box::pin(self.process_actions(invoker, session, outcome.deferred, now_ms)).await?;
 
-            if let Some((np, nd, nq)) = next_diff {
-                pts = np;
-                date = nd;
-                qts = nq;
-            } else {
-                return Ok(());
+            match outcome.next {
+                Some(next) => req = next,
+                None => return Ok(()),
             }
+        }
+    }
+
+    /// Applies one answer of `updates.getDifference` (`Updates::differenceDone`).
+    fn apply_difference(
+        &mut self,
+        session: &mut Session,
+        diff: tl_enums::updates::Difference,
+        now_ms: u64,
+    ) -> DifferenceOutcome {
+        let mut deferred = Vec::new();
+        let mut post_rpcs = Vec::new();
+        let actions = match diff {
+            tl_enums::updates::Difference::Empty(e) => {
+                self.machine.on_difference_empty(e.date, e.seq, now_ms)
+            }
+            tl_enums::updates::Difference::Difference(d) => {
+                let tl_enums::updates::State::State(st) = d.state;
+                apply_tl_users_and_chats(session, &d.users, &d.chats);
+                (deferred, post_rpcs) = self.feed_difference_payload(
+                    session,
+                    &d.new_messages,
+                    d.other_updates,
+                    false,
+                    now_ms,
+                );
+                crate::forum::apply_response_topics(
+                    session,
+                    d.topics.as_deref(),
+                    &d.new_messages,
+                    None,
+                    (now_ms / 1000) as i32,
+                );
+                self.machine.on_difference_final(
+                    st.pts,
+                    st.date,
+                    st.qts,
+                    st.seq,
+                    Vec::new(),
+                    now_ms,
+                )
+            }
+            tl_enums::updates::Difference::Slice(s) => {
+                let tl_enums::updates::State::State(st) = s.intermediate_state;
+                apply_tl_users_and_chats(session, &s.users, &s.chats);
+                (deferred, post_rpcs) = self.feed_difference_payload(
+                    session,
+                    &s.new_messages,
+                    s.other_updates,
+                    false,
+                    now_ms,
+                );
+                crate::forum::apply_response_topics(
+                    session,
+                    s.topics.as_deref(),
+                    &s.new_messages,
+                    None,
+                    (now_ms / 1000) as i32,
+                );
+                self.machine.on_difference_slice(
+                    st.pts,
+                    st.date,
+                    st.qts,
+                    st.seq,
+                    Vec::new(),
+                    now_ms,
+                )
+            }
+            tl_enums::updates::Difference::TooLong(t) => {
+                warn!(
+                    pts = t.pts,
+                    "updates.differenceTooLong received; resetting local pts"
+                );
+                self.machine.on_difference_too_long(t.pts, now_ms)
+            }
+        };
+
+        let mut next = None;
+        for action in actions {
+            if let UpdateAction::RequestDifference { pts, date, qts } = action {
+                next = Some(difference_request(pts, date, qts));
+            } else {
+                deferred.push(action);
+            }
+        }
+        DifferenceOutcome {
+            post_rpcs,
+            deferred,
+            next,
         }
     }
 
@@ -2741,7 +2906,6 @@ impl UpdatesHandler {
         mut limit: i32,
         now_ms: u64,
     ) -> Result<(), ApiError> {
-        let now_secs = (now_ms / 1_000) as TimeId;
         loop {
             let channel = {
                 let session = session.get().await;
@@ -2749,7 +2913,7 @@ impl UpdatesHandler {
                     .channel(channel_id)
                     .is_some_and(|ch| ch.is_forbidden())
                 {
-                    self.machine.remove_channel(channel_id);
+                    self.forget_channel(channel_id);
                     return Ok(());
                 }
                 input_channel_for(session, channel_id)
@@ -2761,115 +2925,46 @@ impl UpdatesHandler {
                 pts,
                 limit,
             };
+            if self.is_background() {
+                self.enqueue_channel_difference(channel_id, req);
+                return Ok(());
+            }
             session.release();
             let diff = match invoker.updates_get_channel_difference(req).await {
                 Ok(d) => d,
                 Err(err) => {
-                    // Match `Updates::channelDifferenceFail` (`api/api_updates.cpp:470-478`) and
-                    // `ChatParticipants::requestSelf` (`api/api_chat_participants.cpp:748`):
-                    // permanent `CHANNEL_PRIVATE` / `CHANNEL_INVALID` errors indicate a deleted
-                    // or forbidden channel; mark it forbidden and stop polling instead of retrying
-                    // in an infinite backoff loop.
-                    let is_inaccessible = matches!(
-                        &err,
-                        InvocationError::Rpc(r)
-                            if r.name == "CHANNEL_PRIVATE" || r.name == "CHANNEL_INVALID"
-                    );
-                    if is_inaccessible {
-                        if let Some(ch) = session.get().await.channel_mut(channel_id) {
-                            ch.flags.insert(ChannelFlags::FORBIDDEN);
-                        }
-                        self.machine.remove_channel(channel_id);
-                        return Ok(());
-                    }
-                    self.machine.on_channel_difference_fail(channel_id, now_ms);
-                    return Err(ApiError::Invocation(err));
+                    let session = session.get().await;
+                    return self.on_channel_difference_error(session, channel_id, err, now_ms);
                 }
             };
-
-            let mut post_rpcs = Vec::new();
-            let actions = match diff {
-                tl_enums::updates::ChannelDifference::Empty(e) => self
-                    .machine
-                    .on_channel_difference_empty(channel_id, e.pts, e.r#final, e.timeout, now_ms),
-                tl_enums::updates::ChannelDifference::ChannelDifference(d) => {
-                    let session = session.get().await;
-                    apply_tl_users_and_chats(session, &d.users, &d.chats);
-                    let (_, rpcs) = self.feed_difference_payload(
-                        session,
-                        &d.new_messages,
-                        d.other_updates,
-                        true,
-                        now_ms,
-                    );
-                    crate::forum::apply_response_topics(
-                        session,
-                        d.topics.as_deref(),
-                        &d.new_messages,
-                        Some(PeerId::from_channel(channel_id)),
-                        (now_ms / 1000) as i32,
-                    );
-                    post_rpcs = rpcs;
-                    self.machine.on_channel_difference(
-                        channel_id,
-                        d.pts,
-                        d.r#final,
-                        d.timeout,
-                        Vec::new(),
-                        now_ms,
-                    )
+            let outcome = {
+                let session = session.get().await;
+                self.apply_channel_difference(session, channel_id, pts, diff, now_ms)
+            };
+            let actions = match outcome {
+                ChannelDifferenceOutcome::Applied { post_rpcs, actions } => {
+                    self.execute_post_update_rpcs(invoker, session, post_rpcs, now_ms)
+                        .await;
+                    actions
                 }
-                tl_enums::updates::ChannelDifference::TooLong(t) => {
-                    let s = session.get().await;
-                    apply_tl_users_and_chats(s, &t.users, &t.chats);
-                    let peer_id = PeerId::from_channel(channel_id);
-                    // Capture loaded history range and prior `pts` BEFORE invalidating history
-                    // bottom and applying snapshot messages so we can run range validation
-                    // (`Updates::channelDifferenceDone` + `requestChannelRangeDifference` in
-                    // `api/api_updates.cpp:409-431, 797-890`).
-                    let old_pts = pts;
-                    let range = s
-                        .history(peer_id)
-                        .map(|h| h.range_for_difference_request())
-                        .unwrap_or_default();
-                    // Invalidate history bottom BEFORE applying the latest snapshot messages
-                    // so prior loaded slices do not falsely merge across the skipped gap
-                    // (`api_updates.cpp:414`).
-                    s.invalidate_history_bottom(peer_id);
-                    let dialog_pts = match &t.dialog {
-                        tl_enums::Dialog::Dialog(d) => d.pts,
-                        _ => None,
-                    };
-                    for msg in &t.messages {
-                        apply_tl_message(s, msg);
-                    }
-                    apply_tl_dialog(s, &t.dialog, now_secs);
-                    crate::forum::apply_response_topics(
-                        s,
-                        t.topics.as_deref(),
-                        &t.messages,
-                        Some(peer_id),
-                        now_secs,
-                    );
+                ChannelDifferenceOutcome::TooLong {
+                    pts: new_pts,
+                    is_final,
+                    timeout,
+                    range,
+                } => {
                     let actions = self.machine.on_channel_difference_too_long(
-                        channel_id, dialog_pts, t.r#final, t.timeout, now_ms,
+                        channel_id, new_pts, is_final, timeout, now_ms,
                     );
-                    if old_pts > 0 && range.from < range.till {
-                        // Match `Updates::channelRangeDifferenceSend` (`api/api_updates.cpp:817-890`):
-                        // request edits/deletions for already-loaded messages in `[from, till - 1]`.
+                    if let Some((from, till)) = range {
                         self.execute_channel_range_difference(
-                            invoker, session, channel_id, old_pts, range.from, range.till, now_ms,
+                            invoker, session, channel_id, pts, from, till, now_ms,
                         )
                         .await;
                     }
                     actions
                 }
             };
-
-            if !post_rpcs.is_empty() {
-                self.execute_post_update_rpcs(invoker, session, post_rpcs, now_ms)
-                    .await;
-            }
 
             let mut next_channel_diff = None;
             let mut deferred = Vec::new();
@@ -2899,6 +2994,121 @@ impl UpdatesHandler {
         }
     }
 
+    /// `updates.getChannelDifference` failed: the channel is gone, or it is asked for again
+    /// later.
+    fn on_channel_difference_error(
+        &mut self,
+        session: &mut Session,
+        channel_id: ChannelId,
+        err: InvocationError,
+        now_ms: u64,
+    ) -> Result<(), ApiError> {
+        // Match `Updates::channelDifferenceFail` (`api/api_updates.cpp:470-478`) and
+        // `ChatParticipants::requestSelf` (`api/api_chat_participants.cpp:748`):
+        // permanent `CHANNEL_PRIVATE` / `CHANNEL_INVALID` errors indicate a deleted
+        // or forbidden channel; mark it forbidden and stop polling instead of retrying
+        // in an infinite backoff loop.
+        if is_channel_inaccessible(&err) {
+            if let Some(ch) = session.channel_mut(channel_id) {
+                ch.flags.insert(ChannelFlags::FORBIDDEN);
+            }
+            self.forget_channel(channel_id);
+            return Ok(());
+        }
+        self.machine.on_channel_difference_fail(channel_id, now_ms);
+        Err(ApiError::Invocation(err))
+    }
+
+    /// Applies one answer of `updates.getChannelDifference` that was asked from `request_pts`
+    /// (`Updates::channelDifferenceDone`).
+    fn apply_channel_difference(
+        &mut self,
+        session: &mut Session,
+        channel_id: ChannelId,
+        request_pts: i32,
+        diff: tl_enums::updates::ChannelDifference,
+        now_ms: u64,
+    ) -> ChannelDifferenceOutcome {
+        let now_secs = (now_ms / 1_000) as TimeId;
+        let peer_id = PeerId::from_channel(channel_id);
+        match diff {
+            tl_enums::updates::ChannelDifference::Empty(e) => ChannelDifferenceOutcome::Applied {
+                post_rpcs: Vec::new(),
+                actions: self
+                    .machine
+                    .on_channel_difference_empty(channel_id, e.pts, e.r#final, e.timeout, now_ms),
+            },
+            tl_enums::updates::ChannelDifference::ChannelDifference(d) => {
+                apply_tl_users_and_chats(session, &d.users, &d.chats);
+                let (_, post_rpcs) = self.feed_difference_payload(
+                    session,
+                    &d.new_messages,
+                    d.other_updates,
+                    true,
+                    now_ms,
+                );
+                crate::forum::apply_response_topics(
+                    session,
+                    d.topics.as_deref(),
+                    &d.new_messages,
+                    Some(peer_id),
+                    now_secs,
+                );
+                ChannelDifferenceOutcome::Applied {
+                    post_rpcs,
+                    actions: self.machine.on_channel_difference(
+                        channel_id,
+                        d.pts,
+                        d.r#final,
+                        d.timeout,
+                        Vec::new(),
+                        now_ms,
+                    ),
+                }
+            }
+            tl_enums::updates::ChannelDifference::TooLong(t) => {
+                apply_tl_users_and_chats(session, &t.users, &t.chats);
+                // Capture loaded history range BEFORE invalidating history bottom and applying
+                // snapshot messages so we can run range validation
+                // (`Updates::channelDifferenceDone` + `requestChannelRangeDifference` in
+                // `api/api_updates.cpp:409-431, 797-890`).
+                let range = session
+                    .history(peer_id)
+                    .map(|h| h.range_for_difference_request())
+                    .unwrap_or_default();
+                // Invalidate history bottom BEFORE applying the latest snapshot messages
+                // so prior loaded slices do not falsely merge across the skipped gap
+                // (`api_updates.cpp:414`).
+                session.invalidate_history_bottom(peer_id);
+                let dialog_pts = match &t.dialog {
+                    tl_enums::Dialog::Dialog(d) => d.pts,
+                    _ => None,
+                };
+                for msg in &t.messages {
+                    apply_tl_message(session, msg);
+                }
+                apply_tl_dialog(session, &t.dialog, now_secs);
+                crate::forum::apply_response_topics(
+                    session,
+                    t.topics.as_deref(),
+                    &t.messages,
+                    Some(peer_id),
+                    now_secs,
+                );
+                ChannelDifferenceOutcome::TooLong {
+                    pts: dialog_pts,
+                    is_final: t.r#final,
+                    timeout: t.timeout,
+                    // Match `Updates::channelRangeDifferenceSend`
+                    // (`api/api_updates.cpp:817-890`): request edits/deletions for
+                    // already-loaded messages in `[from, till - 1]`.
+                    range: (request_pts > 0 && range.from < range.till)
+                        .then_some((range.from, range.till)),
+                }
+            }
+        }
+    }
+
     /// Executes tdesktop's `requestChannelRangeDifference` / `channelRangeDifferenceSend`
     /// (`api/api_updates.cpp:797-890`) after `updates.channelDifferenceTooLong` so edits and
     /// deletions to already-loaded messages in `[from, till)` are reconciled without touching
@@ -2914,27 +3124,10 @@ impl UpdatesHandler {
         till: MsgId,
         now_ms: u64,
     ) {
-        let max_id = (till.0 - 1).clamp(1, i64::from(i32::MAX)) as i32;
-        let min_id = from.0.clamp(1, i64::from(max_id)) as i32;
-        let limit = (till.0 - from.0).clamp(1, i64::from(i32::MAX)) as i32;
         // Safety cap on non-final slices to prevent infinite loops on misbehaving servers.
         const MAX_RANGE_SLICES: usize = 32;
         for _ in 0..MAX_RANGE_SLICES {
-            let channel = input_channel_for(session.get().await, channel_id);
-            let req = tl_fns::updates::GetChannelDifference {
-                force: true,
-                channel,
-                filter: tl_enums::ChannelMessagesFilter::ChannelMessagesFilter(
-                    tl_types::ChannelMessagesFilter {
-                        exclude_new_messages: false,
-                        ranges: vec![tl_enums::MessageRange::MessageRange(
-                            tl_types::MessageRange { min_id, max_id },
-                        )],
-                    },
-                ),
-                pts: range_pts,
-                limit,
-            };
+            let req = channel_range_request(session.get().await, channel_id, range_pts, from, till);
             session.release();
             let diff = match invoker.updates_get_channel_difference(req).await {
                 Ok(d) => d,
@@ -2947,38 +3140,60 @@ impl UpdatesHandler {
                     return;
                 }
             };
-            let (is_final, next_pts) = match diff {
-                tl_enums::updates::ChannelDifference::Empty(e) => (e.r#final, e.pts),
-                tl_enums::updates::ChannelDifference::ChannelDifference(d) => {
-                    let session = session.get().await;
-                    apply_tl_users_and_chats(session, &d.users, &d.chats);
-                    let _ = self.feed_difference_payload(
-                        session,
-                        &d.new_messages,
-                        d.other_updates,
-                        true,
-                        now_ms,
-                    );
-                    crate::forum::apply_response_topics(
-                        session,
-                        d.topics.as_deref(),
-                        &d.new_messages,
-                        Some(PeerId::from_channel(channel_id)),
-                        (now_ms / 1000) as i32,
-                    );
-                    (d.r#final, d.pts)
-                }
-                tl_enums::updates::ChannelDifference::TooLong(_) => {
-                    // Range difference too long: drop loaded messages in this range
-                    // (matching `api/api_updates.cpp:873-880`).
-                    return;
-                }
-            };
-            if is_final || next_pts <= 0 || next_pts == range_pts {
-                return;
+            let session = session.get().await;
+            match self.apply_channel_range(session, channel_id, range_pts, diff, now_ms) {
+                Some(next_pts) => range_pts = next_pts,
+                None => return,
             }
-            range_pts = next_pts;
         }
+    }
+
+    /// Applies one answer to [`channel_range_request`]. Returns the `pts` to ask from next.
+    fn apply_channel_range(
+        &mut self,
+        session: &mut Session,
+        channel_id: ChannelId,
+        request_pts: i32,
+        diff: tl_enums::updates::ChannelDifference,
+        now_ms: u64,
+    ) -> Option<i32> {
+        let (is_final, next_pts) = match diff {
+            tl_enums::updates::ChannelDifference::Empty(e) => (e.r#final, e.pts),
+            tl_enums::updates::ChannelDifference::ChannelDifference(d) => {
+                apply_tl_users_and_chats(session, &d.users, &d.chats);
+                let _ = self.feed_difference_payload(
+                    session,
+                    &d.new_messages,
+                    d.other_updates,
+                    true,
+                    now_ms,
+                );
+                crate::forum::apply_response_topics(
+                    session,
+                    d.topics.as_deref(),
+                    &d.new_messages,
+                    Some(PeerId::from_channel(channel_id)),
+                    (now_ms / 1000) as i32,
+                );
+                (d.r#final, d.pts)
+            }
+            // Range difference too long: drop loaded messages in this range
+            // (matching `api/api_updates.cpp:873-880`).
+            tl_enums::updates::ChannelDifference::TooLong(_) => return None,
+        };
+        (!is_final && next_pts > 0 && next_pts != request_pts).then_some(next_pts)
+    }
+
+    /// Whether `message` may notify and raises the unread count. The startup catch-up brings what
+    /// arrived while the app was closed, but a slow server also sends what arrived after it gave
+    /// the chat list: only the list's own messages are counted there.
+    fn is_new_message(&self, session: &Session, message: &tl_enums::Message) -> bool {
+        !self.startup_catch_up
+            || crate::convert::tl_message_meta(message).is_some_and(|(peer_id, id, _)| {
+                session
+                    .history(peer_id)
+                    .is_some_and(|h| h.counted_till > MsgId::ZERO && id > h.counted_till)
+            })
     }
 
     fn feed_difference_payload(
@@ -3000,7 +3215,7 @@ impl UpdatesHandler {
         //    `api/api_updates.cpp:626`), except during the startup catch-up.
         for msg in new_messages {
             crate::saved_side_log::log_server_message(session, msg, "difference");
-            if self.startup_catch_up {
+            if !self.is_new_message(session, msg) {
                 apply_tl_message(session, msg);
             } else if let Some(m) = message_from_tl(msg, session.self_user_id()) {
                 session.insert_new_unread_message(m);
@@ -3020,6 +3235,11 @@ impl UpdatesHandler {
             }
             if !handling_channel_difference {
                 if let tl_enums::Update::ChannelTooLong(ctl) = u {
+                    let channel_id = ChannelId::from_tl(ctl.channel_id);
+                    if self.is_channel_held(channel_id) {
+                        self.hold_channel_too_long(channel_id, ctl.pts);
+                        continue;
+                    }
                     follow_ups.extend(self.machine.on_channel_too_long(
                         ChannelId::from_tl(ctl.channel_id),
                         ctl.pts,
@@ -3034,15 +3254,19 @@ impl UpdatesHandler {
                     // Match `api/api_updates.cpp:1676-1684`: route channel updates arriving
                     // inside common `getDifference` through per-channel `PtsWaiter` whenever
                     // the channel is loaded (initializing its PTS if needed).
-                    let ch_actions = self.machine.on_channel_update_from_difference(
-                        ChannelUpdateEnvelope {
-                            channel_id,
-                            pts: ch_pts,
-                            pts_count: ch_pts_count,
-                            payload: UpdatePayload::Single(Box::new(u)),
-                        },
-                        now_ms,
-                    );
+                    let envelope = ChannelUpdateEnvelope {
+                        channel_id,
+                        pts: ch_pts,
+                        pts_count: ch_pts_count,
+                        payload: UpdatePayload::Single(Box::new(u)),
+                    };
+                    if self.is_channel_held(channel_id) {
+                        self.hold_channel_update(envelope);
+                        continue;
+                    }
+                    let ch_actions = self
+                        .machine
+                        .on_channel_update_from_difference(envelope, now_ms);
                     for act in ch_actions {
                         match act {
                             UpdateAction::ApplyChannel {
@@ -3201,6 +3425,70 @@ impl UpdatesHandler {
             }
         }
     }
+}
+
+const fn difference_request(pts: i32, date: TimeId, qts: i32) -> tl_fns::updates::GetDifference {
+    tl_fns::updates::GetDifference {
+        pts,
+        pts_limit: None,
+        pts_total_limit: None,
+        date,
+        qts,
+        qts_limit: None,
+    }
+}
+
+/// `updates.getChannelDifference` for the loaded messages `[from, till)` only.
+fn channel_range_request(
+    session: &Session,
+    channel_id: ChannelId,
+    pts: i32,
+    from: MsgId,
+    till: MsgId,
+) -> tl_fns::updates::GetChannelDifference {
+    let max_id = (till.0 - 1).clamp(1, i64::from(i32::MAX)) as i32;
+    let min_id = from.0.clamp(1, i64::from(max_id)) as i32;
+    let limit = (till.0 - from.0).clamp(1, i64::from(i32::MAX)) as i32;
+    tl_fns::updates::GetChannelDifference {
+        force: true,
+        channel: input_channel_for(session, channel_id),
+        filter: tl_enums::ChannelMessagesFilter::ChannelMessagesFilter(
+            tl_types::ChannelMessagesFilter {
+                exclude_new_messages: false,
+                ranges: vec![tl_enums::MessageRange::MessageRange(
+                    tl_types::MessageRange { min_id, max_id },
+                )],
+            },
+        ),
+        pts,
+        limit,
+    }
+}
+
+fn is_channel_inaccessible(err: &InvocationError) -> bool {
+    matches!(
+        err,
+        InvocationError::Rpc(r) if r.name == "CHANNEL_PRIVATE" || r.name == "CHANNEL_INVALID"
+    )
+}
+
+/// The server does not accept the state the session was resumed from (expired PTS or date).
+fn is_saved_state_rejected(err: &ApiError) -> bool {
+    let ApiError::Invocation(InvocationError::Rpc(rpc)) = err else {
+        return false;
+    };
+    let rejected = rpc.code == 400
+        && (rpc.name.contains("PTS")
+            || rpc.name.contains("DATE")
+            || rpc.name.contains("PERSISTENT_TIMESTAMP"));
+    if rejected {
+        warn!(
+            code = rpc.code,
+            error = %rpc.name,
+            "saved updates state rejected by server; falling back to updates.getState"
+        );
+    }
+    rejected
 }
 
 fn single_line(s: &str) -> String {

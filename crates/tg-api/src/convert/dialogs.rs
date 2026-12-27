@@ -10,7 +10,7 @@ use tg_data::{
     EffectId, FolderId, MsgId, PeerId, ReplyInfo, Session, TextWithEntities, TimeId, TypingAction,
     UserId, WebPageDraft,
 };
-use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
+use tg_tl::{Serializable, enums as tl_enums, functions as tl_fns, types as tl_types};
 
 use crate::convert::messages::{
     apply_tl_message, entities_from_tl_for_text, entities_to_tl, input_reply_to_from_reply_info,
@@ -121,6 +121,8 @@ pub fn draft_from_tl(draft: &tl_enums::DraftMessage) -> Option<Draft> {
                         date: s.schedule_date,
                     }
                 }),
+                article: d.rich_message.as_ref().map(Serializable::to_bytes),
+                maybe_sent: false,
             })
         }
     }
@@ -334,6 +336,9 @@ pub fn apply_tl_dialog_in_folder(
                 let current_inbox_before = history.inbox_read_before.map_or(1, |m| m.0);
                 if next_inbox_before >= current_inbox_before {
                     history.unread_count = Some(d.unread_count.max(0));
+                    history.counted_till = history
+                        .counted_till
+                        .max(MsgId(i64::from(d.top_message.max(0))));
                     if d.read_inbox_max_id > 0 {
                         history.inbox_read_before = Some(MsgId(next_inbox_before));
                     }

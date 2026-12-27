@@ -61,7 +61,8 @@ use tg_app_info::dialogs::DialogsShortcut;
 use tg_app_info::info::{InfoBackend, InfoPeerKind, InfoWrapEvent, SharedMediaTab};
 use tg_app_info::statistics::StatisticsScreen;
 use tg_app_media::media::{
-    MediaOverlayWidget, OverlayEvent, PipEvent, PipWindow, RoundFloatEvent, RoundVideoFloat,
+    MediaOverlayWidget, MediaRef, OverlayEvent, PipEvent, PipWindow, RoundFloatEvent,
+    RoundVideoFloat,
 };
 use tg_app_media::stories::AppStoriesHost;
 use tg_app_media::webview::AppWebViewHost;
@@ -875,6 +876,41 @@ impl WindowController {
     /// Saves the text in the open chat's field before the window goes away.
     pub fn save_open_draft(&mut self) {
         self.main_widget.save_open_draft(&mut *self.session_backend);
+        self.shell_extras
+            .saved_windows
+            .save_drafts(&mut *self.session_backend);
+    }
+
+    /// Keeps the text in the separate chat windows, and sends what was sent from them.
+    fn sync_separate_windows(&mut self, ctx: &egui::Context) {
+        let now_ms = u64::try_from(self.elapsed_ms()).unwrap_or_default();
+        for (peer_id, text) in std::mem::take(&mut self.shell_extras.outgoing) {
+            let sent = self.shell_extras.saved_windows.send_from_window(
+                peer_id,
+                &text,
+                &mut *self.session_backend,
+            );
+            if let Err(error) = sent {
+                self.show_user_error(error);
+            }
+        }
+        let chat_open = self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.active_peer().is_zero());
+        if !chat_open && !self.shell_extras.saved_windows.open_windows().is_empty() {
+            self.session_backend.give_back_failed_sends();
+        }
+        if let Some(wait) = self
+            .shell_extras
+            .saved_windows
+            .sync_drafts(&mut *self.session_backend, now_ms)
+        {
+            ctx.request_repaint_after(wait);
+        }
+        if self.shell_extras.saved_windows.take_doubt() {
+            self.show_toast(tg_app_core::user_error::DRAFT_MAY_BE_SENT);
+        }
     }
 
     /// Switches into the authenticated main workspace (`Controller::setupMain`).
@@ -949,12 +985,38 @@ impl WindowController {
             self.box_host.pop_immediate();
         }
         self.media_overlay.close();
+        self.apply_disappearing_events();
+        self.main_widget
+            .history_mut()
+            .finish_view_once(&mut *self.session_backend);
         self.pip_window = None;
         self.round_float.detach();
         self.shell_extras.chat_preview.close();
         self.shell_extras.saved_windows.close_all();
+        self.shell_extras
+            .saved_windows
+            .save_drafts(&mut *self.session_backend);
         self.pending_webview_requests.clear();
         self.pending_overlay_requests.clear();
+    }
+
+    /// Reports view-once and timed photos and videos the viewer showed, and drops the ones
+    /// that were used up.
+    fn apply_disappearing_events(&mut self) {
+        use tg_app_media::media::DisappearingEvent;
+        for event in self.media_overlay.take_disappearing_events() {
+            let done = match event {
+                DisappearingEvent::Shown { peer_id, msg_id } => self
+                    .session_backend
+                    .mark_ttl_media_viewed(PeerId(peer_id), MsgId(msg_id)),
+                DisappearingEvent::Burned { peer_id, msg_id } => self
+                    .session_backend
+                    .expire_ttl_media(PeerId(peer_id), MsgId(msg_id)),
+            };
+            if let Err(err) = done {
+                tracing::warn!("view-once media not reported: {err}");
+            }
+        }
     }
 
     /// Replays activations queued while locked, once the lock is gone.
@@ -1069,6 +1131,9 @@ impl WindowController {
 
     /// Logs out and returns to the Intro flow (`Controller::setupIntro`).
     pub fn logout_to_intro(&mut self) {
+        self.main_widget
+            .history_mut()
+            .finish_view_once(&mut *self.session_backend);
         self.session_backend.logout();
         self.session = None;
         self.layer_stack.hide_all();
@@ -1419,10 +1484,11 @@ impl WindowController {
             return;
         };
         let now_ms = self.elapsed_ms();
-        if let Err(err) =
-            self.media_overlay
-                .open_item(&*self.session_backend, peer_id.0, item_id, now_ms)
-        {
+        if let Err(err) = self.media_overlay.open_message_item(
+            &*self.session_backend,
+            MediaRef::new(peer_id.0, msg_id.0, item_id),
+            now_ms,
+        ) {
             self.show_user_error(tg_app_core::user_error::open_media(&format!("{err:#}")));
         } else {
             self.attach_video_sponsored_for_current(peer_id, msg_id, now_ms);
@@ -1507,10 +1573,9 @@ impl WindowController {
                     return;
                 };
                 let now_ms = self.elapsed_ms();
-                if let Err(err) = self.media_overlay.open_item(
+                if let Err(err) = self.media_overlay.open_message_item(
                     &*self.session_backend,
-                    peer_id.0,
-                    media_id,
+                    MediaRef::new(peer_id.0, item_id, media_id),
                     now_ms,
                 ) {
                     self.show_user_error(tg_app_core::user_error::open_media(&format!("{err:#}")));
@@ -1630,7 +1695,13 @@ impl WindowController {
             tg_app_core::history::backend::HistoryBackend::self_peer(&*self.session_backend).0;
         if target == self_peer && from_peer != self_peer {
             let ids: Vec<i32> = msg_ids.iter().map(|id| id.0).collect();
-            match InfoBackend::forward_messages(&mut *self.session_backend, &[target], &ids, "") {
+            match InfoBackend::forward_messages(
+                &mut *self.session_backend,
+                Some(from_peer),
+                &[target],
+                &ids,
+                "",
+            ) {
                 Ok(_) => {
                     let chat = tg_lang::tr::lng_saved_messages();
                     let text = if count == 1 {
@@ -2194,6 +2265,9 @@ impl WindowController {
                 self.handle_overlay_event(ev, &ctx);
             }
         }
+        self.apply_disappearing_events();
+        self.media_overlay
+            .set_protected_elsewhere(self.main_widget.history().is_view_once_open());
         self.media_overlay
             .sync_screenshot_protection(self.native_hwnd);
         self.media_fullscreen
@@ -2274,6 +2348,12 @@ impl WindowController {
                 .show(&ctx, &mut extras.saved_windows, chat_open)
             {
                 self.show_toast(toast);
+            }
+            self.sync_separate_windows(&ctx);
+            if !self.layer_stack.is_layer_shown()
+                && let Some(note) = self.session_backend.take_unsent_note()
+            {
+                self.show_user_error(tg_app_core::user_error::unsent_note(note));
             }
         }
 
@@ -2485,6 +2565,16 @@ impl WindowController {
                 self.strings.refresh();
                 self.layer_stack
                     .show_toast(format!("Language switched to '{code}'"));
+            }
+            MainWidgetAction::PeerUnavailable { reason, was_open } => {
+                if was_open {
+                    self.layer_stack.show_toast(reason);
+                } else {
+                    self.layer_stack.show_box(ModalBox::Inform {
+                        title: String::new(),
+                        body: reason,
+                    });
+                }
             }
             MainWidgetAction::ToggleFoldersSidebar => {
                 self.settings.folders_sidebar_enabled = !self.settings.folders_sidebar_enabled;
@@ -2845,14 +2935,16 @@ impl WindowController {
                 );
             }
             InfoWrapEvent::OpenShare {
+                from_peer,
                 message_ids,
                 share_link,
             } => {
-                self.box_host.push(
-                    ctx,
-                    BoxKind::Share(ShareBoxState::new(message_ids, share_link)),
-                    &self.theme_manager,
-                );
+                let share = ShareBoxState {
+                    from_peer,
+                    ..ShareBoxState::new(message_ids, share_link)
+                };
+                self.box_host
+                    .push(ctx, BoxKind::Share(share), &self.theme_manager);
             }
             InfoWrapEvent::OpenBlockUser { peer_id, name } => {
                 let suggest_report =
@@ -3229,7 +3321,7 @@ impl WindowController {
                     .notify_external_message(peer_id, &*self.session_backend);
             }
             BoxEvent::ForwardMediaItem {
-                item_id,
+                item,
                 targets,
                 comment,
             } => {
@@ -3239,7 +3331,7 @@ impl WindowController {
                 for target in targets {
                     match tg_app_media::media::backend::MediaBackend::forward_item_to(
                         &*self.session_backend,
-                        item_id,
+                        item,
                         target.0,
                     ) {
                         Ok(()) => {
@@ -3717,7 +3809,7 @@ impl WindowController {
                 }
             }
             BoxEvent::LaunchExternalFileConfirmed {
-                item_id,
+                item,
                 remember_extension,
                 disable_ip_reveal_warning,
             } => {
@@ -3733,7 +3825,7 @@ impl WindowController {
                         settings.core_settings.ip_reveal_warning = false;
                     }
                 }
-                match self.session_backend.open_in_external_app_confirmed(item_id) {
+                match self.session_backend.open_in_external_app_confirmed(item) {
                     Ok(path) => {
                         self.layer_stack
                             .show_toast(format!("Opening {}", path.display()));
@@ -3744,14 +3836,10 @@ impl WindowController {
         }
     }
 
-    /// Requests launching `item_id` (`file_name`) in an external OS application, showing
+    /// Requests launching `item` (`file_name`) in an external OS application, showing
     /// tdesktop's executable / unknown / extensionless / IP-reveal confirmation dialog first
     /// (`Data::LaunchWithWarning` in `data/data_document_resolver.cpp:91`).
-    pub fn request_open_external_item(
-        &mut self,
-        item_id: tg_app_media::media::MediaItemId,
-        file_name: &str,
-    ) {
+    pub fn request_open_external_item(&mut self, item: MediaRef, file_name: &str) {
         if let Some(settings) = self.main_widget.settings() {
             for ext in &settings.core_settings.no_warning_extensions {
                 self.no_warning_extensions.insert(ext.clone());
@@ -3767,12 +3855,12 @@ impl WindowController {
         ) {
             self.media_overlay.close();
             self.box_host.push_immediate(
-                BoxKind::LaunchFileConfirm(build_launch_file_confirm_box(item_id, file_name, kind)),
+                BoxKind::LaunchFileConfirm(build_launch_file_confirm_box(item, file_name, kind)),
                 &self.theme_manager,
             );
             return;
         }
-        match self.session_backend.open_in_external_app_confirmed(item_id) {
+        match self.session_backend.open_in_external_app_confirmed(item) {
             Ok(path) => {
                 self.layer_stack
                     .show_toast(format!("Opening {}", path.display()));
@@ -3796,20 +3884,20 @@ impl WindowController {
                     );
                 }
             }
-            OverlayEvent::Forward(item_id) => {
-                let item = self.session_backend.get_item(item_id);
-                if let Some(ref it) = item
-                    && !it.allows_forward
+            OverlayEvent::Forward(item) => {
+                if self
+                    .session_backend
+                    .get_item(item)
+                    .is_some_and(|it| !it.allows_forward)
                 {
                     self.layer_stack
                         .show_toast("Forwarding is restricted for this chat.");
                     return;
                 }
-                let msg_id = item.map_or(item_id.0 as i32, |it| it.msg_id);
                 self.media_overlay.close();
                 self.box_host.push(
                     ctx,
-                    BoxKind::Share(ShareBoxState::for_media_item(item_id, msg_id)),
+                    BoxKind::Share(ShareBoxState::for_media_item(item)),
                     &self.theme_manager,
                 );
             }
@@ -3823,8 +3911,8 @@ impl WindowController {
                 self.layer_stack
                     .show_toast(format!("Opening {}", path.display()));
             }
-            OverlayEvent::ConfirmOpenExternal { item_id, file_name } => {
-                self.request_open_external_item(item_id, &file_name);
+            OverlayEvent::ConfirmOpenExternal { item, file_name } => {
+                self.request_open_external_item(item, &file_name);
             }
             OverlayEvent::EnterPip(pip) => {
                 self.pip_window = Some(*pip);
@@ -4171,6 +4259,11 @@ mod tests_w8;
 mod tests_sec2a;
 
 #[cfg(test)]
+#[path = "controller_tests_restricted.rs"]
+#[cfg(test)]
+mod tests_restricted;
+
+#[cfg(test)]
 #[path = "controller_tests_3186.rs"]
 #[cfg(test)]
 mod tests_3186;
@@ -4194,6 +4287,31 @@ mod tests {
             },
             std::env::temp_dir().join("rustgram_unified_nav_test.json"),
         )
+    }
+
+    #[test]
+    fn what_was_not_sent_before_the_last_exit_is_shown_once_in_a_box() {
+        let session = MockSession::new(true);
+        session.set_unsent_note("Poll to Mira");
+        let mut ctrl = WindowController::with_session(
+            session,
+            ShellSettings::default(),
+            std::env::temp_dir().join("rustgram_unsent_note_test.json"),
+        );
+        let ctx = egui::Context::default();
+        let frame = |ctrl: &mut WindowController| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| ctrl.show(ui));
+            out.textures_delta.clear();
+        };
+        frame(&mut ctrl);
+        let Some(ModalBox::Inform { title, body }) = ctrl.layer_stack.top_box() else {
+            panic!("no box");
+        };
+        assert_eq!(
+            (title.as_str(), body.as_str()),
+            ("Not everything was sent", "Poll to Mira")
+        );
+        assert_eq!(ctrl.session_backend.take_unsent_note(), None);
     }
 
     #[test]

@@ -29,7 +29,7 @@ use tg_app::info::backend::{InfoBackend, ProfilePhotoRef};
 use tg_app::info::mock::{MockBackend, mock_peers};
 use tg_app::info::{InfoColors, InfoWrapEvent, InfoWrapWidget};
 use tg_app::live::LiveSession;
-use tg_app::media::backend::{MediaItem, MediaItemId, MediaItemKind};
+use tg_app::media::backend::{MediaItem, MediaItemId, MediaItemKind, MediaRef};
 use tg_app::media::mock::{
     MOCK_CHAT_PEER_ID, MOCK_PHOTO_LANDSCAPE_ID, MOCK_PHOTO_PORTRAIT_ID, MockMediaBackend,
 };
@@ -264,7 +264,7 @@ fn wp72_media_viewer_attached_stickers_photo_and_video_kittest() {
             item: MediaItem,
         }
         impl tg_app::media::backend::MediaBackend for SingleVideoBackend {
-            fn get_item(&self, id: MediaItemId) -> Option<MediaItem> {
+            fn get_item(&self, MediaRef { id, .. }: MediaRef) -> Option<MediaItem> {
                 (id == self.item.id).then(|| self.item.clone())
             }
             fn siblings_in_chat(&self, _peer_id: i64, _item_id: MediaItemId) -> Vec<MediaItem> {
@@ -281,22 +281,22 @@ fn wp72_media_viewer_attached_stickers_photo_and_video_kittest() {
             }
             fn save_to_disk(
                 &self,
-                _id: MediaItemId,
+                _item: MediaRef,
                 dest: &std::path::Path,
             ) -> anyhow::Result<PathBuf> {
                 Ok(dest.to_path_buf())
             }
-            fn copy_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+            fn copy_item(&self, _item: MediaRef) -> anyhow::Result<()> {
                 Ok(())
             }
-            fn forward_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+            fn forward_item(&self, _item: MediaRef) -> anyhow::Result<()> {
                 Ok(())
             }
-            fn delete_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+            fn delete_item(&self, _item: MediaRef) -> anyhow::Result<()> {
                 Ok(())
             }
             fn show_in_chat(&self, _peer_id: i64, _msg_id: i32) {}
-            fn open_in_external_app(&self, _id: MediaItemId) -> anyhow::Result<PathBuf> {
+            fn open_in_external_app(&self, _item: MediaRef) -> anyhow::Result<PathBuf> {
                 Ok(PathBuf::from("clip.mp4"))
             }
             fn audio_track_metadata(

@@ -84,8 +84,9 @@ impl RustlsHttpClient {
         let mut builder = reqwest::blocking::Client::builder()
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(HTTP_REQUEST_TIMEOUT);
-        if let Some(url) = tg_transport::http_proxy::current() {
-            builder = builder.proxy(reqwest::Proxy::all(url).map_err(failed)?);
+        let proxy = tg_transport::http_proxy::current();
+        for proxy in tg_app_live::reqwest_proxies(proxy.as_ref()).map_err(failed)? {
+            builder = builder.proxy(proxy);
         }
         builder.build().map_err(failed)
     }

@@ -77,11 +77,9 @@ pub fn send_saved_music_live(
     if tracks.len() == 1 {
         let track = &tracks[0];
         let doc = input_document_from_track(track);
-        let mut msg =
-            live.send_existing_document(peer_id, doc, false, SendMediaOptions::default())?;
-        if msg.media.is_none() {
-            msg.media = Some(audio_attachment_from_track(track));
-        }
+        let shown = audio_attachment_from_track(track);
+        let msg =
+            live.send_existing_document(peer_id, doc, shown, false, SendMediaOptions::default())?;
         return Ok(vec![msg]);
     }
 

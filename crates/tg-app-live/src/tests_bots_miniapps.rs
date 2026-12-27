@@ -108,11 +108,11 @@ impl RpcClient for BotsFakeRpcClient {
 
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
-            if let Some(pos) = q.iter().position(|(c, _)| *c == ctor) {
-                q.remove(pos).map(|(_, r)| r)
-            } else {
-                q.pop_front().map(|(_, r)| r)
-            }
+            // Never another request's answer: the runtime sends requests of its own at any time.
+            q.iter()
+                .position(|(c, _)| *c == ctor)
+                .and_then(|pos| q.remove(pos))
+                .map(|(_, r)| r)
         };
         let raw = next.unwrap_or(Err(InvocationError::Dropped))?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
@@ -735,7 +735,11 @@ fn live_flag_omission_and_prolong_options_conformance() {
         true,
         None,
     );
-    std::thread::sleep(Duration::from_millis(80));
+    assert!(super::tests_reply_targets::wait_until(|| {
+        rpc.captured()
+            .iter()
+            .any(|r| r.ctor == tl_fns::messages::ProlongWebView::CONSTRUCTOR_ID)
+    }));
     handle.stop();
 
     let cap = rpc.captured();

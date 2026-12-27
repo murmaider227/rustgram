@@ -363,6 +363,7 @@ fn peer_list_share_report_delete_username_language_about_tos_and_crop() {
         vec![101, 102],
         Some("https://t.me/rustgram_core".to_owned()),
     );
+    share.from_peer = Some(mock_peers::GROUP_CORE);
     assert!(share.submit(&mut backend).is_err());
     share.toggle_target(mock_peers::USER_MIRA);
     share.toggle_target(mock_peers::GROUP_CORE);

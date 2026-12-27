@@ -9,7 +9,7 @@ use tg_platform::ocr::{OcrLine, OcrRect, OcrResult, OcrWord};
 use tg_platform::smtc::{SmtcCommand, SmtcPlaybackStatus};
 use tg_video::RangeLoader;
 
-use crate::media::backend::{AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId};
+use crate::media::backend::{AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId, MediaRef};
 use crate::media::mock::{MOCK_CHAT_PEER_ID, MOCK_PHOTO_LANDSCAPE_ID, MockMediaBackend};
 use crate::media::overlay::MediaOverlayWidget;
 use crate::media::player_bar::AudioPlayerBar;
@@ -21,7 +21,7 @@ struct CoverInjectingBackend {
 }
 
 impl MediaBackend for CoverInjectingBackend {
-    fn get_item(&self, id: MediaItemId) -> Option<MediaItem> {
+    fn get_item(&self, id: MediaRef) -> Option<MediaItem> {
         self.inner.get_item(id).map(|mut it| {
             if self.force_protected {
                 it.allows_save = false;
@@ -53,19 +53,19 @@ impl MediaBackend for CoverInjectingBackend {
         self.inner.open_range_loader(id)
     }
 
-    fn save_to_disk(&self, id: MediaItemId, destination: &Path) -> anyhow::Result<PathBuf> {
+    fn save_to_disk(&self, id: MediaRef, destination: &Path) -> anyhow::Result<PathBuf> {
         self.inner.save_to_disk(id, destination)
     }
 
-    fn copy_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn copy_item(&self, id: MediaRef) -> anyhow::Result<()> {
         self.inner.copy_item(id)
     }
 
-    fn forward_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn forward_item(&self, id: MediaRef) -> anyhow::Result<()> {
         self.inner.forward_item(id)
     }
 
-    fn delete_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn delete_item(&self, id: MediaRef) -> anyhow::Result<()> {
         self.inner.delete_item(id)
     }
 
@@ -73,7 +73,7 @@ impl MediaBackend for CoverInjectingBackend {
         self.inner.show_in_chat(peer_id, msg_id);
     }
 
-    fn open_in_external_app(&self, id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app(&self, id: MediaRef) -> anyhow::Result<PathBuf> {
         self.inner.open_in_external_app(id)
     }
 

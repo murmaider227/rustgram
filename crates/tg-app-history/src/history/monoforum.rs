@@ -19,6 +19,7 @@ use crate::history::backend::{HistoryBackend, HistoryMessage, Layer233ExtrasBack
 use crate::history::compose::{DraftSaveDue, DraftSaveScheduler, SAVE_DRAFT_TIMEOUT_MS};
 use crate::history::theme::HistoryColors;
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
+use tg_app_core::history::pending_sends::RefusedSend;
 use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
@@ -711,6 +712,36 @@ impl MonoforumSectionWidget {
         self.save_timer.reset();
     }
 
+    /// Takes a refused message, or refused new terms of a post, back; `false` when something else
+    /// is typed or open.
+    pub(crate) fn take_back(
+        &mut self,
+        refused: &RefusedSend,
+        is_admin: bool,
+        now_unix: i32,
+    ) -> bool {
+        let free = match (refused.change_of, &refused.suggest) {
+            (Some(_), _) => self.suggest_box.is_none(),
+            (None, _) => self.compose_text.trim().is_empty() && self.pending_suggest.is_none(),
+        };
+        if !free {
+            return false;
+        }
+        match (refused.change_of, &refused.suggest) {
+            (Some(post), Some(terms)) => {
+                self.suggest_box = Some(SuggestOptionsBoxState {
+                    change_of: Some(post),
+                    ..SuggestOptionsBoxState::new(SuggestMode::Change, is_admin, terms, now_unix)
+                });
+            }
+            _ => {
+                self.compose_text.clone_from(&refused.text.text);
+                self.pending_suggest.clone_from(&refused.suggest);
+            }
+        }
+        true
+    }
+
     /// Stores the field if it changed since the last time.
     pub fn save_field(&mut self, backend: &mut dyn HistoryBackend) {
         let current = self.field_draft();
@@ -849,12 +880,19 @@ impl MonoforumSectionWidget {
                             ui.horizontal(|ui| {
                                 ui.add_space(12.0);
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&msg.sender_name)
-                                            .strong()
-                                            .size(12.5)
-                                            .color(colors.active_text_fg),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&msg.sender_name)
+                                                .strong()
+                                                .size(12.5)
+                                                .color(colors.active_text_fg),
+                                        );
+                                        crate::history::bubble_info::sending_clock(
+                                            ui,
+                                            msg,
+                                            colors.sub_text_fg,
+                                        );
+                                    });
                                     if !msg.text.is_empty() {
                                         ui.label(
                                             egui::RichText::new(&msg.text.text)
@@ -880,7 +918,9 @@ impl MonoforumSectionWidget {
                                         );
                                         if let Some(ev) = paint_suggested_post_card(
                                             ui, msg.id, &sp, is_admin, card_rect, colors,
-                                        ) {
+                                        )
+                                        .filter(|_| !msg.is_sending)
+                                        {
                                             match ev {
                                                 SuggestCardAction::Accept(id) => {
                                                     approve_msg = Some(id);

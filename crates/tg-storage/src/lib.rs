@@ -35,6 +35,7 @@ pub mod session_settings;
 pub mod settings_scheme;
 pub mod streamed_downloader;
 pub mod tdf;
+pub mod viewed_media;
 pub mod write_manager;
 
 pub use account::{AccountMap, AccountStorage, LskKeyType};
@@ -84,6 +85,7 @@ pub use tg_crypto::{
     AuthKey, PasscodeKdf, PasscodeKdfKind, StorageCtrState, StorageEncryptionKey,
     StorageEncryptionKey as EncryptionKey,
 };
+pub use viewed_media::ViewedMediaStore;
 pub use write_manager::{
     AccountWriteScheduler, AsyncWriteManager, DELAYED_WRITE_TIMEOUT, RemoveEntry,
     WRITE_SEARCH_SUGGESTIONS_DELAY, WriteEntry,

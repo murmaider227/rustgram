@@ -31,6 +31,10 @@ use crate::core_types::dto::todo::{
     format_todo_completions_service,
 };
 
+pub use crate::history::pending_sends::{
+    BackgroundFailure, EditDraft, EditStart, FinishedSubmit, ForwardDraft, LocalField, RefusedSend,
+    SendPlace, SubmitKind,
+};
 use crate::history::sections_model::{
     AddPollOptionRequest, AdminLogAdmin, AdminLogEntry, AdminLogFilter, ContactAttachment,
     CreatePollRequest, ForumTopic, ForwardOptions, InlineBotResult, LinkPreviewData,
@@ -954,9 +958,20 @@ pub struct MessageExtra {
     /// The message is protected (`noforwards`, `HistoryItem::forbidsForward`): its text is
     /// not copied and it is not forwarded.
     pub no_forwards: bool,
+    /// The text is the server's reason why the message cannot be shown
+    /// (`Element::unavailableReasonShown`): it is not translated, quoted or edited.
+    pub restricted: bool,
     /// Who reacted, per reaction, when the reaction buttons show userpics instead of counts in
     /// a group or channel (`InlineListData::recent`). Empty: the buttons show counts.
     pub recent_reactors: Vec<RecentReactors>,
+}
+
+impl MessageExtra {
+    /// The media is view-once or has a self-destruct timer: it is not forwarded, saved or copied.
+    #[must_use]
+    pub fn has_timer(&self) -> bool {
+        self.ttl_seconds.is_some_and(|ttl| ttl > 0)
+    }
 }
 
 /// The recent reactors of one reaction button (`InlineListData::recent` entry).
@@ -1291,8 +1306,11 @@ pub struct SendMessageExtended {
     pub media: Option<HistoryMedia>,
     /// Optional target thread key (topic, comments thread, saved sublist).
     pub thread_key: Option<ThreadKey>,
-    /// Optional self-destruct / view-once TTL in seconds (`i32::MAX` = view once).
+    /// Optional self-destruct / view-once TTL in seconds (`i32::MAX` = view once). A backend that
+    /// cannot send the media with it refuses instead of sending it without.
     pub ttl_seconds: Option<i32>,
+    /// Photos and videos are hidden under a spoiler.
+    pub spoiler: bool,
     /// Optional local captured MP4 path for a round video message.
     pub round_video_path: Option<String>,
     /// Optional custom JPEG cover image bytes for a video attachment
@@ -1405,6 +1423,9 @@ pub enum HistoryLiveUpdate {
         /// Error to show, once per failed send.
         error: Option<String>,
     },
+    /// A local message that holds no typed text (a forward, a poll, a place) was not sent; it stays
+    /// in the list. A [`FinishedSubmit`] says why.
+    LocalMessageNotSent(MsgId),
 }
 
 /// Extended peer metadata consumed by the history top bar and status banners.
@@ -1590,6 +1611,108 @@ pub trait HistoryBackend: Send {
         msg_id: MsgId,
         text: TextWithEntities,
     ) -> Result<HistoryMessage, String>;
+
+    /// Starts saving an edit and returns at once; the answer comes from
+    /// [`Self::take_finished_submits`]. The default saves it before returning.
+    fn begin_edit_message(
+        &mut self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+        text: TextWithEntities,
+    ) -> Result<EditStart, String> {
+        self.edit_message(peer_id, msg_id, text)
+            .map(|message| EditStart::Saved(Box::new(message)))
+    }
+
+    /// Edits, Articles and other submits the server answered since the last call, in any chat.
+    fn take_finished_submits(&mut self) -> Vec<FinishedSubmit> {
+        Vec::new()
+    }
+
+    /// Messages of `open` the server refused. They are returned again until
+    /// [`Self::discard_refused_send`] takes them away. Those of other places become the draft of
+    /// their thread, unless it has one.
+    fn refused_sends(&mut self, open: Option<SendPlace>) -> Vec<RefusedSend> {
+        let _ = open;
+        Vec::new()
+    }
+
+    /// No chat is on screen to take [`Self::drain_history_updates`]: texts the server refused
+    /// become the drafts of their chats.
+    fn give_back_failed_sends(&mut self) {}
+
+    /// Failures nothing on screen has shown yet; each is returned once.
+    fn take_background_failures(&mut self) -> Vec<BackgroundFailure> {
+        Vec::new()
+    }
+
+    /// Whether the draft of `thread` was being sent when the application closed: the server may
+    /// have the message too.
+    fn draft_may_be_sent(&self, thread: ThreadKey) -> bool {
+        let _ = thread;
+        false
+    }
+
+    /// Keeps what is in the forward bar of a chat for the next start.
+    fn save_forward_draft(&mut self, peer_id: PeerId, draft: Option<ForwardDraft>) {
+        let _ = (peer_id, draft);
+    }
+
+    /// Takes the messages that wait for the forward bar of a chat since the last exit.
+    fn take_forward_draft(&mut self, peer_id: PeerId) -> Option<ForwardDraft> {
+        let _ = peer_id;
+        None
+    }
+
+    /// What was not sent before the last exit and has no draft: a text for the user, once.
+    fn take_unsent_note(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Keeps the text of a field on this device; an empty one is forgotten.
+    fn save_local_field(&mut self, field: LocalField, text: &str) {
+        let _ = (field, text);
+    }
+
+    /// The text kept for a field.
+    fn load_local_field(&self, field: LocalField) -> String {
+        let _ = field;
+        String::new()
+    }
+
+    /// Keeps the unfinished edit of a chat on this device; `None` when it is saved or cancelled.
+    fn save_edit_draft(&mut self, peer_id: PeerId, draft: Option<EditDraft>) {
+        let _ = (peer_id, draft);
+    }
+
+    /// Makes an unsent Article the draft of its chat, or discards it.
+    fn save_article_draft(
+        &mut self,
+        peer_id: PeerId,
+        article: Option<(tg_tl::types::InputRichMessage, tg_iv::rich_page::RichPage)>,
+    ) {
+        let _ = (peer_id, article);
+    }
+
+    /// The Article that is the draft of a chat.
+    fn load_article_draft(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<crate::core_types::dto::rich_message::RichMessagePayload> {
+        let _ = peer_id;
+        None
+    }
+
+    /// The unfinished edit of a chat.
+    fn load_edit_draft(&self, peer_id: PeerId) -> Option<EditDraft> {
+        let _ = peer_id;
+        None
+    }
+
+    /// The text of a refused message is back in a field: removes the message.
+    fn discard_refused_send(&mut self, local_ids: &[MsgId]) {
+        let _ = local_ids;
+    }
 
     /// Deletes one or more messages from `peer_id`.
     fn delete_messages(
@@ -2041,14 +2164,15 @@ pub trait HistoryBackend: Send {
     }
 
     /// Edits a media message's caption, `invert_media` / `spoiler` flags, and optionally replaces
-    /// the attached media (`messages.editMessage` with `media`).
+    /// the attached media (`messages.editMessage` with `media`). Returns at once like
+    /// [`Self::begin_edit_message`].
     fn edit_message_media(
         &mut self,
         peer_id: PeerId,
         msg_id: MsgId,
         request: crate::core_types::dto::edit_caption::EditMediaCaptionRequest,
-    ) -> Result<HistoryMessage, String> {
-        self.edit_message(peer_id, msg_id, request.caption)
+    ) -> Result<EditStart, String> {
+        self.begin_edit_message(peer_id, msg_id, request.caption)
     }
 
     /// Translates `msg_id` to `target_lang` (UI hook; backend implementation).
@@ -2406,6 +2530,7 @@ pub trait HistoryBackend: Send {
     }
 
     /// Sends a Layer-233 rich document message (`messages.sendMessage` with `rich_message`).
+    /// A message with a local id is still being sent: see [`Self::take_finished_submits`].
     fn send_rich_message(
         &mut self,
         _peer_id: PeerId,
@@ -2417,7 +2542,22 @@ pub trait HistoryBackend: Send {
         Err("Rich messages are not supported by this backend.".to_owned())
     }
 
+    /// [`Self::send_rich_message`] for an Article that is not the draft of its chat: the draft
+    /// there is another Article and stays.
+    fn send_rich_message_beside_draft(
+        &mut self,
+        peer_id: PeerId,
+        input: tg_tl::types::InputRichMessage,
+        page: tg_iv::rich_page::RichPage,
+        reply_to: Option<MsgId>,
+        silent: bool,
+    ) -> Result<HistoryMessage, String> {
+        self.send_rich_message(peer_id, input, page, reply_to, silent)
+    }
+
     /// Edits an existing rich document message (`messages.editMessage` with `rich_message`).
+    /// Returns the message as it will look; [`Self::take_finished_submits`] tells whether the
+    /// server took it.
     fn edit_rich_message(
         &mut self,
         _peer_id: PeerId,
@@ -2599,8 +2739,22 @@ pub trait HistoryBackend: Send {
         Err("Deleting poll options is not supported by this backend.".to_owned())
     }
 
-    /// Marks a view-once / self-destructing media message as viewed (`messages.readMessageContents`).
+    /// Marks a view-once / self-destructing media message as viewed
+    /// (`messages.readMessageContents`): its first frame or sound is out. Never blocks. Timed
+    /// media starts its countdown and expires by itself.
     fn mark_ttl_media_viewed(&mut self, _peer_id: PeerId, _msg_id: MsgId) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Why `peer_id` cannot be opened, in the server's words
+    /// (`PeerData::computeUnavailableReason`); `None` for a chat that can.
+    fn peer_unavailable_reason(&self, _peer_id: PeerId) -> Option<String> {
+        None
+    }
+
+    /// Drops the file of received view-once media that was viewed and is closed now
+    /// (`HistoryItem::clearMediaAsExpired`).
+    fn expire_ttl_media(&mut self, _peer_id: PeerId, _msg_id: MsgId) -> Result<(), String> {
         Ok(())
     }
 

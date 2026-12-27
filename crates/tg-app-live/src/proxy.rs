@@ -20,7 +20,7 @@ use tg_session::{
     check_web_proxy_endpoint, core_proxy_to_transport, generate_bridge_nonce,
     load_proxy_settings_from_tdata, register_active_web_proxy_bridge, resolve_effective_proxy,
     save_proxy_settings_to_tdata, start_web_proxy_bridge, transport_proxy_to_core,
-    unregister_active_web_proxy_bridge, web_proxy_bridge_url,
+    unregister_active_web_proxy_bridge, use_proxy_for_web_requests, web_proxy_bridge_url,
 };
 use tg_transport::ProxyType as TransportProxyType;
 use tg_webview::{
@@ -203,8 +203,9 @@ impl LiveProxyController {
         }
 
         let controller = Self { inner };
-        let initial_effective = resolve_effective_proxy(&controller.proxy_settings());
-        tg_transport::http_proxy::set_current(&initial_effective);
+        let settings = controller.proxy_settings();
+        let initial_effective = resolve_effective_proxy(&settings);
+        use_proxy_for_web_requests(&settings, &initial_effective);
         controller.sync_web_proxy_bridge(&initial_effective);
         controller
     }
@@ -265,7 +266,7 @@ impl LiveProxyController {
             runner.update_settings(next.clone());
         }
         let effective = resolve_effective_proxy(next);
-        tg_transport::http_proxy::set_current(&effective);
+        use_proxy_for_web_requests(next, &effective);
         self.sync_web_proxy_bridge(&effective);
 
         if let Some(ref rpc) = self.inner.rpc {

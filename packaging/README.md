@@ -9,8 +9,9 @@ pull request to another project's repository and needs the maintainer's explicit
 | `windows/` | Inno Setup script used for the installer (see also `installer/tgfork.iss`) | `Rustgram-Setup-<version>-win-x64.exe` |
 | `winget/manifests/r/Rustgram/Rustgram/<version>/` | winget `Rustgram.Rustgram`, the installer | `Rustgram-Setup-<version>-win-x64.exe` |
 | `scoop/rustgram.json` | Scoop `rustgram`, the portable zip | `rustgram-<version>-win-x64-portable.zip` |
+| `crates-io/rustgram-desktop/` | crates.io `rustgram-desktop`, a small installer (`cargo install`) | the portable zip or `rustgram-<version>-linux-x64.tar.gz` |
 
-Both currently point at **v0.1.0-alpha.2**, with the SHA-256 values GitHub reports for its assets
+The winget and Scoop manifests currently point at **v0.1.0-alpha.2**, with the SHA-256 values GitHub reports for its assets
 (the same values as the release's `SHA256SUMS.txt`).
 
 ## Before the first submission
@@ -83,3 +84,9 @@ the same command or by the community.
 - The [Extras bucket](https://github.com/ScoopInstaller/Extras): open a pull request adding
   `bucket/rustgram.json`. Check its contribution rules first; Extras is selective about
   pre-release software.
+
+**crates.io**: `cargo publish --dry-run` in `crates-io/rustgram-desktop/`, then `cargo publish` with the maintainer's
+crates.io account. A published version cannot be replaced or deleted, only yanked. The package looks up the newest
+release itself, so a new release of the client needs no new version of it, as long as the names of the release files, the
+format of `SHA256SUMS.txt` and the place of the program in the archives stay the same. It is outside the workspace:
+`tools/check.py` does not test it, so run `cargo test` and `cargo clippy --all-targets -- -D warnings` in its folder.

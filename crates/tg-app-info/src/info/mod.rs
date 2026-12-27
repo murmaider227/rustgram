@@ -367,8 +367,14 @@ impl InfoBackend for SinglePeerFallback {
     fn update_username(&mut self, id: PeerId, u: &str) -> Result<(), String> {
         self.inner.update_username(id, u)
     }
-    fn forward_messages(&mut self, t: &[PeerId], m: &[i32], c: &str) -> Result<usize, String> {
-        self.inner.forward_messages(t, m, c)
+    fn forward_messages(
+        &mut self,
+        from: Option<PeerId>,
+        t: &[PeerId],
+        m: &[i32],
+        c: &str,
+    ) -> Result<usize, String> {
+        self.inner.forward_messages(from, t, m, c)
     }
     fn delete_messages(&mut self, id: PeerId, m: &[i32], rev: bool) -> Result<usize, String> {
         self.inner.delete_messages(id, m, rev)

@@ -53,6 +53,7 @@ use tg_tl::{
 };
 use tokio::sync::broadcast;
 
+use super::tests_reply_targets::is_background_request;
 use crate::LiveSession;
 use crate::history_sections::ForumTopicEdit;
 use crate::search_and_info::{GlobalSearchCursor, InChatSearchParams, SharedMediaFilter};
@@ -117,6 +118,9 @@ impl RpcClient for FakeRpcClient {
             .expect("lock recorded")
             .push((ctor, bytes));
 
+        if is_background_request(ctor) {
+            return Err(InvocationError::Dropped);
+        }
         let next = self.responses.lock().expect("lock responses").pop_front();
         match next {
             Some((expected, res)) => {

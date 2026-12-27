@@ -2025,6 +2025,9 @@ pub struct Message {
     pub paid_message_stars: Option<i64>,
     /// Optional reply markup (inline keyboard, reply keyboard, force reply, or hide).
     pub reply_markup: Option<ReplyMarkup>,
+    /// The server's restriction reasons; while one applies, `content` holds its text
+    /// ([`Message::set_restrictions`]).
+    pub restrictions: Option<Box<crate::session::MessageRestrictions>>,
 }
 
 impl Message {
@@ -2068,6 +2071,7 @@ impl Message {
             shortcut_id: None,
             paid_message_stars: None,
             reply_markup: None,
+            restrictions: None,
         }
     }
 
@@ -2108,6 +2112,7 @@ impl Message {
             shortcut_id: None,
             paid_message_stars: None,
             reply_markup: None,
+            restrictions: None,
         }
     }
 

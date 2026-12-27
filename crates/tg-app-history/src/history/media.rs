@@ -119,8 +119,6 @@ pub enum MediaInteraction {
         msg_id: MsgId,
         /// Media kind.
         kind: tg_app_info::boxes::self_destruct::ViewOnceMediaKind,
-        /// Wire `ttl_seconds` (`i32::MAX` = view once, `1..=60` = timed seconds).
-        ttl_seconds: i32,
     },
     /// User clicked an interactive Story share / mention card (`history_view_story_mention.cpp`).
     OpenStory {
@@ -483,7 +481,16 @@ fn paint_history_media_internal(
         HistoryMedia::Contact(contact) => paint_contact(ui, msg_id, contact, rect, colors),
         HistoryMedia::RoundVideo(rv) => {
             let base = if let Some(rt) = runtime {
-                paint_round_video_inline(ui, peer_id, msg_id, sender_name, rv, rect, colors, rt);
+                let _ = paint_round_video_inline(
+                    ui,
+                    peer_id,
+                    msg_id,
+                    sender_name,
+                    rv,
+                    rect,
+                    colors,
+                    rt,
+                );
                 None
             } else {
                 paint_round_video(ui, msg_id, rv, rect, colors)

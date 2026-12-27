@@ -1,5 +1,5 @@
 //! Focused timings for the send/receive hot path (TGB-3059). Ignored by default; run with
-//! `cargo test -p tg-mtproto --test wave6_timing -- --ignored --nocapture`.
+//! `cargo test -p tg-mtproto --test all wave6_timing -- --ignored --nocapture`.
 //! Prints numbers only; it asserts nothing about speed.
 
 use std::hint::black_box;

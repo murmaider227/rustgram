@@ -374,3 +374,59 @@ pub fn send_message(raw: &str, target: SendTarget) -> UserFacingError {
         _ => toast(name.to_owned()),
     }
 }
+
+/// A message was refused while its list was not on screen. tdesktop shows nothing there; here the
+/// text moved into a draft, so the user is told.
+#[must_use]
+pub fn unsent_message(raw: &str) -> UserFacingError {
+    let failure = ApiFailure::parse("messages.sendMessage", raw);
+    let reason = match failure.error_type() {
+        Some(name) if name.starts_with("SLOWMODE_WAIT_") => " Slow mode is on.",
+        Some("TOPIC_CLOSED") => " The topic is closed.",
+        Some("CHAT_WRITE_FORBIDDEN" | "CHAT_SEND_PLAIN_FORBIDDEN" | "USER_BANNED_IN_CHANNEL") => {
+            " You can't write there."
+        }
+        _ => "",
+    };
+    toast(format!(
+        "A message was not sent.{reason} Its text is kept where you wrote it."
+    ))
+}
+
+/// Deleting messages. tdesktop has no failure handler; here the messages come back, so the user is
+/// told.
+#[must_use]
+pub fn delete_messages(raw: &str, count: usize, scheduled: bool) -> UserFacingError {
+    let failure = ApiFailure::parse("messages.deleteMessages", raw);
+    let one = count == 1;
+    let reason = match failure.error_type() {
+        Some("MESSAGE_DELETE_FORBIDDEN" | "CHAT_ADMIN_REQUIRED" | "CHAT_WRITE_FORBIDDEN") => {
+            " You don't have the right to delete it."
+        }
+        _ => "",
+    };
+    let place = if scheduled {
+        "list of scheduled messages"
+    } else {
+        "chat"
+    };
+    toast(if one {
+        format!("The message was not deleted.{reason} It is back in the {place}.")
+    } else {
+        let reason = reason.replace("delete it", "delete them");
+        format!("{count} messages were not deleted.{reason} They are back in the {place}.")
+    })
+}
+
+/// A draft was being sent when the application closed: nobody knows whether the server has it.
+pub const DRAFT_MAY_BE_SENT: &str = "This text was being sent when Rustgram closed. It may have \
+     been sent already: look at the chat before you send it again.";
+
+/// Messages that were not sent when the application closed, one in each line of `text`.
+#[must_use]
+pub fn unsent_note(text: String) -> UserFacingError {
+    UserFacingError::Inform {
+        title: Some("Not everything was sent".to_owned()),
+        text,
+    }
+}

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Pos2, Rect, Vec2};
 use image::{ImageFormat, Rgba, RgbaImage};
-use tg_app::media::backend::{MediaBackend, MediaItem, MediaItemId};
+use tg_app::media::backend::{MediaBackend, MediaItem, MediaItemId, MediaRef};
 use tg_app::media::mock::MockMediaBackend;
 use tg_app::media::overlay::MediaOverlayWidget;
 use tg_app_core::dialogs::backend::{DialogItem, DialogListQuery};
@@ -238,7 +238,7 @@ fn landscape_png() -> Vec<u8> {
 }
 
 impl MediaBackend for SessionMediaBackend {
-    fn get_item(&self, id: MediaItemId) -> Option<MediaItem> {
+    fn get_item(&self, MediaRef { id, .. }: MediaRef) -> Option<MediaItem> {
         self.items.iter().find(|i| i.id == id).cloned()
     }
     fn siblings_in_chat(&self, _peer_id: i64, _item_id: MediaItemId) -> Vec<MediaItem> {
@@ -253,20 +253,20 @@ impl MediaBackend for SessionMediaBackend {
     ) -> anyhow::Result<Arc<dyn tg_video::RangeLoader>> {
         anyhow::bail!("no video in this fixture")
     }
-    fn save_to_disk(&self, _id: MediaItemId, dest: &Path) -> anyhow::Result<PathBuf> {
+    fn save_to_disk(&self, _item: MediaRef, dest: &Path) -> anyhow::Result<PathBuf> {
         Ok(dest.to_path_buf())
     }
-    fn copy_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+    fn copy_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
-    fn forward_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+    fn forward_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
-    fn delete_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+    fn delete_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
     fn show_in_chat(&self, _peer_id: i64, _msg_id: i32) {}
-    fn open_in_external_app(&self, _id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app(&self, _item: MediaRef) -> anyhow::Result<PathBuf> {
         Ok(PathBuf::from("photo.jpg"))
     }
     fn audio_track_metadata(

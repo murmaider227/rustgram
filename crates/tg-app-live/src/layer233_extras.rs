@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use tg_api::RpcClient;
+use tg_api::SendOptions;
 use tg_api::convert::{
     apply_tl_users_and_chats, entities_from_tl_for_text, input_peer_for, message_from_tl,
 };
@@ -32,13 +33,16 @@ use tg_data::{
 use tg_text::TextWithEntities;
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 
+use crate::background_sends::{MediaSend, MediaSource};
 use crate::bridge::LiveBridgeState;
 use crate::convert::{
     avatar_rgb_for_color_index, from_data_peer, message_to_history_message, now_unix_i32,
     peer_display_title, to_data_msg, to_data_peer, ui_text_to_data_text, ui_text_to_tl_entities,
 };
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::section_sends::{SectionText, SentContent};
 use crate::session::LiveSession;
+use crate::upload::SendMediaOptions;
 use tg_app_core::core_types::dto::factcheck::{FactCheckBatcher, FactCheckData};
 use tg_app_core::core_types::dto::monoforum::{
     MonoforumSublist, SuggestApprovalDecision, SuggestOptions, SuggestedCurrency,
@@ -48,8 +52,12 @@ use tg_app_core::core_types::dto::sponsored::{
     SponsoredMessageItem, SponsoredMessagesState, SponsoredPeerList, SponsoredPlacementMode,
     SponsoredReportOption, SponsoredReportOutcome,
 };
-use tg_app_core::core_types::dto::todo::{CreateTodoListRequest, TodoItemInput, TodoToggleBatcher};
-use tg_app_core::history::backend::{HistoryMessage, Layer233ExtrasBackend};
+use tg_app_core::core_types::dto::todo::{
+    CreateTodoListRequest, TodoItemInput, TodoListAttachment, TodoTaskItem, TodoToggleBatcher,
+};
+use tg_app_core::history::backend::{HistoryMedia, HistoryMessage, Layer233ExtrasBackend};
+use tg_app_core::history::pending_sends::{SendPlace, SubmitKind};
+use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{FullMsgId, MsgId, PeerId};
 
 /// Default timeout for synchronous Layer-233 RPC invocations.
@@ -369,35 +377,53 @@ pub(crate) fn suggest_options_from_tl(post: &tl_enums::SuggestedPost) -> Suggest
     }
 }
 
-/// Adds the message a direct-messages request created to the thread on screen.
-fn add_sent_monoforum_message(
+/// Adds a sent direct message to its list, in place of the pending one `local_id`.
+pub(crate) fn show_sent_direct_message(
     live: &LiveSession,
-    updates: &tl_enums::Updates,
     monoforum_peer_id: PeerId,
     sublist_peer_id: PeerId,
+    local_id: MsgId,
+    message: HistoryMessage,
     suggest: Option<&SuggestOptions>,
-) -> Option<HistoryMessage> {
-    let (peer, id) = apply_updates_to_session(live, updates).last().copied()?;
-    let msg = read_session(live, |s| {
-        s.message(DataFullMsgId::new(to_data_peer(peer), to_data_msg(id)))
-            .map(|m| message_to_history_message(s, m))
-    })?;
+) {
     with_state(live, |st| {
-        if let Some(opts) = suggest {
+        st.suggested_posts.remove(&(monoforum_peer_id, local_id));
+        if let Some(offer) = suggest {
             st.suggested_posts
-                .entry((monoforum_peer_id, msg.id))
-                .or_insert_with(|| SuggestedPostData {
-                    price: opts.price,
-                    schedule_date: opts.schedule_date,
-                    ..SuggestedPostData::default()
-                });
+                .entry((monoforum_peer_id, message.id))
+                .or_insert_with(|| offered_post(offer));
         }
-        st.monoforum_messages
+        let list = st
+            .monoforum_messages
             .entry((monoforum_peer_id, sublist_peer_id))
-            .or_default()
-            .push(msg.clone());
+            .or_default();
+        if let Some(shown) = list.iter_mut().find(|m| m.id == message.id) {
+            *shown = message;
+        } else {
+            list.push(message);
+        }
     });
-    Some(msg)
+}
+
+fn offered_post(offer: &SuggestOptions) -> SuggestedPostData {
+    SuggestedPostData {
+        price: offer.price,
+        schedule_date: offer.schedule_date,
+        ..SuggestedPostData::default()
+    }
+}
+
+/// Shows the offer of a direct message that is still being sent.
+fn show_pending_offer(
+    live: &LiveSession,
+    monoforum_peer_id: PeerId,
+    local_id: MsgId,
+    offer: &SuggestOptions,
+) {
+    with_state(live, |st| {
+        st.suggested_posts
+            .insert((monoforum_peer_id, local_id), offered_post(offer));
+    });
 }
 
 fn sponsored_message_from_tl(msg: &tl_enums::SponsoredMessage) -> SponsoredMessageItem {
@@ -536,44 +562,32 @@ impl Layer233ExtrasBackend for LiveSession {
         peer_id: PeerId,
         request: CreateTodoListRequest,
     ) -> Result<HistoryMessage, String> {
-        let input_peer =
-            resolve_input_peer(self, peer_id).ok_or_else(|| "Peer not found.".to_owned())?;
-        let random_id = with_state(self, Layer233LiveState::next_random_id);
         let media = read_session(self, |s| todo_request_to_input_media(&request, s));
-        let req = tl_fns::messages::SendMedia {
-            silent: false,
-            background: false,
-            clear_draft: false,
-            noforwards: false,
+        self.queue_media(MediaSend {
+            kind: SubmitKind::Checklist,
+            target: peer_id,
+            place: None,
+            reply: None,
+            media: MediaSource::Ready(Box::new(media)),
+            shown: HistoryMedia::TodoList(TodoListAttachment {
+                title: request.title,
+                items: request
+                    .items
+                    .into_iter()
+                    .map(|item| TodoTaskItem {
+                        id: item.id,
+                        text: item.text,
+                        completed_by: None,
+                        completed_by_name: None,
+                        completion_date: 0,
+                    })
+                    .collect(),
+                others_can_append: request.others_can_append,
+                others_can_complete: request.others_can_complete,
+            }),
+            options: SendMediaOptions::default(),
             update_stickersets_order: false,
-            invert_media: false,
-            allow_paid_floodskip: false,
-            peer: input_peer,
-            reply_to: None,
-            media,
-            message: String::new(),
-            random_id,
-            reply_markup: None,
-            entities: None,
-            schedule_date: None,
-            schedule_repeat_period: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-        };
-        let updates = invoke_rpc(self, req)?;
-        let touched = apply_updates_to_session(self, &updates);
-        if let Some((tp, tm)) = touched.last().copied()
-            && let Some(msg) = read_session(self, |s| {
-                s.message(DataFullMsgId::new(to_data_peer(tp), to_data_msg(tm)))
-                    .map(|m| message_to_history_message(s, m))
-            })
-        {
-            return Ok(msg);
-        }
-        Err("Checklist created but server returned no message object.".to_owned())
+        })
     }
 
     fn edit_todo_list(
@@ -1114,11 +1128,19 @@ impl Layer233ExtrasBackend for LiveSession {
         monoforum_peer_id: PeerId,
         sublist_peer_id: PeerId,
     ) -> Vec<HistoryMessage> {
-        if let Some(cached) = with_state(self, |st| {
+        self.settle_section_sends();
+        if let Some(mut cached) = with_state(self, |st| {
             st.monoforum_messages
                 .get(&(monoforum_peer_id, sublist_peer_id))
                 .cloned()
         }) {
+            self.append_pending_of_thread(
+                ThreadKey::SavedSublist {
+                    peer_id: monoforum_peer_id,
+                    sublist_peer_id,
+                },
+                &mut cached,
+            );
             return cached;
         }
         let (Some(parent_ip), Some(sub_ip)) = (
@@ -1238,49 +1260,38 @@ impl Layer233ExtrasBackend for LiveSession {
         text: TextWithEntities,
         suggest: Option<SuggestOptions>,
     ) -> Result<HistoryMessage, String> {
-        let parent_ip = resolve_input_peer(self, monoforum_peer_id)
-            .ok_or_else(|| "Monoforum peer not found.".to_owned())?;
+        if resolve_input_peer(self, monoforum_peer_id).is_none() {
+            return Err("Monoforum peer not found.".to_owned());
+        }
         let sub_ip = resolve_input_peer(self, sublist_peer_id)
             .ok_or_else(|| "Sublist peer not found.".to_owned())?;
-        let random_id = with_state(self, Layer233LiveState::next_random_id);
-        let entities = read_session(self, |s| ui_text_to_tl_entities(&text, s));
-        let req = tl_fns::messages::SendMessage {
-            no_webpage: false,
-            silent: false,
-            background: false,
-            clear_draft: true,
-            noforwards: false,
-            update_stickersets_order: false,
-            invert_media: false,
-            allow_paid_floodskip: false,
-            peer: parent_ip,
-            reply_to: Some(tl_enums::InputReplyTo::MonoForum(
+        let message = self.queue_section_send(SectionText {
+            place: SendPlace::thread(ThreadKey::SavedSublist {
+                peer_id: monoforum_peer_id,
+                sublist_peer_id,
+            }),
+            target: monoforum_peer_id,
+            content: SentContent {
+                text,
+                suggest: suggest.clone(),
+                ..SentContent::default()
+            },
+            reply: Some(tl_enums::InputReplyTo::MonoForum(
                 tl_types::InputReplyToMonoForum {
                     monoforum_peer_id: sub_ip,
                 },
             )),
-            message: text.text.clone(),
-            random_id,
-            reply_markup: None,
-            entities: (!entities.is_empty()).then_some(entities),
-            schedule_date: None,
-            schedule_repeat_period: None,
             send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            allow_paid_stars: None,
-            suggested_post: suggest.as_ref().map(suggest_options_to_tl),
-            rich_message: None,
-        };
-        let updates = invoke_rpc(self, req)?;
-        add_sent_monoforum_message(
-            self,
-            &updates,
-            monoforum_peer_id,
-            sublist_peer_id,
-            suggest.as_ref(),
-        )
-        .ok_or_else(|| "Monoforum message sent but server returned no message object.".to_owned())
+            options: SendOptions {
+                clear_draft: true,
+                suggested_post: suggest.as_ref().map(suggest_options_to_tl),
+                ..SendOptions::default()
+            },
+        })?;
+        if let Some(offer) = &suggest {
+            show_pending_offer(self, monoforum_peer_id, message.id, offer);
+        }
+        Ok(message)
     }
 
     fn suggest_post_changes(
@@ -1303,13 +1314,27 @@ impl Layer233ExtrasBackend for LiveSession {
         };
         // Port of `Api::SendSuggest`: the post is forwarded into its own chat as an answer to
         // itself, with the new terms; the sender's name stays only on a forwarded post.
-        let is_forward = read_session(self, |s| {
-            s.message(DataFullMsgId::new(
+        let (is_forward, stored, own, own_name) = read_session(self, |s| {
+            let post = s.message(DataFullMsgId::new(
                 to_data_peer(monoforum_peer_id),
                 to_data_msg(msg_id),
-            ))
-            .is_some_and(|m| m.forward_from.is_some())
+            ));
+            let own = s.self_peer_id();
+            (
+                post.is_some_and(|m| m.forward_from.is_some()),
+                post.map(|m| message_to_history_message(s, m)),
+                from_data_peer(own),
+                peer_display_title(s, own),
+            )
         });
+        let shown = with_state(self, |st| {
+            st.monoforum_messages
+                .get(&(monoforum_peer_id, sublist_peer_id))
+                .and_then(|list| list.iter().find(|m| m.id == msg_id).cloned())
+        });
+        let post = shown
+            .or(stored)
+            .ok_or_else(|| "The suggested post is not loaded.".to_owned())?;
         let random_id = with_state(self, Layer233LiveState::next_random_id);
         let req = tl_fns::messages::ForwardMessages {
             silent: false,
@@ -1348,16 +1373,31 @@ impl Layer233ExtrasBackend for LiveSession {
             allow_paid_stars: None,
             suggested_post: Some(suggest_options_to_tl(&suggest)),
         };
-        let updates = invoke_rpc(self, req)?;
-        // The answer may come without the message itself: then the update stream brings it.
-        let _ = add_sent_monoforum_message(
-            self,
-            &updates,
+        let copy = HistoryMessage {
+            from_id: own,
+            sender_name: own_name,
+            date_unix: now_unix_i32(),
+            outgoing: true,
+            is_read: false,
+            reply: None,
+            reactions: Vec::new(),
+            ..post
+        };
+        let local_id = self.queue_section_forward(
+            SendPlace::thread(ThreadKey::SavedSublist {
+                peer_id: monoforum_peer_id,
+                sublist_peer_id,
+            }),
             monoforum_peer_id,
-            sublist_peer_id,
-            Some(&suggest),
+            copy,
+            SentContent {
+                suggest: Some(suggest.clone()),
+                change_of: Some(msg_id),
+                ..SentContent::default()
+            },
+            req,
         );
-        self.bridge_state().notify_ui();
+        show_pending_offer(self, monoforum_peer_id, local_id, &suggest);
         Ok(())
     }
 

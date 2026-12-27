@@ -496,12 +496,19 @@ pub struct Draft {
     pub effect_id: Option<crate::id::EffectId>,
     /// Offer of a suggested post, kept even without a text.
     pub suggest: Option<DraftSuggest>,
+    /// An Article instead of a text: the serialized TL `RichMessage` (`Draft::richMessage`).
+    pub article: Option<Vec<u8>>,
+    /// The application closed while this text was being sent: the server may have it.
+    pub maybe_sent: bool,
 }
 
 impl Draft {
-    /// Returns `true` if this draft has no visible text, no reply target and no offer.
+    /// Returns `true` if this draft has no visible text, no reply target, no offer and no Article.
     pub fn is_empty(&self) -> bool {
-        self.text.text.trim().is_empty() && self.reply.is_none() && self.suggest.is_none()
+        self.text.text.trim().is_empty()
+            && self.reply.is_none()
+            && self.suggest.is_none()
+            && self.article.is_none()
     }
 }
 
@@ -673,6 +680,9 @@ pub struct History {
     pub outbox_read_before: Option<MsgId>,
     /// Server-reported or locally tracked unread message count (`None` = unknown).
     pub unread_count: Option<i32>,
+    /// The newest message when the server sent `unread_count` and the mention count with the
+    /// dialog: they include every message up to it, also those that arrive here only later.
+    pub counted_till: MsgId,
     /// Explicit "Mark as Unread" flag (`dialog.unread_mark`).
     pub unread_mark: bool,
     /// Keeps chat visible in `NoRead` filters while currently open.
@@ -715,6 +725,7 @@ impl History {
             inbox_read_before: None,
             outbox_read_before: None,
             unread_count: None,
+            counted_till: MsgId::ZERO,
             unread_mark: false,
             fake_unread_while_opened: false,
             unread_mentions_count: 0,

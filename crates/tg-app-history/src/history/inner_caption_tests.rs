@@ -177,3 +177,34 @@ fn cyrillic_text_with_full_last_line_keeps_time_off_the_text() {
         assert_text_inside_bubble(ui, &message("Так", None), "short text");
     });
 }
+
+#[test]
+fn the_menu_of_a_view_once_voice_message_does_not_offer_to_keep_it() {
+    let store = crate::history::mock::MockHistoryStore::new();
+    let peer = PeerId::from_user(1001);
+    let info = HistoryBackend::peer_info(&store, peer).expect("peer");
+    let mut msg = message("", None);
+    msg.media = Some(HistoryMedia::Voice(
+        crate::history::backend::VoiceAttachment {
+            duration_secs: 5,
+            waveform_5bit: Vec::new(),
+            size_bytes: 1_000,
+            is_unread: true,
+            transcription: None,
+        },
+    ));
+    msg.extra.ttl_seconds = Some(i32::MAX);
+    msg.extra.no_forwards = true;
+    let ids: Vec<String> = build_context_menu_items(&msg, &info, false)
+        .into_iter()
+        .filter_map(|item| match item {
+            MenuItem::Action { id, .. } => Some(id.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(!ids.iter().any(|id| id == "save_ringtone"), "{ids:?}");
+    for kept in ["forward", "save_as", "save_gif", "copy_text"] {
+        assert!(!ids.iter().any(|id| id == kept), "{kept}: {ids:?}");
+    }
+    assert!(ids.iter().any(|id| id == "delete"), "{ids:?}");
+}

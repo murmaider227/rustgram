@@ -13,6 +13,7 @@
 //! - `Telegram/SourceFiles/settings/sections/settings_local_storage.cpp`
 
 mod lru;
+mod memory_only;
 mod refresh;
 mod store;
 
@@ -230,6 +231,9 @@ struct Shared {
     /// Keys whose download the user cancelled (`PhotoData::cancel`, kept for the session like
     /// tdesktop's `CancelledFileLoader`): not downloaded automatically again.
     cancelled: HashSet<String>,
+    /// Keys of view-once and timed media: their bytes are never written to disk
+    /// ([`LiveMediaCache::keep_ttl_media_off_disk`]).
+    memory_only: HashSet<String>,
 }
 
 impl Shared {
@@ -255,6 +259,7 @@ impl Shared {
             misses: HashSet::new(),
             reading: HashSet::new(),
             cancelled: HashSet::new(),
+            memory_only: HashSet::new(),
         }
     }
 
@@ -561,6 +566,14 @@ impl LiveMediaCache {
         }
         let owned_key = key.to_owned();
         let data: Arc<[u8]> = Arc::from(bytes);
+        {
+            let mut guard = self.lock();
+            if guard.memory_only.contains(key) {
+                guard.note_stored(key);
+                guard.remember(key, &data);
+                return Ok(());
+            }
+        }
         let for_store = Arc::clone(&data);
         let result = self
             .actor
@@ -1038,9 +1051,12 @@ impl LiveMediaCache {
         self.lock().cancelled.contains(key)
     }
 
-    /// Lets a cancelled `key` download again.
+    /// Lets a cancelled `key` download again, and one that just failed without its cooldown:
+    /// the user asked for it.
     pub fn resume_download(&self, key: &str) {
-        self.lock().cancelled.remove(key);
+        let mut guard = self.lock();
+        guard.cancelled.remove(key);
+        guard.failed_at.remove(key);
     }
 
     /// State of a photo that is not downloaded automatically (auto-download is off for the
@@ -1125,6 +1141,7 @@ impl LiveMediaCache {
         let MessageContent::Regular { media, .. } = &msg.content else {
             return;
         };
+        self.keep_ttl_media_off_disk(media);
         if let Some((key, tag, resolved)) = Self::download_target(media) {
             self.resume_download(&key);
             let refresh = session
@@ -1168,6 +1185,9 @@ impl LiveMediaCache {
         }
         guard.note_stored(&key);
         guard.remember(&key, &bytes);
+        if guard.memory_only.contains(&key) {
+            return;
+        }
         guard.writing.insert(key.clone(), Arc::clone(&bytes));
         if let Some((doc_id, json)) = lottie {
             guard.remember_lottie(doc_id, json);
@@ -1275,6 +1295,8 @@ impl LiveMediaCache {
         let MessageContent::Regular { media, .. } = &msg.content else {
             return None;
         };
+        // View-once and timed media is downloaded only when it is opened.
+        let photo_autoload = photo_autoload && msg.ttl_media_seconds().is_none();
         let refresh = session.map(|session| RefreshOrigin::message(session, msg));
         self.descriptor_for_media(media, photo_autoload, refresh.as_ref(), rpc, handle, bridge)
     }
@@ -1372,6 +1394,7 @@ impl LiveMediaCache {
         handle: &Handle,
         bridge: &Arc<LiveBridgeState>,
     ) -> InlineMediaDescriptor {
+        self.keep_ttl_photo_off_disk(photo);
         let resolved = photo_to_location(photo);
         let thumb_size = match &resolved.location {
             tg_tl::enums::InputFileLocation::InputPhotoFileLocation(loc) => loc.thumb_size.as_str(),
@@ -1413,12 +1436,15 @@ impl LiveMediaCache {
         handle: &Handle,
         bridge: &Arc<LiveBridgeState>,
     ) -> Option<InlineMediaDescriptor> {
+        self.keep_ttl_document_off_disk(doc);
         let mut desc = InlineMediaDescriptor {
             has_spoiler: doc.spoiler,
             ..InlineMediaDescriptor::default()
         };
 
         match doc.kind {
+            // Covered in the chat, and downloaded by the viewer when it is opened.
+            DocumentKind::Gif if doc.ttl_seconds.is_some_and(|ttl| ttl > 0) => Some(desc),
             DocumentKind::Gif => {
                 let resolved = document_to_location(doc);
                 let key = document_cache_key(resolved.dc_id, doc.id.0);
@@ -1612,6 +1638,10 @@ impl LiveMediaCache {
         handle: &Handle,
         bridge: &Arc<LiveBridgeState>,
     ) {
+        // The chat shows a cover instead of the thumbnail of self-destructing media.
+        if doc.ttl_seconds.is_some_and(|ttl| ttl > 0) {
+            return;
+        }
         let Some(thumb_loc) = document_thumb_location(doc) else {
             return;
         };
@@ -1700,6 +1730,7 @@ impl LiveMediaCache {
         handle: &Handle,
         bridge: &Arc<LiveBridgeState>,
     ) -> SharedMediaThumb {
+        self.keep_ttl_photo_off_disk(photo);
         let Some(resolved) = photo_thumb_location(photo) else {
             return match photo.stripped_thumb.clone() {
                 Some(stripped) if !stripped.is_empty() => SharedMediaThumb::Loading {
@@ -1732,6 +1763,7 @@ impl LiveMediaCache {
         handle: &Handle,
         bridge: &Arc<LiveBridgeState>,
     ) -> SharedMediaThumb {
+        self.keep_ttl_document_off_disk(doc);
         let Some(thumb_loc) = document_thumb_location(doc) else {
             return match doc.stripped_thumb.clone() {
                 Some(stripped) if !stripped.is_empty() => SharedMediaThumb::Loading {

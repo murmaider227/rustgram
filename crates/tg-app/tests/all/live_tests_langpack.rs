@@ -118,14 +118,11 @@ impl RpcClient for FakeLangRpc {
 
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
-            if let Some(pos) = q.iter().position(|(c, _)| *c == ctor) {
-                q.remove(pos).map(|(_, r)| r)
-            } else if crate::common::is_background_list_request(ctor) {
-                // Never the answer a test queued for another request (TGB-2941).
-                None
-            } else {
-                q.pop_front().map(|(_, r)| r)
-            }
+            // Never the answer a test queued for another request (TGB-2941).
+            q.iter()
+                .position(|(c, _)| *c == ctor)
+                .and_then(|pos| q.remove(pos))
+                .map(|(_, r)| r)
         };
         let raw = next.unwrap_or(Err(InvocationError::Dropped))?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))

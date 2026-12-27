@@ -2,8 +2,13 @@
 //! `sendMessageFail` shows, and a failed transcription stays in the bubble.
 
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
-use tg_app_core::history::backend::{HistoryLiveUpdate, TranscribeToggleOutcome};
-use tg_app_core::history::sections_model::{ForwardOptions, ReplyQuote};
+use tg_app_core::history::backend::{
+    BackgroundFailure, EditStart, FinishedSubmit, ForwardDraft, HistoryLiveUpdate, LocalField,
+    RefusedSend, SendPlace, ThreadDraft, TranscribeToggleOutcome,
+};
+use tg_app_core::history::sections_model::{
+    CreatePollRequest, ForwardOptions, ReplyQuote, ThreadKey,
+};
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind};
 use tg_app_core::user_error::{SendTarget, UserFacingError};
 use tg_text::TextWithEntities;
@@ -16,15 +21,33 @@ use crate::history::backend::{
     DraftMessage, HistoryBackend, HistoryMessage, HistoryPeerInfo, HistorySlice,
     PinnedMessageSummary, ReactionCounter, SendMessageExtended, SendMessageRequest, TypingAction,
 };
+use tg_app_info::boxes::self_destruct::MediaTtlPreset;
 
-fn rpc(code: i32, name: &str) -> String {
+pub(super) fn rpc(code: i32, name: &str) -> String {
     tg_api::ApiError::Invocation(tg_api::RpcError::new(code, name).into()).to_string()
 }
 
 /// [`MockHistoryStore`] plus one queued live update and one transcription outcome.
-struct FailingBackend {
-    inner: MockHistoryStore,
-    updates: Vec<HistoryLiveUpdate>,
+#[derive(Default)]
+pub(super) struct FailingBackend {
+    pub(super) inner: MockHistoryStore,
+    /// Edits are answered later, through `finished`.
+    pub(super) saves_in_background: bool,
+    /// Articles are answered later, through `finished`.
+    pub(super) articles_in_background: bool,
+    /// Forwards and polls are answered later, through `finished`.
+    pub(super) sends_in_background: bool,
+    pub(super) edits: Vec<(MsgId, String)>,
+    pub(super) finished: Vec<FinishedSubmit>,
+    pub(super) refused: Vec<RefusedSend>,
+    pub(super) failures: Vec<BackgroundFailure>,
+    /// Forward bars kept over a restart.
+    pub(super) forward_bars: std::collections::HashMap<PeerId, ForwardDraft>,
+    /// The thread whose draft may have been sent already.
+    pub(super) doubtful: Option<ThreadKey>,
+    /// An Article was sent while another one was the draft.
+    pub(super) sent_beside_draft: bool,
+    pub(super) updates: Vec<HistoryLiveUpdate>,
     transcribe: Option<TranscribeToggleOutcome>,
     /// Requests of `send_message_extended`, the refused ones too.
     requests: Vec<SendMessageExtended>,
@@ -84,8 +107,29 @@ impl HistoryBackend for FailingBackend {
         if self.refuse_forward {
             return Err(rpc(400, "MESSAGE_ID_INVALID"));
         }
-        self.inner
-            .forward_messages_with_options(from_peer, msg_ids, to_peer, options)
+        let mut sent = self
+            .inner
+            .forward_messages_with_options(from_peer, msg_ids, to_peer, options)?;
+        if self.sends_in_background {
+            for (i, message) in (1..).zip(&mut sent) {
+                message.id = MsgId::local((1 << 29) + i).expect("local id");
+                message.is_sending = true;
+            }
+        }
+        Ok(sent)
+    }
+    fn send_poll(
+        &mut self,
+        peer_id: PeerId,
+        thread_key: Option<ThreadKey>,
+        request: CreatePollRequest,
+    ) -> Result<HistoryMessage, String> {
+        let mut message = self.inner.send_poll(peer_id, thread_key, request)?;
+        if self.sends_in_background {
+            message.id = MsgId::local(1 << 29).expect("local id");
+            message.is_sending = true;
+        }
+        Ok(message)
     }
     fn edit_message(
         &mut self,
@@ -94,6 +138,113 @@ impl HistoryBackend for FailingBackend {
         text: TextWithEntities,
     ) -> Result<HistoryMessage, String> {
         self.inner.edit_message(peer_id, msg_id, text)
+    }
+    fn begin_edit_message(
+        &mut self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+        text: TextWithEntities,
+    ) -> Result<EditStart, String> {
+        self.edits.push((msg_id, text.text.clone()));
+        if self.saves_in_background {
+            return Ok(EditStart::Saving);
+        }
+        self.edit_message(peer_id, msg_id, text)
+            .map(|message| EditStart::Saved(Box::new(message)))
+    }
+    fn take_finished_submits(&mut self) -> Vec<FinishedSubmit> {
+        std::mem::take(&mut self.finished)
+    }
+    fn refused_sends(&mut self, open: Option<SendPlace>) -> Vec<RefusedSend> {
+        if open.is_some() {
+            self.refused.clone()
+        } else {
+            Vec::new()
+        }
+    }
+    fn discard_refused_send(&mut self, local_ids: &[MsgId]) {
+        self.refused.retain(|r| r.local_ids != local_ids);
+    }
+    fn send_rich_message(
+        &mut self,
+        peer_id: PeerId,
+        input: tg_tl::types::InputRichMessage,
+        page: tg_iv::rich_page::RichPage,
+        reply_to: Option<MsgId>,
+        silent: bool,
+    ) -> Result<HistoryMessage, String> {
+        if !self.articles_in_background {
+            return Err("Rich messages are not supported by this backend.".to_owned());
+        }
+        let _ = (input, page, silent);
+        let mut message = self.inner.send_message(
+            peer_id,
+            SendMessageRequest {
+                text: TextWithEntities::simple("Article"),
+                reply_to,
+                silent: false,
+            },
+        )?;
+        message.id = MsgId::local((1 << 29) + 1).expect("local id");
+        message.is_sending = true;
+        Ok(message)
+    }
+    fn forum_topics(
+        &self,
+        peer_id: PeerId,
+    ) -> Vec<tg_app_core::history::sections_model::ForumTopic> {
+        self.inner.forum_topics(peer_id)
+    }
+    fn send_rich_message_beside_draft(
+        &mut self,
+        peer_id: PeerId,
+        input: tg_tl::types::InputRichMessage,
+        page: tg_iv::rich_page::RichPage,
+        reply_to: Option<MsgId>,
+        silent: bool,
+    ) -> Result<HistoryMessage, String> {
+        self.sent_beside_draft = true;
+        self.send_rich_message(peer_id, input, page, reply_to, silent)
+    }
+    fn save_article_draft(
+        &mut self,
+        peer_id: PeerId,
+        article: Option<(tg_tl::types::InputRichMessage, tg_iv::rich_page::RichPage)>,
+    ) {
+        self.inner.save_article_draft(peer_id, article);
+    }
+    fn load_article_draft(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::core_types::dto::rich_message::RichMessagePayload> {
+        self.inner.load_article_draft(peer_id)
+    }
+    fn save_local_field(&mut self, field: LocalField, text: &str) {
+        self.inner.save_local_field(field, text);
+    }
+    fn load_local_field(&self, field: LocalField) -> String {
+        self.inner.load_local_field(field)
+    }
+    fn draft_may_be_sent(&self, thread: ThreadKey) -> bool {
+        self.doubtful == Some(thread)
+    }
+    fn save_forward_draft(&mut self, peer_id: PeerId, draft: Option<ForwardDraft>) {
+        match draft {
+            Some(draft) => self.forward_bars.insert(peer_id, draft),
+            None => self.forward_bars.remove(&peer_id),
+        };
+    }
+    fn take_forward_draft(&mut self, peer_id: PeerId) -> Option<ForwardDraft> {
+        self.forward_bars.remove(&peer_id)
+    }
+    fn take_background_failures(&mut self) -> Vec<BackgroundFailure> {
+        std::mem::take(&mut self.failures)
+    }
+    fn save_thread_draft(&mut self, thread: ThreadKey, draft: Option<ThreadDraft>) {
+        self.inner.save_thread_draft(thread, draft);
+    }
+    fn load_thread_draft(&self, thread: ThreadKey) -> Option<ThreadDraft> {
+        self.inner.load_thread_draft(thread)
     }
     fn delete_messages(
         &mut self,
@@ -178,7 +329,7 @@ impl HistoryBackend for FailingBackend {
     }
 }
 
-fn backend() -> (FailingBackend, PeerId, HistoryPeerInfo) {
+pub(super) fn backend() -> (FailingBackend, PeerId, HistoryPeerInfo) {
     let inner = MockHistoryStore::new();
     // The mock's first one-to-one chat (`MockHistoryStore::new`).
     let peer = PeerId::from_user(1001);
@@ -186,11 +337,7 @@ fn backend() -> (FailingBackend, PeerId, HistoryPeerInfo) {
     (
         FailingBackend {
             inner,
-            updates: Vec::new(),
-            transcribe: None,
-            requests: Vec::new(),
-            refuse_send: None,
-            refuse_forward: false,
+            ..FailingBackend::default()
         },
         peer,
         info,
@@ -479,4 +626,126 @@ fn refused_text_stays_in_the_chat_when_something_new_is_typed() {
     let last = widget.inner.messages().last().expect("the message");
     assert_eq!(last.text.text, "two hours of work");
     assert!(last.extra.send_failed);
+}
+
+/// Presses "Send" in the box for `files`.
+fn send_attach_box(
+    files: super::compose_boxes::AttachFilesBoxState,
+) -> (HistoryWidget, FailingBackend) {
+    let (mut backend, peer, _) = backend();
+    let ctx = egui::Context::default();
+    let mut widget = HistoryWidget::new();
+    let mut frame = |widget: &mut HistoryWidget, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 900.0),
+            )),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = widget.show_with_backend(
+                ui,
+                peer,
+                &mut backend,
+                false,
+                false,
+                true,
+                &tg_app_core::stand_in::theme::Palette::day(),
+                &tg_app_core::stand_in::strings::EnglishStrings,
+            );
+        });
+        out.textures_delta.clear();
+        let mut send = None;
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape
+                && text.galley.text() == "Send"
+            {
+                send = Some(text.pos + text.galley.size() / 2.0);
+            }
+        }
+        send
+    };
+    frame(&mut widget, Vec::new());
+    widget.attach_box = Some(files);
+    for _ in 0..3 {
+        frame(&mut widget, Vec::new());
+    }
+    let pos = frame(&mut widget, Vec::new()).expect("the Send button");
+    frame(&mut widget, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        let click = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut widget, vec![click]);
+    }
+    frame(&mut widget, Vec::new());
+    drop(frame);
+    (widget, backend)
+}
+
+fn photos(count: usize) -> super::compose_boxes::AttachFilesBoxState {
+    let mut files = super::compose_boxes::AttachFilesBoxState::new(false, false);
+    while files.candidates.len() > count {
+        files.remove_item(0);
+    }
+    assert_eq!(files.prepared.files.len(), count);
+    files
+}
+
+#[test]
+fn an_album_sent_as_view_once_keeps_the_timer() {
+    let mut files = photos(2);
+    files.ttl_preset = MediaTtlPreset::ViewOnce;
+    let (_, backend) = send_attach_box(files);
+    assert_eq!(backend.requests.len(), 2, "one message for each file");
+    for request in &backend.requests {
+        assert_eq!(request.ttl_seconds, Some(i32::MAX), "{:?}", request.media);
+    }
+}
+
+#[test]
+fn an_album_without_a_timer_stays_one_message_and_takes_the_spoiler() {
+    for count in [1, 2] {
+        for spoiler in [false, true] {
+            let mut files = photos(count);
+            files.spoiler = spoiler;
+            let (_, backend) = send_attach_box(files);
+            assert_eq!(backend.requests.len(), 1);
+            assert_eq!(backend.requests[0].spoiler, spoiler);
+            assert_eq!(backend.requests[0].ttl_seconds, None);
+        }
+    }
+}
+
+#[test]
+fn files_that_cannot_have_a_timer_stay_in_the_box() {
+    let mut files = photos(1);
+    files.ttl_preset = MediaTtlPreset::ViewOnce;
+    files.way.set_send_images_as_photos(false);
+    let (widget, backend) = send_attach_box(files);
+    assert!(backend.requests.is_empty(), "{:?}", backend.requests);
+    assert!(widget.is_attach_box_open());
+    assert!(widget.active_toast().is_some());
+}
+
+#[test]
+fn stashed_files_keep_their_timer() {
+    let (mut backend, peer, info) = backend();
+    let mut files = photos(2);
+    files.ttl_preset = MediaTtlPreset::Seconds(10);
+    let stash = super::compose_stash::take_stash_from_box(&mut files).expect("stash");
+    let mut widget = HistoryWidget::new();
+    widget.apply_compose_stash(stash.clone());
+    let restored = widget.attach_box().expect("the box is back");
+    assert_eq!(restored.ttl_preset, MediaTtlPreset::Seconds(10));
+
+    let left = widget.send_compose_stash(peer, &info, stash, false, &mut backend, 1.0);
+    assert!(left.is_none());
+    assert_eq!(backend.requests.len(), 2);
+    assert!(backend.requests.iter().all(|r| r.ttl_seconds == Some(10)));
 }

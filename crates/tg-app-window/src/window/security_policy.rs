@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use tg_app_core::media::backend::MediaItemId;
+use tg_app_core::media::backend::MediaRef;
 use tg_app_info::boxes::security_confirm::{
     HiddenLinkConfirmBoxState, LaunchFileConfirmBoxState, LaunchWarningKind,
 };
@@ -127,12 +127,12 @@ pub fn classify_launch_warning(
 /// Builds a [`LaunchFileConfirmBoxState`] with a sanitized display filename.
 #[must_use]
 pub fn build_launch_file_confirm_box(
-    item_id: MediaItemId,
+    item: MediaRef,
     file_name: &str,
     kind: LaunchWarningKind,
 ) -> LaunchFileConfirmBoxState {
     let safe_name = sanitize_filename(file_name);
-    LaunchFileConfirmBoxState::new(item_id, safe_name, kind)
+    LaunchFileConfirmBoxState::new(item, safe_name, kind)
 }
 
 #[cfg(test)]

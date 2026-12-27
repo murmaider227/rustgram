@@ -1,11 +1,9 @@
 //! A failed cloud draft save does not strand the drafts after it (TGB-2917): before, they
 //! stayed marked "in flight" after `flush_due` returned the error and were never saved.
 
-mod common;
-
 use std::time::{Duration, Instant};
 
-use common::{FakeRpcClient, rpc_err};
+use crate::common::{FakeRpcClient, rpc_err};
 use tg_api::{DraftManager, SAVE_CLOUD_DRAFT_TIMEOUT};
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 

@@ -6,7 +6,7 @@
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{CornerRadius, Frame, Margin, Stroke, Ui};
-use tg_app_core::media::backend::MediaItemId;
+use tg_app_core::media::backend::MediaRef;
 use tg_lang::tr;
 use tg_ui::anim::{SimpleAnimation, Transition, with_alpha};
 use tg_ui::fonts::{family_regular, family_semibold};
@@ -243,8 +243,8 @@ pub enum LaunchWarningKind {
 /// IP-revealing file in an external OS application (`Data::LaunchWithWarning` + `ConfirmDontWarnBox`).
 #[derive(Debug, Clone)]
 pub struct LaunchFileConfirmBoxState {
-    /// Target media item ID to launch if confirmed.
-    pub item_id: MediaItemId,
+    /// Target media item to launch if confirmed.
+    pub item: MediaRef,
     /// Sanitized file name displayed as the modal title.
     pub file_name: String,
     /// Specific launch warning category driving copy, button emphasis, and remember-checkbox rules.
@@ -258,13 +258,9 @@ pub struct LaunchFileConfirmBoxState {
 impl LaunchFileConfirmBoxState {
     /// Creates a new external-launch confirmation modal with a pre-sanitized display `file_name`.
     #[must_use]
-    pub fn new(
-        item_id: MediaItemId,
-        file_name: impl Into<String>,
-        kind: LaunchWarningKind,
-    ) -> Self {
+    pub fn new(item: MediaRef, file_name: impl Into<String>, kind: LaunchWarningKind) -> Self {
         Self {
-            item_id,
+            item,
             file_name: file_name.into(),
             kind,
             dont_ask_again: false,

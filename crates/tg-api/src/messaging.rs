@@ -135,7 +135,7 @@ impl PreparedChunkRequest {
                 quick_reply_shortcut: None,
                 effect: options.effect_id,
                 allow_paid_stars: options.allow_paid_stars,
-                suggested_post: None,
+                suggested_post: options.suggested_post.clone(),
             }));
         }
         Self::Text(Box::new(tl_fns::messages::SendMessage {
@@ -159,8 +159,8 @@ impl PreparedChunkRequest {
             quick_reply_shortcut: None,
             effect: options.effect_id,
             allow_paid_stars: options.allow_paid_stars,
-            suggested_post: None,
-            rich_message: None,
+            suggested_post: options.suggested_post.clone(),
+            rich_message: options.rich_message.as_deref().cloned(),
         }))
     }
 
@@ -428,6 +428,17 @@ impl<R: RandomIdSource> MessageSender<R> {
             });
         }
         prepared
+    }
+
+    /// One chunk without text, for a message whose content goes in [`SendOptions::rich_message`]
+    /// (`ApiWrap::sendRichMessage`).
+    pub fn prepare_textless_chunk(&mut self, peer_id: PeerId) -> PreparedTextChunk {
+        PreparedTextChunk {
+            local_id: FullMsgId::new(peer_id, self.next_local_msg_id()),
+            random_id: self.rng.next_random_id(),
+            text: String::new(),
+            entities: Vec::new(),
+        }
     }
 
     /// Sends a single previously prepared text chunk; `is_last` as in

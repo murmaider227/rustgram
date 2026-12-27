@@ -159,9 +159,7 @@ impl<B: DisplayAffinityBackend> ScreenshotProtectionManager<B> {
         let Some(reason) = self.reasons.get_mut(&id) else {
             return Ok(());
         };
-        if reason.active == active {
-            return Ok(());
-        }
+        // Not skipped when nothing changed: `apply` tries again what the system refused before.
         let hwnd = reason.hwnd;
         reason.active = active;
         self.apply(hwnd, false)
@@ -204,7 +202,9 @@ impl<B: DisplayAffinityBackend> ScreenshotProtectionManager<B> {
         self.next_reason_id = self.next_reason_id.wrapping_add(1).max(1);
         let id = ReasonId(self.next_reason_id);
         self.reasons.insert(id, Reason { hwnd, active });
-        self.apply(hwnd, false)?;
+        // The caller gets the id also when the system refuses: a reason nobody can end would keep
+        // the window protected for ever.
+        let _ = self.apply(hwnd, false);
         Ok(id)
     }
 
@@ -247,6 +247,34 @@ mod tests {
             self.calls.push((hwnd, enabled));
             Ok(())
         }
+    }
+
+    /// Refuses the first call.
+    #[derive(Default)]
+    struct RefusingOnce {
+        calls: Vec<bool>,
+    }
+
+    impl DisplayAffinityBackend for RefusingOnce {
+        fn set_window_protection(&mut self, _hwnd: isize, enabled: bool) -> Result<()> {
+            self.calls.push(enabled);
+            if self.calls.len() == 1 {
+                return Err(crate::error::PlatformError::Unsupported);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_refused_reason_is_tried_again_and_can_be_ended() {
+        let mut mgr = ScreenshotProtectionManager::with_backend(RefusingOnce::default());
+        let id = mgr.add_content_reason(7, true).expect("the id");
+        mgr.set_reason_active(id, true).expect("second try");
+        mgr.set_reason_active(id, true).expect("nothing to do");
+        assert_eq!(mgr.backend().calls, [true, true]);
+        mgr.set_reason_active(id, false).expect("ended");
+        assert!(!mgr.is_protected(7));
+        assert_eq!(mgr.backend().calls, [true, true, false]);
     }
 
     #[test]

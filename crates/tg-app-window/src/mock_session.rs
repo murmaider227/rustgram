@@ -34,6 +34,8 @@ use tg_text::{EntityInText, EntityType, TextWithEntities, utf8_to_utf16_offset};
 use tg_video::RangeLoader;
 
 use tg_app_core::core_types::dto::inline_media::InlineMediaDescriptor;
+use tg_app_core::core_types::dto::rich_message::RichMessagePayload;
+use tg_app_core::history::pending_sends::EditDraft;
 use tg_app_core::stand_in::backend::Backend;
 use tg_app_core::stand_in::types::{
     AuthUser, CodeSentInfo, CodeVerifyOutcome, ConnectionStatus, DialogEntry, FilterId,
@@ -109,7 +111,7 @@ use tg_app_media::calls::backend::{
 };
 use tg_app_media::calls::mock::MockCallsBackend;
 use tg_app_media::media::backend::{
-    AudioTrackMetadata, MediaBackend, MediaItem as ViewerMediaItem, MediaItemId,
+    AudioTrackMetadata, MediaBackend, MediaItem as ViewerMediaItem, MediaItemId, MediaRef,
 };
 use tg_app_media::media::mock::{
     MOCK_PHOTO_AURORA_ID, MOCK_PHOTO_LANDSCAPE_ID, MOCK_PHOTO_PORTRAIT_ID, MockMediaBackend,
@@ -346,6 +348,13 @@ struct MockSessionState {
     first_unread: HashMap<PeerId, Option<MsgId>>,
     drafts: HashMap<PeerId, DraftMessage>,
     thread_drafts: HashMap<ThreadKey, ThreadDraft>,
+    edit_drafts: HashMap<PeerId, EditDraft>,
+    /// Messages that wait for the forward bar of a chat.
+    forward_drafts: HashMap<PeerId, tg_app_core::history::backend::ForwardDraft>,
+    /// What was not sent before the last exit.
+    unsent_note: Option<String>,
+    article_drafts: HashMap<PeerId, RichMessagePayload>,
+    local_fields: HashMap<tg_app_core::history::backend::LocalField, String>,
     forum_topics: HashMap<PeerId, Vec<ForumTopic>>,
     topic_messages: HashMap<(PeerId, MsgId), Vec<HistoryMessage>>,
     replies: HashMap<(PeerId, MsgId), Vec<HistoryMessage>>,
@@ -845,6 +854,11 @@ impl MockSessionState {
             first_unread,
             drafts: HashMap::new(),
             thread_drafts: HashMap::new(),
+            edit_drafts: HashMap::new(),
+            forward_drafts: HashMap::new(),
+            unsent_note: None,
+            article_drafts: HashMap::new(),
+            local_fields: HashMap::new(),
             forum_topics,
             topic_messages,
             replies,
@@ -1903,6 +1917,7 @@ pub struct MockSession {
     compose_ai: tg_app_info::boxes::compose_ai::MockComposeAiStore,
     sticker_creator: tg_app_info::boxes::sticker_creator::MockStickerCreatorStore,
     self_destruct: tg_app_info::boxes::self_destruct::MockSelfDestructStore,
+    unavailable_peers: Arc<std::sync::Mutex<HashMap<PeerId, String>>>,
     autocomplete_users: Vec<UserInfo>,
     autocomplete_last_authors: Vec<UserId>,
     autocomplete_bot_commands: HashMap<UserId, Vec<BotCommand>>,
@@ -1918,6 +1933,19 @@ impl Default for MockSession {
 }
 
 impl MockSession {
+    /// Chats that cannot be opened, with the reason shown instead (tests).
+    #[must_use]
+    pub fn unavailable_peers(&self) -> Arc<std::sync::Mutex<HashMap<PeerId, String>>> {
+        Arc::clone(&self.unavailable_peers)
+    }
+
+    /// Leaves a note about messages that were not sent before the last exit (tests).
+    pub fn set_unsent_note(&self, note: &str) {
+        if let Ok(mut state) = self.handle.state.lock() {
+            state.unsent_note = Some(note.to_owned());
+        }
+    }
+
     /// Creates a new unified [`MockSession`]. Pass `start_signed_in = true` for `--start-main`.
     #[must_use]
     pub fn new(start_signed_in: bool) -> Self {
@@ -2034,6 +2062,7 @@ impl MockSession {
             compose_ai: tg_app_info::boxes::compose_ai::MockComposeAiStore::new(),
             sticker_creator: tg_app_info::boxes::sticker_creator::MockStickerCreatorStore::new(),
             self_destruct: tg_app_info::boxes::self_destruct::MockSelfDestructStore::new(),
+            unavailable_peers: Arc::default(),
             autocomplete_users,
             autocomplete_last_authors,
             autocomplete_bot_commands,
@@ -3694,6 +3723,7 @@ impl HistoryBackend for SharedSessionHandle {
             },
         )?;
         sent.extra.rich_message = Some(payload);
+        st.article_drafts.remove(&peer_id);
         if let Some(slot) = st
             .histories
             .get_mut(&peer_id)
@@ -4238,6 +4268,7 @@ impl HistoryBackend for SharedSessionHandle {
                 sender_status: None,
                 sender_accent: None,
                 no_forwards: false,
+                restricted: false,
                 recent_reactors: Vec::new(),
             },
         };
@@ -4481,6 +4512,92 @@ impl HistoryBackend for SharedSessionHandle {
             .ok()
             .and_then(|st| st.topic_messages.get(&(peer_id, topic_root_id)).cloned())
             .unwrap_or_default()
+    }
+
+    fn save_edit_draft(&mut self, peer_id: PeerId, draft: Option<EditDraft>) {
+        if let Ok(mut st) = self.state.lock() {
+            match draft {
+                Some(draft) => st.edit_drafts.insert(peer_id, draft),
+                None => st.edit_drafts.remove(&peer_id),
+            };
+        }
+    }
+
+    fn save_local_field(&mut self, field: tg_app_core::history::backend::LocalField, text: &str) {
+        if let Ok(mut st) = self.state.lock() {
+            if text.trim().is_empty() {
+                st.local_fields.remove(&field);
+            } else {
+                st.local_fields.insert(field, text.to_owned());
+            }
+        }
+    }
+
+    fn load_local_field(&self, field: tg_app_core::history::backend::LocalField) -> String {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.local_fields.get(&field).cloned())
+            .unwrap_or_default()
+    }
+
+    fn save_forward_draft(
+        &mut self,
+        peer_id: PeerId,
+        draft: Option<tg_app_core::history::backend::ForwardDraft>,
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            match draft {
+                Some(draft) => st.forward_drafts.insert(peer_id, draft),
+                None => st.forward_drafts.remove(&peer_id),
+            };
+        }
+    }
+
+    fn take_forward_draft(
+        &mut self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::history::backend::ForwardDraft> {
+        // Polled by the open chat: without a draft it is only read, so the version stays.
+        let mut state = self.state.lock().ok()?;
+        state.forward_drafts.get(&peer_id)?;
+        state.forward_drafts.remove(&peer_id)
+    }
+
+    fn take_unsent_note(&mut self) -> Option<String> {
+        // Polled every frame: without a note it is only read, so the version stays.
+        let mut state = self.state.lock().ok()?;
+        state.unsent_note.as_ref()?;
+        state.unsent_note.take()
+    }
+
+    fn load_edit_draft(&self, peer_id: PeerId) -> Option<EditDraft> {
+        self.state.lock().ok()?.edit_drafts.get(&peer_id).cloned()
+    }
+
+    fn save_article_draft(
+        &mut self,
+        peer_id: PeerId,
+        article: Option<(tg_tl::types::InputRichMessage, tg_iv::rich_page::RichPage)>,
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            match article {
+                Some((input, page)) => st.article_drafts.insert(
+                    peer_id,
+                    RichMessagePayload::from_page_and_input(page, &input),
+                ),
+                None => st.article_drafts.remove(&peer_id),
+            };
+        }
+    }
+
+    fn load_article_draft(&self, peer_id: PeerId) -> Option<RichMessagePayload> {
+        self.state
+            .lock()
+            .ok()?
+            .article_drafts
+            .get(&peer_id)
+            .cloned()
     }
 
     fn save_thread_draft(&mut self, thread: ThreadKey, draft: Option<ThreadDraft>) {
@@ -5310,6 +5427,44 @@ impl HistoryBackend for MockSession {
     fn save_thread_draft(&mut self, thread: ThreadKey, draft: Option<ThreadDraft>) {
         self.handle.save_thread_draft(thread, draft);
     }
+    fn save_edit_draft(&mut self, peer_id: PeerId, draft: Option<EditDraft>) {
+        self.handle.save_edit_draft(peer_id, draft);
+    }
+    fn save_local_field(&mut self, field: tg_app_core::history::backend::LocalField, text: &str) {
+        self.handle.save_local_field(field, text);
+    }
+    fn load_local_field(&self, field: tg_app_core::history::backend::LocalField) -> String {
+        self.handle.load_local_field(field)
+    }
+    fn save_forward_draft(
+        &mut self,
+        peer_id: PeerId,
+        draft: Option<tg_app_core::history::backend::ForwardDraft>,
+    ) {
+        self.handle.save_forward_draft(peer_id, draft);
+    }
+    fn take_forward_draft(
+        &mut self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::history::backend::ForwardDraft> {
+        self.handle.take_forward_draft(peer_id)
+    }
+    fn take_unsent_note(&mut self) -> Option<String> {
+        self.handle.take_unsent_note()
+    }
+    fn load_edit_draft(&self, peer_id: PeerId) -> Option<EditDraft> {
+        self.handle.load_edit_draft(peer_id)
+    }
+    fn save_article_draft(
+        &mut self,
+        peer_id: PeerId,
+        article: Option<(tg_tl::types::InputRichMessage, tg_iv::rich_page::RichPage)>,
+    ) {
+        self.handle.save_article_draft(peer_id, article);
+    }
+    fn load_article_draft(&self, peer_id: PeerId) -> Option<RichMessagePayload> {
+        self.handle.load_article_draft(peer_id)
+    }
     fn load_thread_draft(&self, thread: ThreadKey) -> Option<ThreadDraft> {
         self.handle.load_thread_draft(thread)
     }
@@ -5501,6 +5656,9 @@ impl HistoryBackend for MockSession {
             return Ok(());
         }
         Err("Poll option not found.".to_owned())
+    }
+    fn peer_unavailable_reason(&self, peer_id: PeerId) -> Option<String> {
+        self.unavailable_peers.lock().ok()?.get(&peer_id).cloned()
     }
     fn mark_ttl_media_viewed(&mut self, peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
         tg_app_info::boxes::self_destruct::SelfDestructBackend::mark_ttl_media_viewed(
@@ -7741,6 +7899,7 @@ impl InfoBackend for SharedSessionHandle {
 
     fn forward_messages(
         &mut self,
+        _from_peer: Option<PeerId>,
         target_peers: &[PeerId],
         message_ids: &[i32],
         comment: &str,
@@ -9230,11 +9389,18 @@ impl InfoBackend for MockSession {
     }
     fn forward_messages(
         &mut self,
+        from_peer: Option<PeerId>,
         target_peers: &[PeerId],
         message_ids: &[i32],
         comment: &str,
     ) -> Result<usize, String> {
-        InfoBackend::forward_messages(&mut self.handle, target_peers, message_ids, comment)
+        InfoBackend::forward_messages(
+            &mut self.handle,
+            from_peer,
+            target_peers,
+            message_ids,
+            comment,
+        )
     }
     fn delete_messages(
         &mut self,
@@ -10831,9 +10997,9 @@ impl SettingsBackend for MockSession {
 // =============================================================================
 
 impl MediaBackend for SharedSessionHandle {
-    fn get_item(&self, id: MediaItemId) -> Option<ViewerMediaItem> {
+    fn get_item(&self, id: MediaRef) -> Option<ViewerMediaItem> {
         if let Ok(st) = self.state.lock()
-            && let Some(item) = st.media_items.iter().find(|it| it.id == id)
+            && let Some(item) = st.media_items.iter().find(|it| it.id == id.id)
         {
             return Some(item.clone());
         }
@@ -10866,21 +11032,21 @@ impl MediaBackend for SharedSessionHandle {
         self.media_base.open_range_loader(id)
     }
 
-    fn save_to_disk(&self, id: MediaItemId, destination: &Path) -> anyhow::Result<PathBuf> {
+    fn save_to_disk(&self, id: MediaRef, destination: &Path) -> anyhow::Result<PathBuf> {
         self.media_base.save_to_disk(id, destination)
     }
 
-    fn copy_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn copy_item(&self, id: MediaRef) -> anyhow::Result<()> {
         self.media_base.copy_item(id)
     }
 
-    fn forward_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn forward_item(&self, id: MediaRef) -> anyhow::Result<()> {
         self.media_base.forward_item(id)
     }
 
-    fn delete_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn delete_item(&self, id: MediaRef) -> anyhow::Result<()> {
         if let Ok(mut st) = self.state.lock() {
-            st.media_items.retain(|it| it.id != id);
+            st.media_items.retain(|it| it.id != id.id);
         }
         self.media_base.delete_item(id)
     }
@@ -10895,7 +11061,7 @@ impl MediaBackend for SharedSessionHandle {
         }
     }
 
-    fn open_in_external_app(&self, id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app(&self, id: MediaRef) -> anyhow::Result<PathBuf> {
         self.media_base.open_in_external_app(id)
     }
 
@@ -10913,7 +11079,7 @@ impl MediaBackend for SharedSessionHandle {
 }
 
 impl MediaBackend for MockSession {
-    fn get_item(&self, id: MediaItemId) -> Option<ViewerMediaItem> {
+    fn get_item(&self, id: MediaRef) -> Option<ViewerMediaItem> {
         self.handle.get_item(id)
     }
     fn siblings_in_chat(&self, peer_id: i64, item_id: MediaItemId) -> Vec<ViewerMediaItem> {
@@ -10925,22 +11091,22 @@ impl MediaBackend for MockSession {
     fn open_range_loader(&self, id: MediaItemId) -> anyhow::Result<Arc<dyn RangeLoader>> {
         self.handle.open_range_loader(id)
     }
-    fn save_to_disk(&self, id: MediaItemId, destination: &Path) -> anyhow::Result<PathBuf> {
+    fn save_to_disk(&self, id: MediaRef, destination: &Path) -> anyhow::Result<PathBuf> {
         self.handle.save_to_disk(id, destination)
     }
-    fn copy_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn copy_item(&self, id: MediaRef) -> anyhow::Result<()> {
         self.handle.copy_item(id)
     }
-    fn forward_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn forward_item(&self, id: MediaRef) -> anyhow::Result<()> {
         self.handle.forward_item(id)
     }
-    fn delete_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn delete_item(&self, id: MediaRef) -> anyhow::Result<()> {
         self.handle.delete_item(id)
     }
     fn show_in_chat(&self, peer_id: i64, msg_id: i32) {
         self.handle.show_in_chat(peer_id, msg_id);
     }
-    fn open_in_external_app(&self, id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app(&self, id: MediaRef) -> anyhow::Result<PathBuf> {
         self.handle.open_in_external_app(id)
     }
     fn audio_track_metadata(&self, id: AudioMsgId) -> Option<AudioTrackMetadata> {
@@ -14573,7 +14739,7 @@ fn build_initial_media_items() -> Vec<ViewerMediaItem> {
         ),
     ];
     for (id, peer, msg_id, sender) in specs {
-        if let Some(mut item) = base.get_item(id) {
+        if let Some(mut item) = base.get_item(MediaRef::new(peer.0, msg_id, id)) {
             item.peer_id = peer.0;
             item.msg_id = msg_id;
             item.sender_name = sender.to_owned();

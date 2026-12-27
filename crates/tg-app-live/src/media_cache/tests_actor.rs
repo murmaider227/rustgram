@@ -21,15 +21,15 @@ use super::*;
 
 /// Answers every `upload.getFile` with `payload` and counts the calls.
 #[derive(Clone)]
-struct CountingRpc {
+pub(super) struct CountingRpc {
     payload: Arc<Vec<u8>>,
-    get_file_calls: Arc<AtomicUsize>,
+    pub(super) get_file_calls: Arc<AtomicUsize>,
     updates_tx: broadcast::Sender<tl_enums::Updates>,
     main_dc: Arc<Mutex<DcId>>,
 }
 
 impl CountingRpc {
-    fn new(payload: Vec<u8>) -> Self {
+    pub(super) fn new(payload: Vec<u8>) -> Self {
         let (updates_tx, _) = broadcast::channel(4);
         Self {
             payload: Arc::new(payload),
@@ -82,12 +82,12 @@ impl RpcClient for CountingRpc {
     }
 }
 
-fn keyed_cache(dir: &Path) -> LiveMediaCache {
+pub(super) fn keyed_cache(dir: &Path) -> LiveMediaCache {
     let key = derive_media_cache_key(&AuthKey::new([0x5Au8; 256]), "data");
     LiveMediaCache::open_with_key(dir, key).expect("open cache")
 }
 
-fn sample_photo(id: u64, size: usize) -> PhotoData {
+pub(super) fn sample_photo(id: u64, size: usize) -> PhotoData {
     PhotoData {
         id: PhotoId(id),
         access_hash: 7,
@@ -104,11 +104,11 @@ fn sample_photo(id: u64, size: usize) -> PhotoData {
     }
 }
 
-fn photo_key(photo: &PhotoData) -> String {
+pub(super) fn photo_key(photo: &PhotoData) -> String {
     photo_cache_key(2, photo.id.0, "x")
 }
 
-fn wait_for(mut pred: impl FnMut() -> bool) -> bool {
+pub(super) fn wait_for(mut pred: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if pred() {

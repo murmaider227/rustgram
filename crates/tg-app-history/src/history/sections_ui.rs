@@ -37,6 +37,8 @@ use crate::history::sections_model::{
 };
 use crate::history::text_bridge::parse_compose_markdown;
 use crate::history::theme::HistoryColors;
+use tg_app_core::history::pending_sends::{LocalField, RefusedSend};
+use tg_app_core::history::sections_model::text_with_entities_to_markdown;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// Reference "now" timestamp used by section schedule dialogs when no live wall clock is injected.
@@ -146,9 +148,75 @@ pub struct ScheduledSectionWidget {
     pub compose_text: String,
     /// Active schedule/reschedule modal box.
     pub schedule_box: Option<ScheduleBoxState>,
+    field: OwnedField,
+}
+
+/// Whose text a field shared by many chats holds, and what is kept of it on this device.
+#[derive(Debug, Default)]
+struct OwnedField {
+    owner: Option<LocalField>,
+    kept: String,
+}
+
+impl OwnedField {
+    /// Changes the field over to `owner`: the text of the one before stays with that one.
+    /// Returns whether the owner changed.
+    fn belong_to(
+        &mut self,
+        owner: LocalField,
+        text: &mut String,
+        backend: &mut dyn HistoryBackend,
+    ) -> bool {
+        if self.owner == Some(owner) {
+            return false;
+        }
+        self.keep(text, backend);
+        *text = backend.load_local_field(owner);
+        self.owner = Some(owner);
+        self.kept.clone_from(text);
+        true
+    }
+
+    /// Keeps the text when it changed.
+    fn keep(&mut self, text: &str, backend: &mut dyn HistoryBackend) {
+        if let Some(owner) = self.owner
+            && self.kept != text
+        {
+            backend.save_local_field(owner, text);
+            text.clone_into(&mut self.kept);
+        }
+    }
+}
+
+/// Puts a refused text back into an empty section field, which holds markdown.
+fn take_back_into(field: &mut String, text: &tg_text::TextWithEntities) -> bool {
+    let free = field.trim().is_empty();
+    if free {
+        *field = text_with_entities_to_markdown(text);
+    }
+    free
 }
 
 impl ScheduledSectionWidget {
+    /// Takes a refused text back; `false` when something else is typed.
+    pub(crate) fn take_back(
+        &mut self,
+        owner: LocalField,
+        text: &tg_text::TextWithEntities,
+        backend: &mut dyn HistoryBackend,
+    ) -> bool {
+        self.belong_to(owner, backend);
+        let taken = self.schedule_box.is_none() && take_back_into(&mut self.compose_text, text);
+        self.field.keep(&self.compose_text, backend);
+        taken
+    }
+
+    fn belong_to(&mut self, owner: LocalField, backend: &mut dyn HistoryBackend) {
+        if self.field.belong_to(owner, &mut self.compose_text, backend) {
+            self.schedule_box = None;
+        }
+    }
+
     /// Renders the Scheduled Messages section inside `rect`.
     pub fn show(
         &mut self,
@@ -160,6 +228,13 @@ impl ScheduledSectionWidget {
         colors: &HistoryColors,
     ) -> Option<HistorySectionAction> {
         let mut action = None;
+        self.belong_to(
+            LocalField::Scheduled {
+                peer_id,
+                topic_root_id,
+            },
+            backend,
+        );
         let peer_info = backend.peer_info(peer_id);
         let is_saved = peer_info
             .as_ref()
@@ -235,6 +310,11 @@ impl ScheduledSectionWidget {
                                             ui.set_max_width((list_rect.width() - 56.0).min(540.0));
                                             ui.set_min_width((list_rect.width() - 56.0).min(360.0));
                                             ui.horizontal(|ui| {
+                                                crate::history::bubble_info::sending_clock(
+                                                    ui,
+                                                    msg,
+                                                    colors.active_text_fg,
+                                                );
                                                 tg_app_core::ui_icons::inline_icon_label(
                                                     ui,
                                                     13.0,
@@ -287,12 +367,18 @@ impl ScheduledSectionWidget {
                                                     .color(colors.text_fg),
                                             );
                                             ui.add_space(8.0);
+                                            // The server does not know it yet.
+                                            if msg.is_sending && !msg.extra.send_failed {
+                                                return;
+                                            }
                                             ui.horizontal(|ui| {
-                                                if ui.small_button("Send Now").clicked() {
-                                                    send_now_id = Some(msg.id);
-                                                }
-                                                if ui.small_button("Reschedule").clicked() {
-                                                    reschedule_item = Some((msg.id, sched_ts));
+                                                if !msg.is_sending {
+                                                    if ui.small_button("Send Now").clicked() {
+                                                        send_now_id = Some(msg.id);
+                                                    }
+                                                    if ui.small_button("Reschedule").clicked() {
+                                                        reschedule_item = Some((msg.id, sched_ts));
+                                                    }
                                                 }
                                                 if ui
                                                     .small_button(
@@ -315,6 +401,8 @@ impl ScheduledSectionWidget {
 
             if let Some(id) = send_now_id {
                 match backend.send_scheduled_now(peer_id, id) {
+                    // Still being sent: the toast comes with the server's answer.
+                    Ok(message) if message.is_sending => {}
                     Ok(_) => {
                         action = Some(HistorySectionAction::Toast(
                             "Scheduled message sent immediately".to_owned(),
@@ -386,6 +474,7 @@ impl ScheduledSectionWidget {
                 ScheduleBoxAction::Confirmed { mode, target } => match mode {
                     ScheduleBoxMode::Reschedule(msg_id) => {
                         match backend.reschedule_message(peer_id, msg_id, target) {
+                            Ok(message) if message.is_sending => {}
                             Ok(_) => {
                                 action = Some(HistorySectionAction::Toast(
                                     "Message rescheduled".to_owned(),
@@ -420,6 +509,7 @@ impl ScheduledSectionWidget {
             self.schedule_box = None;
         }
 
+        self.field.keep(&self.compose_text, backend);
         action
     }
 }
@@ -641,6 +731,8 @@ pub struct RepliesSectionWidget {
     /// The stored draft was not found yet: it is filed under the discussion group, which is
     /// known only once the comments are loaded.
     draft_wanted: bool,
+    /// The field and the comment it answers as they are stored.
+    stored: (String, Option<MsgId>),
     /// Compose input text for this comments thread.
     pub compose_text: String,
     /// Optional reply target comment id inside this thread.
@@ -650,6 +742,66 @@ pub struct RepliesSectionWidget {
 }
 
 impl RepliesSectionWidget {
+    /// Takes a refused comment back; `false` when something else is typed.
+    pub(crate) fn take_back(
+        &mut self,
+        thread: (PeerId, MsgId),
+        refused: &RefusedSend,
+        backend: &mut dyn HistoryBackend,
+    ) -> bool {
+        let taken = self.loaded_thread == Some(thread)
+            && !self.draft_wanted
+            && take_back_into(&mut self.compose_text, &refused.text);
+        if taken {
+            self.reply_to_comment = refused
+                .reply_to
+                .map(|id| (id, format!("Comment #{}", id.0)));
+            self.stored = self.field();
+            backend.save_thread_draft(
+                ThreadKey::Replies {
+                    peer_id: thread.0,
+                    root_msg_id: thread.1,
+                },
+                Some(ThreadDraft {
+                    text: self.compose_text.clone(),
+                    reply_to: refused.reply_to,
+                    ..ThreadDraft::default()
+                }),
+            );
+        }
+        taken
+    }
+
+    fn field(&self) -> (String, Option<MsgId>) {
+        let reply_to = self.reply_to_comment.as_ref().map(|(id, _)| *id);
+        (self.compose_text.clone(), reply_to)
+    }
+
+    /// The comments are not on screen any more, see [`ForumTopicHistoryWidget::leave`].
+    pub(crate) fn leave(&mut self, backend: &mut dyn HistoryBackend) {
+        let Some((peer_id, root_msg_id)) = self.loaded_thread.take() else {
+            return;
+        };
+        let field = self.field();
+        if field != self.stored {
+            let (text, reply_to) = field;
+            backend.save_thread_draft(
+                ThreadKey::Replies {
+                    peer_id,
+                    root_msg_id,
+                },
+                (!text.trim().is_empty()).then(|| ThreadDraft {
+                    text,
+                    reply_to,
+                    ..ThreadDraft::default()
+                }),
+            );
+        }
+        self.compose_text.clear();
+        self.reply_to_comment = None;
+        self.stored = Default::default();
+    }
+
     /// Renders the Comments Thread section inside `rect`.
     pub fn show(
         &mut self,
@@ -668,22 +820,8 @@ impl RepliesSectionWidget {
 
         // Load per-thread draft on thread switch.
         if self.loaded_thread != Some((peer_id, root_msg_id)) {
-            if let Some((prev_p, prev_r)) = self.loaded_thread {
-                let prev_key = ThreadKey::Replies {
-                    peer_id: prev_p,
-                    root_msg_id: prev_r,
-                };
-                let draft = (!self.compose_text.trim().is_empty()).then(|| ThreadDraft {
-                    text: self.compose_text.clone(),
-                    reply_to: self.reply_to_comment.as_ref().map(|(id, _)| *id),
-                    reply_quote: None,
-                    no_webpage: false,
-                });
-                backend.save_thread_draft(prev_key, draft);
-            }
+            self.leave(backend);
             self.loaded_thread = Some((peer_id, root_msg_id));
-            self.compose_text.clear();
-            self.reply_to_comment = None;
             self.draft_wanted = true;
         }
 
@@ -697,6 +835,7 @@ impl RepliesSectionWidget {
             if let Some(d) = found {
                 self.compose_text = d.text;
                 self.reply_to_comment = d.reply_to.map(|id| (id, format!("Comment #{}", id.0)));
+                self.stored = self.field();
             }
         }
         let comment_count = data.as_ref().map_or(0, |(_, c)| c.len());
@@ -1006,10 +1145,18 @@ impl RepliesSectionWidget {
                                                             .size(10.5)
                                                             .color(colors.sub_text_fg),
                                                         );
-                                                        if ui
-                                                            .small_button("Reply")
-                                                            .on_hover_text("Reply to this comment")
-                                                            .clicked()
+                                                        crate::history::bubble_info::sending_clock(
+                                                            ui,
+                                                            msg,
+                                                            colors.sub_text_fg,
+                                                        );
+                                                        if !msg.is_sending
+                                                            && ui
+                                                                .small_button("Reply")
+                                                                .on_hover_text(
+                                                                    "Reply to this comment",
+                                                                )
+                                                                .clicked()
                                                         {
                                                             reply_pick = Some((
                                                                 msg.id,
@@ -1080,6 +1227,7 @@ impl RepliesSectionWidget {
                             no_webpage: false,
                         });
                         backend.save_thread_draft(thread_key, draft);
+                        self.stored = self.field();
                     }
                     let enter = resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
                     if (ui.button("Send").clicked() || enter)
@@ -1095,6 +1243,7 @@ impl RepliesSectionWidget {
                         if backend.send_message_extended(peer_id, req).is_ok() {
                             self.compose_text.clear();
                             self.reply_to_comment = None;
+                            self.stored = Default::default();
                             backend.save_thread_draft(thread_key, None);
                         }
                     }
@@ -1733,6 +1882,8 @@ pub fn paint_forum_topic_icon(
 #[derive(Default)]
 pub struct ForumTopicHistoryWidget {
     loaded_topic: Option<(PeerId, MsgId)>,
+    /// The field as it is stored.
+    stored_text: String,
     /// Compose text for this forum topic.
     pub compose_text: String,
     /// Persistent subsection tabs slider state (`Top` / `Left` / `Bottom`).
@@ -1749,6 +1900,52 @@ impl std::fmt::Debug for ForumTopicHistoryWidget {
 }
 
 impl ForumTopicHistoryWidget {
+    /// Takes a refused message back; `false` when something else is typed.
+    pub(crate) fn take_back(
+        &mut self,
+        topic: (PeerId, MsgId),
+        text: &tg_text::TextWithEntities,
+        backend: &mut dyn HistoryBackend,
+    ) -> bool {
+        let taken =
+            self.loaded_topic == Some(topic) && take_back_into(&mut self.compose_text, text);
+        if taken {
+            self.stored_text.clone_from(&self.compose_text);
+            backend.save_thread_draft(
+                ThreadKey::Topic {
+                    peer_id: topic.0,
+                    topic_root_id: topic.1,
+                },
+                Some(ThreadDraft {
+                    text: self.compose_text.clone(),
+                    ..ThreadDraft::default()
+                }),
+            );
+        }
+        taken
+    }
+
+    /// The topic is not on screen any more. The field is stored when it changed, and loaded again
+    /// when the topic comes back: a refused message may be the draft by then.
+    pub(crate) fn leave(&mut self, backend: &mut dyn HistoryBackend) {
+        let Some((peer_id, topic_root_id)) = self.loaded_topic.take() else {
+            return;
+        };
+        let text = std::mem::take(&mut self.compose_text);
+        if text != self.stored_text {
+            backend.save_thread_draft(
+                ThreadKey::Topic {
+                    peer_id,
+                    topic_root_id,
+                },
+                (!text.trim().is_empty()).then(|| ThreadDraft {
+                    text,
+                    ..ThreadDraft::default()
+                }),
+            );
+        }
+    }
+
     /// Renders one forum topic's message history and compose bar inside `rect`.
     pub fn show(
         &mut self,
@@ -1766,22 +1963,13 @@ impl ForumTopicHistoryWidget {
         };
 
         if self.loaded_topic != Some((peer_id, topic_root_id)) {
-            if let Some((prev_p, prev_t)) = self.loaded_topic {
-                let prev_key = ThreadKey::Topic {
-                    peer_id: prev_p,
-                    topic_root_id: prev_t,
-                };
-                let draft = (!self.compose_text.trim().is_empty()).then(|| ThreadDraft {
-                    text: self.compose_text.clone(),
-                    ..ThreadDraft::default()
-                });
-                backend.save_thread_draft(prev_key, draft);
-            }
+            self.leave(backend);
             self.loaded_topic = Some((peer_id, topic_root_id));
             self.compose_text = backend
                 .load_thread_draft(thread_key)
                 .map(|d| d.text)
                 .unwrap_or_default();
+            self.stored_text.clone_from(&self.compose_text);
         }
 
         let topics = backend.forum_topics(peer_id);
@@ -1897,6 +2085,7 @@ impl ForumTopicHistoryWidget {
                                     ..ThreadDraft::default()
                                 });
                             backend.save_thread_draft(thread_key, draft);
+                            self.stored_text.clone_from(&self.compose_text);
                         }
                         let enter =
                             resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
@@ -1910,6 +2099,7 @@ impl ForumTopicHistoryWidget {
                             };
                             if backend.send_message_extended(peer_id, req).is_ok() {
                                 self.compose_text.clear();
+                                self.stored_text.clear();
                                 backend.save_thread_draft(thread_key, None);
                             }
                         }
@@ -1934,11 +2124,26 @@ pub struct SavedSublistsWidget {
     pub search_query: String,
     /// Compose text when inside a sublist history.
     pub sublist_compose_text: String,
+    field: OwnedField,
     /// Persistent subsection tabs slider for Saved Messages sublists.
     pub subsection_tabs: SubsectionTabsWidget,
 }
 
 impl SavedSublistsWidget {
+    /// Takes a refused note back; `false` when something else is typed.
+    pub(crate) fn take_back(
+        &mut self,
+        owner: LocalField,
+        text: &tg_text::TextWithEntities,
+        backend: &mut dyn HistoryBackend,
+    ) -> bool {
+        self.field
+            .belong_to(owner, &mut self.sublist_compose_text, backend);
+        let taken = take_back_into(&mut self.sublist_compose_text, text);
+        self.field.keep(&self.sublist_compose_text, backend);
+        taken
+    }
+
     /// Renders the list of Saved Messages sublists grouped by original peer.
     pub fn show_list(
         &mut self,
@@ -2076,6 +2281,14 @@ impl SavedSublistsWidget {
         colors: &HistoryColors,
     ) -> Option<HistorySectionAction> {
         let mut action = None;
+        self.field.belong_to(
+            LocalField::SavedNotes {
+                peer_id,
+                sublist_peer_id,
+            },
+            &mut self.sublist_compose_text,
+            backend,
+        );
         let sublists = backend.saved_sublists(peer_id);
         let title = sublists
             .iter()
@@ -2173,6 +2386,7 @@ impl SavedSublistsWidget {
             },
         );
 
+        self.field.keep(&self.sublist_compose_text, backend);
         action
     }
 }
@@ -2738,11 +2952,18 @@ fn paint_simple_message_feed(
                                     ui.label(
                                         egui::RichText::new(body).size(13.5).color(colors.text_fg),
                                     );
-                                    ui.label(
-                                        egui::RichText::new(msg.formatted_time())
-                                            .size(10.5)
-                                            .color(colors.sub_text_fg),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(msg.formatted_time())
+                                                .size(10.5)
+                                                .color(colors.sub_text_fg),
+                                        );
+                                        crate::history::bubble_info::sending_clock(
+                                            ui,
+                                            msg,
+                                            colors.sub_text_fg,
+                                        );
+                                    });
                                 });
                             });
                     });

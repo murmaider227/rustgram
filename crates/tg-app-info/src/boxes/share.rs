@@ -21,7 +21,7 @@ use tg_ui::widgets::input_field::InputField;
 
 use crate::boxes::strings;
 use crate::info::backend::{InfoBackend, InfoPeerKind, PeerProfile};
-use tg_app_core::media::backend::MediaItemId;
+use tg_app_core::media::backend::{MediaItemId, MediaRef};
 use tg_app_core::stand_in::types::PeerId;
 
 /// One chat folder tab above the "Forward to..." list (`Ui::AddChatFiltersTabsStrip`).
@@ -53,7 +53,7 @@ pub struct ShareBoxState {
     pub comment: String,
     /// Validation error message.
     pub error: Option<String>,
-    /// Chat the forwarded messages come from (set for "Forward to...").
+    /// Chat the forwarded messages come from; always set when there are [`Self::message_ids`].
     pub from_peer: Option<PeerId>,
     /// Chat folder tabs shown above the forward list when there is more than one.
     pub folder_tabs: Vec<ShareFolderTab>,
@@ -98,6 +98,14 @@ impl ShareBoxState {
         }
     }
 
+    /// The media viewer item this box forwards, with the message it is in.
+    #[must_use]
+    pub fn media_item(&self) -> Option<MediaRef> {
+        let peer = self.from_peer?;
+        let msg_id = *self.message_ids.first()?;
+        Some(MediaRef::new(peer.0, msg_id, self.media_item_id?))
+    }
+
     /// Takes the chat picked with a plain click, if any.
     pub fn take_chosen_single(&mut self) -> Option<PeerId> {
         self.chosen_single.take()
@@ -106,19 +114,10 @@ impl ShareBoxState {
     /// Creates a [`ShareBoxState`] for forwarding a media viewer item to chosen chats via
     /// [`tg_app_core::media::backend::MediaBackend::forward_item_to`].
     #[must_use]
-    pub fn for_media_item(media_item_id: MediaItemId, msg_id: i32) -> Self {
+    pub fn for_media_item(item: MediaRef) -> Self {
         Self {
-            message_ids: vec![msg_id],
-            media_item_id: Some(media_item_id),
-            share_link: None,
-            search_query: String::new(),
-            selected: Vec::new(),
-            comment: String::new(),
-            error: None,
-            from_peer: None,
-            folder_tabs: Vec::new(),
-            active_folder: 0,
-            chosen_single: None,
+            media_item_id: Some(item.id),
+            ..Self::for_forward(PeerId(item.peer_id), vec![item.msg_id], Vec::new())
         }
     }
 
@@ -139,7 +138,12 @@ impl ShareBoxState {
             self.error = Some(msg.clone());
             return Err(msg);
         }
-        match backend.forward_messages(&self.selected, &self.message_ids, &self.comment) {
+        match backend.forward_messages(
+            self.from_peer,
+            &self.selected,
+            &self.message_ids,
+            &self.comment,
+        ) {
             Ok(n) => {
                 self.error = None;
                 Ok(n)

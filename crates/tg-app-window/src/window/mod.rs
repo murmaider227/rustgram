@@ -2,6 +2,7 @@
 
 pub mod adaptive;
 pub mod chat_preview;
+mod chat_window_drafts;
 pub mod connecting_widget;
 pub mod controller;
 pub mod deep_links;

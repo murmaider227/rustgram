@@ -169,3 +169,41 @@ fn counting_with_the_bottom_loaded_still_counts_what_is_left() {
     session.mark_inbox_read(peer(), MsgId(1003), None);
     assert_eq!(unread(&session), Some(87));
 }
+
+#[test]
+fn a_deletion_the_server_refused_leaves_the_chat_as_it_was() {
+    let mut session = session_with_unread(2);
+    for id in [998, 999] {
+        session.insert_message(outgoing(id));
+    }
+    for id in [1001, 1002] {
+        session.insert_message(incoming(id));
+    }
+    let state = |s: &Session| {
+        let history = s.history(peer()).expect("chat");
+        let loaded: Vec<bool> = [998, 999, 1001, 1002]
+            .into_iter()
+            .map(|id| s.message(FullMsgId::new(peer(), MsgId(id))).is_some())
+            .collect();
+        (
+            loaded,
+            history.top_message_id,
+            history.chat_list_time_id,
+            history.unread_count,
+            history.loaded_ranges.clone(),
+        )
+    };
+    let before = state(&session);
+    let ids = [MsgId(999), MsgId(1002)];
+    let deleted: Vec<Message> = ids
+        .iter()
+        .filter_map(|&id| session.message(FullMsgId::new(peer(), id)).cloned())
+        .collect();
+    assert_eq!(session.delete_messages(peer(), &ids), 2);
+    assert_eq!(unread(&session), Some(1));
+    session.restore_messages(deleted.clone());
+    assert_eq!(state(&session), before);
+    // Loaded from the server again meanwhile: nothing is counted twice.
+    session.restore_messages(deleted);
+    assert_eq!(state(&session), before);
+}

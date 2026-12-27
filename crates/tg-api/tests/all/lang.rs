@@ -1,9 +1,7 @@
 //! Integration tests for `tg-lang` (`RpcLangCloudClient`, `CloudManager`, `Instance`,
 //! and `help.getCountriesList` / `CountriesInstance`) over `FakeRpcClient`.
 
-mod common;
-
-use common::FakeRpcClient;
+use crate::common::FakeRpcClient;
 use tg_api::lang::{RpcLangCloudClient, sync_countries_list};
 use tg_lang::{
     CloudAction, CloudManager, CloudManagerConfig, CountriesInstance, Instance as LangInstance,

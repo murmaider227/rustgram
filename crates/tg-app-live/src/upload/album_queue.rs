@@ -413,6 +413,8 @@ impl LiveSession {
             self.sends.push_resolution(SendResolution {
                 peer,
                 local_ids: cancelled.iter().map(|l| l.local_id).collect(),
+                article: false,
+                reported: false,
                 outcome: Err("upload cancelled".to_owned()),
                 sent_ids: vec![None; cancelled.len()],
                 effect_id: None,
@@ -450,7 +452,7 @@ impl LiveSession {
                     .map(|(l, id)| {
                         self.sends
                             .take_local_media(DataFullMsgId::new(peer, l.local_id));
-                        fallback_sent_history_message(
+                        Some(fallback_sent_history_message(
                             self,
                             peer_id,
                             id.unwrap_or(DataMsgId(0)),
@@ -458,7 +460,7 @@ impl LiveSession {
                             Some(l.shown.clone()),
                             silent,
                             None,
-                        )
+                        ))
                     })
                     .collect();
                 self.sends.push_resolution(SendResolution {
@@ -472,6 +474,8 @@ impl LiveSession {
                     effect_id,
                     fallback,
                     cancelled: false,
+                    article: false,
+                    reported: false,
                 });
             }
             // Every file was cancelled meanwhile (handled above).
@@ -496,6 +500,8 @@ impl LiveSession {
                     effect_id,
                     fallback: Vec::new(),
                     cancelled: false,
+                    article: false,
+                    reported: false,
                 });
             }
         }

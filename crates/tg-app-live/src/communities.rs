@@ -978,7 +978,7 @@ pub(crate) fn moderate_messages(
             .iter()
             .map(|&id| tg_data::MsgId(i64::from(id)))
             .collect();
-        live.delete_messages_via_runtime(req.peer_id, data_ids, true)?;
+        live.queue_delete(req.peer_id, data_ids, true);
         result.deleted_selected = req.message_ids.len();
     }
 

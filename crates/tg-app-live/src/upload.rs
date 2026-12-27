@@ -36,6 +36,7 @@ use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_type
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
+use crate::background_sends::{MediaSend, MediaSource, section_place};
 use crate::bridge::LiveBridgeState;
 use crate::convert::{
     from_data_msg, from_data_peer, message_to_history_message, now_unix_i32, peer_display_title,
@@ -48,9 +49,10 @@ use tg_app_core::core_types::misc::transform_dynamic_image;
 use tg_app_core::history::backend::{
     HistoryBackend, HistoryMedia, HistoryMessage, MediaUploadStatus, SendMessageExtended,
 };
+use tg_app_core::history::pending_sends::SubmitKind;
 use tg_app_core::history::sections_model::{ContactAttachment, ForwardOptions, LocationAttachment};
 use tg_app_core::info::backend::TermsOfServiceData;
-use tg_app_core::media::backend::{MediaBackend, MediaItemId};
+use tg_app_core::media::backend::{MediaBackend, MediaRef};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// Minimum Terms of Service re-check interval (`kTermsUpdateTimeoutMin` = 10s in `apiwrap.cpp`).
@@ -267,6 +269,8 @@ pub enum OutgoingMedia {
         thumb_bytes: Option<Vec<u8>>,
         /// Whether to mark the GIF with a spoiler veil.
         spoiler: bool,
+        /// Optional self-destruct TTL in seconds.
+        ttl_seconds: Option<i32>,
     },
     /// Static/live geo-point or venue (`inputMediaGeoPoint` / `inputMediaVenue` / `inputMediaGeoLive`).
     Location(LocationAttachment),
@@ -1469,6 +1473,7 @@ where
             duration_secs,
             thumb_bytes,
             spoiler,
+            ttl_seconds,
         } => {
             let mut cfg = base_cfg;
             cfg.is_photo = false;
@@ -1551,7 +1556,7 @@ where
                     stickers: None,
                     video_cover: None,
                     video_timestamp: None,
-                    ttl_seconds: None,
+                    ttl_seconds,
                 });
             uploaded_files.push(main_upload);
             Ok(PreparedUploadMedia {
@@ -1559,50 +1564,53 @@ where
                 uploaded_files,
             })
         }
-        OutgoingMedia::Location(loc) => {
-            let geo_point = tl_enums::InputGeoPoint::InputGeoPoint(tl_types::InputGeoPoint {
-                lat: loc.lat,
-                long: loc.lon,
-                accuracy_radius: None,
-            });
-            let input_media = if let Some(title) = loc.venue_title {
-                tl_enums::InputMedia::Venue(tl_types::InputMediaVenue {
-                    geo_point,
-                    title,
-                    address: loc.venue_address.unwrap_or_default(),
-                    provider: String::new(),
-                    venue_id: String::new(),
-                    venue_type: String::new(),
-                })
-            } else if let Some(period) = loc.live_period_secs {
-                tl_enums::InputMedia::GeoLive(tl_types::InputMediaGeoLive {
-                    stopped: false,
-                    geo_point,
-                    heading: None,
-                    period: Some(period as i32),
-                    proximity_notification_radius: None,
-                })
-            } else {
-                tl_enums::InputMedia::GeoPoint(tl_types::InputMediaGeoPoint { geo_point })
-            };
-            Ok(PreparedUploadMedia {
-                input_media,
-                uploaded_files: Vec::new(),
-            })
-        }
-        OutgoingMedia::Contact(c) => {
-            let input_media = tl_enums::InputMedia::Contact(tl_types::InputMediaContact {
-                phone_number: c.phone_number,
-                first_name: c.first_name,
-                last_name: c.last_name,
-                vcard: String::new(),
-            });
-            Ok(PreparedUploadMedia {
-                input_media,
-                uploaded_files: Vec::new(),
-            })
-        }
+        OutgoingMedia::Location(loc) => Ok(PreparedUploadMedia {
+            input_media: location_input_media(loc),
+            uploaded_files: Vec::new(),
+        }),
+        OutgoingMedia::Contact(c) => Ok(PreparedUploadMedia {
+            input_media: contact_input_media(c),
+            uploaded_files: Vec::new(),
+        }),
     }
+}
+
+/// A place, a venue or a live location, as `messages.sendMedia` takes it.
+fn location_input_media(loc: LocationAttachment) -> tl_enums::InputMedia {
+    let geo_point = tl_enums::InputGeoPoint::InputGeoPoint(tl_types::InputGeoPoint {
+        lat: loc.lat,
+        long: loc.lon,
+        accuracy_radius: None,
+    });
+    if let Some(title) = loc.venue_title {
+        tl_enums::InputMedia::Venue(tl_types::InputMediaVenue {
+            geo_point,
+            title,
+            address: loc.venue_address.unwrap_or_default(),
+            provider: String::new(),
+            venue_id: String::new(),
+            venue_type: String::new(),
+        })
+    } else if let Some(period) = loc.live_period_secs {
+        tl_enums::InputMedia::GeoLive(tl_types::InputMediaGeoLive {
+            stopped: false,
+            geo_point,
+            heading: None,
+            period: Some(period as i32),
+            proximity_notification_radius: None,
+        })
+    } else {
+        tl_enums::InputMedia::GeoPoint(tl_types::InputMediaGeoPoint { geo_point })
+    }
+}
+
+fn contact_input_media(contact: ContactAttachment) -> tl_enums::InputMedia {
+    tl_enums::InputMedia::Contact(tl_types::InputMediaContact {
+        phone_number: contact.phone_number,
+        first_name: contact.first_name,
+        last_name: contact.last_name,
+        vcard: String::new(),
+    })
 }
 
 /// Converts a `messages.uploadMedia` response (`MessageMedia`) into a reusable `InputMedia`
@@ -1877,34 +1885,18 @@ impl LiveSession {
         })
     }
 
-    /// Sends an existing Telegram document (sticker or GIF) via `messages.sendMedia`
+    /// Sends an existing Telegram document (sticker, GIF or track) via `messages.sendMedia`
     /// using [`tl_types::InputMediaDocument`] with its existing `id`, `access_hash`, and
-    /// `file_reference` (matching `Api::SendExistingDocument` in `api_sending.cpp:692`).
+    /// `file_reference`, in the background (`Api::SendExistingDocument` in `api_sending.cpp:692`,
+    /// which adds the local message first). `shown` is what the pending message shows.
     pub fn send_existing_document(
-        &mut self,
+        &self,
         peer_id: PeerId,
         document: tl_enums::InputDocument,
+        shown: HistoryMedia,
         update_stickersets_order: bool,
         options: SendMediaOptions,
     ) -> Result<HistoryMessage, String> {
-        let input_peer = resolve_input_peer_sync(self, peer_id)
-            .ok_or_else(|| "Peer not found in session.".to_owned())?;
-        let send_as = options
-            .send_as
-            .and_then(|pid| resolve_input_peer_sync(self, pid));
-        let entities = read_session_sync(self, |s| ui_text_to_tl_entities(&options.caption, s));
-        let reply_to = options
-            .reply_to
-            .map(|mid| make_input_reply_to(mid, options.reply_quote.clone()));
-
-        let state_arc = upload_state_for(self);
-        let random_id = {
-            let mut guard = state_arc
-                .lock()
-                .map_err(|_| "upload state lock poisoned".to_owned())?;
-            guard.next_random_id()
-        };
-
         let media = tl_enums::InputMedia::Document(tl_types::InputMediaDocument {
             spoiler: false,
             id: document,
@@ -1913,52 +1905,30 @@ impl LiveSession {
             ttl_seconds: None,
             query: None,
         });
+        self.queue_ready_media(peer_id, media, shown, update_stickersets_order, options)
+    }
 
-        let req = tl_fns::messages::SendMedia {
-            silent: options.silent,
-            background: false,
-            clear_draft: options.clear_draft,
-            noforwards: false,
+    /// Sends media the server needs no upload for.
+    fn queue_ready_media(
+        &self,
+        peer_id: PeerId,
+        media: tl_enums::InputMedia,
+        shown: HistoryMedia,
+        update_stickersets_order: bool,
+        options: SendMediaOptions,
+    ) -> Result<HistoryMessage, String> {
+        self.queue_media(MediaSend {
+            kind: SubmitKind::Media,
+            target: peer_id,
+            place: section_place(peer_id, None, options.schedule_date),
+            reply: options
+                .reply_to
+                .map(|mid| make_input_reply_to(mid, options.reply_quote.clone())),
+            media: MediaSource::Ready(Box::new(media)),
+            shown,
+            options,
             update_stickersets_order,
-            invert_media: options.invert_media,
-            allow_paid_floodskip: false,
-            peer: input_peer,
-            reply_to,
-            media,
-            message: options.caption.text.clone(),
-            random_id,
-            reply_markup: None,
-            entities: (!entities.is_empty()).then_some(entities),
-            schedule_date: options.schedule_date,
-            schedule_repeat_period: None,
-            send_as,
-            quick_reply_shortcut: None,
-            effect: options.effect_id.map(|id| id as i64),
-            allow_paid_stars: None,
-            suggested_post: None,
-        };
-
-        let rpc = self.runtime().rpc().clone();
-        let updates = block_on_runtime(self.runtime().tokio_handle(), async move {
-            with_rpc_timeout(
-                UPLOAD_SEND_RPC_TIMEOUT,
-                async move { rpc.invoke(&req).await },
-            )
-            .await
-        })?;
-
-        let new_ids = self.apply_updates_to_session(&updates);
-        self.bridge_state().notify_ui();
-        let msg_id = new_ids.last().copied().unwrap_or(DataMsgId(0));
-        Ok(fallback_sent_history_message(
-            self,
-            peer_id,
-            msg_id,
-            &options.caption,
-            None,
-            options.silent,
-            options.schedule_date,
-        ))
+        })
     }
 
     /// Uploads and sends a single typed media attachment via `messages.sendMedia`, reporting
@@ -2109,8 +2079,10 @@ impl LiveSession {
                         }),
                         sent_ids: vec![sent_id],
                         effect_id,
-                        fallback: sent_id.map(|_| fallback).into_iter().collect(),
+                        fallback: vec![sent_id.map(|_| fallback)],
                         cancelled: false,
+                        article: false,
+                        reported: false,
                     }
                 }
                 Err(err) => {
@@ -2135,6 +2107,8 @@ impl LiveSession {
                         effect_id,
                         fallback: Vec::new(),
                         cancelled,
+                        article: false,
+                        reported: false,
                     }
                 }
             };
@@ -2557,14 +2531,14 @@ impl LiveSession {
         Ok(data)
     }
 
-    /// Forwards media item `id` to `to_peer` via `messages.forwardMessages`.
+    /// Forwards the message of `item` to `to_peer` via `messages.forwardMessages`.
     pub fn forward_media_item_to_peer(
         &self,
-        id: MediaItemId,
+        item: MediaRef,
         to_peer: PeerId,
         options: ForwardOptions,
     ) -> anyhow::Result<Vec<HistoryMessage>> {
-        forward_media_item_impl(self, id, Some(to_peer), options)
+        forward_media_item_impl(self, item, Some(to_peer), options)
     }
 
     #[cfg(test)]
@@ -2604,6 +2578,15 @@ pub(super) fn send_history_media_extended(
     let Some(media) = request.media else {
         return Err("send_history_media_extended called without media".to_owned());
     };
+    if request.ttl_seconds.is_some_and(|ttl| ttl > 0)
+        && !matches!(
+            media,
+            HistoryMedia::Photo(_) | HistoryMedia::Video(_) | HistoryMedia::RoundVideo(_)
+        )
+    {
+        // It would stay for ever, and the person chose that it does not.
+        return Err("Only a photo or a video can be sent with a timer.".to_owned());
+    }
     let opts = SendMediaOptions {
         caption: request.text,
         reply_to: request.reply_to,
@@ -2617,6 +2600,7 @@ pub(super) fn send_history_media_extended(
     };
 
     let req_ttl_seconds = request.ttl_seconds;
+    let req_spoiler = request.spoiler;
     let req_round_video_path = request.round_video_path.clone();
     let req_video_cover_jpeg = request.video_cover_jpeg;
     let req_voice_ogg = request.voice_ogg.filter(|bytes| !bytes.is_empty());
@@ -2637,7 +2621,7 @@ pub(super) fn send_history_media_extended(
                 OutgoingMedia::Photo {
                     bytes,
                     file_name: name,
-                    spoiler: false,
+                    spoiler: req_spoiler,
                     ttl_seconds: req_ttl_seconds,
                 },
                 opts,
@@ -2680,7 +2664,8 @@ pub(super) fn send_history_media_extended(
                     height: video.height,
                     duration_secs: Some(f64::from(video.duration_secs)),
                     thumb_bytes: video.stripped_thumb,
-                    spoiler: false,
+                    spoiler: req_spoiler,
+                    ttl_seconds: req_ttl_seconds,
                 }
             } else {
                 OutgoingMedia::Video {
@@ -2695,7 +2680,7 @@ pub(super) fn send_history_media_extended(
                     round_message: false,
                     thumb_bytes: video.stripped_thumb,
                     video_cover_bytes: req_video_cover_jpeg,
-                    spoiler: false,
+                    spoiler: req_spoiler,
                     ttl_seconds: req_ttl_seconds,
                 }
             };
@@ -2823,14 +2808,14 @@ pub(super) fn send_history_media_extended(
                         round_message: false,
                         thumb_bytes: item.stripped_thumb,
                         video_cover_bytes: None,
-                        spoiler: false,
+                        spoiler: req_spoiler,
                         ttl_seconds: None,
                     }
                 } else {
                     OutgoingMedia::Photo {
                         bytes,
                         file_name: name,
-                        spoiler: false,
+                        spoiler: req_spoiler,
                         ttl_seconds: None,
                     }
                 };
@@ -2843,10 +2828,10 @@ pub(super) fn send_history_media_extended(
             live.send_album_queued(peer_id, upload_items, opts)
         }
         HistoryMedia::Location(loc) => {
-            live.send_uploaded_media(peer_id, OutgoingMedia::Location(loc), opts)
+            live.queue_ready_media(peer_id, location_input_media(loc), shown, false, opts)
         }
         HistoryMedia::Contact(c) => {
-            live.send_uploaded_media(peer_id, OutgoingMedia::Contact(c), opts)
+            live.queue_ready_media(peer_id, contact_input_media(c), shown, false, opts)
         }
         HistoryMedia::Poll(poll) => {
             let create = tg_app_core::history::sections_model::CreatePollRequest {
@@ -3075,18 +3060,18 @@ pub fn copy_rgba_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> anyhow::R
         .map_err(|e| anyhow!("failed to write image to OS clipboard: {e}"))
 }
 
-/// Downloads, decodes, and copies media item `id` to the OS clipboard.
+/// Downloads, decodes, and copies the media of `item_ref` to the OS clipboard.
 pub(super) fn copy_media_item_to_clipboard(
     live: &LiveSession,
-    id: MediaItemId,
+    item_ref: MediaRef,
 ) -> anyhow::Result<()> {
-    let item = live.get_item(id);
+    let item = live.get_item(item_ref);
     if let Some(ref meta) = item
         && !meta.allows_save
     {
         return Err(anyhow!("Saving or copying this media is restricted."));
     }
-    let bytes = live.load_bytes(id)?;
+    let bytes = live.load_bytes(item_ref.id)?;
     let rotation = item.map_or(0, |m| m.rotation_degrees);
     let (width, height, rgba) = decode_image_for_clipboard(&bytes, rotation)?;
 
@@ -3100,30 +3085,29 @@ pub(super) fn copy_media_item_to_clipboard(
     copy_rgba_to_clipboard(width, height, &rgba)
 }
 
-/// Forwards media item `id` from the media overlay via `messages.forwardMessages`.
+/// Forwards the message of `item_ref` from the media overlay via `messages.forwardMessages`, in the
+/// background.
 pub(super) fn forward_media_item(
     live: &LiveSession,
-    id: MediaItemId,
+    item_ref: MediaRef,
     explicit_target: Option<PeerId>,
 ) -> anyhow::Result<()> {
-    let _ = forward_media_item_impl(live, id, explicit_target, ForwardOptions::default())?;
+    let _ = forward_media_item_impl(live, item_ref, explicit_target, ForwardOptions::default())?;
     Ok(())
 }
 
 fn forward_media_item_impl(
     live: &LiveSession,
-    id: MediaItemId,
+    item_ref: MediaRef,
     explicit_target: Option<PeerId>,
     options: ForwardOptions,
 ) -> anyhow::Result<Vec<HistoryMessage>> {
-    if let Some(meta) = live.get_item(id)
-        && !meta.allows_forward
-    {
+    let meta = live
+        .get_item(item_ref)
+        .ok_or_else(|| anyhow!("media item {} is not loaded in session", item_ref.id.0))?;
+    if !meta.allows_forward {
         return Err(anyhow!("Forwarding this media is restricted."));
     }
-    let (from_data_peer, msg_id, _) = live
-        .resolve_media_by_id(id)
-        .ok_or_else(|| anyhow!("media item {} is not loaded in session", id.0))?;
 
     let target_peer = explicit_target
         .or_else(|| {
@@ -3134,73 +3118,13 @@ fn forward_media_item_impl(
         })
         .unwrap_or_else(|| read_session_sync(live, |s| from_data_peer_id(s.self_peer_id())));
 
-    let from_input = read_session_sync(live, |s| input_peer_for(s, from_data_peer));
-    if matches!(from_input, tl_enums::InputPeer::Empty) {
-        return Err(anyhow!(
-            "source peer {} not found in session",
-            from_data_peer.raw()
-        ));
-    }
-    let to_data_peer = to_data_peer(target_peer);
-    let to_input = read_session_sync(live, |s| input_peer_for(s, to_data_peer));
-    if matches!(to_input, tl_enums::InputPeer::Empty) {
-        return Err(anyhow!(
-            "destination peer {} not found in session",
-            target_peer.0
-        ));
-    }
-
-    let random_id = upload_state_for(live)
-        .lock()
-        .map(|mut g| g.next_random_id())
-        .unwrap_or(1);
-
-    let req = tl_fns::messages::ForwardMessages {
-        silent: false,
-        background: false,
-        with_my_score: false,
-        drop_author: options.drop_author,
-        drop_media_captions: options.drop_media_captions,
-        noforwards: false,
-        allow_paid_floodskip: false,
-        from_ephemeral: false,
-        from_peer: from_input,
-        id: vec![msg_id.0 as i32],
-        random_id: vec![random_id],
-        to_peer: to_input,
-        top_msg_id: None,
-        reply_to: None,
-        schedule_date: None,
-        schedule_repeat_period: None,
-        send_as: None,
-        quick_reply_shortcut: None,
-        effect: None,
-        video_timestamp: None,
-        allow_paid_stars: None,
-        suggested_post: None,
-    };
-
-    let rpc = live.runtime().rpc().clone();
-    let updates = block_on_runtime(live.runtime().tokio_handle(), async move {
-        with_rpc_timeout(
-            UPLOAD_SEND_RPC_TIMEOUT,
-            async move { rpc.invoke(&req).await },
-        )
-        .await
-    })
-    .map_err(|e| anyhow!("messages.forwardMessages failed: {e}"))?;
-
-    let new_ids = live.apply_updates_to_session(&updates);
-    let forwarded = read_session_sync(live, |s| {
-        new_ids
-            .into_iter()
-            .filter_map(|mid| {
-                s.message(DataFullMsgId::new(to_data_peer, mid))
-                    .map(|m| message_to_history_message(s, m))
-            })
-            .collect()
-    });
-    Ok(forwarded)
+    live.forward_messages_extended(
+        PeerId(item_ref.peer_id),
+        &[MsgId(item_ref.msg_id)],
+        target_peer,
+        options.into(),
+    )
+    .map_err(|e| anyhow!(e))
 }
 
 #[inline]

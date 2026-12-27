@@ -4,7 +4,7 @@
 //! runs never touch the network.
 
 #[allow(dead_code)]
-#[path = "../examples/test_dc_smoke.rs"]
+#[path = "../../examples/test_dc_smoke.rs"]
 mod test_dc_smoke;
 
 #[tokio::test]

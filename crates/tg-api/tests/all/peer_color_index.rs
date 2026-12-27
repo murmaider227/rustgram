@@ -1,9 +1,7 @@
 //! TGB-2880: the userpic colour index follows `PeerData::changeColor` — the server `color`
 //! first, then the id-based fallback (`Data::DecideColorIndex`), also for collectible colours.
 
-mod common;
-
-use common::sample_tl_user;
+use crate::common::sample_tl_user;
 use tg_api::convert::apply_tl_user;
 use tg_data::{ColorCollectibleAccent, PeerId, Session, UserId, decide_color_index};
 use tg_tl::{enums as tl_enums, types as tl_types};

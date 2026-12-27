@@ -22,6 +22,8 @@ use tg_tl::{
 };
 use tokio::sync::broadcast;
 
+use super::tests_background_sends::wait_submit;
+use super::tests_reply_targets::is_background_request;
 use crate::{ForumTopicEdit, LiveForwardOptions, LivePollOptions, LiveSession};
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::backend::{HistoryBackend, HistoryMedia, SendMessageExtended};
@@ -95,6 +97,9 @@ impl RpcClient for FakeRpcClient {
             .expect("lock recorded")
             .push((ctor, bytes));
 
+        if is_background_request(ctor) {
+            return Err(InvocationError::Dropped);
+        }
         let next = self.responses.lock().expect("lock responses").pop_front();
         match next {
             Some((expected, res)) => {
@@ -260,7 +265,7 @@ fn synthetic_tl_user(id: i64, name: &str) -> tl_enums::User {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn synthetic_tl_message(
+pub(crate) fn synthetic_tl_message(
     id: i32,
     peer: tl_enums::Peer,
     from_uid: i64,
@@ -712,6 +717,8 @@ fn scheduled_messages_list_send_now_reschedule_delete() {
     let rescheduled = live
         .reschedule_message(peer, MsgId(901), ScheduleTarget::WhenOnline)
         .expect("reschedule_message");
+    assert!(rescheduled.is_sending);
+    let rescheduled = wait_submit(&mut live).message.expect("rescheduled");
     assert_eq!(
         rescheduled.extra.scheduled_date,
         Some(SCHEDULED_UNTIL_ONLINE_TIMESTAMP)
@@ -759,7 +766,8 @@ fn scheduled_messages_list_send_now_reschedule_delete() {
     let sent_now = live
         .send_scheduled_now(peer, MsgId(902))
         .expect("send_scheduled_now");
-    assert_eq!(sent_now.id, MsgId(1500));
+    assert!(sent_now.is_sending);
+    assert_eq!(wait_submit(&mut live).sent, [MsgId(1500)]);
     assert_eq!(live.scheduled_messages(peer, None).len(), 1);
 
     // 4. Delete via messages.deleteScheduledMessages
@@ -770,6 +778,12 @@ fn scheduled_messages_list_send_now_reschedule_delete() {
     live.delete_scheduled_messages(peer, &[MsgId(901)])
         .expect("delete_scheduled_messages");
     assert!(live.scheduled_messages(peer, None).is_empty());
+    let deletion = tl_fns::messages::DeleteScheduledMessages::CONSTRUCTOR_ID;
+    assert!(wait_until(Duration::from_secs(10), || {
+        rpc.recorded_calls()
+            .iter()
+            .any(|(called, _)| *called == deletion)
+    }));
     let del_req: tl_fns::messages::DeleteScheduledMessages = rpc.last_request();
     assert_eq!(del_req.id, vec![901]);
 }
@@ -902,7 +916,17 @@ fn channel_comments_get_discussion_message_and_replies_and_send() {
             },
         )
         .expect("send comment");
-    assert_eq!(sent.id, MsgId(4011));
+    assert!(sent.id.is_local() && sent.is_sending);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            live.replies_root_and_comments(chan_peer, MsgId(50))
+                .is_some_and(|(_, comments)| {
+                    comments.iter().any(|m| m.id == MsgId(4011))
+                        && comments.iter().all(|m| !m.is_sending)
+                })
+        }),
+        "the sent comment never took the place of the pending one"
+    );
     let send_req: tl_fns::messages::SendMessage = rpc.last_request();
     match send_req.peer {
         tl_enums::InputPeer::Channel(c) => assert_eq!(c.channel_id, 601),
@@ -1357,8 +1381,8 @@ fn send_poll_quiz_and_close_period() {
         )
         .expect("send_poll_with_options");
 
-    assert_eq!(msg.id, MsgId(501));
     assert!(matches!(msg.media, Some(HistoryMedia::Poll(ref p)) if p.is_quiz));
+    assert_eq!(wait_submit(&mut live).sent, [MsgId(501)]);
 
     let send_req: tl_fns::messages::SendMedia = rpc.last_request();
     assert!(send_req.silent);
@@ -1443,8 +1467,8 @@ fn forward_messages_with_options_and_rich_draft_roundtrip() {
             },
         )
         .expect("forward_messages_with_options");
-    assert_eq!(forwarded.len(), 1);
-    assert_eq!(forwarded[0].id, MsgId(610));
+    assert!(forwarded.is_empty(), "the original is not loaded");
+    assert_eq!(wait_submit(&mut live).sent, [MsgId(610)]);
 
     let fwd_req: tl_fns::messages::ForwardMessages = rpc.last_request();
     assert!(fwd_req.drop_author);
@@ -1491,8 +1515,13 @@ fn forward_messages_with_options_and_rich_draft_roundtrip() {
             },
         )
         .expect("forward_messages_extended");
-    assert_eq!(sched_fwd.len(), 1);
-    assert_eq!(sched_fwd[0].id, MsgId(915));
+    assert!(sched_fwd.is_empty(), "the original is not loaded");
+    assert_eq!(wait_submit(&mut live).sent, [MsgId(915)]);
+    assert!(super::tests_reply_targets::wait_until(|| {
+        let _ = live.drain_history_updates(to_peer);
+        let list = live.scheduled_messages(to_peer, None);
+        list.iter().any(|m| m.id == MsgId(915))
+    }));
 
     let ext_fwd_req: tl_fns::messages::ForwardMessages = rpc.last_request();
     assert!(ext_fwd_req.silent);
@@ -1699,6 +1728,7 @@ fn real_time_updates_for_scheduled_polls_topics_and_discussion_read() {
             },
         )
         .expect("send poll");
+    assert_eq!(wait_submit(&mut live).error, None);
 
     // Prime a discussion thread so ReadChannelDiscussionInbox/Outbox updates apply to it.
     rpc.enqueue_ok(
@@ -2133,7 +2163,8 @@ fn send_multiple_choice_poll_and_admin_log_empty_admins_short_circuit() {
             },
         )
         .expect("send multiple-choice poll");
-    assert_eq!(msg.id, MsgId(701));
+    assert!(msg.is_sending);
+    assert_eq!(wait_submit(&mut live).sent, [MsgId(701)]);
 
     let send_req: tl_fns::messages::SendMedia = rpc.last_request();
     match send_req.reply_to {

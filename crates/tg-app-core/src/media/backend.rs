@@ -104,6 +104,58 @@ pub struct MediaItem {
     pub grouped_id: Option<i64>,
 }
 
+/// One media item of one message. The same photo or file can be in many messages (every forward has
+/// it), so whatever acts on the message, or depends on what its chat allows, names both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MediaRef {
+    /// Chat of the message.
+    pub peer_id: i64,
+    /// The message.
+    pub msg_id: i32,
+    /// Its media.
+    pub id: MediaItemId,
+}
+
+impl MediaRef {
+    /// The media `id` of message `msg_id` in chat `peer_id`.
+    #[must_use]
+    pub const fn new(peer_id: i64, msg_id: i32, id: MediaItemId) -> Self {
+        Self {
+            peer_id,
+            msg_id,
+            id,
+        }
+    }
+}
+
+impl MediaItem {
+    /// The message and the media this item shows.
+    #[must_use]
+    pub const fn media_ref(&self) -> MediaRef {
+        MediaRef::new(self.peer_id, self.msg_id, self.id)
+    }
+}
+
+/// Self-destruct state of a "view once" or timed photo or video (`Data::Media::ttlSeconds`,
+/// `HistoryItem::isTtlCoveredMedia`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisappearingMedia {
+    /// Seconds it can be viewed for; `i32::MAX` for media that can be viewed once.
+    pub ttl_seconds: i32,
+    /// It was received, so viewing it uses it up. The sender may look at it again.
+    pub incoming: bool,
+    /// Milliseconds left when its countdown already runs (`HistoryItem::mediaDestroyAt`).
+    pub destroy_in_ms: Option<i64>,
+}
+
+impl DisappearingMedia {
+    /// Whether it can be viewed once (`Data::Media::ttlSecondsSingleView`).
+    #[must_use]
+    pub const fn is_single_view(&self) -> bool {
+        self.ttl_seconds == i32::MAX
+    }
+}
+
 /// Display metadata for a track managed by [`tg_audio::PlayerInstance`] in the top audio player bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioTrackMetadata {
@@ -122,46 +174,53 @@ pub struct AudioTrackMetadata {
 /// Implemented by [`crate::media::mock::MockMediaBackend`] for standalone previews and tests,
 /// and later wired to `tg-api` + `tg-storage` during integration.
 pub trait MediaBackend: Send + Sync {
-    /// Looks up a single media item by ID.
-    fn get_item(&self, id: MediaItemId) -> Option<MediaItem>;
+    /// Looks up the media of one message.
+    fn get_item(&self, item: MediaRef) -> Option<MediaItem>;
 
     /// Returns the ordered sibling gallery items in `peer_id`'s shared media containing `item_id`
     /// (oldest to newest, matching tdesktop's `SharedMediaWithLastSlice` order).
     fn siblings_in_chat(&self, peer_id: i64, item_id: MediaItemId) -> Vec<MediaItem>;
 
-    /// Loads the complete raw file bytes for `item_id` (photos, small GIFs, save-as).
+    /// Self-destruct state of `item`; `None` for ordinary media. Such media is shown alone,
+    /// never as a neighbour in [`Self::siblings_in_chat`].
+    fn disappearing_media(&self, _item: MediaRef) -> Option<DisappearingMedia> {
+        None
+    }
+
+    /// Loads the complete raw file bytes for `item_id` (photos, small GIFs, save-as). The bytes are
+    /// the same whichever message has the file.
     fn load_bytes(&self, id: MediaItemId) -> anyhow::Result<Vec<u8>>;
 
     /// Opens a [`RangeLoader`] for progressive video streaming via `tg-video::StreamingPlayer`.
     fn open_range_loader(&self, id: MediaItemId) -> anyhow::Result<Arc<dyn RangeLoader>>;
 
     /// Saves `id` to `destination` on disk and returns the final written path.
-    fn save_to_disk(&self, id: MediaItemId, destination: &Path) -> anyhow::Result<PathBuf>;
+    fn save_to_disk(&self, item: MediaRef, destination: &Path) -> anyhow::Result<PathBuf>;
 
     /// Hook triggered when the user chooses "Copy" / "Copy Frame" on `id`.
-    fn copy_item(&self, id: MediaItemId) -> anyhow::Result<()>;
+    fn copy_item(&self, item: MediaRef) -> anyhow::Result<()>;
 
     /// Hook triggered when the user chooses "Forward" on `id`.
-    fn forward_item(&self, id: MediaItemId) -> anyhow::Result<()>;
+    fn forward_item(&self, item: MediaRef) -> anyhow::Result<()>;
 
     /// Hook triggered when the user chooses a specific destination peer for forwarding `id`.
-    fn forward_item_to(&self, id: MediaItemId, _to_peer: i64) -> anyhow::Result<()> {
-        self.forward_item(id)
+    fn forward_item_to(&self, item: MediaRef, _to_peer: i64) -> anyhow::Result<()> {
+        self.forward_item(item)
     }
 
     /// Hook triggered when the user confirms "Delete" on `id`.
-    fn delete_item(&self, id: MediaItemId) -> anyhow::Result<()>;
+    fn delete_item(&self, item: MediaRef) -> anyhow::Result<()>;
 
     /// Hook triggered when the user chooses "Show in Chat" on `id`.
     fn show_in_chat(&self, peer_id: i64, msg_id: i32);
 
     /// Hook triggered when the user chooses "Open in External App" on `id`.
-    fn open_in_external_app(&self, id: MediaItemId) -> anyhow::Result<PathBuf>;
+    fn open_in_external_app(&self, item: MediaRef) -> anyhow::Result<PathBuf>;
 
     /// Hook triggered after the user explicitly confirmed launching `id` in an external app
     /// (for executable, unknown-extension, extensionless, or IP-revealing files).
-    fn open_in_external_app_confirmed(&self, id: MediaItemId) -> anyhow::Result<PathBuf> {
-        self.open_in_external_app(id)
+    fn open_in_external_app_confirmed(&self, item: MediaRef) -> anyhow::Result<PathBuf> {
+        self.open_in_external_app(item)
     }
 
     /// Looks up display metadata for an audio track in the top audio player bar.

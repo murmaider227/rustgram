@@ -13,6 +13,7 @@ pub mod controls;
 pub mod group_thumbs;
 pub mod inline;
 pub use tg_app_core::core_types::listen_tracker;
+pub mod disappearing;
 pub mod mock;
 pub mod ocr_selection;
 pub mod overlay;
@@ -36,10 +37,13 @@ pub mod video_stream;
 pub mod video_volume;
 pub mod zoom;
 
-pub use backend::{AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId, MediaItemKind};
+pub use backend::{
+    AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId, MediaItemKind, MediaRef,
+};
 pub use controls::{
     PlaybackControlsAction, PlaybackControlsState, SPEED_PRESETS, TIMESTAMP_EPS, TimestampChapter,
 };
+pub use disappearing::DisappearingEvent;
 pub use inline::{
     DEFAULT_MAX_ACTIVE_INLINE_CLIPS, InlineDocumentData, InlineFrameState, InlineMediaSource,
     InlinePlayback, InlinePlaybackKind,
@@ -199,7 +203,8 @@ pub fn run_screenshot_capture(docs_dir: &std::path::Path) -> anyhow::Result<()> 
                 2 => {
                     self.overlay.close();
                     if let (Some(item), Ok(loader)) = (
-                        self.backend.get_item(MOCK_VIDEO_ID),
+                        self.backend
+                            .get_item(MediaRef::new(MOCK_CHAT_PEER_ID, 0, MOCK_VIDEO_ID)),
                         self.backend.open_range_loader(MOCK_VIDEO_ID),
                     ) {
                         let opts = PlaybackOptions {
@@ -637,17 +642,16 @@ mod tests {
     #[test]
     fn mock_backend_save_copy_forward_delete_and_audio_player_bar() {
         let backend = MockMediaBackend::new();
+        let photo = MediaRef::new(MOCK_CHAT_PEER_ID, 1001, MOCK_PHOTO_LANDSCAPE_ID);
         let tmp_dir = std::env::temp_dir().join("rustgram_media_unit_test");
         let saved = backend
-            .save_to_disk(MOCK_PHOTO_LANDSCAPE_ID, &tmp_dir.join("saved.png"))
+            .save_to_disk(photo, &tmp_dir.join("saved.png"))
             .expect("save photo");
         assert!(saved.exists());
         let _ = std::fs::remove_file(&saved);
 
-        backend.copy_item(MOCK_PHOTO_LANDSCAPE_ID).expect("copy");
-        backend
-            .forward_item(MOCK_PHOTO_LANDSCAPE_ID)
-            .expect("forward");
+        backend.copy_item(photo).expect("copy");
+        backend.forward_item(photo).expect("forward");
         backend.show_in_chat(MOCK_CHAT_PEER_ID, 1001);
         assert!(backend.action_log().len() >= 4);
 

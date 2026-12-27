@@ -843,6 +843,7 @@ pub fn message_from_tl(tl_msg: &tl_enums::Message, self_id: UserId) -> Option<Me
                 shortcut_id: None,
                 paid_message_stars: None,
                 reply_markup: None,
+                restrictions: None,
             })
         }
         tl_enums::Message::Message(m) => {
@@ -893,10 +894,6 @@ pub fn message_from_tl(tl_msg: &tl_enums::Message, self_id: UserId) -> Option<Me
                 m.quick_reply_shortcut_id.is_some(),
             );
             flags.set(
-                MessageFlags::HAS_RESTRICTIONS,
-                m.restriction_reason.as_ref().is_some_and(|r| !r.is_empty()),
-            );
-            flags.set(
                 MessageFlags::GUEST_CHAT_VIA_FROM,
                 m.guestchat_via_from.is_some(),
             );
@@ -937,7 +934,7 @@ pub fn message_from_tl(tl_msg: &tl_enums::Message, self_id: UserId) -> Option<Me
                 mr.replies
             });
 
-            Some(Message {
+            let mut message = Message {
                 id: MsgId(i64::from(m.id)),
                 peer_id,
                 from_id,
@@ -962,7 +959,12 @@ pub fn message_from_tl(tl_msg: &tl_enums::Message, self_id: UserId) -> Option<Me
                 shortcut_id: m.quick_reply_shortcut_id as Option<BusinessShortcutId>,
                 paid_message_stars: m.paid_message_stars,
                 reply_markup,
-            })
+                restrictions: None,
+            };
+            message.set_restrictions(super::peers::restriction_reasons_from_tl(
+                m.restriction_reason.as_deref(),
+            ));
+            Some(message)
         }
         tl_enums::Message::Service(s) => {
             let peer_id = peer_id_from_tl(&s.peer_id);

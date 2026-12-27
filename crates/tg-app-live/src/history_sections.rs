@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tg_api::RpcClient;
+use tg_api::SendOptions;
 use tg_api::convert::{
     apply_tl_users_and_chats, entities_from_tl_for_text, input_peer_for, input_user_for,
     message_from_tl, peer_id_from_tl, text_with_entities_from_tl,
@@ -30,6 +31,8 @@ use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_type
 use tokio::sync::{RwLock, broadcast};
 use tracing::debug;
 
+use crate::background_edits::Edit;
+use crate::background_sends::{MediaSend, MediaSource, section_place};
 use crate::bridge::LiveBridgeState;
 use crate::convert::{
     avatar_rgb_for_color_index, data_text_to_ui_text, from_data_msg, from_data_peer,
@@ -38,11 +41,14 @@ use crate::convert::{
     ui_text_to_tl_entities,
 };
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::section_sends::{SectionText, SentContent, SentInSection};
 use crate::session::LiveSession;
+use crate::upload::SendMediaOptions;
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::backend::{
-    HistoryMedia, HistoryMessage, MessageExtra, PollAttachment, PollOption, SendMessageExtended,
+    HistoryMedia, HistoryMessage, PollAttachment, PollOption, SendMessageExtended,
 };
+use tg_app_core::history::pending_sends::{SendPlace, SubmitKind};
 use tg_app_core::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, AdminLogFilterFlags, CreatePollRequest,
     FORUM_GENERAL_TOPIC_ID, FORUM_TOPIC_ICON_COLORS, ForumTopic, ForumTopicIconEntry,
@@ -50,6 +56,7 @@ use tg_app_core::history::sections_model::{
     default_forum_topic_icons, validate_create_poll,
 };
 use tg_app_core::stand_in::types::{MsgId, PeerId};
+use tg_session::LaneRequest;
 
 /// Default timeout for synchronous history-section RPCs.
 const SECTIONS_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1633,6 +1640,7 @@ impl LiveSession {
         peer_id: PeerId,
         topic_root_id: MsgId,
     ) -> Vec<HistoryMessage> {
+        self.settle_section_sends();
         let state = sections_state_for(self);
         let key = (peer_id, topic_root_id);
         let first_request = state
@@ -1687,11 +1695,19 @@ impl LiveSession {
                 }
             }
         }
-        state
+        let mut messages = state
             .lock()
             .ok()
             .and_then(|g| g.topic_messages.get(&key).cloned())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.append_pending_of_thread(
+            ThreadKey::Topic {
+                peer_id,
+                topic_root_id,
+            },
+            &mut messages,
+        );
+        messages
     }
 
     // -------------------------------------------------------------------------
@@ -1764,6 +1780,8 @@ impl LiveSession {
         peer_id: PeerId,
         topic_root_id: Option<MsgId>,
     ) -> Vec<HistoryMessage> {
+        self.settle_section_sends();
+        self.settle_edits();
         let state = sections_state_for(self);
         let first_request = state
             .lock()
@@ -1774,11 +1792,20 @@ impl LiveSession {
             debug!(peer = peer_id.0, error = %err, "messages.getScheduledHistory failed");
         }
 
-        let all = state
+        let mut all = state
             .lock()
             .ok()
             .and_then(|g| g.scheduled_messages.get(&peer_id).cloned())
             .unwrap_or_default();
+        all.retain(|m| !self.submits.is_scheduled_deleted(peer_id, m.id));
+        for message in &mut all {
+            message.is_sending |= self.submits.is_scheduled_in_work(peer_id, message.id);
+        }
+        let pending = self.pending_scheduled(peer_id);
+        if !pending.is_empty() {
+            all.extend(pending);
+            sort_scheduled_messages(&mut all);
+        }
         match topic_root_id {
             Some(tid) => all
                 .into_iter()
@@ -1788,75 +1815,67 @@ impl LiveSession {
         }
     }
 
-    /// Immediately sends a scheduled message via `messages.sendScheduledMessages`.
+    fn cached_scheduled(&self, peer_id: PeerId, msg_id: MsgId) -> Option<HistoryMessage> {
+        let state = sections_state_for(self);
+        let guard = state.lock().ok()?;
+        let list = guard.scheduled_messages.get(&peer_id)?;
+        list.iter().find(|m| m.id == msg_id).cloned()
+    }
+
+    /// Sends a scheduled message now via `messages.sendScheduledMessages`, in the background.
+    /// Returns it as it stays in its list until the server answered. Its place among the messages
+    /// of the chat is that of the click.
     pub fn send_scheduled_now_live(
-        &mut self,
+        &self,
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Result<HistoryMessage, String> {
         let Some(peer) = input_peer(self, peer_id) else {
             return Err("Peer not found in session.".to_owned());
         };
-        let state = sections_state_for(self);
-        let cached_msg = state.lock().ok().and_then(|g| {
-            g.scheduled_messages
-                .get(&peer_id)?
-                .iter()
-                .find(|m| m.id == msg_id)
-                .cloned()
-        });
-
-        let updates = invoke_rpc(
-            self,
-            tl_fns::messages::SendScheduledMessages {
+        let Some(mut message) = self.cached_scheduled(peer_id, msg_id) else {
+            return Err("Scheduled message not found.".to_owned());
+        };
+        self.queue_scheduled_work(peer_id, msg_id, Edit::SendNow, |live, edit| {
+            let request = tl_fns::messages::SendScheduledMessages {
                 peer,
                 id: vec![msg_id.0],
-            },
-        )?;
+            };
+            let request = LaneRequest::SendScheduled(Box::new(request));
+            let turns = &live.submits.turns;
+            let (turn, answer) = turns.enter(|| live.runtime().queue_request(request));
+            live.note_edit(peer_id, msg_id, edit, async move {
+                (turn, answer.await.map(Some).map_err(|e| e.to_string()))
+            });
+        });
+        message.is_sending = true;
+        Ok(message)
+    }
 
-        let data_peer = to_data_peer(peer_id);
-        let sent_ids = self.apply_updates_to_session(&updates);
+    /// The scheduled messages went out or were deleted: takes them out of their list.
+    pub(crate) fn forget_scheduled(&self, peer_id: PeerId, msg_ids: &[MsgId]) {
+        let state = sections_state_for(self);
+        let ids: Vec<_> = msg_ids.iter().map(|id| to_data_msg(*id)).collect();
         write_session(self, |session| {
             session.scheduled_messages_mut().apply_delete_scheduled(
-                data_peer,
-                &[to_data_msg(msg_id)],
+                to_data_peer(peer_id),
+                &ids,
                 None,
             );
             if let Ok(mut guard) = state.lock()
                 && let Some(list) = guard.scheduled_messages.get_mut(&peer_id)
             {
-                list.retain(|m| m.id != msg_id);
+                list.retain(|m| !msg_ids.contains(&m.id));
             }
         });
-
-        let result = read_session(self, |session| {
-            sent_ids
-                .into_iter()
-                .rev()
-                .find_map(|mid| {
-                    session
-                        .message(DataFullMsgId::new(data_peer, mid))
-                        .map(|m| message_to_history_message(session, m))
-                })
-                .or_else(|| {
-                    cached_msg.map(|mut m| {
-                        m.extra.scheduled_date = None;
-                        m.date_unix = now_unix_i32();
-                        m
-                    })
-                })
-        })
-        .ok_or_else(|| {
-            "Scheduled message sent, but resulting message was unavailable.".to_owned()
-        })?;
-
         self.bridge_state().notify_ui();
-        Ok(result)
     }
 
-    /// Updates the scheduled delivery date/time via `messages.editMessage` (`schedule_date`).
+    /// Moves a scheduled message to another time via `messages.editMessage` (`schedule_date`), in
+    /// the background. Returns it as it stays in its list, with the old time, until the server
+    /// answered (`Api::RescheduleMessage`, `api/api_editing.cpp`).
     pub fn reschedule_message_live(
-        &mut self,
+        &self,
         peer_id: PeerId,
         msg_id: MsgId,
         target: ScheduleTarget,
@@ -1864,47 +1883,41 @@ impl LiveSession {
         let Some(peer) = input_peer(self, peer_id) else {
             return Err("Peer not found in session.".to_owned());
         };
-        let state = sections_state_for(self);
-        let cached_msg = state.lock().ok().and_then(|g| {
-            g.scheduled_messages
-                .get(&peer_id)?
-                .iter()
-                .find(|m| m.id == msg_id)
-                .cloned()
-        });
-
-        let (message_opt, entities_opt) = match &cached_msg {
-            Some(m) if !m.text.text.is_empty() => {
-                let ents = read_session(self, |s| ui_text_to_tl_entities(&m.text, s));
-                (
-                    Some(m.text.text.clone()),
-                    (!ents.is_empty()).then_some(ents),
-                )
-            }
-            _ => (None, None),
+        let Some(mut message) = self.cached_scheduled(peer_id, msg_id) else {
+            return Err("Scheduled message not found.".to_owned());
         };
-
-        let new_ts = target.to_time_id();
-        let req = tl_fns::messages::EditMessage {
+        let entities = read_session(self, |s| ui_text_to_tl_entities(&message.text, s));
+        let date = target.to_time_id();
+        let request = tl_fns::messages::EditMessage {
             no_webpage: false,
             invert_media: false,
             peer,
             id: msg_id.0,
-            message: message_opt,
+            message: (!message.text.text.is_empty()).then(|| message.text.text.clone()),
             media: None,
             reply_markup: None,
-            entities: entities_opt,
-            schedule_date: Some(new_ts),
+            entities: (!entities.is_empty()).then_some(entities),
+            schedule_date: Some(date),
             schedule_repeat_period: None,
             quick_reply_shortcut_id: None,
             rich_message: None,
         };
-        let maybe_updates = self.edit_message_via_runtime(req)?;
-        if let Some(ref updates) = maybe_updates {
-            self.apply_updates_side_caches(updates);
-        }
+        self.queue_scheduled_work(peer_id, msg_id, Edit::Reschedule(date), |live, edit| {
+            live.queue_edit(peer_id, msg_id, request, edit);
+        });
+        message.is_sending = true;
+        Ok(message)
+    }
 
+    /// The server took the new time of a scheduled message.
+    pub(crate) fn show_rescheduled(
+        &self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+        date: i32,
+    ) -> Option<HistoryMessage> {
         let data_peer = to_data_peer(peer_id);
+        let state = sections_state_for(self);
         write_session(self, |session| {
             if let Some(mut existing) = session
                 .scheduled_messages()
@@ -1912,81 +1925,49 @@ impl LiveSession {
                 .cloned()
             {
                 existing.id = to_data_msg(msg_id);
-                existing.date = new_ts;
+                existing.date = date;
                 let _ = session
                     .scheduled_messages_mut()
                     .upsert_server_message(data_peer, existing);
             }
-            if let Ok(mut guard) = state.lock() {
-                let list = guard.scheduled_messages.entry(peer_id).or_default();
+            if let Ok(mut guard) = state.lock()
+                && let Some(list) = guard.scheduled_messages.get_mut(&peer_id)
+            {
                 if let Some(item) = list.iter_mut().find(|m| m.id == msg_id) {
-                    item.date_unix = new_ts;
-                    item.extra.scheduled_date = Some(new_ts);
-                } else if let Some(mut item) = cached_msg.clone() {
-                    item.date_unix = new_ts;
-                    item.extra.scheduled_date = Some(new_ts);
-                    list.push(item);
+                    item.date_unix = date;
+                    item.extra.scheduled_date = Some(date);
                 }
                 sort_scheduled_messages(list);
             }
         });
-
-        let updated = state
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.scheduled_messages
-                    .get(&peer_id)?
-                    .iter()
-                    .find(|m| m.id == msg_id)
-                    .cloned()
-            })
-            .or_else(|| {
-                cached_msg.map(|mut m| {
-                    m.date_unix = new_ts;
-                    m.extra.scheduled_date = Some(new_ts);
-                    m
-                })
-            })
-            .ok_or_else(|| "Scheduled message not found after rescheduling.".to_owned())?;
-
         self.bridge_state().notify_ui();
-        Ok(updated)
+        self.cached_scheduled(peer_id, msg_id)
     }
 
-    /// Deletes one or more scheduled messages via `messages.deleteScheduledMessages`.
+    /// Deletes one or more scheduled messages via `messages.deleteScheduledMessages`: they go from
+    /// the list at once, and come back when the server refuses.
     pub fn delete_scheduled_messages_live(
         &mut self,
         peer_id: PeerId,
         msg_ids: &[MsgId],
     ) -> Result<(), String> {
+        let (unsent, msg_ids): (Vec<MsgId>, Vec<MsgId>) =
+            msg_ids.iter().copied().partition(|id| id.is_local());
+        if !unsent.is_empty() {
+            self.discard_section_send(&unsent);
+        }
         if msg_ids.is_empty() {
             return Ok(());
         }
         let Some(peer) = input_peer(self, peer_id) else {
             return Err("Peer not found in session.".to_owned());
         };
-        let req = tl_fns::messages::DeleteScheduledMessages {
-            peer,
-            id: msg_ids.iter().map(|m| m.0).collect(),
-        };
-        let updates = invoke_rpc(self, req)?;
-        let state = sections_state_for(self);
-        let id_set: HashSet<MsgId> = msg_ids.iter().copied().collect();
-        let data_peer = to_data_peer(peer_id);
-        let remote_ids: Vec<DataMsgId> = msg_ids.iter().copied().map(to_data_msg).collect();
-        write_session(self, |session| {
-            session
-                .scheduled_messages_mut()
-                .apply_delete_scheduled(data_peer, &remote_ids, None);
-            if let Ok(mut guard) = state.lock() {
-                apply_tl_updates_container(session, &mut guard, &updates);
-                if let Some(list) = guard.scheduled_messages.get_mut(&peer_id) {
-                    list.retain(|m| !id_set.contains(&m.id));
-                }
-            }
-        });
-        self.bridge_state().notify_ui();
+        let request =
+            LaneRequest::DeleteScheduled(Box::new(tl_fns::messages::DeleteScheduledMessages {
+                peer,
+                id: msg_ids.iter().map(|m| m.0).collect(),
+            }));
+        self.queue_scheduled_delete(peer_id, msg_ids, request);
         Ok(())
     }
 
@@ -2002,6 +1983,7 @@ impl LiveSession {
         peer_id: PeerId,
         root_msg_id: MsgId,
     ) -> Option<(HistoryMessage, Vec<HistoryMessage>)> {
+        self.settle_section_sends();
         let state = sections_state_for(self);
         let key = (peer_id, root_msg_id);
         let already_loaded = state
@@ -2019,6 +2001,13 @@ impl LiveSession {
         let root = meta.root_post.clone()?;
         let mut comments = meta.comments.clone();
         drop(guard);
+        self.append_pending_of_thread(
+            ThreadKey::Replies {
+                peer_id,
+                root_msg_id,
+            },
+            &mut comments,
+        );
         crate::reply_targets::attach_reply_targets(self, &mut comments);
         Some((root, comments))
     }
@@ -2421,6 +2410,7 @@ impl LiveSession {
         peer_id: PeerId,
         sublist_peer_id: PeerId,
     ) -> Vec<HistoryMessage> {
+        self.settle_section_sends();
         let state = sections_state_for(self);
         let key = (peer_id, sublist_peer_id);
         let first_request = state
@@ -2483,11 +2473,19 @@ impl LiveSession {
                 }
             }
         }
-        state
+        let mut messages = state
             .lock()
             .ok()
             .and_then(|g| g.saved_sublist_messages.get(&key).cloned())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.append_pending_of_thread(
+            ThreadKey::SavedSublist {
+                peer_id,
+                sublist_peer_id,
+            },
+            &mut messages,
+        );
+        messages
     }
 
     /// Deletes saved messages for `sublist_peer_id` via `messages.deleteSavedHistory`
@@ -2673,7 +2671,7 @@ impl LiveSession {
     }
 
     /// Creates and sends a poll or quiz with explicit `close_period` / `close_date` via
-    /// `messages.sendMedia(inputMediaPoll)`.
+    /// `messages.sendMedia(inputMediaPoll)`, in the background; returns the pending message.
     pub fn send_poll_with_options(
         &mut self,
         peer_id: PeerId,
@@ -2685,9 +2683,6 @@ impl LiveSession {
         let state = sections_state_for(self);
         let (target_peer, reply_to) =
             self.resolve_thread_send_target(peer_id, thread_key, None, None);
-        let Some(tl_peer) = input_peer(self, target_peer) else {
-            return Err("Peer not found in session.".to_owned());
-        };
         let random_id = state
             .lock()
             .map_err(|_| "history sections state lock poisoned".to_owned())?
@@ -2758,123 +2753,47 @@ impl LiveSession {
             hash: 0,
         });
 
-        let req = tl_fns::messages::SendMedia {
-            silent: request.silent,
-            background: false,
-            clear_draft: false,
-            noforwards: false,
-            update_stickersets_order: false,
-            invert_media: false,
-            allow_paid_floodskip: false,
-            peer: tl_peer,
-            reply_to,
-            media: tl_enums::InputMedia::Poll(tl_types::InputMediaPoll {
-                poll: tl_poll,
-                correct_answers,
-                attached_media: None,
-                solution: solution.clone(),
-                solution_entities,
-                solution_media: None,
-            }),
-            message: String::new(),
-            random_id,
-            reply_markup: None,
-            entities: None,
-            schedule_date: request.schedule_date,
-            schedule_repeat_period: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-        };
-        let updates = invoke_rpc(self, req)?;
-
-        let data_target_peer = to_data_peer(target_peer);
-        let new_ids = self.apply_updates_to_session(&updates);
-        read_session(self, |session| {
-            if let Ok(mut guard) = state.lock() {
-                for &mid in &new_ids {
-                    if let Some(msg) = session.message(DataFullMsgId::new(data_target_peer, mid))
-                        && let Some(MessageMedia::Poll(poll)) = msg.media()
-                    {
-                        index_poll_message(&mut guard, poll.id.0 as i64, data_target_peer, mid);
-                    }
-                }
-            }
+        let media = tl_enums::InputMedia::Poll(tl_types::InputMediaPoll {
+            poll: tl_poll,
+            correct_answers,
+            attached_media: None,
+            solution: solution.clone(),
+            solution_entities,
+            solution_media: None,
         });
-
-        let msg = read_session(self, |session| {
-            new_ids.iter().rev().find_map(|&mid| {
-                session
-                    .message(DataFullMsgId::new(data_target_peer, mid))
-                    .map(|m| message_to_history_message(session, m))
+        let options = trimmed_options
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| PollOption {
+                text,
+                votes: 0,
+                chosen: false,
+                correct: request.is_quiz && request.correct_option == Some(i),
             })
+            .collect();
+        self.queue_media(MediaSend {
+            kind: SubmitKind::Poll,
+            target: target_peer,
+            place: section_place(peer_id, thread_key, request.schedule_date),
+            reply: reply_to,
+            media: MediaSource::Ready(Box::new(media)),
+            shown: HistoryMedia::Poll(PollAttachment {
+                question: request.question.trim().to_owned(),
+                is_quiz: request.is_quiz,
+                is_anonymous: request.is_anonymous,
+                multiple_choice: request.multiple_choice && !request.is_quiz,
+                closed: false,
+                options,
+                total_voters: 0,
+                explanation: solution,
+            }),
+            options: SendMediaOptions {
+                silent: request.silent,
+                schedule_date: request.schedule_date,
+                ..SendMediaOptions::default()
+            },
+            update_stickersets_order: false,
         })
-        .or_else(|| {
-            if request.schedule_date.is_some() {
-                state
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.scheduled_messages.get(&target_peer)?.last().cloned())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| {
-            let (self_pid, self_name) = read_session(self, |s| {
-                let p = s.self_peer_id();
-                (from_data_peer(p), peer_display_title(s, p))
-            });
-            let options = trimmed_options
-                .iter()
-                .enumerate()
-                .map(|(i, text)| PollOption {
-                    text: text.clone(),
-                    votes: 0,
-                    chosen: false,
-                    correct: request.is_quiz && request.correct_option == Some(i),
-                })
-                .collect();
-            HistoryMessage {
-                id: new_ids.last().copied().map_or(MsgId(0), from_data_msg),
-                peer_id: target_peer,
-                from_id: self_pid,
-                sender_name: self_name,
-                date_unix: request.schedule_date.unwrap_or_else(now_unix_i32),
-                outgoing: true,
-                is_post: false,
-                text: tg_text::TextWithEntities::default(),
-                media: Some(HistoryMedia::Poll(PollAttachment {
-                    question: request.question.trim().to_owned(),
-                    is_quiz: request.is_quiz,
-                    is_anonymous: request.is_anonymous,
-                    multiple_choice: request.multiple_choice && !request.is_quiz,
-                    closed: false,
-                    options,
-                    total_voters: 0,
-                    explanation: solution,
-                })),
-                service: None,
-                reply: None,
-                forward: None,
-                reactions: Vec::new(),
-                views: None,
-                edited: false,
-                is_read: false,
-                is_sending: false,
-                is_pinned: false,
-                extra: MessageExtra {
-                    thread_id: thread_key_msg_id(thread_key),
-                    scheduled_date: request.schedule_date,
-                    silent: request.silent,
-                    ..MessageExtra::default()
-                },
-            }
-        });
-
-        self.bridge_state().notify_ui();
-        Ok(msg)
     }
 
     /// Returns peers observed voting for `option` on `poll_id` via `updateMessagePollVote`.
@@ -2894,7 +2813,7 @@ impl LiveSession {
 
     /// Forwards `msg_ids` from `from_peer` into `to_peer` honoring [`ForwardOptions`].
     pub fn forward_messages_with_options_live(
-        &mut self,
+        &self,
         from_peer: PeerId,
         msg_ids: &[MsgId],
         to_peer: PeerId,
@@ -2904,88 +2823,16 @@ impl LiveSession {
     }
 
     /// Forwards `msg_ids` from `from_peer` into `to_peer` with full [`LiveForwardOptions`]
-    /// (`drop_author`, `drop_media_captions`, `silent`, `schedule_date`, `top_msg_id`, `send_as`).
+    /// (`drop_author`, `drop_media_captions`, `silent`, `schedule_date`, `top_msg_id`, `send_as`),
+    /// in the background; returns the pending messages.
     pub fn forward_messages_extended(
-        &mut self,
+        &self,
         from_peer: PeerId,
         msg_ids: &[MsgId],
         to_peer: PeerId,
         options: LiveForwardOptions,
     ) -> Result<Vec<HistoryMessage>, String> {
-        if msg_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some(from_input) = input_peer(self, from_peer) else {
-            return Err("Source peer not found.".to_owned());
-        };
-        let Some(to_input) = input_peer(self, to_peer) else {
-            return Err("Destination peer not found.".to_owned());
-        };
-        let send_as = options.send_as.and_then(|p| input_peer(self, p));
-        let state = sections_state_for(self);
-        let random_ids: Vec<i64> = {
-            let mut g = state
-                .lock()
-                .map_err(|_| "history sections state lock poisoned".to_owned())?;
-            msg_ids.iter().map(|_| g.next_random_id()).collect()
-        };
-
-        let req = tl_fns::messages::ForwardMessages {
-            silent: options.silent,
-            background: false,
-            with_my_score: false,
-            drop_author: options.drop_author,
-            drop_media_captions: options.drop_media_captions,
-            noforwards: false,
-            allow_paid_floodskip: false,
-            from_ephemeral: false,
-            from_peer: from_input,
-            id: msg_ids.iter().map(|m| m.0).collect(),
-            random_id: random_ids,
-            to_peer: to_input,
-            top_msg_id: options.top_msg_id.map(|m| m.0),
-            reply_to: None,
-            schedule_date: options.schedule_date,
-            schedule_repeat_period: None,
-            send_as,
-            quick_reply_shortcut: None,
-            effect: None,
-            video_timestamp: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-        };
-        let updates = invoke_rpc(self, req)?;
-
-        let dest_data_peer = to_data_peer(to_peer);
-        let new_regular_ids = self.apply_updates_to_session(&updates);
-        let scheduled_msgs = if options.schedule_date.is_some() {
-            state
-                .lock()
-                .ok()
-                .and_then(|g| g.scheduled_messages.get(&to_peer).cloned())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        let forwarded = if !new_regular_ids.is_empty() {
-            read_session(self, |s| {
-                new_regular_ids
-                    .into_iter()
-                    .filter_map(|mid| {
-                        s.message(DataFullMsgId::new(dest_data_peer, mid))
-                            .map(|m| message_to_history_message(s, m))
-                    })
-                    .collect()
-            })
-        } else if options.schedule_date.is_some() {
-            scheduled_msgs
-        } else {
-            Vec::new()
-        };
-
-        self.bridge_state().notify_ui();
-        Ok(forwarded)
+        self.queue_forwards(from_peer, msg_ids, to_peer, options)
     }
 
     // -------------------------------------------------------------------------
@@ -3024,10 +2871,64 @@ impl LiveSession {
     /// Saves or clears a per-thread compose draft preserving `tg-text` UTF-16 entities,
     /// reply target, quoted text/entities, `no_webpage`, and forum/replies `top_msg_id`.
     pub fn save_rich_draft_live(&mut self, thread: ThreadKey, draft: Option<RichThreadDraft>) {
+        self.save_thread_draft_as(thread, draft, false);
+    }
+
+    /// Makes an unsent text the draft of `thread` when the application closes. `maybe_sent`: the
+    /// server may have the message, so the text stays marked in the file.
+    pub(crate) fn save_unsent_draft(
+        &mut self,
+        thread: ThreadKey,
+        draft: RichThreadDraft,
+        maybe_sent: bool,
+    ) {
+        self.save_thread_draft_as(thread, Some(draft), maybe_sent);
+    }
+
+    /// See [`tg_app_core::history::backend::HistoryBackend::draft_may_be_sent`].
+    pub(crate) fn draft_may_be_sent_live(&self, thread: ThreadKey) -> bool {
+        let (peer, top_msg_id, saved_peer) = self.draft_target(thread);
+        let peer = to_data_peer(peer);
+        if matches!(thread, ThreadKey::Main(_)) && self.article_saves.maybe_sent(peer) {
+            return true;
+        }
+        let top = top_msg_id.map_or(DataMsgId::ZERO, to_data_msg);
+        let saved = saved_peer.map_or(DataPeerId::ZERO, to_data_peer);
+        read_session(self, |session| {
+            let Some(history) = session.history(peer) else {
+                return false;
+            };
+            // A newer draft of another device is another text.
+            let replaced = history
+                .draft(DraftKey::cloud(top, saved))
+                .map(|cloud| (cloud.date, &cloud.text));
+            history
+                .draft(DraftKey::local(top, saved))
+                .is_some_and(|local| {
+                    local.maybe_sent
+                        && replaced.is_none_or(|(date, text)| {
+                            date <= local.date || text.text == local.text.text
+                        })
+                })
+        })
+    }
+
+    fn save_thread_draft_as(
+        &mut self,
+        thread: ThreadKey,
+        draft: Option<RichThreadDraft>,
+        maybe_sent: bool,
+    ) {
         let (target_peer, top_msg_id, sublist_peer) = self.draft_target(thread);
         let effective = draft
             .filter(|d| !d.text.text.is_empty() || d.reply_to.is_some() || d.suggest.is_some());
-        let saved = self.store_draft(thread, effective.as_ref());
+        let saved = self.store_draft(thread, effective.as_ref(), maybe_sent);
+        if self.has_article_draft(thread) {
+            // The server keeps the Article; the text stays in the file.
+            drop(saved);
+            self.bridge_state().notify_ui();
+            return;
+        }
         let sublist = sublist_peer.and_then(|p| input_peer(self, p)).map(|peer| {
             tl_enums::InputReplyTo::MonoForum(tl_types::InputReplyToMonoForum {
                 monoforum_peer_id: peer,
@@ -3089,7 +2990,7 @@ impl LiveSession {
             self.queue_background_rpc_then(
                 req,
                 move |taken| {
-                    if taken {
+                    if taken && !maybe_sent {
                         saved.in_cloud();
                     }
                 },
@@ -3104,7 +3005,7 @@ impl LiveSession {
     /// The text of `thread` went out: its draft goes here and on disk. The request that sent it
     /// carries `clear_draft`, which removes the server's copy.
     pub(crate) fn forget_sent_draft_live(&mut self, thread: ThreadKey) {
-        drop(self.store_draft(thread, None));
+        drop(self.store_draft(thread, None, false));
         self.bridge_state().notify_ui();
     }
 
@@ -3113,6 +3014,7 @@ impl LiveSession {
         &self,
         thread: ThreadKey,
         draft: Option<&RichThreadDraft>,
+        maybe_sent: bool,
     ) -> crate::local_drafts::SavedDraft {
         let state = sections_state_for(self);
         let (target_peer, top_msg_id, saved_peer_id) = self.draft_target(thread);
@@ -3154,6 +3056,7 @@ impl LiveSession {
         let now = now_unix_i32();
 
         let local_drafts = self.local_drafts.clone();
+        let is_article = self.has_article_draft(thread);
         if local_key == DraftKey::NONE {
             // Direct messages of a channel or group: there is no key for them, so they would all
             // share one draft. The cache above keeps them apart.
@@ -3194,15 +3097,21 @@ impl LiveSession {
                         .suggest
                         .as_ref()
                         .map(crate::convert::draft_suggest_from_ui),
+                    article: None,
+                    maybe_sent,
                 };
                 let saved = local_drafts.set(session, data_peer, local_key, Some(&data_draft));
                 session.set_draft(data_peer, local_key, data_draft.clone());
-                session.set_draft(data_peer, cloud_key, data_draft);
+                if !is_article {
+                    session.set_draft(data_peer, cloud_key, data_draft);
+                }
                 saved
             }
             None => {
                 let _ = session.clear_draft(data_peer, local_key);
-                let _ = session.clear_draft(data_peer, cloud_key);
+                if !is_article {
+                    let _ = session.clear_draft(data_peer, cloud_key);
+                }
                 local_drafts.set(session, data_peer, local_key, None)
             }
         })
@@ -3262,7 +3171,10 @@ impl LiveSession {
             // Both drafts get one date when this device saves them, so a newer cloud draft was
             // written on another device (`History::applyCloudDraft`).
             let local = h.draft(DraftKey::local(key_top, key_saved));
-            let cloud = h.draft(DraftKey::cloud(key_top, key_saved));
+            // An Article is no text for the field: that one is on this device only.
+            let cloud = h
+                .draft(DraftKey::cloud(key_top, key_saved))
+                .filter(|d| d.article.is_none());
             let d = match (local, cloud) {
                 (Some(local), Some(cloud)) if cloud.date > local.date => cloud,
                 (Some(local), _) => local,
@@ -3319,154 +3231,39 @@ impl LiveSession {
         if request.text.text.trim().is_empty() {
             return Err("Cannot send an empty message.".to_owned());
         }
-        let state = sections_state_for(self);
         let (target_peer, reply_to) = self.resolve_thread_send_target(
             peer_id,
             request.thread_key,
             request.reply_to,
             request.reply_quote.as_ref(),
         );
-        let Some(tl_peer) = input_peer(self, target_peer) else {
+        if input_peer(self, target_peer).is_none() {
             return Err("Peer not found in session.".to_owned());
-        };
-        let send_as = request.send_as.and_then(|p| input_peer(self, p));
-        let entities = read_session(self, |s| ui_text_to_tl_entities(&request.text, s));
-        let random_id = state
-            .lock()
-            .map_err(|_| "history sections state lock poisoned".to_owned())?
-            .next_random_id();
-
-        let req = tl_fns::messages::SendMessage {
-            no_webpage: request.no_webpage,
-            silent: request.silent,
-            background: false,
-            clear_draft: true,
-            noforwards: false,
-            update_stickersets_order: false,
-            invert_media: request
-                .link_preview
-                .as_ref()
-                .is_some_and(|lp| lp.above_text),
-            allow_paid_floodskip: false,
-            peer: tl_peer,
-            reply_to,
-            message: request.text.text.clone(),
-            random_id,
-            reply_markup: None,
-            entities: (!entities.is_empty()).then_some(entities),
-            schedule_date: request.schedule_date,
-            schedule_repeat_period: None,
-            send_as,
-            quick_reply_shortcut: None,
-            effect: request.effect_id.map(|e| e as i64),
-            allow_paid_stars: None,
-            suggested_post: None,
-            rich_message: None,
-        };
-        let updates = invoke_rpc(self, req)?;
-
-        let data_target = to_data_peer(target_peer);
-        let regular_ids = self.apply_updates_to_session(&updates);
-
-        let mut sent = read_session(self, |session| {
-            regular_ids.iter().rev().find_map(|&mid| {
-                session
-                    .message(DataFullMsgId::new(data_target, mid))
-                    .map(|m| message_to_history_message(session, m))
-            })
-        });
-
-        if sent.is_none() && request.schedule_date.is_some() {
-            sent = state
-                .lock()
-                .ok()
-                .and_then(|g| g.scheduled_messages.get(&target_peer)?.last().cloned());
         }
-
-        let mut result = sent.unwrap_or_else(|| {
-            let (self_pid, self_name) = read_session(self, |s| {
-                let p = s.self_peer_id();
-                (from_data_peer(p), peer_display_title(s, p))
-            });
-            HistoryMessage {
-                id: regular_ids.last().copied().map_or(MsgId(0), from_data_msg),
-                peer_id: target_peer,
-                from_id: request.send_as.unwrap_or(self_pid),
-                sender_name: self_name,
-                date_unix: request.schedule_date.unwrap_or_else(now_unix_i32),
-                outgoing: true,
-                is_post: false,
-                text: request.text.clone(),
-                media: None,
-                service: None,
-                reply: None,
-                forward: None,
-                reactions: Vec::new(),
-                views: None,
-                edited: false,
-                is_read: false,
-                is_sending: false,
-                is_pinned: false,
-                extra: MessageExtra {
-                    thread_id: thread_key_msg_id(request.thread_key),
-                    saved_from_peer: match request.thread_key {
-                        Some(ThreadKey::SavedSublist {
-                            sublist_peer_id, ..
-                        }) => Some(sublist_peer_id),
-                        _ => None,
-                    },
-                    scheduled_date: request.schedule_date,
-                    silent: request.silent,
-                    effect_id: request.effect_id,
-                    ..MessageExtra::default()
-                },
-            }
-        });
-
-        // Mirror into the active thread/section cache so immediate UI reads reflect the sent message.
-        if let Ok(mut guard) = state.lock() {
-            if let Some(sched_ts) = request.schedule_date {
-                result.extra.scheduled_date = Some(sched_ts);
-                if let Some(tid) = thread_key_msg_id(request.thread_key) {
-                    result.extra.thread_id = Some(tid);
-                }
-                upsert_scheduled_message(&mut guard, target_peer, result.clone());
-            } else {
-                match request.thread_key {
-                    Some(ThreadKey::Topic {
-                        peer_id: fp,
-                        topic_root_id,
-                    }) => {
-                        result.extra.thread_id = Some(topic_root_id);
-                        upsert_topic_message(&mut guard, fp, topic_root_id, result.clone());
-                    }
-                    Some(ThreadKey::Replies {
-                        peer_id: cp,
-                        root_msg_id,
-                    }) => {
-                        result.extra.thread_id = Some(root_msg_id);
-                        if let Some(meta) = guard.discussion_threads.get_mut(&(cp, root_msg_id)) {
-                            upsert_ordered_message(&mut meta.comments, result.clone());
-                        }
-                    }
-                    Some(ThreadKey::SavedSublist {
-                        peer_id: sp,
-                        sublist_peer_id,
-                    }) => {
-                        result.extra.saved_from_peer = Some(sublist_peer_id);
-                        let list = guard
-                            .saved_sublist_messages
-                            .entry((sp, sublist_peer_id))
-                            .or_default();
-                        upsert_ordered_message(list, result.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        self.bridge_state().notify_ui();
-        Ok(result)
+        let place = SendPlace {
+            thread: request.thread_key.unwrap_or(ThreadKey::Main(peer_id)),
+            scheduled: request.schedule_date.is_some(),
+        };
+        let options = SendOptions {
+            // The field of a topic or a thread is its draft; a scheduled message says itself
+            // whether it came from the field.
+            clear_draft: (request.clear_draft || !place.scheduled)
+                && !self.has_article_draft(place.thread),
+            ..self.text_send_options(&request)
+        };
+        self.queue_section_send(SectionText {
+            place,
+            target: target_peer,
+            content: SentContent {
+                text: request.text,
+                reply_to: request.reply_to,
+                reply_quote: request.reply_quote,
+                ..SentContent::default()
+            },
+            reply: reply_to,
+            send_as: request.send_as,
+            options,
+        })
     }
 
     fn resolve_thread_send_target(
@@ -3518,6 +3315,128 @@ impl LiveSession {
 
         (target_peer, tl_reply)
     }
+}
+
+/// Puts a message that was just sent into the cache of its list, so the list shows it without
+/// asking the server again.
+pub(crate) fn show_sent_in_section(live: &LiveSession, sent: SentInSection<'_>) {
+    let SentInSection {
+        place,
+        target,
+        pending,
+        sent_id,
+        updates,
+        suggest,
+    } = sent;
+    let state = sections_state_for(live);
+    if place.scheduled {
+        let ids: Vec<MsgId> = updates.iter().flat_map(new_scheduled_ids).collect();
+        let id = sent_id.map(from_data_msg).or_else(|| ids.first().copied());
+        let went_out = updates
+            .iter()
+            .any(|u| !crate::session::extract_message_ids_from_updates(u).is_empty());
+        let (Some(id), Ok(mut guard)) = (id, state.lock()) else {
+            return;
+        };
+        let stored = guard
+            .scheduled_messages
+            .get(&target)
+            .and_then(|list| list.iter().find(|m| m.id == id).cloned());
+        // Without its own update a message the server sent right away is not scheduled any more.
+        let Some(mut message) = stored.or_else(|| (!went_out).then(|| sent_copy(&pending, id)))
+        else {
+            return;
+        };
+        message.extra.scheduled_date = message
+            .extra
+            .scheduled_date
+            .or(pending.extra.scheduled_date);
+        message.extra.thread_id = pending.extra.thread_id.or(message.extra.thread_id);
+        upsert_scheduled_message(&mut guard, target, message);
+        return;
+    }
+    let Some(sent_id) = sent_id else {
+        // The update stream brings it.
+        return;
+    };
+    let stored = read_session(live, |s| {
+        s.message(DataFullMsgId::new(to_data_peer(target), sent_id))
+            .map(|m| message_to_history_message(s, m))
+    });
+    let mut message = stored.unwrap_or_else(|| sent_copy(&pending, from_data_msg(sent_id)));
+    message.extra.effect_id = message.extra.effect_id.or(pending.extra.effect_id);
+    message.extra.thread_id = pending.extra.thread_id.or(message.extra.thread_id);
+    if let ThreadKey::SavedSublist {
+        peer_id,
+        sublist_peer_id,
+    } = place.thread
+    {
+        let own = read_session(live, |s| from_data_peer(s.self_peer_id()));
+        if peer_id != own {
+            crate::layer233_extras::show_sent_direct_message(
+                live,
+                peer_id,
+                sublist_peer_id,
+                pending.id,
+                message,
+                suggest,
+            );
+            return;
+        }
+        message.extra.saved_from_peer = Some(sublist_peer_id);
+    }
+    let Ok(mut guard) = state.lock() else {
+        return;
+    };
+    match place.thread {
+        ThreadKey::Topic {
+            peer_id,
+            topic_root_id,
+        } => upsert_topic_message(&mut guard, peer_id, topic_root_id, message),
+        ThreadKey::Replies {
+            peer_id,
+            root_msg_id,
+        } => {
+            if let Some(meta) = guard.discussion_threads.get_mut(&(peer_id, root_msg_id)) {
+                upsert_ordered_message(&mut meta.comments, message);
+            }
+        }
+        ThreadKey::SavedSublist {
+            peer_id,
+            sublist_peer_id,
+        } => {
+            let list = guard
+                .saved_sublist_messages
+                .entry((peer_id, sublist_peer_id))
+                .or_default();
+            upsert_ordered_message(list, message);
+        }
+        ThreadKey::Main(_) => {}
+    }
+}
+
+/// The pending message as the sent one, when the server did not return the message itself.
+fn sent_copy(pending: &HistoryMessage, id: MsgId) -> HistoryMessage {
+    HistoryMessage {
+        id,
+        is_sending: false,
+        ..pending.clone()
+    }
+}
+
+pub(crate) fn new_scheduled_ids(updates: &tl_enums::Updates) -> Vec<MsgId> {
+    let list: &[tl_enums::Update] = match updates {
+        tl_enums::Updates::Updates(u) => &u.updates,
+        tl_enums::Updates::Combined(c) => &c.updates,
+        tl_enums::Updates::UpdateShort(s) => std::slice::from_ref(&s.update),
+        _ => &[],
+    };
+    list.iter()
+        .filter_map(|update| match update {
+            tl_enums::Update::NewScheduledMessage(u) => tl_message_id(&u.message).map(MsgId),
+            _ => None,
+        })
+        .collect()
 }
 
 // =============================================================================
@@ -3932,6 +3851,8 @@ fn apply_draft_update_to_section_caches(
 ) -> bool {
     let peer_id = from_data_peer(peer_id_from_tl(&u.peer));
     let rich_draft = match &u.draft {
+        // The text typed here stays next to an Article written on another device.
+        tl_enums::DraftMessage::DraftMessage(dm) if dm.rich_message.is_some() => return false,
         tl_enums::DraftMessage::DraftMessage(dm) => {
             let data_ents = dm
                 .entities
@@ -4623,7 +4544,11 @@ fn rebuild_saved_sublists_from_session(session: &Session) -> (Vec<SavedSublist>,
 }
 
 fn sort_scheduled_messages(msgs: &mut [HistoryMessage]) {
-    msgs.sort_by_key(|m| (m.extra.scheduled_date.unwrap_or(m.date_unix), m.id.0));
+    msgs.sort_by_key(|m| {
+        let date = m.extra.scheduled_date.unwrap_or(m.date_unix);
+        // Local ids are negative, but what is still being sent comes last.
+        (date, m.id.is_local(), m.id.0)
+    });
 }
 
 fn upsert_scheduled_message(
@@ -4667,14 +4592,6 @@ fn upsert_ordered_message(list: &mut Vec<HistoryMessage>, msg: HistoryMessage) {
         list.push(msg);
     }
     list.sort_by_key(|m| m.id.0);
-}
-
-const fn thread_key_msg_id(key: Option<ThreadKey>) -> Option<MsgId> {
-    match key {
-        Some(ThreadKey::Topic { topic_root_id, .. }) => Some(topic_root_id),
-        Some(ThreadKey::Replies { root_msg_id, .. }) => Some(root_msg_id),
-        _ => None,
-    }
 }
 
 // =============================================================================
@@ -4758,7 +4675,7 @@ fn channel_participant_to_admin(
 fn tl_message_text_preview(session: &Session, msg: &tl_enums::Message) -> Option<String> {
     match msg {
         tl_enums::Message::Message(m) => {
-            if !m.message.is_empty() {
+            if !m.message.is_empty() && m.restriction_reason.is_none() {
                 Some(m.message.clone())
             } else {
                 message_from_tl(msg, session.self_user_id())

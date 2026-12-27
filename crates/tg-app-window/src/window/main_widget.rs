@@ -92,6 +92,13 @@ pub enum MainWidgetAction {
         /// Optional album item index.
         album_index: Option<usize>,
     },
+    /// The server does not let this chat be shown: tell the user why.
+    PeerUnavailable {
+        /// The server's reason.
+        reason: String,
+        /// The chat was open when it became restricted, so it was closed.
+        was_open: bool,
+    },
     /// Route a clicked link (internal `tg://`/`t.me/`, Instant View, or system browser).
     OpenLink(String),
     /// Route a clicked hidden link (`messageEntityTextUrl`) or widget `ConfirmExternal` link
@@ -275,6 +282,8 @@ pub struct MainWidget {
     autocomplete: FieldAutocompleteView,
     emoji_cache: EmojiTextureCache,
     last_jumped_msg: Option<(PeerId, MsgId)>,
+    /// The chat the pane showed last, [`PeerId::ZERO`] for none.
+    chat_on_screen: PeerId,
     pending_compose_prefill: Option<(PeerId, String)>,
     shortcuts_tdata_dir: Option<std::path::PathBuf>,
     last_theme: (EmbeddedType, Option<ThemeColor>),
@@ -338,6 +347,7 @@ impl MainWidget {
             autocomplete: FieldAutocompleteView::new(),
             emoji_cache: EmojiTextureCache::new(),
             last_jumped_msg: None,
+            chat_on_screen: PeerId::ZERO,
             pending_compose_prefill: None,
             shortcuts_tdata_dir: None,
             last_theme: (EmbeddedType::DayBlue, None),
@@ -694,7 +704,7 @@ impl MainWidget {
 
     /// Saves the text in the open chat's field before the window goes away.
     pub fn save_open_draft(&mut self, backend: &mut dyn HistoryBackend) {
-        self.history.save_open_draft(backend);
+        self.history.save_unsent(backend);
     }
 
     /// Reloads the active chat view when an external event (e.g. notification quick-reply)
@@ -724,10 +734,36 @@ impl MainWidget {
         actions
     }
 
+    /// A restricted chat is never shown (`MainWidget::showHistory`, `HistoryWidget` on
+    /// `PeerUpdateFlag::UnavailableReason`): goes back to the chat that was open, or to none
+    /// when that is the one that became restricted.
+    fn leave_unavailable_peer(
+        &mut self,
+        session: &mut SessionController,
+        peer_id: PeerId,
+        reason: String,
+    ) -> MainWidgetAction {
+        let was_open = self.chat_on_screen == peer_id;
+        if was_open {
+            self.chat_on_screen = PeerId::ZERO;
+        }
+        self.history.close_section();
+        self.last_jumped_msg = None;
+        session.show_peer_history(
+            self.chat_on_screen,
+            SectionShow::clear_stack(),
+            MsgId::SHOW_AT_UNREAD,
+        );
+        MainWidgetAction::PeerUnavailable { reason, was_open }
+    }
+
     /// Dismisses transient in-workspace overlays or pops internal section stacks on `Escape`.
     ///
     /// Returns `true` if Escape was consumed internally (before popping `SessionController`).
     pub fn close_overlays_by_escape(&mut self, session: &SessionController, now_secs: f64) -> bool {
+        if self.history.close_view_once() {
+            return true;
+        }
         if self.tabbed_panel.is_open() {
             self.tabbed_panel.hide_animated(now_secs);
             return true;
@@ -1060,6 +1096,8 @@ impl MainWidget {
                 }
             }
         }
+
+        self.history.finish_view_once_out_of_sight(session_backend);
 
         // Poll AudioPlayerBar's MusicListenTracker every frame across all layout modes
         // (including OneColumn dialogs view) so track end and 60s pause reports always flush.
@@ -1686,9 +1724,17 @@ impl MainWidget {
         let is_chat_wide = session.adaptive().is_chat_wide();
 
         if peer_id.is_zero() {
+            self.chat_on_screen = PeerId::ZERO;
             self.render_empty_chat_pane(ui, palette, strings);
             return;
         }
+        if let Some(reason) = session_backend.peer_unavailable_reason(peer_id) {
+            actions.push(self.leave_unavailable_peer(session, peer_id, reason));
+            self.render_empty_chat_pane(ui, palette, strings);
+            ui.ctx().request_repaint();
+            return;
+        }
+        self.chat_on_screen = peer_id;
         if self.prepared_chat != peer_id {
             self.prepared_chat = peer_id;
             session_backend.prepare_open_chat(peer_id);

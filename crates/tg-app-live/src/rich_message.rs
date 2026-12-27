@@ -8,23 +8,26 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use tg_api::SendOptions;
 use tg_api::convert::apply_tl_users_and_chats;
-use tg_data::{
-    FullMsgId as DataFullMsgId, Message, MessageContent, MessageFlags, MsgId as DataMsgId, Session,
-    TextWithEntities as DataText,
-};
+use tg_api::messaging::PreparedTextChunk;
+use tg_data::{FullMsgId as DataFullMsgId, MessageContent, Session, TextWithEntities as DataText};
 use tg_iv::rich_page::{RichPage, flatten_rich_page_summary};
-use tg_text::TextWithEntities;
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tokio::sync::RwLock;
 
+use crate::article_saves::Article;
+use crate::background_edits::{ArticleEdit, Edit};
 use crate::convert::{
-    from_data_msg, from_data_peer, message_to_history_message, now_unix_i32, peer_display_title,
-    to_data_msg, to_data_peer,
+    from_data_msg, from_data_peer, message_to_history_message, now_unix_i32, to_data_msg,
+    to_data_peer,
 };
+use crate::optimistic_send::{QueuedSendExtras, SendResolution, store_local_messages};
 use crate::session::LiveSession;
 use tg_app_core::core_types::dto::rich_message::{RichMessagePayload, payload_from_tl_enum};
-use tg_app_core::history::backend::{HistoryMessage, MessageExtra};
+use tg_app_core::history::backend::HistoryMessage;
+use tg_app_core::history::pending_sends::{FinishedSubmit, SubmitKind};
+use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 // ============================================================================
@@ -34,15 +37,6 @@ use tg_app_core::stand_in::types::{MsgId, PeerId};
 #[derive(Default)]
 struct RichMessageStore {
     by_msg: HashMap<(PeerId, MsgId), RichMessagePayload>,
-    next_random_id: u64,
-}
-
-impl RichMessageStore {
-    fn alloc_random_id(&mut self) -> i64 {
-        let now = now_unix_i32() as u64;
-        self.next_random_id = self.next_random_id.wrapping_add(1);
-        ((now << 24) ^ self.next_random_id ^ 0x5249_4348_2026) as i64
-    }
 }
 
 type StoreRegistry = Mutex<Vec<(Weak<RwLock<Session>>, Arc<Mutex<RichMessageStore>>)>>;
@@ -104,7 +98,9 @@ pub fn attach_cached_rich_messages(
         return;
     }
     for msg in messages {
+        // `Element::validateText`: a restricted message shows only the server's reason.
         if msg.extra.rich_message.is_none()
+            && !msg.extra.restricted
             && let Some(payload) = guard.by_msg.get(&(msg.peer_id, msg.id))
         {
             msg.extra.rich_message = Some(payload.clone());
@@ -203,6 +199,7 @@ fn make_input_reply(reply_to: MsgId) -> tl_enums::InputReplyTo {
 }
 
 /// Sends a Layer-233 rich message via `messages.sendMessage` with `rich_message: Some(...)`.
+/// `is_draft`: the draft of the chat, if it is an Article, is this one and goes with it.
 pub fn send_rich_message_live(
     live: &mut LiveSession,
     peer_id: PeerId,
@@ -210,115 +207,190 @@ pub fn send_rich_message_live(
     page: RichPage,
     reply_to: Option<MsgId>,
     silent: bool,
+    is_draft: bool,
 ) -> Result<HistoryMessage, String> {
-    let Some(input_peer) = live.input_peer(peer_id) else {
+    if live.input_peer(peer_id).is_none() {
         return Err("Peer not found in session.".to_owned());
-    };
-    let session_arc = Arc::clone(live.runtime().session());
-    let random_id = store_for_session(&session_arc)
-        .lock()
-        .map_err(|_| "Rich message store lock poisoned".to_owned())?
-        .alloc_random_id();
-
-    let payload = RichMessagePayload::from_page_and_input(page.clone(), &input);
-    let summary_text = flatten_rich_page_summary(&page, true).text;
-
-    let req = tl_fns::messages::SendMessage {
-        no_webpage: false,
-        silent,
-        background: false,
-        // The Article was written in its own window: text in the field stays a draft.
-        clear_draft: false,
-        noforwards: false,
-        update_stickersets_order: false,
-        invert_media: false,
-        allow_paid_floodskip: false,
-        peer: input_peer,
-        reply_to: reply_to.map(make_input_reply),
-        message: String::new(),
-        random_id,
-        reply_markup: None,
-        entities: None,
-        schedule_date: None,
-        schedule_repeat_period: None,
-        send_as: None,
-        quick_reply_shortcut: None,
-        effect: None,
-        allow_paid_stars: None,
-        suggested_post: None,
-        rich_message: Some(tl_enums::InputRichMessage::InputRichMessage(input)),
-    };
-
-    let updates = live.invoke_rpc(req)?;
-    let new_ids = live.apply_updates_to_session(&updates);
-
+    }
     let data_peer = to_data_peer(peer_id);
-    let assigned_msg_id = new_ids
-        .last()
-        .copied()
-        .unwrap_or_else(|| DataMsgId(i64::from((random_id.abs() as i32).max(1))));
-    let ui_msg_id = from_data_msg(assigned_msg_id);
-
-    // Ensure the rich payload is cached even if the server returned UpdateShortSentMessage
-    // without echoing the full `RichMessage` object back.
-    if get_cached_rich_message(&session_arc, peer_id, ui_msg_id).is_none() {
-        cache_rich_message(&session_arc, peer_id, ui_msg_id, payload.clone());
+    let payload = RichMessagePayload::from_page_and_input(page.clone(), &input);
+    let summary = flatten_rich_page_summary(&page, true).text;
+    let chunk = live.sends.prepare_textless(data_peer);
+    let local_id = from_data_msg(chunk.local_id.msg);
+    // The list and the reply headers show the summary; the request carries only the Article.
+    let shown = PreparedTextChunk {
+        text: summary,
+        ..chunk.clone()
+    };
+    let options = SendOptions {
+        silent,
+        // The Article was written in its own window: text in the field stays a draft. Only the
+        // draft of the Article itself goes.
+        clear_draft: is_draft && live.has_article_draft(ThreadKey::Main(peer_id)),
+        rich_message: Some(Box::new(tl_enums::InputRichMessage::InputRichMessage(
+            input.clone(),
+        ))),
+        ..SendOptions::default()
+    };
+    let extras = QueuedSendExtras {
+        reply_to_msg_id: reply_to.map(to_data_msg),
+        article: true,
+        ..QueuedSendExtras::default()
+    };
+    if let Some(message) = payload.tl_rich_message.clone() {
+        live.sends
+            .set_article(chunk.local_id, Article { message, input });
     }
-    let final_payload =
-        get_cached_rich_message(&session_arc, peer_id, ui_msg_id).unwrap_or(payload);
+    cache_rich_message(live.runtime().session(), peer_id, local_id, payload.clone());
+    let mut message = live
+        .write_session(|s| store_local_messages(s, data_peer, &[shown], &options, &extras))
+        .ok_or_else(|| "sent message was not stored in session".to_owned())?;
+    message.extra.rich_message = Some(payload);
+    live.sends.clone().queue(
+        live,
+        data_peer,
+        vec![chunk],
+        reply_to.map(make_input_reply),
+        options,
+        &extras,
+    );
+    if is_draft {
+        live.drop_article_draft(peer_id);
+    }
+    Ok(message)
+}
 
-    // Ensure a local `tg_data::Message` exists in the session history with summary text.
-    live.write_session(|s| {
-        let full = DataFullMsgId::new(data_peer, assigned_msg_id);
-        if s.message(full).is_none() {
-            let self_pid = s.self_peer_id();
-            let mut m = Message::new_text(
-                data_peer,
-                assigned_msg_id,
-                Some(self_pid),
-                now_unix_i32(),
-                DataText::plain(summary_text.clone()),
-            );
-            m.flags
-                .insert(MessageFlags::OUTGOING | MessageFlags::HISTORY_ENTRY);
-            s.insert_message(m);
-        }
-    });
-
-    let mut result = live.read_session(|s| {
-        s.message(DataFullMsgId::new(data_peer, assigned_msg_id))
-            .map(|m| message_to_history_message(s, m))
-            .unwrap_or_else(|| {
-                let self_pid = s.self_peer_id();
-                HistoryMessage {
-                    id: ui_msg_id,
-                    peer_id,
-                    from_id: from_data_peer(self_pid),
-                    sender_name: peer_display_title(s, self_pid),
-                    date_unix: now_unix_i32(),
-                    outgoing: true,
-                    is_post: false,
-                    text: TextWithEntities::simple(summary_text.clone()),
-                    media: None,
-                    service: None,
-                    reply: None,
-                    forward: None,
-                    reactions: Vec::new(),
-                    views: None,
-                    edited: false,
-                    is_read: false,
-                    is_sending: false,
-                    is_pinned: false,
-                    extra: MessageExtra::default(),
+/// The server took the Articles of `resolution`: they keep their content under the new id, also
+/// when the answer does not repeat it.
+pub(crate) fn article_sent(live: &LiveSession, resolution: &SendResolution) {
+    if !resolution.article {
+        return;
+    }
+    let peer_id = from_data_peer(resolution.peer);
+    let session = Arc::clone(live.runtime().session());
+    for (&local, sent) in resolution.local_ids.iter().zip(&resolution.sent_ids) {
+        let local_id = from_data_msg(local);
+        let _ = live
+            .sends
+            .take_article(DataFullMsgId::new(resolution.peer, local));
+        let payload = store_for_session(&session)
+            .lock()
+            .ok()
+            .and_then(|mut store| store.by_msg.remove(&(peer_id, local_id)));
+        if let (Some(payload), Some(sent)) = (payload, sent) {
+            let sent_id = from_data_msg(*sent);
+            if get_cached_rich_message(&session, peer_id, sent_id).is_none() {
+                cache_rich_message(&session, peer_id, sent_id, payload.clone());
+            }
+            let summary = flatten_rich_page_summary(&payload.page, true).text;
+            live.write_session(|s| {
+                if let Some(m) = s.message_mut(DataFullMsgId::new(resolution.peer, *sent))
+                    && let MessageContent::Regular { text, .. } = &mut m.content
+                    && text.text.is_empty()
+                {
+                    *text = DataText::plain(summary);
                 }
-            })
-    });
-    if result.text.text.is_empty() {
-        result.text = TextWithEntities::simple(summary_text);
+            });
+        }
+        live.submits.finished(
+            0,
+            FinishedSubmit {
+                peer_id,
+                msg_id: local_id,
+                kind: SubmitKind::Article,
+                message: None,
+                error: None,
+                ..FinishedSubmit::default()
+            },
+        );
     }
-    result.extra.rich_message = Some(final_payload);
-    live.bridge_state().notify_ui();
-    Ok(result)
+}
+
+/// The server refused the Article of `resolution`: the view gives it back in the editor. Returns
+/// `false` when it is no Article.
+pub(crate) fn article_refused(
+    live: &LiveSession,
+    resolution: &SendResolution,
+    error: &str,
+) -> bool {
+    if resolution.article {
+        for &local in &resolution.local_ids {
+            live.submits.finished(
+                0,
+                FinishedSubmit {
+                    peer_id: from_data_peer(resolution.peer),
+                    msg_id: from_data_msg(local),
+                    kind: SubmitKind::Article,
+                    message: None,
+                    error: Some(error.to_owned()),
+                    ..FinishedSubmit::default()
+                },
+            );
+        }
+    }
+    resolution.article
+}
+
+/// What a message with an Article shows.
+#[derive(Debug, Clone)]
+pub(crate) struct ArticleContent {
+    payload: Option<RichMessagePayload>,
+    text: DataText,
+    edit_date: Option<i32>,
+}
+
+impl ArticleContent {
+    /// The text the chat list shows for it.
+    pub(crate) fn summary(&self) -> &str {
+        &self.text.text
+    }
+}
+
+impl LiveSession {
+    fn article_content(&self, peer_id: PeerId, msg_id: MsgId) -> Option<ArticleContent> {
+        let payload = get_cached_rich_message(self.runtime().session(), peer_id, msg_id);
+        self.read_session(|s| {
+            let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+            let message = s.message(id)?;
+            Some(ArticleContent {
+                payload,
+                text: message.text().cloned().unwrap_or_default(),
+                edit_date: message.edit_date,
+            })
+        })
+    }
+
+    /// Shows `content` in the message `msg_id`.
+    pub(crate) fn show_article(
+        &self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+        content: ArticleContent,
+    ) -> Option<HistoryMessage> {
+        let ArticleContent {
+            payload,
+            text,
+            edit_date,
+        } = content;
+        if let Ok(mut store) = store_for_session(self.runtime().session()).lock() {
+            match payload.clone() {
+                Some(payload) => store.by_msg.insert((peer_id, msg_id), payload),
+                None => store.by_msg.remove(&(peer_id, msg_id)),
+            };
+        }
+        let mut message = self.write_session(|s| {
+            let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+            let message = s.message_mut(id)?;
+            if let MessageContent::Regular { text: shown, .. } = &mut message.content {
+                *shown = text;
+            }
+            message.edit_date = edit_date;
+            s.message(id).map(|m| message_to_history_message(s, m))
+        })?;
+        message.extra.rich_message = payload;
+        self.bridge_state().notify_ui();
+        Some(message)
+    }
 }
 
 /// Edits an existing Layer-233 rich message via `messages.editMessage` with `rich_message: Some(...)`.
@@ -332,9 +404,19 @@ pub fn edit_rich_message_live(
     let Some(input_peer) = live.input_peer(peer_id) else {
         return Err("Peer not found in session.".to_owned());
     };
-    let session_arc = Arc::clone(live.runtime().session());
-    let payload = RichMessagePayload::from_page_and_input(page.clone(), &input);
-    let summary_text = flatten_rich_page_summary(&page, true).text;
+    // A refused edit goes back to what the server has, not to an edit it did not answer yet.
+    let old = live
+        .submits
+        .confirmed(peer_id, msg_id)
+        .unwrap_or_else(|| live.article_content(peer_id, msg_id));
+    let new = ArticleContent {
+        payload: Some(RichMessagePayload::from_page_and_input(
+            page.clone(),
+            &input,
+        )),
+        text: DataText::plain(flatten_rich_page_summary(&page, true).text),
+        edit_date: Some(now_unix_i32()),
+    };
 
     let req = tl_fns::messages::EditMessage {
         no_webpage: false,
@@ -351,38 +433,16 @@ pub fn edit_rich_message_live(
         rich_message: Some(tl_enums::InputRichMessage::InputRichMessage(input)),
     };
 
-    if let Some(updates) = live.edit_message_via_runtime(req)? {
-        live.apply_updates_side_caches(&updates);
-    }
-
-    cache_rich_message(&session_arc, peer_id, msg_id, payload.clone());
-
-    let data_peer = to_data_peer(peer_id);
-    let data_msg = to_data_msg(msg_id);
-    let edit_ts = now_unix_i32();
-    live.write_session(|s| {
-        if let Some(m) = s.message_mut(DataFullMsgId::new(data_peer, data_msg)) {
-            if let MessageContent::Regular {
-                text: ref mut t, ..
-            } = m.content
-            {
-                *t = DataText::plain(summary_text.clone());
-            }
-            m.edit_date = Some(edit_ts);
-        }
-    });
-
-    let mut result = live
-        .read_session(|s| {
-            s.message(DataFullMsgId::new(data_peer, data_msg))
-                .map(|m| message_to_history_message(s, m))
-        })
+    let message = live
+        .show_article(peer_id, msg_id, new.clone())
         .ok_or_else(|| "Edited rich message not found in session.".to_owned())?;
-    result.text = TextWithEntities::simple(summary_text);
-    result.edited = true;
-    result.extra.rich_message = Some(payload);
-    live.bridge_state().notify_ui();
-    Ok(result)
+    live.queue_edit(
+        peer_id,
+        msg_id,
+        req,
+        Edit::Article(Box::new(ArticleEdit { new, old })),
+    );
+    Ok(message)
 }
 
 /// Fetches the full Layer-233 `RichMessage` for `(peer_id, msg_id)` via `messages.getRichMessage`

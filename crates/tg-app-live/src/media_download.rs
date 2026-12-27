@@ -65,7 +65,10 @@ pub fn stream(live: &LiveSession, peer_id: PeerId, msg_id: MsgId) -> Option<Arc<
     )
     .with_refresh_origin(Arc::clone(runtime.session()), origin);
     let cache = live.media_cache();
-    if cache.is_persistent() {
+    cache.keep_ttl_media_off_disk(msg.media()?);
+    // `KeepsOnDisk` (`data/data_streaming.cpp`): without a folder the loader uses a temporary
+    // file whose key exists only in its memory, and removes it when it is dropped.
+    if cache.is_persistent() && msg.ttl_media_seconds().is_none() {
         loader = loader.with_storage_dir(cache.root_dir().join("streamed"));
     }
     let size = resolved_size;

@@ -32,6 +32,7 @@ use tg_tl::{
 };
 use tokio::sync::broadcast;
 
+use super::tests_background_sends::wait_submit;
 use crate::LiveSession;
 use crate::convert::message_to_history_message;
 use tg_app_core::core_types::dto::monoforum::{
@@ -126,11 +127,11 @@ impl RpcClient for FakeRpcClient {
 
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
-            if let Some(pos) = q.iter().position(|(c, _)| *c == ctor) {
-                q.remove(pos).map(|(_, r)| r)
-            } else {
-                q.pop_front().map(|(_, r)| r)
-            }
+            // Never another request's answer: the runtime sends requests of its own at any time.
+            q.iter()
+                .position(|(c, _)| *c == ctor)
+                .and_then(|pos| q.remove(pos))
+                .map(|(_, r)| r)
         };
         let raw = next.unwrap_or(Err(InvocationError::Dropped))?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
@@ -445,7 +446,8 @@ fn live_todo_create_edit_toggle_batch_and_append() {
             },
         )
         .expect("create_todo_list");
-    assert_eq!(created.id, MsgId(77));
+    assert!(created.is_sending);
+    assert_eq!(wait_submit(&mut live).sent, [MsgId(77)]);
     match &created.media {
         Some(HistoryMedia::TodoList(todo)) => {
             assert_eq!(todo.title.text, "Ship Layer 233");
@@ -979,7 +981,15 @@ fn live_monoforum_sublists_history_send_and_suggest_approval() {
             }),
         )
         .expect("send_monoforum_message");
-    assert_eq!(sent.id, MsgId(56));
+    assert!(sent.id.is_local() && sent.is_sending);
+    let shown = |live: &mut LiveSession, id: MsgId| {
+        super::tests_reply_targets::wait_until(|| {
+            let list = live.monoforum_sublist_messages(mf_peer, mira);
+            list.iter().any(|m| m.id == id) && list.iter().all(|m| !m.is_sending)
+        })
+    };
+    assert!(shown(&mut live, MsgId(56)), "the sent post never arrived");
+    assert!(live.suggested_post_for(mf_peer, MsgId(56)).is_some());
 
     let send_bytes = rpc
         .recorded_payloads(tl_fns::messages::SendMessage::CONSTRUCTOR_ID)
@@ -1009,6 +1019,7 @@ fn live_monoforum_sublists_history_send_and_suggest_approval() {
         },
     )
     .expect("suggest_post_changes");
+    assert!(shown(&mut live, MsgId(56)), "the new terms were not sent");
     let bytes = rpc
         .recorded_payloads(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID)
         .pop()

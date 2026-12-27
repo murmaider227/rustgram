@@ -221,6 +221,48 @@ impl RichEditorWindow {
         }
     }
 
+    /// Puts `page` into the editor of a new Article, as if it was opened with it.
+    pub fn set_page(&mut self, page: RichPage) {
+        self.state = EditorState::from_rich_page(page, *self.state.limits());
+        self.initial_page = self.state.rich_page().clone();
+        self.markdown_buffer = self.state.to_markdown();
+        self.markdown_dirty = false;
+        self.table_selection = None;
+    }
+
+    /// The Article as it is now, with what was typed in the Markdown tab.
+    #[must_use]
+    pub fn page(&self) -> RichPage {
+        if !self.markdown_dirty {
+            return self.state.rich_page().clone();
+        }
+        EditorState::from_markdown(&self.markdown_buffer, *self.state.limits()).map_or_else(
+            |_| RichPage {
+                blocks: vec![RichBlock::paragraph(self.markdown_buffer.clone())],
+                ..RichPage::default()
+            },
+            |state| state.rich_page().clone(),
+        )
+    }
+
+    /// The Article as a draft; `None` when it is empty.
+    #[must_use]
+    pub fn draft(&self) -> Option<(tl_types::InputRichMessage, RichPage)> {
+        let page = self.page();
+        let state = EditorState::from_rich_page(page.clone(), *self.state.limits());
+        let serialize = |mode| state.to_input_rich_message(mode, &self.media_resolver);
+        let sendable = serialize(SerializeRichMessageMode::FinalSubmit).status;
+        if sendable == SerializeRichMessageStatus::EmptyContent {
+            return None;
+        }
+        Some((serialize(SerializeRichMessageMode::Draft).value?, page))
+    }
+
+    /// Sends the document as the button does; `None` when it cannot be sent, with the reason shown.
+    pub fn submit(&mut self, now_secs: f64) -> Option<RichEditorAction> {
+        self.try_submit(now_secs)
+    }
+
     /// Returns immutable access to the headless [`EditorState`].
     #[must_use]
     pub const fn state(&self) -> &EditorState {
@@ -257,10 +299,11 @@ impl RichEditorWindow {
         self.markdown_dirty || *self.state.rich_page() != self.initial_page
     }
 
-    /// The user asked to close the window: closes it, or asks first when there are changes
-    /// (`WindowHost::Impl::confirmCancel`). Returns whether it is closed.
+    /// The user asked to close the window: closes it, or asks first when an edit has changes
+    /// (`WindowHost::Impl::confirmCancel`). A new Article stays as the draft of its chat, so there
+    /// is nothing to ask. Returns whether it is closed.
     pub fn request_close(&mut self) -> bool {
-        self.close_question = self.is_changed();
+        self.close_question = self.edit_msg_id.is_some() && self.is_changed();
         self.open = self.close_question;
         !self.open
     }
@@ -747,21 +790,38 @@ impl RichEditorWindow {
         action
     }
 
+    /// The document in the Markdown tab; `None` when it cannot be read, with the reason shown.
+    fn read_markdown(&mut self, now_secs: f64) -> Option<EditorState> {
+        match EditorState::from_markdown(&self.markdown_buffer, *self.state.limits()) {
+            Ok(state) => Some(state),
+            Err(err) => {
+                self.show_toast(format!("Markdown import error: {err}"), now_secs);
+                None
+            }
+        }
+    }
+
     fn try_submit(&mut self, now_secs: f64) -> Option<RichEditorAction> {
-        if let Some(limit_err) = self.state.validate() {
+        // Text typed in the Markdown tab counts without "Import Markdown".
+        let typed = if self.markdown_dirty {
+            Some(self.read_markdown(now_secs)?)
+        } else {
+            None
+        };
+        let state = typed.as_ref().unwrap_or(&self.state);
+        if let Some(limit_err) = state.validate() {
             let msg = self.format_limit_error(limit_err);
             self.show_toast(msg, now_secs);
             return None;
         }
-        let serialized = self
-            .state
+        let serialized = state
             .to_input_rich_message(SerializeRichMessageMode::FinalSubmit, &self.media_resolver);
         match (serialized.status, serialized.value) {
             (SerializeRichMessageStatus::Success, Some(input)) => Some(RichEditorAction::Submit {
                 peer_id: self.peer_id,
                 edit_msg_id: self.edit_msg_id,
                 input,
-                page: self.state.rich_page().clone(),
+                page: state.rich_page().clone(),
             }),
             (SerializeRichMessageStatus::EmptyContent, _) => {
                 self.show_toast("Cannot send an empty rich message.", now_secs);
@@ -1282,20 +1342,14 @@ impl RichEditorWindow {
         now_secs: f64,
     ) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Import Markdown").clicked() {
-                let limits = *self.state.limits();
-                match EditorState::from_markdown(&self.markdown_buffer, limits) {
-                    Ok(new_state) => {
-                        self.state = new_state;
-                        self.markdown_dirty = false;
-                        self.table_selection = None;
-                        self.tab = RichEditorTab::Edit;
-                        self.show_toast("Imported Markdown document.", now_secs);
-                    }
-                    Err(err) => {
-                        self.show_toast(format!("Markdown import error: {err}"), now_secs);
-                    }
-                }
+            if ui.button("Import Markdown").clicked()
+                && let Some(new_state) = self.read_markdown(now_secs)
+            {
+                self.state = new_state;
+                self.markdown_dirty = false;
+                self.table_selection = None;
+                self.tab = RichEditorTab::Edit;
+                self.show_toast("Imported Markdown document.", now_secs);
             }
             if ui.button("Import HTML").clicked() {
                 let payload = ClipboardPayload {

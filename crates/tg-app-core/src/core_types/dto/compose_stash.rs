@@ -95,6 +95,8 @@ pub struct ComposeStash {
     pub forward: Option<StashedForward>,
     /// Optional stashed prepared files (e.g. from `SendFilesBox`).
     pub files: Vec<StashedFile>,
+    /// Self-destruct timer chosen for [`Self::files`].
+    pub files_ttl_seconds: Option<i32>,
 }
 
 impl ComposeStash {

@@ -1,0 +1,27 @@
+pkgbase = rustgram-bin
+	pkgdesc = Unofficial Telegram desktop client written in Rust (pre-release)
+	pkgver = 0.2.0alpha.8
+	pkgrel = 1
+	url = https://github.com/murmaider227/rustgram
+	arch = x86_64
+	license = GPL-3.0-or-later WITH openvpn-openssl-exception
+	depends = alsa-lib
+	depends = gcc-libs
+	depends = glibc
+	depends = hicolor-icon-theme
+	depends = libgl
+	depends = libx11
+	depends = libxcursor
+	depends = libxi
+	depends = libxkbcommon
+	depends = xdg-utils
+	optdepends = wayland: Wayland windows
+	optdepends = xdg-desktop-portal: file dialogs
+	provides = rustgram
+	conflicts = rustgram
+	options = !strip
+	options = !debug
+	source = https://github.com/murmaider227/rustgram/releases/download/v0.2.0-alpha.8/rustgram-0.2.0-alpha.8-linux-x64.tar.gz
+	sha256sums = 9d4836d18eaea75210d2cff39941b657d36ef04e06f5bd003e7f32ee53ab7b72
+
+pkgname = rustgram-bin

@@ -22,7 +22,8 @@ applies: <https://docs.github.com/site-policy/privacy-policies/github-general-pr
 
 Update checks, the wallet and card payments go through your SOCKS5 or HTTP proxy if you use one. MTProto and Web
 proxies carry only Telegram itself, so with them these requests go directly and the services see your real IP
-address.
+address. If the proxy comes from the proxy variables of your system and not from Rustgram's settings, addresses in
+`NO_PROXY` are reached directly too.
 
 You can turn update checks off in the installer and at any time in **Settings → Advanced → Update
 automatically**.

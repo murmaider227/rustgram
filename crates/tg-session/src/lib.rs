@@ -43,13 +43,13 @@ pub use proxy::{
     check_web_proxy_endpoint, core_proxy_to_transport, load_proxy_settings_from_tdata,
     parse_system_proxy_url, resolve_effective_proxy, resolve_system_proxy,
     save_proxy_settings_to_tdata, start_web_proxy_bridge, transport_proxy_to_core,
-    web_proxy_transport_factory,
+    use_proxy_for_web_requests, web_proxy_transport_factory,
 };
 pub use rpc::{
     DecodedMtpPush, MtprotoRpc, decode_updates_msg, map_invocation_error, map_rpc_error,
 };
 pub use runtime::{
-    DialogSummary, LogoutReason, SessionEvent, SessionRuntime, SessionRuntimeConfig,
+    DialogSummary, LaneRequest, LogoutReason, SessionEvent, SessionRuntime, SessionRuntimeConfig,
     SessionSnapshot,
 };
 pub use tg_data::PersistedUpdatesState;

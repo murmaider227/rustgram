@@ -18,6 +18,7 @@ use tg_tl::{
 };
 use tokio::sync::broadcast;
 
+use super::tests_reply_targets::wait_until;
 use crate::convert::from_data_peer;
 use crate::session::LiveSession;
 use tg_app_core::core_types::dto::moderate_messages::ModerateMessagesRequest;
@@ -269,7 +270,8 @@ fn channel_messages_and_moderation_and_delete_rpcs_feed_pts_into_session_runtime
         .expect("moderate_messages");
     assert_eq!(mod_res.deleted_selected, 2);
     assert_eq!(mod_res.deleted_all_peers, 1);
-    assert_eq!(live.updates_channel_pts(ch_id), Some(87));
+    // The deletion of the chosen messages goes out in the background.
+    assert!(wait_until(|| live.updates_channel_pts(ch_id) == Some(87)));
 
     // 3. `HistoryBackend::delete_messages` on user peer (common 200 -> 202) and channel peer (87 -> 89).
     rpc.enqueue_ok(
@@ -278,7 +280,7 @@ fn channel_messages_and_moderation_and_delete_rpcs_feed_pts_into_session_runtime
     );
     HistoryBackend::delete_messages(&mut live, user_pid, &[MsgId(1), MsgId(2)], true)
         .expect("delete_messages user");
-    assert_eq!(live.updates_common_pts(), 202);
+    assert!(wait_until(|| live.updates_common_pts() == 202));
 
     rpc.enqueue_ok(
         tl_fns::channels::DeleteMessages::CONSTRUCTOR_ID,
@@ -286,5 +288,5 @@ fn channel_messages_and_moderation_and_delete_rpcs_feed_pts_into_session_runtime
     );
     HistoryBackend::delete_messages(&mut live, ch_pid, &[MsgId(3), MsgId(4)], true)
         .expect("delete_messages channel");
-    assert_eq!(live.updates_channel_pts(ch_id), Some(89));
+    assert!(wait_until(|| live.updates_channel_pts(ch_id) == Some(89)));
 }

@@ -11,7 +11,7 @@ use tg_video::RangeLoader;
 
 use super::{ControlsFade, MediaOverlayWidget, filter_gallery_siblings};
 use crate::media::backend::{
-    AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId, MediaItemKind,
+    AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId, MediaItemKind, MediaRef,
 };
 use crate::media::mock::MockMediaBackend;
 use crate::media::style::{MEDIAVIEW_HIDE_DURATION_MS, MEDIAVIEW_WAIT_HIDE_MS};
@@ -80,7 +80,7 @@ struct SavedMessagesBackend {
 }
 
 impl MediaBackend for SavedMessagesBackend {
-    fn get_item(&self, id: MediaItemId) -> Option<MediaItem> {
+    fn get_item(&self, MediaRef { id, .. }: MediaRef) -> Option<MediaItem> {
         self.items.iter().find(|i| i.id == id).cloned()
     }
     fn siblings_in_chat(&self, _peer_id: i64, _item_id: MediaItemId) -> Vec<MediaItem> {
@@ -92,20 +92,20 @@ impl MediaBackend for SavedMessagesBackend {
     fn open_range_loader(&self, _id: MediaItemId) -> anyhow::Result<Arc<dyn RangeLoader>> {
         anyhow::bail!("no video in this fixture")
     }
-    fn save_to_disk(&self, _id: MediaItemId, destination: &Path) -> anyhow::Result<PathBuf> {
+    fn save_to_disk(&self, _item: MediaRef, destination: &Path) -> anyhow::Result<PathBuf> {
         Ok(destination.to_path_buf())
     }
-    fn copy_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+    fn copy_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
-    fn forward_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+    fn forward_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
-    fn delete_item(&self, _id: MediaItemId) -> anyhow::Result<()> {
+    fn delete_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
     fn show_in_chat(&self, _peer_id: i64, _msg_id: i32) {}
-    fn open_in_external_app(&self, _id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app(&self, _item: MediaRef) -> anyhow::Result<PathBuf> {
         Ok(PathBuf::from("x"))
     }
     fn audio_track_metadata(&self, _id: AudioMsgId) -> Option<AudioTrackMetadata> {

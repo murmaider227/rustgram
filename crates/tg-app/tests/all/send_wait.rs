@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use tg_app::history::backend::{HistoryBackend, HistoryLiveUpdate, HistoryMessage};
+use tg_app::history::backend::{FinishedSubmit, HistoryBackend, HistoryLiveUpdate, HistoryMessage};
 use tg_app::stand_in::types::{MsgId, PeerId};
 
 /// How a background send of `local` ended.
@@ -42,4 +42,21 @@ pub fn wait_sent(backend: &mut dyn HistoryBackend, peer: PeerId, local: MsgId) -
         SendEnd::Sent(message) => *message,
         SendEnd::Failed(error) => panic!("the send of {local:?} failed: {error:?}"),
     }
+}
+
+/// Polls `next` until it has something.
+pub fn wait_for<T>(what: &str, mut next: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(found) = next() {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("{what} never came");
+}
+
+/// The server's next answer to an edit, a poll or a forward.
+pub fn wait_submit(backend: &mut dyn HistoryBackend) -> FinishedSubmit {
+    wait_for("the answer", || backend.take_finished_submits().pop())
 }

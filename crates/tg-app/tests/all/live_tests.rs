@@ -289,14 +289,11 @@ impl RpcClient for FakeRpcClient {
 
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
-            if let Some(pos) = q.iter().position(|(c, _)| *c == ctor) {
-                q.remove(pos).map(|(_, r)| r)
-            } else if crate::common::is_background_list_request(ctor) {
-                // Never the answer a test queued for another request (TGB-2941).
-                None
-            } else {
-                q.pop_front().map(|(_, r)| r)
-            }
+            // Never the answer a test queued for another request (TGB-2941).
+            q.iter()
+                .position(|(c, _)| *c == ctor)
+                .and_then(|pos| q.remove(pos))
+                .map(|(_, r)| r)
         };
 
         let raw = next.unwrap_or(Err(InvocationError::Dropped))?;
@@ -619,7 +616,8 @@ fn live_session_send_edit_delete_forward_read_typing_draft() {
         HistoryBackend::forward_messages(&mut h.live, h.bob_peer, &[MsgId(21)], self_peer)
             .expect("forward_messages");
     assert_eq!(forwarded.len(), 1);
-    assert_eq!(forwarded[0].id, MsgId(30));
+    let sent = crate::send_wait::wait_sent(&mut h.live, self_peer, forwarded[0].id);
+    assert_eq!(sent.id, MsgId(30));
 
     // 4. Delete message
     h.fake.enqueue_ok(
@@ -997,7 +995,8 @@ fn live_session_media_download_and_range_loader() {
 // Test 7: LiveSession over real tg_mtproto::Client + FakeTransportFactory
 // =============================================================================
 
-fn unwrap_tl_call_ctor(raw: &[u8]) -> u32 {
+/// The call in `raw` without gzip, `invokeWithLayer` and `initConnection` around it.
+fn unwrap_tl_call(raw: &[u8]) -> Vec<u8> {
     let mut budget = 1024 * 1024;
     let unpacked = if raw.len() >= 4
         && u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) == GzipPacked::CONSTRUCTOR_ID
@@ -1009,7 +1008,7 @@ fn unwrap_tl_call_ctor(raw: &[u8]) -> u32 {
     let mut slice = unpacked.as_slice();
     loop {
         if slice.len() < 4 {
-            return 0;
+            return Vec::new();
         }
         let ctor = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
         if ctor == tg_tl::functions::InvokeWithLayer::<tg_tl::RawObject>::CONSTRUCTOR_ID {
@@ -1041,11 +1040,11 @@ fn unwrap_tl_call_ctor(raw: &[u8]) -> u32 {
             slice = &slice[slice.len() - cur.remaining()..];
             continue;
         }
-        return ctor;
+        return slice.to_vec();
     }
 }
 
-fn extract_client_messages(dec: &tg_mtproto::message::DecryptedEnvelope) -> Vec<(u64, u32)> {
+fn extract_client_messages(dec: &tg_mtproto::message::DecryptedEnvelope) -> Vec<(u64, Vec<u8>)> {
     if dec.body.len() >= 4
         && u32::from_le_bytes([dec.body[0], dec.body[1], dec.body[2], dec.body[3]])
             == MsgContainer::CONSTRUCTOR_ID
@@ -1053,10 +1052,10 @@ fn extract_client_messages(dec: &tg_mtproto::message::DecryptedEnvelope) -> Vec<
         let items = unpack_container(&dec.body).expect("unpack msg_container");
         items
             .into_iter()
-            .map(|m| (m.msg_id as u64, unwrap_tl_call_ctor(&m.body.0)))
+            .map(|m| (m.msg_id as u64, unwrap_tl_call(&m.body.0)))
             .collect()
     } else {
-        vec![(dec.msg_id, unwrap_tl_call_ctor(&dec.body))]
+        vec![(dec.msg_id, unwrap_tl_call(&dec.body))]
     }
 }
 
@@ -1114,7 +1113,10 @@ async fn drive_mtproto_fake_server(
 
     while let Some(pkt) = server.rx.recv().await {
         let dec = parse_encrypted_packet(&pkt, &key, Side::Server).expect("decrypt client pkt");
-        for (mid, ctor) in extract_client_messages(&dec) {
+        for (mid, call) in extract_client_messages(&dec) {
+            let ctor = call
+                .first_chunk::<4>()
+                .map_or(0, |bytes| u32::from_le_bytes(*bytes));
             let reply_bytes: Option<Vec<u8>> = if ctor == tl_fns::users::GetUsers::CONSTRUCTOR_ID {
                 Some(vec![tl_enums::User::User(self_user.clone())].to_bytes())
             } else if ctor == tl_fns::updates::GetState::CONSTRUCTOR_ID {
@@ -1137,11 +1139,15 @@ async fn drive_mtproto_fake_server(
                     .to_bytes(),
                 )
             } else if ctor == tl_fns::messages::GetDialogs::CONSTRUCTOR_ID {
+                // The archive is asked for too. With Bob in that answer he would move there.
+                let request =
+                    tl_fns::messages::GetDialogs::from_bytes(&call).expect("parse GetDialogs");
+                let main_list = request.folder_id.unwrap_or(0) == 0;
                 Some(
                     tl_enums::messages::Dialogs::Dialogs(tl_types::messages::Dialogs {
                         topics: None,
-                        dialogs: vec![bob_dialog.clone()],
-                        messages: vec![bob_msg.clone()],
+                        dialogs: main_list.then(|| bob_dialog.clone()).into_iter().collect(),
+                        messages: main_list.then(|| bob_msg.clone()).into_iter().collect(),
                         chats: Vec::new(),
                         users: vec![tl_enums::User::User(bob_user.clone())],
                     })

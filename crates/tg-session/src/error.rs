@@ -41,6 +41,14 @@ pub enum SessionError {
     /// Message sending failed with a classified error.
     #[error("send message failed: {0:?}")]
     SendMessage(tg_api::SendMessageErrorKind),
+    /// Only the first parts of a long text were sent; reads like [`Self::SendMessage`].
+    #[error("send message failed: {kind:?}")]
+    SendMessagePartly {
+        /// Why the next part was refused.
+        kind: tg_api::SendMessageErrorKind,
+        /// The parts before it.
+        sent: Box<tg_api::SendMessageOutcome>,
+    },
     /// Requested account slot does not exist.
     #[error("account slot {0} not found")]
     AccountNotFound(i32),

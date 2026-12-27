@@ -102,6 +102,8 @@ pub struct AdaptiveJitterBuffer {
     /// Next unwrapped sequence number expected for playout.
     next_playout_seq: Option<u64>,
     primed: bool,
+    /// Frames concealed since the buffer ran empty; the playout cursor waited meanwhile.
+    underrun_frames: u64,
     /// RFC 3550 inter-arrival jitter state.
     last_transit_ms: Option<f64>,
     jitter_ms: f64,
@@ -127,6 +129,7 @@ impl AdaptiveJitterBuffer {
             highest_received_seq: None,
             next_playout_seq: None,
             primed: false,
+            underrun_frames: 0,
             last_transit_ms: None,
             jitter_ms: 0.0,
             target_delay_ms,
@@ -197,6 +200,15 @@ impl AdaptiveJitterBuffer {
             self.next_playout_seq = Some(first_key);
         }
 
+        // First packet after the buffer ran empty: the frames concealed meanwhile stood in for the
+        // packets lost right before it, so those are not concealed a second time.
+        if self.underrun_frames > 0
+            && let Some(next) = self.next_playout_seq
+        {
+            self.next_playout_seq = Some(next + self.underrun_frames.min(unwrapped - next));
+            self.underrun_frames = 0;
+        }
+
         // Prevent unbounded queue growth on severe clock skew or pauses.
         while self.queue.len() > MAX_BUFFERED_PACKETS {
             if let Some((&oldest_seq, _)) = self.queue.iter().next() {
@@ -242,6 +254,11 @@ impl AdaptiveJitterBuffer {
 
         self.interval_expected += 1;
 
+        // Nothing is left to play: the sender paused, or its packets are lost or late, which only
+        // its next packet tells. The cursor waits for that packet. If it went on, a sender that
+        // paused (whose numbers did not go on) would stay behind it, and every packet for the rest
+        // of the call would be dropped as late.
+        let underrun = self.queue.is_empty();
         let outcome = if let Some(packet) = self.queue.remove(&playout_seq) {
             let decoded = self
                 .decoder
@@ -287,7 +304,11 @@ impl AdaptiveJitterBuffer {
             }
         };
 
-        self.next_playout_seq = Some(playout_seq + 1);
+        if underrun {
+            self.underrun_frames += 1;
+        } else {
+            self.next_playout_seq = Some(playout_seq + 1);
+        }
 
         // If the buffer has grown way past `target_frames + 4`, fast-forward one frame
         // to keep latency bounded.
@@ -443,6 +464,55 @@ mod tests {
         assert_eq!(stats.packets_lost, 1);
         assert_eq!(stats.normal_frames, 5);
         assert_eq!(stats.fec_recovered + stats.plc_frames, 1);
+    }
+
+    #[test]
+    fn sound_comes_back_after_the_sender_paused() {
+        let packets = make_sine_packets(20);
+        let mut jb = AdaptiveJitterBuffer::new(JitterBufferConfig::default()).unwrap();
+        let mut frame = [0.0f32; VOIP_FRAME_SAMPLES];
+        for i in 0..4u16 {
+            jb.push(i, 0, 0, packets[usize::from(i)].clone());
+        }
+        for _ in 0..4 {
+            assert_eq!(jb.pull_frame(&mut frame).unwrap(), PullOutcome::Normal);
+        }
+        // Half a second without packets: the microphone or the machine of the sender hung.
+        for _ in 0..25 {
+            assert_eq!(
+                jb.pull_frame(&mut frame).unwrap(),
+                PullOutcome::PlcConcealed
+            );
+        }
+        // It goes on where it stopped.
+        for i in 4..20u16 {
+            jb.push(i, 0, 0, packets[usize::from(i)].clone());
+            assert_eq!(jb.pull_frame(&mut frame).unwrap(), PullOutcome::Normal);
+        }
+        assert_eq!(jb.stats().packets_late, 0);
+    }
+
+    #[test]
+    fn packets_lost_while_the_buffer_was_empty_are_concealed_once() {
+        let packets = make_sine_packets(10);
+        let mut jb = AdaptiveJitterBuffer::new(JitterBufferConfig::default()).unwrap();
+        let mut frame = [0.0f32; VOIP_FRAME_SAMPLES];
+        for i in 0..4u16 {
+            jb.push(i, 0, 0, packets[usize::from(i)].clone());
+        }
+        for _ in 0..4 {
+            assert_eq!(jb.pull_frame(&mut frame).unwrap(), PullOutcome::Normal);
+        }
+        // Packets 4, 5 and 6 are lost; their time passes before 7 arrives.
+        for _ in 0..3 {
+            assert_eq!(
+                jb.pull_frame(&mut frame).unwrap(),
+                PullOutcome::PlcConcealed
+            );
+        }
+        jb.push(7, 0, 0, packets[7].clone());
+        assert_eq!(jb.pull_frame(&mut frame).unwrap(), PullOutcome::Normal);
+        assert_eq!(jb.stats().packets_lost, 3);
     }
 
     #[test]

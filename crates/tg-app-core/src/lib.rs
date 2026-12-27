@@ -27,6 +27,7 @@ pub mod dialogs {
 pub mod history {
     pub mod backend;
     pub mod peer_menu;
+    pub mod pending_sends;
     pub mod sections_model;
     pub mod theme;
 }

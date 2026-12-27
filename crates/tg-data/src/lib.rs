@@ -89,7 +89,7 @@ pub use scheduled::{
     hash_update_u32, hash_update_u64, scheduled_local_to_remote_id, scheduled_remote_to_local_id,
     shortcut_local_to_remote_id, shortcut_remote_to_local_id,
 };
-pub use session::{DefaultNotifyScope, HistoryPage, Session};
+pub use session::{DefaultNotifyScope, HistoryPage, MessageRestrictions, Session, TTL_SINGLE_VIEW};
 pub use text::{EntityKind, FormattedDateFlags, TextEntity, TextWithEntities};
 pub use updates::{
     CHANNEL_GET_DIFF_LIMIT, ChannelUpdateEnvelope, CommonUpdateEnvelope,

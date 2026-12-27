@@ -15,7 +15,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # The tg-app* crates build at opt-level 0 in dev; their test threads overflow the default 2 MB stack.
+  # The tg-app* crates build at opt-level 0; their test threads overflow the default 2 MB stack.
   RUST_MIN_STACK: "16777216"
   # Runners have no audio device; tests must not open real audio output.
   RUSTGRAM_HEADLESS_AUDIO: "1"
@@ -51,18 +51,10 @@ jobs:
       - name: Setup FFmpeg shared development build
         uses: ./.github/actions/setup-ffmpeg
 
-      - name: Check every crate and target
-        run: cargo check --workspace --all-targets --keep-going
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
-
-      - name: Run workspace tests
-        if: ${{ !cancelled() }}
-        env:
-          # A private session bus: the notification test runs its own server there.
-          RUSTGRAM_TEST_DBUS: "1"
-        run: dbus-run-session -- xvfb-run -a cargo test --workspace --no-fail-fast
+      # Format, clippy with every warning denied on all targets, and all tests, in one compiler pass. It starts its
+      # own display and session bus for the tests.
+      - name: Format, Clippy and tests
+        run: python3 tools/check.py
 
   build:
     name: Portable build (x86_64)

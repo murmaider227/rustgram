@@ -12,9 +12,15 @@ use crate::message::Message;
 
 impl Session {
     /// Stores `message` under its `FullMsgId`, keeping the indices in step.
-    pub(super) fn store_message(&mut self, message: Message) -> Option<Message> {
+    pub(super) fn store_message(&mut self, mut message: Message) -> Option<Message> {
         self.flush_media_dirty();
+        let _ = message.apply_restrictions(&self.ignored_restriction_reasons);
         let full_id = message.full_id();
+        if let Some(stored) = self.messages.get(&full_id) {
+            message.keep_ttl_media_viewed(stored);
+        } else if self.ttl_viewed.contains(&full_id) {
+            message.apply_ttl_media_viewed(self.ttl_destroy_at.contains_key(&full_id));
+        }
         let media = message_media_key(&message);
         let previous = self.messages.insert(full_id, message);
         self.peer_message_ids

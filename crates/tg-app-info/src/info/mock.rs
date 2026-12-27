@@ -1852,6 +1852,7 @@ impl InfoBackend for MockBackend {
 
     fn forward_messages(
         &mut self,
+        _from_peer: Option<PeerId>,
         target_peers: &[PeerId],
         message_ids: &[i32],
         comment: &str,

@@ -20,8 +20,8 @@ use tg_chat::{BotCommand, UserId as ChatUserId, UserInfo};
 use tg_data::rights::{ChatAdminRights, ChatBannedRights};
 use tg_data::{
     ARCHIVE_FOLDER_ID, BlockStatus, ChatFilter, ChatFilterFlags, DialogKey, FolderId,
-    FullMsgId as DataFullMsgId, MessageContent, MessageMedia, MsgId as DataMsgId, Peer,
-    PeerId as DataPeerId, Session, TextWithEntities as DataText,
+    FullMsgId as DataFullMsgId, MessageMedia, MsgId as DataMsgId, Peer, PeerId as DataPeerId,
+    Session, TextWithEntities as DataText,
 };
 use tg_history::LocalDateTime;
 use tg_lang::LangPackLanguageInfo;
@@ -37,13 +37,12 @@ use crate::convert::{
     chat_filter_to_dialog_folder, chat_filter_to_settings_folder, dialog_entry_from_session,
     dialog_item_from_session, draft_from_history, from_data_msg, from_data_peer,
     history_messages_ordered, history_typing_to_send_progress, known_peer_ids,
-    message_to_audio_track_metadata, message_to_history_message,
-    message_to_history_message_with_stickers, message_to_stand_in_item,
-    message_to_viewer_media_item, now_unix_i32, peer_dialog_kind, peer_display_title,
-    peer_status_text, peer_to_auth_user, peer_to_history_peer_info, peer_to_info_profile,
-    peer_to_notify_info, peer_to_peer_summary, peer_to_settings_ref, privacy_key_to_tl,
-    privacy_rule_to_tl, privacy_rules_from_tl, self_profile_from_session, to_data_msg,
-    to_data_peer, ui_text_to_data_text, ui_text_to_tl_entities, unix_to_local_datetime,
+    message_to_audio_track_metadata, message_to_history_message_with_stickers,
+    message_to_stand_in_item, message_to_viewer_media_item, now_unix_i32, peer_dialog_kind,
+    peer_display_title, peer_status_text, peer_to_auth_user, peer_to_history_peer_info,
+    peer_to_info_profile, peer_to_notify_info, peer_to_peer_summary, peer_to_settings_ref,
+    privacy_key_to_tl, privacy_rule_to_tl, privacy_rules_from_tl, self_profile_from_session,
+    to_data_msg, to_data_peer, ui_text_to_tl_entities, unix_to_local_datetime,
 };
 use crate::media::{
     LiveAudioDataSource, LivePlaylistProvider, ResolvedMediaLocation, TelegramMediaInvoker,
@@ -67,6 +66,10 @@ use tg_app_core::history::backend::{
     MessageReactionsPage, PinnedMessageSummary, PollVotesPage, ReactionCounter,
     SavedReactionTagItem, SendMessageExtended, SendMessageRequest, ThreadDraft, TypingAction,
 };
+use tg_app_core::history::pending_sends::{
+    BackgroundFailure, EditDraft, EditStart, FinishedSubmit, ForwardDraft, LocalField, RefusedSend,
+    SendPlace,
+};
 use tg_app_core::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, CreatePollRequest, ForumTopic, ForwardOptions,
     SavedSublist, ScheduleTarget, ThreadKey,
@@ -79,7 +82,7 @@ use tg_app_core::info::backend::{
 };
 use tg_app_core::info::values::UsernameAvailability;
 use tg_app_core::media::backend::{
-    AudioTrackMetadata, MediaBackend, MediaItem as ViewerMediaItem, MediaItemId,
+    AudioTrackMetadata, MediaBackend, MediaItem as ViewerMediaItem, MediaItemId, MediaRef,
 };
 use tg_app_core::notifications::backend::{IncomingNotifyEvent, NotifyBackend, NotifyPeerInfo};
 use tg_app_core::notifications::settings::{NotifySettingsStore, UnreadBadgeState};
@@ -171,7 +174,6 @@ pub(super) struct LiveSessionCache {
     recent_hashtags_list: Vec<String>,
     pub(super) dismissed_contact_banners: HashSet<PeerId>,
     pending_chat_opens: VecDeque<PendingChatOpen>,
-    next_random_id: u64,
 }
 
 impl LiveSessionCache {
@@ -234,14 +236,7 @@ impl LiveSessionCache {
             recent_hashtags_list: Vec::new(),
             dismissed_contact_banners: HashSet::new(),
             pending_chat_opens: VecDeque::new(),
-            next_random_id: 1,
         }
-    }
-
-    fn next_random_id(&mut self) -> i64 {
-        let now = now_unix_i32() as u64;
-        self.next_random_id = self.next_random_id.wrapping_add(1);
-        ((now << 24) ^ self.next_random_id ^ 0x5A5A_1234_ABCD) as i64
     }
 }
 
@@ -374,8 +369,22 @@ pub struct LiveSession {
     pub(crate) ui_rpc: crate::ui_rpc_queue::UiRpcQueue,
     /// Text sends shown before the server answers (TGB-2931).
     pub(crate) sends: crate::optimistic_send::OptimisticSends,
+    /// Sends into topics, comments, direct messages and scheduled messages.
+    pub(crate) section_sends: crate::section_sends::SectionSends,
+    /// Edits and Articles the server has answered.
+    pub(crate) submits: crate::background_edits::Submits,
+    /// Viewed view-once media the server has to hear of.
+    pub(crate) view_reports: crate::view_reports::ViewReports,
+    /// Failures of background work the view has not shown yet.
+    pub(crate) background_failures: crate::background_deletes::BackgroundFailures,
     /// Unsent text on disk.
     pub(crate) local_drafts: crate::local_drafts::LocalDrafts,
+    /// Unsent Articles the server does not have yet.
+    pub(crate) article_saves: crate::article_saves::ArticleSaves,
+    /// Texts of fields that have no draft on the server and no place on disk.
+    pub(crate) local_fields: crate::local_fields::LocalFields,
+    /// Forwards under way, and what was not sent before the last exit.
+    pub(crate) kept_sends: crate::kept_sends::KeptSends,
     /// Last answers of per-frame UI reads, served while the session is being written (TGB-2932).
     pub(crate) ui_reads: crate::ui_reads::UiReadCache,
     /// Account id stamped on this session's notifications (`session->uniqueId()`).
@@ -403,7 +412,14 @@ impl Clone for LiveSession {
             promo_state: Arc::clone(&self.promo_state),
             ui_rpc: self.ui_rpc.clone(),
             sends: self.sends.clone(),
+            section_sends: self.section_sends.clone(),
+            submits: self.submits.clone(),
+            view_reports: self.view_reports.clone(),
+            background_failures: self.background_failures.clone(),
             local_drafts: self.local_drafts.clone(),
+            article_saves: self.article_saves.clone(),
+            local_fields: self.local_fields.clone(),
+            kept_sends: self.kept_sends.clone(),
             ui_reads: self.ui_reads.clone(),
             session_id: self.session_id,
         }
@@ -443,7 +459,14 @@ impl LiveSession {
             promo_state,
             ui_rpc,
             sends: crate::optimistic_send::OptimisticSends::default(),
+            section_sends: crate::section_sends::SectionSends::default(),
+            submits: crate::background_edits::Submits::default(),
+            view_reports: crate::view_reports::ViewReports::default(),
+            background_failures: crate::background_deletes::BackgroundFailures::default(),
             local_drafts: crate::local_drafts::LocalDrafts::default(),
+            article_saves: crate::article_saves::ArticleSaves::default(),
+            local_fields: crate::local_fields::LocalFields::default(),
+            kept_sends: crate::kept_sends::KeptSends::default(),
             ui_reads: crate::ui_reads::UiReadCache::default(),
             session_id,
         };
@@ -1281,29 +1304,56 @@ impl LiveSession {
         }
     }
 
-    pub(super) fn resolve_media_by_id(
+    /// Where the file `id` is, with a message to ask for it again. Every message that has it gives
+    /// the same file; whatever is about the message itself goes by [`MediaRef`].
+    fn resolve_media_by_id(
         &self,
         id: MediaItemId,
     ) -> Option<(DataPeerId, DataMsgId, ResolvedMediaLocation)> {
         // The media index (TGB-2938) instead of a walk over every chat's messages.
         self.read_session(|session| {
+            let mut messages = session.messages_with_media(id.0);
+            // The server knows nothing of a message that is still being sent.
+            messages.sort_by_key(|full_id| !full_id.msg.is_server());
+            messages.into_iter().find_map(|full_id| {
+                let msg = session.message(full_id)?;
+                let media = msg.media()?;
+                let matches = match media {
+                    MessageMedia::Photo(p) => p.id.0 == id.0,
+                    MessageMedia::Document(d) => d.id.0 == id.0,
+                    _ => false,
+                };
+                if !matches {
+                    return None;
+                }
+                message_media_to_location(media).map(|loc| (full_id.peer, msg.id, loc))
+            })
+        })
+    }
+
+    /// Media with a self-destruct timer leaves the program in no way.
+    fn refuse_timed_media(&self, item: MediaRef) -> anyhow::Result<()> {
+        if self.disappearing_media(item).is_some() {
+            return Err(anyhow!("Media with a timer can't be saved or copied."));
+        }
+        Ok(())
+    }
+
+    /// Keeps the files of `id` out of the disk cache when it is view-once or timed media.
+    /// Returns whether it is.
+    fn keep_ttl_item_off_disk(&self, id: MediaItemId) -> bool {
+        let media = self.read_session(|session| {
             session
                 .messages_with_media(id.0)
                 .into_iter()
-                .find_map(|full_id| {
-                    let msg = session.message(full_id)?;
-                    let media = msg.media()?;
-                    let matches = match media {
-                        MessageMedia::Photo(p) => p.id.0 == id.0,
-                        MessageMedia::Document(d) => d.id.0 == id.0,
-                        _ => false,
-                    };
-                    if !matches {
-                        return None;
-                    }
-                    message_media_to_location(media).map(|loc| (full_id.peer, msg.id, loc))
-                })
-        })
+                .filter_map(|full_id| session.message(full_id))
+                .find(|msg| msg.ttl_media_seconds().is_some())
+                .and_then(|msg| msg.media().cloned())
+        });
+        if let Some(media) = &media {
+            self.media_cache.keep_ttl_media_off_disk(media);
+        }
+        media.is_some()
     }
 
     fn toggle_peer_mute_rpc(&self, peer_id: PeerId) -> bool {
@@ -1486,36 +1536,6 @@ impl LiveSession {
                 }),
             },
             Err(_) => rt.apply_updates_blocking(updates),
-        }
-        .map_err(|e| e.to_string())
-    }
-
-    /// Routes a message deletion through `SessionRuntime::delete_messages_blocking`
-    /// (`Data::Histories::deleteMessages` in `data/data_histories.cpp:975-1065` +
-    /// `ApiWrap::applyAffectedMessages` in `apiwrap.cpp:2350-2358`).
-    pub(crate) fn delete_messages_via_runtime(
-        &self,
-        peer_id: PeerId,
-        ids: Vec<DataMsgId>,
-        revoke: bool,
-    ) -> Result<tl_types::messages::AffectedMessages, String> {
-        let rt = Arc::clone(&self.runtime);
-        let data_peer = to_data_peer(peer_id);
-        match tokio::runtime::Handle::try_current() {
-            Ok(current) => match current.runtime_flavor() {
-                tokio::runtime::RuntimeFlavor::MultiThread => {
-                    tokio::task::block_in_place(move || {
-                        rt.delete_messages_blocking(data_peer, ids, revoke)
-                    })
-                }
-                _ => std::thread::scope(|scope| {
-                    scope
-                        .spawn(move || rt.delete_messages_blocking(data_peer, ids, revoke))
-                        .join()
-                        .unwrap_or_else(|_| panic!("live delete_messages helper thread panicked"))
-                }),
-            },
-            Err(_) => rt.delete_messages_blocking(data_peer, ids, revoke),
         }
         .map_err(|e| e.to_string())
     }
@@ -3177,6 +3197,7 @@ impl HistoryBackend for LiveSession {
     }
 
     fn drain_history_updates(&mut self, peer_id: PeerId) -> Vec<HistoryLiveUpdate> {
+        crate::ttl_media::expire_due(self);
         let resolutions = self.sends.take_resolved();
         let mut out = self.drain_history_delta(peer_id);
         if !resolutions.is_empty() {
@@ -3223,10 +3244,15 @@ impl HistoryBackend for LiveSession {
         if request.media.is_some() {
             return crate::upload::send_history_media_extended(self, peer_id, request);
         }
-        if request.thread_key.is_some() || request.schedule_date.is_some() {
-            return self.send_thread_or_scheduled_extended(peer_id, request);
+        match request.thread_key {
+            Some(ThreadKey::Main(peer_id)) if request.schedule_date.is_none() => {
+                self.send_message_extended_live(peer_id, request)
+            }
+            None if request.schedule_date.is_none() => {
+                self.send_message_extended_live(peer_id, request)
+            }
+            _ => self.send_thread_or_scheduled_extended(peer_id, request),
         }
-        self.send_message_extended_live(peer_id, request)
     }
 
     fn pending_media_uploads(&self, peer_id: PeerId) -> Vec<MediaUploadStatus> {
@@ -3243,51 +3269,90 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         text: TextWithEntities,
     ) -> Result<HistoryMessage, String> {
-        let Some(input_peer) = self.input_peer(peer_id) else {
-            return Err("Peer not found in session.".to_owned());
-        };
-        let entities = self.read_session(|s| ui_text_to_tl_entities(&text, s));
-        let req = tl_fns::messages::EditMessage {
-            no_webpage: false,
-            invert_media: false,
-            peer: input_peer,
-            id: msg_id.0,
-            message: Some(text.text.clone()),
-            media: None,
-            reply_markup: None,
-            entities: (!entities.is_empty()).then_some(entities),
-            schedule_date: None,
-            schedule_repeat_period: None,
-            quick_reply_shortcut_id: None,
-            rich_message: None,
-        };
-        let maybe_updates = self.edit_message_via_runtime(req)?;
-        let data_peer = to_data_peer(peer_id);
-        let data_msg = to_data_msg(msg_id);
-        if let Some(ref updates) = maybe_updates {
-            self.apply_updates_side_caches(updates);
-            if !updates_contain_edit_for(updates, data_msg) {
-                let data_text = ui_text_to_data_text(&text);
-                let edit_ts = now_unix_i32();
-                self.write_session(|s| {
-                    if let Some(m) = s.message_mut(DataFullMsgId::new(data_peer, data_msg)) {
-                        if let MessageContent::Regular {
-                            text: ref mut t, ..
-                        } = m.content
-                        {
-                            *t = data_text;
-                        }
-                        m.edit_date = Some(edit_ts);
-                    }
-                });
-            }
+        let req = self.edit_text_request(peer_id, msg_id, &text)?;
+        let updates = self.edit_message_via_runtime(req)?;
+        self.show_edited_text(peer_id, msg_id, &text, updates.as_ref())
+            .ok_or_else(|| "Edited message not found in session.".to_owned())
+    }
+
+    fn begin_edit_message(
+        &mut self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+        text: TextWithEntities,
+    ) -> Result<EditStart, String> {
+        self.queue_text_edit(peer_id, msg_id, text)
+            .map(|()| EditStart::Saving)
+    }
+
+    fn take_finished_submits(&mut self) -> Vec<FinishedSubmit> {
+        self.save_text_after_late_articles();
+        self.finished_submits()
+    }
+
+    fn take_background_failures(&mut self) -> Vec<BackgroundFailure> {
+        self.background_failures.take()
+    }
+
+    fn save_forward_draft(&mut self, peer_id: PeerId, draft: Option<ForwardDraft>) {
+        self.save_forward_draft_live(peer_id, draft);
+    }
+
+    fn take_forward_draft(&mut self, peer_id: PeerId) -> Option<ForwardDraft> {
+        self.take_forward_draft_live(peer_id)
+    }
+
+    fn take_unsent_note(&mut self) -> Option<String> {
+        self.take_unsent_note_live()
+    }
+
+    fn draft_may_be_sent(&self, thread: ThreadKey) -> bool {
+        self.draft_may_be_sent_live(thread)
+    }
+
+    fn save_local_field(&mut self, field: LocalField, text: &str) {
+        self.save_local_field_live(field, text);
+    }
+
+    fn load_local_field(&self, field: LocalField) -> String {
+        self.load_local_field_live(field)
+    }
+
+    fn refused_sends(&mut self, open: Option<SendPlace>) -> Vec<RefusedSend> {
+        self.refused_section_sends(open)
+    }
+
+    fn give_back_failed_sends(&mut self) {
+        for failed in self.sends.failed() {
+            self.give_back_refused(&failed);
         }
-        self.bridge.state().notify_ui();
-        self.read_session(|s| {
-            s.message(DataFullMsgId::new(data_peer, data_msg))
-                .map(|m| message_to_history_message(s, m))
-        })
-        .ok_or_else(|| "Edited message not found in session.".to_owned())
+    }
+
+    fn save_edit_draft(&mut self, peer_id: PeerId, draft: Option<EditDraft>) {
+        self.save_edit_draft_live(peer_id, draft);
+    }
+
+    fn save_article_draft(
+        &mut self,
+        peer_id: PeerId,
+        article: Option<(tl_types::InputRichMessage, tg_iv::rich_page::RichPage)>,
+    ) {
+        self.save_article_draft_live(peer_id, article);
+    }
+
+    fn load_article_draft(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::core_types::dto::rich_message::RichMessagePayload> {
+        self.article_draft(peer_id)
+    }
+
+    fn load_edit_draft(&self, peer_id: PeerId) -> Option<EditDraft> {
+        self.load_edit_draft_live(peer_id)
+    }
+
+    fn discard_refused_send(&mut self, local_ids: &[MsgId]) {
+        self.discard_section_send(local_ids);
     }
 
     fn send_rich_message(
@@ -3298,7 +3363,22 @@ impl HistoryBackend for LiveSession {
         reply_to: Option<MsgId>,
         silent: bool,
     ) -> Result<HistoryMessage, String> {
-        crate::rich_message::send_rich_message_live(self, peer_id, input, page, reply_to, silent)
+        crate::rich_message::send_rich_message_live(
+            self, peer_id, input, page, reply_to, silent, true,
+        )
+    }
+
+    fn send_rich_message_beside_draft(
+        &mut self,
+        peer_id: PeerId,
+        input: tl_types::InputRichMessage,
+        page: tg_iv::rich_page::RichPage,
+        reply_to: Option<MsgId>,
+        silent: bool,
+    ) -> Result<HistoryMessage, String> {
+        crate::rich_message::send_rich_message_live(
+            self, peer_id, input, page, reply_to, silent, false,
+        )
     }
 
     fn send_saved_music(
@@ -3342,8 +3422,9 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
         request: tg_app_core::core_types::dto::edit_caption::EditMediaCaptionRequest,
-    ) -> Result<HistoryMessage, String> {
-        crate::search_and_info::edit_message_media(self, peer_id, msg_id, request)
+    ) -> Result<EditStart, String> {
+        self.edit_message_media_live(peer_id, msg_id, request)
+            .map(|()| EditStart::Saving)
     }
 
     fn query_inline_bot(
@@ -3429,9 +3510,12 @@ impl HistoryBackend for LiveSession {
             // A message being sent or failed exists only here (`HistoryItem::destroy`).
             let data_peer = to_data_peer(peer_id);
             self.write_session(|s| s.delete_messages(data_peer, &local_ids));
+            for id in local_ids {
+                let _ = self.sends.take_article(DataFullMsgId::new(data_peer, id));
+            }
         }
         if !data_ids.is_empty() {
-            self.delete_messages_via_runtime(peer_id, data_ids, revoke_for_all)?;
+            self.queue_delete(peer_id, data_ids, revoke_for_all);
         }
         self.bridge.state().notify_ui();
         Ok(())
@@ -3443,59 +3527,12 @@ impl HistoryBackend for LiveSession {
         msg_ids: &[MsgId],
         to_peer: PeerId,
     ) -> Result<Vec<HistoryMessage>, String> {
-        if msg_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some(from_input) = self.input_peer(from_peer) else {
-            return Err("Source peer not found.".to_owned());
-        };
-        let Some(to_input) = self.input_peer(to_peer) else {
-            return Err("Destination peer not found.".to_owned());
-        };
-        let random_ids: Vec<i64> = {
-            let mut c = self
-                .cache
-                .lock()
-                .map_err(|_| "live session cache lock poisoned".to_owned())?;
-            msg_ids.iter().map(|_| c.next_random_id()).collect()
-        };
-        let req = tl_fns::messages::ForwardMessages {
-            silent: false,
-            background: false,
-            with_my_score: false,
-            drop_author: false,
-            drop_media_captions: false,
-            noforwards: false,
-            allow_paid_floodskip: false,
-            from_ephemeral: false,
-            from_peer: from_input,
-            id: msg_ids.iter().map(|m| m.0).collect(),
-            random_id: random_ids,
-            to_peer: to_input,
-            top_msg_id: None,
-            reply_to: None,
-            schedule_date: None,
-            schedule_repeat_period: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            video_timestamp: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-        };
-        let updates = self.invoke_rpc(req)?;
-        let new_ids = self.apply_updates_to_session(&updates);
-        let dest_data_peer = to_data_peer(to_peer);
-        let forwarded = self.read_session(|s| {
-            new_ids
-                .into_iter()
-                .filter_map(|mid| {
-                    s.message(DataFullMsgId::new(dest_data_peer, mid))
-                        .map(|m| message_to_history_message(s, m))
-                })
-                .collect()
-        });
-        Ok(forwarded)
+        self.queue_forwards(
+            from_peer,
+            msg_ids,
+            to_peer,
+            crate::history_sections::LiveForwardOptions::default(),
+        )
     }
 
     fn mark_history_read(&mut self, peer_id: PeerId, max_id: MsgId) {
@@ -3785,6 +3822,18 @@ impl HistoryBackend for LiveSession {
         tg_app_core::core_types::dto::self_destruct::SelfDestructBackend::mark_ttl_media_viewed(
             self, peer_id, msg_id,
         )
+    }
+
+    fn peer_unavailable_reason(&self, peer_id: PeerId) -> Option<String> {
+        self.read_session(|s| {
+            s.peer_unavailable_reason(to_data_peer(peer_id))
+                .map(str::to_owned)
+        })
+    }
+
+    fn expire_ttl_media(&mut self, peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
+        crate::ttl_media::closed(self, peer_id, msg_id);
+        Ok(())
     }
 
     fn as_compose_ai_backend(
@@ -5005,25 +5054,20 @@ impl InfoBackend for LiveSession {
 
     fn forward_messages(
         &mut self,
+        from_peer: Option<PeerId>,
         target_peers: &[PeerId],
         message_ids: &[i32],
         comment: &str,
     ) -> Result<usize, String> {
         let mut forwarded_count = 0usize;
         let ids: Vec<MsgId> = message_ids.iter().copied().map(MsgId).collect();
-        let source_peer = self.read_session(|s| {
-            let first = DataMsgId(i64::from(*message_ids.first()?));
-            for pid in known_peer_ids(s) {
-                if s.message(DataFullMsgId::new(pid, first)).is_some() {
-                    return Some(from_data_peer(pid));
-                }
-            }
-            None
-        });
+        if from_peer.is_none() && !ids.is_empty() {
+            return Err("The chat of the messages to forward is not known.".to_owned());
+        }
         for &target in target_peers {
-            if let Some(src) = source_peer {
-                let res = HistoryBackend::forward_messages(self, src, &ids, target)?;
-                forwarded_count += res.len();
+            if let Some(src) = from_peer.filter(|_| !ids.is_empty()) {
+                HistoryBackend::forward_messages(self, src, &ids, target)?;
+                forwarded_count += ids.len();
             }
             if !comment.trim().is_empty() {
                 let _ = HistoryBackend::send_message(
@@ -6896,34 +6940,42 @@ impl SettingsBackend for LiveSession {
 // 6. media::backend::MediaBackend
 // ============================================================================
 
+/// The message `item` is in.
+fn message_of(item: MediaRef) -> DataFullMsgId {
+    DataFullMsgId::new(DataPeerId(item.peer_id), DataMsgId(i64::from(item.msg_id)))
+}
+
 impl MediaBackend for LiveSession {
-    fn get_item(&self, id: MediaItemId) -> Option<ViewerMediaItem> {
+    fn get_item(&self, item: MediaRef) -> Option<ViewerMediaItem> {
         self.read_session(|s| {
-            for pid in known_peer_ids(s) {
-                for msg in history_messages_ordered(s, pid) {
-                    if let Some(item) = message_to_viewer_media_item(s, msg)
-                        && item.id == id
-                    {
-                        return Some(item);
-                    }
-                }
-            }
-            None
+            message_to_viewer_media_item(s, s.message(message_of(item))?)
+                .filter(|found| found.id == item.id)
         })
     }
 
     fn siblings_in_chat(&self, peer_id: i64, _item_id: MediaItemId) -> Vec<ViewerMediaItem> {
         let data_peer = DataPeerId(peer_id);
         self.read_session(|s| {
+            // Self-destructing media is never a neighbour (`MediaPhoto::sharedMediaTypes`): it
+            // opens alone and counts as viewed then.
             history_messages_ordered(s, data_peer)
                 .into_iter()
+                .filter(|m| m.ttl_media_seconds().is_none())
                 .filter_map(|m| message_to_viewer_media_item(s, m))
                 .collect()
         })
     }
 
+    fn disappearing_media(
+        &self,
+        item: MediaRef,
+    ) -> Option<tg_app_core::media::backend::DisappearingMedia> {
+        self.read_session(|s| crate::ttl_media::disappearing(s, s.message(message_of(item))?))
+    }
+
     fn load_bytes(&self, id: MediaItemId) -> anyhow::Result<Vec<u8>> {
-        let (_, _, resolved) = self
+        self.keep_ttl_item_off_disk(id);
+        let (peer_id, msg_id, resolved) = self
             .resolve_media_by_id(id)
             .ok_or_else(|| anyhow!("media item {} is not loaded in session", id.0))?;
         let (cache_key, tag) = match &resolved.location {
@@ -6950,13 +7002,27 @@ impl MediaBackend for LiveSession {
         {
             return Ok(cached);
         }
-        let bytes = download_file_bytes(
-            self.runtime.rpc(),
-            self.runtime.tokio_handle(),
-            resolved.dc_id,
-            resolved.location,
-            (resolved.size > 0).then_some(resolved.size),
-        )?;
+        // An expired `file_reference` is fetched again from the message: view-once media is
+        // often opened long after it came.
+        let origin = tg_media::transfer::FileOrigin {
+            peer_id: Some(peer_id.0),
+            msg_id: Some(msg_id.0 as i32),
+            sticker_set_id: None,
+        };
+        let rpc = self.runtime.rpc().clone();
+        let session = Arc::clone(self.runtime.session());
+        let bytes = block_on_runtime(self.runtime.tokio_handle(), async move {
+            crate::media::download_file_bytes_with_refresh_async(
+                &rpc,
+                &session,
+                origin,
+                resolved.dc_id,
+                resolved.location,
+                (resolved.size > 0).then_some(resolved.size),
+                |_, _| {},
+            )
+            .await
+        })?;
         if let Some(ref key) = cache_key {
             let _ = self.media_cache.put_blob(key, tag, &bytes);
         }
@@ -6978,42 +7044,44 @@ impl MediaBackend for LiveSession {
             resolved,
         )
         .with_refresh_origin(Arc::clone(self.runtime.session()), origin);
-        if self.media_cache.is_persistent() {
+        if self.media_cache.is_persistent() && !self.keep_ttl_item_off_disk(id) {
             let streamed_dir = self.media_cache.root_dir().join("streamed");
             loader = loader.with_storage_dir(streamed_dir);
         }
         Ok(Arc::new(loader))
     }
 
-    fn save_to_disk(&self, id: MediaItemId, destination: &Path) -> anyhow::Result<PathBuf> {
-        let bytes = self.load_bytes(id)?;
+    fn save_to_disk(&self, item: MediaRef, destination: &Path) -> anyhow::Result<PathBuf> {
+        self.refuse_timed_media(item)?;
+        let bytes = self.load_bytes(item.id)?;
         let saved = tg_platform::file_safety::write_unique_file_at_destination(destination, &bytes)
             .map_err(|err| anyhow!("{err}"))?;
         mark_downloaded_file_zone_identifier(&saved);
         Ok(saved)
     }
 
-    fn copy_item(&self, id: MediaItemId) -> anyhow::Result<()> {
-        crate::upload::copy_media_item_to_clipboard(self, id)
+    fn copy_item(&self, item: MediaRef) -> anyhow::Result<()> {
+        self.refuse_timed_media(item)?;
+        crate::upload::copy_media_item_to_clipboard(self, item)
     }
 
-    fn forward_item(&self, id: MediaItemId) -> anyhow::Result<()> {
-        crate::upload::forward_media_item(self, id, None)
+    fn forward_item(&self, item: MediaRef) -> anyhow::Result<()> {
+        crate::upload::forward_media_item(self, item, None)
     }
 
-    fn forward_item_to(&self, id: MediaItemId, to_peer: i64) -> anyhow::Result<()> {
-        crate::upload::forward_media_item(self, id, Some(PeerId(to_peer)))
+    fn forward_item_to(&self, item: MediaRef, to_peer: i64) -> anyhow::Result<()> {
+        crate::upload::forward_media_item(self, item, Some(PeerId(to_peer)))
     }
 
-    fn delete_item(&self, id: MediaItemId) -> anyhow::Result<()> {
-        let (peer_id, msg_id, _) = self
-            .resolve_media_by_id(id)
-            .ok_or_else(|| anyhow!("media item {} is not loaded in session", id.0))?;
+    fn delete_item(&self, item: MediaRef) -> anyhow::Result<()> {
+        if self.get_item(item).is_none() {
+            return Err(anyhow!("media item {} is not loaded in session", item.id.0));
+        }
         let mut handle = self.clone();
         HistoryBackend::delete_messages(
             &mut handle,
-            from_data_peer(peer_id),
-            &[from_data_msg(msg_id)],
+            PeerId(item.peer_id),
+            &[MsgId(item.msg_id)],
             true,
         )
         .map_err(|e| anyhow!("{e}"))
@@ -7030,9 +7098,11 @@ impl MediaBackend for LiveSession {
         self.bridge.state().notify_ui();
     }
 
-    fn open_in_external_app(&self, id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app(&self, item_ref: MediaRef) -> anyhow::Result<PathBuf> {
+        self.refuse_timed_media(item_ref)?;
+        let id = item_ref.id;
         let item = self
-            .get_item(id)
+            .get_item(item_ref)
             .ok_or_else(|| anyhow!("media item {} not found", id.0))?;
         let raw_name = if item.file_name.is_empty() {
             format!("rustgram_media_{}", id.0)
@@ -7049,9 +7119,11 @@ impl MediaBackend for LiveSession {
         Ok(saved)
     }
 
-    fn open_in_external_app_confirmed(&self, id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app_confirmed(&self, item_ref: MediaRef) -> anyhow::Result<PathBuf> {
+        self.refuse_timed_media(item_ref)?;
+        let id = item_ref.id;
         let item = self
-            .get_item(id)
+            .get_item(item_ref)
             .ok_or_else(|| anyhow!("media item {} not found", id.0))?;
         let raw_name = if item.file_name.is_empty() {
             format!("rustgram_media_{}", id.0)
@@ -7260,10 +7332,8 @@ impl tg_app_core::session_api::AppSession for LiveSession {
         msg_id: MsgId,
         _album_index: Option<usize>,
     ) -> Option<MediaItemId> {
-        MediaBackend::siblings_in_chat(self, peer_id.0, MediaItemId(0))
-            .into_iter()
-            .find(|it| it.msg_id == msg_id.0)
-            .map(|it| it.id)
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        self.read_session(|s| message_to_viewer_media_item(s, s.message(id)?).map(|it| it.id))
     }
 
     fn resolve_audio_msg_id(&self, peer_id: PeerId, msg_id: MsgId) -> Option<AudioMsgId> {
@@ -7631,9 +7701,13 @@ impl LiveSession {
                     for upd in &outcome.updates {
                         self.apply_updates_side_caches(upd);
                     }
+                    crate::rich_message::article_sent(self, resolution);
                 }
                 Err(err) => {
                     self.apply_slowmode_wait_from_error(from_data_peer(resolution.peer), err);
+                    if crate::rich_message::article_refused(self, resolution, err) {
+                        continue;
+                    }
                     if from_data_peer(resolution.peer) != peer_id {
                         self.give_back_refused(resolution);
                     }
@@ -7866,7 +7940,12 @@ mod sec2b_session_tests {
         let (dir, live, item_id) = make_test_session_with_cached_photo();
         let dest = dir.path().join("downloads").join("photo.jpg");
 
-        let saved = MediaBackend::save_to_disk(&live, item_id, &dest).expect("save_to_disk");
+        let saved = MediaBackend::save_to_disk(
+            &live,
+            MediaRef::new(DataPeerId::from_user(DataUserId(200)).0, 77, item_id),
+            &dest,
+        )
+        .expect("save_to_disk");
         assert_eq!(
             std::fs::read(&saved).expect("read saved"),
             b"SAVED_PHOTO_BYTES_123"

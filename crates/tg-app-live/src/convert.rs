@@ -1012,12 +1012,15 @@ pub fn dialog_item_from_session(
 
     let draft_key_local = tg_data::DraftKey::local(DataMsgId::ZERO, DataPeerId::ZERO);
     let draft_key_cloud = tg_data::DraftKey::cloud(DataMsgId::ZERO, DataPeerId::ZERO);
-    let draft = history
-        .draft(draft_key_local)
-        .or_else(|| history.draft(draft_key_cloud))
+    let cloud_draft = history.draft(draft_key_cloud);
+    let draft = cloud_draft
+        .filter(|d| d.article.is_some())
+        .or_else(|| history.draft(draft_key_local))
+        .or(cloud_draft)
         .filter(|d| !d.is_empty())
         .map(|d| DialogDraft {
-            text: d.text.text.clone(),
+            text: crate::article_drafts::article_of(d)
+                .map_or_else(|| d.text.text.clone(), |article| article.summary_text()),
             time: unix_to_local_datetime(d.date),
             is_reply: d.reply.is_some(),
             saving: false,
@@ -1541,18 +1544,6 @@ pub fn message_to_history_message_with_resolvers(
             .filter(|s| !s.is_empty())
     });
 
-    let media_ttl_seconds = match &msg.content {
-        MessageContent::Regular {
-            media: MessageMedia::Photo(p),
-            ..
-        } => p.ttl_seconds,
-        MessageContent::Regular {
-            media: MessageMedia::Document(d),
-            ..
-        } => d.ttl_seconds,
-        _ => None,
-    };
-
     let poll_extras = match &msg.content {
         MessageContent::Regular {
             media: MessageMedia::Poll(poll),
@@ -1603,8 +1594,8 @@ pub fn message_to_history_message_with_resolvers(
             .as_ref()
             .map(tg_bots::tl_convert::reply_markup_from_data),
         rich_message: None,
-        ttl_seconds: media_ttl_seconds,
-        ttl_viewed: false,
+        ttl_seconds: msg.ttl_media_seconds(),
+        ttl_viewed: session.ttl_media_expired(msg, now_unix_i32()),
         poll_extras,
         round_video_path: None,
         summary_from_language: msg
@@ -1620,7 +1611,10 @@ pub fn message_to_history_message_with_resolvers(
             now_unix_i32(),
         ),
         sender_accent: Some(crate::peer_accent::peer_accent(session, from_data_id)),
-        no_forwards: msg.no_forwards(),
+        // `MediaPhoto::allowsForward`, `MediaFile::allowsForward`: never with a self-destruct
+        // timer.
+        no_forwards: msg.no_forwards() || msg.ttl_media_seconds().is_some(),
+        restricted: msg.is_restricted(),
         recent_reactors: crate::inline_reactions::recent_reactors_for(session, msg),
     };
 
@@ -3048,6 +3042,10 @@ pub fn message_to_info_media_item(
     let MessageContent::Regular { text, media } = &msg.content else {
         return None;
     };
+    // `MediaPhoto::sharedMediaTypes`, `MediaFile::sharedMediaTypes`: never with a timer.
+    if msg.ttl_media_seconds().is_some() {
+        return None;
+    }
     let id = from_data_msg(msg.id).0;
     let date_group = format_month_year(msg.date);
     let date_label = format_date_time(msg.date);
@@ -3190,10 +3188,14 @@ pub fn message_to_viewer_media_item_at(
     let MessageContent::Regular { text, media } = &msg.content else {
         return None;
     };
+    if session.ttl_media_expired(msg, now_ts) {
+        return None;
+    }
     let sender_name = viewer_sender_name(session, msg);
     let date_text = format_date_time_at(msg.date, now_ts);
     let caption = data_text_to_ui_text(text);
-    let allows_save = !msg.flags.contains(MessageFlags::NO_FORWARDS);
+    let allows_save =
+        !msg.flags.contains(MessageFlags::NO_FORWARDS) && msg.ttl_media_seconds().is_none();
     let grouped_id = msg.grouped_id.filter(|&id| id != 0).map(|id| id as i64);
 
     match media {
@@ -3918,7 +3920,7 @@ pub fn draft_from_history(history: &History) -> Option<DraftMessage> {
     let cloud_key = tg_data::DraftKey::cloud(DataMsgId::ZERO, DataPeerId::ZERO);
     let d = history
         .draft(local_key)
-        .or_else(|| history.draft(cloud_key))?;
+        .or_else(|| history.draft(cloud_key).filter(|d| d.article.is_none()))?;
     if d.is_empty() {
         return None;
     }

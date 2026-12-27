@@ -25,7 +25,7 @@ use tg_api::convert::{
     apply_tl_chat_full, apply_tl_users_and_chats, input_channel_for, input_peer_for,
     peer_id_from_tl,
 };
-use tg_api::{PendingMessageState, RpcClient, SendOptions};
+use tg_api::{RpcClient, SendOptions};
 use tg_data::{
     DocumentId, FullMsgId as DataFullMsgId, MessageContent, MessageMedia, MsgId as DataMsgId, Peer,
     PeerId as DataPeerId, ReactionId, Session,
@@ -49,7 +49,7 @@ use tg_app_core::history::backend::{
     SendMessageExtended,
 };
 use tg_app_core::history::sections_model::{
-    LinkPreviewData, SendAsPeer, SlowModeState, effect_name_and_accent,
+    LinkPreviewData, SendAsPeer, SlowModeState, ThreadKey, effect_name_and_accent,
 };
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
@@ -787,17 +787,15 @@ impl LiveSession {
             return crate::upload::send_history_media_extended(self, peer_id, request);
         }
 
-        // Slow mode send blocking (tdesktop `history_widget.cpp:6083`: scheduled ignores slowmode).
+        // Slow mode send blocking (tdesktop `history_widget.cpp:6083`).
         let now = now_unix_i64();
-        if request.schedule_date.is_none() {
-            let sm = self.slow_mode_state_live(peer_id);
-            let remaining = sm.remaining_secs(now);
-            if remaining > 0 {
-                return Err(format!(
-                    "Slow mode is enabled. Wait {} before sending another message.",
-                    SlowModeState::format_countdown(remaining)
-                ));
-            }
+        let sm = self.slow_mode_state_live(peer_id);
+        let remaining = sm.remaining_secs(now);
+        if remaining > 0 {
+            return Err(format!(
+                "Slow mode is enabled. Wait {} before sending another message.",
+                SlowModeState::format_countdown(remaining)
+            ));
         }
 
         let data_peer = to_data_peer(peer_id);
@@ -805,6 +803,36 @@ impl LiveSession {
         let reply_to = request.reply_to.map(|mid| {
             make_input_reply_to(mid, request.reply_quote.as_ref().map(|q| q.text.clone()))
         });
+        let mut options = self.text_send_options(&request);
+        // The draft on the server is an Article then, and not this text.
+        options.clear_draft &= !self.has_article_draft(ThreadKey::Main(peer_id));
+        // Shown at once, sent in the background (TGB-2931).
+        let extras = crate::optimistic_send::QueuedSendExtras {
+            reply_to_msg_id: request.reply_to.map(crate::convert::to_data_msg),
+            reply_quote: request
+                .reply_quote
+                .as_ref()
+                .map(|q| (q.text.clone(), q.offset_utf16)),
+            effect_id: request.effect_id,
+            send_as: request.send_as.map(to_data_peer),
+            ..Default::default()
+        };
+        let sent = self.send_text_optimistic(
+            data_peer,
+            &request.text.text,
+            &entities,
+            reply_to,
+            options,
+            &extras,
+        )?;
+        // The slow-mode wait starts with the send (`HistoryWidget::showSlowmodeError` also
+        // refuses while a message is still sending).
+        self.record_slow_mode_send_live(peer_id, now);
+        Ok(sent)
+    }
+
+    /// The options `request` puts into `messages.sendMessage`.
+    pub(crate) fn text_send_options(&self, request: &SendMessageExtended) -> SendOptions {
         let send_as_tl = request.send_as.and_then(|sa| input_peer(self, sa));
         let invert_media = !request.no_webpage
             && request
@@ -825,7 +853,7 @@ impl LiveSession {
                 url: lp.url.clone(),
             });
 
-        let options = SendOptions {
+        SendOptions {
             silent: request.silent,
             no_webpage: request.no_webpage,
             invert_media,
@@ -835,78 +863,7 @@ impl LiveSession {
             clear_draft: request.clear_draft,
             web_page,
             ..SendOptions::default()
-        };
-        if request.schedule_date.is_none() {
-            // Shown at once, sent in the background (TGB-2931); a scheduled message never
-            // appears in the chat, so it still waits for the server below.
-            let extras = crate::optimistic_send::QueuedSendExtras {
-                reply_to_msg_id: request.reply_to.map(crate::convert::to_data_msg),
-                reply_quote: request
-                    .reply_quote
-                    .as_ref()
-                    .map(|q| (q.text.clone(), q.offset_utf16)),
-                effect_id: request.effect_id,
-            };
-            let sent = self.send_text_optimistic(
-                data_peer,
-                &request.text.text,
-                &entities,
-                reply_to,
-                options,
-                &extras,
-            )?;
-            // The slow-mode wait starts with the send (`HistoryWidget::showSlowmodeError` also
-            // refuses while a message is still sending).
-            self.record_slow_mode_send_live(peer_id, now);
-            return Ok(sent);
         }
-        let rt = Arc::clone(self.runtime());
-        let text_owned = request.text.text.clone();
-        let outcome = match block_on_runtime(self.runtime().tokio_handle(), async move {
-            with_rpc_timeout(
-                COMPOSE_EXTRAS_RPC_TIMEOUT,
-                rt.send_message_with_entities(data_peer, text_owned, entities, reply_to, options),
-            )
-            .await
-        }) {
-            Ok(out) => out,
-            Err(err) => {
-                self.apply_slowmode_wait_from_error(peer_id, &err);
-                return Err(err);
-            }
-        };
-        if request.schedule_date.is_none() {
-            self.record_slow_mode_send_live(peer_id, now);
-        }
-        // `SessionRuntime::send_message_with_entities` already routed `outcome.updates`
-        // through `UpdatesHandler`; only collect IDs and refresh UI side-caches here.
-        let mut applied_ids = Vec::new();
-        for upd in &outcome.updates {
-            applied_ids.extend(crate::session::extract_message_ids_from_updates(upd));
-            self.apply_updates_side_caches(upd);
-        }
-        let msg_id = outcome
-            .messages
-            .last()
-            .and_then(|pending| match pending.state {
-                PendingMessageState::Sent { server_id } => Some(server_id),
-                _ => None,
-            })
-            .or_else(|| applied_ids.last().copied())
-            .or_else(|| outcome.messages.last().map(|p| p.local_id.msg))
-            .unwrap_or(DataMsgId(0));
-        let mut msg = read_session(self, |s| {
-            s.message(DataFullMsgId::new(data_peer, msg_id))
-                .map(|m| message_to_history_message(s, m))
-        });
-        if let Some(ref mut m) = msg
-            && m.extra.effect_id.is_none()
-            && let Some(eff_id) = request.effect_id
-        {
-            m.extra.effect_id = Some(eff_id);
-        }
-        self.bridge_state().notify_ui();
-        msg.ok_or_else(|| "sent message was not stored in session".to_owned())
     }
 
     // =========================================================================
@@ -920,6 +877,9 @@ impl LiveSession {
         msg_id: MsgId,
         target_lang: &str,
     ) -> Result<String, String> {
+        if self.is_restricted_message(peer_id, msg_id) {
+            return Err("The message is restricted.".to_owned());
+        }
         let Some(peer) = input_peer(self, peer_id) else {
             return Err("Peer not found in session.".to_owned());
         };
@@ -977,6 +937,11 @@ impl LiveSession {
         let mut pairs = Vec::with_capacity(msg_ids.len());
         let mut remote_ids = Vec::with_capacity(msg_ids.len());
         for &mid in msg_ids {
+            // The server would translate the text the restriction hides
+            // (`TranslateTracker::add`).
+            if self.is_restricted_message(peer_id, mid) {
+                continue;
+            }
             match self.platform_translate_message(peer_id, mid, lang) {
                 Some(text) => pairs.push((mid, text)),
                 None => remote_ids.push(mid),
@@ -1004,6 +969,13 @@ impl LiveSession {
         });
         self.bridge_state().notify_ui();
         Ok(pairs)
+    }
+
+    fn is_restricted_message(&self, peer_id: PeerId, msg_id: MsgId) -> bool {
+        let id = DataFullMsgId::new(to_data_peer(peer_id), DataMsgId(i64::from(msg_id.0)));
+        read_session(self, |s| {
+            s.message(id).is_some_and(tg_data::Message::is_restricted)
+        })
     }
 
     /// Enables or disables the platform translation provider
@@ -1064,7 +1036,7 @@ impl LiveSession {
             if st.translated_messages.is_empty() {
                 return;
             }
-            for msg in messages.iter_mut() {
+            for msg in messages.iter_mut().filter(|msg| !msg.extra.restricted) {
                 if let Some(tr) = st.translated_messages.get(&(peer_id, msg.id)) {
                     msg.extra.translated_text = Some(tr.clone());
                 }

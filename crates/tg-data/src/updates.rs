@@ -697,6 +697,15 @@ impl<T> UpdatesStateMachine<T> {
         }
     }
 
+    /// Takes the tracked `date` back to `date`, the one before a batch that could not be applied
+    /// as a whole: `Updates::applyUpdates` calls `setState` only after `feedUpdateVector`, when
+    /// `_byMinChannelTimer` holds the date back already.
+    pub fn hold_back_date(&mut self, date: TimeId) {
+        if date > 0 {
+            self.date = self.date.min(date);
+        }
+    }
+
     /// Arms `_byMinChannelTimer` (1 s) when a channel update arrives for an unloaded or
     /// `min`-only channel (`api_updates.cpp:1671,1770`).
     ///
@@ -786,6 +795,24 @@ impl<T> UpdatesStateMachine<T> {
     /// Handles `updatesTooLong` (`Updates::applyUpdates`).
     pub fn on_updates_too_long(&mut self, now_ms: u64) -> Vec<UpdateAction<T>> {
         self.last_update_ms = Some(now_ms);
+        let mut actions = Vec::new();
+        self.trigger_get_difference(&mut actions);
+        actions
+    }
+
+    /// An update that closed a `pts` gap, or waited for one to close, cannot be applied without
+    /// data only the server has: takes the common `pts` back to `applied_pts`, the last one that
+    /// is applied, and asks for the difference from there. The caller drops the update and the
+    /// ones after it; the difference brings them.
+    pub fn on_update_not_applicable(
+        &mut self,
+        applied_pts: i32,
+        now_ms: u64,
+    ) -> Vec<UpdateAction<T>> {
+        self.last_update_ms = Some(now_ms);
+        if !self.pts_waiter.requesting() && applied_pts > 0 && applied_pts < self.pts() {
+            self.pts_waiter.init(applied_pts);
+        }
         let mut actions = Vec::new();
         self.trigger_get_difference(&mut actions);
         actions

@@ -680,6 +680,34 @@ pub struct StoredDraft {
     pub reply_details: StoredReplyDetails,
     /// Unix time of the last change, `0` in files written by Telegram Desktop.
     pub date: i32,
+    /// An unsent Article the server does not have yet, under the cloud key of its chat.
+    pub article: Option<StoredArticle>,
+    /// The application closed while the text was being sent: the server may have it.
+    pub maybe_sent: bool,
+    /// Messages in the forward bar of the chat, under [`DraftKey::forward_bar`].
+    pub forward: Option<StoredForward>,
+}
+
+/// Messages in the forward bar of a chat ([`StoredDraft::forward`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredForward {
+    /// Chat they come from.
+    pub from_peer_id: PeerId,
+    /// Their ids.
+    pub msg_ids: Vec<i64>,
+    /// Without the name of the sender.
+    pub drop_author: bool,
+    /// Without captions.
+    pub drop_captions: bool,
+}
+
+/// An unsent Article ([`StoredDraft::article`]), as serialized TL objects.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredArticle {
+    /// The `RichMessage` that shows it.
+    pub message: Vec<u8>,
+    /// The `InputRichMessage` that saves or sends it.
+    pub input: Vec<u8>,
 }
 
 /// Local downloaded file location record (`Core::FileLocation`).

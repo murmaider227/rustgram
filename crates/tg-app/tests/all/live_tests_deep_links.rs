@@ -25,7 +25,7 @@ use tg_app::boxes::BoxKind;
 use tg_app::boxes::confirm::ConfirmTag;
 use tg_app::live::LiveSession;
 use tg_app::live::media::launch_external_file_with;
-use tg_app::media::backend::MediaItemId;
+use tg_app::media::backend::{MediaItemId, MediaRef};
 use tg_app::stand_in::settings::ShellSettings;
 use tg_app::stand_in::types::{MsgId, PeerId};
 use tg_app::window::controller::{WebViewHostRequest, WindowController};
@@ -706,6 +706,7 @@ fn live_media_forward_item_and_open_in_external_app_work() {
         s.insert_message(msg);
     });
 
+    let photo = MediaRef::new(peer_id.0, 77, MediaItemId(photo_id));
     // `forward_item_to` invokes `messages.forwardMessages` to the target peer.
     let fwd_updates = tl_enums::Updates::Updates(tl_types::Updates {
         updates: Vec::new(),
@@ -719,8 +720,13 @@ fn live_media_forward_item_and_open_in_external_app_work() {
         &fwd_updates,
     );
     ctrl.session_backend()
-        .forward_item_to(MediaItemId(photo_id), PeerId::from_user(self_uid as u64).0)
+        .forward_item_to(photo, PeerId::from_user(self_uid as u64).0)
         .expect("forward_item_to should succeed for forwardable media");
+    // The request goes out in the background.
+    crate::send_wait::wait_for("messages.forwardMessages", || {
+        let ctor = tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID;
+        (fake.invoked_count(ctor) > 0).then_some(())
+    });
     assert_eq!(
         fake.invoked_count(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID),
         1
@@ -739,7 +745,7 @@ fn live_media_forward_item_and_open_in_external_app_work() {
     // Verify `launch_external_file_with` invokes the shell launcher with the saved path.
     let file_path = tmp.path().join("photo_555001.jpg");
     ctrl.session_backend()
-        .save_to_disk(MediaItemId(photo_id), &file_path)
+        .save_to_disk(photo, &file_path)
         .expect("save_to_disk");
     let launched = Arc::new(Mutex::new(None));
     let launched_clone = Arc::clone(&launched);

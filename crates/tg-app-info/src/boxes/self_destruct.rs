@@ -7,9 +7,7 @@
 //! - `Telegram/SourceFiles/chat_helpers/ttl_media_layer_widget.cpp`
 //! - `Telegram/SourceFiles/history/view/media/history_view_ephemeral_plate.cpp`
 
-use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
-};
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Ui, Vec2};
 use tg_ui::layers::{BoxButton, BoxModal};
 use tg_ui::stand_in::Colors;
 
@@ -32,7 +30,7 @@ impl<T: Colors + ?Sized> SelfDestructColorsExt for T {
 }
 
 use crate::boxes::compose_ai::{paint_accent_button, show_modal_card};
-use tg_app_core::stand_in::types::{MsgId, PeerId};
+use tg_app_core::stand_in::types::MsgId;
 
 // ---------------------------------------------------------------------------
 // Constants (matching `self_destruction_box.cpp` & `data_media_types.cpp`)
@@ -287,10 +285,10 @@ impl SelfDestructionBoxState {
 }
 
 // ---------------------------------------------------------------------------
-// 2. View-Once / TTL Media Layer Viewer (`ttl_media_layer_widget.cpp`)
+// 2. View-Once / TTL media plate in the chat
 // ---------------------------------------------------------------------------
 
-/// Media kind displayed inside [`ViewOnceMediaModalState`].
+/// Kind of a view-once or timed message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewOnceMediaKind {
     /// Self-destructing photo.
@@ -304,6 +302,13 @@ pub enum ViewOnceMediaKind {
 }
 
 impl ViewOnceMediaKind {
+    /// Photos and videos open in the media viewer, voice and round video messages in a layer
+    /// of the chat (`TTLMediaLayerWidget`).
+    #[must_use]
+    pub const fn opens_in_viewer(self) -> bool {
+        matches!(self, Self::Photo | Self::Video)
+    }
+
     /// Friendly display label for the view-once plate & viewer header.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
@@ -313,243 +318,6 @@ impl ViewOnceMediaKind {
             Self::Voice => "Voice Message",
             Self::RoundVideo => "Video Message",
         }
-    }
-}
-
-/// Outcome emitted when closing or expiring a [`ViewOnceMediaModalState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewOnceModalAction {
-    /// Media finished viewing and should be marked expired/burned (`messages.readMessageContents`).
-    Consumed {
-        /// Chat peer ID.
-        peer_id: PeerId,
-        /// Message ID.
-        msg_id: MsgId,
-    },
-}
-
-/// Fullscreen-style overlay modal for viewing a self-destructing / view-once media item
-/// (`ChatHelpers::TtlMediaLayerWidget`).
-#[derive(Debug, Clone)]
-pub struct ViewOnceMediaModalState {
-    /// Source peer ID.
-    pub peer_id: PeerId,
-    /// Source message ID.
-    pub msg_id: MsgId,
-    /// Sender display name.
-    pub sender_name: String,
-    /// Media kind.
-    pub kind: ViewOnceMediaKind,
-    /// Wire `ttl_seconds` (`VIEW_ONCE_TTL_SECONDS` or `1..=60`).
-    pub ttl_seconds: i32,
-    /// Optional caption or media summary.
-    pub caption: String,
-    /// Accent gradient RGB pair for placeholder artwork.
-    pub preview_rgb: ([u8; 3], [u8; 3]),
-    /// Timestamp (`ui.ctx().input(|i| i.time)`) when the viewer opened.
-    pub opened_at_secs: f64,
-    /// Whether `messages.readMessageContents` has already been dispatched.
-    pub read_acknowledged: bool,
-}
-
-impl ViewOnceMediaModalState {
-    /// Opens a view-once / TTL media viewer overlay.
-    #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn open(
-        peer_id: PeerId,
-        msg_id: MsgId,
-        sender_name: impl Into<String>,
-        kind: ViewOnceMediaKind,
-        ttl_seconds: i32,
-        caption: impl Into<String>,
-        preview_rgb: ([u8; 3], [u8; 3]),
-        now_secs: f64,
-    ) -> Self {
-        Self {
-            peer_id,
-            msg_id,
-            sender_name: sender_name.into(),
-            kind,
-            ttl_seconds,
-            caption: caption.into(),
-            preview_rgb,
-            opened_at_secs: now_secs,
-            read_acknowledged: false,
-        }
-    }
-
-    /// Remaining seconds for timed self-destruct (`None` for single-view media that closes manually).
-    #[must_use]
-    pub fn remaining_secs(&self, now_secs: f64) -> Option<f64> {
-        if self.ttl_seconds == VIEW_ONCE_TTL_SECONDS || self.ttl_seconds <= 0 {
-            return None;
-        }
-        let elapsed = (now_secs - self.opened_at_secs).max(0.0);
-        Some((f64::from(self.ttl_seconds) - elapsed).max(0.0))
-    }
-
-    /// Renders the view-once media viewer modal; returns `Some(Consumed)` when closed or expired.
-    pub fn show(&mut self, ui: &mut Ui, now_secs: f64) -> Option<ViewOnceModalAction> {
-        if let Some(rem) = self.remaining_secs(now_secs) {
-            if rem <= 0.0 {
-                return Some(ViewOnceModalAction::Consumed {
-                    peer_id: self.peer_id,
-                    msg_id: self.msg_id,
-                });
-            }
-            ui.ctx().request_repaint();
-        }
-
-        let mut close_now = false;
-        let screen = ui.ctx().viewport_rect();
-        egui::Area::new(egui::Id::unique(("tg_view_once_backdrop", self.msg_id.0)))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ui.ctx(), |ui| {
-                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    r,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(8, 10, 14, 232),
-                );
-                if resp.clicked() {
-                    close_now = true;
-                }
-            });
-
-        egui::Area::new(egui::Id::unique(("tg_view_once_card", self.msg_id.0)))
-            .order(egui::Order::Tooltip)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(0x16, 0x1B, 0x22))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x30, 0x3A, 0x48)))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(egui::Margin::same(18))
-                    .show(ui, |ui| {
-                        ui.set_width(380.0);
-                        ui.horizontal(|ui| {
-                            let is_view_once = self.ttl_seconds == VIEW_ONCE_TTL_SECONDS;
-                            let badge = if is_view_once {
-                                "1 · View Once".to_owned()
-                            } else {
-                                let rem = self
-                                    .remaining_secs(now_secs)
-                                    .unwrap_or(0.0)
-                                    .ceil() as i32;
-                                format!("{rem}s remaining")
-                            };
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} — {}",
-                                    self.kind.display_name(),
-                                    self.sender_name
-                                ))
-                                .strong()
-                                .size(14.0)
-                                .color(Color32::WHITE),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let badge_col = Color32::from_rgb(0x6A, 0xC1, 0xFF);
-                                    ui.label(
-                                        egui::RichText::new(badge)
-                                            .strong()
-                                            .size(12.0)
-                                            .color(badge_col),
-                                    );
-                                    if !is_view_once {
-                                        let (r, _) =
-                                            ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                                        tg_app_core::ui_icons::paint_style_tinted(
-                                            ui.painter(),
-                                            r,
-                                            tg_ui::tg_style::st::menu_icon_ttl,
-                                            badge_col,
-                                        );
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(10.0);
-
-                        let (preview_rect, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 240.0),
-                            Sense::hover(),
-                        );
-                        let (c0, c1) = self.preview_rgb;
-                        let bg = Color32::from_rgb(c0[0], c0[1], c0[2]);
-                        let accent = Color32::from_rgb(c1[0], c1[1], c1[2]);
-                        if self.kind == ViewOnceMediaKind::RoundVideo {
-                            ui.painter().circle_filled(preview_rect.center(), 100.0, bg);
-                            ui.painter().circle_stroke(
-                                preview_rect.center(),
-                                100.0,
-                                Stroke::new(3.0, accent),
-                            );
-                        } else {
-                            ui.painter()
-                                .rect_filled(preview_rect, CornerRadius::same(10), bg);
-                            ui.painter().rect_stroke(
-                                preview_rect,
-                                CornerRadius::same(10),
-                                Stroke::new(1.5, accent),
-                                StrokeKind::Inside,
-                            );
-                        }
-                        ui.painter().text(
-                            preview_rect.center(),
-                            Align2::CENTER_CENTER,
-                            match self.kind {
-                                ViewOnceMediaKind::Photo => "Protected View-Once Photo",
-                                ViewOnceMediaKind::Video => "Protected View-Once Video",
-                                ViewOnceMediaKind::Voice => "Playing View-Once Voice Note",
-                                ViewOnceMediaKind::RoundVideo => "Playing View-Once Video Note",
-                            },
-                            FontId::proportional(14.0),
-                            Color32::WHITE,
-                        );
-
-                        if !self.caption.trim().is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(&self.caption)
-                                    .size(13.0)
-                                    .color(Color32::from_rgb(0xDC, 0xE3, 0xEC)),
-                            );
-                        }
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Screenshots and forwarding are disabled. This media disappears once closed.",
-                            )
-                            .size(11.0)
-                            .color(Color32::from_rgb(0x96, 0xA4, 0xB5)),
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Close & Delete").clicked() {
-                                        close_now = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
-            });
-
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
-            close_now = true;
-        }
-        close_now.then_some(ViewOnceModalAction::Consumed {
-            peer_id: self.peer_id,
-            msg_id: self.msg_id,
-        })
     }
 }
 

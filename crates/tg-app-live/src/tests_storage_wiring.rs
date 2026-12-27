@@ -119,7 +119,10 @@ impl RpcClient for FakeRpcClient {
             tokio::time::sleep(delay).await;
         }
 
-        if let Some(handler) = self.dynamic.lock().expect("lock dynamic").clone()
+        // The guard must not live while the handler runs: a handler that holds a request
+        // would hold every other request with it.
+        let handler = self.dynamic.lock().expect("lock dynamic").clone();
+        if let Some(handler) = handler
             && let Some(res) = handler(ctor, &bytes)
         {
             let raw = res?;
@@ -129,11 +132,11 @@ impl RpcClient for FakeRpcClient {
 
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
-            if let Some(pos) = q.iter().position(|(c, _)| *c == ctor) {
-                q.remove(pos).map(|(_, r)| r)
-            } else {
-                q.pop_front().map(|(_, r)| r)
-            }
+            // Never another request's answer: the runtime sends requests of its own at any time.
+            q.iter()
+                .position(|(c, _)| *c == ctor)
+                .and_then(|pos| q.remove(pos))
+                .map(|(_, r)| r)
         };
         let raw = match next {
             Some(Ok(b)) => b,

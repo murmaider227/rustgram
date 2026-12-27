@@ -2362,6 +2362,21 @@ pub struct AttachFilesSubmission {
     pub video_covers: HashMap<String, Vec<u8>>,
 }
 
+impl AttachFilesSubmission {
+    /// Whether every file goes as a photo or a video: nothing else can have a self-destruct timer.
+    #[must_use]
+    pub fn can_have_timer(&self) -> bool {
+        self.groups
+            .iter()
+            .flat_map(|group| &group.files)
+            .all(|file| match file.file_type {
+                tg_chat::media_prepare::PreparedFileType::Photo => self.way.send_images_as_photos(),
+                tg_chat::media_prepare::PreparedFileType::Video => true,
+                _ => file.mime.starts_with("video/"),
+            })
+    }
+}
+
 /// Action emitted by [`AttachFilesBoxState::show`].
 #[derive(Debug, Clone)]
 pub enum AttachFilesAction {

@@ -1,7 +1,7 @@
 //! WebSocket frame decoders of the web-proxy bridge over buffers of many small frames
 //! (TGB-3073): the result and the drained prefix must match frame-by-frame decoding.
 //! The timing report is ignored by default; run it with
-//! `cargo test -p tg-mtproto --test wave7_web_proxy_frames -- --ignored --nocapture`.
+//! `cargo test -p tg-mtproto --test all wave7_web_proxy_frames -- --ignored --nocapture`.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};

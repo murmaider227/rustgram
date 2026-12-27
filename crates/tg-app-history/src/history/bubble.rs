@@ -1000,7 +1000,7 @@ fn paint_message_element_internal(
             HistoryMedia::Photo(_) => {
                 Some(tg_app_info::boxes::self_destruct::ViewOnceMediaKind::Photo)
             }
-            HistoryMedia::Video(v) if !v.is_gif => {
+            HistoryMedia::Video(_) => {
                 Some(tg_app_info::boxes::self_destruct::ViewOnceMediaKind::Video)
             }
             HistoryMedia::Voice(_) => {
@@ -1026,7 +1026,6 @@ fn paint_message_element_internal(
                 Some(crate::history::media::MediaInteraction::OpenViewOnceMedia {
                     msg_id: msg.id,
                     kind,
-                    ttl_seconds,
                 })
             } else {
                 None

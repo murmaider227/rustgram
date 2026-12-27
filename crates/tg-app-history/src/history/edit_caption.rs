@@ -42,6 +42,9 @@ pub struct EditCaptionBoxState {
     pub is_premium: bool,
     /// Validation or submission error banner.
     pub error: Option<String>,
+    /// The server was asked to save it (`EditCaptionBox::_saveRequestId`): nothing can be changed
+    /// until it answers.
+    pub saving: bool,
 }
 
 impl EditCaptionBoxState {
@@ -81,6 +84,7 @@ impl EditCaptionBoxState {
             replacement_media: None,
             is_premium,
             error: None,
+            saving: false,
         }
     }
 
@@ -168,107 +172,110 @@ impl EditCaptionBoxState {
                         ui.add_space(8.0);
 
                         // Media summary & Replace button
-                        egui::Frame::NONE
-                            .fill(colors.bar_bg_over)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let active_label = match &self.replacement_media {
-                                        Some(rep) => format!(
-                                            "Replacement: {} ({} bytes)",
-                                            rep.file_name,
-                                            rep.bytes.len()
-                                        ),
-                                        None => self.media_summary.clone(),
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(active_label)
-                                            .size(12.5)
-                                            .color(colors.bold_fg),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if self.replacement_media.is_some()
-                                                && ui.small_button("Revert").clicked()
-                                            {
-                                                self.replacement_media = None;
-                                            }
-                                            if ui.small_button("Replace...").clicked()
-                                                && let Some(path) = rfd::FileDialog::new()
-                                                    .set_title("Replace media")
-                                                    .pick_file()
-                                            {
-                                                match std::fs::read(&path) {
-                                                    Ok(bytes) => {
-                                                        let name = path
-                                                            .file_name()
-                                                            .and_then(|n| n.to_str())
-                                                            .unwrap_or("replacement.bin")
-                                                            .to_owned();
-                                                        self.set_replacement_media(
-                                                            ReplacementMediaFile::from_bytes(
-                                                                name, bytes,
-                                                            ),
-                                                        );
-                                                    }
-                                                    Err(err) => {
-                                                        self.error = Some(format!(
-                                                            "Failed to read file: {err}"
-                                                        ));
+                        let saving = self.saving;
+                        ui.add_enabled_ui(!saving, |ui| {
+                            egui::Frame::NONE
+                                .fill(colors.bar_bg_over)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let active_label = match &self.replacement_media {
+                                            Some(rep) => format!(
+                                                "Replacement: {} ({} bytes)",
+                                                rep.file_name,
+                                                rep.bytes.len()
+                                            ),
+                                            None => self.media_summary.clone(),
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(active_label)
+                                                .size(12.5)
+                                                .color(colors.bold_fg),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if self.replacement_media.is_some()
+                                                    && ui.small_button("Revert").clicked()
+                                                {
+                                                    self.replacement_media = None;
+                                                }
+                                                if ui.small_button("Replace...").clicked()
+                                                    && let Some(path) = rfd::FileDialog::new()
+                                                        .set_title("Replace media")
+                                                        .pick_file()
+                                                {
+                                                    match std::fs::read(&path) {
+                                                        Ok(bytes) => {
+                                                            let name = path
+                                                                .file_name()
+                                                                .and_then(|n| n.to_str())
+                                                                .unwrap_or("replacement.bin")
+                                                                .to_owned();
+                                                            self.set_replacement_media(
+                                                                ReplacementMediaFile::from_bytes(
+                                                                    name, bytes,
+                                                                ),
+                                                            );
+                                                        }
+                                                        Err(err) => {
+                                                            self.error = Some(format!(
+                                                                "Failed to read file: {err}"
+                                                            ));
+                                                        }
                                                     }
                                                 }
-                                            }
-                                        },
-                                    );
+                                            },
+                                        );
+                                    });
                                 });
+
+                            ui.add_space(8.0);
+
+                            // Caption options
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.invert_media, "Move caption above media");
+                                if self.supports_spoiler {
+                                    ui.add_space(8.0);
+                                    ui.checkbox(&mut self.spoiler, "Hide with spoiler");
+                                }
                             });
 
-                        ui.add_space(8.0);
+                            ui.add_space(8.0);
 
-                        // Caption options
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.invert_media, "Move caption above media");
-                            if self.supports_spoiler {
-                                ui.add_space(8.0);
-                                ui.checkbox(&mut self.spoiler, "Hide with spoiler");
-                            }
-                        });
-
-                        ui.add_space(8.0);
-
-                        let limit = self.caption_limit();
-                        let used = self.caption.trim().chars().count();
-                        let rem = limit as isize - used as isize;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Caption")
-                                    .strong()
-                                    .size(12.5)
-                                    .color(colors.active_text_fg),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("{used}/{limit}"))
-                                            .font(FontId::proportional(11.0))
-                                            .color(if rem < 0 {
-                                                colors.attention_fg
-                                            } else {
-                                                colors.sub_text_fg
-                                            }),
-                                    );
-                                },
+                            let limit = self.caption_limit();
+                            let used = self.caption.trim().chars().count();
+                            let rem = limit as isize - used as isize;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Caption")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(colors.active_text_fg),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("{used}/{limit}"))
+                                                .font(FontId::proportional(11.0))
+                                                .color(if rem < 0 {
+                                                    colors.attention_fg
+                                                } else {
+                                                    colors.sub_text_fg
+                                                }),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add(
+                                TextEdit::multiline(&mut self.caption)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(4)
+                                    .hint_text("Add a caption..."),
                             );
                         });
-                        ui.add(
-                            TextEdit::multiline(&mut self.caption)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(4)
-                                .hint_text("Add a caption..."),
-                        );
 
                         if let Some(ref err) = self.error {
                             ui.add_space(6.0);
@@ -284,8 +291,12 @@ impl EditCaptionBoxState {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    if self.saving {
+                                        ui.spinner();
+                                    }
                                     if ui
-                                        .add(
+                                        .add_enabled(
+                                            !self.saving,
                                             egui::Button::new(
                                                 egui::RichText::new("Save")
                                                     .color(Color32::WHITE)

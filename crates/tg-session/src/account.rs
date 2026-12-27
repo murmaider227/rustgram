@@ -1024,7 +1024,7 @@ impl AccountManager {
 
     fn apply_proxy_to_live_accounts(&self) {
         let effective = resolve_effective_proxy(&self.core_settings.proxy);
-        tg_transport::http_proxy::set_current(&effective);
+        crate::proxy::use_proxy_for_web_requests(&self.core_settings.proxy, &effective);
         let try_ipv6 = self.core_settings.proxy.try_ipv6();
         for live in self.live_accounts.values() {
             live.client.set_try_ipv6(try_ipv6);
@@ -2103,7 +2103,7 @@ impl AccountManager {
         );
         client_cfg.use_pfs = self.options.use_pfs;
         client_cfg.proxy = resolve_effective_proxy(&self.core_settings.proxy);
-        tg_transport::http_proxy::set_current(&client_cfg.proxy);
+        crate::proxy::use_proxy_for_web_requests(&self.core_settings.proxy, &client_cfg.proxy);
         client_cfg.use_ipv6 = self.core_settings.proxy.try_ipv6();
 
         let (client, _updates_rx) = match &self.options.transport_factory {

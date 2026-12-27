@@ -642,8 +642,12 @@ fn wp36_live_window_self_forwards_tagger() {
 
     // Submit forward into Saved Messages via Send button or Enter.
     harness.key_press_modifiers(Modifiers::NONE, Key::Enter);
-    harness.step();
-    harness.step();
+    // The tagger comes with the server's answer.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while harness.query_by_label("🔥").is_none() && std::time::Instant::now() < deadline {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(
         fake.invoked_count(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID),
         1,

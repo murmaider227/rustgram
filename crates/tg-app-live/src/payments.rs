@@ -98,8 +98,10 @@ impl ReqwestPaymentHttpClient {
     /// Creates a new blocking `reqwest`-backed payment HTTP client with bounded timeout.
     pub fn new(timeout: Duration) -> Result<Self, String> {
         let mut builder = reqwest::blocking::Client::builder().timeout(timeout);
-        if let Some(url) = tg_transport::http_proxy::current() {
-            let proxy = reqwest::Proxy::all(url).map_err(|e| format!("bad proxy address: {e}"))?;
+        let proxy = tg_transport::http_proxy::current();
+        for proxy in tg_wallet::reqwest_proxies(proxy.as_ref())
+            .map_err(|e| format!("bad proxy address: {e}"))?
+        {
             builder = builder.proxy(proxy);
         }
         let client = builder
@@ -1277,15 +1279,8 @@ impl PaymentsBackend for LiveSession {
         let target_peer = with_payments_state(self, |st| st.boosts_channel_peer)
             .map(|p| read_session(self, |s| input_peer_for(s, to_data_peer(p))))
             .filter(|ip| !matches!(ip, tl_enums::InputPeer::Empty))
-            .unwrap_or_else(|| {
-                read_session(self, |s| {
-                    known_peer_ids(s)
-                        .into_iter()
-                        .find(|&pid| s.peer(pid).is_some_and(|p| p.as_channel().is_some()))
-                        .map(|pid| input_peer_for(s, pid))
-                        .unwrap_or(tl_enums::InputPeer::Self_)
-                })
-            });
+            // Every channel has a post with this id: the Stars go to no guessed one.
+            .ok_or_else(|| "The channel of the post is not known.".to_owned())?;
         let random_id = with_payments_state(self, PaymentsLiveState::next_random_id);
         let privacy = if anonymous {
             Some(tl_enums::PaidReactionPrivacy::Anonymous)

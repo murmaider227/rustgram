@@ -52,7 +52,7 @@ fn user_error_shots() {
         return;
     };
     std::fs::create_dir_all(&dir).expect("shots dir");
-    // `InvocationError::Rpc` display, as `tg-api/tests/rpc_error_text.rs` pins it.
+    // `InvocationError::Rpc` display, as `tg-api/tests/all/rpc_error_text.rs` pins it.
     let raw = "RPC error 400: USERS_TOO_MUCH";
 
     let mut before = controller();

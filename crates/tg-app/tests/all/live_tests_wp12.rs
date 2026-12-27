@@ -505,7 +505,23 @@ fn wp12_reqwest_payment_http_client_talks_to_local_fake_server_and_is_default_on
     let captured_srv = Arc::clone(&captured);
 
     let srv = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept client");
+        // A request that goes elsewhere (through a proxy of the machine) must not hang the tests.
+        listener.set_nonblocking(true).expect("nonblocking");
+        let give_up = std::time::Instant::now() + Duration::from_secs(30);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < give_up,
+                        "nobody asked the fake server"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("accept client: {err}"),
+            }
+        };
+        stream.set_nonblocking(false).expect("blocking");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("set timeout");

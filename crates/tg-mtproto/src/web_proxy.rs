@@ -1629,15 +1629,32 @@ Sec-WebSocket-Key: {ws_key}\r\n\r\n"
     .map_err(|_| WebProxyError::Timeout)?
 }
 
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Probes a WebProxy HTTP/HTTPS bridge endpoint URL, returning the measured RTT if the server
 /// responds with a valid HTTP status (`2xx`, `3xx`, or `101`).
 pub async fn probe_web_proxy_http_url(
     url: &str,
     timeout: Duration,
 ) -> Result<Duration, WebProxyError> {
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    // A bridge on this machine: a proxy of the system would look for it on itself.
+    if is_loopback_url(url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
         .build()
         .map_err(|e| WebProxyError::Io(format!("HTTP client init: {e}")))?;
     let started = Instant::now();

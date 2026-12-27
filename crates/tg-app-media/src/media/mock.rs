@@ -20,7 +20,7 @@ use tg_text::{EntityInText, EntityType, TextWithEntities, utf8_to_utf16_offset};
 use tg_video::{LocalFileLoader, MemoryRangeLoader, RangeLoader};
 
 use crate::media::backend::{
-    AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId, MediaItemKind,
+    AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId, MediaItemKind, MediaRef,
 };
 
 /// Default chat peer ID used by [`MockMediaBackend`] sample items.
@@ -455,7 +455,7 @@ impl MockMediaBackend {
 }
 
 impl MediaBackend for MockMediaBackend {
-    fn get_item(&self, id: MediaItemId) -> Option<MediaItem> {
+    fn get_item(&self, MediaRef { id, .. }: MediaRef) -> Option<MediaItem> {
         self.state
             .lock()
             .ok()?
@@ -512,7 +512,11 @@ impl MediaBackend for MockMediaBackend {
         }
     }
 
-    fn save_to_disk(&self, id: MediaItemId, destination: &Path) -> anyhow::Result<PathBuf> {
+    fn save_to_disk(
+        &self,
+        MediaRef { id, .. }: MediaRef,
+        destination: &Path,
+    ) -> anyhow::Result<PathBuf> {
         let bytes = self.load_bytes(id)?;
         let out = tg_platform::file_safety::write_unique_file_at_destination(destination, &bytes)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
@@ -522,21 +526,21 @@ impl MediaBackend for MockMediaBackend {
         Ok(out)
     }
 
-    fn copy_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn copy_item(&self, MediaRef { id, .. }: MediaRef) -> anyhow::Result<()> {
         if let Ok(mut guard) = self.state.lock() {
             guard.actions.push(MockActionLog::Copied(id));
         }
         Ok(())
     }
 
-    fn forward_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn forward_item(&self, MediaRef { id, .. }: MediaRef) -> anyhow::Result<()> {
         if let Ok(mut guard) = self.state.lock() {
             guard.actions.push(MockActionLog::Forwarded(id));
         }
         Ok(())
     }
 
-    fn delete_item(&self, id: MediaItemId) -> anyhow::Result<()> {
+    fn delete_item(&self, MediaRef { id, .. }: MediaRef) -> anyhow::Result<()> {
         if let Ok(mut guard) = self.state.lock() {
             guard.items.retain(|i| i.id != id);
             guard.data.remove(&id);
@@ -553,9 +557,10 @@ impl MediaBackend for MockMediaBackend {
         }
     }
 
-    fn open_in_external_app(&self, id: MediaItemId) -> anyhow::Result<PathBuf> {
+    fn open_in_external_app(&self, item: MediaRef) -> anyhow::Result<PathBuf> {
+        let id = item.id;
         let path = self
-            .get_item(id)
+            .get_item(item)
             .and_then(|item| item.local_path)
             .unwrap_or_else(|| PathBuf::from(format!("mock_media_{}.bin", id.0)));
         if let Ok(mut guard) = self.state.lock() {

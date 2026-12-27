@@ -120,7 +120,10 @@ impl RpcClient for FakeRpcClient {
             .expect("lock recorded")
             .push((ctor, bytes.clone()));
 
-        if let Some(handler) = self.dynamic.lock().expect("lock dynamic").clone()
+        // The guard must not live while the handler runs: a handler that holds a request
+        // would hold every other request with it.
+        let handler = self.dynamic.lock().expect("lock dynamic").clone();
+        if let Some(handler) = handler
             && let Some(res) = handler(ctor, &bytes)
         {
             let raw = res?;
@@ -415,6 +418,13 @@ fn start_live_harness() -> (FakeRpcClient, LiveSession) {
             unread_count: 0,
         }),
     );
+    fake.enqueue_ok(
+        tl_fns::updates::GetDifference::CONSTRUCTOR_ID,
+        &tl_enums::updates::Difference::Empty(tl_types::updates::DifferenceEmpty {
+            date: 1_750_000_001,
+            seq: 1,
+        }),
+    );
 
     let rt = SessionRuntime::start(
         DataUserId(self_uid as u64),
@@ -425,6 +435,14 @@ fn start_live_harness() -> (FakeRpcClient, LiveSession) {
         },
     )
     .expect("start SessionRuntime");
+    // The requests of the startup are sent and answered: none is left to land among those a test
+    // counts.
+    rt.tokio_handle()
+        .block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), rt.wait_ready()).await
+        })
+        .expect("wait_ready timeout")
+        .expect("startup ready");
 
     let live = LiveSession::new(Arc::new(rt), 1);
     live.set_chat_helpers_now_ms(Some(1_750_000_000_000));
@@ -2315,12 +2333,20 @@ fn panel_getters_never_wait_for_the_server() {
 #[test]
 fn invalidation_during_a_panel_refresh_is_not_lost() {
     let (fake, live) = start_live_harness();
-    let gate = RpcGate::default();
-    hold_requests(
-        &fake,
-        &gate,
-        vec![tl_fns::messages::GetSavedGifs::CONSTRUCTOR_ID],
-    );
+    // One gate for each of the two requests.
+    let gates = [RpcGate::default(), RpcGate::default()];
+    {
+        let (gates, asked) = (gates.clone(), std::sync::atomic::AtomicUsize::new(0));
+        fake.set_dynamic_handler(Arc::new(move |ctor, _| {
+            if ctor == tl_fns::messages::GetSavedGifs::CONSTRUCTOR_ID
+                && let Some(gate) =
+                    gates.get(asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+            {
+                gate.wait();
+            }
+            None
+        }));
+    }
     fake.enqueue_ok(
         tl_fns::messages::GetSavedGifs::CONSTRUCTOR_ID,
         &tl_enums::messages::SavedGifs::SavedGifs(tl_types::messages::SavedGifs {
@@ -2330,12 +2356,15 @@ fn invalidation_during_a_panel_refresh_is_not_lost() {
     );
     assert!(live.saved_gifs().is_empty());
     // An account change (`invalidate_all`) lands while the request is on the wire.
+    let requests = || {
+        fake.recorded_requests_of(tl_fns::messages::GetSavedGifs::CONSTRUCTOR_ID)
+            .len()
+    };
+    assert!(super::tests_reply_targets::wait_until(|| requests() == 1));
     live.chat_helpers.state.invalidate_all();
-    gate.open();
-    assert!(live.wait_panel_background_idle(std::time::Duration::from_secs(10)));
-    assert_eq!(live.saved_gifs().len(), 1, "the finished refresh is shown");
 
-    // The invalidation still forces the next refresh.
+    // The invalidation still forces the next refresh, and the read that shows the first one
+    // starts it: its answer is queued before that, and held until the first one was shown.
     fake.enqueue_ok(
         tl_fns::messages::GetSavedGifs::CONSTRUCTOR_ID,
         &tl_enums::messages::SavedGifs::SavedGifs(tl_types::messages::SavedGifs {
@@ -2346,13 +2375,13 @@ fn invalidation_during_a_panel_refresh_is_not_lost() {
             ],
         }),
     );
-    let _ = live.saved_gifs();
+    gates[0].open();
     assert!(live.wait_panel_background_idle(std::time::Duration::from_secs(10)));
-    assert_eq!(
-        fake.recorded_requests_of(tl_fns::messages::GetSavedGifs::CONSTRUCTOR_ID)
-            .len(),
-        2
-    );
+    assert_eq!(live.saved_gifs().len(), 1, "the finished refresh is shown");
+
+    gates[1].open();
+    assert!(live.wait_panel_background_idle(std::time::Duration::from_secs(10)));
+    assert_eq!(requests(), 2);
     let ids: Vec<_> = live.saved_gifs().iter().map(|g| g.id).collect();
     assert_eq!(
         ids,

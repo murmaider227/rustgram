@@ -123,14 +123,11 @@ impl RpcClient for FakeRpcClient {
 
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
-            if let Some(pos) = q.iter().position(|(c, _)| *c == ctor) {
-                q.remove(pos).map(|(_, r)| r)
-            } else if crate::common::is_background_list_request(ctor) {
-                // Never the answer a test queued for another request (TGB-2941).
-                None
-            } else {
-                q.pop_front().map(|(_, r)| r)
-            }
+            // Never the answer a test queued for another request (TGB-2941).
+            q.iter()
+                .position(|(c, _)| *c == ctor)
+                .and_then(|pos| q.remove(pos))
+                .map(|(_, r)| r)
         };
         let raw = next.unwrap_or(Err(InvocationError::Dropped))?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
@@ -749,8 +746,8 @@ fn slow_mode_reads_channel_full_blocks_sends_and_allows_scheduled() {
     rpc.enqueue_ok(
         tl_fns::messages::SendMessage::CONSTRUCTOR_ID,
         &tl_enums::Updates::Updates(tl_types::Updates {
-            updates: vec![tl_enums::Update::NewChannelMessage(
-                tl_types::UpdateNewChannelMessage {
+            updates: vec![tl_enums::Update::NewScheduledMessage(
+                tl_types::UpdateNewScheduledMessage {
                     message: tl_enums::Message::Message(tl_types::Message {
                         out: true,
                         mentioned: false,
@@ -804,8 +801,6 @@ fn slow_mode_reads_channel_full_blocks_sends_and_allows_scheduled() {
                         summary_from_language: None,
                         rich_message: None,
                     }),
-                    pts: 12,
-                    pts_count: 1,
                 },
             )],
             users: Vec::new(),
@@ -815,6 +810,16 @@ fn slow_mode_reads_channel_full_blocks_sends_and_allows_scheduled() {
         }),
     );
 
+    rpc.enqueue_ok(
+        tl_fns::messages::GetScheduledHistory::CONSTRUCTOR_ID,
+        &tl_enums::messages::Messages::Messages(tl_types::messages::Messages {
+            messages: Vec::new(),
+            topics: Vec::new(),
+            chats: Vec::new(),
+            users: Vec::new(),
+        }),
+    );
+    assert!(live.scheduled_messages(chan_peer, None).is_empty());
     let sched = live
         .send_message_extended(
             chan_peer,
@@ -825,7 +830,26 @@ fn slow_mode_reads_channel_full_blocks_sends_and_allows_scheduled() {
             },
         )
         .expect("scheduled send allowed during slowmode");
-    assert_eq!(sched.id, MsgId(501));
+    // It shows at once and goes out in the background; the answer brings its id.
+    assert!(sched.id.is_local() && sched.is_sending);
+    let started = std::time::Instant::now();
+    let sent = loop {
+        let mut waiting = live.scheduled_messages(chan_peer, None);
+        if waiting.len() == 1 && !waiting[0].is_sending {
+            break waiting.remove(0);
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{waiting:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(sent.id, MsgId(501));
+    assert_eq!(sent.text.text, "Scheduled during slowmode");
+    let (_, bytes) = rpc
+        .recorded()
+        .into_iter()
+        .rfind(|(c, _)| *c == tl_fns::messages::SendMessage::CONSTRUCTOR_ID)
+        .expect("messages.sendMessage");
+    let request = tl_fns::messages::SendMessage::from_bytes(&bytes).expect("decode");
+    assert_eq!(request.schedule_date, Some(now + 3600));
     assert_eq!(
         parse_slowmode_wait_error("RPC 420 SLOWMODE_WAIT_47"),
         Some(47)

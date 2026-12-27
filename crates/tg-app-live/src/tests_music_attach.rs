@@ -17,6 +17,7 @@ use tg_tl::{
 };
 use tokio::sync::broadcast;
 
+use super::tests_background_sends::wait_submit;
 use crate::LiveSession;
 use tg_app_core::history::backend::HistoryBackend;
 use tg_app_core::info::backend::SavedMusicTrack;
@@ -240,6 +241,7 @@ fn send_saved_music_single_track_invokes_send_media_with_input_media_document() 
         .expect("single saved music track send succeeds");
     assert_eq!(sent.len(), 1);
     assert!(sent[0].media.is_some());
+    assert_eq!(wait_submit(&mut live).error, None);
 
     let calls = fake.recorded_calls();
     assert_eq!(calls.len(), 1);

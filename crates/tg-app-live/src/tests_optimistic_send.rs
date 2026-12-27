@@ -303,10 +303,12 @@ fn pages_read_with_range_queries_match_the_loaded_history() {
 fn opening_a_chat_reports_it_open_so_it_is_never_unloaded() {
     let (_rpc, live) = chat(1..=300);
     live.set_history_open(peer(), true);
-    // The report goes through the runtime without waiting; give it a moment to land.
-    std::thread::sleep(Duration::from_millis(300));
-    let session = Arc::clone(live.runtime().session());
     let data_peer = DataPeerId(peer().0);
+    // The report goes through the runtime without waiting.
+    assert!(wait_until(|| {
+        live.read_session(|s| s.is_history_open(data_peer))
+    }));
+    let session = Arc::clone(live.runtime().session());
     let unloaded = live
         .runtime()
         .tokio_handle()
@@ -373,6 +375,9 @@ fn a_delete_while_a_send_is_in_flight_goes_out_after_it_and_is_not_dropped() {
         .expect("send");
     live.delete_messages(peer(), &[MsgId(11)], true)
         .expect("a delete queued behind a send in flight is sent, not dropped");
+    assert!(super::tests_reply_targets::wait_until(|| {
+        !rpc.calls::<tl_fns::messages::DeleteMessages>().is_empty()
+    }));
     let sent = order
         .lock()
         .map(|o| {
@@ -480,4 +485,29 @@ fn text_refused_in_a_chat_that_is_not_open_becomes_its_draft_again() {
     assert_eq!(draft.text.text, "refused");
     let slice = live.load_slice_around(peer(), MsgId::SHOW_AT_END, 50, 0);
     assert!(slice.messages.iter().all(|m| m.id != pending.id));
+}
+
+#[test]
+fn a_refused_send_names_the_error_of_the_server() {
+    use crate::optimistic_send::send_error_text;
+    let text = |name: &str| {
+        let error = tg_api::InvocationError::Rpc(tg_api::RpcError::new(400, name));
+        send_error_text(&tg_session::SessionError::SendMessage(
+            tg_api::map_send_message_error(&error),
+        ))
+    };
+    for name in [
+        "TOPIC_CLOSED",
+        "PEER_FLOOD",
+        "CHAT_WRITE_FORBIDDEN",
+        "SLOWMODE_WAIT_30",
+        "ALLOW_PAYMENT_REQUIRED_250",
+    ] {
+        let found = tg_api::RpcError::find_in_text(&text(name)).expect("an RPC error");
+        assert_eq!(found.name, name);
+    }
+    let lost = tg_session::SessionError::SendMessage(tg_api::SendMessageErrorKind::Other(
+        "request dropped".to_owned(),
+    ));
+    assert!(tg_api::RpcError::find_in_text(&send_error_text(&lost)).is_none());
 }

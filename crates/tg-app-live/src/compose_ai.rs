@@ -28,12 +28,12 @@ use tg_data::Session;
 use tg_text::TextWithEntities;
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 
+use crate::background_sends::{MediaSend, MediaSource, section_place};
 use crate::bridge::LiveBridgeState;
-use crate::convert::{
-    from_data_msg, now_unix_i32, peer_display_title, to_data_peer, ui_text_to_tl_entities,
-};
+use crate::convert::{now_unix_i32, peer_display_title, to_data_peer, ui_text_to_tl_entities};
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
+use crate::upload::SendMediaOptions;
 use tg_app_core::core_types::dto::compose_ai::{
     AiComposeTone, AiComposeToneExample, AiComposeToneRef, ComposeAiBackend, ComposeAiDiff,
     ComposeAiDiffEntity, ComposeAiDiffKind, ComposeAiRequest, ComposeAiResult,
@@ -47,7 +47,10 @@ use tg_app_core::core_types::dto::sticker_creator::{
     STICKER_CREATOR_SOFTWARE, StickerCreatorBackend, StickerSetKind, normalize_sticker_emoji,
     validate_sticker_set_meta,
 };
-use tg_app_core::history::backend::{HistoryMessage, MessageExtra, PollAttachment, PollOption};
+use tg_app_core::history::backend::{
+    HistoryMedia, HistoryMessage, MessageExtra, PollAttachment, PollOption,
+};
+use tg_app_core::history::pending_sends::SubmitKind;
 use tg_app_core::history::sections_model::{
     AddPollOptionRequest, CreatePollRequest, POLL_MAX_OPTIONS_EXTENDED, POLL_OPTION_LIMIT,
     PollMessageExtras, PollOptionAttachment, ThreadKey, validate_create_poll,
@@ -71,8 +74,9 @@ struct Wp28LiveState {
     recent_custom_tone_ids: Vec<i64>,
     owned_sticker_sets: Vec<OwnedStickerSetSummary>,
     self_destruct: SelfDestructSnapshot,
-    viewed_ttl_messages: Vec<(PeerId, MsgId)>,
     poll_extras_cache: HashMap<(PeerId, MsgId), PollMessageExtras>,
+    /// Server ids of polls whose extras are not in the cache.
+    sent_polls: HashMap<(PeerId, MsgId), MsgId>,
     random_seq: u64,
 }
 
@@ -1081,17 +1085,7 @@ impl SelfDestructBackend for LiveSession {
     }
 
     fn mark_ttl_media_viewed(&mut self, peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
-        let tl_enums::messages::AffectedMessages::AffectedMessages(aff) = invoke_wp28(
-            self,
-            tl_fns::messages::ReadMessageContents { id: vec![msg_id.0] },
-        )?;
-        let _ = self.apply_affected_history(None, aff.pts, aff.pts_count);
-        with_wp28_state(self, |st| {
-            if !st.viewed_ttl_messages.contains(&(peer_id, msg_id)) {
-                st.viewed_ttl_messages.push((peer_id, msg_id));
-            }
-        });
-        self.bridge_state().notify_ui();
+        crate::ttl_media::opened(self, peer_id, msg_id);
         Ok(())
     }
 }
@@ -1155,9 +1149,87 @@ fn poll_attachment_to_input_media(
     }
 }
 
+fn quiz_explanation(request: &CreatePollRequest) -> Option<String> {
+    let text = request.explanation.as_deref()?.trim();
+    (request.is_quiz && !text.is_empty()).then(|| text.to_owned())
+}
+
+/// The poll as `messages.sendMedia` takes it; uploads its files when it has some.
+fn poll_input_media(
+    live: &LiveSession,
+    poll_id: i64,
+    request: &CreatePollRequest,
+    extras: &PollMessageExtras,
+) -> Result<tl_enums::InputMedia, String> {
+    let attachment = |att: Option<&PollOptionAttachment>| {
+        att.map(|att| poll_attachment_to_input_media(live, att))
+            .transpose()
+    };
+    let mut answers = Vec::with_capacity(request.options.len());
+    for (idx, text) in request.options.iter().enumerate() {
+        answers.push(tl_enums::PollAnswer::InputPollAnswer(
+            tl_types::InputPollAnswer {
+                text: tl_enums::TextWithEntities::TextWithEntities(tl_types::TextWithEntities {
+                    text: text.trim().to_owned(),
+                    entities: Vec::new(),
+                }),
+                media: attachment(extras.option_attachments.get(idx).and_then(Option::as_ref))?,
+            },
+        ));
+    }
+    let attached_media = attachment(extras.attached_media.as_ref())?;
+    let solution_media = attachment(extras.solution_media.as_ref())?;
+    let solution = quiz_explanation(request);
+    let poll = tl_enums::Poll::Poll(tl_types::Poll {
+        id: poll_id,
+        closed: false,
+        public_voters: !request.is_anonymous,
+        multiple_choice: request.multiple_choice && !request.is_quiz,
+        quiz: request.is_quiz,
+        open_answers: extras.open_answers && !request.is_quiz,
+        revoting_disabled: extras.revoting_disabled,
+        shuffle_answers: extras.shuffle_answers,
+        hide_results_until_close: extras.hide_results_until_close,
+        creator: true,
+        subscribers_only: false,
+        question: tl_enums::TextWithEntities::TextWithEntities(tl_types::TextWithEntities {
+            text: request.question.trim().to_owned(),
+            entities: Vec::new(),
+        }),
+        answers,
+        close_period: None,
+        close_date: None,
+        countries_iso2: None,
+        hash: 0,
+    });
+    Ok(tl_enums::InputMedia::Poll(tl_types::InputMediaPoll {
+        poll,
+        correct_answers: request
+            .correct_option
+            .filter(|_| request.is_quiz)
+            .map(|i| vec![i as i32]),
+        attached_media: attached_media.map(Box::new),
+        solution_entities: solution.as_ref().map(|_| Vec::new()),
+        solution,
+        solution_media: solution_media.map(Box::new),
+    }))
+}
+
+/// The poll shown as `local` is now the server's message `sent`.
+pub(crate) fn poll_sent(live: &LiveSession, peer_id: PeerId, local: MsgId, sent: MsgId) {
+    with_wp28_state(live, |st| {
+        if let Some(extras) = st.poll_extras_cache.remove(&(peer_id, local)) {
+            st.poll_extras_cache.insert((peer_id, sent), extras);
+        } else {
+            st.sent_polls.insert((peer_id, local), sent);
+        }
+    });
+}
+
 impl LiveSession {
     /// Creates and sends a Layer-233 poll with `open_answers`, `shuffle_answers`,
-    /// `revoting_disabled`, `hide_results_until_close`, and per-option media/link attachments.
+    /// `revoting_disabled`, `hide_results_until_close`, and per-option media/link attachments, in
+    /// the background; returns the pending message.
     pub fn send_poll_with_extras_live(
         &mut self,
         peer_id: PeerId,
@@ -1166,81 +1238,8 @@ impl LiveSession {
         extras: PollMessageExtras,
     ) -> Result<HistoryMessage, String> {
         validate_create_poll(&request, POLL_MAX_OPTIONS_EXTENDED).map_err(|e| e.message())?;
-        let Some(tl_peer) = resolve_input_peer(self, peer_id) else {
-            return Err("Peer not found in session.".to_owned());
-        };
-        let random_id = with_wp28_state(self, Wp28LiveState::next_random_id);
-
-        let mut answers = Vec::with_capacity(request.options.len());
-        let mut option_bytes = Vec::with_capacity(request.options.len());
-        for (idx, opt_text) in request.options.iter().enumerate() {
-            let opt_media = match extras.option_attachments.get(idx).and_then(|o| o.as_ref()) {
-                Some(att) => Some(poll_attachment_to_input_media(self, att)?),
-                None => None,
-            };
-            option_bytes.push(vec![idx as u8]);
-            answers.push(tl_enums::PollAnswer::InputPollAnswer(
-                tl_types::InputPollAnswer {
-                    text: tl_enums::TextWithEntities::TextWithEntities(
-                        tl_types::TextWithEntities {
-                            text: opt_text.trim().to_owned(),
-                            entities: Vec::new(),
-                        },
-                    ),
-                    media: opt_media,
-                },
-            ));
-        }
-
-        let attached_media = match extras.attached_media.as_ref() {
-            Some(att) => Some(poll_attachment_to_input_media(self, att)?),
-            None => None,
-        };
-        let solution_media = match extras.solution_media.as_ref() {
-            Some(att) => Some(poll_attachment_to_input_media(self, att)?),
-            None => None,
-        };
-
-        let correct_answers = if request.is_quiz {
-            request.correct_option.map(|i| vec![i as i32])
-        } else {
-            None
-        };
-        let solution = if request.is_quiz {
-            request
-                .explanation
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        } else {
-            None
-        };
-
-        let tl_poll = tl_enums::Poll::Poll(tl_types::Poll {
-            id: random_id,
-            closed: false,
-            public_voters: !request.is_anonymous,
-            multiple_choice: request.multiple_choice && !request.is_quiz,
-            quiz: request.is_quiz,
-            open_answers: extras.open_answers && !request.is_quiz,
-            revoting_disabled: extras.revoting_disabled,
-            shuffle_answers: extras.shuffle_answers,
-            hide_results_until_close: extras.hide_results_until_close,
-            creator: true,
-            subscribers_only: false,
-            question: tl_enums::TextWithEntities::TextWithEntities(tl_types::TextWithEntities {
-                text: request.question.trim().to_owned(),
-                entities: Vec::new(),
-            }),
-            answers,
-            close_period: None,
-            close_date: None,
-            countries_iso2: None,
-            hash: 0,
-        });
-
-        let reply_to = match thread_key {
+        let poll_id = with_wp28_state(self, Wp28LiveState::next_random_id);
+        let reply = match thread_key {
             Some(ThreadKey::Topic { topic_root_id, .. }) => Some(tl_enums::InputReplyTo::Message(
                 tl_types::InputReplyToMessage {
                     reply_to_msg_id: topic_root_id.0,
@@ -1257,59 +1256,7 @@ impl LiveSession {
             )),
             _ => None,
         };
-
-        let updates = invoke_wp28(
-            self,
-            tl_fns::messages::SendMedia {
-                silent: request.silent,
-                background: false,
-                clear_draft: false,
-                noforwards: false,
-                update_stickersets_order: false,
-                invert_media: false,
-                allow_paid_floodskip: false,
-                peer: tl_peer,
-                reply_to,
-                media: tl_enums::InputMedia::Poll(tl_types::InputMediaPoll {
-                    poll: tl_poll,
-                    correct_answers,
-                    attached_media: attached_media.map(Box::new),
-                    solution: solution.clone(),
-                    solution_entities: solution.as_ref().map(|_| Vec::new()),
-                    solution_media: solution_media.map(Box::new),
-                }),
-                message: String::new(),
-                random_id,
-                reply_markup: None,
-                entities: None,
-                schedule_date: request.schedule_date,
-                schedule_repeat_period: None,
-                send_as: None,
-                quick_reply_shortcut: None,
-                effect: None,
-                allow_paid_stars: None,
-                suggested_post: None,
-            },
-        )?;
-
-        let sent_msg_id =
-            extract_sent_msg_id(&updates).unwrap_or(MsgId((random_id & 0x7FFF) as i32));
-        let _ = self.apply_updates_to_session(&updates);
-        let mut stored_extras = extras;
-        stored_extras.option_bytes = option_bytes;
-
-        with_wp28_state(self, |st| {
-            st.poll_extras_cache
-                .insert((peer_id, sent_msg_id), stored_extras.clone());
-        });
-
-        let (self_id, self_name) = read_session(self, |s| {
-            let sid = PeerId::from_user(s.self_user_id().0);
-            let name = peer_display_title(s, s.self_peer_id());
-            (sid, name)
-        });
-
-        let poll_att = PollAttachment {
+        let shown = PollAttachment {
             question: request.question.trim().to_owned(),
             is_quiz: request.is_quiz,
             is_anonymous: request.is_anonymous,
@@ -1327,36 +1274,48 @@ impl LiveSession {
                 })
                 .collect(),
             total_voters: 0,
-            explanation: solution,
+            explanation: quiz_explanation(&request),
         };
-
-        self.bridge_state().notify_ui();
-        Ok(HistoryMessage {
-            id: sent_msg_id,
-            peer_id,
-            from_id: self_id,
-            sender_name: self_name,
-            date_unix: now_unix_i32(),
-            outgoing: true,
-            is_post: false,
-            text: TextWithEntities::default(),
-            media: Some(tg_app_core::history::backend::HistoryMedia::Poll(poll_att)),
-            service: None,
-            reply: None,
-            forward: None,
-            reactions: Vec::new(),
-            views: None,
-            edited: false,
-            is_read: false,
-            is_sending: false,
-            is_pinned: false,
-            extra: MessageExtra {
-                scheduled_date: request.schedule_date,
-                silent: request.silent,
-                poll_extras: Some(stored_extras),
-                ..MessageExtra::default()
-            },
-        })
+        let mut stored_extras = extras.clone();
+        stored_extras.option_bytes = (0..request.options.len()).map(|i| vec![i as u8]).collect();
+        let options = SendMediaOptions {
+            silent: request.silent,
+            schedule_date: request.schedule_date,
+            ..SendMediaOptions::default()
+        };
+        let place = section_place(peer_id, thread_key, request.schedule_date);
+        let has_files = extras
+            .option_attachments
+            .iter()
+            .chain([&extras.attached_media, &extras.solution_media])
+            .any(|a| matches!(a, Some(PollOptionAttachment::Media { .. })));
+        let media = if has_files {
+            MediaSource::Upload(Box::new(move |live| {
+                poll_input_media(live, poll_id, &request, &extras)
+            }))
+        } else {
+            MediaSource::Ready(Box::new(poll_input_media(
+                self, poll_id, &request, &extras,
+            )?))
+        };
+        let mut pending = self.queue_media(MediaSend {
+            kind: SubmitKind::Poll,
+            target: peer_id,
+            place,
+            reply,
+            media,
+            shown: HistoryMedia::Poll(shown),
+            options,
+            update_stickersets_order: false,
+        })?;
+        with_wp28_state(self, |st| {
+            // The answer may be here already: then the id in the chat is the server's.
+            let id = st.sent_polls.remove(&(peer_id, pending.id));
+            st.poll_extras_cache
+                .insert((peer_id, id.unwrap_or(pending.id)), stored_extras.clone());
+        });
+        pending.extra.poll_extras = Some(stored_extras);
+        Ok(pending)
     }
 
     /// Appends a new option (with optional Layer-233 link/media attachment) to an existing poll
@@ -1493,46 +1452,12 @@ impl LiveSession {
         Ok(())
     }
 
-    /// Returns whether `(peer_id, msg_id)` has been marked viewed in this session.
-    #[must_use]
-    pub fn is_ttl_media_viewed(&self, peer_id: PeerId, msg_id: MsgId) -> bool {
-        with_wp28_state(self, |st| {
-            st.viewed_ttl_messages.contains(&(peer_id, msg_id))
-        })
-    }
-
     /// Returns cached Layer-233 poll extras for `(peer_id, msg_id)`, if any.
     #[must_use]
     pub fn cached_poll_extras(&self, peer_id: PeerId, msg_id: MsgId) -> Option<PollMessageExtras> {
         with_wp28_state(self, |st| {
             st.poll_extras_cache.get(&(peer_id, msg_id)).cloned()
         })
-    }
-}
-
-fn extract_sent_msg_id(updates: &tl_enums::Updates) -> Option<MsgId> {
-    match updates {
-        tl_enums::Updates::UpdateShortSentMessage(s) => Some(MsgId(s.id)),
-        tl_enums::Updates::Updates(u) => {
-            for upd in &u.updates {
-                match upd {
-                    tl_enums::Update::MessageID(mid) => return Some(MsgId(mid.id)),
-                    tl_enums::Update::NewMessage(nm) => {
-                        if let tl_enums::Message::Message(m) = &nm.message {
-                            return Some(from_data_msg(tg_data::MsgId(i64::from(m.id))));
-                        }
-                    }
-                    tl_enums::Update::NewChannelMessage(nm) => {
-                        if let tl_enums::Message::Message(m) = &nm.message {
-                            return Some(from_data_msg(tg_data::MsgId(i64::from(m.id))));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
-        }
-        _ => None,
     }
 }
 

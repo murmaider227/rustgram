@@ -22,7 +22,7 @@ use crate::forum::{ForumState, ForumTopicData};
 use crate::history::{Draft, DraftKey, History, InboxReadOutcome};
 use crate::id::{
     ARCHIVE_FOLDER_ID, ChannelId, ChatId, FilterId, FolderId, FullMsgId, MsgId, MsgRange, PeerId,
-    PhotoId, UNKNOWN_PHOTO_ID, UserId,
+    PhotoId, TimeId, UNKNOWN_PHOTO_ID, UserId,
 };
 use crate::lastseen::{LastseenStatus, UserStatusInput};
 use crate::message::{
@@ -53,13 +53,17 @@ pub const DEFAULT_FOLDER_PINNED_LIMIT: usize = 100;
 mod history_pages;
 mod indices;
 mod notify_defaults;
+mod restrictions;
 mod service_changes;
 #[cfg(test)]
 mod tests_perf;
+mod ttl_media;
 mod unload;
 
 pub use history_pages::HistoryPage;
 pub use notify_defaults::DefaultNotifyScope;
+pub use restrictions::MessageRestrictions;
+pub use ttl_media::TTL_SINGLE_VIEW;
 
 /// Central TL-independent domain data registry for a Telegram account (`Data::Session`).
 #[derive(Debug)]
@@ -109,6 +113,12 @@ pub struct Session {
     /// Messages handed out by [`Session::message_mut`] since they were last indexed: their
     /// media may have changed, so lookups check them and the next insert or delete reindexes.
     media_dirty: FxHashSet<FullMsgId>,
+    /// Opened timed media -> when it is destroyed (`Session::registerMediaDestroy`).
+    ttl_destroy_at: FxHashMap<FullMsgId, TimeId>,
+    /// Media with a timer that was viewed here. The server may not know it yet.
+    ttl_viewed: FxHashSet<FullMsgId>,
+    /// `ignore_restriction_reasons` of the app config, sorted.
+    ignored_restriction_reasons: Vec<String>,
     /// Bumped by every accessor that can change a peer (usernames, loaded state).
     peers_generation: u64,
     /// Lowercased username -> peer, rebuilt on lookup when `peers_generation` moved.
@@ -194,6 +204,9 @@ impl Session {
             media_messages: FxHashMap::default(),
             message_media: FxHashMap::default(),
             media_dirty: FxHashSet::default(),
+            ttl_destroy_at: FxHashMap::default(),
+            ttl_viewed: FxHashSet::default(),
+            ignored_restriction_reasons: Vec::new(),
             peers_generation: 0,
             username_index: Mutex::new(UsernameIndex::default()),
             message_budget: Some(DEFAULT_MESSAGE_BUDGET),
@@ -920,7 +933,9 @@ impl Session {
         }
         // Keep unread mention/reaction counters in sync with inserted messages
         // (`history/history_unread_things.cpp:108-133`, `HistoryUnreadThings::Proxy::add`).
-        if is_regular && mentions_me && history.unread_mentions.insert(msg_id) {
+        let counted_by_server = msg_id <= history.counted_till;
+        if is_regular && mentions_me && history.unread_mentions.insert(msg_id) && !counted_by_server
+        {
             history.unread_mentions_count += 1;
             self.changes
                 .history_updated(peer_id, HistoryUpdateFlags::UNREAD_MENTIONS);
@@ -934,9 +949,11 @@ impl Session {
         // (`History::newItemAdded`, `history/history.cpp:1717-1723`). Only a message added as
         // `NewMessageType::Unread` gets there (`History::addNewItem` / `addNewToBack`,
         // `history.cpp:865-900, 1210-1214`): one stored with a dialogs page or the startup
-        // catch-up is already in the server's `dialog.unread_count`.
+        // catch-up is already in the server's `dialog.unread_count`, and so is one that a slow
+        // `getDifference` brings after a dialog that is newer.
         if unread_type
             && is_new
+            && !counted_by_server
             && is_regular
             && (!is_outgoing || is_post)
             && msg_id > history.inbox_read_till_id()
@@ -1685,6 +1702,72 @@ impl Session {
             self.sync_dialog_lists(peer_id);
         }
         deleted
+    }
+
+    /// Puts messages back that [`Self::delete_messages`] took away before the server refused the
+    /// deletion. Announces nothing: the caller asks open views to load the chat again.
+    pub fn restore_messages(&mut self, messages: Vec<Message>) {
+        let mut peers = Vec::new();
+        for message in messages {
+            let full_id = message.full_id();
+            let (peer_id, msg_id, date) = (message.peer_id, message.id, message.date);
+            if self.messages.contains_key(&full_id) {
+                // The server sent it again meanwhile, in a newer state.
+                continue;
+            }
+            let mentions_me = message.mentions_me();
+            let has_unread_reaction = message.has_unread_reaction();
+            let counts_as_unread = !message.is_outgoing() || message.is_post();
+            self.insert_existing_message(message);
+            let history = self.ensure_history(peer_id);
+            if history.loaded_ranges.contains_range_for(msg_id) {
+                history
+                    .loaded_ranges
+                    .add_existing(msg_id, MsgRange::new(msg_id, msg_id), true);
+            }
+            if history.top_message_id.is_none_or(|top| msg_id >= top) {
+                history.top_message_id = Some(msg_id);
+                history.chat_list_time_id = date;
+            }
+            if mentions_me && history.unread_mentions.insert(msg_id) {
+                history.unread_mentions_count += 1;
+            }
+            if has_unread_reaction && history.unread_reactions.insert(msg_id) {
+                history.unread_reactions_count += 1;
+            }
+            if counts_as_unread
+                && msg_id > history.inbox_read_till_id()
+                && let Some(count) = history.unread_count.as_mut()
+            {
+                *count += 1;
+            }
+            if !peers.contains(&peer_id) {
+                peers.push(peer_id);
+            }
+        }
+        for peer_id in peers {
+            self.changes
+                .history_updated(peer_id, HistoryUpdateFlags::UNREAD_VIEW);
+            self.sync_dialog_lists(peer_id);
+        }
+    }
+
+    /// Own messages the server does not have: being sent, or refused. By chat, oldest first.
+    #[must_use]
+    pub fn unsent_message_ids(&self) -> Vec<FullMsgId> {
+        let mut ids: Vec<FullMsgId> = self
+            .messages
+            .iter()
+            .filter(|(id, m)| {
+                id.msg.is_client()
+                    && m.is_outgoing()
+                    && m.flags
+                        .intersects(MessageFlags::BEING_SENT | MessageFlags::SENDING_FAILED)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable_by_key(|id| (id.peer, id.msg));
+        ids
     }
 
     /// Deletes non-channel messages by their globally unique `MsgId`s

@@ -188,6 +188,20 @@ impl DraftKey {
         }
     }
 
+    /// Where the messages of a forward bar wait. It is a cloud key of no topic, which Telegram
+    /// Desktop leaves out when it reads the file.
+    #[must_use]
+    pub const fn forward_bar() -> Self {
+        Self(Self::CLOUD_DRAFT_SHIFT + SERVER_MAX_MSG_ID - 1)
+    }
+
+    /// Where the note about messages that were not sent waits, in the file of the own account. A
+    /// key like [`Self::forward_bar`].
+    #[must_use]
+    pub const fn unsent_note() -> Self {
+        Self(Self::CLOUD_DRAFT_SHIFT + SERVER_MAX_MSG_ID - 2)
+    }
+
     /// Scheduled messages draft key.
     #[must_use]
     pub const fn scheduled() -> Self {

@@ -1248,9 +1248,12 @@ pub trait InfoBackend: Send {
     /// Updates the editable public username for `peer_id`.
     fn update_username(&mut self, peer_id: PeerId, username: &str) -> Result<(), String>;
 
-    /// Forwards `message_ids` with an optional `comment` to `target_peers`.
+    /// Forwards `message_ids` of the chat `from_peer` with an optional `comment` to `target_peers`.
+    /// Every channel and supergroup numbers its messages itself, so the ids alone name no message:
+    /// `from_peer` is `None` only when there are none.
     fn forward_messages(
         &mut self,
+        from_peer: Option<PeerId>,
         target_peers: &[PeerId],
         message_ids: &[i32],
         comment: &str,

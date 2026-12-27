@@ -1,7 +1,14 @@
 //! `tg-app-live`: Layer-1 live MTProto/RPC session backend crate (depends ONLY on `tg-app-core`).
 
 pub mod admin;
+mod answer_order;
+pub mod app_config;
+mod article_drafts;
+mod article_saves;
 pub mod auto_download_gate;
+mod background_deletes;
+mod background_edits;
+mod background_sends;
 pub mod bots;
 pub mod bridge;
 pub mod business;
@@ -26,16 +33,19 @@ mod dialogs_loading;
 pub mod dice_pack;
 pub mod emoji_pack;
 pub mod engagement;
+mod exit_drafts;
 pub mod export;
 pub mod geo_map;
 mod gift_stickers;
 pub mod history_sections;
 pub mod inline_bot_query;
 pub mod inline_reactions;
+mod kept_sends;
 pub mod langpack;
 pub mod layer233_extras;
 pub mod live_extras;
 mod local_drafts;
+mod local_fields;
 pub mod media;
 pub mod media_cache;
 pub mod media_download;
@@ -62,6 +72,7 @@ pub mod reply_preview;
 pub mod reply_targets;
 pub mod rich_message;
 pub mod search_and_info;
+mod section_sends;
 pub mod sender_badge;
 mod sent_media_cache;
 pub mod session;
@@ -80,12 +91,14 @@ pub mod summary;
 pub mod themes;
 pub mod toggling_media;
 pub mod transcribe;
+mod ttl_media;
 mod typing_expiry;
 mod ui_reads;
 mod ui_rpc_queue;
 pub mod upload;
 pub mod userpic_images;
 pub mod video_userpic;
+mod view_reports;
 pub mod wallet;
 pub mod web_page_view;
 pub mod web_proxy_carrier;
@@ -99,6 +112,8 @@ pub mod wp52_ux_extras;
 mod tests_account_conformance;
 #[cfg(test)]
 mod tests_alpha2_photo_size;
+#[cfg(test)]
+mod tests_background_sends;
 #[cfg(test)]
 mod tests_bots_miniapps;
 #[cfg(test)]
@@ -178,6 +193,8 @@ mod tests_reply_preview_wave4;
 #[cfg(test)]
 mod tests_reply_targets;
 #[cfg(test)]
+mod tests_restricted;
+#[cfg(test)]
 mod tests_rich_ai_paid_msgs;
 #[cfg(test)]
 mod tests_rich_message;
@@ -191,6 +208,8 @@ mod tests_search_and_info;
 mod tests_search_topics_conformance;
 #[cfg(test)]
 mod tests_seca;
+#[cfg(test)]
+mod tests_section_sends;
 #[cfg(test)]
 mod tests_settings_extra;
 #[cfg(test)]
@@ -215,6 +234,8 @@ mod tests_tgb3136_row_spoilers;
 mod tests_todo_service_updates;
 #[cfg(test)]
 mod tests_transcribe;
+#[cfg(test)]
+mod tests_ttl_media;
 #[cfg(test)]
 mod tests_ui_reads;
 #[cfg(test)]
@@ -259,4 +280,5 @@ pub use proxy::{
 };
 pub use session::{LiveSession, LiveSessionHandle, start_mtproto_erased_on};
 pub use tg_app_core::core_types::erased_rpc::{ErasedRpcClient, RawRpcClient};
+pub use tg_wallet::reqwest_proxies;
 pub use webview::{ProlongWebViewHandle, tl_page_to_iv_page, tl_webpage_to_iv_page};

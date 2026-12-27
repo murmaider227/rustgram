@@ -296,6 +296,11 @@ impl InlinePlayback {
         self.entries.clear();
     }
 
+    /// Drops the decoder and the frame of `id`.
+    pub fn remove(&mut self, id: MediaItemId) {
+        self.entries.remove(&id);
+    }
+
     /// Returns the current frame texture and playback state for `source` at `now_ms`.
     ///
     /// Lazily opens a `tg_video::ClipReader` on first call, applies circular masking for

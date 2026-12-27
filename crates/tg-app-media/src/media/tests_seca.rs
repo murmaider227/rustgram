@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use tg_text::TextWithEntities;
 
-use crate::media::backend::{MediaBackend, MediaItem, MediaItemId, MediaItemKind};
+use crate::media::backend::{MediaBackend, MediaItem, MediaItemId, MediaItemKind, MediaRef};
 use crate::media::mock::{MockActionLog, MockMediaBackend};
 use crate::media::overlay::{MediaOverlayWidget, OverlayEvent};
 
@@ -215,7 +215,10 @@ fn seca_a2_overlay_save_blocks_traversal_drive_override_and_overwrites() {
     // Direct save_to_disk with `..` traversal must also be refused.
     assert!(
         backend
-            .save_to_disk(bat_id, &save_dir.join(r"..\escaped.bat"))
+            .save_to_disk(
+                MediaRef::new(1, 0, bat_id),
+                &save_dir.join(r"..\escaped.bat")
+            )
             .is_err()
     );
 }
@@ -254,8 +257,8 @@ fn seca_a3_overlay_open_external_asks_confirmation_for_exe_and_extensionless() {
     assert!(
         events.iter().any(|e| matches!(
             e,
-            OverlayEvent::ConfirmOpenExternal { item_id, file_name }
-                if *item_id == exe_id && file_name == "x.exe"
+            OverlayEvent::ConfirmOpenExternal { item, file_name }
+                if item.id == exe_id && file_name == "x.exe"
         )),
         "x.exe must emit ConfirmOpenExternal, got: {events:?}"
     );
@@ -274,8 +277,8 @@ fn seca_a3_overlay_open_external_asks_confirmation_for_exe_and_extensionless() {
     assert!(
         events.iter().any(|e| matches!(
             e,
-            OverlayEvent::ConfirmOpenExternal { item_id, file_name }
-                if *item_id == noext_id && file_name == "README"
+            OverlayEvent::ConfirmOpenExternal { item, file_name }
+                if item.id == noext_id && file_name == "README"
         )),
         "extensionless file must emit ConfirmOpenExternal, got: {events:?}"
     );

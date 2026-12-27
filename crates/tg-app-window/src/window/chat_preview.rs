@@ -675,8 +675,8 @@ pub struct SavedChatWindow {
     pub width: f32,
     /// Last known window height in logical pixels.
     pub height: f32,
-    /// Draft compose text inside this separate viewport.
-    #[serde(default)]
+    /// Text in the field of this window (the draft of its chat).
+    #[serde(default, skip_serializing)]
     pub draft_text: String,
 }
 
@@ -724,8 +724,10 @@ pub enum SeparateWindowAction {
 /// window stack (`Ctrl+Shift+T` / `Window::SavedWindows`).
 #[derive(Debug, Default)]
 pub struct SavedWindowsManager {
-    open: Vec<SavedChatWindow>,
-    closed: VecDeque<SavedChatWindow>,
+    pub(super) open: Vec<SavedChatWindow>,
+    pub(super) closed: VecDeque<SavedChatWindow>,
+    pub(super) fields: super::chat_window_drafts::WindowFields,
+    pub(super) doubt: bool,
     restore_on_launch: bool,
 }
 
@@ -1427,6 +1429,8 @@ pub struct WindowShellExtras {
     pub frameless: FramelessTitleBarState,
     /// Saved-window restore offer and persistence (`window_restore_shell`, WP-40).
     pub restore: RestoreWindowsHost,
+    /// Messages sent from separate windows this frame.
+    pub outgoing: Vec<(PeerId, String)>,
 }
 
 impl WindowShellExtras {
@@ -1542,7 +1546,7 @@ impl WindowShellExtras {
 
         if !self.saved_windows.open_windows().is_empty() {
             let dialogs = dialogs();
-            let _ = self.saved_windows.show_viewports(ctx, palette, |peer| {
+            let actions = self.saved_windows.show_viewports(ctx, palette, |peer| {
                 dialogs
                     .iter()
                     .find(|d| d.peer.id == peer)
@@ -1556,6 +1560,14 @@ impl WindowShellExtras {
                     })
                     .unwrap_or_default()
             });
+            for action in actions {
+                match action {
+                    SeparateWindowAction::SendMessage { peer_id, text } => {
+                        self.outgoing.push((peer_id, text));
+                    }
+                    SeparateWindowAction::Closed(_) => {}
+                }
+            }
         }
 
         open_peer

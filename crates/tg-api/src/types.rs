@@ -69,6 +69,10 @@ pub struct SendOptions {
     /// Link preview the user chose (`Data::WebPageDraft`): the message goes out through
     /// `messages.sendMedia` with it.
     pub web_page: Option<tl_types::InputMediaWebPage>,
+    /// Terms of a post suggested to a channel (`suggested_post`).
+    pub suggested_post: Option<tl_enums::SuggestedPost>,
+    /// The Article to send instead of a text (`rich_message`).
+    pub rich_message: Option<Box<tl_enums::InputRichMessage>>,
 }
 
 /// Returns the exact default `tg_tl::types::CodeSettings` sent by Telegram Desktop

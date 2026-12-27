@@ -238,3 +238,36 @@ fn a_refused_article_never_shows_the_raw_failure() {
         UserFacingError::Silent
     );
 }
+
+#[test]
+fn a_failure_in_the_background_is_told_in_plain_words() {
+    let text = |error| match error {
+        UserFacingError::Toast(text) => text,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        text(unsent_message("RPC error 420: SLOWMODE_WAIT_30")),
+        "A message was not sent. Slow mode is on. Its text is kept where you wrote it."
+    );
+    assert_eq!(
+        text(unsent_message("the connection was closed")),
+        "A message was not sent. Its text is kept where you wrote it."
+    );
+    assert_eq!(
+        text(delete_messages(
+            "RPC error 403: MESSAGE_DELETE_FORBIDDEN",
+            1,
+            false
+        )),
+        "The message was not deleted. You don't have the right to delete it. It is back in the \
+         chat."
+    );
+    assert_eq!(
+        text(delete_messages("the connection was closed", 3, false)),
+        "3 messages were not deleted. They are back in the chat."
+    );
+    assert_eq!(
+        text(delete_messages("the connection was closed", 1, true)),
+        "The message was not deleted. It is back in the list of scheduled messages."
+    );
+}

@@ -16,7 +16,7 @@ use tg_data::{
     StarsAmount, WebPageDraft,
 };
 use tg_storage::account::{
-    StoredDraft, StoredReplyDetails, SuggestOptions as StoredSuggest,
+    StoredArticle, StoredDraft, StoredReplyDetails, SuggestOptions as StoredSuggest,
     WebPageDraft as StoredWebPageDraft,
 };
 use tg_storage::serialize::TextTag as StoredTag;
@@ -25,13 +25,26 @@ use tg_text::{TextTag, convert_entities_to_text_tags, convert_text_tags_to_entit
 use tg_tl::{Deserializable, Serializable, enums as tl_enums};
 use tracing::warn;
 
-use crate::convert::{data_text_to_ui_text, ui_text_to_data_text};
+use crate::article_saves::RestoredArticle;
+use crate::convert::{
+    data_text_to_ui_text, from_data_msg, now_unix_i32, to_data_msg, to_data_peer,
+    ui_text_to_data_text,
+};
+use crate::kept_sends::KeptSends;
 use crate::session::LiveSession;
+use tg_app_core::history::pending_sends::EditDraft;
+use tg_app_core::stand_in::types::PeerId;
 
 /// Least time between two writes: some fields save on every key press.
 const WRITE_GAP: Duration = Duration::from_secs(1);
 /// How long a quit waits for the server to take the drafts (`kQuitPreventTimeoutMs`).
-const QUIT_WAIT: Duration = Duration::from_millis(1500);
+pub(crate) const QUIT_WAIT: Duration = Duration::from_millis(1500);
+
+/// The slot of an unfinished edit (`Data::DraftKey::LocalEdit`).
+const EDIT_KEY: DraftKey = DraftKey::local_edit(DataMsgId::ZERO, DataPeerId::ZERO);
+
+/// The slot of an unsent Article: the one draft of the chat the server keeps.
+const ARTICLE_KEY: DraftKey = DraftKey::cloud(DataMsgId::ZERO, DataPeerId::ZERO);
 
 type SlotKey = (StoredPeerId, StoredKey);
 
@@ -112,6 +125,41 @@ impl LocalDrafts {
         self.track(slot, revision)
     }
 
+    /// Queues an unsent Article of `peer` for the disk (`None`: the server has it, or it is gone).
+    pub(crate) fn set_article(
+        &self,
+        peer: DataPeerId,
+        article: Option<StoredArticle>,
+        date: i32,
+        maybe_sent: bool,
+    ) -> SavedDraft {
+        let draft = article.map(|article| StoredDraft {
+            date,
+            article: Some(article),
+            maybe_sent,
+            ..StoredDraft::default()
+        });
+        let key = stored_key(ARTICLE_KEY);
+        let revision = self.set_stored(peer, key, draft);
+        self.track((stored_peer(peer), key), revision)
+    }
+
+    /// Queues what the server never sees for the disk; returns its revision.
+    pub(crate) fn set_stored(
+        &self,
+        peer: DataPeerId,
+        key: StoredKey,
+        draft: Option<StoredDraft>,
+    ) -> u64 {
+        let revision = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        self.send(Command::Set {
+            slot: (stored_peer(peer), key),
+            draft: draft.map(|draft| Box::new(StoredDraft { key, ..draft })),
+            revision,
+        });
+        revision
+    }
+
     /// A draft that has no place in the file.
     pub(crate) fn untracked(&self) -> SavedDraft {
         self.track((StoredPeerId::ZERO, StoredKey::none()), 0)
@@ -124,6 +172,11 @@ impl LocalDrafts {
             slot,
             revision,
         }
+    }
+
+    /// Drafts on their way to the server.
+    pub(crate) fn on_the_way(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
     }
 
     fn flush(&self, limit: Duration) -> bool {
@@ -149,19 +202,30 @@ impl LiveSession {
     /// Keeps unsent text in `store` from now on, and brings back what it holds: the reading runs
     /// in the background too, an open chat takes the text over when it arrives.
     pub fn attach_drafts_store(&self, store: DraftsStore) {
+        self.attach_view_reports(store.viewed_media());
         let (commands, queue) = mpsc::channel();
         let worker_store = store.clone();
         let session = Arc::clone(self.runtime().session());
         let bridge = Arc::clone(self.bridge_state());
+        let saver = self.article_saver();
+        let kept_sends = self.kept_sends.clone();
         let spawned = std::thread::Builder::new()
             .name("drafts-writer".to_owned())
             .spawn(move || {
                 let mut files = DraftFiles::read(worker_store);
-                if files.restore_into(&mut session.blocking_write()) {
-                    bridge.mark_views_changed();
-                    bridge.notify_ui();
+                {
+                    let mut session = session.blocking_write();
+                    let articles = files.articles();
+                    let restored = files.restore_into(&mut session)
+                        | files.restore_kept(&kept_sends)
+                        | !articles.is_empty();
+                    saver.restore(&mut session, articles);
+                    if restored {
+                        bridge.mark_views_changed();
+                        bridge.notify_ui();
+                    }
                 }
-                drop((session, bridge));
+                drop((session, bridge, saver, kept_sends));
                 files.run(&queue);
             });
         if let Err(err) = spawned {
@@ -175,27 +239,50 @@ impl LiveSession {
             .unwrap_or_else(PoisonError::into_inner) = Some(Writer { store, commands });
     }
 
+    /// Keeps the unfinished edit of a chat in the session and on disk; the server never sees it.
+    pub(crate) fn save_edit_draft_live(&self, peer_id: PeerId, draft: Option<EditDraft>) {
+        let peer = to_data_peer(peer_id);
+        let drafts = self.local_drafts.clone();
+        self.write_session(|session| match draft {
+            Some(draft) => {
+                let draft = Draft {
+                    date: now_unix_i32(),
+                    text: ui_text_to_data_text(&draft.text),
+                    reply: Some(ReplyInfo {
+                        reply_to_msg_id: Some(to_data_msg(draft.msg_id)),
+                        ..ReplyInfo::default()
+                    }),
+                    ..Draft::default()
+                };
+                drop(drafts.set(session, peer, EDIT_KEY, Some(&draft)));
+                session.set_draft(peer, EDIT_KEY, draft);
+            }
+            None => {
+                if session.clear_draft(peer, EDIT_KEY).is_some() {
+                    drop(drafts.set(session, peer, EDIT_KEY, None));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn load_edit_draft_live(&self, peer_id: PeerId) -> Option<EditDraft> {
+        self.read_session(|session| {
+            let draft = session.history(to_data_peer(peer_id))?.draft(EDIT_KEY)?;
+            Some(EditDraft {
+                msg_id: from_data_msg(draft.reply.as_ref()?.reply_to_msg_id?),
+                text: data_text_to_ui_text(&draft.text),
+            })
+        })
+    }
+
     /// Waits until the drafts queued so far are on disk. For the exit path and tests.
     pub fn flush_drafts(&self, limit: Duration) -> bool {
         self.local_drafts.flush(limit)
     }
 
-    /// Gives the server a moment to take the last drafts, as `ApiWrap::isQuitPrevent` does, and
-    /// writes the ones it did not take.
-    pub fn finish_drafts(&mut self) {
-        for resolution in self.sends.take_resolved() {
-            self.give_back_refused(&resolution);
-        }
-        if self.local_drafts.in_flight.load(Ordering::Acquire) > 0 {
-            self.flush_background_rpcs(QUIT_WAIT);
-        }
-        if !self.flush_drafts(QUIT_WAIT) {
-            warn!("unsent text is still being written at exit");
-        }
-    }
-
     /// Stops writing drafts: the account logs out and its files are removed.
     pub fn close_drafts_store(&self) {
+        self.article_saves.clear();
         self.local_drafts.close();
     }
 }
@@ -229,6 +316,33 @@ impl DraftFiles {
         }
     }
 
+    /// The Articles the server did not take before the last exit.
+    fn articles(&self) -> Vec<RestoredArticle> {
+        let mut articles = Vec::new();
+        for (&peer, drafts) in &self.drafts {
+            articles.extend(drafts.iter().filter_map(|draft| {
+                Some(RestoredArticle {
+                    peer: DataPeerId(peer.0 as i64),
+                    article: draft.article.clone()?,
+                    date: draft.date,
+                    maybe_sent: draft.maybe_sent,
+                })
+            }));
+        }
+        articles
+    }
+
+    /// Brings back forward bars and the note about messages that were not sent.
+    fn restore_kept(&self, kept: &KeptSends) -> bool {
+        let mut restored = false;
+        for (&peer, drafts) in &self.drafts {
+            for draft in drafts {
+                restored |= kept.restore(DataPeerId(peer.0 as i64), draft);
+            }
+        }
+        restored
+    }
+
     /// Puts the drafts into the session where it has none yet (`History::setDraftsMap`).
     fn restore_into(&self, session: &mut Session) -> bool {
         let mut restored = false;
@@ -239,7 +353,8 @@ impl DraftFiles {
                 let taken = session
                     .history(peer)
                     .is_some_and(|h| h.draft(key).is_some());
-                if key.is_local() && !taken {
+                let field = key.is_local() || key == EDIT_KEY || key == DraftKey::scheduled();
+                if field && !taken {
                     session.set_draft(peer, key, from_stored(session, draft));
                     restored = true;
                 }
@@ -307,8 +422,12 @@ impl DraftFiles {
     }
 }
 
-fn stored_peer(peer: DataPeerId) -> StoredPeerId {
+pub(crate) fn stored_peer(peer: DataPeerId) -> StoredPeerId {
     StoredPeerId(peer.0 as u64)
+}
+
+pub(crate) fn ui_peer(peer: StoredPeerId) -> PeerId {
+    PeerId(peer.0 as i64)
 }
 
 fn stored_key(key: DraftKey) -> StoredKey {
@@ -370,6 +489,7 @@ fn to_stored(session: &Session, peer: DataPeerId, key: DraftKey, draft: &Draft) 
             })
             .unwrap_or_default(),
         date: draft.date,
+        maybe_sent: draft.maybe_sent,
         ..StoredDraft::default()
     }
 }
@@ -415,6 +535,8 @@ fn from_stored(session: &Session, stored: &StoredDraft) -> Draft {
         cursor_position: 0,
         cursor_anchor: 0,
         effect_id: None,
+        article: None,
+        maybe_sent: stored.maybe_sent,
         suggest: stored.suggest.exists.then(|| {
             let s = stored.suggest;
             DraftSuggest {

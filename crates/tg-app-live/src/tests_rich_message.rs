@@ -86,11 +86,11 @@ impl RpcClient for RichFakeRpcClient {
 
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
-            if let Some(pos) = q.iter().position(|(c, _)| *c == ctor) {
-                q.remove(pos).map(|(_, r)| r)
-            } else {
-                q.pop_front().map(|(_, r)| r)
-            }
+            // Never another request's answer: the runtime sends requests of its own at any time.
+            q.iter()
+                .position(|(c, _)| *c == ctor)
+                .and_then(|pos| q.remove(pos))
+                .map(|(_, r)| r)
         };
         let raw = next.unwrap_or(Err(InvocationError::Dropped))?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
@@ -408,8 +408,16 @@ fn live_send_and_edit_rich_message_request_shape_with_fake_rpc() {
     let sent = live
         .send_rich_message(peer_id, input, page, Some(MsgId(10)), true)
         .expect("send_rich_message succeeds");
-    assert_eq!(sent.id, MsgId(77));
+    assert!(sent.id.is_local() && sent.is_sending);
     assert!(sent.extra.rich_message.is_some());
+    let mut answered = false;
+    assert!(
+        super::tests_reply_targets::wait_until(|| {
+            answered |= !live.drain_history_updates(peer_id).is_empty();
+            answered && !live.take_finished_submits().is_empty()
+        }),
+        "the server's answer never arrived"
+    );
 
     // Confirm `load_slice_around` re-attaches the cached rich payload onto history messages.
     let slice = live.load_slice_around(peer_id, MsgId(77), 5, 5);
@@ -500,6 +508,11 @@ fn live_send_and_edit_rich_message_request_shape_with_fake_rpc() {
     let edited = live
         .edit_rich_message(peer_id, MsgId(77), edit_input, edited_page)
         .expect("edit_rich_message succeeds");
+    assert!(super::tests_reply_targets::wait_until(|| {
+        live.take_finished_submits()
+            .iter()
+            .any(|f| f.msg_id == MsgId(77) && f.error.is_none())
+    }));
     assert!(edited.edited);
     assert_eq!(
         edited

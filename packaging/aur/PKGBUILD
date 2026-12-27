@@ -1,0 +1,30 @@
+# Maintainer: Rustgram Authors <61215080+murmaider227@users.noreply.github.com>
+# The files come from the GitHub release: packaging/linux/package.sh of the same version made the archive.
+pkgname=rustgram-bin
+_version=0.2.0-alpha.8
+pkgver=${_version/-/}
+pkgrel=1
+pkgdesc='Unofficial Telegram desktop client written in Rust (pre-release)'
+arch=(x86_64)
+url='https://github.com/murmaider227/rustgram'
+license=('GPL-3.0-or-later WITH openvpn-openssl-exception')
+depends=(alsa-lib gcc-libs glibc hicolor-icon-theme libgl libx11 libxcursor libxi libxkbcommon xdg-utils)
+optdepends=('wayland: Wayland windows' 'xdg-desktop-portal: file dialogs')
+provides=(rustgram)
+conflicts=(rustgram)
+options=(!strip !debug)
+source=("$url/releases/download/v$_version/rustgram-$_version-linux-x64.tar.gz")
+sha256sums=('9d4836d18eaea75210d2cff39941b657d36ef04e06f5bd003e7f32ee53ab7b72')
+
+package() {
+  local id=io.github.murmaider227.rustgram
+  cd rustgram
+  install -Dm755 rustgram "$pkgdir/usr/lib/rustgram/rustgram"
+  install -Dm644 -t "$pkgdir/usr/lib/rustgram/lib" lib/*
+  install -d "$pkgdir/usr/bin"
+  ln -s /usr/lib/rustgram/rustgram "$pkgdir/usr/bin/rustgram"
+  install -Dm644 "$id.desktop" -t "$pkgdir/usr/share/applications"
+  install -Dm644 "$id.svg" -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  install -Dm644 LICENSE LEGAL THIRD_PARTY_NOTICES.txt -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 PRIVACY.txt -t "$pkgdir/usr/share/doc/$pkgname"
+}

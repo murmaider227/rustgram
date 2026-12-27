@@ -25,6 +25,13 @@ use crate::LiveSession;
 use tg_app_core::history::backend::{HistoryBackend, HistoryLiveUpdate, HistoryMessage};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
+/// Whether the session runtime sends this request by itself, at a moment no test chooses: the
+/// dialog of a chat that a new message made known. A server that answers strictly in the queued
+/// order must not give it the answer that waits for the test's own request.
+pub(super) fn is_background_request(ctor: u32) -> bool {
+    ctor == tl_fns::messages::GetPeerDialogs::CONSTRUCTOR_ID
+}
+
 type Handler = dyn Fn(u32, &[u8]) -> Option<Vec<u8>> + Send + Sync;
 
 type Recorded = Arc<Mutex<Vec<(u32, Vec<u8>)>>>;

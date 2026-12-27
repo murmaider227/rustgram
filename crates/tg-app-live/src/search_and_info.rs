@@ -31,12 +31,13 @@ use tg_media::transfer::download::CancelToken;
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 use tracing::{debug, warn};
 
+use crate::background_edits::Edit;
 use crate::bridge::LiveBridgeState;
 use crate::convert::{
     dialog_item_from_session, from_data_msg, from_data_peer, message_to_history_message,
     message_to_info_media_item, now_unix_i32, peer_dialog_kind, peer_display_title,
     peer_primary_username, peer_status_text, stored_messages_ordered, to_data_msg, to_data_peer,
-    ui_text_to_data_text, ui_text_to_tl_entities, unix_to_local_datetime,
+    unix_to_local_datetime,
 };
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
@@ -44,7 +45,7 @@ use crate::upload::{LiveUploadConfig, upload_file_bytes_async};
 use tg_app_core::core_types::dto::calendar::{
     CalendarDayInfo, month_end_unix_utc, month_start_unix_utc,
 };
-use tg_app_core::core_types::dto::edit_caption::EditMediaCaptionRequest;
+use tg_app_core::core_types::dto::edit_caption::{EditMediaCaptionRequest, ReplacementMediaFile};
 use tg_app_core::core_types::dto::global_media::{GlobalMediaEntry, GlobalMediaPage};
 use tg_app_core::dialogs::backend::{
     ChatTypeFilter, DialogListQuery, GlobalPeerResult, HashtagSuggestion, MessageSearchResult,
@@ -2625,156 +2626,133 @@ impl LiveSession {
 
     /// Edits a media message's caption, `invert_media` / `spoiler` flags, and optional replacement
     /// media via `messages.editMessage` (`boxes/edit_caption_box.cpp` + `api/api_editing.cpp`).
+    ///
+    /// Returns at once: a replacement is uploaded in the background, then the edit enters the
+    /// send / edit / delete lane. How it ended comes from [`LiveSession::finished_submits`].
     pub fn edit_message_media_live(
         &self,
         peer_id: PeerId,
         msg_id: MsgId,
         request: EditMediaCaptionRequest,
-    ) -> Result<HistoryMessage, String> {
-        let Some(peer) = input_peer(self, peer_id) else {
-            return Err("Peer not found in session.".to_owned());
+    ) -> Result<(), String> {
+        let mut edit = self.edit_text_request(peer_id, msg_id, &request.caption)?;
+        edit.invert_media = request.invert_media;
+        let shown = Edit::Caption(request.caption);
+        let Some(file) = request.replacement_media else {
+            edit.media = request
+                .spoiler
+                .then(|| self.media_under_spoiler(peer_id, msg_id))
+                .flatten();
+            self.queue_edit(peer_id, msg_id, edit, shown);
+            return Ok(());
         };
-        let data_peer = to_data_peer(peer_id);
-        let data_msg = to_data_msg(msg_id);
+        let rpc = self.runtime().rpc().clone();
+        self.queue_edit_when_ready(peer_id, msg_id, shown, async move {
+            let media = upload_replacement(&rpc, file, request.spoiler).await?;
+            edit.media = Some(media);
+            Ok(edit)
+        });
+        Ok(())
+    }
 
-        // 1. Build optional `InputMedia` (either newly uploaded replacement or existing media with spoiler).
-        let input_media: Option<tl_enums::InputMedia> = if let Some(ref rep) =
-            request.replacement_media
-        {
-            let rpc = self.runtime().rpc().clone();
-            let bytes = Arc::new(rep.bytes.clone());
-            let file_name = rep.file_name.clone();
-            let cfg = LiveUploadConfig {
-                is_photo: rep.as_photo,
-                ..LiveUploadConfig::default()
+    /// The media the message has now, to be hidden under a spoiler.
+    fn media_under_spoiler(&self, peer_id: PeerId, msg_id: MsgId) -> Option<tl_enums::InputMedia> {
+        read_session(self, |session| {
+            let msg = session.message(DataFullMsgId::new(
+                to_data_peer(peer_id),
+                to_data_msg(msg_id),
+            ))?;
+            let MessageContent::Regular { media, .. } = &msg.content else {
+                return None;
             };
-            let cancel = CancelToken::new();
-            let uploaded = block_on_runtime(self.runtime().tokio_handle(), async move {
-                upload_file_bytes_async(&rpc, file_name, bytes, cfg, &cancel, |_| {}).await
-            })
-            .map_err(|e| e.to_string())?;
-
-            if rep.as_photo {
-                Some(tl_enums::InputMedia::UploadedPhoto(
-                    tl_types::InputMediaUploadedPhoto {
-                        spoiler: request.spoiler,
+            match media {
+                MessageMedia::Photo(p) => {
+                    Some(tl_enums::InputMedia::Photo(tl_types::InputMediaPhoto {
+                        spoiler: true,
                         live_photo: false,
-                        file: uploaded.input_file,
-                        stickers: None,
+                        id: tl_enums::InputPhoto::InputPhoto(tl_types::InputPhoto {
+                            id: p.id.0 as i64,
+                            access_hash: p.access_hash as i64,
+                            file_reference: p.file_reference.clone(),
+                        }),
                         ttl_seconds: None,
                         video: None,
-                    },
-                ))
-            } else {
-                let mime = if rep.mime_type.is_empty() {
-                    "application/octet-stream".to_owned()
-                } else {
-                    rep.mime_type.clone()
-                };
-                Some(tl_enums::InputMedia::UploadedDocument(
-                    tl_types::InputMediaUploadedDocument {
-                        nosound_video: false,
-                        force_file: false,
-                        spoiler: request.spoiler,
-                        file: uploaded.input_file,
-                        thumb: None,
-                        mime_type: mime,
-                        attributes: vec![tl_enums::DocumentAttribute::Filename(
-                            tl_types::DocumentAttributeFilename {
-                                file_name: rep.file_name.clone(),
-                            },
-                        )],
-                        stickers: None,
+                    }))
+                }
+                MessageMedia::Document(d) => Some(tl_enums::InputMedia::Document(
+                    tl_types::InputMediaDocument {
+                        spoiler: true,
+                        id: tl_enums::InputDocument::InputDocument(tl_types::InputDocument {
+                            id: d.id.0 as i64,
+                            access_hash: d.access_hash as i64,
+                            file_reference: d.file_reference.clone(),
+                        }),
                         video_cover: None,
                         video_timestamp: None,
                         ttl_seconds: None,
+                        query: None,
                     },
-                ))
+                )),
+                _ => None,
             }
-        } else if request.spoiler {
-            read_session(self, |session| {
-                let msg = session.message(DataFullMsgId::new(data_peer, data_msg))?;
-                let MessageContent::Regular { media, .. } = &msg.content else {
-                    return None;
-                };
-                match media {
-                    MessageMedia::Photo(p) => {
-                        Some(tl_enums::InputMedia::Photo(tl_types::InputMediaPhoto {
-                            spoiler: true,
-                            live_photo: false,
-                            id: tl_enums::InputPhoto::InputPhoto(tl_types::InputPhoto {
-                                id: p.id.0 as i64,
-                                access_hash: p.access_hash as i64,
-                                file_reference: p.file_reference.clone(),
-                            }),
-                            ttl_seconds: None,
-                            video: None,
-                        }))
-                    }
-                    MessageMedia::Document(d) => Some(tl_enums::InputMedia::Document(
-                        tl_types::InputMediaDocument {
-                            spoiler: true,
-                            id: tl_enums::InputDocument::InputDocument(tl_types::InputDocument {
-                                id: d.id.0 as i64,
-                                access_hash: d.access_hash as i64,
-                                file_reference: d.file_reference.clone(),
-                            }),
-                            video_cover: None,
-                            video_timestamp: None,
-                            ttl_seconds: None,
-                            query: None,
-                        },
-                    )),
-                    _ => None,
-                }
-            })
-        } else {
-            None
-        };
-
-        let entities = read_session(self, |s| ui_text_to_tl_entities(&request.caption, s));
-        let req = tl_fns::messages::EditMessage {
-            no_webpage: false,
-            invert_media: request.invert_media,
-            peer,
-            id: msg_id.0,
-            message: Some(request.caption.text.clone()),
-            media: input_media,
-            reply_markup: None,
-            entities: (!entities.is_empty()).then_some(entities),
-            schedule_date: None,
-            schedule_repeat_period: None,
-            quick_reply_shortcut_id: None,
-            rich_message: None,
-        };
-        let maybe_updates = self.edit_message_via_runtime(req)?;
-        if let Some(ref updates) = maybe_updates {
-            self.apply_updates_side_caches(updates);
-            if !crate::session::updates_contain_edit_for(updates, data_msg) {
-                let data_text = ui_text_to_data_text(&request.caption);
-                let edit_ts = now_unix_i32();
-                write_session(self, |session| {
-                    if let Some(m) = session.message_mut(DataFullMsgId::new(data_peer, data_msg)) {
-                        if let MessageContent::Regular {
-                            text: ref mut t, ..
-                        } = m.content
-                        {
-                            *t = data_text;
-                        }
-                        m.edit_date = Some(edit_ts);
-                    }
-                });
-            }
-        }
-        self.bridge_state().notify_ui();
-
-        read_session(self, |session| {
-            session
-                .message(DataFullMsgId::new(data_peer, data_msg))
-                .map(|m| message_to_history_message(session, m))
         })
-        .ok_or_else(|| "Edited message not found in session.".to_owned())
     }
+}
+
+/// Uploads the file that takes the place of a message's media.
+async fn upload_replacement<C: RpcClient + Clone + 'static>(
+    rpc: &C,
+    file: ReplacementMediaFile,
+    spoiler: bool,
+) -> Result<tl_enums::InputMedia, String> {
+    let ReplacementMediaFile {
+        file_name,
+        mime_type,
+        bytes,
+        as_photo,
+    } = file;
+    let config = LiveUploadConfig {
+        is_photo: as_photo,
+        ..LiveUploadConfig::default()
+    };
+    let cancel = CancelToken::new();
+    let bytes = Arc::new(bytes);
+    let uploaded = upload_file_bytes_async(rpc, file_name.clone(), bytes, config, &cancel, |_| {})
+        .await
+        .map_err(|e| e.to_string())?;
+    if as_photo {
+        return Ok(tl_enums::InputMedia::UploadedPhoto(
+            tl_types::InputMediaUploadedPhoto {
+                spoiler,
+                live_photo: false,
+                file: uploaded.input_file,
+                stickers: None,
+                ttl_seconds: None,
+                video: None,
+            },
+        ));
+    }
+    Ok(tl_enums::InputMedia::UploadedDocument(
+        tl_types::InputMediaUploadedDocument {
+            nosound_video: false,
+            force_file: false,
+            spoiler,
+            file: uploaded.input_file,
+            thumb: None,
+            mime_type: if mime_type.is_empty() {
+                "application/octet-stream".to_owned()
+            } else {
+                mime_type
+            },
+            attributes: vec![tl_enums::DocumentAttribute::Filename(
+                tl_types::DocumentAttributeFilename { file_name },
+            )],
+            stickers: None,
+            video_cover: None,
+            video_timestamp: None,
+            ttl_seconds: None,
+        },
+    ))
 }
 
 // =============================================================================
@@ -3837,16 +3815,6 @@ pub(super) fn nearby_venues_for_coords(
         st.venues.insert(key, found.clone());
     });
     found
-}
-
-/// Hook for [`tg_app_core::history::backend::HistoryBackend::edit_message_media`].
-pub(super) fn edit_message_media(
-    live: &LiveSession,
-    peer_id: PeerId,
-    msg_id: MsgId,
-    request: EditMediaCaptionRequest,
-) -> Result<HistoryMessage, String> {
-    live.edit_message_media_live(peer_id, msg_id, request)
 }
 
 fn search_public_posts_for_dialogs(live: &LiveSession, request: &SearchRequest) -> SearchResults {

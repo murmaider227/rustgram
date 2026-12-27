@@ -491,19 +491,21 @@ pub fn emoji_status_from_tl(status: Option<&tl_enums::EmojiStatus>) -> EmojiStat
     }
 }
 
-fn restriction_reasons_from_tl(
+/// The restrictions meant for this app (`Data::UnavailableReason::Extract`): only those for all
+/// platforms, the others concern the mobile stores.
+pub(crate) fn restriction_reasons_from_tl(
     reasons: Option<&[tl_enums::RestrictionReason]>,
 ) -> Vec<UnavailableReason> {
     reasons
         .unwrap_or_default()
         .iter()
-        .map(|r| {
+        .filter_map(|r| {
             let tl_enums::RestrictionReason::RestrictionReason(rr) = r;
-            UnavailableReason {
+            (rr.platform == "all").then(|| UnavailableReason {
                 platform: rr.platform.clone(),
                 reason: rr.reason.clone(),
                 text: rr.text.clone(),
-            }
+            })
         })
         .collect()
 }

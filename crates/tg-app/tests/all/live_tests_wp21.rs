@@ -532,6 +532,11 @@ fn live_send_sticker_and_gif_emit_send_media_input_document_with_file_reference(
         true,
     )
     .expect("send_sticker should succeed");
+    assert!(matches!(
+        sent_sticker.media,
+        Some(tg_app::history::backend::HistoryMedia::Sticker(_))
+    ));
+    let sent_sticker = crate::send_wait::wait_sent(&mut live, peer_id, sent_sticker.id);
     assert_eq!(sent_sticker.id, MsgId(501));
 
     let send_media_calls = fake.captured_for(tl_fns::messages::SendMedia::CONSTRUCTOR_ID);
@@ -605,6 +610,10 @@ fn live_send_sticker_and_gif_emit_send_media_input_document_with_file_reference(
         false,
     )
     .expect("send_gif should succeed");
+    assert!(
+        matches!(&sent_gif.media, Some(tg_app::history::backend::HistoryMedia::Video(v)) if v.is_gif)
+    );
+    let sent_gif = crate::send_wait::wait_sent(&mut live, peer_id, sent_gif.id);
     assert_eq!(sent_gif.id, MsgId(502));
 
     let send_media_calls = fake.captured_for(tl_fns::messages::SendMedia::CONSTRUCTOR_ID);

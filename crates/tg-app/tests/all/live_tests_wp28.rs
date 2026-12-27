@@ -6,7 +6,7 @@
 //!   `messages.deletePollAnswer`, `CreatePollBoxState`, `AddPollOptionBoxState`, `PollLinkBoxState`)
 //! - Self-Destructing Media (`SelfDestructionBoxState`, `account.getAccountTTL`/`setAccountTTL`,
 //!   `account.setAuthorizationTTL`, `messages.getDefaultHistoryTTL`/`setDefaultHistoryTTL`,
-//!   `messages.readMessageContents`, `ViewOnceMediaModalState`, `AttachFilesBoxState` TTL)
+//!   `messages.readMessageContents`, `AttachFilesBoxState` TTL)
 //! - `StickerCreatorBox` (`stickers.suggestShortName`, `checkShortName`, `createStickerSet`,
 //!   `addStickerToSet`, `deleteStickerSet`, image preparation & WebP encoding)
 //! - Headless-safe real webcam round-video capture (`tg-voip::video_mf` + `tg-video` + `SyntheticVideoSource`)
@@ -41,8 +41,8 @@ use tg_app::boxes::compose_ai::{
 };
 use tg_app::boxes::self_destruct::{
     ACCOUNT_TTL_DAYS_OPTIONS, MediaTtlPreset, SESSIONS_TTL_DAYS_OPTIONS, SelfDestructBackend,
-    SelfDestructionBoxState, SelfDestructionBoxType, VIEW_ONCE_TTL_SECONDS, ViewOnceMediaKind,
-    ViewOnceMediaModalState, format_media_ttl_badge, nearest_ttl_option, self_destruct_days_label,
+    SelfDestructionBoxState, SelfDestructionBoxType, VIEW_ONCE_TTL_SECONDS, format_media_ttl_badge,
+    nearest_ttl_option, self_destruct_days_label,
 };
 use tg_app::boxes::sticker_creator::{
     AddStickerToSetRequest, CreateStickerSetRequest, STICKER_SIDE, StickerCreatorBackend,
@@ -572,7 +572,6 @@ fn wp28_layer233_poll_option_attachments_and_add_delete_option_live_rpc() {
     let sent_msg = live
         .send_poll_with_extras(peer_id, None, req, extras)
         .expect("send Layer-233 poll");
-    assert_eq!(sent_msg.id, MsgId(777));
     assert!(
         sent_msg
             .extra
@@ -580,6 +579,10 @@ fn wp28_layer233_poll_option_attachments_and_add_delete_option_live_rpc() {
             .as_ref()
             .is_some_and(|e| e.open_answers)
     );
+
+    let answered = crate::send_wait::wait_submit(&mut live);
+    assert_eq!(answered.error, None);
+    assert_eq!(answered.sent, [MsgId(777)]);
 
     // Verify wire InputMediaPoll had open_answers + option media!
     let calls = client.recorded();
@@ -648,7 +651,7 @@ fn wp28_layer233_poll_option_attachments_and_add_delete_option_live_rpc() {
 
 #[test]
 fn wp28_self_destruct_box_api_and_view_once_media_upload_live_rpc() {
-    let (mut live, client, peer_id) = make_live_session();
+    let (mut live, client, _) = make_live_session();
 
     // 1. reload_self_destruct -> account.getAccountTTL + messages.getDefaultHistoryTTL
     client.enqueue_ok(
@@ -661,21 +664,12 @@ fn wp28_self_destruct_box_api_and_view_once_media_upload_live_rpc() {
             period: 86_400,
         }),
     );
-    // 2. updateAccountTTL, updateSessionsTTL, updateDefaultHistoryTTL, mark_ttl_media_viewed
+    // 2. updateAccountTTL, updateSessionsTTL, updateDefaultHistoryTTL
     client.enqueue_ok(tl_fns::account::SetAccountTTL::CONSTRUCTOR_ID, &true);
     client.enqueue_ok(tl_fns::account::SetAuthorizationTTL::CONSTRUCTOR_ID, &true);
     client.enqueue_ok(
         tl_fns::messages::SetDefaultHistoryTTL::CONSTRUCTOR_ID,
         &true,
-    );
-    client.enqueue_ok(
-        tl_fns::messages::ReadMessageContents::CONSTRUCTOR_ID,
-        &tl_enums::messages::AffectedMessages::AffectedMessages(
-            tl_types::messages::AffectedMessages {
-                pts: 12,
-                pts_count: 1,
-            },
-        ),
     );
 
     let snap = live.reload_self_destruct().expect("reload self destruct");
@@ -700,10 +694,6 @@ fn wp28_self_destruct_box_api_and_view_once_media_upload_live_rpc() {
         604_800
     );
 
-    SelfDestructBackend::mark_ttl_media_viewed(&mut live, peer_id, MsgId(555))
-        .expect("readMessageContents");
-    assert!(live.is_ttl_media_viewed(peer_id, MsgId(555)));
-
     // Verify helper math & AttachFilesBoxState view-once TTL propagation
     assert_eq!(self_destruct_days_label(7), "1 week");
     assert_eq!(self_destruct_days_label(180), "6 months");
@@ -724,19 +714,6 @@ fn wp28_self_destruct_box_api_and_view_once_media_upload_live_rpc() {
         panic!("expected Send action");
     };
     assert_eq!(sub.ttl_seconds, Some(VIEW_ONCE_TTL_SECONDS));
-
-    let modal = ViewOnceMediaModalState::open(
-        peer_id,
-        MsgId(555),
-        "Sam Taylor",
-        ViewOnceMediaKind::Photo,
-        10,
-        "Secret diagram",
-        ([30, 50, 80], [90, 150, 220]),
-        100.0,
-    );
-    assert_eq!(modal.remaining_secs(104.0), Some(6.0));
-    assert_eq!(modal.remaining_secs(115.0), Some(0.0));
 }
 
 // =============================================================================

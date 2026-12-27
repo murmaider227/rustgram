@@ -6,7 +6,6 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use tg_api::{DcId, InvocationError, RpcClient};
 use tg_data::{
@@ -20,6 +19,7 @@ use tg_tl::{
 };
 use tokio::sync::broadcast;
 
+use super::tests_reply_targets::{is_background_request, wait_until};
 use crate::LiveSession;
 use crate::search_and_info::{InChatSearchParams, SharedMediaFilter};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
@@ -53,8 +53,11 @@ impl FakeRpcClient {
             .push_back((expected_ctor, Ok(resp.to_bytes())));
     }
 
+    /// Pushes `updates` and returns when every listener has taken them. The session actor handles
+    /// what it took before its next command, so a command sent after this comes later.
     fn push_update(&self, updates: tl_enums::Updates) {
         let _ = self.updates_tx.send(updates);
+        assert!(wait_until(|| self.updates_tx.is_empty()));
     }
 
     fn recorded_ctors(&self) -> Vec<u32> {
@@ -78,6 +81,9 @@ impl RpcClient for FakeRpcClient {
             .expect("lock recorded")
             .push((ctor, bytes));
 
+        if is_background_request(ctor) {
+            return Err(InvocationError::Dropped);
+        }
         let next = self.responses.lock().expect("lock responses").pop_front();
         match next {
             Some((expected, res)) => {
@@ -439,7 +445,6 @@ fn delete_topic_and_saved_history_close_interleaved_pushed_gaps_on_session_actor
         }),
         date: 1_795_340_500,
     }));
-    std::thread::sleep(Duration::from_millis(60));
 
     rpc.enqueue_ok(
         tl_fns::messages::DeleteTopicHistory::CONSTRUCTOR_ID,
@@ -481,7 +486,6 @@ fn delete_topic_and_saved_history_close_interleaved_pushed_gaps_on_session_actor
         }),
         date: 1_795_340_600,
     }));
-    std::thread::sleep(Duration::from_millis(60));
 
     rpc.enqueue_ok(
         tl_fns::messages::DeleteSavedHistory::CONSTRUCTOR_ID,

@@ -203,6 +203,8 @@ pub enum InfoWrapEvent {
     OpenAddContact,
     /// Open Share / Forward modal box.
     OpenShare {
+        /// Chat of the messages; `None` when only a link is shared.
+        from_peer: Option<PeerId>,
         /// Message IDs to share/forward.
         message_ids: Vec<i32>,
         /// Optional shareable link text.
@@ -790,6 +792,7 @@ impl InfoWrapWidget {
                 TopBarAction::ForwardSelected => {
                     let ids: Vec<i32> = self.selected_media_ids.iter().copied().collect();
                     events.push(InfoWrapEvent::OpenShare {
+                        from_peer: Some(peer_id),
                         message_ids: ids,
                         share_link: None,
                     });
@@ -1904,6 +1907,7 @@ impl InfoWrapWidget {
             ProfileAction::OpenAddMembers => events.push(InfoWrapEvent::OpenAddMembers(peer.id)),
             ProfileAction::OpenAddContact => events.push(InfoWrapEvent::OpenAddContact),
             ProfileAction::OpenSharePeer => events.push(InfoWrapEvent::OpenShare {
+                from_peer: None,
                 message_ids: Vec::new(),
                 share_link: peer.shareable_link(),
             }),
@@ -2105,6 +2109,7 @@ impl InfoWrapWidget {
             "peer_reactions" => events.push(InfoWrapEvent::OpenPeerReactions(peer.id)),
             "verify_peers" => events.push(InfoWrapEvent::OpenVerifyPeers(peer.id)),
             "share_peer" => events.push(InfoWrapEvent::OpenShare {
+                from_peer: None,
                 message_ids: Vec::new(),
                 share_link: peer.shareable_link(),
             }),

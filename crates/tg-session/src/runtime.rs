@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use tg_api::convert::{apply_tl_users_and_chats, entities_from_tl_with_self, input_peer_for};
 use tg_api::messaging::{DueRead, PreparedChunkRequest, PreparedTextChunk};
-use tg_api::updates::{SessionAccess, SharedSession};
+use tg_api::updates::{SessionAccess, SharedSession, UpdatesResponse};
 use tg_api::{
     DialogsLoader, DialogsPageResult, DraftManager, FlushedRead, HistorySlice, InvocationError,
     Invoker, LoadDirection, MessageSender, PendingMessage, PresenceUpdateResult,
@@ -79,6 +79,10 @@ macro_rules! with_shared_session {
         out
     }};
 }
+
+mod sync;
+
+use sync::{RunningUpdatesRequest, SyncReply, SyncWaiter};
 
 /// Configuration for starting a [`SessionRuntime`].
 #[derive(Clone)]
@@ -347,6 +351,49 @@ pub struct SessionSnapshot {
     pub pts: i32,
 }
 
+/// A request of the send / edit / delete lane whose answer is only applied
+/// (see [`SessionRuntime::queue_request`]).
+#[derive(Debug, Clone)]
+pub enum LaneRequest {
+    /// `messages.forwardMessages`.
+    Forward(Box<tl_fns::messages::ForwardMessages>),
+    /// `messages.sendMedia`.
+    Media(Box<tl_fns::messages::SendMedia>),
+    /// `messages.sendScheduledMessages`.
+    SendScheduled(Box<tl_fns::messages::SendScheduledMessages>),
+    /// `messages.deleteScheduledMessages`.
+    DeleteScheduled(Box<tl_fns::messages::DeleteScheduledMessages>),
+}
+
+impl LaneRequest {
+    /// Random id that names the sent message when the answer leaves it out
+    /// (`updateShortSentMessage`).
+    fn sent_random_id(&self) -> Option<i64> {
+        match self {
+            Self::Media(req) => Some(req.random_id),
+            Self::Forward(_) | Self::SendScheduled(_) | Self::DeleteScheduled(_) => None,
+        }
+    }
+
+    /// It makes new messages, which come back after a restart when it was not sent.
+    const fn is_send(&self) -> bool {
+        matches!(self, Self::Forward(_) | Self::Media(_))
+    }
+
+    async fn invoke<C: RpcClient>(
+        &self,
+        rpc: &C,
+    ) -> std::result::Result<tl_enums::Updates, InvocationError> {
+        match self {
+            Self::Forward(req) => rpc.invoke(&**req).await,
+            Self::Media(req) => rpc.invoke(&**req).await,
+            Self::SendScheduled(req) => rpc.invoke(&**req).await,
+            Self::DeleteScheduled(req) => rpc.invoke(&**req).await,
+        }
+        .map_err(Into::into)
+    }
+}
+
 struct SendMessageCommand {
     peer_id: PeerId,
     text: String,
@@ -419,6 +466,13 @@ enum SessionCommand {
     EditMessage {
         req: Box<tl_fns::messages::EditMessage>,
         reply: oneshot::Sender<Result<Option<tl_enums::Updates>>>,
+    },
+    Request {
+        req: LaneRequest,
+        reply: oneshot::Sender<Result<tl_enums::Updates>>,
+    },
+    RefuseWaitingSends {
+        reply: oneshot::Sender<usize>,
     },
     InitChannelPts {
         channel_id: ChannelId,
@@ -603,7 +657,7 @@ impl<C: RpcClient + Clone + 'static> SessionRuntime<C> {
         let actor = SessionActor {
             rpc: rpc.clone(),
             session: Arc::clone(&session),
-            updates: UpdatesHandler::new(),
+            updates: UpdatesHandler::in_background(),
             dialogs: DialogsLoader::new(),
             sender: MessageSender::default(),
             read_manager: ReadHistoryManager::new(),
@@ -627,6 +681,7 @@ impl<C: RpcClient + Clone + 'static> SessionRuntime<C> {
             dialog_entries: None,
             folder_peers: crate::folder_peers::FolderPeerWatch::default(),
             dialogs_pages: HashMap::new(),
+            dialogs_refetch: false,
             in_flight: JoinSet::new(),
             in_flight_kinds: HashMap::new(),
             history_requests: HashSet::new(),
@@ -634,8 +689,20 @@ impl<C: RpcClient + Clone + 'static> SessionRuntime<C> {
             mutations: VecDeque::new(),
             mutation_task: None,
             active_send: None,
+            sending_request: false,
+            closing: false,
             persister: None,
             persist_deadline: None,
+            updates_requests: JoinSet::new(),
+            updates_running: HashMap::new(),
+            sync_waiters: Vec::new(),
+            startup_sync_running: false,
+            startup_ran_difference: false,
+            startup_new_sessions: 0,
+            startup_sync_failed: false,
+            startup_sync_result: None,
+            startup_dialogs_result: None,
+            logged_out: false,
         };
 
         handle.spawn(actor.run());
@@ -985,16 +1052,44 @@ impl<C: RpcClient + Clone + 'static> SessionRuntime<C> {
         ids: Vec<MsgId>,
         revoke: bool,
     ) -> Result<tl_types::messages::AffectedMessages> {
+        self.queue_delete(peer_id, ids, revoke).await
+    }
+
+    /// [`Self::delete_messages`] without waiting (see [`Self::queue_edit`]).
+    pub fn queue_delete(
+        &self,
+        peer_id: PeerId,
+        ids: Vec<MsgId>,
+        revoke: bool,
+    ) -> impl Future<Output = Result<tl_types::messages::AffectedMessages>> + Send + 'static {
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
+        let queued = self
+            .cmd_tx
             .send(SessionCommand::DeleteMessages {
                 peer_id,
                 ids,
                 revoke,
                 reply: tx,
             })
-            .map_err(|_| SessionError::RuntimeClosed)?;
-        rx.await.map_err(|_| SessionError::RuntimeClosed)?
+            .is_ok();
+        async move {
+            if !queued {
+                return Err(SessionError::RuntimeClosed);
+            }
+            rx.await.map_err(|_| SessionError::RuntimeClosed)?
+        }
+    }
+
+    /// The application closes: sends and forwards that did not start yet are refused, and so are
+    /// all that come later, so they can be kept without the risk of sending them too. The one whose
+    /// request is on its way goes on; parts of it that did not start are refused as well. Resolves
+    /// with the number of sends on their way (0 or 1).
+    pub fn refuse_waiting_sends(&self) -> impl Future<Output = usize> + Send + 'static {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .cmd_tx
+            .send(SessionCommand::RefuseWaitingSends { reply: tx });
+        async move { rx.await.unwrap_or(0) }
     }
 
     /// Edits a message via `messages.editMessage` and feeds the returned `Updates` through the
@@ -1010,14 +1105,58 @@ impl<C: RpcClient + Clone + 'static> SessionRuntime<C> {
         &self,
         req: tl_fns::messages::EditMessage,
     ) -> Result<Option<tl_enums::Updates>> {
+        self.queue_edit(req).await
+    }
+
+    /// [`Self::edit_message`] without waiting: the edit is in the send / edit / delete lane when
+    /// this returns, the future resolves with the server's answer. Dropping it does not cancel
+    /// the edit.
+    pub fn queue_edit(
+        &self,
+        req: tl_fns::messages::EditMessage,
+    ) -> impl Future<Output = Result<Option<tl_enums::Updates>>> + Send + 'static {
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
+        let queued = self
+            .cmd_tx
             .send(SessionCommand::EditMessage {
                 req: Box::new(req),
                 reply: tx,
             })
-            .map_err(|_| SessionError::RuntimeClosed)?;
-        rx.await.map_err(|_| SessionError::RuntimeClosed)?
+            .is_ok();
+        async move {
+            if !queued {
+                return Err(SessionError::RuntimeClosed);
+            }
+            rx.await.map_err(|_| SessionError::RuntimeClosed)?
+        }
+    }
+
+    /// Queues `messages.forwardMessages` in the send / edit / delete lane and applies its answer,
+    /// without waiting (see [`Self::queue_edit`]).
+    pub fn queue_forward(
+        &self,
+        req: tl_fns::messages::ForwardMessages,
+    ) -> impl Future<Output = Result<tl_enums::Updates>> + Send + 'static {
+        self.queue_request(LaneRequest::Forward(Box::new(req)))
+    }
+
+    /// Queues `req` in the send / edit / delete lane and applies its answer, without waiting (see
+    /// [`Self::queue_edit`]).
+    pub fn queue_request(
+        &self,
+        req: LaneRequest,
+    ) -> impl Future<Output = Result<tl_enums::Updates>> + Send + 'static {
+        let (tx, rx) = oneshot::channel();
+        let queued = self
+            .cmd_tx
+            .send(SessionCommand::Request { req, reply: tx })
+            .is_ok();
+        async move {
+            if !queued {
+                return Err(SessionError::RuntimeClosed);
+            }
+            rx.await.map_err(|_| SessionError::RuntimeClosed)?
+        }
     }
 
     /// Initializes the PTS watermark for `channel_id` on the session actor's single
@@ -1297,18 +1436,6 @@ impl<C: RpcClient + Clone + 'static> SessionRuntime<C> {
         self.owner.handle().block_on(self.apply_updates(updates))
     }
 
-    /// Blocking wrapper around [`Self::delete_messages`].
-    pub fn delete_messages_blocking(
-        &self,
-        peer_id: PeerId,
-        ids: Vec<MsgId>,
-        revoke: bool,
-    ) -> Result<tl_types::messages::AffectedMessages> {
-        self.owner
-            .handle()
-            .block_on(self.delete_messages(peer_id, ids, revoke))
-    }
-
     /// Blocking wrapper around [`Self::init_channel_pts`].
     pub fn init_channel_pts_blocking(&self, channel_id: ChannelId, pts: i32) -> Result<()> {
         self.owner
@@ -1480,6 +1607,9 @@ struct SessionActor<C: RpcClient> {
     /// Folders with a dialogs page on its way, and the `LoadDialogsPage` callers waiting for
     /// it to finish before they get the next page (the loop used to run them one after another).
     dialogs_pages: HashMap<FolderId, VecDeque<DialogsPageReply>>,
+    /// `updates.differenceTooLong` came while a page of the main list was on its way: the list
+    /// is loaded again after it.
+    dialogs_refetch: bool,
     /// Independent network requests (history pages, typing, read receipts, keepalive pings):
     /// they run beside the loop and come back as [`Completion`]s, so incoming updates and other
     /// commands are not queued behind them.
@@ -1494,8 +1624,31 @@ struct SessionActor<C: RpcClient> {
     mutations: VecDeque<Mutation>,
     mutation_task: Option<JoinHandle<MutationDone>>,
     active_send: Option<Box<ActiveSend>>,
+    /// `mutation_task` is a request that makes new messages.
+    sending_request: bool,
+    /// The application closes: nothing new is sent.
+    closing: bool,
     persister: Option<UpdatesStatePersister>,
     persist_deadline: Option<tokio::time::Instant>,
+    /// Requests of the updates path beside the loop ([`sync`]). [`UpdatesHandler`] limits how
+    /// many there are: one for the account, [`tg_api::updates::MAX_CHANNEL_REQUESTS`] and
+    /// [`tg_api::updates::MAX_RELOAD_REQUESTS`].
+    updates_requests: JoinSet<UpdatesResponse>,
+    updates_running: HashMap<tokio::task::Id, RunningUpdatesRequest>,
+    /// Callers waiting for a difference they asked for.
+    sync_waiters: Vec<SyncWaiter>,
+    /// The first `updates.getState` / `updates.getDifference` is not answered yet.
+    startup_sync_running: bool,
+    startup_ran_difference: bool,
+    /// Sessions the main data center started until the first difference was answered.
+    startup_new_sessions: usize,
+    /// The first sync failed; it goes on being tried ([`Self::recover_startup`]).
+    startup_sync_failed: bool,
+    /// How the two halves of the startup ended; both are taken by [`Self::finish_startup`].
+    startup_sync_result: Option<Result<()>>,
+    startup_dialogs_result: Option<Result<()>>,
+    /// The server ended this login: answers still on their way are dropped.
+    logged_out: bool,
 }
 
 type HistoryKey = (PeerId, MsgId, LoadDirection);
@@ -1589,6 +1742,10 @@ enum Completion {
 /// A send, edit or delete waiting for its turn in the mutation lane.
 enum Mutation {
     Send(Box<SendMessageCommand>),
+    Request {
+        req: LaneRequest,
+        reply: oneshot::Sender<Result<tl_enums::Updates>>,
+    },
     Edit {
         req: Box<tl_fns::messages::EditMessage>,
         reply: oneshot::Sender<Result<Option<tl_enums::Updates>>>,
@@ -1612,10 +1769,22 @@ struct ActiveSend {
     out_messages: Vec<PendingMessage>,
     out_updates: Vec<tl_enums::Updates>,
     reply: oneshot::Sender<Result<SendMessageOutcome>>,
+    /// The parts that did not start are not sent any more.
+    stops_here: bool,
+}
+
+/// Why a send is refused when the application closes.
+fn closing() -> tg_api::SendMessageErrorKind {
+    tg_api::SendMessageErrorKind::Other("the application is closing".to_owned())
 }
 
 enum MutationDone {
     SendChunk(std::result::Result<tl_enums::Updates, InvocationError>),
+    Request {
+        sent_random_id: Option<i64>,
+        result: std::result::Result<tl_enums::Updates, InvocationError>,
+        reply: oneshot::Sender<Result<tl_enums::Updates>>,
+    },
     Edit {
         peer_channel: Option<ChannelId>,
         result: std::result::Result<tl_enums::Updates, tg_api::ApiError>,
@@ -1654,52 +1823,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             .updates_state_store
             .clone()
             .map(UpdatesStatePersister::spawn);
-        let startup_res = self.run_startup().await;
-        match &startup_res {
-            Ok(()) => {
-                self.ready.store(true, Ordering::Release);
-                self.ready_result = Some(Ok(()));
-                let _ = self.session_events_tx.send(SessionEvent::Ready);
-                if self.refresh_self_after_startup {
-                    let rpc = self.rpc.clone();
-                    self.self_refresh = Some(Box::pin(async move {
-                        rpc.invoke(&tl_fns::users::GetUsers {
-                            id: vec![tl_enums::InputUser::Self_],
-                        })
-                        .await
-                        .map_err(Into::into)
-                    }));
-                }
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                warn!(error = %msg, "session startup sync failed");
-                self.ready_result = Some(Err(msg.clone()));
-                // A revoked or unregistered key logs out at once instead of reporting a sync
-                // error: a client whose `RpcClient` has no auth-failure stream (or whose stream
-                // has not been read yet) gets the same logout as `MtprotoRpc`.
-                if let Some(rpc) = fatal_auth_error(err) {
-                    let _ = self
-                        .session_events_tx
-                        .send(unauthorized_logout(rpc.name.clone()));
-                } else {
-                    let _ = self.session_events_tx.send(SessionEvent::SyncError(msg));
-                }
-            }
-        }
-        let cached_err = match &startup_res {
-            Ok(()) => None,
-            Err(e) => Some(e.to_string()),
-        };
-        for waiter in self.ready_waiters.drain(..) {
-            let res = match &cached_err {
-                None => Ok(()),
-                Some(msg) => Err(SessionError::Api(tg_api::ApiError::ServerError(
-                    msg.clone(),
-                ))),
-            };
-            let _ = waiter.send(res);
-        }
+        self.run_startup().await;
 
         let mut tick = tokio::time::interval(self.config.tick_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1718,6 +1842,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                         None => break,
                         Some(SessionCommand::Shutdown { reply }) => {
                             self.drain_requests_before_shutdown().await;
+                            self.answer_before_shutdown().await;
                             let _ = self.flush_before_shutdown().await;
                             let _ = reply.send(());
                             break;
@@ -1738,8 +1863,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                             if let Err(err) = res {
                                 warn!(error = %err, "failed to process incoming update");
                             }
-                            self.drain_update_events().await;
-                            self.persist_updates_state_if_changed();
+                            self.after_updates().await;
                         }
                         Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                             warn!(skipped, "updates receiver lagged; running getDifference");
@@ -1757,15 +1881,14 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                             if let Err(err) = res {
                                 warn!(error = %err, "getDifference after lag failed");
                             }
-                            self.drain_update_events().await;
-                            self.persist_updates_state_if_changed();
+                            self.after_updates().await;
                         }
                         Some(Err(broadcast::error::RecvError::Closed)) | None => {
                             self.updates_rx = None;
                         }
                     }
                 }
-                new_sess = recv_optional_broadcast(&mut self.new_session_rx), if self.new_session_rx.is_some() => {
+                new_sess = recv_optional_broadcast(&mut self.new_session_rx), if self.new_session_rx.is_some() && !self.startup_sync_running => {
                     match new_sess {
                         Some(Ok(dc_id)) => {
                             if dc_id == self.rpc.main_dc_id() {
@@ -1778,8 +1901,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                                 if let Err(err) = res {
                                     warn!(error = %err, "getDifference on new_session_created failed");
                                 }
-                                self.drain_update_events().await;
-                                self.persist_updates_state_if_changed();
+                                self.after_updates().await;
                             }
                         }
                         Some(Err(broadcast::error::RecvError::Lagged(_))) => {
@@ -1788,8 +1910,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                                 .updates
                                 .on_new_session_created(&self.rpc, &mut access, now_ms)
                                 .await);
-                            self.drain_update_events().await;
-                            self.persist_updates_state_if_changed();
+                            self.after_updates().await;
                         }
                         Some(Err(broadcast::error::RecvError::Closed)) | None => {
                             self.new_session_rx = None;
@@ -1803,17 +1924,16 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     match auth_fail {
                         Some(Ok(err)) => {
                             warn!(code = err.code, name = %err.name, "fatal main-DC 401 received; emitting ForceLogout");
-                            let _ = self.session_events_tx.send(unauthorized_logout(err.name));
+                            self.log_out(unauthorized_logout(err.name));
                         }
                         Some(Err(broadcast::error::RecvError::Lagged(_))) => {
-                            let _ = self
-                                .session_events_tx
-                                .send(unauthorized_logout("AUTH_KEY_UNREGISTERED".to_string()));
+                            self.log_out(unauthorized_logout("AUTH_KEY_UNREGISTERED".to_string()));
                         }
                         Some(Err(broadcast::error::RecvError::Closed)) | None => {
                             self.auth_fail_rx = None;
                         }
                     }
+                    self.after_updates().await;
                 }
                 _ = sleep_until_optional(next_updates_deadline), if next_updates_deadline.is_some() => {
                     self.handle_updates_deadline().await;
@@ -1824,6 +1944,11 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 done = self.in_flight.join_next_with_id(), if !self.in_flight.is_empty() => {
                     if let Some(done) = done {
                         self.on_request_done(done).await;
+                    }
+                }
+                done = self.updates_requests.join_next_with_id(), if !self.updates_requests.is_empty() => {
+                    if let Some(done) = done {
+                        self.on_updates_request_done(done).await;
                     }
                 }
                 done = poll_optional(&mut self.mutation_task), if self.mutation_task.is_some() => {
@@ -1864,7 +1989,10 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         }
     }
 
-    async fn run_startup(&mut self) -> Result<()> {
+    /// Loads the own user and the first chats. The updates sync is only started here: the loop
+    /// applies its answer, so chats open while the server is slow with it. `ready` is set when
+    /// both are done ([`Self::finish_startup`]).
+    async fn run_startup(&mut self) {
         let now_ms = self.now_ms();
 
         // 1. Ensure self user is loaded (so Saved Messages and self name work after resume).
@@ -1906,8 +2034,6 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         } else {
             None
         };
-        let init_updates_state = self.config.init_updates_state;
-        let run_get_difference_on_start = self.config.run_get_difference_on_start;
         let load_initial_dialogs = self.config.load_initial_dialogs;
         let mut first_page = load_initial_dialogs
             .then(|| self.dialogs.prepare_next_page(0))
@@ -1918,59 +2044,9 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         if let Some(page) = &mut first_page {
             self.start_pinned_request(page);
         }
-        let started_at = self.started_at;
+        self.start_startup_sync(persisted, now_ms).await;
         let rpc = &self.rpc;
-        let session_lock = &self.session;
-        let updates = &mut self.updates;
         let dialogs = &mut self.dialogs;
-        let new_session_rx = &mut self.new_session_rx;
-
-        let updates_fut = async move {
-            if !init_updates_state {
-                // No startup `updates.getState` / `getDifference` is in flight, so clear the
-                // initial `requesting` gate so RPC-returned `apply_updates` calls are not silently
-                // dropped.
-                updates.restore_state(&PersistedUpdatesState::default(), now_ms);
-                return Ok(());
-            }
-            // Messages the startup `getDifference` brings arrived while the app was closed:
-            // add them like history so they never raise desktop notifications.
-            updates.set_startup_catch_up(true);
-            let ran_difference = async {
-                let mut access = SharedSession::new(session_lock);
-                let ran = if let Some(saved) = persisted.filter(PersistedUpdatesState::is_valid) {
-                    updates
-                        .resume_from_state(rpc, &mut access, &saved, now_ms)
-                        .await?;
-                    true
-                } else {
-                    // `updates.getState` (and, on a cold start, the auth key exchange before
-                    // it) runs with the session unlocked.
-                    let state = rpc.updates_get_state().await?;
-                    updates
-                        .initialize_with_state(rpc, &mut access, &state, now_ms)
-                        .await?;
-                    // 3. Call `updates.getDifference` on start to catch up any gap since last session.
-                    if run_get_difference_on_start {
-                        let started_ms = started_at.elapsed().as_millis() as u64;
-                        updates
-                            .on_new_session_created(rpc, &mut access, started_ms)
-                            .await?;
-                    }
-                    run_get_difference_on_start
-                };
-                Ok::<bool, tg_api::ApiError>(ran)
-            }
-            .await;
-            updates.set_startup_catch_up(false);
-            let ran_difference = ran_difference?;
-            // The startup `getDifference` was answered after any `new_session_created` the server
-            // sent for this session, so a queued notification would only repeat it.
-            if ran_difference && let Some(rx) = new_session_rx.as_mut() {
-                while rx.try_recv().is_ok() {}
-            }
-            Ok::<(), tg_api::ApiError>(())
-        };
         let dialogs_fut = async move {
             let Some(page) = first_page else {
                 return Ok(None);
@@ -1990,7 +2066,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 None
             }
         };
-        let (updates_res, dialogs_res, self_res) = tokio::join!(updates_fut, dialogs_fut, self_fut);
+        let (dialogs_res, self_res) = tokio::join!(dialogs_fut, self_fut);
 
         match self_res {
             Some(Ok(users)) => {
@@ -2005,7 +2081,10 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             }
             None => {}
         }
-        self.drain_update_events().await;
+        // The difference first, if it is here already: the chats are newer.
+        while let Some(done) = self.updates_requests.try_join_next_with_id() {
+            self.on_updates_request_done(done).await;
+        }
         if let Ok(Some(page)) = &dialogs_res {
             self.apply_dialogs_page(page).await;
         }
@@ -2013,10 +2092,40 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         while let Some(done) = self.in_flight.try_join_next_with_id() {
             self.on_request_done(done).await;
         }
-        self.persist_updates_state_if_changed();
-        updates_res?;
-        dialogs_res?;
-        Ok(())
+        self.startup_dialogs_result = Some(dialogs_res.map(|_| ()).map_err(SessionError::Api));
+        self.finish_startup();
+        self.after_updates().await;
+    }
+
+    /// Starts `updates.getState` or, from a saved state, `updates.getDifference`.
+    async fn start_startup_sync(&mut self, saved: Option<PersistedUpdatesState>, now_ms: u64) {
+        let res = if self.config.init_updates_state {
+            // Messages the startup `getDifference` brings arrived while the app was closed:
+            // they are added like history so they never raise desktop notifications.
+            let then_difference = self.config.run_get_difference_on_start;
+            self.startup_sync_running = true;
+            self.startup_ran_difference =
+                then_difference || saved.as_ref().is_some_and(PersistedUpdatesState::is_valid);
+            let mut access = SharedSession::new(&self.session);
+            self.updates
+                .start_sync(
+                    &self.rpc,
+                    &mut access,
+                    saved.as_ref(),
+                    then_difference,
+                    now_ms,
+                )
+                .await
+        } else {
+            // No startup `updates.getState` / `getDifference` is in flight, so clear the
+            // initial `requesting` gate so RPC-returned `apply_updates` calls are not silently
+            // dropped.
+            self.updates
+                .restore_state(&PersistedUpdatesState::default(), now_ms);
+            Ok(())
+        };
+        self.reply_after_sync(res, SyncReply::Startup).await;
+        self.after_updates().await;
     }
 
     async fn handle_command(&mut self, cmd: SessionCommand) {
@@ -2070,7 +2179,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     .await;
             }
             SessionCommand::SendMessage(cmd) => {
-                self.mutations.push_back(Mutation::Send(cmd));
+                self.queue_mutation(Mutation::Send(cmd));
                 self.start_next_mutation().await;
             }
             SessionCommand::MarkRead {
@@ -2146,16 +2255,12 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             }
             SessionCommand::TriggerDifference { reply } => {
                 let now_ms = self.now_ms();
-                let mut access = SharedSession::new(&self.session);
-                let res = self
+                let res = with_shared_session!(self, access => self
                     .updates
                     .on_new_session_created(&self.rpc, &mut access, now_ms)
-                    .await
-                    .map_err(SessionError::Api);
-                drop(access);
-                self.drain_update_events().await;
-                self.persist_updates_state_if_changed();
-                let _ = reply.send(res);
+                    .await);
+                self.reply_after_sync(res, SyncReply::Done(reply)).await;
+                self.after_updates().await;
             }
             SessionCommand::SetActiveChannel {
                 channel_id,
@@ -2184,17 +2289,14 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                             pts_count,
                             now_ms,
                         )
-                        .await
-                        .map_err(SessionError::Api),
+                        .await,
                     None => self
                         .updates
                         .apply_pts_only(&self.rpc, &mut access, None, pts, pts_count, now_ms)
-                        .await
-                        .map_err(SessionError::Api),
+                        .await,
                 });
-                self.drain_update_events().await;
-                self.persist_updates_state_if_changed();
-                let _ = reply.send(res);
+                self.reply_after_sync(res, SyncReply::Done(reply)).await;
+                self.after_updates().await;
             }
             SessionCommand::ApplyUpdates {
                 updates,
@@ -2206,12 +2308,10 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 let now_ms = self.now_ms();
                 let res = with_shared_session!(self, access => self
                     .updates
-                    .handle_updates(&self.rpc, &mut access, *updates, sent_random_id, now_ms)
-                    .await
-                    .map_err(SessionError::Api));
-                self.drain_update_events().await;
-                self.persist_updates_state_if_changed();
-                let _ = reply.send(res);
+                    .handle_answer(&self.rpc, &mut access, *updates, sent_random_id, now_ms)
+                    .await);
+                self.reply_after_sync(res, SyncReply::Done(reply)).await;
+                self.after_updates().await;
             }
             SessionCommand::DeleteMessages {
                 peer_id,
@@ -2229,6 +2329,10 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             }
             SessionCommand::EditMessage { req, reply } => {
                 self.mutations.push_back(Mutation::Edit { req, reply });
+                self.start_next_mutation().await;
+            }
+            SessionCommand::Request { req, reply } => {
+                self.queue_mutation(Mutation::Request { req, reply });
                 self.start_next_mutation().await;
             }
             SessionCommand::InitChannelPts {
@@ -2250,17 +2354,18 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 let res = with_shared_session!(self, access => self
                     .updates
                     .apply_channel_pts(&self.rpc, &mut access, channel_id, pts, pts_count, now_ms)
-                    .await
-                    .map_err(SessionError::Api));
-                self.drain_update_events().await;
-                self.persist_updates_state_if_changed();
-                let _ = reply.send(res);
+                    .await);
+                self.reply_after_sync(res, SyncReply::Done(reply)).await;
+                self.after_updates().await;
             }
             SessionCommand::RestoreUpdatesState { state, reply } => {
                 let now_ms = self.now_ms();
-                self.updates.restore_state(&state, now_ms);
-                self.persist_updates_state_if_changed();
-                let _ = reply.send(Ok(()));
+                let res = with_shared_session!(self, access => self
+                    .updates
+                    .restore_state_in_background(&self.rpc, &mut access, &state, now_ms)
+                    .await);
+                self.after_updates().await;
+                let _ = reply.send(res.map_err(SessionError::Api));
             }
             SessionCommand::OnReconnect {
                 restart_sessions,
@@ -2276,18 +2381,15 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 let res = with_shared_session!(self, access => self
                     .updates
                     .on_reconnect(&self.rpc, &mut access, now_ms)
-                    .await
-                    .map_err(SessionError::Api));
-                self.drain_update_events().await;
-                self.persist_updates_state_if_changed();
-                let _ = reply.send(res);
+                    .await);
+                self.reply_after_sync(res, SyncReply::Done(reply)).await;
+                self.after_updates().await;
             }
             SessionCommand::OnWakeFromSleep {
                 force_resync,
                 reply,
             } => {
-                let res = self.handle_wake_from_sleep(force_resync).await;
-                let _ = reply.send(res);
+                self.handle_wake_from_sleep(force_resync, reply).await;
             }
             SessionCommand::PersistedUpdatesState { reply } => {
                 let _ = reply.send(self.updates.export_state());
@@ -2328,6 +2430,18 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                         let _ = reply.send(Ok(presence));
                     }
                 }
+            }
+            SessionCommand::RefuseWaitingSends { reply } => {
+                self.closing = true;
+                if let Some(send) = &mut self.active_send {
+                    send.stops_here = true;
+                }
+                for mutation in std::mem::take(&mut self.mutations) {
+                    self.queue_mutation(mutation);
+                }
+                let sending = self.active_send.is_some()
+                    || (self.mutation_task.is_some() && self.sending_request);
+                let _ = reply.send(usize::from(sending));
             }
             SessionCommand::Shutdown { reply } => {
                 let _ = reply.send(());
@@ -2393,6 +2507,14 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
     /// The page of `folder_id` finished: the next waiting caller (if any) gets the next page.
     fn next_waiting_dialogs_page(&mut self, folder_id: FolderId) {
         let mut waiting = self.dialogs_pages.remove(&folder_id).unwrap_or_default();
+        if folder_id == 0 && std::mem::take(&mut self.dialogs_refetch) {
+            self.dialogs.reset_folder(0);
+            self.start_dialogs_page(0, None);
+            for reply in waiting {
+                self.start_dialogs_page(0, Some(reply));
+            }
+            return;
+        }
         if let Some(next) = waiting.pop_front() {
             self.start_dialogs_page(folder_id, Some(next));
             if let Some(queue) = self.dialogs_pages.get_mut(&folder_id) {
@@ -2605,14 +2727,28 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                         let slice = tg_api::parse_history_result(around_id, direction, response);
                         self.dialogs
                             .register_peers_from_tl(&slice.users, &slice.chats);
+                        slice.apply_to_session(&mut *self.session.write().await, peer_id);
                         if let Some(ch_id) = peer_id.to_channel()
                             && let Some(pts) = slice.channel_pts
                         {
-                            self.updates.init_channel_pts(ch_id, pts);
-                            self.persist_updates_state_if_changed();
+                            if self.updates.channel_pts(ch_id).is_some() {
+                                // `ChannelData::ptsReceived`: a newer `pts` than what is applied
+                                // is a gap, not a new state. The page may be an older one, and
+                                // the updates before this `pts` may be on their way.
+                                let now_ms = self.now_ms();
+                                let applied = with_shared_session!(self, access => self
+                                    .updates
+                                    .apply_channel_pts(&self.rpc, &mut access, ch_id, pts, 0, now_ms)
+                                    .await);
+                                if let Err(err) = applied {
+                                    warn!(error = %err, "failed to apply the pts of a history page");
+                                }
+                                self.after_updates().await;
+                            } else {
+                                self.updates.init_channel_pts(ch_id, pts);
+                                self.persist_updates_state_if_changed();
+                            }
                         }
-                        let mut session = self.session.write().await;
-                        slice.apply_to_session(&mut session, peer_id);
                         Ok(Some(slice))
                     }
                     Err(err) => Err(SessionError::Api(tg_api::ApiError::Invocation(err))),
@@ -2688,11 +2824,25 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                         if let Err(resync_err) = res {
                             warn!(error = %resync_err, "updates resync after failed ping failed");
                         }
-                        self.drain_update_events().await;
-                        self.persist_updates_state_if_changed();
+                        self.after_updates().await;
                     }
                 }
             }
+        }
+    }
+
+    /// Puts `mutation` at the end of the lane, or refuses it when it is a send and the application
+    /// closes.
+    fn queue_mutation(&mut self, mutation: Mutation) {
+        let refused = || SessionError::SendMessage(closing());
+        match mutation {
+            Mutation::Send(cmd) if self.closing => {
+                let _ = cmd.reply.send(Err(refused()));
+            }
+            Mutation::Request { req, reply } if self.closing && req.is_send() => {
+                let _ = reply.send(Err(refused()));
+            }
+            other => self.mutations.push_back(other),
         }
     }
 
@@ -2702,8 +2852,19 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             let Some(next) = self.mutations.pop_front() else {
                 return;
             };
+            self.sending_request = matches!(&next, Mutation::Request { req, .. } if req.is_send());
             match next {
                 Mutation::Send(cmd) => self.start_send(*cmd).await,
+                Mutation::Request { req, reply } => {
+                    let rpc = self.rpc.clone();
+                    self.spawn_mutation(async move {
+                        MutationDone::Request {
+                            sent_random_id: req.sent_random_id(),
+                            result: req.invoke(&rpc).await,
+                            reply,
+                        }
+                    });
+                }
                 Mutation::Edit { req, reply } => {
                     // Match `Api::EditMessage` (`api/api_editing.cpp:356, 426`).
                     let peer_channel = match &req.peer {
@@ -2799,6 +2960,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 reply_to,
                 options,
                 reply,
+                stops_here: false,
             });
             self.send_next_chunk(send).await;
             return;
@@ -2862,6 +3024,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             reply_to,
             options,
             reply,
+            stops_here: false,
         });
         self.send_next_chunk(send).await;
     }
@@ -2875,14 +3038,17 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 reply,
                 ..
             } = *send;
-            self.drain_update_events().await;
-            self.persist_updates_state_if_changed();
+            self.after_updates().await;
             let _ = reply.send(Ok(SendMessageOutcome {
                 messages: out_messages,
                 updates: out_updates,
             }));
             return;
         };
+        if send.stops_here {
+            self.fail_send(*send, closing()).await;
+            return;
+        }
         let request = PreparedChunkRequest::new(
             send.input_peer.clone(),
             chunk,
@@ -2922,6 +3088,14 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 result,
                 reply,
             } => self.on_edit_done(peer_channel, result, reply).await,
+            MutationDone::Request {
+                sent_random_id,
+                result,
+                reply,
+            } => {
+                self.on_request_answered(sent_random_id, result, reply)
+                    .await
+            }
             MutationDone::Delete {
                 peer_id,
                 ids,
@@ -2948,7 +3122,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 let mut access = SharedSession::new(&self.session);
                 if let Err(err) = self
                     .updates
-                    .handle_updates(
+                    .handle_answer(
                         &self.rpc,
                         &mut access,
                         batch.clone(),
@@ -2960,6 +3134,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     warn!(error = %err, "failed to apply sendMessage updates");
                 }
                 drop(access);
+                self.after_updates().await;
                 send.out_messages.push(pending);
                 send.out_updates.push(batch);
                 send.next += 1;
@@ -2984,7 +3159,20 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 }
             }
         }
-        let _ = send.reply.send(Err(SessionError::SendMessage(kind)));
+        let error = if send.out_messages.is_empty() {
+            SessionError::SendMessage(kind)
+        } else {
+            self.drain_update_events().await;
+            self.persist_updates_state_if_changed();
+            SessionError::SendMessagePartly {
+                kind,
+                sent: Box::new(SendMessageOutcome {
+                    messages: send.out_messages,
+                    updates: send.out_updates,
+                }),
+            }
+        };
+        let _ = send.reply.send(Err(error));
     }
 
     async fn on_edit_done(
@@ -3001,14 +3189,14 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         match result {
             Ok(updates) => {
                 let now_ms = self.now_ms();
-                let apply_res = with_shared_session!(self, access => self
+                let res = with_shared_session!(self, access => self
                     .updates
-                    .handle_updates(&self.rpc, &mut access, updates.clone(), None, now_ms)
-                    .await
-                    .map_err(SessionError::Api));
-                self.drain_update_events().await;
-                self.persist_updates_state_if_changed();
-                let _ = reply.send(apply_res.map(|()| Some(updates)));
+                    .handle_answer(&self.rpc, &mut access, updates.clone(), None, now_ms)
+                    .await);
+                let updates = Box::new(updates);
+                self.reply_after_sync(res, SyncReply::Edited { updates, reply })
+                    .await;
+                self.after_updates().await;
             }
             Err(tg_api::ApiError::Invocation(tg_api::InvocationError::Rpc(ref r)))
                 if r.name == "MESSAGE_NOT_MODIFIED" =>
@@ -3028,7 +3216,6 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                         self.updates
                             .handle_updates(&self.rpc, &mut access, too_long, None, now_ms)
                             .await
-                            .map_err(SessionError::Api)
                     } else {
                         Ok(())
                     }
@@ -3036,19 +3223,40 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     self.updates
                         .on_new_session_created(&self.rpc, &mut access, now_ms)
                         .await
-                        .map_err(SessionError::Api)
                 });
-                self.drain_update_events().await;
-                self.persist_updates_state_if_changed();
-                if let Err(err) = sync_res {
-                    warn!(error = %err, "difference sync after MESSAGE_NOT_MODIFIED failed");
-                }
-                let _ = reply.send(Ok(None));
+                self.reply_after_sync(sync_res, SyncReply::NotModified(reply))
+                    .await;
+                self.after_updates().await;
             }
             Err(err) => {
                 let _ = reply.send(Err(SessionError::Api(err)));
             }
         }
+    }
+
+    async fn on_request_answered(
+        &mut self,
+        sent_random_id: Option<i64>,
+        result: std::result::Result<tl_enums::Updates, InvocationError>,
+        reply: oneshot::Sender<Result<tl_enums::Updates>>,
+    ) {
+        let updates = match result {
+            Ok(updates) => updates,
+            Err(err) => {
+                let kind = tg_api::map_send_message_error(&err);
+                let _ = reply.send(Err(SessionError::SendMessage(kind)));
+                return;
+            }
+        };
+        let now_ms = self.now_ms();
+        let applied = with_shared_session!(self, access => self
+            .updates
+            .handle_answer(&self.rpc, &mut access, updates.clone(), sent_random_id, now_ms)
+            .await);
+        let updates = Box::new(updates);
+        self.reply_after_sync(applied, SyncReply::Answered { updates, reply })
+            .await;
+        self.after_updates().await;
     }
 
     async fn on_delete_done(
@@ -3064,36 +3272,25 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 let now_ms = self.now_ms();
                 let pts_res = with_shared_session!(self, access => {
                     access.get().await.delete_messages(peer_id, &ids);
-                    match peer_id.to_channel() {
-                        Some(channel_id) => self
-                            .updates
-                            .apply_channel_pts(
-                                &self.rpc,
-                                &mut access,
-                                channel_id,
-                                affected.pts,
-                                affected.pts_count,
-                                now_ms,
-                            )
-                            .await
-                            .map_err(SessionError::Api),
-                        None => self
-                            .updates
-                            .apply_pts_only(
-                                &self.rpc,
-                                &mut access,
-                                None,
-                                affected.pts,
-                                affected.pts_count,
-                                now_ms,
-                            )
-                            .await
-                            .map_err(SessionError::Api),
-                    }
+                    self.updates
+                        .apply_deleted_messages(
+                            &self.rpc,
+                            &mut access,
+                            peer_id.to_channel(),
+                            &ids,
+                            affected.pts,
+                            affected.pts_count,
+                            now_ms,
+                        )
+                        .await
                 });
-                self.drain_update_events().await;
-                self.persist_updates_state_if_changed();
-                let _ = reply.send(pts_res.map(|()| affected));
+                if let Err(err) = pts_res {
+                    warn!(error = %err, "failed to apply the pts of a deletion");
+                }
+                self.after_updates().await;
+                // The messages are gone here and on the server, whatever a difference that the
+                // `pts` leads to says.
+                let _ = reply.send(Ok(affected));
             }
             Err(err) => {
                 let _ = reply.send(Err(SessionError::Api(err)));
@@ -3143,35 +3340,36 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         if let Err(err) = res {
             warn!(error = %err, "updates deadline tick failed");
         }
-        self.drain_update_events().await;
-        self.persist_updates_state_if_changed();
+        self.after_updates().await;
     }
 
     /// The keepalive ping runs beside the loop like the idle one in [`Self::handle_tick`]
     /// (tdesktop's `Updates::checkLastUpdate` never waits for the pong), so a wake with no
     /// network does not stall commands until the connection is back. A failed ping resyncs
     /// in [`Self::on_request_done`] unless this call already resynced.
-    async fn handle_wake_from_sleep(&mut self, force_resync: bool) -> Result<bool> {
+    async fn handle_wake_from_sleep(
+        &mut self,
+        force_resync: bool,
+        reply: oneshot::Sender<Result<bool>>,
+    ) {
         let now_ms = self.now_ms();
         let need_ping = self.updates.check_last_update(true, now_ms);
         let acted = need_ping || force_resync;
         if acted {
             self.start_ping(!force_resync);
         }
-        if force_resync {
-            let now_ms = self.now_ms();
-            // Match `Api::Updates::applyDifferenceSlice` -> `History::addNewMessage`
-            // (`api/api_updates.cpp`, `history/history.cpp`).
-            let res = with_shared_session!(self, access => self
-                .updates
-                .on_reconnect(&self.rpc, &mut access, now_ms)
-                .await
-                .map_err(SessionError::Api));
-            self.drain_update_events().await;
-            self.persist_updates_state_if_changed();
-            res?;
+        if !force_resync {
+            let _ = reply.send(Ok(acted));
+            return;
         }
-        Ok(acted)
+        let now_ms = self.now_ms();
+        let res = with_shared_session!(self, access => self
+            .updates
+            .on_reconnect(&self.rpc, &mut access, now_ms)
+            .await);
+        self.reply_after_sync(res, SyncReply::Woke { acted, reply })
+            .await;
+        self.after_updates().await;
     }
 
     /// Sends a keepalive ping beside the loop unless one is already in flight; its result
@@ -3210,7 +3408,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         if let Err(err) = res {
             warn!(error = %err, "updates tick failed");
         }
-        self.drain_update_events().await;
+        self.after_updates().await;
 
         // 2. Idle keepalive ping (`kNoUpdatesTimeout` / `kNoUpdatesAfterSleepTimeout`), sent
         //    beside the loop; a failure resyncs in `on_request_done`.
@@ -3474,8 +3672,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             }
         }
         drop(access);
-        self.drain_update_events().await;
-        self.persist_updates_state_if_changed();
+        self.after_updates().await;
     }
 
     async fn drain_update_events(&mut self) {
@@ -3504,7 +3701,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     message,
                     entities,
                 } => {
-                    let _ = self.session_events_tx.send(SessionEvent::ForceLogout {
+                    self.log_out(SessionEvent::ForceLogout {
                         reason: LogoutReason::ServerDrop {
                             notification_type,
                             message,
@@ -3635,8 +3832,12 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             // `updates.differenceTooLong`: reset main dialog pagination and refetch dialogs
             // so dialog unread counts, top messages, and channel PTSs resynchronize with the server.
             // The page goes out beside the loop like any other (TGB-2917).
-            self.dialogs.reset_folder(0);
-            self.start_dialogs_page(0, None);
+            if self.dialogs_pages.contains_key(&0) {
+                self.dialogs_refetch = true;
+            } else {
+                self.dialogs.reset_folder(0);
+                self.start_dialogs_page(0, None);
+            }
         }
     }
 

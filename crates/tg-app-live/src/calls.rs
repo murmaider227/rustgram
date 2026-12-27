@@ -7185,8 +7185,12 @@ mod tests {
             now_ms += 20;
             alice.tick(now_ms);
             bob.tick(now_ms);
+            // Both sides upload their debug log: Bob's may be the first.
             let ready = alice.active_call().is_some_and(|c| c.rating_requested)
-                && !server.lock().expect("srv").debugs.is_empty();
+                && !server.lock().expect("srv").debugs.is_empty()
+                && alice_rpc
+                    .recorded_ctors()
+                    .contains(&tl_fns::phone::SaveCallDebug::CONSTRUCTOR_ID);
             if ready {
                 break;
             }

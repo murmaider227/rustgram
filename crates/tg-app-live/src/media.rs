@@ -2631,7 +2631,8 @@ impl PlaylistProvider for LivePlaylistProvider {
                     duration_ms,
                     0,
                 );
-                let mut entry = PlaylistEntry::new(audio_id);
+                let mut entry =
+                    PlaylistEntry::new(audio_id).with_ttl(msg.ttl_media_seconds().is_some());
                 entry.unread = msg.flags.contains(MessageFlags::MEDIA_IS_UNREAD);
                 entries.push(entry);
             }
@@ -2653,8 +2654,11 @@ impl PlaylistProvider for LivePlaylistProvider {
             let channel_input = {
                 let mut guard = session.write().await;
                 let is_self = guard.self_peer_id() == context_id.peer;
+                // View-once messages are reported by their own layer once something was heard or
+                // seen (`IsViewOnceRound`, `media/player/media_player_instance.cpp`).
                 let is_incoming_unread = guard.message(context_id).is_some_and(|msg| {
                     msg.flags.contains(MessageFlags::MEDIA_IS_UNREAD)
+                        && msg.ttl_media_seconds().is_none()
                         && (!msg.flags.contains(MessageFlags::OUTGOING) || is_self)
                 });
                 if !is_incoming_unread {

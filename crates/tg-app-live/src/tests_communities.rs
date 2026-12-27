@@ -108,11 +108,11 @@ impl RpcClient for FakeRpcClient {
 
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
-            if let Some(pos) = q.iter().position(|(c, _)| *c == ctor) {
-                q.remove(pos).map(|(_, r)| r)
-            } else {
-                q.pop_front().map(|(_, r)| r)
-            }
+            // Never another request's answer: the runtime sends requests of its own at any time.
+            q.iter()
+                .position(|(c, _)| *c == ctor)
+                .and_then(|pos| q.remove(pos))
+                .map(|(_, r)| r)
         };
 
         let raw = next.unwrap_or(Err(InvocationError::Dropped))?;
@@ -733,8 +733,13 @@ fn live_moderate_messages_executes_full_rpc_sequence() {
     assert_eq!(res.banned_peers, 1);
     assert_eq!(res.community_banned_peers, 1);
 
+    // The deletion goes out in the background.
+    assert!(super::tests_reply_targets::wait_until(|| {
+        rpc.recorded_calls()
+            .iter()
+            .any(|(c, _)| *c == tl_fns::channels::DeleteMessages::CONSTRUCTOR_ID)
+    }));
     let ctors: Vec<u32> = rpc.recorded_calls().into_iter().map(|(c, _)| c).collect();
-    assert!(ctors.contains(&tl_fns::channels::DeleteMessages::CONSTRUCTOR_ID));
     assert!(ctors.contains(&tl_fns::channels::ReportSpam::CONSTRUCTOR_ID));
     assert!(ctors.contains(&tl_fns::channels::DeleteParticipantHistory::CONSTRUCTOR_ID));
     assert!(ctors.contains(&tl_fns::channels::EditBanned::CONSTRUCTOR_ID));

@@ -1,12 +1,10 @@
 //! Integration tests for all Telegram Desktop login flows against `FakeRpcClient`
 //! (`tg_api::RpcClient` + real `tg-tl` wire serialization + real `tg-crypto::srp`).
 
-mod common;
-
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{FakeRpcClient, SrpTestServer, rpc_err, sample_tl_auth, sample_tl_self_user};
+use crate::common::{FakeRpcClient, SrpTestServer, rpc_err, sample_tl_auth, sample_tl_self_user};
 use tg_api::error::{ApiError, LoginErrorKind, map_login_error};
 use tg_api::login::{
     CallStatus, HANDLE_SRP_ID_INVALID_TIMEOUT, LoginStateMachine, LoginStep, PasswordCheckMode,

@@ -48,7 +48,7 @@ use tg_app_core::history::backend::{
 };
 use tg_app_core::history::sections_model::ReplyQuote;
 use tg_app_core::info::backend::InfoBackend;
-use tg_app_core::media::backend::{MediaBackend, MediaItemId};
+use tg_app_core::media::backend::{MediaBackend, MediaItemId, MediaRef};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_core::stories::backend::StoriesBackend;
 
@@ -136,11 +136,11 @@ impl RpcClient for FakeRpcClient {
 
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
-            if let Some(pos) = q.iter().position(|(c, _)| *c == ctor) {
-                q.remove(pos).map(|(_, r)| r)
-            } else {
-                q.pop_front().map(|(_, r)| r)
-            }
+            // Never another request's answer: the runtime sends requests of its own at any time.
+            q.iter()
+                .position(|(c, _)| *c == ctor)
+                .and_then(|pos| q.remove(pos))
+                .map(|(_, r)| r)
         };
 
         let raw = next.unwrap_or(Err(InvocationError::Dropped))?;
@@ -857,6 +857,7 @@ fn send_media_supports_all_media_kinds_caption_entities_reply_silent_and_schedul
                 duration_secs: Some(3.0),
                 thumb_bytes: None,
                 spoiler: false,
+                ttl_seconds: None,
             },
             SendMediaOptions::default(),
         )
@@ -1357,7 +1358,8 @@ fn copy_media_to_clipboard_and_forward_from_media_overlay() {
             Ok(())
         })));
 
-    MediaBackend::copy_item(&h.live, MediaItemId(photo_id)).expect("copy_item");
+    let photo = MediaRef::new(bob_data_peer.0, 77, MediaItemId(photo_id));
+    MediaBackend::copy_item(&h.live, photo).expect("copy_item");
     assert_eq!(
         *copied_capture.lock().expect("lock capture"),
         Some((6, 4, 6 * 4 * 4))
@@ -1365,9 +1367,13 @@ fn copy_media_to_clipboard_and_forward_from_media_overlay() {
 
     // Forward from media overlay to Carol via chosen target + `forward_item` AND via `forward_item_to`.
     h.live.set_media_forward_target(Some(h.carol_peer));
-    MediaBackend::forward_item(&h.live, MediaItemId(photo_id)).expect("forward_item");
-    MediaBackend::forward_item_to(&h.live, MediaItemId(photo_id), h.carol_peer.0)
-        .expect("forward_item_to");
+    MediaBackend::forward_item(&h.live, photo).expect("forward_item");
+    MediaBackend::forward_item_to(&h.live, photo, h.carol_peer.0).expect("forward_item_to");
+    // The requests go out in the background, one after another.
+    assert!(super::tests_reply_targets::wait_until(|| {
+        let ctor = tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID;
+        h.fake.recorded_calls_of(ctor).len() == 2
+    }));
 
     let fwd_calls = h
         .fake
@@ -1425,8 +1431,9 @@ fn copy_media_to_clipboard_and_forward_from_media_overlay() {
         };
         s.insert_message(msg);
     });
-    assert!(MediaBackend::copy_item(&h.live, MediaItemId(protected_photo_id)).is_err());
-    assert!(MediaBackend::forward_item(&h.live, MediaItemId(protected_photo_id)).is_err());
+    let protected = MediaRef::new(bob_data_peer.0, 78, MediaItemId(protected_photo_id));
+    assert!(MediaBackend::copy_item(&h.live, protected).is_err());
+    assert!(MediaBackend::forward_item(&h.live, protected).is_err());
     assert_eq!(
         h.fake
             .recorded_calls_of(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID)
@@ -1967,3 +1974,100 @@ mod tests_media_send_pending;
 #[path = "tests_album_send_pending.rs"]
 #[cfg(test)]
 mod tests_album_send_pending;
+
+#[test]
+fn a_video_sent_as_gif_keeps_its_self_destruct_timer() {
+    let h = UploadTestHarness::start();
+    h.fake.set_dynamic_handler(Arc::new(move |ctor, _raw| {
+        (ctor == tl_fns::upload::SaveFilePart::CONSTRUCTOR_ID).then(|| Ok(true.to_bytes()))
+    }));
+    let mut live = h.live.clone();
+    live.stage_media_bytes("clip.mp4", synth_bytes(2048, 0x20));
+    let video = tg_app_core::history::backend::VideoAttachment {
+        width: 320,
+        height: 240,
+        duration_secs: 3,
+        size_bytes: 2048,
+        is_gif: true,
+        stripped_thumb: None,
+        fallback_rgb: ([0, 0, 0], [0, 0, 0]),
+        file_name: "clip.mp4".to_owned(),
+    };
+    let _ = HistoryBackend::send_message_extended(
+        &mut live,
+        h.bob_peer,
+        SendMessageExtended {
+            media: Some(HistoryMedia::Video(video)),
+            ttl_seconds: Some(i32::MAX),
+            ..SendMessageExtended::default()
+        },
+    );
+    assert!(live.wait_media_sends(Duration::from_secs(10)));
+    let calls = h
+        .fake
+        .recorded_calls_of(tl_fns::messages::SendMedia::CONSTRUCTOR_ID);
+    let req = tl_fns::messages::SendMedia::from_bytes(&calls[0]).expect("request");
+    let tl_enums::InputMedia::UploadedDocument(doc) = req.media else {
+        panic!("not a document");
+    };
+    assert_eq!(doc.ttl_seconds, Some(i32::MAX));
+}
+
+/// What `messages.sendMedia` gets for `request`.
+fn sent_input_media(request: SendMessageExtended) -> Result<tl_enums::InputMedia, String> {
+    let h = UploadTestHarness::start();
+    h.fake.set_dynamic_handler(Arc::new(move |ctor, _raw| {
+        (ctor == tl_fns::upload::SaveFilePart::CONSTRUCTOR_ID).then(|| Ok(true.to_bytes()))
+    }));
+    let mut live = h.live.clone();
+    live.stage_media_bytes("a.png", encode_test_png(4, 4));
+    HistoryBackend::send_message_extended(&mut live, h.bob_peer, request)?;
+    assert!(live.wait_media_sends(Duration::from_secs(10)));
+    let calls = h
+        .fake
+        .recorded_calls_of(tl_fns::messages::SendMedia::CONSTRUCTOR_ID);
+    let req = tl_fns::messages::SendMedia::from_bytes(&calls[0]).expect("request");
+    Ok(req.media)
+}
+
+fn staged_photo() -> HistoryMedia {
+    HistoryMedia::Photo(PhotoAttachment {
+        width: 4,
+        height: 4,
+        stripped_thumb: None,
+        fallback_rgb: ([0, 0, 0], [0, 0, 0]),
+        file_name: "a.png".to_owned(),
+        size_bytes: 100,
+    })
+}
+
+#[test]
+fn a_photo_goes_out_under_its_spoiler_and_with_its_timer() {
+    let media = sent_input_media(SendMessageExtended {
+        media: Some(staged_photo()),
+        spoiler: true,
+        ttl_seconds: Some(10),
+        ..SendMessageExtended::default()
+    });
+    let Ok(tl_enums::InputMedia::UploadedPhoto(photo)) = media else {
+        panic!("not a photo: {media:?}");
+    };
+    assert!(photo.spoiler);
+    assert_eq!(photo.ttl_seconds, Some(10));
+}
+
+#[test]
+fn media_that_cannot_have_a_timer_is_refused_instead_of_sent_without() {
+    let file = HistoryMedia::Document(DocumentAttachment {
+        file_name: "a.png".to_owned(),
+        size_bytes: 100,
+        mime_type: "image/png".to_owned(),
+        thumb_rgb: None,
+    });
+    let sent = sent_input_media(SendMessageExtended {
+        media: Some(file),
+        ttl_seconds: Some(i32::MAX),
+        ..SendMessageExtended::default()
+    });
+    assert!(sent.is_err(), "{sent:?}");
+}

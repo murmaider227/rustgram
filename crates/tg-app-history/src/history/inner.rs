@@ -216,8 +216,6 @@ pub enum InnerEvent {
         msg_id: MsgId,
         /// Media kind.
         kind: tg_app_info::boxes::self_destruct::ViewOnceMediaKind,
-        /// Wire `ttl_seconds`.
-        ttl_seconds: i32,
     },
     /// Report one or more messages.
     Report(Vec<MsgId>),
@@ -1117,6 +1115,10 @@ impl HistoryInnerWidget {
     pub fn selected_quote_for_msg(&self, msg_id: MsgId) -> Option<ReplyQuote> {
         let idx = self.messages.iter().position(|m| m.id == msg_id)?;
         let msg = &self.messages[idx];
+        if msg.extra.restricted {
+            // `Message::selectedQuote`: the server's reason is not the message's text.
+            return None;
+        }
         let full = to_hist_full(FullMsgId {
             peer: self.peer_id,
             msg: msg_id,
@@ -3408,12 +3410,10 @@ impl HistoryInnerWidget {
                                             MediaInteraction::OpenViewOnceMedia {
                                                 msg_id,
                                                 kind,
-                                                ttl_seconds,
                                             } => {
                                                 events.push(InnerEvent::OpenViewOnceMedia {
                                                     msg_id,
                                                     kind,
-                                                    ttl_seconds,
                                                 });
                                             }
                                             MediaInteraction::OpenStory { peer_id, story_id } => {
@@ -6098,7 +6098,7 @@ fn build_context_menu_items(
         "reply",
         tg_lang::tr::lng_context_reply_msg(),
     ));
-    if has_quote_selection {
+    if has_quote_selection && !msg.extra.restricted {
         items.push(MenuItem::action("reply_quote", "Reply with Quote"));
     }
 
@@ -6125,6 +6125,7 @@ fn build_context_menu_items(
     }
 
     if msg.outgoing
+        && !msg.extra.restricted
         && (!msg.text.is_empty() || msg.extra.rich_message.is_some())
         && peer.summary.can_send
     {
@@ -6218,7 +6219,22 @@ fn build_context_menu_items(
         "select",
         tg_lang::tr::lng_context_select_msg(),
     ));
+    drop_items_of_timed_media(&mut items, msg);
     items
+}
+
+/// Drops what would keep or pass on media with a self-destruct timer
+/// (`MediaPhoto::allowsForward`, `HistoryItem::forbidsSaving`).
+fn drop_items_of_timed_media(items: &mut Vec<MenuItem>, msg: &HistoryMessage) {
+    if !msg.extra.has_timer() {
+        return;
+    }
+    items.retain(|item| {
+        !matches!(item, MenuItem::Action { id, .. } if matches!(
+            id.as_str(),
+            "forward" | "save_as" | "save_gif" | "save_ringtone" | "draw_to_reply" | "copy_text"
+        ))
+    });
 }
 
 fn suggested_save_name(msg: &HistoryMessage) -> String {

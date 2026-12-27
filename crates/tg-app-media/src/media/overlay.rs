@@ -27,8 +27,9 @@ use crate::media::video_playback::{
 };
 use crate::media::video_sound::VideoSoundOutput;
 
-use crate::media::backend::{MediaBackend, MediaItem, MediaItemId, MediaItemKind};
+use crate::media::backend::{MediaBackend, MediaItem, MediaItemId, MediaItemKind, MediaRef};
 use crate::media::controls::{PlaybackControlsAction, PlaybackControlsState, TimestampChapter};
+use crate::media::disappearing::{DisappearingEvent, ShownDisappearing};
 use crate::media::group_thumbs::{GroupThumbsStrip, album_strip_range};
 use crate::media::ocr_selection::{
     OcrOverlayState, OcrSelection, image_rect_to_screen, recognized_text_in_reading_order,
@@ -84,6 +85,21 @@ impl GalleryNavigator {
         Self {
             items,
             current_index,
+        }
+    }
+
+    /// Moves to the item of message `msg_id` when it shows the same media: the chat may have it
+    /// more than once.
+    fn focus_message(&mut self, msg_id: i32) {
+        let Some(id) = self.current().map(|item| item.id) else {
+            return;
+        };
+        if let Some(index) = self
+            .items
+            .iter()
+            .position(|item| item.id == id && item.msg_id == msg_id)
+        {
+            self.current_index = index;
         }
     }
 
@@ -303,7 +319,7 @@ pub enum OverlayEvent {
         msg_id: i32,
     },
     /// User clicked "Forward".
-    Forward(MediaItemId),
+    Forward(MediaRef),
     /// User deleted `item_id`.
     Deleted(MediaItemId),
     /// Media was saved to `path`.
@@ -315,8 +331,8 @@ pub enum OverlayEvent {
     /// Opening an executable, unknown-extension, extensionless, or IP-revealing item requires
     /// explicit user confirmation (`Data::LaunchWithWarning`).
     ConfirmOpenExternal {
-        /// Target media item ID.
-        item_id: MediaItemId,
+        /// Target media item.
+        item: MediaRef,
         /// Sanitized display filename.
         file_name: String,
     },
@@ -399,6 +415,11 @@ pub struct MediaOverlayWidget {
     video_sound: Option<VideoSoundOutput>,
     /// Mirrors the shared video volume into the saved settings (TGB-3050).
     volume_sync: crate::media::VideoVolumeSync,
+    /// The view-once or timed item shown now, if it is one.
+    disappearing: Option<ShownDisappearing>,
+    disappearing_events: Vec<DisappearingEvent>,
+    /// Something besides the viewer shows protected content in the window.
+    protected_elsewhere: bool,
 }
 
 impl Default for MediaOverlayWidget {
@@ -450,6 +471,9 @@ impl MediaOverlayWidget {
             controls_fade: ControlsFade::default(),
             video_sound: None,
             volume_sync: crate::media::VideoVolumeSync::new(),
+            disappearing: None,
+            disappearing_events: Vec::new(),
+            protected_elsewhere: false,
         }
     }
 
@@ -541,10 +565,21 @@ impl MediaOverlayWidget {
                 .is_some_and(|item| !item.allows_save || !item.allows_forward)
     }
 
+    /// Whether the window shows protected content outside the viewer (the view-once voice and
+    /// video message layer): [`Self::sync_screenshot_protection`] protects it as well.
+    pub fn set_protected_elsewhere(&mut self, protected: bool) {
+        self.protected_elsewhere = protected;
+    }
+
+    /// What happened to view-once and timed media since the last call.
+    pub fn take_disappearing_events(&mut self) -> Vec<DisappearingEvent> {
+        std::mem::take(&mut self.disappearing_events)
+    }
+
     /// Synchronizes Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` for `hwnd`
     /// with [`Self::content_needs_screenshot_protection`].
     pub fn sync_screenshot_protection(&mut self, hwnd: isize) {
-        let needed = self.content_needs_screenshot_protection();
+        let needed = self.protected_elsewhere || self.content_needs_screenshot_protection();
         match self.protection_reason {
             Some(id) => {
                 let _ = self.screenshot_protection.set_reason_window(id, hwnd);
@@ -662,8 +697,52 @@ impl MediaOverlayWidget {
         &mut self.controls
     }
 
+    /// The item on screen goes away: view-once media that was shown is used up.
+    fn finish_disappearing(&mut self) {
+        let finished = self.disappearing.take();
+        self.disappearing_events
+            .extend(finished.and_then(ShownDisappearing::closed));
+    }
+
+    /// Reports the first painted frame of self-destructing media and closes the viewer when its
+    /// countdown ends; a video plays to its end first (`_ttlDeferredClose`).
+    fn step_disappearing(&mut self, ctx: &egui::Context, world_now_ms: i64) {
+        let Some(shown) = self.disappearing.as_mut() else {
+            return;
+        };
+        let (painted, playing) = match &self.content {
+            ActiveContent::Photo { texture, .. } => (texture.is_some(), false),
+            ActiveContent::Video {
+                player, texture, ..
+            } => (
+                texture.is_some(),
+                // A GIF starts again and again: there is no end to wait for.
+                !self
+                    .gallery
+                    .current()
+                    .is_some_and(|item| item.kind.loops_by_default())
+                    && player.stage() != PlayerStage::Finished,
+            ),
+            _ => (false, false),
+        };
+        if painted {
+            self.disappearing_events
+                .extend(shown.first_frame(world_now_ms));
+        }
+        let Some(left_ms) = shown.left_ms(world_now_ms) else {
+            return;
+        };
+        if left_ms == 0 && !playing {
+            self.close();
+        } else {
+            let next = u64::try_from(left_ms.clamp(50, 1_000)).unwrap_or(1_000);
+            ctx.request_repaint_after(std::time::Duration::from_millis(next));
+        }
+    }
+
     /// Closes the overlay and releases active streaming/photo buffers.
     pub fn close(&mut self) {
+        self.finish_disappearing();
         self.open = false;
         self.content = ActiveContent::None;
         self.more_menu_open = false;
@@ -678,6 +757,7 @@ impl MediaOverlayWidget {
     /// Opens an RTMP/HLS live video stream directly inside the media overlay
     /// (`media_view_video_stream.cpp`).
     pub fn open_video_stream(&mut self, descriptor: VideoStreamDescriptor, world_now_ms: i64) {
+        self.finish_disappearing();
         let item = MediaItem {
             id: MediaItemId(descriptor.call_id as u64),
             peer_id: descriptor.peer_id,
@@ -750,6 +830,7 @@ impl MediaOverlayWidget {
             grouped_id: None,
             attached_stickers_media: None,
         };
+        self.finish_disappearing();
         self.gallery = GalleryNavigator::new(vec![item], item_id);
         self.open = true;
         self.more_menu_open = false;
@@ -816,7 +897,8 @@ impl MediaOverlayWidget {
         &mut self.playback_sponsored
     }
 
-    /// Opens `item_id` in `peer_id`'s gallery through `backend`.
+    /// Opens the viewer for `item_id` of chat `peer_id`; for a media that is in more than one
+    /// message of that chat see [`Self::open_message_item`].
     pub fn open_item(
         &mut self,
         backend: &dyn MediaBackend,
@@ -824,14 +906,47 @@ impl MediaOverlayWidget {
         item_id: MediaItemId,
         world_now_ms: i64,
     ) -> anyhow::Result<()> {
-        let mut siblings =
-            filter_gallery_siblings(backend.siblings_in_chat(peer_id, item_id), item_id);
+        let msg_id = backend
+            .siblings_in_chat(peer_id, item_id)
+            .iter()
+            .find(|item| item.id == item_id)
+            .map_or(0, |item| item.msg_id);
+        self.open_message_item(
+            backend,
+            MediaRef::new(peer_id, msg_id, item_id),
+            world_now_ms,
+        )
+    }
+
+    /// Opens the viewer for the media of one message, inside the gallery of its chat.
+    pub fn open_message_item(
+        &mut self,
+        backend: &dyn MediaBackend,
+        target: MediaRef,
+        world_now_ms: i64,
+    ) -> anyhow::Result<()> {
+        let MediaRef {
+            peer_id,
+            msg_id,
+            id: item_id,
+        } = target;
+        self.finish_disappearing();
+        let disappearing = backend.disappearing_media(target);
+        let mut siblings = if disappearing.is_some() {
+            Vec::new()
+        } else {
+            filter_gallery_siblings(backend.siblings_in_chat(peer_id, item_id), item_id)
+        };
         if siblings.is_empty()
-            && let Some(item) = backend.get_item(item_id)
+            && let Some(item) = backend.get_item(target)
         {
             siblings.push(item);
         }
         self.gallery = GalleryNavigator::new(siblings, item_id);
+        self.gallery.focus_message(msg_id);
+        self.disappearing = disappearing
+            .zip(self.gallery.current())
+            .map(|(media, item)| ShownDisappearing::new(media, item, world_now_ms));
         self.open = !self.gallery.is_empty();
         self.last_world_ms = world_now_ms;
         self.controls_fade = ControlsFade::default();
@@ -847,6 +962,7 @@ impl MediaOverlayWidget {
         resume: PipResumeState,
         world_now_ms: i64,
     ) -> anyhow::Result<()> {
+        self.finish_disappearing();
         self.volume = resume.volume.clamp(0.0, 1.0);
         self.speed = resume.speed.clamp(tg_video::SPEED_MIN, tg_video::SPEED_MAX);
         let mut siblings =
@@ -855,6 +971,7 @@ impl MediaOverlayWidget {
             siblings.push(item.clone());
         }
         self.gallery = GalleryNavigator::new(siblings, item.id);
+        self.gallery.focus_message(item.msg_id);
         self.open = !self.gallery.is_empty();
         self.last_world_ms = world_now_ms;
         self.controls_fade = ControlsFade::default();
@@ -1166,6 +1283,11 @@ impl MediaOverlayWidget {
 
         // Advance video streaming & upload frame texture.
         self.update_active_texture(ctx, world_now_ms);
+        self.step_disappearing(ctx, world_now_ms);
+        if !self.open {
+            events.push(OverlayEvent::Closed);
+            return events;
+        }
 
         // Handle keyboard shortcuts (`OverlayWidget::handleKeyPress`).
         self.handle_keyboard(ctx, backend, world_now_ms, &mut events);
@@ -1173,11 +1295,17 @@ impl MediaOverlayWidget {
             return events;
         }
 
-        let Some(item) = self.gallery.current().cloned() else {
+        let Some(mut item) = self.gallery.current().cloned() else {
             self.close();
             events.push(OverlayEvent::Closed);
             return events;
         };
+        if let Some(date_text) = self
+            .disappearing
+            .and_then(|shown| shown.date_text(&item.date_text, world_now_ms))
+        {
+            item.date_text = date_text;
+        }
 
         ensure_tdesktop_fonts(ctx);
         let colors = MediaColors::from_ctx(ctx);
@@ -1329,8 +1457,8 @@ impl MediaOverlayWidget {
                             events.push(OverlayEvent::Closed);
                             return;
                         }
-                        ThemePreviewAction::Share(id) => {
-                            events.push(OverlayEvent::Forward(id));
+                        ThemePreviewAction::Share(_) => {
+                            events.push(OverlayEvent::Forward(item.media_ref()));
                         }
                         ThemePreviewAction::Apply {
                             item_id,
@@ -1490,6 +1618,9 @@ impl MediaOverlayWidget {
                     ui.multiply_opacity(chrome_opacity);
                     self.paint_title_controls(ui, viewport_rect, &colors, &mut events);
                 });
+                if let Some(shown) = &self.disappearing {
+                    shown.paint_badge(ui, viewport_rect, item.kind, &colors);
+                }
                 if !self.open {
                     return;
                 }
@@ -2014,6 +2145,8 @@ impl MediaOverlayWidget {
                     .toggle_fullscreen_video(self.bottom_controls_skip(item));
                 self.controls.in_fullscreen = self.zoom.full_screen_video;
             }
+            // The floating window would outlive the message.
+            PlaybackControlsAction::ToPictureInPicture if self.disappearing.is_some() => {}
             PlaybackControlsAction::ToPictureInPicture => {
                 let prev = std::mem::replace(&mut self.content, ActiveContent::None);
                 if let ActiveContent::Video { player, .. } = prev {
@@ -2036,6 +2169,9 @@ impl MediaOverlayWidget {
     /// Header line of the footer (`OverlayWidget::updateHeader`): "Photo N of M" / "File N of M"
     /// inside a list, otherwise "Single Photo" or the file name.
     fn header_text(&self, item: &MediaItem) -> String {
+        if self.disappearing.is_some() {
+            return ShownDisappearing::header_text(item.kind);
+        }
         if let Some(counter) = self.gallery.counter_text() {
             return counter;
         }
@@ -2516,7 +2652,7 @@ impl MediaOverlayWidget {
                 "forward" => {
                     self.trigger_forward(item, backend, world_now_ms, events);
                 }
-                "delete" if backend.delete_item(item.id).is_ok() => {
+                "delete" if backend.delete_item(item.media_ref()).is_ok() => {
                     self.gallery.remove_current();
                     events.push(OverlayEvent::Deleted(item.id));
                     if self.gallery.is_empty() {
@@ -2573,6 +2709,9 @@ impl MediaOverlayWidget {
         world_now_ms: i64,
         events: &mut Vec<OverlayEvent>,
     ) {
+        if !item.allows_save {
+            return;
+        }
         let safe_name = tg_platform::file_safety::sanitize_filename(&item.file_name);
         let ext = tg_media::document::file_extension(&safe_name);
         let needs_warning = ext.is_empty()
@@ -2583,12 +2722,12 @@ impl MediaOverlayWidget {
             );
         if needs_warning {
             events.push(OverlayEvent::ConfirmOpenExternal {
-                item_id: item.id,
+                item: item.media_ref(),
                 file_name: safe_name,
             });
             return;
         }
-        match backend.open_in_external_app(item.id) {
+        match backend.open_in_external_app(item.media_ref()) {
             Ok(path) => {
                 self.show_toast(strings::OPENED_IN_EXTERNAL_APP, world_now_ms);
                 events.push(OverlayEvent::OpenExternal(path));
@@ -2606,6 +2745,9 @@ impl MediaOverlayWidget {
         world_now_ms: i64,
         events: &mut Vec<OverlayEvent>,
     ) {
+        if !item.allows_save {
+            return;
+        }
         let dest = match tg_platform::file_safety::resolve_safe_path_in_dir(
             &self.save_directory,
             &item.file_name,
@@ -2619,7 +2761,7 @@ impl MediaOverlayWidget {
                 return;
             }
         };
-        match backend.save_to_disk(item.id, &dest) {
+        match backend.save_to_disk(item.media_ref(), &dest) {
             Ok(saved) => {
                 let downloads = tg_lang::tr::lng_mediaview_downloads();
                 let toast = if item.kind.is_video_like() {
@@ -2646,7 +2788,7 @@ impl MediaOverlayWidget {
         world_now_ms: i64,
         events: &mut Vec<OverlayEvent>,
     ) {
-        if backend.copy_item(item.id).is_ok() {
+        if item.allows_save && backend.copy_item(item.media_ref()).is_ok() {
             self.show_toast(strings::COPIED_TO_CLIPBOARD, world_now_ms);
             events.push(OverlayEvent::Copied(item.id));
         }
@@ -2660,7 +2802,7 @@ impl MediaOverlayWidget {
         events: &mut Vec<OverlayEvent>,
     ) {
         if item.allows_forward {
-            events.push(OverlayEvent::Forward(item.id));
+            events.push(OverlayEvent::Forward(item.media_ref()));
         }
     }
 
@@ -3066,6 +3208,11 @@ fn ellipsize_single_line(ui: &Ui, text: &str, font: &FontId, max_width: f32) -> 
 #[path = "tests_uip_f.rs"]
 #[cfg(test)]
 mod tests_uip_f;
+
+#[cfg(test)]
+#[path = "tests_disappearing.rs"]
+#[cfg(test)]
+mod tests_disappearing;
 
 #[cfg(test)]
 #[path = "tests_wp74i_album_strip.rs"]
