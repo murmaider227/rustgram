@@ -126,7 +126,8 @@ fn seca_a2_overlay_save_blocks_traversal_drive_override_and_overwrites() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let save_dir = tmp.path().join("downloads");
     std::fs::create_dir_all(&save_dir).expect("mkdir");
-    let canon_save_dir = std::fs::canonicalize(&save_dir).expect("canon");
+    let canon_save_dir =
+        tg_platform::file_safety::plain_path(std::fs::canonicalize(&save_dir).expect("canon"));
 
     // Pre-create `x.bat` inside save_dir to prove we never overwrite existing files.
     let existing = save_dir.join("x.bat");

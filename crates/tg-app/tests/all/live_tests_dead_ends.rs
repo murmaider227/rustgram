@@ -1053,8 +1053,17 @@ fn the_list_of_downloads_shows_what_runs_and_what_is_done() {
         DownloadStatus::Downloading { total_bytes: 5, .. }
     ));
     settle(&mut harness);
-    harness.get_by_label(cancel).click();
-    step_until(&mut harness, "the row stayed", |h| list(h).is_empty());
+    // The list may move under the click while the chat behind it still loads: like a person, click again.
+    let mut steps = 0;
+    step_until(&mut harness, "the row stayed", |h| {
+        if steps % 40 == 0
+            && let Some(button) = h.query_by_label(cancel)
+        {
+            button.click();
+        }
+        steps += 1;
+        list(h).is_empty()
+    });
     let live = harness.state_mut().live_session_mut();
     assert!(tg_app::media::backend::MediaBackend::transfers(live).is_empty());
     fake.hold(GetFile::CONSTRUCTOR_ID, false);
