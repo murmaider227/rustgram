@@ -691,7 +691,10 @@ pub fn show_suggest_birthday_card(
                                 outcome = Some(SuggestBirthdayOutcome::Submit(bday));
                             }
                             Err(err) => {
-                                draft.error = Some(err);
+                                draft.error = Some(tg_app_core::user_error::box_error(
+                                    "profile controls",
+                                    &err,
+                                ));
                             }
                         }
                     }

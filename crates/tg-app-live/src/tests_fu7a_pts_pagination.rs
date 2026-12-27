@@ -180,6 +180,7 @@ fn channel_delete_updates(channel_id: i64, pts: i32, pts_count: i32) -> tl_enums
 
 #[test]
 fn delete_participant_history_loops_until_offset_zero_and_feeds_every_page_pts() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live, user_pid, ch_pid, ch_id) = make_live_with_peers();
     live.seed_updates_pts(100, Some((ch_id, 40)));
 

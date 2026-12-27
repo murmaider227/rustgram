@@ -17,6 +17,8 @@ use tg_ui::stand_in::Colors;
 use tg_ui::tg_style::st;
 use tg_ui::userpic::EmptyUserpic;
 
+use crate::boxes::BoxEvent;
+use crate::boxes::waits::Asked;
 use crate::info::backend::{InfoBackend, InfoPeerKind, PeerProfile};
 use tg_app_core::core_types::dto::contacts_extras::{
     ExportedContactTokenInfo, ExportedNoPaidMessagesTokenInfo,
@@ -210,6 +212,8 @@ pub struct PeerQrBoxState {
     pub free_code_mode: FreeMessagesCodeMode,
     /// Optional Unix expiration timestamp of the active temporary fee-waiver token.
     pub free_token_expires_unix: Option<i32>,
+    /// What was clicked and has to ask the server.
+    pub asked: Asked<Self>,
 }
 
 impl PeerQrBoxState {
@@ -249,6 +253,7 @@ impl PeerQrBoxState {
             can_export_free_message_token: can_export_contact_token,
             free_code_mode: FreeMessagesCodeMode::Fee,
             free_token_expires_unix: None,
+            asked: Asked::default(),
         }
     }
 
@@ -257,22 +262,70 @@ impl PeerQrBoxState {
     #[must_use]
     pub fn from_profile_with_backend(peer: &PeerProfile, backend: &dyn InfoBackend) -> Self {
         let mut state = Self::from_profile(peer);
-        if state.can_export_contact_token
-            && peer.primary_username().is_none()
-            && peer.invite_link.is_none()
-        {
-            match backend.export_contact_token() {
-                Ok(info) => state.apply_contact_token(&info),
-                Err(err) => {
-                    state.status_message = tg_app_core::user_error::share_theme_or_qr(
-                        "contacts.exportContactToken",
-                        &err,
-                    )
-                    .into_text();
-                }
-            }
+        if state.needs_token(peer) {
+            state.load_token(backend);
         }
         state
+    }
+
+    /// [`Self::from_profile_with_backend`] for a window that goes on: the box shows that it works
+    /// until the link is there.
+    #[must_use]
+    pub fn from_profile_later(peer: &PeerProfile) -> Self {
+        let mut state = Self::from_profile(peer);
+        if state.needs_token(peer) {
+            state.asked.ask(|state, backend| {
+                state.load_token(&*backend);
+                Vec::new()
+            });
+        }
+        state
+    }
+
+    fn needs_token(&self, peer: &PeerProfile) -> bool {
+        self.can_export_contact_token
+            && peer.primary_username().is_none()
+            && peer.invite_link.is_none()
+    }
+
+    fn load_token(&mut self, backend: &dyn InfoBackend) {
+        match backend.export_contact_token() {
+            Ok(info) => self.apply_contact_token(&info),
+            Err(err) => {
+                self.status_message = Self::token_error("contacts.exportContactToken", &err)
+            }
+        }
+    }
+
+    fn token_error(request: &str, raw: &str) -> Option<String> {
+        tg_app_core::user_error::share_theme_or_qr(request, raw).into_text()
+    }
+
+    /// Asks for a new temporary link to the own contact.
+    pub fn ask_contact_token(&mut self) {
+        self.asked
+            .ask(|state, backend| match backend.export_contact_token() {
+                Ok(info) => {
+                    state.apply_contact_token(&info);
+                    let done = "Temporary contact QR link refreshed";
+                    vec![BoxEvent::Toast(done.to_owned())]
+                }
+                Err(err) => Self::token_error("contacts.exportContactToken", &err)
+                    .map(BoxEvent::Toast)
+                    .into_iter()
+                    .collect(),
+            });
+    }
+
+    /// Asks for a link that lets people write without paying.
+    pub fn ask_no_paid_messages_token(&mut self, revoke: bool, temporary: bool) {
+        self.asked.ask(move |state, backend| {
+            let text = match backend.export_no_paid_messages_token(revoke, temporary) {
+                Ok(info) => Some(state.apply_no_paid_messages_token(&info, revoke, temporary)),
+                Err(err) => Self::token_error("contacts.exportNoPaidMessagesToken", &err),
+            };
+            text.map(BoxEvent::Toast).into_iter().collect()
+        });
     }
 
     /// Applies a temporary contact QR token returned by `contacts.exportContactToken`.
@@ -378,6 +431,7 @@ impl PeerQrBoxState {
             can_export_free_message_token: false,
             free_code_mode: FreeMessagesCodeMode::Fee,
             free_token_expires_unix: None,
+            asked: Asked::default(),
         }
     }
 
@@ -608,7 +662,8 @@ impl PeerQrBoxState {
                         action = Some(PeerQrBodyAction::SavePng { filename, bytes });
                     }
                     Err(err) => {
-                        self.status_message = Some(err);
+                        self.status_message =
+                            Some(tg_app_core::user_error::box_error("peer qr", &err));
                     }
                 }
             }

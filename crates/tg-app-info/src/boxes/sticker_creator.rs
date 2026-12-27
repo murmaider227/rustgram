@@ -202,7 +202,7 @@ impl StickerCreatorBoxState {
                 Ok(summary)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("sticker creator", &err));
                 Err(err)
             }
         }
@@ -303,7 +303,10 @@ impl StickerCreatorBoxState {
                                     .pick_file()
                                 && let Err(err) = self.load_file(&path)
                             {
-                                self.error = Some(err);
+                                self.error = Some(tg_app_core::user_error::box_error(
+                                    "sticker creator",
+                                    &err,
+                                ));
                             }
                         });
                     });
@@ -410,7 +413,12 @@ impl StickerCreatorBoxState {
                                     self.short_name_available = Some(true);
                                     self.error = None;
                                 }
-                                Err(err) => self.error = Some(err),
+                                Err(err) => {
+                                    self.error = Some(tg_app_core::user_error::box_error(
+                                        "sticker creator",
+                                        &err,
+                                    ))
+                                }
                             }
                         }
                         if ui.small_button("Check").clicked() {
@@ -425,7 +433,10 @@ impl StickerCreatorBoxState {
                                 }
                                 Err(err) => {
                                     self.short_name_available = Some(false);
-                                    self.error = Some(err);
+                                    self.error = Some(tg_app_core::user_error::box_error(
+                                        "sticker creator",
+                                        &err,
+                                    ));
                                 }
                             }
                         }

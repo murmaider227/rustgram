@@ -27,7 +27,7 @@ const PDI: char = '\u{2069}';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
-    /// Direction mark: counts in the cut, never drawn.
+    /// Direction mark: counts in the cut; kept only in a line with right-to-left text.
     Hidden,
     /// `Ui::Text::Colorized` sender prefix (`"You:"`).
     Sender,
@@ -246,8 +246,12 @@ pub fn message_search_snippet_with_spoilers(
         push(LEADING_ELLIPSIS, false, false);
     }
     let mut buf = [0u8; 4];
+    // Only where they change something: other lines keep the layout for text of one direction.
+    let any_direction = chars
+        .iter()
+        .any(|(c, part)| *part != Part::Hidden && tg_lang::bidi::changes_direction(*c));
     for (i, (c, part)) in chars.iter().enumerate().skip(cut) {
-        if *part == Part::Hidden {
+        if *part == Part::Hidden && !any_direction {
             continue;
         }
         let service = *part == Part::Sender || highlighted[i];
@@ -277,6 +281,17 @@ mod tests {
         let s = message_search_snippet(Some("You"), "Parity check", "parity");
         assert_eq!(s.text(), "You: Parity check");
         assert_eq!(s.service_texts(), vec!["You:", "Parity"]);
+    }
+
+    /// `PreviewWithSender`: the name and the text are isolated from each other.
+    #[test]
+    fn a_sender_does_not_turn_the_text_around() {
+        let s = message_search_snippet(Some("Bob\u{202E}"), "paid 100", "paid");
+        assert_eq!(
+            s.text(),
+            "\u{200E}\u{2068}Bob\u{202E}\u{2069}: \u{200E}\u{2068}paid 100\u{2069}"
+        );
+        assert_eq!(s.service_texts(), vec!["Bob\u{202E}", ":", "paid"]);
     }
 
     #[test]

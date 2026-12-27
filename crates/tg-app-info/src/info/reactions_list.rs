@@ -1347,7 +1347,7 @@ fn format_peer_subtitle(username: Option<&str>, date_unix: i32) -> String {
         parts.push(format!("@{u}"));
     }
     if date_unix > 0 {
-        let dt = ScheduleDateTime::from_unix_utc(i64::from(date_unix));
+        let dt = ScheduleDateTime::from_unix_local(i64::from(date_unix));
         parts.push(dt.format_display());
     }
     parts.join(" · ")

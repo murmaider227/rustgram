@@ -592,7 +592,7 @@ fn tl_document_to_data(doc: &tl_enums::Document) -> Option<DocumentData> {
     for attr in &d.attributes {
         match attr {
             tl_enums::DocumentAttribute::Filename(f) => {
-                file_name = f.file_name.clone();
+                file_name = tg_lang::bidi::file_name_without_bidi_controls(&f.file_name);
             }
             tl_enums::DocumentAttribute::ImageSize(sz) => {
                 width = Some(sz.w);

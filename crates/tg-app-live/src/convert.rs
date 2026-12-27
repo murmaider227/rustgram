@@ -235,14 +235,8 @@ pub fn history_messages_iter(
 /// supergroup, one at the end of the old group and one at the start of the new.
 #[must_use]
 pub fn displays_nothing(msg: &Message) -> bool {
-    matches!(
-        msg.service_action(),
-        Some(
-            DataServiceAction::HistoryClear
-                | DataServiceAction::ChatMigrateTo { .. }
-                | DataServiceAction::ChannelMigrateFrom { .. }
-        )
-    )
+    msg.service_action()
+        .is_some_and(crate::service_texts::is_silent)
 }
 
 /// The last message of the basic group `peer_id` came from that is not the notice about the change,
@@ -1634,6 +1628,7 @@ pub fn message_to_history_message_with_resolvers(
     };
     let extra = MessageExtra {
         caption_above: msg.flags.contains(MessageFlags::INVERT_MEDIA),
+        service_name: crate::service_texts::card_name(session, msg),
         thread_id: msg
             .reply_to
             .as_ref()
@@ -2436,8 +2431,7 @@ fn convert_message_media(
     }
 }
 
-/// History service pill for `action`: tdesktop's text where `preview_text` knows it, otherwise the
-/// structured [`UiServiceAction`].
+/// What the chat shows for `action`: a card, or tdesktop's text.
 fn history_service_action(
     session: &Session,
     msg: &Message,
@@ -2458,123 +2452,21 @@ fn history_service_action(
             } = &pinned.content
         {
             let text = crate::preview_text::message_preview_text(session, pinned);
-            let chars: Vec<char> = text.chars().collect();
-            let preview = if chars.len() > 21 {
-                let mut cut: String = chars[..16].iter().collect();
-                cut.push('\u{2026}');
-                cut
-            } else {
-                text
-            };
+            let preview = crate::preview_text::cut_pinned(&text);
             return UiServiceAction::PinnedMessage {
                 msg_id: from_data_msg(target),
                 preview,
             };
         }
     }
-    match crate::preview_text::known_service_text(session, msg, action) {
-        Some(text) => UiServiceAction::Custom(text),
-        None => convert_service_action(action, session),
-    }
-}
-
-/// Structured [`UiServiceAction`] for `action` (no message context).
-pub(crate) fn service_action_to_ui(
-    action: &DataServiceAction,
-    session: &Session,
-) -> UiServiceAction {
-    convert_service_action(action, session)
-}
-
-fn convert_service_action(action: &DataServiceAction, session: &Session) -> UiServiceAction {
+    // Cards with buttons of their own; everything else is a line of text.
     match action {
-        DataServiceAction::ChatCreate { title, .. }
-        | DataServiceAction::ChannelCreate { title } => UiServiceAction::ChatCreated {
-            title: title.clone(),
-        },
-        DataServiceAction::ChatEditTitle { title } => UiServiceAction::TitleChanged {
-            title: title.clone(),
-        },
-        DataServiceAction::PinMessage => UiServiceAction::PinnedMessage {
-            msg_id: MsgId(0),
-            preview: "a message".to_owned(),
-        },
-        DataServiceAction::ChatJoinedByLink { .. } | DataServiceAction::ChatJoinedByRequest => {
-            UiServiceAction::UserJoined {
-                name: "A user".to_owned(),
-            }
-        }
-        DataServiceAction::ChatAddUser { users } => {
-            let names: Vec<String> = users
-                .iter()
-                .map(|uid| {
-                    crate::preview_text::peer_real_name(session, DataPeerId::from_user(*uid))
-                })
-                .collect();
-            if names.len() == 1 {
-                UiServiceAction::UserJoined {
-                    name: names[0].clone(),
-                }
-            } else {
-                UiServiceAction::Custom(format!("Added {}", names.join(", ")))
-            }
-        }
-        DataServiceAction::ContactSignUp => UiServiceAction::Custom("joined Telegram".to_owned()),
-        DataServiceAction::PhoneCall {
-            video, duration, ..
-        } => {
-            let kind = if *video { "Video call" } else { "Voice call" };
-            match duration {
-                Some(secs) => UiServiceAction::Custom(format!("{kind} ({secs}s)")),
-                None => UiServiceAction::Custom(kind.to_owned()),
-            }
-        }
-        DataServiceAction::TodoCompletions {
-            completed,
-            incompleted,
-        } => UiServiceAction::TodoCompletions {
-            completed: completed.clone(),
-            incompleted: incompleted.clone(),
-        },
-        DataServiceAction::TodoAppendTasks { list } => UiServiceAction::TodoAppendTasks {
-            titles: list.iter().map(|i| i.title.text.clone()).collect(),
-        },
-        DataServiceAction::SuggestedPostApproval {
-            rejected,
-            balance_too_low,
-            reject_comment,
-            schedule_date,
-            price,
-        } => UiServiceAction::SuggestedPostApproval {
-            rejected: *rejected,
-            balance_too_low: *balance_too_low,
-            reject_comment: reject_comment.clone(),
-            schedule_date: *schedule_date,
-            price_label: price.as_ref().map(format_data_stars_amount),
-        },
-        DataServiceAction::SuggestedPostSuccess { price } => {
-            UiServiceAction::SuggestedPostSuccess {
-                price_label: format_data_stars_amount(price),
-            }
-        }
-        DataServiceAction::SuggestedPostRefund { payer_initiated } => {
-            UiServiceAction::SuggestedPostRefund {
-                payer_initiated: *payer_initiated,
-            }
-        }
-        DataServiceAction::NoForwardsToggle {
-            prev_value,
-            new_value,
-        } => UiServiceAction::NoForwardsToggle {
-            prev_value: *prev_value,
-            new_value: *new_value,
-        },
         DataServiceAction::NoForwardsRequest {
             expired,
             prev_value,
             new_value,
         } => UiServiceAction::NoForwardsRequest {
-            expired: *expired,
+            expired: crate::service_texts::request_expired(msg, *expired),
             prev_value: *prev_value,
             new_value: *new_value,
         },
@@ -2583,8 +2475,8 @@ fn convert_service_action(action: &DataServiceAction, session: &Session) -> UiSe
             month: birthday.month.clamp(1, 12),
             year: (birthday.year != 0).then_some(birthday.year),
         },
-        DataServiceAction::SuggestProfilePhoto { photo } => {
-            let (photo_id, access_hash, file_reference, is_video, stripped_thumb, fallback_rgb) =
+        DataServiceAction::SuggestProfilePhoto { photo, is_video } => {
+            let (photo_id, access_hash, file_reference, moves, stripped_thumb, fallback_rgb) =
                 if let Some(p) = photo.as_deref() {
                     let rgb = avatar_rgb_for_color_index((p.id.0 % 7) as u8);
                     (
@@ -2609,27 +2501,30 @@ fn convert_service_action(action: &DataServiceAction, session: &Session) -> UiSe
                 photo_id,
                 access_hash,
                 file_reference,
-                is_video,
+                is_video: *is_video || moves,
                 stripped_thumb,
                 fallback_rgb,
             }
         }
-        _ => UiServiceAction::Custom("Service message".to_owned()),
+        _ => {
+            let text = crate::service_texts::service_text(session, msg, action);
+            if let Some(in_chat) = crate::service_texts::topic_text_in_chat(session, msg, action) {
+                UiServiceAction::AboutTopic {
+                    in_chat,
+                    inside: text,
+                }
+            } else if matches!(action, DataServiceAction::TopicCreate { .. }) {
+                UiServiceAction::AboutTopic {
+                    in_chat: text,
+                    inside: tg_lang::tr::lng_action_topic_created_inside(),
+                }
+            } else {
+                let card = crate::service_texts::suggest_decision_text(session, msg);
+                let review = || crate::service_texts::review_text(action, &text);
+                UiServiceAction::Custom(card.or_else(review).unwrap_or(text))
+            }
+        }
     }
-}
-
-fn format_data_stars_amount(price: &tg_data::StarsAmount) -> String {
-    let sp = if price.is_ton {
-        tg_app_core::core_types::dto::monoforum::SuggestedPrice::ton_nanos(
-            price
-                .amount
-                .saturating_mul(tg_app_core::core_types::dto::monoforum::NANOS_PER_TON)
-                .saturating_add(i64::from(price.nanos)),
-        )
-    } else {
-        tg_app_core::core_types::dto::monoforum::SuggestedPrice::stars(price.amount)
-    };
-    sp.format_label()
 }
 
 /// Converts a `tg_data::Message` into an [`IncomingMessageNotification`] for `NotifyBackend`.
@@ -2650,6 +2545,7 @@ pub fn message_to_incoming_notification(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| chat_title.clone());
 
+    let mut is_service = false;
     let (text, spoiler_ranges, media_kind, is_pinned, is_contact_signup, notification_type) =
         match &msg.content {
             MessageContent::Regular { text, media } => {
@@ -2708,6 +2604,7 @@ pub fn message_to_incoming_notification(
                 )
             }
             MessageContent::Service(act) => {
+                is_service = true;
                 let pinned = matches!(**act, DataServiceAction::PinMessage);
                 let signup = matches!(**act, DataServiceAction::ContactSignUp);
                 let ntype = if pinned {
@@ -2716,7 +2613,7 @@ pub fn message_to_incoming_notification(
                     ItemNotificationType::Message
                 };
                 (
-                    tg_session::runtime::format_message_preview(msg),
+                    crate::service_texts::service_text(session, msg, act),
                     Vec::new(),
                     NotificationMediaKind::Text,
                     pinned,
@@ -2779,6 +2676,7 @@ pub fn message_to_incoming_notification(
                 .is_some_and(Message::is_outgoing)
         }),
         is_pinned,
+        is_service,
         is_from_scheduled: msg.is_from_scheduled(),
         is_contact_signup: is_contact_signup
             || msg.flags.contains(MessageFlags::IS_CONTACT_SIGN_UP),

@@ -774,6 +774,20 @@ fn instance_legacy_serialization_and_custom_file_encodings() {
     );
 }
 
+/// `st::wrap_rtl`: a name cannot turn the rest of the sentence around.
+#[test]
+fn a_name_does_not_turn_the_phrase_around_it() {
+    let inst = Instance::new();
+    let joined =
+        |name: &str| inst.format_tagged(key_ids::lng_action_user_joined, &[(tags::FROM, name)]);
+    let rest = joined("Alice").replace("Alice", "");
+    assert_eq!(
+        joined("Ali\u{202E}ce"),
+        format!("\u{2068}Ali\u{202E}ce\u{2069}{rest}")
+    );
+    assert_eq!(joined("סם"), format!("\u{2068}סם\u{2069}{rest}"));
+}
+
 #[test]
 fn hardcoded_and_date_name_helpers() {
     assert_eq!(hardcoded::faved_set_title(), "Favorite stickers");

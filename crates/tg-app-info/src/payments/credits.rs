@@ -317,7 +317,9 @@ impl StarsView {
                                 });
                                 toast = Some(msg);
                             }
-                            Err(err) => toast = Some(err),
+                            Err(err) => {
+                                toast = Some(tg_app_core::user_error::toast_error("credits", &err))
+                            }
                         }
                     }
                 }
@@ -720,7 +722,11 @@ impl StarsView {
                                                 pm.cost.stars_amount
                                             ));
                                         }
-                                        Err(err) => toast = Some(err),
+                                        Err(err) => {
+                                            toast = Some(tg_app_core::user_error::toast_error(
+                                                "credits", &err,
+                                            ))
+                                        }
                                     }
                                 }
                                 if pill_button(
@@ -852,7 +858,11 @@ impl StarsView {
                                                 "Sent {stars} Stars reaction (offline demo)."
                                             ));
                                         }
-                                        Err(err) => toast = Some(err),
+                                        Err(err) => {
+                                            toast = Some(tg_app_core::user_error::toast_error(
+                                                "credits", &err,
+                                            ))
+                                        }
                                     }
                                 }
                             });

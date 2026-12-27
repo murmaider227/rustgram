@@ -47,7 +47,9 @@ use crate::history::inline_media::HistoryMediaRuntime;
 use crate::history::media::{
     MediaAssetCache, MediaInteraction, VoicePlaybackState, format_duration, format_file_size,
 };
-use crate::history::message_text_state::{MessageTextState, ends_with_quote, measure_message_text};
+use crate::history::message_text_state::{
+    MessageTextState, measure_message_text, time_needs_own_line,
+};
 use crate::history::paint_cache::MessagePaintCache;
 use crate::history::read_gate::{BackendReadGate, Gated};
 use crate::history::sections_model::{CopiedRichText, ReplyQuote, slice_text_with_entities};
@@ -252,12 +254,11 @@ pub enum InnerEvent {
     TogglePaidReactionPrivacy(MsgId),
     /// Report a reaction on `msg_id` (`messages.reportReaction`).
     ReportMessageReaction(MsgId),
-    /// Remove all reactions by `participant_id` across this chat (`messages.deleteParticipantReactions`).
+    /// Remove all reactions of the person who reacted to `msg_id` from this chat
+    /// (`messages.deleteParticipantReactions`).
     RemoveParticipantReactions {
         /// Context message ID.
         msg_id: MsgId,
-        /// Participant whose reactions should be removed.
-        participant_id: PeerId,
     },
     /// Open the "Seen by" group read-receipts modal (`messages.getMessageReadParticipants`).
     OpenSeenBy {
@@ -524,6 +525,10 @@ pub struct HistoryInnerWidget {
     expanded_factchecks: HashSet<MsgId>,
     /// Screen-space bubble rects recorded during the most recent paint pass (for layout tests).
     last_painted_bubble_rects: HashMap<MsgId, Rect>,
+    /// Where the reaction strip above the menu was clicked, until the flight starts there.
+    reaction_picked_at: Option<Pos2>,
+    /// The button a reaction flies to: its message and key, and where it was painted.
+    reaction_target: Option<(MsgId, String, Option<Rect>)>,
     /// The message flying from the field this frame (`send_flight`).
     send_flight_row: Option<crate::history::send_flight::SendFlightRow>,
     /// Per-chat viewport read-metrics visibility tracker (`HistoryView::ReadMetricsTracker`).
@@ -649,6 +654,8 @@ impl HistoryInnerWidget {
             inline_kb_state: InlineKeyboardState::new(),
             expanded_factchecks: HashSet::new(),
             last_painted_bubble_rects: HashMap::new(),
+            reaction_picked_at: None,
+            reaction_target: None,
             send_flight_row: None,
             read_metrics: None,
             emoji_interactions:
@@ -1185,8 +1192,9 @@ impl HistoryInnerWidget {
 
     /// Returns `true` if scrolled up far enough to show the scroll-to-bottom button.
     #[must_use]
-    pub const fn show_scroll_down_button(&self) -> bool {
-        self.scrolled_up || !self.list.loaded_at_bottom
+    pub fn show_scroll_down_button(&self) -> bool {
+        // Nothing is below, or above, while the first page is not there.
+        !self.first_page_missing() && (self.scrolled_up || !self.list.loaded_at_bottom)
     }
 
     /// Returns `true` when reduced-motion / power-saving animation suppression is active.
@@ -1218,6 +1226,21 @@ impl HistoryInnerWidget {
     #[must_use]
     pub fn last_painted_bubble_rect(&self, msg_id: MsgId) -> Option<Rect> {
         self.last_painted_bubble_rects.get(&msg_id).copied()
+    }
+
+    /// Where the strip of reactions above the menu was clicked, once.
+    pub(crate) fn take_reaction_picked_at(&mut self) -> Option<Pos2> {
+        self.reaction_picked_at.take()
+    }
+
+    /// The next paint notes where the button of the reaction `key` under `msg_id` is.
+    pub(crate) fn look_for_reaction(&mut self, target: Option<(MsgId, String)>) {
+        self.reaction_target = target.map(|(msg_id, key)| (msg_id, key, None));
+    }
+
+    /// Where the button asked for with [`Self::look_for_reaction`] is.
+    pub(crate) fn found_reaction(&self) -> Option<Rect> {
+        self.reaction_target.as_ref().and_then(|target| target.2)
     }
 
     /// Sets the message the next paint draws into the send flight's layer.
@@ -1530,9 +1553,8 @@ impl HistoryInnerWidget {
         backend: &dyn HistoryBackend,
         peer_kind: PeerKind,
     ) {
-        // A place whose first page failed still has to be opened.
-        let switching =
-            self.peer_id != peer_id || (self.owner.is_some() && self.first_page_missing());
+        // A chat or a place whose first page failed still has to be opened.
+        let switching = self.peer_id != peer_id || self.first_page_missing();
         match self.page(
             peer_id,
             PageAt::Around(around_id),
@@ -1930,6 +1952,12 @@ impl HistoryInnerWidget {
             if is_unread_incoming {
                 self.unread_count = self.unread_count.saturating_add(1);
             }
+            return false;
+        }
+
+        // The first page did not come yet: it brings the message, and one alone would look like all
+        // there is (`History::addNewToLastBlock` needs `loadedAtBottom`).
+        if self.first_page_missing() && msg.id.is_regular() {
             return false;
         }
 
@@ -3267,6 +3295,16 @@ impl HistoryInnerWidget {
                                 }
                             }
                             CachedItemLayout::Message(msg_layout) => {
+                                if let Some((id, key, at)) = &mut self.reaction_target
+                                    && *id == msg.id
+                                {
+                                    let button = msg.reactions.iter().position(|r| r.emoji == *key);
+                                    let button = button
+                                        .and_then(|index| msg_layout.reaction_buttons.get(index));
+                                    *at = button.map(|button| {
+                                        hist_rect_to_egui(*button, row_origin.x, row_origin.y)
+                                    });
+                                }
                                 self.last_painted_bubble_rects.insert(
                                     msg.id,
                                     crate::history::bubble::hist_rect_to_egui(
@@ -4129,6 +4167,7 @@ impl HistoryInnerWidget {
                 .collect();
             if let Some(triggered) = self.show_message_menu(ui.ctx(), &items, &strip, &menu_style) {
                 if let Some(emoji) = triggered.strip_prefix(CONTEXT_STRIP_REACTION_PREFIX) {
+                    self.reaction_picked_at = ui.ctx().pointer_latest_pos();
                     events.push(InnerEvent::ToggleReaction {
                         msg_id: target_id,
                         emoji: emoji.to_owned(),
@@ -4176,10 +4215,7 @@ impl HistoryInnerWidget {
                         events.push(InnerEvent::ReportMessageReaction(target_id));
                     }
                     "remove_participant_reactions" => {
-                        events.push(InnerEvent::RemoveParticipantReactions {
-                            msg_id: target_id,
-                            participant_id: target_msg.from_id,
-                        });
+                        events.push(InnerEvent::RemoveParticipantReactions { msg_id: target_id });
                     }
                     "poll_voters" => events.push(InnerEvent::OpenPollVoters(target_id)),
                     "retract_vote" => events.push(InnerEvent::RetractPollVote(target_id)),
@@ -5251,7 +5287,7 @@ fn compute_item_layout_egui_with_quotes(
     // `updateSkipBlock`): the time drops to its own line only when that line is full.
     let needs_date_line_room = has_body_text && msg.reactions.is_empty() && !caption_is_above(msg);
     let time_fits_last_line = || {
-        if ends_with_quote(active_text) {
+        if time_needs_own_line(active_text) {
             return false;
         }
         let line_h = message_text_style().line_height.round() as i32;
@@ -5374,7 +5410,7 @@ fn compute_item_layout_egui_with_quotes(
             expanded_quotes,
         );
         let time_fits = !needs_date_line_room
-            || !ends_with_quote(active_text)
+            || !time_needs_own_line(active_text)
                 && last_line_fits_time(
                     ui,
                     active_text,
@@ -6229,6 +6265,29 @@ fn add_translate_item(items: &mut Vec<MenuItem>, msg: &HistoryMessage) {
     }
 }
 
+/// The only other person who reacted to `msg_id`; `None` when there are more, or when nobody
+/// knows.
+pub(super) fn only_other_reactor(
+    backend: &dyn HistoryBackend,
+    peer_id: PeerId,
+    msg_id: MsgId,
+) -> Option<PeerId> {
+    let page = backend.message_reactions_list(peer_id, msg_id, None, None, 10);
+    let page = page.ok().filter(|page| page.next_offset.is_none())?;
+    let mut others = page.entries.iter().filter(|e| !e.is_my).map(|e| e.peer_id);
+    let first = others.next()?;
+    others.all(|other| other == first).then_some(first)
+}
+
+/// Whether somebody else has put a reaction on `msg`: only that one can be reported
+/// (`Api::GetReactionReportCapabilities`). Stars are paid and are no reaction of this kind.
+fn has_reactions_of_others(msg: &HistoryMessage) -> bool {
+    msg.reactions
+        .iter()
+        .filter(|r| r.emoji != crate::history::reaction_buttons::PAID_REACTION_KEY)
+        .any(|r| r.count > u32::from(r.chosen))
+}
+
 /// Builds the message context menu in Telegram Desktop 7.4.6 order
 /// (`HistoryInner::showContextMenu`): Reply, Edit, Pin, Copy Text, Copy Link, media actions,
 /// Forward, Delete, Report, Select. Reactions are chosen from the strip above the menu.
@@ -6277,11 +6336,16 @@ pub(super) fn build_context_menu_items(
                 .with_icon(IconKind::Star),
             );
         }
-        items.push(
-            MenuItem::action("report_msg_reaction", tg_lang::tr::lng_report_reaction())
-                .with_icon(IconKind::Info),
-        );
-        if peer.can_delete && !msg.outgoing && msg.from_id != peer.summary.id {
+        let by_others = has_reactions_of_others(msg);
+        // `GetReactionReportCapabilities`: `asMegagroup()` and `isPublic()`.
+        let public_group = peer.summary.kind == PeerKind::Group && peer.summary.username.is_some();
+        if by_others && public_group {
+            items.push(
+                MenuItem::action("report_msg_reaction", tg_lang::tr::lng_report_reaction())
+                    .with_icon(IconKind::Info),
+            );
+        }
+        if by_others && peer.can_delete && !msg.outgoing && msg.from_id != peer.summary.id {
             items.push(
                 MenuItem::action(
                     "remove_participant_reactions",

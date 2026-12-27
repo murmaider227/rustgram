@@ -68,6 +68,8 @@ impl LiveSession {
         }
         // A vote or a mute clicked just before: nothing of it is kept for the next start.
         self.wait_chat_actions(QUIT_WAIT.saturating_sub(started.elapsed()));
+        // The same for a box that was saved.
+        self.wait_box_work(QUIT_WAIT.saturating_sub(started.elapsed()));
         let mut note = UnsentNote::default();
         self.unsent_messages_to_drafts();
         self.unsent_sections_to_drafts(&mut note);

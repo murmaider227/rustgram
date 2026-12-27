@@ -23,12 +23,12 @@ use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind, PeerSummary};
 
 pub(super) const SIZE: Vec2 = Vec2::new(760.0, 900.0);
 const WROTE: PeerId = PeerId(4242);
-const ROOT: MsgId = MsgId(20);
+pub(super) const ROOT: MsgId = MsgId(20);
 const PHOTO: MsgId = MsgId(1001);
 const FILE: MsgId = MsgId(1002);
-const LINK: MsgId = MsgId(1003);
+pub(super) const LINK: MsgId = MsgId(1003);
 const ANSWER: MsgId = MsgId(1004);
-const OWN: MsgId = MsgId(1005);
+pub(super) const OWN: MsgId = MsgId(1005);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Place {
@@ -66,7 +66,7 @@ impl Place {
 pub(super) struct Stage {
     pub widget: HistoryWidget,
     pub store: MockHistoryStore,
-    peer: PeerId,
+    pub peer: PeerId,
     actions: Vec<HistoryAction>,
     night: bool,
 }
@@ -75,7 +75,7 @@ pub(super) fn chat() -> PeerId {
     PeerId(-1_000_000_009_001)
 }
 
-fn message(id: i32, text: &str) -> HistoryMessage {
+pub(super) fn message(id: i32, text: &str) -> HistoryMessage {
     HistoryMessage {
         id: MsgId(id),
         peer_id: chat(),
@@ -153,7 +153,7 @@ pub(super) fn contents() -> Vec<HistoryMessage> {
     vec![photo, file, link, answer, own]
 }
 
-fn put(store: &mut MockHistoryStore, place: Place, messages: Vec<HistoryMessage>) {
+pub(super) fn put(store: &mut MockHistoryStore, place: Place, messages: Vec<HistoryMessage>) {
     let ext = &mut store.ext;
     match place {
         Place::Topic => ext.topic_messages.insert((chat(), ROOT), messages),
@@ -279,12 +279,12 @@ pub(super) fn settle(harness: &mut Harness<'static, Stage>) {
     }
 }
 
-fn shown(harness: &Harness<'static, Stage>) -> Vec<MsgId> {
+pub(super) fn shown(harness: &Harness<'static, Stage>) -> Vec<MsgId> {
     let list = harness.state().widget.list();
     list.messages().iter().map(|m| m.id).collect()
 }
 
-fn click(harness: &mut Harness<'static, Stage>, pos: Pos2, button: PointerButton) {
+pub(super) fn click(harness: &mut Harness<'static, Stage>, pos: Pos2, button: PointerButton) {
     harness.event(egui::Event::PointerMoved(pos));
     harness.step();
     for pressed in [true, false] {
@@ -301,7 +301,7 @@ fn click(harness: &mut Harness<'static, Stage>, pos: Pos2, button: PointerButton
     }
 }
 
-fn bubble(harness: &Harness<'static, Stage>, id: MsgId) -> egui::Rect {
+pub(super) fn bubble(harness: &Harness<'static, Stage>, id: MsgId) -> egui::Rect {
     harness
         .state()
         .widget
@@ -310,7 +310,7 @@ fn bubble(harness: &Harness<'static, Stage>, id: MsgId) -> egui::Rect {
         .unwrap_or_else(|| panic!("message {} is not on screen", id.0))
 }
 
-fn menu(harness: &mut Harness<'static, Stage>, id: MsgId, item: &str) {
+pub(super) fn menu(harness: &mut Harness<'static, Stage>, id: MsgId, item: &str) {
     let pos = bubble(harness, id).left_bottom() + Vec2::new(24.0, -10.0);
     click(harness, pos, PointerButton::Secondary);
     harness.get_by_label(item).click();
@@ -456,7 +456,7 @@ fn a_reply_and_an_edit_use_the_field_of_the_place() {
     }
 }
 
-fn many(count: i32) -> Vec<HistoryMessage> {
+pub(super) fn many(count: i32) -> Vec<HistoryMessage> {
     (1..=count)
         .map(|i| message(1000 + i, &format!("Message number {i}")))
         .collect()

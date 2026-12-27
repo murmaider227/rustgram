@@ -256,7 +256,9 @@ impl InlinePlayback {
         if let Some(reader) = &mut entry.reader {
             match reader.inspect_at(position_ms) {
                 Ok(_) => entry.last_error = None,
-                Err(err) => entry.last_error = Some(err),
+                Err(err) => {
+                    entry.last_error = Some(tg_app_core::user_error::box_error("inline", &err))
+                }
             }
         }
         entry.start_ms = now_ms - position_ms;
@@ -374,7 +376,7 @@ impl InlinePlayback {
                         entry.texture_stale = false;
                     }
                     Err(err) => {
-                        entry.last_error = Some(err);
+                        entry.last_error = Some(tg_app_core::user_error::box_error("inline", &err));
                     }
                 }
             }

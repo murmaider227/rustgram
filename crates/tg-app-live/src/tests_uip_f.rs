@@ -120,6 +120,7 @@ fn bot_allowed_preview_renders_tdesktop_text() {
             from_request: false,
             domain: None,
             app_id: None,
+            app_title: None,
         },
     ));
     let (text, sender, _) = row_preview(&s, bot);

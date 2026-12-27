@@ -15,8 +15,9 @@ use tg_media::document::{NameType, detect_name_type, file_extension, is_ip_revea
 use tg_platform::file_safety::sanitize_filename;
 use tg_platform::url_policy::{
     extract_url_host_range, find_suspicious_host_ranges, hidden_url_requires_confirmation,
-    validate_external_url,
+    percent_encode_non_ascii, validate_external_url,
 };
+use tg_text::char_class::is_visible_char;
 
 /// Outcome of evaluating an external URL before queuing [`WebViewHostRequest::OpenExternalUrl`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +39,8 @@ pub enum ExternalLinkAction {
 
 /// Evaluates an external URL against the shared URL policy (`tg_platform::url_policy`).
 ///
-/// - When `require_confirmation` is `false`, allowed URLs return [`ExternalLinkAction::OpenNow`].
+/// - When `require_confirmation` is `false`, allowed URLs return [`ExternalLinkAction::OpenNow`], except
+///   one whose host has letters of another script (`UiIntegration::createLinkHandler`), which returns `Confirm`.
 /// - When `require_confirmation` is `true` and `force_confirm` is `false`, trusted Telegram
 ///   domains (`telegram.org`, `telegra.ph`, `graph.org`, `telesco.pe`, `fragment.com`) over
 ///   `http`/`https` return `OpenNow`, while all other allowed URLs return `Confirm`.
@@ -55,12 +57,23 @@ pub fn evaluate_external_link(
     let Ok(validated) = validate_external_url(raw_url) else {
         return ExternalLinkAction::Rejected;
     };
-    if force_confirm || (require_confirmation && hidden_url_requires_confirmation(&validated)) {
-        let host_range = extract_url_host_range(&validated);
-        let suspicious_ranges = find_suspicious_host_ranges(&validated);
+    let suspicious_ranges = find_suspicious_host_ranges(&validated);
+    if force_confirm
+        || !suspicious_ranges.is_empty()
+        || (require_confirmation && hidden_url_requires_confirmation(&validated))
+    {
+        // Marking a letter nobody can see warns of nothing: such an address is spelt out.
+        let is_visible = suspicious_ranges
+            .iter()
+            .all(|&(from, to)| validated[from..to].chars().all(is_visible_char));
+        let (url, suspicious_ranges) = if is_visible {
+            (validated, suspicious_ranges)
+        } else {
+            (percent_encode_non_ascii(&validated), Vec::new())
+        };
         ExternalLinkAction::Confirm {
-            url: validated,
-            host_range,
+            host_range: extract_url_host_range(&url),
+            url,
             suspicious_ranges,
         }
     } else {
@@ -166,6 +179,39 @@ mod tests {
             evaluate_external_link("https://telegram.org/faq", true, true),
             ExternalLinkAction::Confirm { .. }
         ));
+    }
+
+    /// `UiIntegration::createLinkHandler`: such an address is a `HiddenUrlClickHandler`, visible or not.
+    #[test]
+    fn a_visible_address_that_looks_like_another_one_is_asked_about() {
+        assert!(matches!(
+            evaluate_external_link("https://p\u{0430}ypal.com/login", false, false),
+            ExternalLinkAction::Confirm { suspicious_ranges, .. } if suspicious_ranges == [(9, 11)]
+        ));
+        assert_eq!(
+            evaluate_external_link("https://paypal.com/login", false, false),
+            ExternalLinkAction::OpenNow("https://paypal.com/login".to_owned())
+        );
+        assert!(matches!(
+            evaluate_external_link("https://президент.рф/", false, false),
+            ExternalLinkAction::OpenNow(_)
+        ));
+    }
+
+    /// `IsVisibleCodePoint` in `HiddenUrlClickHandler::Open`: nobody can see what is marked, so it is spelt out.
+    #[test]
+    fn an_invisible_letter_of_an_address_is_shown_encoded() {
+        let ExternalLinkAction::Confirm {
+            url,
+            host_range,
+            suspicious_ranges,
+        } = evaluate_external_link("https://pay\u{200B}pal.com/login", true, false)
+        else {
+            panic!("asked about");
+        };
+        assert_eq!(url, "https://pay%E2%80%8Bpal.com/login");
+        assert_eq!(host_range, Some((8, 27)));
+        assert!(suspicious_ranges.is_empty());
     }
 
     #[test]

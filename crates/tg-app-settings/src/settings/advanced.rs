@@ -2001,7 +2001,10 @@ pub(super) fn render_proxy_editor(
                         Ok(_) => {
                             out.toast = Some(strings::PROXY_PARSED_TOAST.to_owned());
                         }
-                        Err(e) => state.proxy_form.error = Some(e),
+                        Err(e) => {
+                            state.proxy_form.error =
+                                Some(tg_app_core::user_error::box_error("advanced", &e))
+                        }
                     }
                 }
             });
@@ -2122,7 +2125,10 @@ pub(super) fn render_proxy_editor(
                         state.adding_proxy = false;
                         proxy_dirty = true;
                     }
-                    Err(e) => state.proxy_form.error = Some(e),
+                    Err(e) => {
+                        state.proxy_form.error =
+                            Some(tg_app_core::user_error::box_error("advanced", &e))
+                    }
                 }
             }
         }

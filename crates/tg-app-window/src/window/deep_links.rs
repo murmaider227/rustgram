@@ -1260,6 +1260,20 @@ pub fn question_of_link(uri: &str) -> Option<LinkQuestion> {
         DeepLink::JoinChat { hash } => Some(LinkQuestion::Invite(hash)),
         DeepLink::BusinessChatLink { slug } => Some(LinkQuestion::BusinessChat(slug)),
         DeepLink::OAuth { token } => Some(LinkQuestion::Login(oauth_url(&token))),
+        DeepLink::AddStickers {
+            short_name,
+            is_emoji,
+        } => Some(LinkQuestion::StickerSet(short_name, is_emoji)),
+        DeepLink::AddTheme { slug } => Some(LinkQuestion::Theme(slug)),
+        DeepLink::AddList { slug } => Some(LinkQuestion::Folder(slug)),
+        DeepLink::WallPaper(info)
+            if !info.is_color_or_gradient && !info.slug_or_color.is_empty() =>
+        {
+            Some(LinkQuestion::WallPaper(info.slug_or_color))
+        }
+        DeepLink::ContactToken { token, .. } if !token.is_empty() => {
+            Some(LinkQuestion::ContactToken(token))
+        }
         _ => None,
     }
 }
@@ -1980,7 +1994,12 @@ fn dispatch_resolve_link(
 
     let peer_id = match resolved {
         Ok(pid) => pid,
-        Err(err) => return DeepLinkOutcome::Toast(err),
+        Err(err) => {
+            return DeepLinkOutcome::Toast(tg_app_core::user_error::toast_error(
+                "deep links",
+                &err,
+            ));
+        }
     };
 
     // Story link: `t.me/<user>/s/<id>`

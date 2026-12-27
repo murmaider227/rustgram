@@ -11,6 +11,7 @@ mod background_edits;
 mod background_sends;
 mod bot_answers;
 pub mod bots;
+mod box_work;
 pub mod bridge;
 pub mod business;
 pub mod calls;
@@ -49,6 +50,7 @@ mod kept_sends;
 pub mod langpack;
 pub mod layer233_extras;
 mod link_answers;
+mod list_loads;
 pub mod live_extras;
 mod local_drafts;
 mod local_fields;
@@ -87,6 +89,7 @@ mod section_sends;
 mod send_rights;
 pub mod sender_badge;
 mod sent_media_cache;
+pub mod service_texts;
 pub mod session;
 pub mod settings_extra;
 mod settings_reads;
@@ -134,6 +137,8 @@ mod tests_background_sends;
 #[cfg(test)]
 mod tests_bots_miniapps;
 #[cfg(test)]
+mod tests_box_work;
+#[cfg(test)]
 mod tests_business_themes_conformance;
 #[cfg(test)]
 mod tests_calls_polls_extras;
@@ -176,6 +181,10 @@ mod tests_later_answers;
 #[cfg(test)]
 mod tests_layer233_extras;
 #[cfg(test)]
+mod tests_list_pages;
+#[cfg(test)]
+mod tests_lists_review;
+#[cfg(test)]
 mod tests_live_wiring_gaps;
 #[cfg(test)]
 mod tests_local_drafts;
@@ -210,6 +219,8 @@ mod tests_profile_info_extras;
 #[cfg(test)]
 mod tests_pts_feed_remaining;
 #[cfg(test)]
+mod tests_public_groups;
+#[cfg(test)]
 mod tests_react_older;
 #[cfg(test)]
 mod tests_reply_preview;
@@ -236,6 +247,8 @@ mod tests_seca;
 #[cfg(test)]
 mod tests_section_sends;
 #[cfg(test)]
+mod tests_service_texts;
+#[cfg(test)]
 mod tests_settings_extra;
 #[cfg(test)]
 mod tests_settings_reads;
@@ -257,6 +270,8 @@ mod tests_stories_channels_conformance;
 mod tests_tgb3136_row_spoilers;
 #[cfg(test)]
 mod tests_todo_service_updates;
+#[cfg(test)]
+mod tests_topic_icons;
 #[cfg(test)]
 mod tests_transcribe;
 #[cfg(test)]

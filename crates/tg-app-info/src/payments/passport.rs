@@ -559,7 +559,8 @@ impl PassportView {
                             toast = Some(res.notice);
                         }
                         Err(err) => {
-                            self.password_error = Some(err);
+                            self.password_error =
+                                Some(tg_app_core::user_error::box_error("passport", &err));
                         }
                     }
                 }
@@ -667,7 +668,7 @@ impl PassportView {
                                 self.sub_view = PassportSubView::AuthorizationForm;
                                 toast = Some(res.notice);
                             }
-                            Err(err) => self.password_error = Some(err),
+                            Err(err) => self.password_error = Some(tg_app_core::user_error::box_error("passport", &err)),
                         }
                     }
                 }
@@ -791,7 +792,7 @@ impl PassportView {
                                             toast = Some(res.notice);
                                         }
                                         Err(err) => {
-                                            self.reset_error = Some(err);
+                                            self.reset_error = Some(tg_app_core::user_error::box_error("passport", &err));
                                         }
                                     }
                                 }
@@ -960,7 +961,7 @@ impl PassportView {
                                 };
                                 toast = Some(msg);
                             }
-                            Err(err) => toast = Some(err),
+                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("passport", &err)),
                         }
                     } else {
                         // Jump straight to the first incomplete scope
@@ -992,7 +993,7 @@ impl PassportView {
                             };
                             toast = Some(msg);
                         }
-                        Err(err) => toast = Some(err),
+                        Err(err) => toast = Some(tg_app_core::user_error::toast_error("passport", &err)),
                     }
                 }
             });
@@ -1140,7 +1141,11 @@ impl PassportView {
                                                     "Encrypted and uploaded {slot} scan."
                                                 ));
                                             }
-                                            Err(err) => toast = Some(err),
+                                            Err(err) => {
+                                                toast = Some(tg_app_core::user_error::toast_error(
+                                                    "passport", &err,
+                                                ))
+                                            }
                                         },
                                         Err(err) => {
                                             toast =
@@ -1208,7 +1213,11 @@ impl PassportView {
                                                     .to_owned(),
                                             );
                                         }
-                                        Err(err) => toast = Some(err),
+                                        Err(err) => {
+                                            toast = Some(tg_app_core::user_error::toast_error(
+                                                "passport", &err,
+                                            ))
+                                        }
                                     },
                                     Err(err) => {
                                         toast =
@@ -1818,7 +1827,10 @@ impl PassportView {
                                     self.contact_draft.error = None;
                                     toast = Some("Verification code resent.".to_owned());
                                 }
-                                Err(err) => self.contact_draft.error = Some(err),
+                                Err(err) => {
+                                    self.contact_draft.error =
+                                        Some(tg_app_core::user_error::box_error("passport", &err))
+                                }
                             }
                         }
                         if pill_button(
@@ -1875,7 +1887,8 @@ impl PassportView {
                                 });
                             }
                             Err(err) => {
-                                self.contact_draft.error = Some(err);
+                                self.contact_draft.error =
+                                    Some(tg_app_core::user_error::box_error("passport", &err));
                             }
                         }
                     }
@@ -1905,7 +1918,9 @@ impl PassportView {
                                         toast = Some("Verification code sent.".to_owned());
                                     }
                                     Err(err) => {
-                                        self.contact_draft.error = Some(err);
+                                        self.contact_draft.error = Some(
+                                            tg_app_core::user_error::box_error("passport", &err),
+                                        );
                                     }
                                 }
                             }
@@ -1969,7 +1984,10 @@ impl PassportView {
                                     self.sub_view = PassportSubView::AuthorizationForm;
                                     toast = Some("Contact deleted.".to_owned());
                                 }
-                                Err(err) => self.contact_draft.error = Some(err),
+                                Err(err) => {
+                                    self.contact_draft.error =
+                                        Some(tg_app_core::user_error::box_error("passport", &err))
+                                }
                             }
                         }
                     });

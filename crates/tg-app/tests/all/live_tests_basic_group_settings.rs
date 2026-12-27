@@ -34,7 +34,8 @@ use tg_tl::{
     types as tl_types,
 };
 
-use crate::common::{build_widget_harness, wait_until};
+use crate::common::build_widget_harness;
+use crate::send_wait::wait_screen;
 
 const OLD: u64 = 7001;
 const NEW: u64 = 7100;
@@ -46,6 +47,8 @@ type Answer = Result<Vec<u8>, InvocationError>;
 struct FakeServer {
     answers: Arc<Mutex<HashMap<u32, Answer>>>,
     asked: Arc<Mutex<Vec<u32>>>,
+    /// Requests wait for their answers while this is set.
+    slow: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeServer {
@@ -65,6 +68,10 @@ impl FakeServer {
             .insert(F::CONSTRUCTOR_ID, Err(error));
     }
 
+    fn be_slow(&self, slow: bool) {
+        self.slow.store(slow, std::sync::atomic::Ordering::Release);
+    }
+
     fn times_asked<F: Identifiable>(&self) -> usize {
         let asked = self.asked.lock().unwrap();
         asked.iter().filter(|c| **c == F::CONSTRUCTOR_ID).count()
@@ -78,6 +85,9 @@ impl RpcClient for FakeServer {
         let bytes = req.to_bytes();
         let ctor = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         self.asked.lock().unwrap().push(ctor);
+        while self.slow.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
         let answer = self.answers.lock().unwrap().get(&ctor).cloned();
         let raw = answer.unwrap_or(Err(InvocationError::Dropped))?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
@@ -108,31 +118,9 @@ fn updates(chats: Vec<tl_enums::Chat>) -> tl_enums::Updates {
     })
 }
 
-/// `messages.migrateChat`: the old group points to the supergroup.
-fn migration() -> tl_enums::Updates {
-    let old = tl_types::Chat {
-        creator: true,
-        left: false,
-        deactivated: true,
-        call_active: false,
-        call_not_empty: false,
-        noforwards: false,
-        id: OLD as i64,
-        title: "Weekend plans".to_owned(),
-        photo: tl_enums::ChatPhoto::Empty,
-        participants_count: 4,
-        date: 1_700_000_000,
-        version: 2,
-        migrated_to: Some(tl_enums::InputChannel::InputChannel(
-            tl_types::InputChannel {
-                channel_id: NEW as i64,
-                access_hash: 77,
-            },
-        )),
-        admin_rights: None,
-        default_banned_rights: None,
-    };
-    let new = tl_types::Channel {
+/// The supergroup the group becomes.
+fn supergroup() -> tl_types::Channel {
+    tl_types::Channel {
         creator: true,
         left: false,
         broadcast: false,
@@ -186,7 +174,34 @@ fn migration() -> tl_enums::Updates {
         linked_monoforum_id: None,
         linked_community_id: None,
         pinned_msg_id: None,
+    }
+}
+
+/// `messages.migrateChat`: the old group points to the supergroup.
+fn migration() -> tl_enums::Updates {
+    let old = tl_types::Chat {
+        creator: true,
+        left: false,
+        deactivated: true,
+        call_active: false,
+        call_not_empty: false,
+        noforwards: false,
+        id: OLD as i64,
+        title: "Weekend plans".to_owned(),
+        photo: tl_enums::ChatPhoto::Empty,
+        participants_count: 4,
+        date: 1_700_000_000,
+        version: 2,
+        migrated_to: Some(tl_enums::InputChannel::InputChannel(
+            tl_types::InputChannel {
+                channel_id: NEW as i64,
+                access_hash: 77,
+            },
+        )),
+        admin_rights: None,
+        default_banned_rights: None,
     };
+    let new = supergroup();
     updates(vec![
         tl_enums::Chat::Chat(old),
         tl_enums::Chat::Channel(new),
@@ -343,6 +358,10 @@ fn topics_in_a_new_group_go_on_in_the_supergroup() {
     "Weekend plans 2".clone_into(&mut edited(window).title);
 
     click_topics(&mut harness);
+    wait_screen(&mut harness, "the answer", |h| {
+        !h.state().ctrl.box_host().is_waiting()
+    });
+    steps(&mut harness, 3);
 
     let window = harness.state_mut();
     assert_eq!(
@@ -403,7 +422,7 @@ fn a_refused_migration_is_told_where_the_person_is() {
 
     click_topics(&mut harness);
 
-    wait_until(&mut harness, 5, "the error is on screen", |h| {
+    wait_screen(&mut harness, "the error is on screen", |h| {
         h.state().ctrl.layer_stack().toast_text().is_some()
     });
     let window = harness.state_mut();
@@ -434,9 +453,186 @@ fn a_basic_group_is_not_offered_what_it_cannot_have() {
     harness.get_by_label(&permissions);
 
     click_topics(&mut harness);
+    wait_screen(&mut harness, "the answer", |h| {
+        !h.state().ctrl.box_host().is_waiting()
+    });
     for label in only_supergroups {
         harness.get_by_label(label);
     }
+}
+
+/// The box for a new channel, at the step that saves.
+fn new_channel() -> BoxKind {
+    use tg_app::boxes::create_peer::{ChannelVisibility, CreateChannelBoxState, CreateChannelStep};
+    let mut state = CreateChannelBoxState::new();
+    state.name = "Weekend news".to_owned();
+    state.visibility = ChannelVisibility::Private;
+    state.step = CreateChannelStep::ChannelType;
+    BoxKind::CreateChannel(state)
+}
+
+fn created() -> tl_enums::Updates {
+    let mut channel = supergroup();
+    channel.id = 7200;
+    channel.title = "Weekend news".to_owned();
+    channel.megagroup = false;
+    channel.broadcast = true;
+    updates(vec![tl_enums::Chat::Channel(channel)])
+}
+
+fn window_with(kind: BoxKind) -> Harness<'static, Window> {
+    let (window, _) = group_window();
+    let mut harness = build_widget_harness(window, Vec2::new(1024.0, 768.0), |ui, w| {
+        w.ctrl.show(ui);
+    });
+    let colors = tg_app::info::colors::InfoColors::default();
+    let host = harness.state_mut().ctrl.box_host_mut();
+    host.push_immediate(kind, &colors);
+    steps(&mut harness, 3);
+    harness
+}
+
+fn steps(harness: &mut Harness<'_, Window>, count: usize) {
+    for _ in 0..count {
+        harness.step();
+    }
+}
+
+/// Requests this thread waited for: it is the one that draws.
+fn waited_for(run: impl FnOnce()) -> Vec<&'static str> {
+    use tg_app_core::core_types::drawing_thread;
+    static WAITED: Mutex<Vec<(std::thread::ThreadId, &'static str)>> = Mutex::new(Vec::new());
+    drawing_thread::watch(|name| {
+        let me = std::thread::current().id();
+        WAITED.lock().unwrap().push((me, name));
+    });
+    let before = drawing_thread::mark(true);
+    run();
+    drawing_thread::mark(before);
+    let me = std::thread::current().id();
+    let waited = WAITED.lock().unwrap();
+    waited.iter().filter(|w| w.0 == me).map(|w| w.1).collect()
+}
+
+#[test]
+fn the_window_goes_on_while_a_channel_is_created() {
+    let mut harness = window_with(new_channel());
+    let server = harness.state().server.clone();
+    server.be_slow(true);
+    server.refuse::<tl_fns::channels::CreateChannel>("USER_RESTRICTED");
+    let save = tg_lang::tr::lng_settings_save();
+    let waited = waited_for(|| {
+        harness.get_by_label(&save).click();
+        steps(&mut harness, 5);
+        // The button turns; a second click asks nothing.
+        harness.get_by_label(&save).click();
+        steps(&mut harness, 5);
+    });
+    assert_eq!(waited, Vec::<&str>::new());
+    assert!(harness.state().ctrl.box_host().is_waiting());
+
+    server.be_slow(false);
+    wait_screen(&mut harness, "the answer", |h| {
+        !h.state().ctrl.box_host().is_waiting()
+    });
+    assert_eq!(server.times_asked::<tl_fns::channels::CreateChannel>(), 1);
+    let Some(BoxKind::CreateChannel(state)) = harness.state().ctrl.box_host().top_kind() else {
+        panic!("the box is gone with what was typed");
+    };
+    assert_eq!(state.name, "Weekend news");
+    assert_eq!(state.error.as_deref(), Some("USER_RESTRICTED"));
+
+    server.answer::<tl_fns::channels::CreateChannel>(&created());
+    // The box grows by the line of the error, and its buttons move.
+    steps(&mut harness, 3);
+    harness.get_by_label(&save).click();
+    let channel = PeerId::from_channel(7200);
+    wait_screen(&mut harness, "the new channel is open", |h| {
+        let session = h.state().ctrl.session();
+        session.is_some_and(|s| s.active_peer() == channel)
+    });
+    assert!(harness.state().ctrl.box_host().is_empty());
+}
+
+#[test]
+fn a_channel_created_after_escape_is_in_the_list_and_the_chat_stays() {
+    let mut harness = window_with(new_channel());
+    let server = harness.state().server.clone();
+    server.be_slow(true);
+    server.answer::<tl_fns::channels::CreateChannel>(&created());
+    harness
+        .get_by_label(&tg_lang::tr::lng_settings_save())
+        .click();
+    steps(&mut harness, 3);
+    harness.key_press(egui::Key::Escape);
+    steps(&mut harness, 3);
+    assert!(harness.state().ctrl.box_host().is_empty(), "Escape works");
+    server.be_slow(false);
+    wait_screen(&mut harness, "the person is told", |h| {
+        h.state().ctrl.layer_stack().toast_text().is_some()
+    });
+    let session = harness.state().ctrl.session().expect("the main window");
+    assert_eq!(session.active_peer(), old());
+    let channel = PeerId::from_channel(7200);
+    assert!(harness.state().live.peer_profile(channel).is_some());
+}
+
+#[test]
+fn topics_are_switched_on_while_the_window_goes_on() {
+    let mut harness = edit_group();
+    let server = harness.state().server.clone();
+    server.be_slow(true);
+    server.refuse::<tl_fns::channels::ToggleForum>("CHAT_ADMIN_REQUIRED");
+    let waited = waited_for(|| click_topics(&mut harness));
+    assert_eq!(waited, Vec::<&str>::new());
+    assert!(edited(harness.state_mut()).mgmt.is_forum, "shown at once");
+    server.be_slow(false);
+    wait_screen(&mut harness, "the switch goes back", |h| {
+        !edited(h.state_mut()).mgmt.is_forum
+    });
+    let toast = harness.state().ctrl.layer_stack().toast_text();
+    assert_eq!(toast, Some("CHAT_ADMIN_REQUIRED"));
+}
+
+/// Pictures of a box while it saves and after an error, 1024x768.
+#[test]
+#[ignore = "writes PNGs; run with TGFORK_SHOTS_DIR set"]
+fn saving_box_shots() {
+    let Some(dir) = std::env::var_os("TGFORK_SHOTS_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).expect("shots dir");
+    let (window, _) = group_window();
+    let server = window.server.clone();
+    let mut harness = egui_kittest::HarnessBuilder::default()
+        .with_size(Vec2::new(1024.0, 768.0))
+        .with_pixels_per_point(2.0)
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .renderer(crate::common::serialized_wgpu_renderer())
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
+        .build_ui_state(|ui, w: &mut Window| w.ctrl.show(ui), window);
+    let save = |harness: &mut Harness<'_, Window>, name: &str| {
+        steps(harness, 20);
+        let image = harness.render().expect("render");
+        image.save(dir.join(name)).expect("save");
+    };
+    let colors = tg_app::info::colors::InfoColors::default();
+    let host = harness.state_mut().ctrl.box_host_mut();
+    host.push_immediate(new_channel(), &colors);
+    steps(&mut harness, 5);
+    server.be_slow(true);
+    harness
+        .get_by_label(&tg_lang::tr::lng_settings_save())
+        .click();
+    save(&mut harness, "1_box_while_it_saves.png");
+    server.be_slow(false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while harness.state().ctrl.box_host().is_waiting() {
+        assert!(std::time::Instant::now() < deadline, "no answer");
+        harness.step();
+    }
+    save(&mut harness, "2_box_after_no_answer.png");
 }
 
 /// Pictures of the send menu and of "New Group", 1024x768.

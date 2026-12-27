@@ -231,6 +231,7 @@ fn unpin_all_and_read_unread_things_feed_affected_history_pts_into_session_runti
 
 #[test]
 fn channel_messages_and_moderation_and_delete_rpcs_feed_pts_into_session_runtime() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live, user_pid, ch_pid, ch_id) = make_live_with_peers();
     live.seed_updates_pts(200, None);
 

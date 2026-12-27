@@ -31,6 +31,7 @@ use tg_api::convert::apply_tl_users_and_chats;
 use tg_app_core::history::backend::{
     EphemeralReportOutcome, HistoryBackend, OutboxReadDateStatus, REPORT_DELIVERIES_PER_REQUEST,
     UNREAD_THINGS_FIRST_LIMIT, UNREAD_THINGS_NEXT_LIMIT, UnreadThingsKind, UnreadThingsScope,
+    UnreadThingsSlice,
 };
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_live::convert::{from_data_peer, to_data_msg, to_data_peer};
@@ -1286,6 +1287,23 @@ fn conformance_views_increment_and_extended_media_over_mtproto2() {
     );
 }
 
+/// The next page of unread mentions, reactions or votes; the window looks again until it is here.
+fn unread_page(
+    live: &mut LiveSession,
+    scope: UnreadThingsScope,
+    kind: UnreadThingsKind,
+    what: &str,
+) -> UnreadThingsSlice {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match live.load_unread_things_page(scope, kind) {
+            Ok(page) => return page,
+            Err(error) => assert!(std::time::Instant::now() < deadline, "{what}: {error}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn conformance_unread_things_and_read_discussion_over_mtproto2() {
     let read_mentions_calls = Arc::new(AtomicUsize::new(0));
@@ -1429,26 +1447,34 @@ fn conformance_unread_things_and_read_discussion_over_mtproto2() {
             .insert(DataMsgId(700), topic);
     });
 
-    let p1 = h
-        .live
-        .load_unread_things_page(hist_scope, UnreadThingsKind::Mentions)
-        .expect("page 1");
+    let p1 = unread_page(
+        &mut h.live,
+        hist_scope,
+        UnreadThingsKind::Mentions,
+        "page 1",
+    );
     assert!(p1.has_more);
-    let p2 = h
-        .live
-        .load_unread_things_page(hist_scope, UnreadThingsKind::Mentions)
-        .expect("page 2");
+    let p2 = unread_page(
+        &mut h.live,
+        hist_scope,
+        UnreadThingsKind::Mentions,
+        "page 2",
+    );
     assert!(!p2.has_more);
     assert_eq!(p2.loaded_ids, vec![MsgId(50), MsgId(60)]);
 
-    let _ = h
-        .live
-        .load_unread_things_page(topic_scope, UnreadThingsKind::Reactions)
-        .expect("topic reactions");
-    let _ = h
-        .live
-        .load_unread_things_page(topic_scope, UnreadThingsKind::PollVotes)
-        .expect("topic poll votes");
+    let _ = unread_page(
+        &mut h.live,
+        topic_scope,
+        UnreadThingsKind::Reactions,
+        "topic reactions",
+    );
+    let _ = unread_page(
+        &mut h.live,
+        topic_scope,
+        UnreadThingsKind::PollVotes,
+        "topic poll votes",
+    );
 
     let _ = h
         .live
@@ -1742,11 +1768,16 @@ fn conformance_read_receipts_delivery_ephemeral_links_author_migration_over_mtpr
     );
 
     // Future creator after leave
-    let creator = h
-        .live
-        .future_chat_creator_after_leave(h.megagroup_peer)
-        .unwrap()
-        .expect("future creator");
+    // The delete box looks again in every frame until the server told.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let creator = loop {
+        let known = h.live.future_chat_creator_after_leave(h.megagroup_peer);
+        if let Some(creator) = known.unwrap() {
+            break creator;
+        }
+        assert!(std::time::Instant::now() < deadline, "future creator");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
     assert_eq!(creator.name, "Successor");
     assert_eq!(creator.username.as_deref(), Some("successor_user"));
 }

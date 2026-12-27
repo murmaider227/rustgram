@@ -460,7 +460,9 @@ fn render_cloud_backup_card(
                                         );
                                     }
                                     Err(err) => {
-                                        state.error = Some(err);
+                                        state.error = Some(tg_app_core::user_error::box_error(
+                                            "backup", &err,
+                                        ));
                                     }
                                 }
                             }
@@ -507,7 +509,7 @@ fn render_cloud_backup_card(
                             BackupOutcome::Toast("Encrypted cloud backup enabled".to_owned());
                     }
                     Err(err) => {
-                        state.error = Some(err);
+                        state.error = Some(tg_app_core::user_error::box_error("backup", &err));
                     }
                 }
             }
@@ -663,9 +665,14 @@ fn render_split_tab(
                                     state.threshold
                                 ));
                             }
-                            Err(err) => state.error = Some(err),
+                            Err(err) => {
+                                state.error =
+                                    Some(tg_app_core::user_error::box_error("backup", &err))
+                            }
                         },
-                        Err(err) => state.error = Some(err),
+                        Err(err) => {
+                            state.error = Some(tg_app_core::user_error::box_error("backup", &err))
+                        }
                     }
                 }
 
@@ -1079,7 +1086,10 @@ fn render_recover_tab(
                                         "Wallet restored from Shamir shares".to_owned(),
                                     );
                                 }
-                                Err(err) => state.error = Some(err),
+                                Err(err) => {
+                                    state.error =
+                                        Some(tg_app_core::user_error::box_error("backup", &err))
+                                }
                             }
                         }
                     }

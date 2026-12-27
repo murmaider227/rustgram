@@ -4,6 +4,7 @@
 //! `delete_saved_history`, and `search_in_chat` `ChannelMessages`) through `SessionRuntime`'s
 //! commands into `SessionActor`'s single `UpdatesHandler`.
 
+use crate::window_waits::in_background;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -299,9 +300,8 @@ fn forum_topics_and_search_feed_session_runtime_actor_pts() {
             pts: 42,
         }),
     );
-    let _ = live
-        .load_more_forum_topics(forum_peer)
-        .expect("load_more_forum_topics");
+    let _ =
+        in_background(|| live.load_more_forum_topics(forum_peer)).expect("load_more_forum_topics");
     let state = live
         .runtime()
         .persisted_updates_state_blocking()
@@ -333,8 +333,7 @@ fn forum_topics_and_search_feed_session_runtime_actor_pts() {
             pts: 64,
         }),
     );
-    let _ = live2
-        .load_forum_topics_by_id(forum_peer, &[MsgId(201)])
+    let _ = in_background(|| live2.load_forum_topics_by_id(forum_peer, &[MsgId(201)]))
         .expect("load_forum_topics_by_id");
     assert_eq!(
         live2
@@ -369,8 +368,7 @@ fn forum_topics_and_search_feed_session_runtime_actor_pts() {
             pts: 73,
         }),
     );
-    let _ = live3
-        .search_forum_topics(forum_peer, Some("Search"), 0, 0, 0, 20)
+    let _ = in_background(|| live3.search_forum_topics(forum_peer, Some("Search"), 0, 0, 0, 20))
         .expect("search_forum_topics");
     assert_eq!(
         live3
@@ -422,6 +420,7 @@ fn forum_topics_and_search_feed_session_runtime_actor_pts() {
 
 #[test]
 fn delete_topic_and_saved_history_close_interleaved_pushed_gaps_on_session_actor() {
+    let _background = crate::window_waits::as_background();
     let (rpc, mut live) = build_live_session();
     let ch_id = ChannelId(500);
     let ch_data_peer = DataPeerId::from_channel(ch_id);

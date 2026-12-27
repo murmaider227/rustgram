@@ -320,55 +320,6 @@ pub const fn monoforum_reply_required(
     !is_editing && is_monoforum_admin && !monoforum_disabled && !replying_to_same_peer
 }
 
-/// Formats a `messageActionSuggestedPostApproval` service message (`history_view_suggest_decision.cpp`).
-#[must_use]
-pub fn format_suggested_post_approval_service(
-    actor_name: &str,
-    rejected: bool,
-    balance_too_low: bool,
-    reject_comment: Option<&str>,
-    schedule_date: Option<i32>,
-    price_label: Option<&str>,
-) -> String {
-    if balance_too_low {
-        return "Suggested post failed: insufficient balance".to_owned();
-    }
-    if rejected {
-        return match reject_comment.filter(|c| !c.trim().is_empty()) {
-            Some(reason) => format!("{actor_name} declined the suggested post: \"{reason}\""),
-            None => format!("{actor_name} declined the suggested post"),
-        };
-    }
-    let mut parts = vec![format!("{actor_name} approved the suggested post")];
-    if let Some(price) = price_label.filter(|p| !p.is_empty()) {
-        parts.push(format!("for {price}"));
-    }
-    if let Some(ts) = schedule_date.filter(|&d| d > 0) {
-        let dt = ScheduleDateTime::from_unix_local(i64::from(ts));
-        parts.push(format!(
-            "({:04}-{:02}-{:02} {:02}:{:02})",
-            dt.year, dt.month, dt.day, dt.hour, dt.minute
-        ));
-    }
-    parts.join(" ")
-}
-
-/// Formats a `messageActionSuggestedPostSuccess` service message.
-#[must_use]
-pub fn format_suggested_post_success_service(price_label: &str) -> String {
-    format!("Suggested post published — paid {price_label}")
-}
-
-/// Formats a `messageActionSuggestedPostRefund` service message.
-#[must_use]
-pub fn format_suggested_post_refund_service(payer_initiated: bool) -> String {
-    if payer_initiated {
-        "Suggested post payment was refunded (cancelled by sender)".to_owned()
-    } else {
-        "Suggested post payment was refunded".to_owned()
-    }
-}
-
 /// Formats an optional publish Unix timestamp (`"Any time"` or `"YYYY-MM-DD HH:MM"`).
 #[must_use]
 pub fn format_suggest_schedule_date(schedule_date: Option<i32>) -> String {

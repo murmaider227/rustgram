@@ -1206,6 +1206,7 @@ fn confirm_bot_connection_and_support_contact_rpcs() {
 
 #[test]
 fn main_profile_tab_suggest_birthday_and_report_profile_photo_rpcs() {
+    let _background = crate::window_waits::as_background();
     let mut h = Wp58Harness::start();
     let self_peer = Wp58Harness::self_peer();
     let contact = Wp58Harness::contact_peer();

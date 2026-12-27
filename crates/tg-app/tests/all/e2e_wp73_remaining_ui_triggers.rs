@@ -1163,6 +1163,7 @@ fn live_wp73_all_eight_ui_triggers_dispatch_wire_rpcs() {
         },
     )
     .expect("block from replies live");
+    crate::send_wait::wait_boxes(&live);
     assert_eq!(
         fake.invoked_count(tl_fns::contacts::BlockFromReplies::CONSTRUCTOR_ID),
         1

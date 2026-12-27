@@ -301,6 +301,13 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     pred()
 }
 
+/// The languages once the server's list is there: until then there is only the built-in one.
+fn known_languages(live: &LiveSession, count: usize) -> Vec<tg_lang::LangPackLanguageInfo> {
+    crate::send_wait::wait_for("the list of languages", || {
+        Some(SettingsBackend::languages(live)).filter(|langs| langs.len() == count)
+    })
+}
+
 #[test]
 fn live_langpack_full_flow_base_pack_updates_gaps_tdata_and_runtime_strings() {
     let _guard = GLOBAL_LANG_TEST_LOCK
@@ -364,8 +371,7 @@ fn live_langpack_full_flow_base_pack_updates_gaps_tdata_and_runtime_strings() {
         ),
     ]);
 
-    let langs = SettingsBackend::languages(&live);
-    assert_eq!(langs.len(), 4);
+    let langs = known_languages(&live, 4);
     assert!(langs[1].official && langs[1].beta);
     assert!(langs[2].rtl);
     assert!(!langs[3].official);
@@ -710,7 +716,7 @@ fn live_langpack_auto_tdata_from_account_manager_runtime_plurals_and_rpc_error()
             5000,
         ),
     ]);
-    assert_eq!(SettingsBackend::languages(&live).len(), 2);
+    known_languages(&live, 2);
 
     // Apply Russian with pluralized `lng_reconnecting` and verify live plural selection via TgLangStrings!
     fake.enqueue_ok::<tl_fns::langpack::GetLangPack>(&tl_diff(

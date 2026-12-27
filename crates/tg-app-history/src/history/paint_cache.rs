@@ -54,7 +54,7 @@ impl PreparedBody {
             note_text_preparation();
             Self::Spans {
                 source: text.clone(),
-                text: PreparedRichText::new(entities_to_rich_text(text)),
+                text: PreparedRichText::new(entities_to_rich_text(text)).rtl_from_right_edge(),
             }
         }
     }

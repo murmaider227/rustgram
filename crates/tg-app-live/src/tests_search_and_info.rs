@@ -15,6 +15,7 @@
 //!
 //! All tests run exclusively against synthetic IDs/names and in-process `FakeRpcClient`.
 
+use crate::window_waits::once_loaded;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1060,6 +1061,7 @@ fn in_chat_search_bidirectional_pagination_offsets() {
 
 #[test]
 fn shared_media_tabs_and_pinned_filter_via_messages_search() {
+    let _background = crate::window_waits::as_background();
     let h = Harness::start();
     let peer_tl = tl_enums::Peer::User(tl_types::PeerUser {
         user_id: h.uid_alpha,
@@ -1264,7 +1266,7 @@ fn shared_media_tabs_and_pinned_filter_via_messages_search() {
         [InfoMediaItem::Gif { id: 16, .. }]
     ));
 
-    let pinned = h.live.pinned_messages(h.peer_alpha);
+    let pinned = once_loaded(&h.live, || h.live.pinned_messages(h.peer_alpha));
     assert_eq!(pinned.len(), 1);
     assert_eq!(pinned[0].msg_id, MsgId(42));
     assert!(pinned[0].preview.contains("Important pinned note"));
@@ -1416,6 +1418,7 @@ fn top_peers_fetch_hash_not_modified_and_reset_rating() {
 
 #[test]
 fn channel_participants_all_filters_roles_and_pagination() {
+    let _background = crate::window_waits::as_background();
     let h = Harness::start();
     let ch_peer = h.seed_channel(901_000, "Dev Group", true);
 
@@ -1589,6 +1592,7 @@ fn channel_participants_all_filters_roles_and_pagination() {
 
 #[test]
 fn basic_group_peer_members_via_messages_get_full_chat() {
+    let _background = crate::window_waits::as_background();
     let h = Harness::start();
     let chat_id = 700_555i64;
     let chat_peer = h.seed_basic_chat(chat_id, "Basic Squad");
@@ -1704,6 +1708,7 @@ fn basic_group_peer_members_via_messages_get_full_chat() {
 
 #[test]
 fn common_groups_pagination_skips_migrated_chats() {
+    let _background = crate::window_waits::as_background();
     let h = Harness::start();
 
     let ch_a = syn_channel(910_001, "Common Megagroup", "", true, 120);
@@ -1848,6 +1853,7 @@ fn report_messages_option_based_flow_multi_step_and_comment() {
 
 #[test]
 fn unpin_all_messages_loops_until_offset_zero_and_clears_local_flags() {
+    let _background = crate::window_waits::as_background();
     let mut h = Harness::start();
     let peer_tl = tl_enums::Peer::User(tl_types::PeerUser {
         user_id: h.uid_alpha,
@@ -1874,7 +1880,10 @@ fn unpin_all_messages_loops_until_offset_zero_and_clears_local_flags() {
             users: vec![tl_enums::User::User(h.user_alpha.clone())],
         }),
     );
-    assert_eq!(h.live.pinned_messages(h.peer_alpha).len(), 2);
+    assert_eq!(
+        once_loaded(&h.live, || h.live.pinned_messages(h.peer_alpha)).len(),
+        2
+    );
 
     // Batch 1 returns offset = 1 (more to unpin), Batch 2 returns offset = 0 (done).
     h.fake.enqueue_ok(
@@ -1919,7 +1928,7 @@ fn unpin_all_messages_loops_until_offset_zero_and_clears_local_flags() {
             users: Vec::new(),
         }),
     );
-    assert!(h.live.pinned_messages(h.peer_alpha).is_empty());
+    assert!(once_loaded(&h.live, || h.live.pinned_messages(h.peer_alpha)).is_empty());
 
     // Also verify local message flags were cleared when unpinning without topic filter.
     let session = h.runtime.session();

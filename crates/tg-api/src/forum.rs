@@ -299,78 +299,60 @@ pub fn apply_tl_forum_topics_response(
     (applied, deleted, next_offset)
 }
 
-/// Loads the next page of forum topics via `messages.getForumTopics`
-/// (`Forum::requestTopics` in `data/data_forum.cpp:175-217`).
+/// The request for the next page of forum topics (`Forum::requestTopics` in
+/// `data/data_forum.cpp:175-217`); `None` when all of them are here.
 ///
 /// Uses `limit = 20` on the first load (`offset.date == 0`) and `limit = 500` on subsequent
-/// pages. Terminates when the returned list is empty, `topics.len() == count`, or offsets did
-/// not advance. On `CHANNEL_FORUM_MISSING`, clears `ChannelFlags::FORUM` and marks loaded.
-pub async fn load_forum_topics_page<C: RpcClient>(
-    rpc: &C,
+/// pages. The session is free while the server thinks: the answer goes to
+/// [`apply_forum_topics_page`], an error to [`forum_topics_failed`].
+pub fn forum_topics_request(
     session: &mut Session,
-    updates_handler: Option<&mut UpdatesHandler>,
     peer_id: PeerId,
-    query: Option<String>,
-    now: TimeId,
-) -> Result<Option<ForumTopicsPageResult>, ApiError> {
-    let (already_loaded, prev_offset) = {
-        let forum = session.ensure_forum(peer_id);
-        if query.is_none() && forum.all_loaded {
-            return Ok(None);
-        }
-        (
-            false,
-            if query.is_some() {
-                ForumOffsets::default()
-            } else {
-                forum.offset
-            },
-        )
+    query: Option<&str>,
+) -> Option<tl_fns::messages::GetForumTopics> {
+    let forum = session.ensure_forum(peer_id);
+    if query.is_none() && forum.all_loaded {
+        return None;
+    }
+    let offset = if query.is_some() {
+        ForumOffsets::default()
+    } else {
+        forum.offset
     };
-    let _ = already_loaded;
-
-    let first_load = prev_offset.date == 0;
-    let limit = if first_load {
+    let limit = if offset.date == 0 {
         TOPICS_FIRST_LOAD
     } else {
         TOPICS_PER_PAGE
     };
-    let peer = input_peer_for(session, peer_id);
-    let req = tl_fns::messages::GetForumTopics {
+    Some(tl_fns::messages::GetForumTopics {
         icon_emoji_id: None,
         closed: None,
-        peer,
-        q: query.clone().filter(|q| !q.is_empty()),
-        offset_date: prev_offset.date,
-        offset_id: prev_offset.id.as_i32().unwrap_or(0),
-        offset_topic: prev_offset.topic_id.as_i32().unwrap_or(0),
+        peer: input_peer_for(session, peer_id),
+        q: query.filter(|q| !q.is_empty()).map(str::to_owned),
+        offset_date: offset.date,
+        offset_id: offset.id.as_i32().unwrap_or(0),
+        offset_topic: offset.topic_id.as_i32().unwrap_or(0),
         limit,
-    };
+    })
+}
 
-    let tl_enums::messages::ForumTopics::ForumTopics(resp) = match rpc.invoke(&req).await {
-        Ok(r) => r,
-        Err(err) => {
-            let inv: InvocationError = err.into();
-            if let InvocationError::Rpc(ref rpc_err) = inv
-                && rpc_err.name == "CHANNEL_FORUM_MISSING"
-            {
-                // Match `data_forum.cpp:210-212`: clear `ChannelDataFlag::Forum`.
-                if let Some(ch_id) = peer_id.to_channel()
-                    && let Some(ch) = session.channel_mut(ch_id)
-                {
-                    ch.flags.remove(ChannelFlags::FORUM);
-                    session
-                        .changes()
-                        .peer_updated(peer_id, PeerUpdateFlags::FULL_INFO);
-                }
-                session.ensure_forum(peer_id).all_loaded = true;
-            }
-            return Err(ApiError::Invocation(inv));
-        }
+/// Applies the answer to `request`. All topics are loaded when the list is empty,
+/// `topics.len() == count`, or the offsets did not advance.
+pub fn apply_forum_topics_page(
+    session: &mut Session,
+    updates_handler: Option<&mut UpdatesHandler>,
+    peer_id: PeerId,
+    query: Option<&str>,
+    resp: &tl_types::messages::ForumTopics,
+    now: TimeId,
+) -> ForumTopicsPageResult {
+    let prev_offset = if query.is_some() {
+        ForumOffsets::default()
+    } else {
+        session.ensure_forum(peer_id).offset
     };
-
     let (topic_ids, deleted_ids, next_offset) =
-        apply_tl_forum_topics_response(session, updates_handler, peer_id, &resp, now);
+        apply_tl_forum_topics_response(session, updates_handler, peer_id, resp, now);
 
     // Match `data_forum.cpp:195-199`:
     // mark loaded if list is empty, `list.size() == result.count`, or offset did not change.
@@ -383,15 +365,58 @@ pub async fn load_forum_topics_page<C: RpcClient>(
             forum.all_loaded = true;
         }
     }
-
-    Ok(Some(ForumTopicsPageResult {
+    ForumTopicsPageResult {
         topic_ids,
         deleted_ids,
         total_count: resp.count,
         pts: resp.pts,
         all_loaded,
         next_offset,
-    }))
+    }
+}
+
+/// The server refused a page of topics: on `CHANNEL_FORUM_MISSING` the group has none any more
+/// (`data_forum.cpp:210-212`).
+pub fn forum_topics_failed(session: &mut Session, peer_id: PeerId, error: &InvocationError) {
+    if let InvocationError::Rpc(rpc_err) = error
+        && rpc_err.name == "CHANNEL_FORUM_MISSING"
+    {
+        if let Some(ch_id) = peer_id.to_channel()
+            && let Some(ch) = session.channel_mut(ch_id)
+        {
+            ch.flags.remove(ChannelFlags::FORUM);
+            session
+                .changes()
+                .peer_updated(peer_id, PeerUpdateFlags::FULL_INFO);
+        }
+        session.ensure_forum(peer_id).all_loaded = true;
+    }
+}
+
+/// Loads the next page of forum topics via `messages.getForumTopics` and holds the session
+/// meanwhile, see [`forum_topics_request`].
+pub async fn load_forum_topics_page<C: RpcClient>(
+    rpc: &C,
+    session: &mut Session,
+    updates_handler: Option<&mut UpdatesHandler>,
+    peer_id: PeerId,
+    query: Option<String>,
+    now: TimeId,
+) -> Result<Option<ForumTopicsPageResult>, ApiError> {
+    let query = query.as_deref();
+    let Some(req) = forum_topics_request(session, peer_id, query) else {
+        return Ok(None);
+    };
+    match rpc.invoke(&req).await {
+        Ok(tl_enums::messages::ForumTopics::ForumTopics(resp)) => Ok(Some(
+            apply_forum_topics_page(session, updates_handler, peer_id, query, &resp, now),
+        )),
+        Err(err) => {
+            let error: InvocationError = err.into();
+            forum_topics_failed(session, peer_id, &error);
+            Err(ApiError::Invocation(error))
+        }
+    }
 }
 
 /// Fetches specific forum topics by root ID via `messages.getForumTopicsByID`

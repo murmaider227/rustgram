@@ -943,7 +943,8 @@ pub fn render_move_to_gifts_sheet(
                                 );
                             }
                             Err(err) => {
-                                state.error = Some(err);
+                                state.error =
+                                    Some(tg_app_core::user_error::box_error("card editor", &err));
                             }
                         }
                     }
@@ -1039,7 +1040,8 @@ pub fn render_move_to_gifts_sheet(
                             state.error = None;
                         }
                         Err(err) => {
-                            state.error = Some(err);
+                            state.error =
+                                Some(tg_app_core::user_error::box_error("card editor", &err));
                         }
                     }
                 }

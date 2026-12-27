@@ -31,6 +31,7 @@ use crate::chat_helpers::{
 };
 use crate::session::LiveSession;
 use crate::window_waits::in_background;
+use crate::window_waits::once_loaded;
 use tg_app_core::chat_helpers::backend::{ChatHelpersBackend, StickerMedia};
 use tg_app_core::history::backend::HistoryBackend;
 use tg_app_core::settings::backend::SettingsBackend;
@@ -809,6 +810,7 @@ fn test_featured_stickers_and_read_featured_stickers() {
 
 #[test]
 fn test_install_uninstall_and_reorder_sticker_sets() {
+    let _background = crate::window_waits::as_background();
     let (fake, mut live) = start_live_harness();
     let s1_id = 40_001i64;
     let s2_id = 40_002i64;
@@ -1017,6 +1019,7 @@ fn test_search_sticker_sets_and_get_stickers_by_emoji() {
 
 #[test]
 fn test_saved_gifs_save_gif_and_at_gif_inline_search() {
+    let _background = crate::window_waits::as_background();
     let (fake, mut live) = start_live_harness();
     let tiny_png = make_tiny_png(4, 4, [20, 140, 220, 255]);
     let saved_gif = synthetic_gif_doc(6001, 200, 120, "aurora_wave.mp4", Some(tiny_png));
@@ -1120,6 +1123,7 @@ fn test_saved_gifs_save_gif_and_at_gif_inline_search() {
     assert!(!live.toggle_saved_gif(ChatDocId(6002)));
     assert_eq!(live.saved_gifs().len(), 1);
 
+    assert!(live.wait_box_work(std::time::Duration::from_secs(10)));
     let save_reqs = fake.recorded_requests_of(tl_fns::messages::SaveGif::CONSTRUCTOR_ID);
     assert_eq!(save_reqs.len(), 2);
     let req0 = tl_fns::messages::SaveGif::from_bytes(&save_reqs[0]).expect("deser save");
@@ -1418,7 +1422,9 @@ fn test_chat_mention_candidates_channel_search_local_members_and_bot_commands() 
         ),
     );
 
-    let cands = HistoryBackend::chat_mention_candidates(&live, PeerId(chan_peer.0));
+    let cands = once_loaded(&live, || {
+        HistoryBackend::chat_mention_candidates(&live, PeerId(chan_peer.0))
+    });
     // Local recent author first, then remote active participant; deleted user excluded.
     assert_eq!(cands.len(), 2);
     assert_eq!(cands[0].user_id, local_author_uid);
@@ -1428,7 +1434,9 @@ fn test_chat_mention_candidates_channel_search_local_members_and_bot_commands() 
 
     // Cache hit within TTL: no extra channels.getParticipants RPC.
     fake.clear_recorded();
-    let cands_cached = HistoryBackend::chat_mention_candidates(&live, PeerId(chan_peer.0));
+    let cands_cached = once_loaded(&live, || {
+        HistoryBackend::chat_mention_candidates(&live, PeerId(chan_peer.0))
+    });
     assert_eq!(cands_cached.len(), 2);
     assert!(fake.recorded_ctors().is_empty());
 
@@ -1438,7 +1446,9 @@ fn test_chat_mention_candidates_channel_search_local_members_and_bot_commands() 
         tl_fns::channels::GetParticipants::CONSTRUCTOR_ID,
         &tl_enums::channels::ChannelParticipants::NotModified,
     );
-    let cands_refreshed = HistoryBackend::chat_mention_candidates(&live, PeerId(chan_peer.0));
+    let cands_refreshed = once_loaded(&live, || {
+        HistoryBackend::chat_mention_candidates(&live, PeerId(chan_peer.0))
+    });
     assert_eq!(cands_refreshed.len(), 2);
     let gp_reqs = fake.recorded_requests_of(tl_fns::channels::GetParticipants::CONSTRUCTOR_ID);
     assert_eq!(gp_reqs.len(), 1);
@@ -1555,7 +1565,9 @@ fn test_chat_mention_candidates_channel_search_local_members_and_bot_commands() 
         }),
     );
 
-    let group_cands = HistoryBackend::chat_mention_candidates(&live, PeerId(group_peer.0));
+    let group_cands = once_loaded(&live, || {
+        HistoryBackend::chat_mention_candidates(&live, PeerId(group_peer.0))
+    });
     assert_eq!(group_cands.len(), 2);
     assert!(group_cands.iter().any(|c| c.user_id == 700_030));
     assert!(group_cands.iter().any(|c| c.user_id == 700_031));
@@ -1687,6 +1699,7 @@ fn test_sticker_media_downloads_tgs_and_static_and_caches() {
 
 #[test]
 fn test_install_sticker_set_archive_result_archives_evicted_set() {
+    let _background = crate::window_waits::as_background();
     let (fake, mut live) = start_live_harness();
     let old_id = 41_001i64;
     let new_id = 41_002i64;
@@ -1989,7 +2002,9 @@ fn test_supergroup_full_channel_bot_commands_and_mentions() {
         }),
     );
 
-    let cands = HistoryBackend::chat_mention_candidates(&live, PeerId(chan_peer.0));
+    let cands = once_loaded(&live, || {
+        HistoryBackend::chat_mention_candidates(&live, PeerId(chan_peer.0))
+    });
     assert!(cands.iter().any(|c| c.user_id == 701_001));
     assert!(cands.iter().any(|c| c.user_id == 701_002));
 

@@ -429,6 +429,7 @@ fn make_tl_user(id: i64, first_name: &str, access_hash: i64, bot: bool) -> tl_en
 
 #[test]
 fn wp71_active_profile_photo_ref_resolves_user_chat_channel_and_rejects_bogus_refs() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
     let self_peer = from_data_peer(DataPeerId::from_user(DataUserId(SELF_UID)));
     let user_peer = from_data_peer(DataPeerId::from_user(DataUserId(PEER_UID)));
@@ -719,6 +720,7 @@ fn wp71_active_profile_photo_ref_resolves_user_chat_channel_and_rejects_bogus_re
 
 #[test]
 fn wp71_delete_participant_reactions_strips_only_target_participant_in_target_peer() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
     let ch_data = DataPeerId::from_channel(ChannelId(CHANNEL_ID));
     let other_chat_data = DataPeerId::from_chat(ChatId(CHAT_ID));

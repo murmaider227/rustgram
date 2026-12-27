@@ -378,6 +378,14 @@ pub(crate) fn community_details(
             return Some(details);
         }
     }
+    known_community(live, community_id)
+}
+
+/// What is known of a community without asking the server.
+pub(crate) fn known_community(
+    live: &LiveSession,
+    community_id: PeerId,
+) -> Option<CommunityDetails> {
     with_cache(live, |c| c.details.get(&community_id).cloned()).or_else(|| {
         read_session(live, |s| {
             build_community_details_from_session(s, community_id, None)
@@ -385,9 +393,9 @@ pub(crate) fn community_details(
     })
 }
 
-/// Finds the community linked to `peer_id`, if any.
-pub(crate) fn community_for_peer(live: &LiveSession, peer_id: PeerId) -> Option<CommunityDetails> {
-    let linked_cid = read_session(live, |s| {
+/// The community `peer_id` says it belongs to.
+pub(crate) fn linked_community(live: &LiveSession, peer_id: PeerId) -> Option<PeerId> {
+    read_session(live, |s| {
         let dp = to_data_peer(peer_id);
         match s.peer(dp) {
             Some(Peer::Channel(ch)) if ch.is_community() => Some(peer_id),
@@ -399,10 +407,11 @@ pub(crate) fn community_for_peer(live: &LiveSession, peer_id: PeerId) -> Option<
                 .map(|id| from_data_peer(DataPeerId::from_channel(id))),
             _ => None,
         }
-    });
-    if let Some(cid) = linked_cid {
-        return community_details(live, cid);
-    }
+    })
+}
+
+/// A known community that lists `peer_id`.
+pub(crate) fn community_listing(live: &LiveSession, peer_id: PeerId) -> Option<CommunityDetails> {
     with_cache(live, |c| {
         c.details
             .values()
@@ -441,7 +450,7 @@ pub(crate) fn create_community(
     let peer = input_peer(live, req.initial_peer_id)
         .ok_or_else(|| "Initial chat peer was not found.".to_owned())?;
     let about = (!req.about.trim().is_empty()).then(|| req.about.trim().to_owned());
-    let updates = invoke_rpc(
+    let updates = crate::admin::invoke_creating(
         live,
         tl_fns::communities::Create {
             hidden: req.hidden,
@@ -1261,8 +1270,10 @@ pub(crate) fn toggle_channel_anti_spam(
 ) -> Result<(), String> {
     let channel =
         input_channel(live, peer_id).ok_or_else(|| "Channel/supergroup not found.".to_owned())?;
-    let updates = invoke_rpc(live, tl_fns::channels::ToggleAntiSpam { channel, enabled })?;
-    apply_updates_chats_users(live, &updates);
+    let request = tl_fns::channels::ToggleAntiSpam { channel, enabled };
+    if let Some(updates) = crate::admin::unless_there(invoke_rpc(live, request))? {
+        apply_updates_chats_users(live, &updates);
+    }
     let dp = to_data_peer(peer_id);
     write_session(live, |s| {
         if let Some(Peer::Channel(ch)) = s.peer_mut(dp) {

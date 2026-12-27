@@ -852,7 +852,16 @@ pub struct StarsAmount {
     pub is_ton: bool,
 }
 
-/// Complete enumeration of all 72 `messageAction*` service message constructors
+/// The name of a collectible gift (`Data::UniqueGift::title` and `number`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UniqueGiftName {
+    /// Name of the collection.
+    pub title: String,
+    /// Number inside the collection.
+    pub number: i32,
+}
+
+/// Complete enumeration of all 74 `messageAction*` service message constructors
 /// in Telegram API layer 233 (`schema/api.tl`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum ServiceAction {
@@ -981,6 +990,8 @@ pub enum ServiceAction {
         domain: Option<String>,
         /// Optional bot app ID.
         app_id: Option<BotAppId>,
+        /// The name of that app.
+        app_title: Option<String>,
     },
     /// `messageActionSecureValuesSentMe`.
     SecureValuesSentMe {
@@ -1035,6 +1046,8 @@ pub enum ServiceAction {
     SetChatTheme {
         /// Theme emoticon or token (empty = cleared).
         theme: String,
+        /// The collectible gift the theme is made from.
+        gift: Option<UniqueGiftName>,
     },
     /// `messageActionChatJoinedByRequest`.
     ChatJoinedByRequest,
@@ -1091,6 +1104,8 @@ pub enum ServiceAction {
     SuggestProfilePhoto {
         /// Suggested profile photo.
         photo: Option<Box<PhotoData>>,
+        /// It moves (`photo.video_sizes`).
+        is_video: bool,
     },
     /// `messageActionRequestedPeer`.
     RequestedPeer {
@@ -1216,6 +1231,16 @@ pub enum ServiceAction {
         from_id: Option<PeerId>,
         /// Optional recipient peer.
         to_id: Option<PeerId>,
+        /// Whose gift it is, when it was given to a channel (`peer`).
+        peer: Option<PeerId>,
+        /// Stars paid for the upgrade.
+        upgrade_stars: Option<i64>,
+        /// The gift is the upgrade of a gift the recipient has already.
+        prepaid_upgrade: bool,
+        /// The upgrade was paid apart from the gift.
+        upgrade_separate: bool,
+        /// The gift was won in an auction.
+        auction_acquired: bool,
     },
     /// `messageActionStarGiftUnique`.
     StarGiftUnique {
@@ -1223,6 +1248,18 @@ pub enum ServiceAction {
         gift_id: u64,
         /// Collectible slug.
         slug: String,
+        /// Collectible name (`None`: the gift is not a collectible one).
+        name: Option<UniqueGiftName>,
+        /// Whose gift it is, when it was given to a channel (`peer`).
+        peer: Option<PeerId>,
+        /// The upgrade was paid by somebody else.
+        prepaid_upgrade: bool,
+        /// It is shown as the emoji status or on the profile now.
+        assigned: bool,
+        /// It was sold through an offer.
+        from_offer: bool,
+        /// It was made from other gifts.
+        craft: bool,
         /// Whether newly upgraded.
         upgrade: bool,
         /// Whether transferred.
@@ -1326,6 +1363,8 @@ pub enum ServiceAction {
     StarGiftPurchaseOffer {
         /// Gift ID.
         gift_id: u64,
+        /// Collectible name (`None`: the gift is not a collectible one).
+        name: Option<UniqueGiftName>,
         /// Offered price.
         price: StarsAmount,
         /// Offer expiration timestamp.
@@ -1339,6 +1378,8 @@ pub enum ServiceAction {
     StarGiftPurchaseOfferDeclined {
         /// Gift ID.
         gift_id: u64,
+        /// Collectible name (`None`: the gift is not a collectible one).
+        name: Option<UniqueGiftName>,
         /// Offered price.
         price: StarsAmount,
         /// Whether expired rather than explicitly declined.
@@ -1349,6 +1390,22 @@ pub enum ServiceAction {
     StarGiftOnchainOffer {
         /// Offer ID.
         offer_id: i64,
+        /// Collectible name (`None`: the gift is not a collectible one).
+        name: Option<UniqueGiftName>,
+        /// Offered nanograms.
+        amount: i64,
+        /// When the offer ends.
+        expires_at: TimeId,
+        /// The current user offered.
+        buyer: bool,
+        /// Whether accepted.
+        accepted: bool,
+        /// Whether declined.
+        declined: bool,
+        /// Whether withdrawn.
+        cancelled: bool,
+        /// Whether it ran out.
+        expired: bool,
     },
     /// `messageActionBotInvite`: the user was invited to a private chat with a bot.
     BotInvite {
@@ -2007,6 +2064,9 @@ pub struct Message {
     pub peer_id: PeerId,
     /// Sender peer ID (absent for anonymous channel posts).
     pub from_id: Option<PeerId>,
+    /// The chat inside Saved Messages, or the person in the direct messages of a channel
+    /// (`HistoryMessageSaved::sublistPeerId`).
+    pub saved_peer_id: Option<PeerId>,
     /// Creation or scheduled send timestamp.
     pub date: TimeId,
     /// Last edit timestamp (if edited).
@@ -2096,6 +2156,7 @@ impl Message {
             paid_message_stars: None,
             reply_markup: None,
             restrictions: None,
+            saved_peer_id: None,
         }
     }
 
@@ -2137,6 +2198,7 @@ impl Message {
             paid_message_stars: None,
             reply_markup: None,
             restrictions: None,
+            saved_peer_id: None,
         }
     }
 

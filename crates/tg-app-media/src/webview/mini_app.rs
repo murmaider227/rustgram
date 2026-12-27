@@ -308,7 +308,7 @@ impl MiniAppWindow {
     #[must_use]
     pub fn with_runtime_error(launch: WebViewLaunchInfo, error: RuntimeErrorKind) -> Self {
         let mut win = Self::new(launch);
-        win.runtime_error = Some(error.clone());
+        win.runtime_error = Some(error.clone()); // local error: a kind, the page puts it into words
         win.pending_modals
             .push(ActiveMiniAppModal::RuntimeError(error));
         win.webview_init_attempted = true;
@@ -2195,7 +2195,7 @@ impl MiniAppWindow {
                         wv.close();
                     }
                     let err = RuntimeErrorKind::ProcessCrashed;
-                    self.runtime_error = Some(err.clone());
+                    self.runtime_error = Some(err.clone()); // local error: a kind, the page puts it into words
                     self.enqueue_modal(ActiveMiniAppModal::RuntimeError(err));
                 }
             }
@@ -2253,7 +2253,7 @@ impl MiniAppWindow {
 
         let avail = availability();
         if let Some(err) = RuntimeErrorKind::from_availability(&avail) {
-            self.runtime_error = Some(err.clone());
+            self.runtime_error = Some(err.clone()); // local error: a kind, the page puts it into words
             self.enqueue_modal(ActiveMiniAppModal::RuntimeError(err));
             return;
         }
@@ -2268,7 +2268,7 @@ impl MiniAppWindow {
             let err = RuntimeErrorKind::InitFailed {
                 details: strings::PARENT_HANDLE_UNAVAILABLE.to_owned(),
             };
-            self.runtime_error = Some(err.clone());
+            self.runtime_error = Some(err.clone()); // local error: a kind, the page puts it into words
             self.enqueue_modal(ActiveMiniAppModal::RuntimeError(err));
             return;
         };

@@ -286,3 +286,38 @@ fn a_failure_in_the_background_is_told_in_plain_words() {
         "The message was not deleted. It is back in the list of scheduled messages."
     );
 }
+
+/// The texts of a request without an answer, as the live backend hands them on.
+const NO_ANSWER: [&str; 4] = [
+    "request timed out",
+    "request dropped (cancelled, or the connection shut down)",
+    "transport error: connection reset",
+    "deserialization error: unexpected constructor",
+];
+
+#[test]
+fn the_error_line_of_a_box_has_no_technical_words() {
+    for raw in NO_ANSWER {
+        let text = box_error("create channel", raw);
+        assert_eq!(text, no_answer_text(), "{raw}");
+        assert_eq!(toast_error("create channel", raw), text, "{raw}");
+    }
+    assert_eq!(
+        box_error("create channel", &rpc(420, "FLOOD_WAIT_30")),
+        tr::lng_flood_error()
+    );
+    let refused = box_error("create channel", &rpc(400, "CHANNELS_TOO_MUCH"));
+    assert_eq!(refused, "CHANNELS_TOO_MUCH");
+    // A check made here.
+    assert_eq!(
+        box_error("create channel", "Enter a name."),
+        "Enter a name."
+    );
+}
+
+#[test]
+fn a_box_tells_an_error_a_toast_leaves_out() {
+    let ignored = rpc(406, "UPDATE_APP_TO_LOGIN");
+    assert_eq!(box_error("share", &ignored), "UPDATE_APP_TO_LOGIN");
+    assert_eq!(visible_toast_text(toast_error("share", &ignored)), None);
+}

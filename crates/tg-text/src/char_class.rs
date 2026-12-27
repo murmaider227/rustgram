@@ -162,6 +162,26 @@ pub fn is_diacritic(ch: char) -> bool {
         || (64606..=64611).contains(&code)
 }
 
+/// Returns `true` if a reader can see `ch` as a character of its own (`IsVisibleCodePoint` in
+/// `core/click_handler_types.cpp`).
+#[must_use]
+pub fn is_visible_char(ch: char) -> bool {
+    !matches!(
+        get_general_category(ch),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::Surrogate
+            | GeneralCategory::PrivateUse
+            | GeneralCategory::Unassigned
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+            | GeneralCategory::SpaceSeparator
+            | GeneralCategory::NonspacingMark
+            | GeneralCategory::SpacingMark
+            | GeneralCategory::EnclosingMark
+    )
+}
+
 /// Returns `true` for characters replaced with ASCII space by Telegram servers
 /// (`Ui::Text::IsReplacedBySpace`).
 #[inline]

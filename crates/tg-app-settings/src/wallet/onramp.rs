@@ -303,7 +303,10 @@ pub fn render_onramp(
                                                     );
                                                 }
                                                 Err(err) => {
-                                                    state.error = Some(err);
+                                                    state.error =
+                                                        Some(tg_app_core::user_error::box_error(
+                                                            "onramp", &err,
+                                                        ));
                                                 }
                                             }
                                         }
@@ -424,7 +427,7 @@ pub fn render_onramp(
                             );
                         }
                         Err(err) => {
-                            state.error = Some(err);
+                            state.error = Some(tg_app_core::user_error::box_error("onramp", &err));
                         }
                     }
                 }

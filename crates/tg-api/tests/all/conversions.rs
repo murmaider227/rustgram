@@ -96,6 +96,22 @@ fn sample_document(
     })
 }
 
+/// `DocumentData::setFileName`: "photo\u{202E}gpj.exe" would be shown as "photoexe.jpg".
+#[test]
+fn a_file_name_keeps_no_direction_characters() {
+    let named = |name: &str| {
+        let attribute =
+            tl_enums::DocumentAttribute::Filename(tl_types::DocumentAttributeFilename {
+                file_name: name.to_owned(),
+            });
+        let document = sample_document(1, "application/octet-stream", vec![attribute]);
+        document_from_tl(&document).unwrap().file_name
+    };
+    assert_eq!(named("photo\u{202E}gpj.exe"), "photo_gpj.exe");
+    assert_eq!(named("a\u{2067}b\u{200F}c\u{061C}.txt"), "a_b_c_.txt");
+    assert_eq!(named("שלום report.pdf"), "שלום report.pdf");
+}
+
 #[test]
 fn peer_conversions_min_merge_migration_and_access_hash_bookkeeping() {
     let mut session = Session::new(UserId(1));

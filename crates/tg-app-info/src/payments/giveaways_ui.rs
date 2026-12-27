@@ -157,7 +157,7 @@ impl CreateGiveawayPanel {
         if !self.loaded
             && let Err(err) = self.reload(channel_name, backend)
         {
-            toast = Some(err);
+            toast = Some(tg_app_core::user_error::toast_error("giveaways ui", &err));
         }
 
         Frame::NONE
@@ -506,7 +506,7 @@ impl CreateGiveawayPanel {
                                             self.selected_prepaid_id = None;
                                             let _ = self.reload(channel_name, backend);
                                         }
-                                        Err(err) => toast = Some(err),
+                                        Err(err) => toast = Some(tg_app_core::user_error::toast_error("giveaways ui", &err)),
                                     }
                                 }
                                 if pill_button(
@@ -574,7 +574,7 @@ impl ReplaceBoostPanel {
         if !self.loaded
             && let Err(err) = self.reload(channel_name, backend)
         {
-            toast = Some(err);
+            toast = Some(tg_app_core::user_error::toast_error("giveaways ui", &err));
         }
 
         Frame::NONE
@@ -686,7 +686,9 @@ impl ReplaceBoostPanel {
                             ));
                             let _ = self.reload(channel_name, backend);
                         }
-                        Err(err) => toast = Some(err),
+                        Err(err) => {
+                            toast = Some(tg_app_core::user_error::toast_error("giveaways ui", &err))
+                        }
                     }
                 }
             });

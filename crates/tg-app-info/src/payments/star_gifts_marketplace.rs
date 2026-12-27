@@ -87,7 +87,10 @@ impl ResaleMarketplaceView {
         if !self.loaded
             && let Err(err) = self.reload(backend)
         {
-            toast = Some(err);
+            toast = Some(tg_app_core::user_error::toast_error(
+                "star gifts marketplace",
+                &err,
+            ));
         }
 
         Frame::NONE
@@ -205,7 +208,10 @@ impl ResaleMarketplaceView {
                 }
 
                 if filter_changed && let Err(err) = self.reload(backend) {
-                    toast = Some(err);
+                    toast = Some(tg_app_core::user_error::toast_error(
+                        "star gifts marketplace",
+                        &err,
+                    ));
                 }
 
                 ui.add_space(6.0);
@@ -301,7 +307,13 @@ impl ResaleMarketplaceView {
                                                 "",
                                             ) {
                                                 Ok(msg) => toast = Some(msg),
-                                                Err(err) => toast = Some(err),
+                                                Err(err) => {
+                                                    toast =
+                                                        Some(tg_app_core::user_error::box_error(
+                                                            "star gifts marketplace",
+                                                            &err,
+                                                        ))
+                                                }
                                             }
                                         }
                                     },
@@ -369,7 +381,10 @@ impl AuctionsView {
         if !self.loaded
             && let Err(err) = self.reload(backend)
         {
-            toast = Some(err);
+            toast = Some(tg_app_core::user_error::toast_error(
+                "star gifts marketplace",
+                &err,
+            ));
         }
 
         Frame::NONE
@@ -392,7 +407,7 @@ impl AuctionsView {
                         .clicked()
                             && let Err(err) = self.reload(backend)
                         {
-                            toast = Some(err);
+                            toast = Some(tg_app_core::user_error::toast_error("star gifts marketplace", &err));
                         }
                     });
                 });
@@ -633,7 +648,7 @@ impl AuctionsView {
                                                         toast = Some(msg);
                                                         let _ = self.reload(backend);
                                                     }
-                                                    Err(err) => toast = Some(err),
+                                                    Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts marketplace", &err)),
                                                 }
                                             }
                                             if pill_button(
@@ -765,7 +780,10 @@ impl CraftForgeView {
         if !self.loaded
             && let Err(err) = self.reload(backend)
         {
-            toast = Some(err);
+            toast = Some(tg_app_core::user_error::toast_error(
+                "star gifts marketplace",
+                &err,
+            ));
         }
 
         let slots = self.active_slots();
@@ -926,7 +944,12 @@ impl CraftForgeView {
                                     let _ = self.reload(backend);
                                     toast = Some(notice);
                                 }
-                                Err(err) => toast = Some(err),
+                                Err(err) => {
+                                    toast = Some(tg_app_core::user_error::toast_error(
+                                        "star gifts marketplace",
+                                        &err,
+                                    ))
+                                }
                             }
                         }
 

@@ -1579,6 +1579,7 @@ impl MockSessionState {
             mentions_me,
             is_reply_to_me: false,
             is_pinned: false,
+            is_service: false,
             is_from_scheduled: false,
             is_contact_signup: false,
             is_imported_forward: false,
@@ -4291,6 +4292,7 @@ impl HistoryBackend for SharedSessionHandle {
             is_sending: false,
             is_pinned: false,
             extra: MessageExtra {
+                service_name: None,
                 caption_above: false,
                 thread_id: match thread_key {
                     Some(ThreadKey::Topic { topic_root_id, .. }) => Some(topic_root_id),

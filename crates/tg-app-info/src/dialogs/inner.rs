@@ -83,6 +83,10 @@ where
             ));
         }
     };
+    if tg_app_core::info::backend::InfoBackend::answers_later(backend) {
+        // The list shows it already; a refusal is told when it comes.
+        return None;
+    }
     let user = item.filter(|i| i.kind == DialogPeerKind::User)?;
     let short_name = user.title.split_whitespace().next().unwrap_or(&user.title);
     blocked.then(|| tg_lang::tr::lng_new_contact_block_done(short_name))

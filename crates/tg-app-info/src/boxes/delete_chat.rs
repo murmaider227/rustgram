@@ -191,6 +191,14 @@ impl DeleteChatBoxState {
         !self.choice().revoke && self.future_creator.is_some()
     }
 
+    /// Whether "Leave" still has to wait for the answer who gets the chat.
+    #[must_use]
+    pub fn waits_for_owner(&self, backend: &dyn InfoBackend) -> bool {
+        !self.choice().revoke
+            && self.future_creator.is_none()
+            && backend.future_owner_loading(self.peer_id)
+    }
+
     /// Builds the `tg-ui` [`BoxModal`]: a `GenericBox` without a title, with the attention
     /// "Delete" / "Leave" button and "Cancel".
     #[must_use]

@@ -157,7 +157,7 @@ impl ShareBoxState {
                 Ok(n)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("share", &err));
                 Err(err)
             }
         }

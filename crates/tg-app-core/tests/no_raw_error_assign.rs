@@ -4,11 +4,11 @@
 //! `no_raw_error_text.rs` catches `format!` calls; this test catches the direct assignments. A
 //! backend error is a string such as `RPC error 400: CHANNELS_TOO_MUCH`, and tdesktop never shows
 //! it: map a request failure with `tg_app_core::user_error` (a function citing the tdesktop
-//! `.fail()` handler) and show its `UserFacingError`.
+//! `.fail()` handler) and show its `UserFacingError`, or put it into the line with `box_error` and
+//! `toast_error`.
 //!
 //! A local error (file, OS, parse, a check done before any request) may stay: mark the line with
-//! a trailing `// local error: <reason>` comment. Files that still have unreviewed sites are
-//! listed with their count in `tests/raw_error_assign_baseline.txt`; the count may only go down.
+//! a trailing `// local error: <reason>` comment. No other exception is left.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -78,8 +78,11 @@ fn is_raw_assignment(line: &str) -> bool {
                     }
                 }
             }
+            // `BoxEvent::Toast(err)` and the like; the pattern of a match arm is no raw text.
             if code.contains(&format!("show_toast({var}{suffix})"))
                 || code.contains(&format!("show_toast({var}{suffix},"))
+                || (code.contains(&format!("Toast({var}{suffix})"))
+                    && !code.contains(&format!("Toast({var}{suffix}) =>")))
             {
                 return true;
             }
@@ -88,8 +91,8 @@ fn is_raw_assignment(line: &str) -> bool {
     false
 }
 
-/// `path under crates/` → number of raw assignments.
-fn scan() -> BTreeMap<String, usize> {
+/// `path under crates/` → its raw assignments.
+fn scan() -> BTreeMap<String, Vec<String>> {
     let crates = workspace_crates();
     let mut files = Vec::new();
     for entry in fs::read_dir(&crates).into_iter().flatten().flatten() {
@@ -113,29 +116,16 @@ fn scan() -> BTreeMap<String, usize> {
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
-        let count = non_test_part(&full)
+        let raw: Vec<_> = non_test_part(&full)
             .lines()
             .filter(|l| !l.contains(LOCAL_MARK) && is_raw_assignment(l))
-            .count();
-        if count > 0 {
-            found.insert(rel, count);
+            .map(|l| l.trim().to_owned())
+            .collect();
+        if !raw.is_empty() {
+            found.insert(rel, raw);
         }
     }
     found
-}
-
-fn baseline() -> BTreeMap<String, usize> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/raw_error_assign_baseline.txt");
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| {
-            let (path, count) = l.rsplit_once(' ')?;
-            Some((path.trim().to_owned(), count.parse().ok()?))
-        })
-        .collect()
 }
 
 #[test]
@@ -149,6 +139,8 @@ fn detector_matches_the_raw_shapes_only() {
         "self.show_toast(error, now_secs);",
         "state.proxy_form.error = Some(e.to_string()),",
         "self.status_notice = Some(err.clone());",
+        "Err(err) => events.push(BoxEvent::Toast(err)),",
+        "action = Some(MonoforumSectionAction::Toast(err));",
     ] {
         assert!(is_raw_assignment(raw), "{raw}");
     }
@@ -159,6 +151,9 @@ fn detector_matches_the_raw_shapes_only() {
         "let peer = Some(e);",
         "if self.error == Some(err) {",
         "self.cache = Some(err.clone());",
+        "self.error = Some(user_error::box_error(\"share\", &err));",
+        "events.push(BoxEvent::Toast(user_error::toast_error(\"share\", &err)));",
+        "HistoryAction::Toast(err) => user_error::toast_error(\"chat\", &err),",
     ] {
         let line = mapped.split(LOCAL_MARK).next().unwrap_or_default();
         assert!(
@@ -170,37 +165,19 @@ fn detector_matches_the_raw_shapes_only() {
 
 #[test]
 fn ui_crates_do_not_assign_raw_errors_to_visible_text() {
-    let found = scan();
-    let base = baseline();
     let mut report = String::new();
-    for (path, &count) in &found {
-        let allowed = base.get(path).copied().unwrap_or(0);
-        if count > allowed {
-            let _ = writeln!(
-                report,
-                "  crates/{path}: {count} raw assignments (baseline {allowed})"
-            );
+    for (path, lines) in scan() {
+        for line in lines {
+            let _ = writeln!(report, "  crates/{path}: {line}");
         }
     }
     assert!(
         report.is_empty(),
-        "New raw error strings reach a toast, label or error line:\n{report}\n\
+        "Raw error strings reach a toast, label or error line:\n{report}\n\
          A request failure must show what tdesktop shows at that call site: map it with \
-         tg_app_core::user_error (a function citing the tdesktop .fail() handler, or \
-         error_type_toast / silent) and show the UserFacingError (TGB-2977). A local error (file, \
-         OS, parse, a check before any request) may stay with a trailing `{LOCAL_MARK} <reason>` \
-         comment on the line."
-    );
-    let mut stale = String::new();
-    for (path, &allowed) in &base {
-        let count = found.get(path).copied().unwrap_or(0);
-        if count < allowed {
-            let _ = writeln!(stale, "  {path} {count} (was {allowed})");
-        }
-    }
-    assert!(
-        stale.is_empty(),
-        "Fewer raw assignments than crates/tg-app-core/tests/raw_error_assign_baseline.txt \
-         allows; lower these counts (delete a line at 0):\n{stale}"
+         tg_app_core::user_error (a function citing the tdesktop .fail() handler, \
+         error_type_toast / silent, or box_error / toast_error) and show the UserFacingError \
+         (TGB-2977). A local error (file, OS, parse, a check before any request) may stay with a \
+         trailing `{LOCAL_MARK} <reason>` comment on the line."
     );
 }

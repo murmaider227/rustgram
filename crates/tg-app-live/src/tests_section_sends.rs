@@ -2,6 +2,7 @@
 //! server on the caller's thread: they show at once, keep their order, and a refused one comes
 //! back (TGB-3441).
 
+use crate::window_waits::in_background;
 use std::sync::{Arc, Condvar, Mutex};
 
 use tg_data::{ChannelId, FullMsgId as DataFullMsgId, PeerId as DataPeerId, UserId as DataUserId};
@@ -332,7 +333,9 @@ fn sends_outside_the_plain_chat_show_at_once_and_reach_the_server_in_order() {
     }
     assert_eq!(second.extra.scheduled_date, Some(LATER));
     assert_eq!(
-        texts(&live.load_topic_messages(group(), MsgId(5))),
+        texts(&in_background(
+            || live.load_topic_messages(group(), MsgId(5))
+        )),
         [("one", true), ("four", true)]
     );
     assert_eq!(
@@ -342,14 +345,14 @@ fn sends_outside_the_plain_chat_show_at_once_and_reach_the_server_in_order() {
 
     server.answer_now();
     assert!(wait_until(|| {
-        let topic = live.load_topic_messages(group(), MsgId(5));
-        let direct = live.monoforum_sublist_messages(group(), user());
+        let topic = in_background(|| live.load_topic_messages(group(), MsgId(5)));
+        let direct = in_background(|| live.monoforum_sublist_messages(group(), user()));
         texts(&topic) == [("one", false), ("four", false)]
             && texts(&live.scheduled_messages(user(), None)) == [("two", false)]
             && texts(&direct) == [("three", false)]
     }));
     assert_eq!(server.received(), ["one", "two", "three", "four"]);
-    let topic = live.load_topic_messages(group(), MsgId(5));
+    let topic = in_background(|| live.load_topic_messages(group(), MsgId(5)));
     assert!(topic.iter().all(|m| !m.is_sending));
     let waiting = live.scheduled_messages(user(), None);
     assert!(!waiting[0].is_sending);
@@ -374,12 +377,12 @@ fn a_refused_text_is_offered_to_its_field_and_reports_its_error_once() {
     let again = live.refused_sends(open);
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].error, None);
-    let shown = live.load_topic_messages(group(), MsgId(5));
+    let shown = in_background(|| live.load_topic_messages(group(), MsgId(5)));
     assert!(shown[0].is_sending && shown[0].extra.send_failed);
 
     live.discard_refused_send(&again[0].local_ids);
     assert!(live.refused_sends(open).is_empty());
-    assert!(live.load_topic_messages(group(), MsgId(5)).is_empty());
+    assert!(in_background(|| live.load_topic_messages(group(), MsgId(5))).is_empty());
 }
 
 #[test]
@@ -409,7 +412,7 @@ fn a_text_refused_after_its_list_was_closed_becomes_the_draft_there() {
         .expect("direct draft");
     assert_eq!(direct.text.text, "for one person");
     assert!(direct.suggest.is_some(), "the offer comes back too");
-    assert!(live.load_topic_messages(group(), MsgId(5)).is_empty());
+    assert!(in_background(|| live.load_topic_messages(group(), MsgId(5))).is_empty());
 }
 
 #[test]
@@ -420,7 +423,7 @@ fn new_terms_of_a_post_show_at_once_and_come_back_when_refused() {
         .expect("post");
     let mut posts = Vec::new();
     assert!(wait_until(|| {
-        posts = live.monoforum_sublist_messages(group(), user());
+        posts = in_background(|| live.monoforum_sublist_messages(group(), user()));
         texts(&posts) == [("my post", false)]
     }));
     *server.open.0.lock().expect("gate") = false;
@@ -431,7 +434,7 @@ fn new_terms_of_a_post_show_at_once_and_come_back_when_refused() {
     };
     live.suggest_post_changes(group(), user(), true, posts[0].id, terms.clone())
         .expect("new terms");
-    let shown = live.monoforum_sublist_messages(group(), user());
+    let shown = in_background(|| live.monoforum_sublist_messages(group(), user()));
     assert_eq!(texts(&shown), [("my post", false), ("my post", true)]);
     assert_eq!(
         live.suggested_post_for(group(), shown[1].id)
@@ -576,13 +579,13 @@ fn a_long_text_sent_in_part_keeps_the_sent_part_and_gives_back_the_rest() {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].text.text, "b".repeat(1000));
     assert_eq!(refused[0].local_ids.len(), 1);
-    let shown = live.load_topic_messages(group(), MsgId(5));
+    let shown = in_background(|| live.load_topic_messages(group(), MsgId(5)));
     assert_eq!(shown.len(), 2, "{shown:?}");
     assert!(!shown[0].is_sending && shown[0].text.text.starts_with('a'));
     assert!(shown[1].extra.send_failed && shown[1].text.text.starts_with('b'));
 
     live.discard_refused_send(&refused[0].local_ids);
-    let left = live.load_topic_messages(group(), MsgId(5));
+    let left = in_background(|| live.load_topic_messages(group(), MsgId(5)));
     assert_eq!(left.len(), 1);
     assert!(left[0].text.text.starts_with('a'), "it was sent");
 }

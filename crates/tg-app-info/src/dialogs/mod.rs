@@ -28,6 +28,8 @@ pub mod suggestions;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_bidi;
+#[cfg(test)]
 mod tests_frame_cache;
 #[cfg(test)]
 mod tests_tgb2972_2946;

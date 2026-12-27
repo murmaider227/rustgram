@@ -1278,11 +1278,18 @@ impl ComposeControls {
             let channel = info
                 .as_ref()
                 .is_none_or(|info| matches!(info.summary.kind, PeerKind::Channel));
-            let outside = backend
-                .and_then(|be| be.peer_menu_caps(peer_id))
-                .is_some_and(|caps| !caps.am_in);
+            let caps = backend.and_then(|be| be.peer_menu_caps(peer_id));
+            // A basic group one has left takes nobody back who asks.
+            let outside = caps.as_ref().is_some_and(|caps| {
+                !caps.am_in
+                    && caps.kind != tg_app_core::history::peer_menu::PeerMenuKind::BasicGroup
+            });
+            let asks = caps.is_some_and(|caps| caps.request_to_join && !caps.am_creator);
             let label = match (outside, channel, muted) {
                 (true, true, _) => tg_lang::tr::lng_profile_join_channel().to_uppercase(),
+                (true, false, _) if asks => {
+                    tg_lang::tr::lng_profile_apply_to_join_group().to_uppercase()
+                }
                 (true, false, _) => tg_lang::tr::lng_profile_join_group().to_uppercase(),
                 (false, true, true) => "UNMUTE CHANNEL".to_owned(),
                 (false, true, false) => "MUTE CHANNEL".to_owned(),

@@ -129,7 +129,10 @@ fn store_for(bridge: &Arc<LiveBridgeState>) -> Arc<Mutex<ReplyTargetsStore>> {
 /// "Loading..." and are queued for one batched `getMessages` per message box. When the answer
 /// arrives, every dependent message is reported as edited so the open history repaints it.
 pub fn attach_reply_targets(live: &LiveSession, messages: &mut [HistoryMessage]) {
-    if !messages.iter().any(|m| m.reply.is_some()) {
+    if !messages
+        .iter()
+        .any(|m| m.reply.is_some() || m.service.is_some())
+    {
         return;
     }
     let store = store_for(live.bridge_state());
@@ -138,13 +141,17 @@ pub fn attach_reply_targets(live: &LiveSession, messages: &mut [HistoryMessage])
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         let mut queued_any = false;
         for hm in messages.iter_mut() {
-            if hm.reply.is_none() {
+            if hm.reply.is_none() && hm.service.is_none() {
                 continue;
             }
             let holder_id = FullMsgId::new(to_data_peer(hm.peer_id), to_data_msg(hm.id));
             let Some(holder) = session.message(holder_id) else {
                 continue;
             };
+            if hm.reply.is_none() {
+                queued_any |= queue_for_text(session, &mut guard, holder);
+                continue;
+            }
             let Some(reply) = holder.reply_to.as_ref() else {
                 continue;
             };
@@ -200,15 +207,97 @@ pub fn attach_reply_targets(live: &LiveSession, messages: &mut [HistoryMessage])
                 }
             };
         }
-        let schedule = queued_any && !guard.flush_scheduled;
-        if schedule {
-            guard.flush_scheduled = true;
-        }
-        schedule
+        schedules(&mut guard, queued_any)
     });
     if queued_any {
         schedule_flush(live, store);
     }
+}
+
+/// Whether what was queued needs a flush of its own.
+fn schedules(store: &mut ReplyTargetsStore, queued_any: bool) -> bool {
+    let schedule = queued_any && !store.flush_scheduled;
+    store.flush_scheduled |= schedule;
+    schedule
+}
+
+/// Queues the message the text of the service message `holder` tells of, unless it is here or
+/// does not exist (`HistoryItem::resolveDependent`). Its answer goes into the session, where the
+/// texts of the chat, the lists and the notifications are made.
+fn queue_for_text(session: &Session, store: &mut ReplyTargetsStore, holder: &Message) -> bool {
+    let action = holder.service_action();
+    if !action.is_some_and(crate::service_texts::is_about_a_message) {
+        return false;
+    }
+    let reply = holder.reply_to.as_ref();
+    let Some(id) = reply.and_then(|reply| reply.target_full_msg_id(holder.peer_id)) else {
+        return false;
+    };
+    if session.message(id).is_some() || session.is_missing(id) {
+        return false;
+    }
+    let target = Target::Message(id);
+    let dependents = store.dependents.entry(target).or_default();
+    dependents.insert(holder.full_id());
+    if matches!(store.targets.get(&target), Some(TargetEntry::Pending)) {
+        return false;
+    }
+    store.targets.insert(target, TargetEntry::Pending);
+    store.queued.push(target);
+    true
+}
+
+/// Asks for the messages the last messages of `chats` tell of, for the list of chats
+/// (`HistoryItem::toPreview`).
+pub(crate) fn resolve_last_messages(live: &LiveSession, chats: &[DataPeerId]) {
+    let store = store_for(live.bridge_state());
+    let schedule = live.read_session(|session| {
+        let last = chats.iter().filter_map(|&peer| {
+            let top = session.history(peer)?.top_message_id?;
+            session.message(FullMsgId::new(peer, top))
+        });
+        let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queued = false;
+        for message in last {
+            queued |= queue_for_text(session, &mut guard, message);
+        }
+        schedules(&mut guard, queued)
+    });
+    if schedule {
+        schedule_flush(live, store);
+    }
+}
+
+/// Puts the messages that texts tell of into the session; returns whether there were any.
+fn keep_for_texts(
+    session: &mut Session,
+    store: &ReplyTargetsStore,
+    resolved: &[(Target, Option<TargetEntry>)],
+) -> bool {
+    let mut any = false;
+    for (target, entry) in resolved {
+        let (Target::Message(id), Some(entry)) = (target, entry) else {
+            continue;
+        };
+        let told_of = store.dependents.get(target).is_some_and(|holders| {
+            holders.iter().any(|holder| {
+                let action = session.message(*holder).and_then(Message::service_action);
+                action.is_some_and(crate::service_texts::is_about_a_message)
+            })
+        });
+        if !told_of {
+            continue;
+        }
+        match entry {
+            TargetEntry::Loaded(found) if session.message(*id).is_none() => {
+                session.insert_existing_message((**found).clone());
+            }
+            TargetEntry::Deleted => session.note_missing(*id),
+            _ => continue,
+        }
+        any = true;
+    }
+    any
 }
 
 /// Thumbnail the reply header of `msg_id` shows (`HistoryBackend::reply_preview_thumb`): the
@@ -397,6 +486,11 @@ fn schedule_flush(live: &LiveSession, store: Arc<Mutex<ReplyTargetsStore>>) {
             resolved.extend(resolve_batch(&rpc, &session, batch).await);
         }
         let mut repaint: HashSet<FullMsgId> = HashSet::new();
+        let told = {
+            let mut session = session.write().await;
+            let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+            keep_for_texts(&mut session, &guard, &resolved)
+        };
         {
             let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
             for (target, entry) in resolved {
@@ -420,6 +514,10 @@ fn schedule_flush(live: &LiveSession, store: Arc<Mutex<ReplyTargetsStore>>) {
         {
             for holder in repaint {
                 bridge.record_message_edited(holder.peer, holder.msg);
+            }
+            if told {
+                // The list of chats shows these texts too.
+                bridge.mark_views_changed();
             }
             bridge.notify_ui();
         }

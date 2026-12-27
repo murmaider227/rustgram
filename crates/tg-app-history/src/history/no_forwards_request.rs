@@ -19,8 +19,11 @@ use tg_app_core::stand_in::types::MsgId;
 pub const NO_FORWARDS_REQUEST_CARD_WIDTH: i32 = 276;
 
 /// Three protected-chat capabilities listed as bullet points (`history_view_no_forwards_request.cpp:118-122`).
-pub const NO_FORWARDS_REQUEST_FEATURES: [&str; 3] =
-    ["Forwarding messages", "Saving media", "Copying text"];
+pub const NO_FORWARDS_REQUEST_FEATURES: [fn() -> String; 3] = [
+    tg_lang::tr::lng_action_no_forwards_feature_forwarding,
+    tg_lang::tr::lng_action_no_forwards_feature_saving,
+    tg_lang::tr::lng_action_no_forwards_feature_copying,
+];
 
 /// Action emitted when the recipient clicks Allow or Decline on a 1:1 no-forwards request card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +100,12 @@ pub fn paint_no_forwards_request_card(
     ui.painter()
         .rect_filled(body_rect, CornerRadius::same(12), colors.service_bg);
 
-    let title = format_no_forwards_request_title(&msg.sender_name, msg.outgoing);
+    let name = msg
+        .extra
+        .service_name
+        .as_deref()
+        .unwrap_or(&msg.sender_name);
+    let title = format_no_forwards_request_title(name, msg.outgoing);
     let inner_w = (body_rect.width() - 28.0).max(60.0);
     let title_galley = ui.painter().layout(
         title,
@@ -121,7 +129,7 @@ pub fn paint_no_forwards_request_card(
         ui.painter().text(
             Pos2::new(bullet_x + 10.0, y),
             Align2::LEFT_TOP,
-            feature,
+            feature(),
             FontId::proportional(12.5),
             colors.service_fg,
         );
@@ -171,7 +179,7 @@ pub fn paint_no_forwards_request_card(
     ui.painter().text(
         decline_rect.center(),
         Align2::CENTER_CENTER,
-        "Decline",
+        tg_lang::tr::lng_action_no_forwards_reject(),
         FontId::proportional(12.5),
         colors.service_fg,
     );
@@ -205,7 +213,7 @@ pub fn paint_no_forwards_request_card(
     ui.painter().text(
         accept_rect.center(),
         Align2::CENTER_CENTER,
-        "Allow",
+        tg_lang::tr::lng_action_no_forwards_accept(),
         FontId::proportional(12.5),
         Color32::WHITE,
     );

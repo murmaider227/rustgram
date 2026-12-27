@@ -48,9 +48,11 @@ impl LiveSession {
             rights.read_only = topic_closed
                 || (rights.nothing_allowed().is_none()
                     && !peer.can_send_any_of(ChatBannedRights::FILES_SEND, false, ctx))
-                || peer
-                    .as_channel()
-                    .is_some_and(|c| c.is_broadcast() && !c.can_post_messages());
+                // Who is not in the group may write nothing, whatever members may send.
+                || peer.as_channel().is_some_and(|c| {
+                    (c.is_broadcast() && !c.can_post_messages())
+                        || (!c.am_in() && !peer.can_send_anything(false, ctx))
+                });
             rights
         })
     }

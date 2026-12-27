@@ -25,6 +25,7 @@ use tg_ui::widgets::labels::{FlatLabel, divider_bar};
 
 use crate::boxes::managed_bot::{BOT_INFO_LANGUAGES, BotInfoDraft};
 use crate::info::backend::{InfoBackend, SavedMusicTrack};
+use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
 
 /// Vertical skip inside the Bot Intro preview wallpaper strip (`st::botIntroPreviewSkip = 12px`).
@@ -401,7 +402,9 @@ impl TranslateBotInfoBoxState {
             return Err(msg);
         }
         if !self.default_loaded {
-            let texts = backend.get_bot_info(self.bot_id, "")?;
+            let texts = backend.get_bot_info(self.bot_id, "").inspect_err(|err| {
+                self.error = Some(tg_app_core::user_error::box_error("bot info", err));
+            })?;
             self.draft.set_loaded("", texts);
             self.default_loaded = true;
         }
@@ -435,8 +438,10 @@ impl TranslateBotInfoBoxState {
                     };
                 }
                 Err(err) => {
-                    self.status = TranslateJobStatus::Stopped(err.clone());
-                    self.error = Some(err.clone());
+                    self.status = TranslateJobStatus::Stopped(tg_app_core::user_error::box_error(
+                        "bot info", &err,
+                    ));
+                    self.error = Some(tg_app_core::user_error::box_error("bot info extras", &err));
                     return Err(err);
                 }
             }
@@ -468,7 +473,10 @@ impl TranslateBotInfoBoxState {
             if change.is_empty() {
                 continue;
             }
-            backend.set_bot_info(self.bot_id, code, &change)?;
+            if let Err(err) = backend.set_bot_info(self.bot_id, code, &change) {
+                self.error = Some(tg_app_core::user_error::box_error("bot info", &err));
+                return Err(err);
+            }
             self.draft.commit_saved(code);
             saved += 1;
         }
@@ -730,6 +738,8 @@ pub struct MusicAttachBoxState {
     pub loaded: bool,
     /// Optional error message.
     pub error: Option<String>,
+    /// The tracks, on their way.
+    loading: Loading<Self>,
 }
 
 impl MusicAttachBoxState {
@@ -745,6 +755,7 @@ impl MusicAttachBoxState {
             playing_doc_id: None,
             loaded: false,
             error: None,
+            loading: Loading::new(),
         }
     }
 
@@ -766,7 +777,7 @@ impl MusicAttachBoxState {
             }
             Err(err) => {
                 self.loaded = true;
-                self.error = Some(err);
+                self.error = Some(tg_app_core::user_error::box_error("bot info extras", &err));
             }
         }
     }
@@ -825,7 +836,22 @@ impl MusicAttachBoxState {
 
     /// Renders the `MusicAttachBox` body (search input, Saved Music list, play preview, selection).
     pub fn show_body(&mut self, ui: &mut Ui, backend: &mut dyn InfoBackend, colors: &dyn Colors) {
-        self.ensure_loaded(backend);
+        if !self.loaded && !self.loading.is_waiting() {
+            let mut copy = self.clone();
+            self.loading.start(&*backend, move |backend| {
+                copy.reload(backend);
+                copy
+            });
+        }
+        if let Some(new) = self.loading.take(&*backend) {
+            self.tracks = new.tracks;
+            self.error = new.error;
+            self.loaded = true;
+        }
+        if !self.loaded {
+            crate::boxes::waits::show_loading(ui, colors);
+            return;
+        }
 
         let avail_w = ui.available_width().max(220.0);
         InputField::single_line(

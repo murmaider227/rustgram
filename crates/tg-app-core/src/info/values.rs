@@ -92,6 +92,8 @@ pub enum UsernameAvailability {
     /// Public link cannot be assigned to this channel/group (`CHANNEL_PUBLIC_GROUP_NA`,
     /// `edit_peer_type_box.cpp:761`).
     PublicGroupNotAvailable,
+    /// The server did not say whether the username is free.
+    NoAnswer,
 }
 
 impl UsernameAvailability {
@@ -124,6 +126,7 @@ impl UsernameAvailability {
             Self::PublicGroupNotAvailable => {
                 "Public links are not available for this group or channel.".to_owned()
             }
+            Self::NoAnswer => crate::user_error::no_answer_text(),
         }
     }
 }

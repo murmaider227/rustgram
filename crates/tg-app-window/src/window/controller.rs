@@ -511,7 +511,8 @@ impl WindowController {
                             slug.as_deref(),
                         )
                     {
-                        self.layer_stack.show_toast(err);
+                        self.layer_stack
+                            .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                     }
                 }
                 DeepLinkOverlayRequest::OpenBusiness => {
@@ -535,7 +536,8 @@ impl WindowController {
                             ctx, &action,
                         )
                     {
-                        self.layer_stack.show_toast(err);
+                        self.layer_stack
+                            .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                     }
                 }
             }
@@ -1501,7 +1503,8 @@ impl WindowController {
                             .notify_external_message(target_peer, &*self.session_backend);
                     }
                     Err(err) => {
-                        self.layer_stack.show_toast(err);
+                        self.layer_stack
+                            .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                     }
                 }
             }
@@ -1543,7 +1546,8 @@ impl WindowController {
                         }
                     }
                     Err(err) => {
-                        self.layer_stack.show_toast(err);
+                        self.layer_stack
+                            .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                     }
                 }
             }
@@ -1965,7 +1969,9 @@ impl WindowController {
                     };
                     self.layer_stack.show_toast(text.replace("**", ""));
                 }
-                Err(err) => self.layer_stack.show_toast(err),
+                Err(err) => self
+                    .layer_stack
+                    .show_toast(tg_app_core::user_error::toast_error("controller", &err)),
             }
             return;
         }
@@ -2031,7 +2037,9 @@ impl WindowController {
                     session.show_peer_history(bot_id, SectionShow::default(), MsgId::SHOW_AT_END);
                 }
             }
-            Err(err) => self.layer_stack.show_toast(err),
+            Err(err) => self
+                .layer_stack
+                .show_toast(tg_app_core::user_error::toast_error("controller", &err)),
         }
     }
 
@@ -2046,7 +2054,8 @@ impl WindowController {
             choice.delete_chat,
         );
         if let Err(err) = result {
-            self.layer_stack.show_toast(err);
+            self.layer_stack
+                .show_toast(tg_app_core::user_error::toast_error("controller", &err));
             return;
         }
         if choice.delete_chat
@@ -2070,7 +2079,9 @@ impl WindowController {
                 self.main_widget
                     .notify_external_message(bot_id, &*self.session_backend);
             }
-            Err(err) => self.layer_stack.show_toast(err),
+            Err(err) => self
+                .layer_stack
+                .show_toast(tg_app_core::user_error::toast_error("controller", &err)),
         }
     }
 
@@ -2499,6 +2510,11 @@ impl WindowController {
         };
         for bev in box_events {
             self.handle_box_event(bev, &ctx);
+        }
+        if !locked {
+            for event in self.main_widget.settle_profiles(&*self.session_backend) {
+                self.handle_info_wrap_event(event, &ctx);
+            }
         }
         self.apply_forward_single_choice(&ctx);
 
@@ -3292,7 +3308,13 @@ impl WindowController {
                 }
             }
             InfoWrapEvent::OpenAdminRights { peer_id, user_id } => {
-                if let Some(uid) = user_id {
+                // From a list that is being read again the box would show and save the old rights:
+                // the list of administrators waits for the new one.
+                let is_old = user_id.is_some() && {
+                    let _ = self.session_backend.peer_members(peer_id, "");
+                    self.session_backend.members_are_old(peer_id, "")
+                };
+                if let Some(uid) = user_id.filter(|_| !is_old) {
                     if let Some(peer) = InfoBackend::peer_profile(&*self.session_backend, peer_id)
                         && let Some(member) = self
                             .session_backend
@@ -3565,10 +3587,7 @@ impl WindowController {
                     self.box_host.push(
                         ctx,
                         BoxKind::PeerQr(
-                            tg_app_info::boxes::peer_qr::PeerQrBoxState::from_profile_with_backend(
-                                &peer,
-                                &*self.session_backend,
-                            ),
+                            tg_app_info::boxes::peer_qr::PeerQrBoxState::from_profile_later(&peer),
                         ),
                         &self.theme_manager,
                     );
@@ -3602,22 +3621,13 @@ impl WindowController {
             }
             InfoWrapEvent::OpenPeerReactions(pid) => {
                 if let Some(peer) = InfoBackend::peer_profile(&*self.session_backend, pid) {
-                    let cfg = match self.session_backend.load_peer_reactions(pid) {
-                        Ok(cfg) => cfg,
-                        Err(error) => {
-                            tracing::debug!(%error, "reactions of the chat did not load");
-                            self.show_toast(tg_app_info::boxes::strings::REACTIONS_NOT_LOADED);
-                            return;
-                        }
-                    };
                     self.box_host.push(
                         ctx,
                         BoxKind::EditPeerReactions(
-                            tg_app_info::boxes::peer_reactions::EditPeerReactionsBoxState::new(
+                            tg_app_info::boxes::peer_reactions::EditPeerReactionsBoxState::later(
                                 pid,
                                 peer.title,
                                 peer.kind.is_channel(),
-                                cfg,
                             ),
                         ),
                         &self.theme_manager,
@@ -3656,7 +3666,8 @@ impl WindowController {
                         );
                     }
                     Err(err) => {
-                        self.layer_stack.show_toast(err);
+                        self.layer_stack
+                            .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                     }
                 }
             }
@@ -3868,7 +3879,8 @@ impl WindowController {
                     )
                 };
                 if let Err(err) = result {
-                    self.layer_stack.show_toast(err);
+                    self.layer_stack
+                        .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                 } else if !just_clear
                     && let Some(session) = self.session.as_mut()
                     && session.active_peer() == peer_id
@@ -3887,7 +3899,8 @@ impl WindowController {
                     peer_id,
                     seconds,
                 ) {
-                    self.layer_stack.show_toast(err);
+                    self.layer_stack
+                        .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                 }
             }
             BoxEvent::DialogToneChosen { peer_id, silent } => {
@@ -3898,7 +3911,8 @@ impl WindowController {
                         !silent,
                     )
                 {
-                    self.layer_stack.show_toast(err);
+                    self.layer_stack
+                        .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                 }
             }
             BoxEvent::LanguageChanged(code) => {
@@ -4212,7 +4226,8 @@ impl WindowController {
                     )
                 {
                     // The box was not opened from a field: it names the chat itself.
-                    self.layer_stack.show_toast(err);
+                    self.layer_stack
+                        .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                 }
             }
             BoxEvent::ConfirmPhoneSubmitted {
@@ -4240,7 +4255,8 @@ impl WindowController {
                     if let Some(BoxKind::ConfirmPhoneCode(s)) = self.box_host.top_kind_mut() {
                         s.show_server_error(&err);
                     } else {
-                        self.layer_stack.show_toast(err);
+                        self.layer_stack
+                            .show_toast(tg_app_core::user_error::toast_error("controller", &err));
                     }
                 }
             },

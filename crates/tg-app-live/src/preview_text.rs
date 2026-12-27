@@ -10,9 +10,11 @@ use std::ops::Range;
 use tg_app_core::dialogs::backend::{DialogMediaPreview, DialogMediaPreviewKind};
 use tg_data::{
     DocumentData, DocumentKind, EntityKind, ForwardInfo, Message, MessageContent, MessageMedia,
-    Peer, PeerId as DataPeerId, ServiceAction, Session, TextWithEntities,
+    Peer, PeerId as DataPeerId, Session, TextWithEntities,
 };
 use tg_lang::tr;
+
+use crate::service_texts::service_text;
 
 /// `kPinnedMessageTextLimit` (`history/history_item.cpp`).
 const PINNED_MESSAGE_TEXT_LIMIT: usize = 16;
@@ -26,7 +28,7 @@ pub fn peer_real_name(session: &Session, peer_id: DataPeerId) -> String {
     }
 }
 
-fn peer_short_name(session: &Session, peer_id: DataPeerId) -> String {
+pub(crate) fn peer_short_name(session: &Session, peer_id: DataPeerId) -> String {
     match session.peer(peer_id) {
         Some(peer) if !peer.short_name().is_empty() => peer.short_name().to_owned(),
         _ => peer_real_name(session, peer_id),
@@ -61,7 +63,7 @@ fn from_forwarded(session: &Session, msg: &Message) -> Option<String> {
     }
 }
 
-fn is_broadcast_peer(session: &Session, peer_id: DataPeerId) -> bool {
+pub(crate) fn is_broadcast_peer(session: &Session, peer_id: DataPeerId) -> bool {
     matches!(session.peer(peer_id), Some(Peer::Channel(ch)) if ch.is_broadcast())
 }
 
@@ -324,7 +326,7 @@ fn document_type_text(doc: &DocumentData) -> String {
 pub fn message_preview_text(session: &Session, msg: &Message) -> String {
     match &msg.content {
         MessageContent::Empty => String::new(),
-        MessageContent::Service(action) => service_action_text(session, msg, action),
+        MessageContent::Service(action) => one_line(&service_text(session, msg, action)),
         MessageContent::Regular { text, media } => {
             let caption = one_line(&text.text);
             regular_preview(media, &caption, true)
@@ -506,30 +508,8 @@ pub(crate) fn regular_preview(media: &MessageMedia, caption: &str, mini_images: 
     }
 }
 
-fn first_user_name(session: &Session, user: tg_data::UserId) -> String {
-    peer_real_name(session, DataPeerId::from_user(user))
-}
-
-/// `lng_action_add_users_*` list composition (`prepareChatAddUserText`).
-fn join_user_names(names: &[String]) -> String {
-    let mut iter = names.iter();
-    let Some(first) = iter.next() else {
-        return String::new();
-    };
-    let mut acc = first.clone();
-    let count = names.len();
-    for (i, name) in iter.enumerate() {
-        acc = if i + 2 == count {
-            tr::lng_action_add_users_and_last(&acc, name)
-        } else {
-            tr::lng_action_add_users_and_one(&acc, name)
-        };
-    }
-    acc
-}
-
 /// `HistoryItem::preparePinnedText` (pinned target looked up through the reply header).
-fn pinned_text(session: &Session, msg: &Message, from: &str) -> String {
+pub(crate) fn pinned_text(session: &Session, msg: &Message, from: &str) -> String {
     let target = msg.reply_to.as_ref().and_then(|r| {
         let id = r.reply_to_msg_id?;
         let peer = r.reply_to_peer_id.unwrap_or(msg.peer_id);
@@ -538,7 +518,11 @@ fn pinned_text(session: &Session, msg: &Message, from: &str) -> String {
     let Some((peer, id)) = target else {
         return tr::lng_action_pinned_deleted(from);
     };
-    let Some(pinned) = session.message(tg_data::FullMsgId::new(peer, id)) else {
+    let id = tg_data::FullMsgId::new(peer, id);
+    let Some(pinned) = session.message(id) else {
+        if session.is_missing(id) {
+            return tr::lng_action_pinned_deleted(from);
+        }
         return tr::lng_action_pinned_media(from, &tr::lng_contacts_loading());
     };
     let media_text = match &pinned.content {
@@ -549,18 +533,26 @@ fn pinned_text(session: &Session, msg: &Message, from: &str) -> String {
         return tr::lng_action_pinned_media(from, &media_text);
     }
     let original = match &pinned.content {
-        MessageContent::Regular { text, .. } => text.text.clone(),
-        _ => String::new(),
+        MessageContent::Regular { text, .. } => text.text.as_str(),
+        _ => "",
     };
-    let chars: Vec<char> = original.chars().collect();
-    let text = if chars.len() > PINNED_MESSAGE_TEXT_LIMIT + 5 {
-        let mut cut: String = chars[..PINNED_MESSAGE_TEXT_LIMIT].iter().collect();
-        cut.push('\u{2026}');
-        cut
-    } else {
-        original
+    tr::lng_action_pinned_message(from, &cut_pinned(original))
+}
+
+/// The beginning of a long pinned text; its length counts as in a `QString`.
+pub(crate) fn cut_pinned(text: &str) -> String {
+    if text.encode_utf16().count() <= PINNED_MESSAGE_TEXT_LIMIT + 5 {
+        return text.to_owned();
+    }
+    let mut left = PINNED_MESSAGE_TEXT_LIMIT;
+    let fits = |c: &char| {
+        let fits = c.len_utf16() <= left;
+        left = left.saturating_sub(c.len_utf16());
+        fits
     };
-    tr::lng_action_pinned_message(from, &text)
+    let mut cut: String = text.chars().take_while(fits).collect();
+    cut.push('\u{2026}');
+    cut
 }
 
 /// `Media*::pinnedTextSubstring`.
@@ -589,127 +581,25 @@ fn pinned_media_text(media: &MessageMedia) -> String {
         MessageMedia::Story(_) => tr::lng_action_pinned_media_story(),
         MessageMedia::Poll(p) => format!("\u{AB}{}\u{BB}", p.question.text),
         MessageMedia::Dice(d) => format!("\u{AB}{}\u{BB}", d.emoticon),
+        MessageMedia::TodoList(list) => format!("\u{AB}{}\u{BB}", list.title.text),
+        MessageMedia::Invoice(i) => format!("\u{AB}{}\u{BB}", i.title),
+        MessageMedia::Giveaway(g) => {
+            format!("\u{AB}{}\u{BB}", tr::lng_prizes_title(g.quantity))
+        }
+        MessageMedia::GiveawayResults(results) => {
+            let text = if results.winners_count == 1 {
+                tr::lng_prizes_results_title_one()
+            } else {
+                tr::lng_prizes_results_title()
+            };
+            format!("\u{AB}{text}\u{BB}")
+        }
         _ => String::new(),
     }
 }
 
-/// tdesktop's service-message text for the actions it renders the same way in history and in
-/// the chat list (`HistoryItem::setServiceMessageWhen*` / `prepare*` lambdas). `None` for actions
-/// whose text needs data this port does not keep (those keep their existing history rendering).
-#[must_use]
-pub fn known_service_text(
-    session: &Session,
-    msg: &Message,
-    action: &ServiceAction,
-) -> Option<String> {
-    let from_id = msg.from_id.unwrap_or(msg.peer_id);
-    let from = peer_real_name(session, from_id);
-    let is_post = msg.is_post() || is_broadcast_peer(session, msg.peer_id);
-    let text = match action {
-        ServiceAction::ChatCreate { title, .. } => tr::lng_action_created_chat(&from, title),
-        ServiceAction::ChannelCreate { title } => {
-            if is_post {
-                tr::lng_action_created_channel()
-            } else {
-                tr::lng_action_created_chat(&from, title)
-            }
-        }
-        ServiceAction::ChatEditTitle { title } => {
-            if is_post {
-                tr::lng_action_changed_title_channel(title)
-            } else {
-                tr::lng_action_changed_title(&from, title)
-            }
-        }
-        ServiceAction::ChatEditPhoto { .. } => {
-            if is_post {
-                tr::lng_action_changed_photo_channel()
-            } else {
-                tr::lng_action_changed_photo(&from)
-            }
-        }
-        ServiceAction::ChatDeletePhoto => {
-            if is_post {
-                tr::lng_action_removed_photo_channel()
-            } else {
-                tr::lng_action_removed_photo(&from)
-            }
-        }
-        ServiceAction::ChatAddUser { users } => match users.as_slice() {
-            [single] if DataPeerId::from_user(*single) == from_id => {
-                tr::lng_action_user_joined(&from)
-            }
-            [single] => tr::lng_action_add_user(&from, &first_user_name(session, *single)),
-            many => {
-                let names: Vec<String> =
-                    many.iter().map(|u| first_user_name(session, *u)).collect();
-                tr::lng_action_add_users_many(&from, &join_user_names(&names))
-            }
-        },
-        ServiceAction::ChatDeleteUser { user_id } => {
-            if DataPeerId::from_user(*user_id) == from_id {
-                tr::lng_action_user_left(&from)
-            } else {
-                tr::lng_action_kick_user(&from, &first_user_name(session, *user_id))
-            }
-        }
-        ServiceAction::ChatJoinedByLink { .. } => tr::lng_action_user_joined_by_link(&from),
-        ServiceAction::ChatJoinedByRequest => tr::lng_action_user_joined_by_request(&from),
-        ServiceAction::PinMessage => pinned_text(session, msg, &from),
-        ServiceAction::ContactSignUp => tr::lng_action_user_registered(&from),
-        ServiceAction::BotInvite { inviter_id } => {
-            let inviter = first_user_name(session, *inviter_id);
-            let from_bot = session
-                .peer(from_id)
-                .and_then(tg_data::Peer::as_user)
-                .is_some_and(tg_data::User::is_bot);
-            if from_bot {
-                tr::lng_action_bot_invited_you(&inviter)
-            } else {
-                tr::lng_action_bot_invited_user(&from, &inviter)
-            }
-        }
-        ServiceAction::CustomAction { message } => message.clone(),
-        ServiceAction::ScreenshotTaken => {
-            if msg.is_outgoing() {
-                tr::lng_action_you_took_screenshot()
-            } else {
-                tr::lng_action_took_screenshot(&from)
-            }
-        }
-        ServiceAction::BotAllowed {
-            attach_menu,
-            from_request,
-            domain,
-            app_id,
-        } => {
-            if *attach_menu {
-                tr::lng_action_attach_menu_bot_allowed()
-            } else if *from_request {
-                tr::lng_action_webapp_bot_allowed()
-            } else if app_id.is_some() {
-                tr::lng_action_bot_allowed_from_app("App")
-            } else {
-                tr::lng_action_bot_allowed_from_domain(domain.as_deref().unwrap_or(""))
-            }
-        }
-        ServiceAction::PhoneCall {
-            video,
-            reason,
-            duration,
-            ..
-        } => call_text(msg, *video, reason.as_ref(), *duration),
-        // `PrepareEmptyText<MTPDmessageActionHistoryClear>` (`history_item.cpp`).
-        ServiceAction::HistoryClear
-        | ServiceAction::ChatMigrateTo { .. }
-        | ServiceAction::ChannelMigrateFrom { .. } => String::new(),
-        _ => return None,
-    };
-    Some(text)
-}
-
 /// `MediaCall::notificationText` (`MediaCall::Text` + `lng_call_type_and_duration`).
-fn call_text(
+pub(crate) fn call_text(
     msg: &Message,
     video: bool,
     reason: Option<&tg_data::PhoneCallDiscardReason>,
@@ -744,14 +634,14 @@ fn call_text(
     };
     match duration {
         Some(secs) if secs > 0 => {
-            tr::lng_call_type_and_duration(&kind, &format_duration_words(i64::from(secs)))
+            tr::lng_call_type_and_duration(&kind, &duration_words(i64::from(secs)))
         }
         _ => kind,
     }
 }
 
 /// `Ui::FormatDurationWords`.
-fn format_duration_words(duration: i64) -> String {
+pub(crate) fn duration_words(duration: i64) -> String {
     if duration > 59 {
         let minutes = tr::lng_duration_minsec_minutes(duration / 60);
         let seconds = tr::lng_duration_minsec_seconds(duration % 60);
@@ -759,17 +649,6 @@ fn format_duration_words(duration: i64) -> String {
     } else {
         tr::lng_seconds(duration)
     }
-}
-
-/// Service text for the chat list: tdesktop's text where known, otherwise the same text the
-/// history pill shows.
-#[must_use]
-pub fn service_action_text(session: &Session, msg: &Message, action: &ServiceAction) -> String {
-    if let Some(text) = known_service_text(session, msg, action) {
-        return text;
-    }
-    let from = peer_real_name(session, msg.from_id.unwrap_or(msg.peer_id));
-    crate::convert::service_action_to_ui(action, session).display_text(&from)
 }
 
 /// `Message::hasOutLayout` for Saved Messages: the current account's own notes and messages it

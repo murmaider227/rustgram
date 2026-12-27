@@ -262,7 +262,8 @@ impl EmojiUserpicBoxState {
                 }
             }
             Err(err) => {
-                self.catalog_error = Some(err);
+                self.catalog_error =
+                    Some(tg_app_core::user_error::box_error("emoji userpic", &err));
             }
         }
     }
@@ -341,7 +342,7 @@ impl EmojiUserpicBoxState {
         let req = match self.build_request() {
             Ok(r) => r,
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("emoji userpic", &err));
                 return Err(err);
             }
         };
@@ -351,7 +352,7 @@ impl EmojiUserpicBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("emoji userpic", &err));
                 Err(err)
             }
         }

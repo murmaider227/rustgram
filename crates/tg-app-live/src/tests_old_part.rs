@@ -712,9 +712,18 @@ fn a_date_leads_to_the_first_message_of_the_day_in_either_group() {
 fn the_profile_lists_and_counts_the_media_of_both_groups() {
     use tg_app_core::info::backend::{InfoBackend, SharedMediaTab};
     let (_rpc, live, peer) = setup(5, true);
-    let media = live.shared_media(peer, SharedMediaTab::PhotosVideos, "");
-    let ids: Vec<i32> = media.iter().map(|item| item.id()).collect();
-    assert_eq!(ids, [4, 2, old(4).0, old(2).0]);
+    let ids = || -> Vec<i32> {
+        let media = live.shared_media(peer, SharedMediaTab::PhotosVideos, "");
+        media.iter().map(|item| item.id()).collect()
+    };
+    wait_for("both lists to their end", || {
+        ids().len() == 4 && {
+            live.load_more_shared_media(peer, SharedMediaTab::PhotosVideos, "");
+            live.shared_media_state(peer, SharedMediaTab::PhotosVideos, "")
+                .complete
+        }
+    });
+    assert_eq!(ids(), [4, 2, old(4).0, old(2).0]);
     wait_for("the numbers of both groups", || {
         live.want_media_counts(peer);
         live.peer_profile(peer).unwrap().media_counts.photos_videos == 32
@@ -1033,6 +1042,26 @@ fn an_old_group_the_server_does_not_give_is_the_end() {
     let again = ready(|| live.try_load_slice_before(peer, first, 40));
     assert!(again.loaded_at_top);
     assert_eq!(history_of_old(&rpc), 1);
+}
+
+/// The refusal comes between the look at the old group and the look at its messages.
+#[test]
+fn a_refusal_while_the_page_is_put_together_is_the_end() {
+    let (rpc, live, peer) = setup(3, true);
+    rpc.set_handler(|_, bytes| {
+        let req = tl_fns::messages::GetHistory::from_bytes(bytes).ok()?;
+        (!is_old(&req.peer)).then(|| serve_history(3, bytes))?
+    });
+    rpc.refuse_with(Some("CHAT_ID_INVALID"));
+    let from = live.old_part(peer).expect("the old group");
+    ready(|| live.try_load_slice_around(peer, MsgId::SHOW_AT_END, 60, 40));
+    wait_for("the refusal", || live.old_part(peer).is_none());
+    let mut page = HistorySlice {
+        loaded_at_top: true,
+        ..HistorySlice::default()
+    };
+    assert!(live.join_messages_of(peer, from, &mut page, 40));
+    assert!(page.loaded_at_top, "the list goes on loading");
 }
 
 /// To save memory a chat that is not open can keep its last message alone; that of the old group

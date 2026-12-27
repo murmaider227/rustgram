@@ -4,6 +4,7 @@
 //! `history/history.cpp:669-700`; `Data::RepliesList` stores topic pages the same way,
 //! `data/data_replies_list.cpp:746`).
 
+use crate::window_waits::in_background;
 use tg_api::convert::message_from_tl;
 use tg_data::{ChannelId, MsgId as DataMsgId, PeerId as DataPeerId};
 use tg_tl::{
@@ -136,7 +137,7 @@ fn an_older_history_page_of_100_messages_announces_no_new_messages() {
 fn a_forum_topic_page_of_100_messages_announces_no_new_messages() {
     let (rpc, mut live) = open_group();
     let before = side(&live);
-    let topic = live.load_topic_messages_live(group_peer(), MsgId(TOPIC_ROOT));
+    let topic = in_background(|| live.load_topic_messages_live(group_peer(), MsgId(TOPIC_ROOT)));
     assert_eq!(rpc.calls::<tl_fns::messages::GetReplies>().len(), 1);
     assert_eq!(topic.len(), 100, "the topic page is returned");
 

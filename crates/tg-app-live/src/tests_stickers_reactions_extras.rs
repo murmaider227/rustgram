@@ -1392,6 +1392,7 @@ fn paid_reaction_privacy_get_toggle_and_live_update_push() {
 
 #[test]
 fn reaction_moderation_report_and_delete_participant_reactions_exact_tl_bytes() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
     let ch_peer = DataPeerId::from_channel(ChannelId(CHANNEL_ID));
     let full_id = DataFullMsgId::new(ch_peer, DataMsgId(301));

@@ -718,6 +718,7 @@ fn dialog_item_populates_is_contact_and_media_preview_metadata() {
         from_request: false,
         domain: None,
         app_id: None,
+        app_title: None,
     }));
     session.insert_message(svc);
 

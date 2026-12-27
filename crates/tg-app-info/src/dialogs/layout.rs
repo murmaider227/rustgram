@@ -674,10 +674,20 @@ pub fn paint_prepared_dialog_row(
     let name_r = to_egui_rect(origin, layout.name_rect);
     let name_font = font_id_from_style(st::semibold_font);
     let title_str = prepared.elided_title.as_deref().unwrap_or(&item.title);
+    // A right-to-left name starts on the right (`Ui::Text::String::draw`); one with a badge or a mute icon stays in
+    // front of them.
+    let from_right = layout.peer_badge_rect.is_none()
+        && layout.mute_icon_rect.is_none()
+        && tg_ui::bidi::is_rtl(title_str);
+    let (name_x, name_align) = if from_right {
+        (name_r.right(), Align2::RIGHT_CENTER)
+    } else {
+        (name_r.left(), Align2::LEFT_CENTER)
+    };
     paint_semibold_text(
         painter,
-        Pos2::new(name_r.left(), name_r.center().y),
-        Align2::LEFT_CENTER,
+        Pos2::new(name_x, name_r.center().y),
+        name_align,
         title_str,
         name_font,
         name_fg,
@@ -1478,7 +1488,7 @@ pub fn paint_message_search_row(
         service_fg,
         (clip_rect.right() - x).max(1.0),
     );
-    let galley = clipped.layout_job(job);
+    let galley = tg_ui::bidi::align_rtl_rows(clipped.layout_job(job), clip_rect.right() - x);
     let hidden = snippet.hidden_chars();
     let line = tg_ui::spoiler_line::SpoilerLine {
         spoilers: if hidden.is_empty() {
@@ -2260,6 +2270,9 @@ fn galley_cut_hint(galley: &Galley, text: &str, budget: i32) -> Option<usize> {
     let [placed_row] = galley.rows.as_slice() else {
         return None;
     };
+    if placed_row.row.complex {
+        return None; // Its glyphs need not lie from left to right.
+    }
     let glyphs = &placed_row.row.glyphs;
     let mut chars = text.chars();
     let mut end = 0usize;

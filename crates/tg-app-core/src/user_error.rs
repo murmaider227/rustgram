@@ -156,6 +156,32 @@ pub fn refused_text(site: &str, raw: &str) -> String {
     )
 }
 
+/// What a request that ended without an answer reads as.
+#[must_use]
+pub fn no_answer_text() -> String {
+    tg_lang::hardcoded::server_error().to_owned()
+}
+
+/// The error line of a box: a refused request as [`refused_text`] tells it, and a check made here
+/// as it is. Never empty.
+#[must_use]
+pub fn box_error(site: &str, raw: &str) -> String {
+    if RpcError::find_in_text(raw).is_some() || got_no_answer(raw) {
+        refused_text(site, raw)
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// [`box_error`] for a toast. A `406` stays as it is: [`visible_toast_text`] shows nothing for it.
+#[must_use]
+pub fn toast_error(site: &str, raw: &str) -> String {
+    match RpcError::find_in_text(raw) {
+        Some(rpc) if rpc.is_ignored() => raw.to_owned(),
+        _ => box_error(site, raw),
+    }
+}
+
 /// A request whose tdesktop `.fail()` handler shows nothing (or that has no handler).
 #[must_use]
 pub fn silent(site: &str, raw: &str) -> UserFacingError {

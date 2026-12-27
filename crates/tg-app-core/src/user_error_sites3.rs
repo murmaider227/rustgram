@@ -202,12 +202,40 @@ pub fn factcheck(raw: &str) -> UserFacingError {
     error_type_toast("messages.editFactCheck", raw)
 }
 
+/// `ApiWrap::joinChannel` fail (`apiwrap.cpp`): `channels.joinChannel` of a public group or channel.
+#[must_use]
+pub fn join_channel(raw: &str, is_group: bool) -> UserFacingError {
+    let failure = ApiFailure::parse("channels.joinChannel", raw);
+    let text = match failure.error_type() {
+        Some("CHANNELS_TOO_MUCH") => return super::channels_limit_box(),
+        Some("INVITE_REQUEST_SENT") if is_group => tr::lng_group_request_sent(),
+        Some("INVITE_REQUEST_SENT") => tr::lng_group_request_sent_channel(),
+        Some("CHANNEL_PRIVATE" | "CHANNEL_PUBLIC_GROUP_NA" | "USER_BANNED_IN_CHANNEL") => {
+            if is_group {
+                tr::lng_group_not_accessible()
+            } else {
+                tr::lng_channel_not_accessible()
+            }
+        }
+        Some("USERS_TOO_MUCH") => tr::lng_group_full(),
+        // Not an error of the server: it answered with a Mini App.
+        Some("JOIN_WEB_VIEW") => {
+            "You have not joined: this chat asks something in a Mini App first.".to_owned()
+        }
+        _ if failure.is_flood() => tr::lng_flood_error(),
+        Some(_) => "You have not joined. The server refused it.".to_owned(),
+        None => "You have not joined. The server did not answer.".to_owned(),
+    };
+    toast(text)
+}
+
 /// An everyday action the server refused or did not answer. tdesktop mostly shows nothing there;
 /// here the change is already on screen and goes back, so the person is told.
 #[must_use]
 pub fn chat_action(action: &ChatAction, raw: &str) -> UserFacingError {
     let failure = ApiFailure::parse("chat action", raw);
     let what = match action {
+        ChatAction::Join(is_group) => return join_channel(raw, *is_group),
         ChatAction::Vote => "Your vote was not counted.".to_owned(),
         ChatAction::RetractVote => "Your vote was not taken back.".to_owned(),
         ChatAction::StopPoll => "The poll was not closed.".to_owned(),
@@ -238,7 +266,21 @@ pub fn chat_action(action: &ChatAction, raw: &str) -> UserFacingError {
         ChatAction::DeleteChat => "The chat was not deleted; it is back in the list.".to_owned(),
         ChatAction::Block(true) => "The user was not blocked.".to_owned(),
         ChatAction::Block(false) => "The user was not unblocked.".to_owned(),
-        ChatAction::ReportSpam => "The report was not sent.".to_owned(),
+        ChatAction::ReportSpam | ChatAction::ReportReaction => {
+            "The report was not sent.".to_owned()
+        }
+        ChatAction::AddContact => "The contact was not added.".to_owned(),
+        ChatAction::DefaultReaction => "The quick reaction was not changed.".to_owned(),
+        ChatAction::DeleteTopic => "The messages were not deleted.".to_owned(),
+        ChatAction::FaveSticker => "The favorite stickers were not changed.".to_owned(),
+        ChatAction::AddStickerSet => "The set was not added.".to_owned(),
+        ChatAction::SaveGif => "The saved GIFs were not changed.".to_owned(),
+        ChatAction::DeleteReaction => "The reaction was not deleted.".to_owned(),
+        ChatAction::JoinRequest => "The request to join was not answered.".to_owned(),
+        ChatAction::BotCommand => "The bot did not get the command.".to_owned(),
+        ChatAction::SharePhone => "Your phone number was not shared.".to_owned(),
+        ChatAction::AddPollOption => "The answer was not added to the poll.".to_owned(),
+        ChatAction::SharePeers => "Nothing was shared with the bot.".to_owned(),
         ChatAction::StartBot => "The bot is unblocked, but it was not started.".to_owned(),
     };
     // Words of our own: the error of the server never gets here.

@@ -34,7 +34,7 @@ pub enum ImportFilePicker {
 }
 
 /// Modal box state for importing WhatsApp / LINE / KakaoTalk chat history archives.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ChatImportBoxState {
     /// Current wizard step.
     pub step: ChatImportStep,
@@ -152,7 +152,7 @@ impl ChatImportBoxState {
             Err(err) => {
                 self.archive = Some(archive);
                 self.parsed_info = None;
-                self.error = Some(err);
+                self.error = Some(tg_app_core::user_error::box_error("chat import", &err));
                 self.step = ChatImportStep::SelectFile;
             }
         }
@@ -221,7 +221,7 @@ impl ChatImportBoxState {
                 Ok(summary)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("chat import", &err));
                 Err(err)
             }
         }

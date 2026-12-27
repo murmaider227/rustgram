@@ -293,9 +293,21 @@ impl LiveSession {
         if !slice.loaded_at_top {
             return true;
         }
-        let Some(from) = self.old_part(peer_id) else {
-            return true;
-        };
+        match self.old_part(peer_id) {
+            Some(from) => self.join_messages_of(peer_id, from, slice, limit),
+            None => true,
+        }
+    }
+
+    /// [`Self::join_old_part`] for the group `from`. The server can refuse its messages at any
+    /// moment here: then the chat ends above `slice`.
+    pub(crate) fn join_messages_of(
+        &self,
+        peer_id: PeerId,
+        from: PeerId,
+        slice: &mut HistorySlice,
+        limit: usize,
+    ) -> bool {
         slice.loaded_at_top = false;
         self.forget_failed_open(from);
         let room = limit.saturating_sub(slice.messages.len());
@@ -315,6 +327,10 @@ impl LiveSession {
                 return !slice.messages.is_empty();
             }
             older = self.slice_before_now(from, notice, room);
+        }
+        if self.old_part(peer_id).is_none() {
+            slice.loaded_at_top = true;
+            return true;
         }
         let older = Self::old_page(peer_id, older);
         slice.loaded_at_top = older.loaded_at_top;
@@ -354,15 +370,22 @@ impl LiveSession {
         limit: usize,
     ) -> Option<Loadable<HistorySlice>> {
         let id = before_id.old_part_id()?;
-        let Some(from) = self.old_part(peer_id) else {
-            // Topics were switched on or the person left: nothing goes on above what is shown.
-            return Some(Loadable::Ready(HistorySlice {
+        // Topics were switched on or the person left: nothing goes on above what is shown.
+        let top = || {
+            Some(Loadable::Ready(HistorySlice {
                 loaded_at_top: true,
                 ..HistorySlice::default()
-            }));
+            }))
+        };
+        let Some(from) = self.old_part(peer_id) else {
+            return top();
         };
         if !self.history_ready_or_request(from, id, LoadDirection::Before) {
             return Some(Loadable::Loading);
+        }
+        if self.old_part(peer_id).is_none() {
+            // The answer that came just now was the refusal.
+            return top();
         }
         let slice = self.slice_before_now(from, id, limit);
         Some(Loadable::Ready(Self::old_page(peer_id, slice)))

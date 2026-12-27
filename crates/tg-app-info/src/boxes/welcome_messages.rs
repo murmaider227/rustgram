@@ -13,8 +13,12 @@ use tg_ui::layers::{BoxButton, BoxModal};
 use tg_ui::stand_in::Colors;
 use tg_ui::tg_style::st;
 
+use crate::boxes::waits::Asked;
+use crate::boxes::{BoxEvent, waits};
 use crate::info::backend::InfoBackend;
+use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::user_error;
 
 pub use tg_app_core::core_types::dto::welcome_messages::*;
 
@@ -39,6 +43,10 @@ pub struct WelcomeMessagesSectionWidget {
     pub selected_ids: HashSet<i32>,
     /// Optional error message.
     pub error: Option<String>,
+    /// The messages, on their way.
+    loading: Loading<Self>,
+    /// What was clicked and has to ask the server.
+    pub asked: Asked<Self>,
 }
 
 impl Default for WelcomeMessagesSectionWidget {
@@ -61,6 +69,8 @@ impl WelcomeMessagesSectionWidget {
             editing_id: None,
             selected_ids: HashSet::new(),
             error: None,
+            loading: Loading::new(),
+            asked: Asked::default(),
         }
     }
 
@@ -86,7 +96,7 @@ impl WelcomeMessagesSectionWidget {
             }
             Err(err) => {
                 self.loaded = true;
-                self.error = Some(err);
+                self.error = Some(user_error::box_error("welcome messages", &err));
             }
         }
     }
@@ -130,7 +140,7 @@ impl WelcomeMessagesSectionWidget {
                     Ok(())
                 }
                 Err(err) => {
-                    self.error = Some(err.clone());
+                    self.error = Some(user_error::box_error("welcome messages", &err));
                     Err(err)
                 }
             }
@@ -148,7 +158,7 @@ impl WelcomeMessagesSectionWidget {
                     Ok(())
                 }
                 Err(err) => {
-                    self.error = Some(err.clone());
+                    self.error = Some(user_error::box_error("welcome messages", &err));
                     Err(err)
                 }
             }
@@ -177,6 +187,45 @@ impl WelcomeMessagesSectionWidget {
         Ok(())
     }
 
+    /// Loads the messages without waiting for the server.
+    fn load(&mut self, backend: &dyn InfoBackend) {
+        if self.loaded {
+            return;
+        }
+        if !self.loading.is_waiting() {
+            let mut copy = self.clone();
+            self.loading.start(backend, move |backend| {
+                copy.reload(backend);
+                copy
+            });
+        }
+        if let Some(new) = self.loading.take(backend)
+            && new.peer_id == self.peer_id
+        {
+            self.messages = new.messages;
+            self.error = new.error;
+            self.loaded = true;
+        }
+    }
+
+    /// Asks the server to change the messages with `change`; `done` is told when it agreed.
+    fn ask_change(
+        &mut self,
+        done: Option<&str>,
+        change: impl FnOnce(&mut Self, &mut dyn InfoBackend) -> Result<(), String> + Send + 'static,
+    ) {
+        let done = done.map(str::to_owned);
+        self.asked.ask(move |state, backend| {
+            if let Err(err) = change(state, backend) {
+                state.error = Some(user_error::box_error("welcome messages", &err));
+                return Vec::new();
+            }
+            let mut events = vec![BoxEvent::PeerUpdated(state.peer_id)];
+            events.extend(done.map(BoxEvent::Toast));
+            events
+        });
+    }
+
     /// Renders the full Welcome Messages section (header, template bubbles, compose bar).
     pub fn show(
         &mut self,
@@ -185,9 +234,7 @@ impl WelcomeMessagesSectionWidget {
         show_back_button: bool,
         colors: &dyn Colors,
     ) -> Option<WelcomeMessagesAction> {
-        if !self.loaded {
-            self.reload(backend);
-        }
+        self.load(backend);
         let mut action = None;
 
         // Top bar
@@ -207,14 +254,7 @@ impl WelcomeMessagesSectionWidget {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.messages.is_empty() && ui.small_button("Delete All").clicked() {
-                    match self.delete_all(backend) {
-                        Ok(()) => {
-                            action = Some(WelcomeMessagesAction::Toast(
-                                "Deleted all welcome messages".to_owned(),
-                            ));
-                        }
-                        Err(err) => self.error = Some(err),
-                    }
+                    self.ask_change(Some("Deleted all welcome messages"), Self::delete_all);
                 }
             });
         });
@@ -238,7 +278,9 @@ impl WelcomeMessagesSectionWidget {
             .max_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.messages.is_empty() {
+                if !self.loaded {
+                    waits::show_loading(ui, colors);
+                } else if self.messages.is_empty() {
                     egui::Frame::NONE
                         .fill(colors.color("windowBgOver"))
                         .corner_radius(CornerRadius::same(10))
@@ -281,13 +323,8 @@ impl WelcomeMessagesSectionWidget {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui.small_button("Delete").clicked() {
-                                                match self.delete_one(item.id, backend) {
-                                                    Ok(()) => {
-                                                        action =
-                                                            Some(WelcomeMessagesAction::Changed);
-                                                    }
-                                                    Err(err) => self.error = Some(err),
-                                                }
+                                                let id = item.id;
+                                                self.ask_change(None, move |state, backend| state.delete_one(id, backend));
                                             }
                                             if ui.small_button("Edit").clicked() {
                                                 self.begin_edit(item.id);
@@ -333,10 +370,7 @@ impl WelcomeMessagesSectionWidget {
                     "Add"
                 };
                 if ui.button(btn_label).clicked() {
-                    match self.submit_compose(backend) {
-                        Ok(()) => action = Some(WelcomeMessagesAction::Changed),
-                        Err(err) => self.error = Some(err),
-                    }
+                    self.ask_change(None, Self::submit_compose);
                 }
             });
         });

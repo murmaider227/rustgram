@@ -45,6 +45,7 @@ use tg_app_core::settings::backend::{
     SettingsBackend,
 };
 use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::user_error;
 
 /// Default timeout for synchronous admin and 2FA RPC invocations.
 const ADMIN_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -136,6 +137,22 @@ where
     })
 }
 
+/// How long a request that makes something may take. A person who is told that there is no answer
+/// clicks again, and the first one can still be done: Telegram Desktop waits without a limit.
+const CREATE_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// [`invoke_rpc`] for a request that makes something new each time it is sent.
+pub(crate) fn invoke_creating<R>(live: &LiveSession, req: R) -> Result<R::Return, String>
+where
+    R: RemoteCall + Send + Sync + 'static,
+    R::Return: Send + 'static,
+{
+    let rpc = live.runtime().rpc().clone();
+    block_on_runtime(live.runtime().tokio_handle(), async move {
+        with_rpc_timeout(CREATE_RPC_TIMEOUT, async move { rpc.invoke(&req).await }).await
+    })
+}
+
 fn invoke_rpc_raw<R>(live: &LiveSession, req: R) -> Result<R::Return, tg_api::rpc::InvocationError>
 where
     R: RemoteCall + Send + Sync + 'static,
@@ -149,6 +166,17 @@ where
             Err(_) => Err(tg_api::rpc::InvocationError::Dropped),
         }
     })
+}
+
+/// `None` when the server has it already: the save before this one did it and stopped later
+/// (`CHAT_NOT_MODIFIED`, `CHAT_ABOUT_NOT_MODIFIED`, `USERNAME_NOT_MODIFIED`, ... count as done in
+/// `edit_peer_info_box.cpp`).
+pub(crate) fn unless_there<T>(answer: Result<T, String>) -> Result<Option<T>, String> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(error) if error.contains("_NOT_MODIFIED") => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn apply_updates_users_chats(live: &LiveSession, updates: &tl_enums::Updates) -> Vec<DataPeerId> {
@@ -257,7 +285,7 @@ pub(crate) fn create_group(
         .collect();
     let ttl_period =
         (req.auto_delete_ttl_seconds > 0).then_some(req.auto_delete_ttl_seconds as i32);
-    let tl_enums::messages::InvitedUsers::InvitedUsers(invited) = invoke_rpc(
+    let tl_enums::messages::InvitedUsers::InvitedUsers(invited) = invoke_creating(
         live,
         tl_fns::messages::CreateChat {
             users,
@@ -279,12 +307,12 @@ pub(crate) fn create_group(
 pub(crate) fn create_channel(
     live: &mut LiveSession,
     req: CreateChannelRequest,
-) -> Result<PeerId, String> {
+) -> Result<(PeerId, Option<String>), String> {
     let title = req.title.trim();
     if title.is_empty() {
         return Err("Channel title cannot be empty.".to_owned());
     }
-    let updates = invoke_rpc(
+    let updates = invoke_creating(
         live,
         tl_fns::channels::CreateChannel {
             broadcast: true,
@@ -305,6 +333,18 @@ pub(crate) fn create_channel(
         .ok_or_else(|| "Server did not return created channel in updates.".to_owned())?;
     let new_peer = from_data_peer(new_peer_data);
 
+    // The channel is there: what goes wrong from here on is told beside it.
+    let unsaved = set_up_channel(live, new_peer, &req).err();
+    live.bridge_state().notify_ui();
+    Ok((new_peer, unsaved))
+}
+
+/// The link and the content protection of a channel that was just created.
+fn set_up_channel(
+    live: &mut LiveSession,
+    new_peer: PeerId,
+    req: &CreateChannelRequest,
+) -> Result<(), String> {
     if req.is_public
         && let Some(ref uname) = req.username
     {
@@ -316,19 +356,20 @@ pub(crate) fn create_channel(
     if req.no_forwards
         && let Some(ip) = input_peer(live, new_peer)
     {
-        let upd = invoke_rpc(
+        let upd = unless_there(invoke_rpc(
             live,
             tl_fns::messages::ToggleNoForwards {
                 peer: ip,
                 enabled: true,
                 request_msg_id: None,
             },
-        )?;
-        let _ = apply_updates_users_chats(live, &upd);
+        ))?;
+        if let Some(upd) = upd {
+            let _ = apply_updates_users_chats(live, &upd);
+        }
     }
 
-    live.bridge_state().notify_ui();
-    Ok(new_peer)
+    Ok(())
 }
 
 /// Edits a group or channel's title, description, username, and no-forwards setting.
@@ -416,34 +457,38 @@ pub(crate) fn update_peer_info(
             old_no_forwards,
         } => {
             if title != old_title {
-                let upd = invoke_rpc(
+                let upd = unless_there(invoke_rpc(
                     live,
                     tl_fns::messages::EditChatTitle {
                         chat_id,
                         title: title.to_owned(),
                     },
-                )?;
-                let _ = apply_updates_users_chats(live, &upd);
+                ))?;
+                if let Some(upd) = upd {
+                    let _ = apply_updates_users_chats(live, &upd);
+                }
             }
             if about != old_about {
-                let _ = invoke_rpc(
+                let _ = unless_there(invoke_rpc(
                     live,
                     tl_fns::messages::EditChatAbout {
                         peer: ip.clone(),
                         about: about.to_owned(),
                     },
-                )?;
+                ))?;
             }
             if req.no_forwards != old_no_forwards {
-                let upd = invoke_rpc(
+                let upd = unless_there(invoke_rpc(
                     live,
                     tl_fns::messages::ToggleNoForwards {
                         peer: ip,
                         enabled: req.no_forwards,
                         request_msg_id: None,
                     },
-                )?;
-                let _ = apply_updates_users_chats(live, &upd);
+                ))?;
+                if let Some(upd) = upd {
+                    let _ = apply_updates_users_chats(live, &upd);
+                }
             }
             write_session(live, |s| {
                 if let Some(Peer::Chat(chat)) = s.peer_mut(data_peer) {
@@ -461,23 +506,25 @@ pub(crate) fn update_peer_info(
             old_no_forwards,
         } => {
             if title != old_title {
-                let upd = invoke_rpc(
+                let upd = unless_there(invoke_rpc(
                     live,
                     tl_fns::channels::EditTitle {
                         channel: input.clone(),
                         title: title.to_owned(),
                     },
-                )?;
-                let _ = apply_updates_users_chats(live, &upd);
+                ))?;
+                if let Some(upd) = upd {
+                    let _ = apply_updates_users_chats(live, &upd);
+                }
             }
             if about != old_about {
-                let _ = invoke_rpc(
+                let _ = unless_there(invoke_rpc(
                     live,
                     tl_fns::messages::EditChatAbout {
                         peer: ip.clone(),
                         about: about.to_owned(),
                     },
-                )?;
+                ))?;
             }
             let desired_uname = if req.is_public {
                 req.username
@@ -490,24 +537,26 @@ pub(crate) fn update_peer_info(
                 String::new()
             };
             if desired_uname != old_username {
-                let _ = invoke_rpc(
+                let _ = unless_there(invoke_rpc(
                     live,
                     tl_fns::channels::UpdateUsername {
                         channel: input,
                         username: desired_uname.clone(),
                     },
-                )?;
+                ))?;
             }
             if req.no_forwards != old_no_forwards {
-                let upd = invoke_rpc(
+                let upd = unless_there(invoke_rpc(
                     live,
                     tl_fns::messages::ToggleNoForwards {
                         peer: ip,
                         enabled: req.no_forwards,
                         request_msg_id: None,
                     },
-                )?;
-                let _ = apply_updates_users_chats(live, &upd);
+                ))?;
+                if let Some(upd) = upd {
+                    let _ = apply_updates_users_chats(live, &upd);
+                }
             }
             write_session(live, |s| {
                 if let Some(Peer::Channel(ch)) = s.peer_mut(data_peer) {
@@ -538,14 +587,16 @@ pub(crate) fn update_default_permissions(
         peer_id
     };
     let ip = input_peer(live, peer_id).ok_or_else(|| "Peer not found in session.".to_owned())?;
-    let upd = invoke_rpc(
+    let upd = unless_there(invoke_rpc(
         live,
         tl_fns::messages::EditChatDefaultBannedRights {
             peer: ip,
             banned_rights: banned_rights_to_tl(rights, 0),
         },
-    )?;
-    let _ = apply_updates_users_chats(live, &upd);
+    ))?;
+    if let Some(upd) = upd {
+        let _ = apply_updates_users_chats(live, &upd);
+    }
 
     let data_peer = to_data_peer(peer_id);
     if let Some(ch) = input_channel(live, peer_id) {
@@ -556,14 +607,16 @@ pub(crate) fn update_default_permissions(
         });
         let target_slowmode = slowmode_seconds as i32;
         if target_slowmode != prev_slowmode {
-            let upd = invoke_rpc(
+            let upd = unless_there(invoke_rpc(
                 live,
                 tl_fns::channels::ToggleSlowMode {
                     channel: ch,
                     seconds: target_slowmode,
                 },
-            )?;
-            let _ = apply_updates_users_chats(live, &upd);
+            ))?;
+            if let Some(upd) = upd {
+                let _ = apply_updates_users_chats(live, &upd);
+            }
         }
     }
 
@@ -692,19 +745,36 @@ pub(crate) fn add_members(
     }
     if let Some(chat_id) = to_data_peer(peer_id).to_chat() {
         let mut added = 0usize;
+        let mut refused = None;
+        // `ChatParticipants::add`: a request for each person, and a refusal is about one.
         for &mid in member_ids {
-            if let Some(uid) = input_user(live, mid) {
-                let tl_enums::messages::InvitedUsers::InvitedUsers(resp) = invoke_rpc(
-                    live,
-                    tl_fns::messages::AddChatUser {
-                        chat_id: chat_id.0 as i64,
-                        user_id: uid,
-                        fwd_limit: 50,
-                    },
-                )?;
-                let _ = apply_updates_users_chats(live, &resp.updates);
-                added += 1;
+            let Some(uid) = input_user(live, mid) else {
+                continue;
+            };
+            let request = tl_fns::messages::AddChatUser {
+                chat_id: chat_id.0 as i64,
+                user_id: uid,
+                fwd_limit: 50,
+            };
+            match invoke_rpc(live, request) {
+                Ok(tl_enums::messages::InvitedUsers::InvitedUsers(resp)) => {
+                    let _ = apply_updates_users_chats(live, &resp.updates);
+                    added += usize::from(resp.missing_invitees.is_empty());
+                }
+                // Added by the click before this one.
+                Err(error) if error.contains("USER_ALREADY_PARTICIPANT") => added += 1,
+                Err(error) if tg_api::RpcError::find_in_text(&error).is_none() => {
+                    // No connection: the others would wait for nothing.
+                    return Err(error);
+                }
+                Err(error) => {
+                    refused.get_or_insert(error);
+                }
             }
+        }
+        if let Some(error) = refused {
+            live.bridge_state().notify_ui();
+            return Err(error);
         }
         live.bridge_state().notify_ui();
         return Ok(added);
@@ -763,14 +833,16 @@ pub(crate) fn set_auto_delete_ttl(
     ttl_seconds: u32,
 ) -> Result<(), String> {
     let ip = input_peer(live, peer_id).ok_or_else(|| "Peer not found in session.".to_owned())?;
-    let upd = invoke_rpc(
+    let upd = unless_there(invoke_rpc(
         live,
         tl_fns::messages::SetHistoryTTL {
             peer: ip,
             period: ttl_seconds as i32,
         },
-    )?;
-    let _ = apply_updates_users_chats(live, &upd);
+    ))?;
+    if let Some(upd) = upd {
+        let _ = apply_updates_users_chats(live, &upd);
+    }
     let data_peer = to_data_peer(peer_id);
     write_session(live, |s| {
         if let Some(p) = s.peer_mut(data_peer) {
@@ -808,10 +880,10 @@ pub(crate) fn set_linked_discussion(
             .ok_or_else(|| "Discussion supergroup not found in session.".to_owned())?,
         None => tl_enums::InputChannel::Empty,
     };
-    let _ = invoke_rpc(
+    let _ = unless_there(invoke_rpc(
         live,
         tl_fns::channels::SetDiscussionGroup { broadcast, group },
-    )?;
+    ))?;
     let data_ch = to_data_peer(channel_id);
     let linked_cid = group_id.and_then(|g| to_data_peer(g).to_channel());
     write_session(live, |s| {
@@ -844,13 +916,13 @@ pub(crate) fn update_username(
     let data_peer = to_data_peer(peer_id);
     let channel = input_channel(live, peer_id)
         .ok_or_else(|| "Only channels and supergroups support public usernames.".to_owned())?;
-    let _ = invoke_rpc(
+    let _ = unless_there(invoke_rpc(
         live,
         tl_fns::channels::UpdateUsername {
             channel,
             username: cleaned.clone(),
         },
-    )?;
+    ))?;
     write_session(live, |s| {
         if let Some(Peer::Channel(ch)) = s.peer_mut(data_peer) {
             let current_title = ch.common.name.clone();
@@ -1519,7 +1591,7 @@ pub(crate) fn export_chat_invite(
     } else {
         req.usage_limit.filter(|&n| n > 0)
     };
-    let resp = invoke_rpc(
+    let resp = invoke_creating(
         live,
         tl_fns::messages::ExportChatInvite {
             legacy_revoke_permanent: req.legacy_revoke_permanent,
@@ -2025,7 +2097,7 @@ fn map_transfer_rpc_error(name: &str, is_broadcast: bool) -> OwnershipTransferEr
                 "This group is no longer accessible for ownership transfer.".to_owned()
             })
         }
-        other => OwnershipTransferError::ServerError(format!("Ownership transfer failed: {other}")),
+        other => OwnershipTransferError::ServerError(other.to_owned()),
     }
 }
 
@@ -2097,7 +2169,7 @@ pub(crate) fn transfer_ownership(
 
     let tl_enums::account::Password::Password(pwd) =
         invoke_rpc(live, tl_fns::account::GetPassword {}).map_err(|e| {
-            OwnershipTransferError::ServerError(format!("Could not fetch 2FA parameters: {e}"))
+            OwnershipTransferError::ServerError(user_error::box_error("ownership transfer", &e))
         })?;
     if !pwd.has_password {
         return Err(OwnershipTransferError::PasswordMissing);
@@ -2130,9 +2202,10 @@ pub(crate) fn transfer_ownership(
         Err(tg_api::rpc::InvocationError::Rpc(rpc_err)) => {
             Err(map_transfer_rpc_error(&rpc_err.name, is_broadcast))
         }
-        Err(other) => Err(OwnershipTransferError::ServerError(format!(
-            "Ownership transfer failed: {other}"
-        ))),
+        // It may be done all the same.
+        Err(_) => Err(OwnershipTransferError::ServerError(
+            user_error::no_answer_text(),
+        )),
     }
 }
 

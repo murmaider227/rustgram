@@ -22,6 +22,7 @@ use crate::info::backend::{
 use crate::info::profile_controls::shared_media_to_profile_main_tab;
 use crate::info::strings;
 use crate::info::values::{format_duration, format_file_size};
+use tg_app_core::history::backend::ListState;
 use tg_app_core::stand_in::types::PeerId;
 
 /// Grouped slice of shared media items under one month/date header (`Info::Media::ListSection`).
@@ -32,6 +33,11 @@ pub struct MediaDateSection<'a> {
     /// Items belonging to this section.
     pub items: Vec<&'a MediaItem>,
 }
+
+/// So many screens below what is seen are loaded (`kPreloadedScreensCount` in
+/// `info_media_provider.cpp`).
+const PRELOADED_SCREENS: f32 = 4.0;
+const MEDIA_FAILED: &str = "The shared media could not be loaded.";
 
 /// Provider organizing shared media items into date sections (`Info::Media::Provider`).
 pub struct MediaProvider;
@@ -256,6 +262,50 @@ impl MediaListWidget {
         )
     }
 
+    /// Shows the shared media of `peer_id` to its end: the pages come one after another while the
+    /// person scrolls (`Info::Media::Provider::checkPreload`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_all(
+        &mut self,
+        ui: &mut Ui,
+        peer_id: PeerId,
+        tab: SharedMediaTab,
+        query: &str,
+        selected_ids: &HashSet<i32>,
+        backend: &dyn InfoBackend,
+        colors: &dyn Colors,
+    ) -> Option<MediaListAction> {
+        let items = MediaProvider::load(backend, peer_id, tab, query);
+        let state = backend.shared_media_state(peer_id, tab, query);
+        let mut action = None;
+        if !items.is_empty() || state.complete {
+            let thumb = |msg_id| backend.shared_media_thumb(peer_id, msg_id);
+            action = self.show_items_with_thumbs(ui, tab, &items, selected_ids, &thumb, colors);
+        }
+        if state.complete {
+            return action;
+        }
+        let seen = ui.clip_rect();
+        if ui.cursor().top() - seen.bottom() < PRELOADED_SCREENS * seen.height() {
+            backend.load_more_shared_media(peer_id, tab, query);
+        }
+        let text = match backend.shared_media_state(peer_id, tab, query).next {
+            ListState::Failed => format!("{MEDIA_FAILED}\nTrying again soon."),
+            ListState::Loading | ListState::Ready => tr::lng_contacts_loading(),
+        };
+        let width = ui.available_width().max(200.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::hover());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            &text,
+            font_id_from_style(st::normal_font),
+            colors.color("windowSubTextFg"),
+        );
+        action
+    }
+
     /// [`Self::show_items`] with real photo / video thumbnails from `thumb_for(msg_id)`
     /// (`InfoBackend::shared_media_thumb`).
     pub fn show_items_with_thumbs(
@@ -372,6 +422,9 @@ impl MediaListWidget {
 
         let width = ui.available_width().max(200.0);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return None;
+        }
         let selected = selected_ids.contains(id);
         if selected {
             ui.painter()
@@ -464,6 +517,9 @@ impl MediaListWidget {
 
         let width = ui.available_width().max(200.0);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return None;
+        }
         let selected = selected_ids.contains(id);
         if selected {
             ui.painter()
@@ -556,6 +612,10 @@ fn render_photo_video_grid(
     for row in items.chunks(cols) {
         let (row_rect, _) =
             ui.allocate_exact_size(Vec2::new(width, tile_size + gap), Sense::hover());
+        // Also its pictures are not asked for before it is seen.
+        if !ui.is_rect_visible(row_rect) {
+            continue;
+        }
         for (col_idx, item) in row.iter().enumerate() {
             let x = row_rect.min.x + pad + col_idx as f32 * (tile_size + gap);
             let tile_rect =
@@ -689,6 +749,9 @@ fn render_gif_grid(
 
     for row in items.chunks(cols) {
         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(width, tile_h + gap), Sense::hover());
+        if !ui.is_rect_visible(row_rect) {
+            continue;
+        }
         for (col_idx, item) in row.iter().enumerate() {
             let MediaItem::Gif {
                 id,
@@ -773,6 +836,9 @@ fn render_file_row(
     };
     let width = ui.available_width().max(200.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return None;
+    }
     if selected_ids.contains(id) {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, colors.color("lightButtonBgOver"));
@@ -847,6 +913,9 @@ fn render_link_row(
     };
     let width = ui.available_width().max(200.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 66.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return None;
+    }
     if selected_ids.contains(id) {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, colors.color("lightButtonBgOver"));

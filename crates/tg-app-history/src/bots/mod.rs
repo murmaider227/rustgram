@@ -258,7 +258,7 @@ impl BotsDemoScreen {
                 false
             }
             Err(err) => {
-                self.show_toast(err, now_ms);
+                self.show_toast(tg_app_core::user_error::toast_error("bots", &err), now_ms);
                 false
             }
         }
@@ -1541,7 +1541,9 @@ impl BotsDemoScreen {
                 target_peer,
             } => match self.backend.share_game_score(message_id, target_peer) {
                 Ok(summary) => self.show_toast(summary, now_ms),
-                Err(err) => self.show_toast(err, now_ms),
+                Err(err) => {
+                    self.show_toast(tg_app_core::user_error::toast_error("bots", &err), now_ms)
+                }
             },
             BotModalOutcome::CopyGameLink(link) => {
                 self.last_copied_text = Some(link.clone());

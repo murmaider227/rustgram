@@ -1011,6 +1011,7 @@ fn wp61_fake_rpc_start_bot_private_and_group() {
     let msg = tg_app::bots::backend::BotsBackend::start_bot(&mut live, &p_private)
         .expect("private start_bot");
     assert!(msg.outgoing);
+    crate::send_wait::wait_boxes(&live);
 
     // 2. Group `?startgroup=grp7` -> messages.startBot(peer = InputPeer::Chat)
     fake.enqueue_ok(
@@ -1026,6 +1027,7 @@ fn wp61_fake_rpc_start_bot_private_and_group() {
     let p_group = StartBotParams::for_group_chat(bot_uid, BotPeerId(group_peer.0), "grp7", 9002);
     let _ = tg_app::bots::backend::BotsBackend::start_bot(&mut live, &p_group)
         .expect("group start_bot");
+    crate::send_wait::wait_boxes(&live);
 
     let calls = fake.recorded_of(tl_fns::messages::StartBot::CONSTRUCTOR_ID);
     assert_eq!(calls.len(), 2, "expected 2 messages.startBot RPCs");
@@ -1139,9 +1141,10 @@ fn wp61_fake_rpc_engagement_context_menu_and_leave_owner() {
         tl_fns::messages::GetFutureChatCreatorAfterLeave::CONSTRUCTOR_ID,
         &synthetic_tl_user(friend_bare, "Mira", "Vance", "mira_v"),
     );
-    let future = HistoryBackend::future_chat_creator_after_leave(&live, group_peer)
-        .expect("future_chat_creator_after_leave")
-        .expect("expected Mira Vance");
+    let future = crate::send_wait::wait_for("Mira Vance", || {
+        HistoryBackend::future_chat_creator_after_leave(&live, group_peer)
+            .expect("future_chat_creator_after_leave")
+    });
     assert_eq!(future.name, "Mira Vance");
     assert_eq!(future.username.as_deref(), Some("mira_v"));
 
@@ -1165,12 +1168,10 @@ fn wp61_fake_rpc_engagement_context_menu_and_leave_owner() {
             },
         ),
     );
-    let _ = HistoryBackend::load_unread_things_page(
-        &mut live,
-        UnreadThingsScope::history(group_peer),
-        UnreadThingsKind::Mentions,
-    )
-    .expect("load_unread_things_page");
+    let _ = crate::send_wait::wait_for("the mentions", || {
+        let scope = UnreadThingsScope::history(group_peer);
+        HistoryBackend::load_unread_things_page(&mut live, scope, UnreadThingsKind::Mentions).ok()
+    });
     let _ = HistoryBackend::read_unread_mentions(&mut live, group_peer, None)
         .expect("read_unread_mentions");
     crate::send_wait::wait_actions(&live);

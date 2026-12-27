@@ -113,7 +113,7 @@ pub(super) fn text_message(id: i32) -> HistoryMessage {
     message_with_text(id, message_text(id))
 }
 
-fn message_with_text(id: i32, text: TextWithEntities) -> HistoryMessage {
+pub(super) fn message_with_text(id: i32, text: TextWithEntities) -> HistoryMessage {
     let outgoing = id % 3 == 0;
     HistoryMessage {
         id: MsgId(id),

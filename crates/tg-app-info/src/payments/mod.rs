@@ -291,7 +291,7 @@ impl PaymentsScreenHost {
                 Ok(())
             }
             Err(e) => {
-                self.load_error = Some(e.clone());
+                self.load_error = Some(tg_app_core::user_error::box_error("payments", &e));
                 Err(e)
             }
         }
@@ -328,7 +328,7 @@ impl PaymentsScreenHost {
                 Ok(())
             }
             Err(e) => {
-                self.load_error = Some(e.clone());
+                self.load_error = Some(tg_app_core::user_error::box_error("payments", &e));
                 Err(e)
             }
         }
@@ -363,7 +363,7 @@ impl PaymentsScreenHost {
                 Ok(parsed)
             }
             Err(e) => {
-                self.load_error = Some(e.clone());
+                self.load_error = Some(tg_app_core::user_error::box_error("payments", &e));
                 Err(e)
             }
         }
@@ -458,7 +458,8 @@ impl PaymentsScreenHost {
                     if let Some(url) = outcome.open_invoice
                         && let Err(err) = self.open_invoice_deep_link(&url)
                     {
-                        pending_toast = Some(err);
+                        pending_toast =
+                            Some(tg_app_core::user_error::toast_error("payments", &err));
                     }
                 }
             }
@@ -588,7 +589,7 @@ impl PaymentsScreenHost {
                 Ok(())
             }
             Err(err) => {
-                self.load_error = Some(err.clone());
+                self.load_error = Some(tg_app_core::user_error::box_error("payments", &err));
                 Err(err)
             }
         }
@@ -729,7 +730,10 @@ impl PaymentsScreenHost {
                 {
                     match self.payments_backend.load_checkout_form(&invoice_id) {
                         Ok(bundle) => self.checkout_view = Some(self.build_checkout_view(bundle)),
-                        Err(e) => self.load_error = Some(e),
+                        Err(e) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("payments", &e))
+                        }
                     }
                 }
             }
@@ -737,7 +741,10 @@ impl PaymentsScreenHost {
                 if self.stars_view.is_none() {
                     match self.payments_backend.load_credits_overview() {
                         Ok(bundle) => self.stars_view = Some(StarsView::new(bundle)),
-                        Err(e) => self.load_error = Some(e),
+                        Err(e) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("payments", &e))
+                        }
                     }
                 }
             }
@@ -745,7 +752,10 @@ impl PaymentsScreenHost {
                 if self.gifts_view.is_none() {
                     match self.payments_backend.load_star_gifts() {
                         Ok(bundle) => self.gifts_view = Some(StarGiftsView::new(bundle)),
-                        Err(e) => self.load_error = Some(e),
+                        Err(e) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("payments", &e))
+                        }
                     }
                 }
             }
@@ -753,7 +763,10 @@ impl PaymentsScreenHost {
                 if self.premium_view.is_none() {
                     match self.payments_backend.load_premium_promo() {
                         Ok(bundle) => self.premium_view = Some(PremiumView::new(bundle)),
-                        Err(e) => self.load_error = Some(e),
+                        Err(e) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("payments", &e))
+                        }
                     }
                 }
             }
@@ -761,7 +774,10 @@ impl PaymentsScreenHost {
                 if self.boosts_view.is_none() {
                     match self.payments_backend.load_boosts_giveaway() {
                         Ok(bundle) => self.boosts_view = Some(BoostsGiveawaysView::new(bundle)),
-                        Err(e) => self.load_error = Some(e),
+                        Err(e) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("payments", &e))
+                        }
                     }
                 }
             }
@@ -771,7 +787,7 @@ impl PaymentsScreenHost {
                     if let Some(mp) = self.payments_backend.as_marketplace_backend()
                         && let Err(e) = view.reload(mp)
                     {
-                        self.load_error = Some(e);
+                        self.load_error = Some(tg_app_core::user_error::box_error("payments", &e));
                     }
                     self.starref_view = Some(view);
                 }
@@ -785,7 +801,10 @@ impl PaymentsScreenHost {
                             self.passport_view =
                                 Some(PassportView::new(bundle, self.passport_start_unlocked));
                         }
-                        Err(e) => self.load_error = Some(e),
+                        Err(e) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("payments", &e))
+                        }
                     }
                 }
             }

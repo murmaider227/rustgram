@@ -792,6 +792,7 @@ fn live_emoji_userpic_upload_user_channel_and_chat_rpcs() {
 
 #[test]
 fn live_set_chat_available_reactions_all_some_none() {
+    let _background = crate::window_waits::as_background();
     let mut h = ProfileExtrasHarness::start();
     let ch = ProfileExtrasHarness::channel_peer();
 
@@ -831,6 +832,7 @@ fn live_set_chat_available_reactions_all_some_none() {
 
 #[test]
 fn live_collectible_usernames_toggle_and_reorder_rpcs() {
+    let _background = crate::window_waits::as_background();
     let mut h = ProfileExtrasHarness::start();
 
     // Channel
@@ -889,6 +891,7 @@ fn live_collectible_usernames_toggle_and_reorder_rpcs() {
 
 #[test]
 fn live_bot_custom_verification_and_business_bot_bar_rpcs() {
+    let _background = crate::window_waits::as_background();
     let mut h = ProfileExtrasHarness::start();
     let bot = ProfileExtrasHarness::bot_peer();
     let contact = ProfileExtrasHarness::contact_peer();
@@ -1049,6 +1052,7 @@ fn the_reactions_box_does_not_open_with_invented_settings() {
 
 #[test]
 fn the_reactions_box_shows_what_another_admin_changed_after_you() {
+    let _background = crate::window_waits::as_background();
     let mut h = ProfileExtrasHarness::start();
     let ch = ProfileExtrasHarness::channel_peer();
     h.rpc.enqueue_ok(

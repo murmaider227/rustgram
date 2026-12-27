@@ -21,15 +21,10 @@ use crate::core_types::dto::factcheck::FactCheckData;
 use crate::core_types::dto::inline_media::InlineMediaDescriptor;
 use crate::core_types::dto::monoforum::{
     MonoforumSublist, SuggestApprovalDecision, SuggestOptions, SuggestedPostData,
-    format_suggested_post_approval_service, format_suggested_post_refund_service,
-    format_suggested_post_success_service,
 };
 use crate::core_types::dto::rich_compose::{MentionCandidate, RichThreadDraft};
 use crate::core_types::dto::sponsored::{SponsoredMessageItem, SponsoredReportOutcome};
-use crate::core_types::dto::todo::{
-    CreateTodoListRequest, TodoItemInput, TodoListAttachment, format_todo_append_service,
-    format_todo_completions_service,
-};
+use crate::core_types::dto::todo::{CreateTodoListRequest, TodoItemInput, TodoListAttachment};
 
 use crate::history::file_sending::{FileSendRights, OutgoingContent};
 pub use crate::history::pending_sends::{
@@ -753,47 +748,13 @@ pub enum ServiceAction {
         /// Member display name.
         name: String,
     },
-    /// Checklist tasks completed or uncompleted (`messageActionTodoCompletions`).
-    TodoCompletions {
-        /// Newly completed task ids.
-        completed: Vec<i32>,
-        /// Newly uncompleted task ids.
-        incompleted: Vec<i32>,
-    },
-    /// New tasks appended to a checklist (`messageActionTodoAppendTasks`).
-    TodoAppendTasks {
-        /// Titles of appended tasks.
-        titles: Vec<String>,
-    },
-    /// Suggested post approved or declined (`messageActionSuggestedPostApproval`).
-    SuggestedPostApproval {
-        /// True if rejected.
-        rejected: bool,
-        /// True if rejected due to insufficient Stars/TON balance.
-        balance_too_low: bool,
-        /// Optional rejection reason comment.
-        reject_comment: Option<String>,
-        /// Optional scheduled publication Unix timestamp.
-        schedule_date: Option<i32>,
-        /// Optional formatted price string.
-        price_label: Option<String>,
-    },
-    /// Suggested post published and paid (`messageActionSuggestedPostSuccess`).
-    SuggestedPostSuccess {
-        /// Formatted paid price string.
-        price_label: String,
-    },
-    /// Suggested post payment refunded (`messageActionSuggestedPostRefund`).
-    SuggestedPostRefund {
-        /// True if refund was initiated by the payer.
-        payer_initiated: bool,
-    },
-    /// 1:1 chat sharing-protection toggle (`messageActionNoForwardsToggle`).
-    NoForwardsToggle {
-        /// Previous `noforwards` state.
-        prev_value: bool,
-        /// New `noforwards` state (`true` = sharing disabled, `false` = sharing enabled).
-        new_value: bool,
+    /// A topic was created or changed: the chat names the topic, its own list does not
+    /// (`Element::contextDependentServiceText`).
+    AboutTopic {
+        /// Text in the chat.
+        in_chat: String,
+        /// Text in the list of the topic itself.
+        inside: String,
     },
     /// 1:1 request to enable sharing in a protected chat (`messageActionNoForwardsRequest`).
     NoForwardsRequest {
@@ -836,45 +797,27 @@ impl ServiceAction {
     /// Formats human-readable service pill text.
     #[must_use]
     pub fn display_text(&self, actor_name: &str) -> String {
+        use tg_lang::bidi::isolate;
         match self {
-            Self::ChatCreated { title } => format!("{actor_name} created the group \"{title}\""),
-            Self::TitleChanged { title } => {
-                format!("{actor_name} changed group name to \"{title}\"")
-            }
-            Self::PinnedMessage { preview, .. } => {
-                format!("{actor_name} pinned \"{preview}\"")
-            }
-            Self::UserJoined { name } => format!("{name} joined the group via invite link"),
-            Self::TodoCompletions {
-                completed,
-                incompleted,
-            } => format_todo_completions_service(actor_name, completed, incompleted),
-            Self::TodoAppendTasks { titles } => format_todo_append_service(actor_name, titles),
-            Self::SuggestedPostApproval {
-                rejected,
-                balance_too_low,
-                reject_comment,
-                schedule_date,
-                price_label,
-            } => format_suggested_post_approval_service(
-                actor_name,
-                *rejected,
-                *balance_too_low,
-                reject_comment.as_deref(),
-                *schedule_date,
-                price_label.as_deref(),
+            Self::ChatCreated { title } => format!(
+                "{} created the group \"{}\"",
+                isolate(actor_name),
+                isolate(title)
             ),
-            Self::SuggestedPostSuccess { price_label } => {
-                format_suggested_post_success_service(price_label)
-            }
-            Self::SuggestedPostRefund { payer_initiated } => {
-                format_suggested_post_refund_service(*payer_initiated)
-            }
-            Self::NoForwardsToggle { new_value, .. } => {
-                crate::core_types::misc::format_no_forwards_toggle_text(
-                    actor_name, false, *new_value,
+            Self::TitleChanged { title } => {
+                format!(
+                    "{} changed group name to \"{}\"",
+                    isolate(actor_name),
+                    isolate(title)
                 )
             }
+            Self::PinnedMessage { preview, .. } => {
+                tg_lang::tr::lng_action_pinned_message(actor_name, preview)
+            }
+            Self::UserJoined { name } => {
+                format!("{} joined the group via invite link", isolate(name))
+            }
+            Self::AboutTopic { in_chat, .. } => in_chat.clone(),
             Self::NoForwardsRequest { expired, .. } => {
                 if *expired {
                     crate::core_types::misc::format_no_forwards_request_expired_text()
@@ -916,6 +859,8 @@ pub struct MessageSummaryEntry {
 pub struct MessageExtra {
     /// The caption goes above the photo, video or file (`HistoryItem::invertMedia`).
     pub caption_above: bool,
+    /// How the card of a service message calls the other side, when not by its whole name.
+    pub service_name: Option<String>,
     /// Optional forum topic root id or discussion thread root msg id.
     pub thread_id: Option<MsgId>,
     /// Optional original peer id for Saved Messages per-chat sublists.
@@ -1195,7 +1140,7 @@ impl HistoryMessage {
     /// Formats the `HH:MM` timestamp from `date_unix`.
     #[must_use]
     pub fn formatted_time(&self) -> String {
-        let dt = tg_history::LocalDateTime::from_unix_utc(i64::from(self.date_unix));
+        let dt = tg_history::LocalDateTime::from_unix_local(i64::from(self.date_unix));
         format!("{:02}:{:02}", dt.hour, dt.minute)
     }
 }
@@ -1411,6 +1356,43 @@ impl<T> Loadable<T> {
     pub const fn is_loading(&self) -> bool {
         matches!(self, Self::Loading)
     }
+}
+
+/// A list the server has to send before it can be shown, apart from the pages of messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServerList {
+    /// The topics of a group.
+    Topics(PeerId),
+    /// The chats in Saved Messages.
+    SavedChats(PeerId),
+    /// Who wrote to a channel.
+    DirectMessages(PeerId),
+    /// The pinned messages of a chat or a topic.
+    Pinned(PeerId, Option<MsgId>),
+    /// The scheduled messages of a chat.
+    Scheduled(PeerId),
+}
+
+/// How far a [`ServerList`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListState {
+    /// It is here, and empty when nothing is in it.
+    #[default]
+    Ready,
+    /// The server is asked for it.
+    Loading,
+    /// It did not come. The backend asks again by itself, more and more seldom, while the list is
+    /// read.
+    Failed,
+}
+
+/// Topics the server found for a query, see [`HistoryBackend::search_topics`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FoundTopics {
+    /// They are in [`HistoryBackend::forum_topics`] too.
+    pub ids: Vec<MsgId>,
+    /// How far the search is.
+    pub state: ListState,
 }
 
 static UNVERSIONED_BACKEND_VERSION: std::sync::atomic::AtomicU64 =
@@ -2180,6 +2162,27 @@ pub trait HistoryBackend: Send {
     /// Returns all forum topics for a forum supergroup peer.
     fn forum_topics(&self, _peer_id: PeerId) -> Vec<ForumTopic> {
         Vec::new()
+    }
+
+    /// How far `list` is; ask after the list itself was read, which starts the request.
+    fn list_state(&self, _list: ServerList) -> ListState {
+        ListState::Ready
+    }
+
+    /// How many entries `list` has in all while further pages of it are not here; `None` when
+    /// all of it is.
+    fn list_total(&self, _list: ServerList) -> Option<usize> {
+        None
+    }
+
+    /// The end of what is here of `list` comes near: asks for the next page, unless it is on its
+    /// way or was refused a moment ago.
+    fn load_more_of_list(&self, _list: ServerList) {}
+
+    /// Topics of `peer_id` that fit `query` and may not be loaded yet; `more`: the end of what was
+    /// found comes near. Nothing is asked for when all topics are here.
+    fn search_topics(&self, _peer_id: PeerId, _query: &str, _more: bool) -> FoundTopics {
+        FoundTopics::default()
     }
 
     /// Creates a new forum topic in `peer_id`.
@@ -3459,6 +3462,16 @@ pub trait HistoryBackend: Send {
         kind: UnreadThingsKind,
     ) -> Result<UnreadThingsSlice, String> {
         Ok(UnreadThingsSlice::empty(kind))
+    }
+
+    /// Whether [`Self::load_unread_things_page`] asked the server and has no answer yet; ask again
+    /// when it has.
+    fn unread_things_page_loading(
+        &self,
+        _scope: UnreadThingsScope,
+        _kind: UnreadThingsKind,
+    ) -> bool {
+        false
     }
 
     /// Returns the currently tracked local unread mentions/reactions/poll-votes counts for `scope`.

@@ -179,6 +179,7 @@ pub fn paint_birthday_suggestion_card_with_tgs(
     } else {
         &msg.sender_name
     };
+    let target_name = msg.extra.service_name.as_deref().unwrap_or(target_name);
     let prompt = if msg.outgoing {
         tr::lng_action_suggested_birthday_me(target_name)
     } else {
@@ -338,6 +339,7 @@ pub fn paint_userpic_suggestion_card(
     } else {
         &msg.sender_name
     };
+    let target_name = msg.extra.service_name.as_deref().unwrap_or(target_name);
     let subtitle = match (msg.outgoing, is_video) {
         (true, true) => tr::lng_action_suggested_video_me(target_name),
         (true, false) => tr::lng_action_suggested_photo_me(target_name),

@@ -146,7 +146,7 @@ impl VerifyPeersBoxState {
                 backend
                     .set_peer_custom_verification(self.bot_id, peer_id, true, desc_opt)
                     .inspect_err(|e| {
-                        self.error = Some(e.clone());
+                        self.error = Some(tg_app_core::user_error::box_error("verify peers", e));
                     })?;
                 self.step = VerifyPeersStep::List;
                 self.error = None;
@@ -159,7 +159,7 @@ impl VerifyPeersBoxState {
                 backend
                     .set_peer_custom_verification(self.bot_id, peer_id, false, None)
                     .inspect_err(|e| {
-                        self.error = Some(e.clone());
+                        self.error = Some(tg_app_core::user_error::box_error("verify peers", e));
                     })?;
                 self.step = VerifyPeersStep::List;
                 self.error = None;

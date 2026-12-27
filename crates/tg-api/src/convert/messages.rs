@@ -843,6 +843,7 @@ pub fn message_from_tl(tl_msg: &tl_enums::Message, self_id: UserId) -> Option<Me
                 shortcut_id: None,
                 paid_message_stars: None,
                 reply_markup: None,
+                saved_peer_id: None,
                 restrictions: None,
             })
         }
@@ -959,6 +960,7 @@ pub fn message_from_tl(tl_msg: &tl_enums::Message, self_id: UserId) -> Option<Me
                 shortcut_id: m.quick_reply_shortcut_id as Option<BusinessShortcutId>,
                 paid_message_stars: m.paid_message_stars,
                 reply_markup,
+                saved_peer_id: m.saved_peer_id.as_ref().map(peer_id_from_tl),
                 restrictions: None,
             };
             message.set_restrictions(super::peers::restriction_reasons_from_tl(
@@ -986,6 +988,7 @@ pub fn message_from_tl(tl_msg: &tl_enums::Message, self_id: UserId) -> Option<Me
             msg.flags.set(MessageFlags::LEGACY, s.legacy);
             msg.flags
                 .set(MessageFlags::REACTIONS_ALLOWED, s.reactions_are_possible);
+            msg.saved_peer_id = s.saved_peer_id.as_ref().map(peer_id_from_tl);
             msg.reply_to = s.reply_to.as_ref().map(reply_info_from_tl);
             msg.reactions = s.reactions.as_ref().map(reactions_from_tl);
             msg.ttl_period = s.ttl_period;

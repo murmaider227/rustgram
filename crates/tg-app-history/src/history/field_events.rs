@@ -916,7 +916,8 @@ impl HistoryWidget {
                     let _ = backend.toggle_mute(peer_id);
                 }
                 ComposeEvent::JoinChat => match backend.join_chat(peer_id) {
-                    Ok(()) => self.reload_active_peer(backend),
+                    // On its way (`ApiWrap::joinChannel`): the reader stays where they are.
+                    Ok(()) => {}
                     Err(err) => self.show_send_failure(&err, peer_info.summary.kind, now_secs),
                 },
                 ComposeEvent::SendQuickReply(shortcut) => {

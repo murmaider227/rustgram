@@ -59,7 +59,9 @@ use tg_app_core::bots::backend::{
     BotAnswer, BotAsk, BotChatMessage, BotChatSnapshot, BotMessageAttachment, BotPeerCandidate,
     BotRequest, BotsBackend, SubmittedPoll,
 };
+use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::session_api::LinkQuestion;
+use tg_app_core::stand_in::types::PeerId;
 
 const BOTS_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1082,6 +1084,15 @@ impl BotsBackend for LiveSession {
         reply_to: Option<BotFullMsgId>,
     ) -> Result<BotChatMessage, String> {
         let peer = self.bots_input_peer(peer_id)?;
+        if !crate::box_work::may_wait() {
+            // The message comes into the chat with the updates.
+            let text = text.to_owned();
+            let sent = self.resolve_latest_sent_bot_message(peer_id, &[], text.clone());
+            self.do_later(PeerId(peer_id.0), ChatAction::BotCommand, move |live| {
+                live.send_bot_command(peer_id, &text, reply_to).map(drop)
+            });
+            return Ok(sent);
+        }
         let random_id = self.bots_next_random_id();
         let tl_reply = reply_to.map(|r| {
             tl_enums::InputReplyTo::Message(tl_types::InputReplyToMessage {
@@ -1286,6 +1297,17 @@ impl BotsBackend for LiveSession {
         let mut requested_peers = Vec::with_capacity(selected_peers.len());
         for &pid in selected_peers {
             requested_peers.push(self.bots_input_peer(pid)?);
+        }
+        if !crate::box_work::may_wait() {
+            let peers = selected_peers.to_vec();
+            let told = format!("Shared {} peer(s)", peers.len());
+            let sent = self.resolve_latest_sent_bot_message(item_id.peer, &[], told);
+            let chat = PeerId(item_id.peer.0);
+            self.do_later(chat, ChatAction::SharePeers, move |live| {
+                live.send_requested_peers(item_id, button_id, &peers)
+                    .map(drop)
+            });
+            return Ok(sent);
         }
         let updates = self.bots_invoke_rpc(tl_fns::messages::SendBotRequestedPeer {
             peer,
@@ -1524,6 +1546,15 @@ impl BotsBackend for LiveSession {
                     Some(chat_pid) => self.bots_input_peer(chat_pid)?,
                     None => tl_enums::InputPeer::Empty,
                 };
+                if !crate::box_work::may_wait() {
+                    let chat = start_params.peer_id.unwrap_or(bot_dm_peer);
+                    let sent = self.resolve_latest_sent_bot_message(chat, &[], "/start".to_owned());
+                    let params = params.clone();
+                    self.do_later(PeerId(chat.0), ChatAction::BotCommand, move |live| {
+                        live.start_bot(&params).map(drop)
+                    });
+                    return Ok(sent);
+                }
                 let random_id = if start_params.random_id != 0 {
                     start_params.random_id
                 } else {

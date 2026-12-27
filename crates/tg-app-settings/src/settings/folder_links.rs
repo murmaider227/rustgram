@@ -293,7 +293,10 @@ impl FolderLinksBoxState {
                                     )));
                                 }
                                 Err(err) => {
-                                    self.error = Some(err);
+                                    self.error = Some(tg_app_core::user_error::box_error(
+                                        "folder links",
+                                        &err,
+                                    ));
                                     self.view = FolderLinksView::Create {
                                         title,
                                         selected_peers,
@@ -362,7 +365,10 @@ impl FolderLinksBoxState {
                                     ));
                                 }
                                 Err(err) => {
-                                    self.error = Some(err);
+                                    self.error = Some(tg_app_core::user_error::box_error(
+                                        "folder links",
+                                        &err,
+                                    ));
                                     self.view = FolderLinksView::Edit {
                                         slug,
                                         url,
@@ -446,7 +452,10 @@ impl FolderLinksBoxState {
                             }
                             self.error = None;
                         }
-                        Err(err) => self.error = Some(err),
+                        Err(err) => {
+                            self.error =
+                                Some(tg_app_core::user_error::box_error("folder links", &err))
+                        }
                     }
                 }
             }
@@ -502,7 +511,12 @@ impl FolderLinksBoxState {
                                         chosen.len()
                                     )));
                                 }
-                                Err(err) => self.error = Some(err),
+                                Err(err) => {
+                                    self.error = Some(tg_app_core::user_error::box_error(
+                                        "folder links",
+                                        &err,
+                                    ))
+                                }
                             }
                         }
                         ui.add_space(6.0);
@@ -623,7 +637,9 @@ impl FolderLinksBoxState {
                             "Folder invite link deleted".to_owned(),
                         ));
                     }
-                    Err(err) => self.error = Some(err),
+                    Err(err) => {
+                        self.error = Some(tg_app_core::user_error::box_error("folder links", &err))
+                    }
                 }
             }
         }

@@ -22,9 +22,13 @@ use tg_ui::widgets::checkbox::{Radio, Toggle};
 use tg_ui::widgets::input_field::InputField;
 use tg_ui::widgets::labels::{FlatLabel, divider_bar};
 
+use crate::boxes::waits::Asked;
+use crate::boxes::{BoxEvent, waits};
 use crate::info::backend::InfoBackend;
 use crate::info::values::{MAX_CHANNEL_DESCRIPTION, MAX_GROUP_CHANNEL_TITLE};
+use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::user_error;
 
 pub use tg_app_core::core_types::dto::community::*;
 
@@ -39,6 +43,8 @@ pub struct CommunityBoxState {
     pub error: Option<String>,
     /// Peer awaiting join confirmation inside the box (if user clicked a discoverable chat).
     pub pending_join_peer: Option<(PeerId, String)>,
+    /// What was clicked and has to ask the server.
+    pub asked: Asked<Self>,
 }
 
 impl CommunityBoxState {
@@ -50,6 +56,7 @@ impl CommunityBoxState {
             title: title.into(),
             error: None,
             pending_join_peer: None,
+            asked: Asked::default(),
         }
     }
 
@@ -64,6 +71,26 @@ impl CommunityBoxState {
         BoxModal::new(id, heading)
             .width(st::box_wide_width.0 as f32 + 24.0)
             .add_button(BoxButton::default_btn("close", tr::lng_close()))
+    }
+
+    /// Asks the server to take `peer` out of the community.
+    fn ask_remove(&mut self, peer: PeerId) {
+        self.asked.ask(move |state, backend| {
+            let removed = backend.toggle_community_peer_link(
+                state.community_id,
+                peer,
+                CommunityPeerLinkAction::Deleted,
+            );
+            if let Err(err) = removed {
+                state.error = Some(user_error::box_error("community", &err));
+                return Vec::new();
+            }
+            state.error = None;
+            vec![
+                BoxEvent::PeerUpdated(state.community_id),
+                BoxEvent::Toast("Chat removed from community".to_owned()),
+            ]
+        });
     }
 
     /// Renders the community overview body (collapse toggle, pending requests row,
@@ -143,15 +170,24 @@ impl CommunityBoxState {
             .show(ui)
             .changed()
         {
-            match backend.toggle_community_collapsed_in_dialogs(self.community_id, collapsed) {
-                Ok(()) => {
-                    self.error = None;
-                    action = Some(CommunityBoxAction::CollapsedToggled(collapsed));
+            self.asked.ask(move |state, backend| {
+                match backend.toggle_community_collapsed_in_dialogs(state.community_id, collapsed) {
+                    Ok(()) => state.error = None,
+                    Err(err) => {
+                        state.error = Some(user_error::box_error("community", &err));
+                        return Vec::new();
+                    }
                 }
-                Err(err) => {
-                    self.error = Some(err);
-                }
-            }
+                let done = if collapsed {
+                    "Community chats grouped into one row"
+                } else {
+                    "Community chats shown individually"
+                };
+                vec![
+                    BoxEvent::PeerUpdated(state.community_id),
+                    BoxEvent::Toast(done.to_owned()),
+                ]
+            });
         }
         ui.label(
             egui::RichText::new(
@@ -206,16 +242,7 @@ impl CommunityBoxState {
                         action = Some(CommunityBoxAction::OpenPeer(peer.peer_id));
                     }
                     Some(PeerRowClick::Remove) => {
-                        match backend.toggle_community_peer_link(
-                            self.community_id,
-                            peer.peer_id,
-                            CommunityPeerLinkAction::Deleted,
-                        ) {
-                            Ok(()) => {
-                                action = Some(CommunityBoxAction::PeerRemoved(peer.peer_id));
-                            }
-                            Err(err) => self.error = Some(err),
-                        }
+                        self.ask_remove(peer.peer_id);
                     }
                     None => {}
                 }
@@ -238,16 +265,7 @@ impl CommunityBoxState {
                         self.pending_join_peer = Some((peer.peer_id, peer.title.clone()));
                     }
                     Some(PeerRowClick::Remove) => {
-                        match backend.toggle_community_peer_link(
-                            self.community_id,
-                            peer.peer_id,
-                            CommunityPeerLinkAction::Deleted,
-                        ) {
-                            Ok(()) => {
-                                action = Some(CommunityBoxAction::PeerRemoved(peer.peer_id));
-                            }
-                            Err(err) => self.error = Some(err),
-                        }
+                        self.ask_remove(peer.peer_id);
                     }
                     None => {}
                 }
@@ -276,16 +294,7 @@ impl CommunityBoxState {
                         }
                     }
                     Some(PeerRowClick::Remove) => {
-                        match backend.toggle_community_peer_link(
-                            self.community_id,
-                            bot.peer_id,
-                            CommunityPeerLinkAction::Deleted,
-                        ) {
-                            Ok(()) => {
-                                action = Some(CommunityBoxAction::PeerRemoved(bot.peer_id));
-                            }
-                            Err(err) => self.error = Some(err),
-                        }
+                        self.ask_remove(bot.peer_id);
                     }
                     None => {}
                 }
@@ -323,10 +332,6 @@ pub enum ManageCommunityAction {
     OpenPendingRequests(PeerId),
     /// Open Add Chat to Community box.
     OpenAddChat(PeerId),
-    /// Community was deleted.
-    Deleted(PeerId),
-    /// Peer link visibility or membership changed.
-    PeerLinksChanged,
     /// Show toast message.
     Toast(String),
 }
@@ -348,6 +353,8 @@ pub struct ManageCommunityBoxState {
     pub confirm_delete: bool,
     /// Optional validation / RPC error.
     pub error: Option<String>,
+    /// What was clicked and has to ask the server.
+    pub asked: Asked<Self>,
 }
 
 impl ManageCommunityBoxState {
@@ -366,6 +373,7 @@ impl ManageCommunityBoxState {
             can_delete: details.can_delete,
             confirm_delete: false,
             error: None,
+            asked: Asked::default(),
         }
     }
 
@@ -384,7 +392,7 @@ impl ManageCommunityBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(user_error::box_error("community", &err));
                 Err(err)
             }
         }
@@ -401,6 +409,22 @@ impl ManageCommunityBoxState {
         } else {
             modal.add_button(BoxButton::default_btn("close", tr::lng_close()))
         }
+    }
+
+    /// Asks the server to show, hide or remove a chat of the community.
+    fn ask_link(&mut self, peer: PeerId, action: CommunityPeerLinkAction) {
+        self.asked.ask(move |state, backend| {
+            match backend.toggle_community_peer_link(state.community_id, peer, action) {
+                Ok(()) => {
+                    state.error = None;
+                    vec![BoxEvent::PeerUpdated(state.community_id)]
+                }
+                Err(err) => {
+                    state.error = Some(user_error::box_error("community", &err));
+                    Vec::new()
+                }
+            }
+        });
     }
 
     /// Renders the Manage Community editor body.
@@ -570,24 +594,10 @@ impl ManageCommunityBoxState {
                             } else {
                                 CommunityPeerLinkAction::Hidden
                             };
-                            match backend.toggle_community_peer_link(
-                                self.community_id,
-                                peer.peer_id,
-                                next,
-                            ) {
-                                Ok(()) => action = Some(ManageCommunityAction::PeerLinksChanged),
-                                Err(err) => self.error = Some(err),
-                            }
+                            self.ask_link(peer.peer_id, next);
                         }
                         if ui.small_button("Remove").clicked() {
-                            match backend.toggle_community_peer_link(
-                                self.community_id,
-                                peer.peer_id,
-                                CommunityPeerLinkAction::Deleted,
-                            ) {
-                                Ok(()) => action = Some(ManageCommunityAction::PeerLinksChanged),
-                                Err(err) => self.error = Some(err),
-                            }
+                            self.ask_link(peer.peer_id, CommunityPeerLinkAction::Deleted);
                         }
                     });
                 }
@@ -615,13 +625,17 @@ impl ManageCommunityBoxState {
                 );
                 ui.horizontal(|ui| {
                     if ui.button("Confirm Delete").clicked() {
-                        match backend.delete_community(self.community_id) {
-                            Ok(()) => {
-                                self.confirm_delete = false;
-                                action = Some(ManageCommunityAction::Deleted(self.community_id));
+                        self.asked.ask(|state, backend| {
+                            if let Err(err) = backend.delete_community(state.community_id) {
+                                state.error = Some(user_error::box_error("community", &err));
+                                return Vec::new();
                             }
-                            Err(err) => self.error = Some(err),
-                        }
+                            state.confirm_delete = false;
+                            vec![
+                                BoxEvent::PeerUpdated(state.community_id),
+                                BoxEvent::Toast("Community deleted".to_owned()),
+                            ]
+                        });
                     }
                     if ui.button("Cancel").clicked() {
                         self.confirm_delete = false;
@@ -694,7 +708,7 @@ impl CreateCommunityBoxState {
                 Ok(cid)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(user_error::box_error("community", &err));
                 Err(err)
             }
         }
@@ -760,23 +774,6 @@ impl CreateCommunityBoxState {
     }
 }
 
-/// Actions emitted from [`CommunityPendingRequestsBoxState::show_body`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommunityRequestsBoxAction {
-    /// A single link request was approved or rejected.
-    SingleResolved {
-        /// Peer ID of the request.
-        peer_id: PeerId,
-        /// True if approved, false if rejected.
-        approved: bool,
-    },
-    /// All pending requests were approved or rejected.
-    AllResolved {
-        /// True if approved, false if rejected.
-        approved: bool,
-    },
-}
-
 /// Pending community peer link requests approval dialog
 /// (`boxes/peers/community_pending_requests_box.cpp`).
 #[derive(Debug, Clone)]
@@ -789,6 +786,10 @@ pub struct CommunityPendingRequestsBoxState {
     pub loaded: bool,
     /// Optional error message.
     pub error: Option<String>,
+    /// The list, on its way.
+    loading: Loading<Self>,
+    /// What was clicked and has to ask the server.
+    pub asked: Asked<Self>,
 }
 
 impl CommunityPendingRequestsBoxState {
@@ -800,6 +801,8 @@ impl CommunityPendingRequestsBoxState {
             slice: CommunityPeerRequestsSlice::default(),
             loaded: false,
             error: None,
+            loading: Loading::new(),
+            asked: Asked::default(),
         }
     }
 
@@ -813,7 +816,7 @@ impl CommunityPendingRequestsBoxState {
             }
             Err(err) => {
                 self.loaded = true;
-                self.error = Some(err);
+                self.error = Some(user_error::box_error("community", &err));
             }
         }
     }
@@ -838,7 +841,9 @@ impl CommunityPendingRequestsBoxState {
         reject: bool,
         backend: &mut dyn InfoBackend,
     ) -> Result<(), String> {
-        backend.toggle_all_community_peer_link_request_approval(self.community_id, reject)?;
+        backend
+            .toggle_all_community_peer_link_request_approval(self.community_id, reject)
+            .inspect_err(|err| self.error = Some(user_error::box_error("community", err)))?;
         self.slice.list.clear();
         self.slice.total_count = 0;
         self.error = None;
@@ -859,17 +864,51 @@ impl CommunityPendingRequestsBoxState {
         modal
     }
 
-    /// Renders the pending requests list with per-row Approve / Reject buttons.
-    pub fn show_body(
-        &mut self,
-        ui: &mut Ui,
-        backend: &mut dyn InfoBackend,
-        colors: &dyn Colors,
-    ) -> Option<CommunityRequestsBoxAction> {
-        if !self.loaded {
-            self.reload(backend);
+    /// Loads the list without waiting for the server.
+    fn load(&mut self, backend: &dyn InfoBackend) {
+        if self.loaded {
+            return;
         }
-        let mut action = None;
+        if !self.loading.is_waiting() {
+            let mut copy = self.clone();
+            self.loading.start(backend, move |backend| {
+                copy.reload(backend);
+                copy
+            });
+        }
+        if let Some(new) = self.loading.take(backend) {
+            self.slice = new.slice;
+            self.error = new.error;
+            self.loaded = true;
+        }
+    }
+
+    /// Asks the server to approve or reject one request.
+    fn ask_decide(&mut self, peer: PeerId, reject: bool) {
+        self.asked.ask(move |state, backend| {
+            if let Err(err) = state.decide_one(peer, reject, backend) {
+                state.error = Some(user_error::box_error("community", &err));
+                return Vec::new();
+            }
+            let done = if reject {
+                "Link request rejected"
+            } else {
+                "Link request approved"
+            };
+            vec![
+                BoxEvent::PeerUpdated(state.community_id),
+                BoxEvent::Toast(done.to_owned()),
+            ]
+        });
+    }
+
+    /// Renders the pending requests list with per-row Approve / Reject buttons.
+    pub fn show_body(&mut self, ui: &mut Ui, backend: &mut dyn InfoBackend, colors: &dyn Colors) {
+        self.load(backend);
+        if !self.loaded {
+            waits::show_loading(ui, colors);
+            return;
+        }
 
         if self.slice.list.is_empty() {
             FlatLabel::plain(
@@ -906,26 +945,10 @@ impl CommunityPendingRequestsBoxState {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Reject").clicked() {
-                            match self.decide_one(req.peer_id, true, backend) {
-                                Ok(()) => {
-                                    action = Some(CommunityRequestsBoxAction::SingleResolved {
-                                        peer_id: req.peer_id,
-                                        approved: false,
-                                    });
-                                }
-                                Err(err) => self.error = Some(err),
-                            }
+                            self.ask_decide(req.peer_id, true);
                         }
                         if ui.small_button("Approve").clicked() {
-                            match self.decide_one(req.peer_id, false, backend) {
-                                Ok(()) => {
-                                    action = Some(CommunityRequestsBoxAction::SingleResolved {
-                                        peer_id: req.peer_id,
-                                        approved: true,
-                                    });
-                                }
-                                Err(err) => self.error = Some(err),
-                            }
+                            self.ask_decide(req.peer_id, false);
                         }
                     });
                 });
@@ -941,8 +964,6 @@ impl CommunityPendingRequestsBoxState {
                     .color(colors.color("boxTextFgError")),
             );
         }
-
-        action
     }
 }
 
@@ -1005,7 +1026,7 @@ impl AddToCommunityBoxState {
                 Err(msg)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(user_error::box_error("community", &err));
                 Err(err)
             }
         }

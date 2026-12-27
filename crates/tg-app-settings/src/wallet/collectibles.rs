@@ -174,7 +174,8 @@ pub fn render_collectibles(
                         outcome = CollectiblesOutcome::Toast("Assets refreshed".to_owned());
                     }
                     Err(err) => {
-                        state.error = Some(err);
+                        state.error =
+                            Some(tg_app_core::user_error::box_error("collectibles", &err));
                     }
                 }
             }
@@ -329,7 +330,8 @@ fn render_nfts_tab(
                                 ));
                             }
                             Err(err) => {
-                                state.error = Some(err);
+                                state.error =
+                                    Some(tg_app_core::user_error::box_error("collectibles", &err));
                             }
                         }
                     }
@@ -548,7 +550,10 @@ fn render_nfts_tab(
                                     ));
                                 }
                                 Err(err) => {
-                                    state.error = Some(err);
+                                    state.error = Some(tg_app_core::user_error::box_error(
+                                        "collectibles",
+                                        &err,
+                                    ));
                                 }
                             }
                         }
@@ -593,7 +598,8 @@ fn render_nfts_tab(
                             state.error = None;
                         }
                         Err(err) => {
-                            state.error = Some(err);
+                            state.error =
+                                Some(tg_app_core::user_error::box_error("collectibles", &err));
                         }
                     }
                 }
@@ -668,7 +674,8 @@ fn render_jettons_tab(
                                 ));
                             }
                             Err(err) => {
-                                state.error = Some(err);
+                                state.error =
+                                    Some(tg_app_core::user_error::box_error("collectibles", &err));
                             }
                         }
                     }
@@ -815,11 +822,15 @@ fn render_jettons_tab(
                                 state.error = None;
                             }
                             Err(err) => {
-                                state.error = Some(err);
+                                state.error =
+                                    Some(tg_app_core::user_error::box_error("collectibles", &err));
                             }
                         },
                         Err(err) => {
-                            state.error = Some(err.to_string());
+                            state.error = Some(tg_app_core::user_error::box_error(
+                                "collectibles",
+                                &err.to_string(),
+                            ));
                         }
                     }
                 }

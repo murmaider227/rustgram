@@ -176,7 +176,7 @@ impl SelfDestructionBoxState {
                 Ok(self.selected)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("self destruct", &err));
                 Err(err)
             }
         }

@@ -211,7 +211,10 @@ pub fn render_information_section(
                         state.bio_error = None;
                         out.toast = Some(strings::BIO_UPDATED_TOAST.to_owned());
                     }
-                    Err(e) => state.bio_error = Some(e),
+                    Err(e) => {
+                        state.bio_error =
+                            Some(tg_app_core::user_error::box_error("information", &e))
+                    }
                 }
             }
             ui.add_space(8.0);
@@ -451,7 +454,9 @@ fn render_inline_editor(
                             out.toast = Some(strings::NAME_UPDATED_TOAST.to_owned());
                             close = true;
                         }
-                        Err(e) => *error = Some(e),
+                        Err(e) => {
+                            *error = Some(tg_app_core::user_error::box_error("information", &e))
+                        }
                     }
                 }
                 ui.add_space(8.0);
@@ -542,7 +547,9 @@ fn render_inline_editor(
                             out.toast = Some(strings::USERNAME_SAVED_TOAST.to_owned());
                             close = true;
                         }
-                        Err(e) => *error = Some(e),
+                        Err(e) => {
+                            *error = Some(tg_app_core::user_error::box_error("information", &e))
+                        }
                     }
                 }
                 ui.add_space(8.0);
@@ -630,7 +637,10 @@ fn render_inline_editor(
                                     out.toast = Some(tr::lng_settings_birthday_saved());
                                     close = true;
                                 }
-                                Err(e) => *error = Some(e),
+                                Err(e) => {
+                                    *error =
+                                        Some(tg_app_core::user_error::box_error("information", &e))
+                                }
                             }
                         }
                         _ => *error = Some(strings::BIRTHDAY_INVALID_ERROR.to_owned()),
@@ -772,7 +782,12 @@ fn render_inline_editor(
                                         }
                                         close = true;
                                     }
-                                    Err(e) => *error = Some(e),
+                                    Err(e) => {
+                                        *error = Some(tg_app_core::user_error::box_error(
+                                            "information",
+                                            &e,
+                                        ))
+                                    }
                                 }
                             }
                             Err(e) => *error = Some(format!("Could not read file: {e}")),

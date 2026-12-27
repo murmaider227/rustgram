@@ -426,6 +426,8 @@ fn build_live_fixture(
         group.access_hash = 5_001_009;
         group.flags.remove(ChannelFlags::FORBIDDEN);
         group.flags.insert(ChannelFlags::MEGAGROUP);
+        // The chat is open: the server has sent it. Updates of a channel that is not loaded wait.
+        group.common.loaded_status = tg_data::LoadedStatus::Normal;
         s.upsert_channel(group, tg_data::PeerUpdateFlags::empty());
 
         let mut alias = Channel::new(alias_chan_id);
@@ -521,6 +523,13 @@ fn build_live_fixture(
     )
 }
 
+/// What the window shows once the server has answered: the first read starts the request.
+fn once_loaded<T>(live: &LiveSession, read: impl Fn() -> T) -> T {
+    let _ = read();
+    assert!(live.wait_for_lists(std::time::Duration::from_secs(20)));
+    read()
+}
+
 // =============================================================================
 // 1. Send-As tests (`channels.getSendAs`, `messages.saveDefaultSendAs`)
 // =============================================================================
@@ -565,7 +574,7 @@ fn send_as_fetches_caches_saves_default_and_forwards_on_send() {
         }),
     );
 
-    let peers = live.send_as_peers(chan_peer);
+    let peers = once_loaded(&live, || live.send_as_peers(chan_peer));
     assert_eq!(peers.len(), 2);
     assert_eq!(peers[0].peer_id, PeerId::from_user(1000));
     assert_eq!(peers[1].peer_id, alias_peer);
@@ -717,7 +726,7 @@ fn slow_mode_reads_channel_full_blocks_sends_and_allows_scheduled() {
         &synthetic_tl_channel_full(5001, Some(30), Some(next_send), None, false),
     );
 
-    let sm = live.slow_mode_state(chan_peer);
+    let sm = once_loaded(&live, || live.slow_mode_state(chan_peer));
     assert_eq!(sm.seconds, 30);
     assert_eq!(sm.next_send_unix, i64::from(next_send));
     assert!(sm.remaining_secs(now_unix_i64()) > 0);
@@ -883,7 +892,7 @@ fn slow_mode_server_wait_error_updates_cooldown() {
         crate::send_wait::SendEnd::Failed(error) => assert!(error.is_some()),
         crate::send_wait::SendEnd::Sent(m) => panic!("unexpected success {m:?}"),
     }
-    let sm = live.slow_mode_state(chan_peer);
+    let sm = once_loaded(&live, || live.slow_mode_state(chan_peer));
     let rem = sm.remaining_secs(now_unix_i64());
     assert!(
         (35..=45).contains(&rem),
@@ -1196,7 +1205,7 @@ fn translation_single_batch_toggle_peer_and_do_not_translate() {
     );
     live.toggle_peer_translations(chan_peer, true)
         .expect("disable peer translations");
-    assert!(live.peer_translations_disabled(chan_peer));
+    assert!(once_loaded(&live, || live.peer_translations_disabled(chan_peer)));
     assert!(!bar.should_show(Some("fr"), true, &["en".to_owned()]));
 }
 
@@ -1480,6 +1489,7 @@ fn who_reacted_list_default_reaction_and_saved_reaction_tags() {
     rpc.enqueue_ok(tl_fns::messages::SetDefaultReaction::CONSTRUCTOR_ID, &true);
     live.set_default_reaction("🔥")
         .expect("set default reaction");
+    crate::send_wait::wait_boxes(&live);
     assert_eq!(live.default_reaction(), "🔥");
 
     // 3. messages.getSavedReactionTags (hash-cached + DialogsBackend::search_tags)

@@ -24,9 +24,12 @@ pub mod delete_chat;
 pub mod delete_messages;
 #[cfg(test)]
 mod tests_dead_ends;
+#[cfg(test)]
+mod tests_waits;
 pub use tg_app_core::core_types::dto::dictionaries;
 pub mod edit_peer;
 pub mod edit_peer_extras;
+mod edit_peer_switches;
 pub mod emoji_userpic;
 pub mod invite_links;
 pub mod join_invite;
@@ -52,7 +55,9 @@ pub mod sticker_set;
 pub mod strings;
 pub mod terms;
 pub mod username;
+pub mod username_check;
 pub mod verify_peers;
+pub mod waits;
 pub mod welcome_messages;
 
 use egui::{Align2, Area, CornerRadius, CursorIcon, Id, Key, Order, Pos2, Rect, Sense, Ui, Vec2};
@@ -65,7 +70,6 @@ use tg_ui::painter::{BoxShadow, RoundRect};
 use tg_ui::stand_in::{BoxStyle, Colors, ScrollAreaStyle};
 use tg_ui::tg_style::st;
 use tg_ui::theme::ColorsResolver;
-use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::scroll_area::TgScrollArea;
 
 use crate::boxes::about::AboutBoxState;
@@ -85,8 +89,8 @@ use crate::boxes::click_handlers::{
 use crate::boxes::collectible_info::{CollectibleInfoBodyAction, CollectibleInfoBoxState};
 use crate::boxes::community::{
     AddToCommunityBoxState, CommunityBoxAction, CommunityBoxState,
-    CommunityPendingRequestsBoxState, CommunityRequestsBoxAction, CreateCommunityBoxState,
-    ManageCommunityAction, ManageCommunityBoxState,
+    CommunityPendingRequestsBoxState, CreateCommunityBoxState, ManageCommunityAction,
+    ManageCommunityBoxState,
 };
 use crate::boxes::compose_ai::{AiComposeTone, PreviewAiToneBoxState};
 use crate::boxes::confirm::{
@@ -106,7 +110,7 @@ use crate::boxes::edit_peer_extras::{EditGroupStickersBoxState, EditHistoryVisib
 use crate::boxes::emoji_userpic::EmojiUserpicBoxState;
 use crate::boxes::invite_links::{EditInviteLinksBoxState, InviteLinksBoxAction, InviteLinksView};
 use crate::boxes::join_invite::JoinInviteBoxState;
-use crate::boxes::join_requests::{JoinRequestsAction, JoinRequestsBoxState};
+use crate::boxes::join_requests::JoinRequestsBoxState;
 use crate::boxes::language::LanguageBoxState;
 use crate::boxes::managed_bot::{CreateManagedBotBoxState, EditBotInfoBoxState};
 use crate::boxes::mini_app_confirm::{
@@ -129,13 +133,14 @@ use crate::boxes::sticker_set::{StickerSetBoxState, StickerSetOwnerAction};
 use crate::boxes::terms::TermsOfServiceBoxState;
 use crate::boxes::username::{UsernameBoxState, UsernameListAction};
 use crate::boxes::verify_peers::{VerifyPeersAction, VerifyPeersBoxState};
-use crate::boxes::welcome_messages::{WelcomeMessagesAction, WelcomeMessagesBoxState};
+use crate::boxes::waits::Outcome;
+use crate::boxes::welcome_messages::WelcomeMessagesBoxState;
 use crate::info::backend::InfoBackend;
 use tg_app_core::core_types::window_types::DeepLinkOverlayRequest;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// Every modal box variant managed by [`BoxHost`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum BoxKind {
     /// Generic confirmation dialog (`Ui::ConfirmBox`).
     Confirm(ConfirmBoxState),
@@ -642,6 +647,8 @@ pub enum BoxEvent {
 struct HostedBox {
     id: String,
     kind: BoxKind,
+    /// The action the server was asked for: the box shows that it works and takes no other one.
+    busy: Option<String>,
     enter_anim: SimpleAnimation,
     opened_frame: u64,
 }
@@ -654,6 +661,8 @@ pub struct BoxHost {
     backdrop_anim: SimpleAnimation,
     was_shown: bool,
     next_id: u64,
+    /// What the server was asked for, also by boxes that are closed.
+    running: Vec<waits::Running>,
 }
 
 impl BoxHost {
@@ -709,6 +718,7 @@ impl BoxHost {
         self.stack.push(HostedBox {
             id,
             kind,
+            busy: None,
             enter_anim,
             opened_frame: ctx.cumulative_frame_nr(),
         });
@@ -730,6 +740,7 @@ impl BoxHost {
         self.stack.push(HostedBox {
             id,
             kind,
+            busy: None,
             enter_anim,
             opened_frame: 0,
         });
@@ -782,6 +793,7 @@ impl BoxHost {
         colors: &dyn Colors,
     ) -> Vec<BoxEvent> {
         let mut events = Vec::new();
+        self.settle_running(ctx, backend, colors, &mut events);
         let style = BoxStyle::default_box(colors);
         let now = ctx.input(|i| i.time);
         let backdrop_opacity = self
@@ -823,7 +835,12 @@ impl BoxHost {
         let current_frame = ctx.cumulative_frame_nr();
         let contacts = backend.contacts();
         let all_peers = backend.all_peers();
-        let languages = backend.languages();
+        let picks_language = |b: &HostedBox| matches!(b.kind, BoxKind::Language(_));
+        let languages = if self.stack.iter().any(picks_language) {
+            backend.languages()
+        } else {
+            Vec::new()
+        };
 
         let mut deferred_push: Option<BoxKind> = None;
         let mut language_changed: Option<String> = None;
@@ -901,6 +918,17 @@ impl BoxHost {
                                         font_id_from_style(st::box_title_additional_font),
                                         with_alpha(style.title_additional_fg, f64::from(opacity)),
                                     );
+                                }
+
+                                if waits::turns_in_title(&modal, entry.busy.as_deref()) {
+                                    let side = if modal.show_close_button {
+                                        st::box_title_close.width.0 as f32
+                                    } else {
+                                        0.0
+                                    };
+                                    let center =
+                                        title_rect.right_center() - Vec2::new(side + 20.0, 0.0);
+                                    waits::paint_waiting(ui, center, colors);
                                 }
 
                                 if modal.show_close_button {
@@ -992,6 +1020,12 @@ impl BoxHost {
                                     ui.vertical(|ui| {
                                         ui.set_min_width(body_w);
                                         ui.set_max_width(body_w);
+                                        if entry.busy.is_some() {
+                                            // What is being saved does not change, and stays
+                                            // readable.
+                                            ui.visuals_mut().disabled_alpha = 1.0;
+                                            ui.disable();
+                                        }
                                         if uses_scroll {
                                             ui.allocate_ui_with_layout(
                                                 Vec2::new(body_w, max_body_h),
@@ -1054,7 +1088,8 @@ impl BoxHost {
                                                 BoxButtonKind::Default => style.button,
                                                 BoxButtonKind::Attention => style.attention_button,
                                             };
-                                            if RoundButton::new(&lb.label, bst).show(ui).clicked()
+                                            let busy = entry.busy.as_deref();
+                                            if waits::box_button(ui, lb, bst, busy, colors)
                                                 && is_top
                                             {
                                                 triggered_action =
@@ -1073,9 +1108,8 @@ impl BoxHost {
                                                             style.attention_button
                                                         }
                                                     };
-                                                    if RoundButton::new(&btn.label, bst)
-                                                        .show(ui)
-                                                        .clicked()
+                                                    let busy = entry.busy.as_deref();
+                                                    if waits::box_button(ui, btn, bst, busy, colors)
                                                         && is_top
                                                     {
                                                         triggered_action = Some((
@@ -1139,6 +1173,15 @@ impl BoxHost {
             }
         }
 
+        if triggered_action.is_none()
+            && let Some(top) = self.stack.last_mut()
+            && let BoxKind::DeleteChat(s) = &top.kind
+            && !s.waits_for_owner(&*backend)
+            && let Some(action) = top.busy.take()
+        {
+            triggered_action = Some((top.id.clone(), action));
+        }
+
         if let Some(lang_id) = language_changed
             && backend.set_language(&lang_id).is_ok()
         {
@@ -1153,6 +1196,8 @@ impl BoxHost {
                 events.push(BoxEvent::OpenExternalUrl(url));
             }
         }
+
+        self.start_body_work(ctx, backend, colors, &mut events, &mut deferred_push);
 
         events.extend(body_events);
         if body_should_pop {
@@ -1208,841 +1253,853 @@ impl BoxHost {
         let Some(top) = self.stack.last_mut() else {
             return;
         };
-        if top.id != box_id {
+        if top.id != box_id || top.busy.is_some() {
             return;
         }
+        if let BoxKind::DeleteChat(s) = &top.kind
+            && action_id == "delete"
+            && s.waits_for_owner(&*backend)
+        {
+            // An owner sees who gets the chat first: the click counts when that is known.
+            top.busy = Some(action_id.to_owned());
+            return;
+        }
+        if waits::asks_server(&top.kind, action_id) {
+            self.start_action(ctx, action_id, backend);
+            return;
+        }
+        let outcome = act_on_box(&mut top.kind, action_id, ctx, backend);
+        self.apply_outcome(ctx, box_id, outcome, colors, events, deferred_push);
+    }
+}
 
-        let mut should_pop = false;
-        let mut should_refresh_modal = false;
-        let mut parent_photo: Option<Option<Vec<u8>>> = None;
+/// What a button of a box does. `backend` is asked here: buttons [`waits::asks_server`] names run
+/// this on a copy of the box, away from the thread that draws.
+fn act_on_box(
+    kind: &mut BoxKind,
+    action_id: &str,
+    ctx: &egui::Context,
+    backend: &mut dyn InfoBackend,
+) -> Outcome {
+    let mut outcome = Outcome::default();
+    let events = &mut outcome.events;
+    let deferred_push = &mut outcome.push;
+    let mut should_pop = false;
+    let mut should_refresh_modal = false;
+    let mut parent_photo: Option<Option<Vec<u8>>> = None;
 
-        match &mut top.kind {
-            BoxKind::Confirm(s) if action_id == "confirm" => {
-                let tag = s.tag.clone();
-                let checked = s.checkbox_checked;
-                match &tag {
-                    ConfirmTag::DeclineTerms => {
-                        events.push(BoxEvent::TermsResolved { accepted: false });
-                        events.push(BoxEvent::Toast(strings::TOAST_TOS_DECLINED.to_owned()));
+    match kind {
+        BoxKind::Confirm(s) if action_id == "confirm" => {
+            let tag = s.tag.clone();
+            let checked = s.checkbox_checked;
+            match &tag {
+                ConfirmTag::DeclineTerms => {
+                    events.push(BoxEvent::TermsResolved { accepted: false });
+                    events.push(BoxEvent::Toast(strings::TOAST_TOS_DECLINED.to_owned()));
+                }
+                ConfirmTag::ConvertToGigagroup(pid) => {
+                    if !saved(events, backend.convert_to_gigagroup(*pid)) {
+                        return outcome;
                     }
-                    ConfirmTag::ConvertToGigagroup(pid) => match backend.convert_to_gigagroup(*pid)
-                    {
-                        Ok(()) => {
-                            events.push(BoxEvent::PeerUpdated(*pid));
-                            events.push(BoxEvent::Toast(tr::lng_gigagroup_done()));
-                        }
-                        Err(err) => {
-                            events.push(BoxEvent::Toast(err));
-                        }
-                    },
-                    ConfirmTag::DeactivateAllUsernames(pid) => {
-                        match backend.deactivate_all_channel_usernames(*pid) {
-                            Ok(()) => {
-                                events.push(BoxEvent::PeerUpdated(*pid));
-                                events.push(BoxEvent::Toast(
-                                    "All collectible usernames deactivated".to_owned(),
-                                ));
-                            }
-                            Err(err) => {
-                                events.push(BoxEvent::Toast(err));
-                            }
-                        }
+                    events.push(BoxEvent::PeerUpdated(*pid));
+                    events.push(BoxEvent::Toast(tr::lng_gigagroup_done()));
+                }
+                ConfirmTag::DeactivateAllUsernames(pid) => {
+                    if !saved(events, backend.deactivate_all_channel_usernames(*pid)) {
+                        return outcome;
                     }
-                    _ => {}
-                }
-                events.push(BoxEvent::Confirmed(tag, checked));
-                should_pop = true;
-            }
-            BoxKind::ConfirmPhoneCode(s) if action_id == "send_code" => {
-                if let Ok(code) = s.validate_code() {
-                    s.submitting = true;
-                    events.push(BoxEvent::ConfirmPhoneSubmitted {
-                        phone: s.phone.clone(),
-                        phone_code_hash: s.phone_code_hash.clone(),
-                        code,
-                    });
-                }
-            }
-            BoxKind::Contacts(_) if action_id == "add" => {
-                *deferred_push = Some(BoxKind::AddContact(AddContactBoxState::new()));
-            }
-            BoxKind::AddContact(s) if action_id == "create" => {
-                if let Ok(new_id) = s.submit(backend) {
-                    events.push(BoxEvent::PeerCreated(new_id));
-                    events.push(BoxEvent::Toast(strings::TOAST_CONTACT_ADDED.to_owned()));
-                    should_pop = true;
-                }
-            }
-            BoxKind::CreateGroup(s) => match (s.step, action_id) {
-                (CreateGroupStep::Details, "next") => {
-                    if s.advance_to_members().is_ok() {
-                        should_refresh_modal = true;
-                    }
-                }
-                (CreateGroupStep::AddMembers, "back") => {
-                    s.back_to_details();
-                    should_refresh_modal = true;
-                }
-                (CreateGroupStep::AddMembers, "create") => {
-                    if let Ok(gid) = s.submit(backend) {
-                        events.push(BoxEvent::PeerCreated(gid));
-                        events.push(BoxEvent::Toast(
-                            s.photo_error
-                                .take()
-                                .unwrap_or_else(|| strings::TOAST_GROUP_CREATED.to_owned()),
-                        ));
-                        should_pop = true;
-                    }
-                }
-                _ => {}
-            },
-            BoxKind::CreateChannel(s) => match (s.step, action_id) {
-                (CreateChannelStep::Details, "next") => {
-                    if s.advance_to_type().is_ok() {
-                        should_refresh_modal = true;
-                    }
-                }
-                (CreateChannelStep::ChannelType, "back") => {
-                    s.back_to_details();
-                    should_refresh_modal = true;
-                }
-                (CreateChannelStep::ChannelType, "save") => {
-                    if let Ok(cid) = s.submit(backend) {
-                        events.push(BoxEvent::PeerCreated(cid));
-                        events.push(BoxEvent::Toast(
-                            s.photo_error
-                                .take()
-                                .unwrap_or_else(|| strings::TOAST_CHANNEL_CREATED.to_owned()),
-                        ));
-                        should_pop = true;
-                    }
-                }
-                _ => {}
-            },
-            BoxKind::EditPeerInfo(s) if action_id == "save" => {
-                let pid = s.peer_id;
-                if saved(events, s.submit(backend)) {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast(strings::TOAST_SAVED_CHANGES.to_owned()));
-                    should_pop = true;
-                }
-            }
-            BoxKind::EditPermissions(s) if action_id == "save" => {
-                let pid = s.peer_id;
-                if saved(events, s.submit(backend)) {
-                    events.push(BoxEvent::PeerUpdated(pid));
+                    events.push(BoxEvent::PeerUpdated(*pid));
                     events.push(BoxEvent::Toast(
-                        strings::TOAST_PERMISSIONS_UPDATED.to_owned(),
+                        "All collectible usernames deactivated".to_owned(),
                     ));
-                    should_pop = true;
-                }
-            }
-            BoxKind::AdminsList(s) if action_id == "add_admin" => {
-                *deferred_push = Some(BoxKind::PeerList(PeerListBoxState::new(
-                    strings::ADD_ADMIN_TITLE,
-                    strings::CONTINUE_BTN,
-                    PeerSelectionMode::Single,
-                    PeerListPurpose::PickAdmin { peer_id: s.peer_id },
-                )));
-            }
-            BoxKind::EditAdminRights(s) => {
-                let pid = s.peer_id;
-                if action_id == "save" && saved(events, s.submit(backend)) {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast(strings::TOAST_ADMIN_UPDATED.to_owned()));
-                    should_pop = true;
-                } else if action_id == "dismiss" && saved(events, s.dismiss_admin(backend)) {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast(strings::TOAST_ADMIN_DISMISSED.to_owned()));
-                    should_pop = true;
-                }
-            }
-            BoxKind::EditPeerTag(s) => {
-                let pid = s.peer_id;
-                if action_id == "save"
-                    && let Some(saved) = saved_value(events, s.submit(backend))
-                {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    let msg = if saved.is_empty() {
-                        "Member tag removed".to_owned()
-                    } else {
-                        format!("Member tag updated: {saved}")
-                    };
-                    events.push(BoxEvent::Toast(msg));
-                    should_pop = true;
-                }
-            }
-            BoxKind::AutoDeleteTimer(s) => {
-                let pid = s.peer_id;
-                if action_id == "disable" {
-                    s.selected_ttl = 0;
-                }
-                if (action_id == "save" || action_id == "disable")
-                    && saved(events, s.submit(backend))
-                {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast(strings::TOAST_TTL_UPDATED.to_owned()));
-                    should_pop = true;
-                }
-            }
-            BoxKind::PeerList(s) if action_id == "confirm" => match s.purpose.clone() {
-                PeerListPurpose::AddMembers { group_id } => {
-                    if let Some(added) =
-                        saved_value(events, backend.add_members(group_id, &s.selected))
-                    {
-                        events.push(BoxEvent::PeerUpdated(group_id));
-                        events.push(BoxEvent::Toast(format!("Added {added} member(s)")));
-                        should_pop = true;
-                    }
-                }
-                PeerListPurpose::LinkDiscussion { channel_id } => {
-                    let chosen = s.selected.first().copied();
-                    if saved(events, backend.set_linked_discussion(channel_id, chosen)) {
-                        events.push(BoxEvent::PeerUpdated(channel_id));
-                        events.push(BoxEvent::Toast(
-                            strings::TOAST_DISCUSSION_UPDATED.to_owned(),
-                        ));
-                        should_pop = true;
-                    }
-                }
-                PeerListPurpose::PickAdmin { peer_id } => {
-                    if let Some(&uid) = s.selected.first()
-                        && let Some(peer) = backend.peer_profile(peer_id)
-                        && let Some(member) = backend
-                            .peer_members(peer_id, "")
-                            .into_iter()
-                            .find(|m| m.peer_id == uid)
-                    {
-                        *deferred_push = Some(BoxKind::EditAdminRights(
-                            EditAdminRightsBoxState::from_member(&peer, &member),
-                        ));
-                        should_pop = true;
-                    }
-                }
-                PeerListPurpose::SwitchInline {
-                    bot_id,
-                    bot_username,
-                    query,
-                    ..
-                } => {
-                    if let Some(&target_peer) = s.selected.first() {
-                        events.push(BoxEvent::SwitchInlinePeerChosen {
-                            target_peer,
-                            bot_id,
-                            bot_username,
-                            query,
-                        });
-                        should_pop = true;
-                    }
-                }
-                PeerListPurpose::Generic => {
-                    should_pop = true;
-                }
-            },
-            BoxKind::Share(s) => {
-                if action_id == "copy_link" {
-                    if let Some(ref link) = s.share_link {
-                        ctx.copy_text(link.clone());
-                        events.push(BoxEvent::Toast(format!(
-                            "{} {link}",
-                            tr::lng_username_copied()
-                        )));
-                    }
-                } else if action_id == "send" {
-                    if let Some(item) = s.media_item() {
-                        if s.selected.is_empty() {
-                            s.error = Some(strings::SHARE_SELECT_ONE_ERROR.to_owned());
-                        } else {
-                            s.error = None;
-                            events.push(BoxEvent::ForwardMediaItem {
-                                item,
-                                targets: s.selected.clone(),
-                                comment: s.comment.clone(),
-                            });
-                            should_pop = true;
-                        }
-                    } else if let Ok(n) = s.submit(backend) {
-                        events.push(BoxEvent::Forwarded { target_count: n });
-                        events.push(BoxEvent::Toast(
-                            tr::lng_share_messages_to_many_chats(n as i64).replace("**", ""),
-                        ));
-                        should_pop = true;
-                    }
-                }
-            }
-            BoxKind::BlockUser(s) if action_id == "block" => {
-                events.push(BoxEvent::BlockUserConfirmed(s.confirmed()));
-                should_pop = true;
-            }
-            BoxKind::MuteFor(s) if action_id == "mute" => {
-                events.push(BoxEvent::MuteDialogFor {
-                    peer_id: s.peer_id,
-                    seconds: s.seconds(),
-                });
-                should_pop = true;
-            }
-            BoxKind::SelectTone(s) if action_id == "save" => {
-                events.push(BoxEvent::DialogToneChosen {
-                    peer_id: s.peer_id,
-                    silent: s.silent,
-                });
-                should_pop = true;
-            }
-            BoxKind::Report(s) => match (s.step, action_id) {
-                (ReportStep::SelectReason, "next") => {
-                    s.next_step();
-                    should_refresh_modal = true;
-                }
-                (ReportStep::Details, "back") => {
-                    s.prev_step();
-                    should_refresh_modal = true;
-                }
-                (ReportStep::Details, "report") if s.submit(backend).is_ok() => {
-                    events.push(BoxEvent::Toast(tr::lng_report_thanks()));
-                    should_pop = true;
                 }
                 _ => {}
-            },
-            BoxKind::DeleteMessages(s) if action_id == "delete" && s.wipes_history() => {
-                events.push(BoxEvent::ConversationDeleteConfirmed {
-                    peer_id: s.peer_id,
-                    just_clear: matches!(s.mode, delete_messages::DeleteMode::ClearHistory),
-                    revoke: s.revoke_for_everyone,
-                    block_bot: false,
-                    remove_from_folders: s.remove_from_folders,
+            }
+            events.push(BoxEvent::Confirmed(tag, checked));
+            should_pop = true;
+        }
+        BoxKind::ConfirmPhoneCode(s) if action_id == "send_code" => {
+            if let Ok(code) = s.validate_code() {
+                s.submitting = true;
+                events.push(BoxEvent::ConfirmPhoneSubmitted {
+                    phone: s.phone.clone(),
+                    phone_code_hash: s.phone_code_hash.clone(),
+                    code,
                 });
+            }
+        }
+        BoxKind::Contacts(_) if action_id == "add" => {
+            *deferred_push = Some(BoxKind::AddContact(AddContactBoxState::new()));
+        }
+        BoxKind::AddContact(s) if action_id == "create" => {
+            if let Ok(new_id) = s.submit(backend) {
+                events.push(BoxEvent::PeerCreated(new_id));
+                events.push(BoxEvent::Toast(strings::TOAST_CONTACT_ADDED.to_owned()));
                 should_pop = true;
             }
-            BoxKind::DeleteChat(s) if action_id == "delete" => {
-                let choice = s.choice();
-                // `leaveAsCreator`: an owner leaving without "Delete for all" first picks the
-                // next owner (`SelectFutureOwnerbox`).
-                if s.needs_future_owner_box()
-                    && let Some(peer) = backend.peer_profile(s.peer_id)
-                {
-                    let mut next = DeleteMessagesBoxState::for_delete_or_leave(&peer, false)
-                        .with_future_creator(s.future_creator.clone());
-                    next.can_revoke_for_everyone = false;
-                    next.remove_from_folders = choice.remove_from_folders;
-                    *deferred_push = Some(BoxKind::DeleteMessages(next));
-                } else {
-                    events.push(BoxEvent::ConversationDeleteConfirmed {
-                        peer_id: choice.peer_id,
-                        just_clear: false,
-                        revoke: choice.revoke,
-                        block_bot: choice.block_bot,
-                        remove_from_folders: choice.remove_from_folders,
-                    });
-                }
-                should_pop = true;
-            }
-            BoxKind::DeleteMessages(s) if action_id == "delete" => {
-                if let Ok(count) = s.submit(backend) {
-                    events.push(BoxEvent::Deleted {
-                        peer_id: s.peer_id,
-                        count,
-                        revoked: s.revoke_for_everyone,
-                    });
-                    events.push(BoxEvent::Toast(strings::TOAST_DELETED.to_owned()));
-                    should_pop = true;
+        }
+        BoxKind::CreateGroup(s) => match (s.step, action_id) {
+            (CreateGroupStep::Details, "next") => {
+                if s.advance_to_members().is_ok() {
+                    should_refresh_modal = true;
                 }
             }
-            BoxKind::Username(s) if action_id == "save" => {
-                let pid = s.peer_id;
-                if s.submit(backend).is_ok() {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast(strings::TOAST_USERNAME_SAVED.to_owned()));
-                    should_pop = true;
-                }
+            (CreateGroupStep::AddMembers, "back") => {
+                s.back_to_details();
+                should_refresh_modal = true;
             }
-            BoxKind::PhotoCrop { state, target_peer } => {
-                if action_id == "reset" {
-                    state.reset();
-                } else if action_id == "save" {
-                    let saved =
-                        state.finalize_jpeg().and_then(|jpeg| match *target_peer {
-                            Some(peer) => backend
-                                .start_peer_photo(peer, jpeg)
-                                .map(|_| None)
-                                .map_err(|err| {
-                                    tg_app_core::user_error::error_type_toast("photo upload", &err)
-                                        .into_text()
-                                        .unwrap_or_else(tr::lng_attach_failed)
-                                }),
-                            // The group or channel is not created yet: its box keeps the photo.
-                            None => Ok(Some(jpeg)),
-                        });
-                    match saved {
-                        Ok(kept) => {
-                            events.push(BoxEvent::PhotoCropped {
-                                target_peer: *target_peer,
-                            });
-                            parent_photo = Some(kept);
-                            should_pop = true;
-                        }
-                        Err(err) => state.error = Some(err), // local error: mapped above
-                    }
-                }
-            }
-            BoxKind::TermsOfService(s) => {
-                if action_id == "accept" {
-                    if s.accept(backend).is_ok() {
-                        events.push(BoxEvent::TermsResolved { accepted: true });
-                        events.push(BoxEvent::Toast(strings::TOAST_TOS_ACCEPTED.to_owned()));
-                        should_pop = true;
-                    }
-                } else if action_id == "decline" {
-                    *deferred_push = Some(BoxKind::Confirm(
-                        ConfirmBoxState::new(
-                            strings::TOS_DECLINE_TITLE,
-                            strings::TOS_DECLINE_BODY,
-                            tr::lng_terms_decline(),
-                            ConfirmTag::DeclineTerms,
-                        )
-                        .attention(true),
+            (CreateGroupStep::AddMembers, "create") => {
+                if let Ok(gid) = s.submit(backend) {
+                    events.push(BoxEvent::PeerCreated(gid));
+                    events.push(BoxEvent::Toast(
+                        s.photo_error
+                            .take()
+                            .unwrap_or_else(|| strings::TOAST_GROUP_CREATED.to_owned()),
                     ));
+                    should_pop = true;
                 }
             }
-            BoxKind::AddProxy(s) if action_id == "connect" && s.is_valid() => {
-                events.push(BoxEvent::Confirmed(
-                    ConfirmTag::ApplyProxy(s.proxy.clone()),
-                    true,
+            _ => {}
+        },
+        BoxKind::CreateChannel(s) => match (s.step, action_id) {
+            (CreateChannelStep::Details, "next") => {
+                if s.advance_to_type().is_ok() {
+                    should_refresh_modal = true;
+                }
+            }
+            (CreateChannelStep::ChannelType, "back") => {
+                s.back_to_details();
+                should_refresh_modal = true;
+            }
+            (CreateChannelStep::ChannelType, "save") => {
+                if let Ok(cid) = s.submit(backend) {
+                    events.push(BoxEvent::PeerCreated(cid));
+                    events.push(BoxEvent::Toast(
+                        s.photo_error
+                            .take()
+                            .unwrap_or_else(|| strings::TOAST_CHANNEL_CREATED.to_owned()),
+                    ));
+                    should_pop = true;
+                }
+            }
+            _ => {}
+        },
+        BoxKind::EditPeerInfo(s) if action_id == "save" => {
+            let pid = s.peer_id;
+            if saved(events, s.submit(backend)) {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast(strings::TOAST_SAVED_CHANGES.to_owned()));
+                should_pop = true;
+            }
+        }
+        BoxKind::EditPermissions(s) if action_id == "save" => {
+            let pid = s.peer_id;
+            if saved(events, s.submit(backend)) {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast(
+                    strings::TOAST_PERMISSIONS_UPDATED.to_owned(),
                 ));
-                events.push(BoxEvent::Toast(format!(
-                    "Connecting to proxy {}:{}...",
-                    s.proxy.host, s.proxy.port
-                )));
                 should_pop = true;
             }
-            BoxKind::JoinInvite(s) if action_id == "join" => {
-                events.push(BoxEvent::JoinInviteConfirmed {
-                    hash: s.hash.clone(),
-                    is_group: !s.is_broadcast,
-                });
+        }
+        BoxKind::AdminsList(s) if action_id == "add_admin" => {
+            *deferred_push = Some(BoxKind::PeerList(PeerListBoxState::new(
+                strings::ADD_ADMIN_TITLE,
+                strings::CONTINUE_BTN,
+                PeerSelectionMode::Single,
+                PeerListPurpose::PickAdmin { peer_id: s.peer_id },
+            )));
+        }
+        BoxKind::EditAdminRights(s) => {
+            let pid = s.peer_id;
+            if action_id == "save" && saved(events, s.submit(backend)) {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast(strings::TOAST_ADMIN_UPDATED.to_owned()));
+                should_pop = true;
+            } else if action_id == "dismiss" && saved(events, s.dismiss_admin(backend)) {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast(strings::TOAST_ADMIN_DISMISSED.to_owned()));
                 should_pop = true;
             }
-            BoxKind::EditInviteLinks(s) => match action_id {
-                "back_list" => {
-                    s.view = InviteLinksView::List;
-                    s.error = None;
-                    should_refresh_modal = true;
-                }
-                "save_link" => {
-                    let pid = s.peer_id;
-                    if saved_value(events, s.submit_editor(backend)).is_some() {
-                        events.push(BoxEvent::PeerUpdated(pid));
-                        events.push(BoxEvent::Toast("Invite link saved".to_owned()));
-                        should_refresh_modal = true;
-                    }
-                }
-                "edit_stats_link" => {
-                    if let InviteLinksView::Stats { ref link, .. } = s.view.clone() {
-                        s.open_edit_form(link);
-                        should_refresh_modal = true;
-                    }
-                }
-                _ => {}
-            },
-            BoxKind::JoinRequests(s) => {
-                let pid = s.peer_id;
-                if action_id == "approve_all" {
-                    if let Some(n) = saved_value(events, s.decide_all(true, backend)) {
-                        events.push(BoxEvent::PeerUpdated(pid));
-                        events.push(BoxEvent::Toast(format!("Approved {n} join request(s)")));
-                    }
-                } else if action_id == "dismiss_all"
-                    && let Some(n) = saved_value(events, s.decide_all(false, backend))
+        }
+        BoxKind::EditPeerTag(s) => {
+            let pid = s.peer_id;
+            if action_id == "save"
+                && let Some(saved) = saved_value(events, s.submit(backend))
+            {
+                events.push(BoxEvent::PeerUpdated(pid));
+                let msg = if saved.is_empty() {
+                    "Member tag removed".to_owned()
+                } else {
+                    format!("Member tag updated: {saved}")
+                };
+                events.push(BoxEvent::Toast(msg));
+                should_pop = true;
+            }
+        }
+        BoxKind::AutoDeleteTimer(s) => {
+            let pid = s.peer_id;
+            let chosen = s.selected_ttl;
+            if action_id == "disable" {
+                s.selected_ttl = 0;
+            }
+            if (action_id == "save" || action_id == "disable")
+                && saved(
+                    events,
+                    s.submit(backend).inspect_err(|_| s.selected_ttl = chosen),
+                )
+            {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast(strings::TOAST_TTL_UPDATED.to_owned()));
+                should_pop = true;
+            }
+        }
+        BoxKind::PeerList(s) if action_id == "confirm" => match s.purpose.clone() {
+            PeerListPurpose::AddMembers { group_id } => {
+                if let Some(added) = saved_value(events, backend.add_members(group_id, &s.selected))
                 {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast(format!("Dismissed {n} join request(s)")));
-                }
-            }
-            BoxKind::EditPeerColor(s) => {
-                let pid = s.peer_id;
-                if action_id == "reset_profile_color" {
-                    s.profile_color_index = None;
-                    s.profile_background_emoji_id = 0;
-                    s.custom_emoji_input.clear();
-                    if saved(events, s.submit(backend)) {
-                        events.push(BoxEvent::PeerUpdated(pid));
-                        events.push(BoxEvent::Toast("Profile color reset".to_owned()));
-                        should_pop = true;
-                    }
-                } else if action_id == "apply_color" && saved(events, s.submit(backend)) {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast("Appearance updated".to_owned()));
+                    events.push(BoxEvent::PeerUpdated(group_id));
+                    events.push(BoxEvent::Toast(format!("Added {added} member(s)")));
                     should_pop = true;
                 }
             }
-            BoxKind::OwnershipTransfer(s) => {
-                let pid = s.peer_id;
-                if action_id == "transfer_confirm" {
-                    s.proceed_to_password();
-                    should_refresh_modal = true;
-                } else if action_id == "transfer_submit" && s.submit_password(backend).is_ok() {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast(format!(
-                        "Ownership transferred to {}",
-                        s.new_owner_name
-                    )));
-                    if s.step == OwnershipTransferStep::Completed {
-                        should_refresh_modal = true;
-                    }
+            PeerListPurpose::LinkDiscussion { channel_id } => {
+                let chosen = s.selected.first().copied();
+                if saved(events, backend.set_linked_discussion(channel_id, chosen)) {
+                    events.push(BoxEvent::PeerUpdated(channel_id));
+                    events.push(BoxEvent::Toast(
+                        strings::TOAST_DISCUSSION_UPDATED.to_owned(),
+                    ));
+                    should_pop = true;
                 }
             }
-            BoxKind::ChatImport(s) => match action_id {
-                "import_back" => {
-                    s.error = None;
-                    s.step = match s.step {
-                        ChatImportStep::Confirm => ChatImportStep::SelectPeer,
-                        _ => ChatImportStep::SelectFile,
-                    };
+            PeerListPurpose::PickAdmin { peer_id } => {
+                if !backend.members_are_old(peer_id, "")
+                    && let Some(&uid) = s.selected.first()
+                    && let Some(peer) = backend.peer_profile(peer_id)
+                    && let Some(member) = backend
+                        .peer_members(peer_id, "")
+                        .into_iter()
+                        .find(|m| m.peer_id == uid)
+                {
+                    *deferred_push = Some(BoxKind::EditAdminRights(
+                        EditAdminRightsBoxState::from_member(&peer, &member),
+                    ));
+                    should_pop = true;
+                }
+            }
+            PeerListPurpose::SwitchInline {
+                bot_id,
+                bot_username,
+                query,
+                ..
+            } => {
+                if let Some(&target_peer) = s.selected.first() {
+                    events.push(BoxEvent::SwitchInlinePeerChosen {
+                        target_peer,
+                        bot_id,
+                        bot_username,
+                        query,
+                    });
+                    should_pop = true;
+                }
+            }
+            PeerListPurpose::Generic => {
+                should_pop = true;
+            }
+        },
+        BoxKind::Share(s) => {
+            if action_id == "copy_link" {
+                if let Some(ref link) = s.share_link {
+                    ctx.copy_text(link.clone());
+                    events.push(BoxEvent::Toast(format!(
+                        "{} {link}",
+                        tr::lng_username_copied()
+                    )));
+                }
+            } else if action_id == "send" {
+                if let Some(item) = s.media_item() {
+                    if s.selected.is_empty() {
+                        s.error = Some(strings::SHARE_SELECT_ONE_ERROR.to_owned());
+                    } else {
+                        s.error = None;
+                        events.push(BoxEvent::ForwardMediaItem {
+                            item,
+                            targets: s.selected.clone(),
+                            comment: s.comment.clone(),
+                        });
+                        should_pop = true;
+                    }
+                } else if let Ok(n) = s.submit(backend) {
+                    events.push(BoxEvent::Forwarded { target_count: n });
+                    events.push(BoxEvent::Toast(
+                        tr::lng_share_messages_to_many_chats(n as i64).replace("**", ""),
+                    ));
+                    should_pop = true;
+                }
+            }
+        }
+        BoxKind::BlockUser(s) if action_id == "block" => {
+            events.push(BoxEvent::BlockUserConfirmed(s.confirmed()));
+            should_pop = true;
+        }
+        BoxKind::MuteFor(s) if action_id == "mute" => {
+            events.push(BoxEvent::MuteDialogFor {
+                peer_id: s.peer_id,
+                seconds: s.seconds(),
+            });
+            should_pop = true;
+        }
+        BoxKind::SelectTone(s) if action_id == "save" => {
+            events.push(BoxEvent::DialogToneChosen {
+                peer_id: s.peer_id,
+                silent: s.silent,
+            });
+            should_pop = true;
+        }
+        BoxKind::Report(s) => match (s.step, action_id) {
+            (ReportStep::SelectReason, "next") => {
+                s.next_step();
+                should_refresh_modal = true;
+            }
+            (ReportStep::Details, "back") => {
+                s.prev_step();
+                should_refresh_modal = true;
+            }
+            (ReportStep::Details, "report") if s.submit(backend).is_ok() => {
+                events.push(BoxEvent::Toast(tr::lng_report_thanks()));
+                should_pop = true;
+            }
+            _ => {}
+        },
+        BoxKind::DeleteMessages(s) if action_id == "delete" && s.wipes_history() => {
+            events.push(BoxEvent::ConversationDeleteConfirmed {
+                peer_id: s.peer_id,
+                just_clear: matches!(s.mode, delete_messages::DeleteMode::ClearHistory),
+                revoke: s.revoke_for_everyone,
+                block_bot: false,
+                remove_from_folders: s.remove_from_folders,
+            });
+            should_pop = true;
+        }
+        BoxKind::DeleteChat(s) if action_id == "delete" => {
+            let choice = s.choice();
+            // `leaveAsCreator`: an owner leaving without "Delete for all" first picks the
+            // next owner (`SelectFutureOwnerbox`).
+            if s.needs_future_owner_box()
+                && let Some(peer) = backend.peer_profile(s.peer_id)
+            {
+                let mut next = DeleteMessagesBoxState::for_delete_or_leave(&peer, false)
+                    .with_future_creator(s.future_creator.clone());
+                next.can_revoke_for_everyone = false;
+                next.remove_from_folders = choice.remove_from_folders;
+                *deferred_push = Some(BoxKind::DeleteMessages(next));
+            } else {
+                events.push(BoxEvent::ConversationDeleteConfirmed {
+                    peer_id: choice.peer_id,
+                    just_clear: false,
+                    revoke: choice.revoke,
+                    block_bot: choice.block_bot,
+                    remove_from_folders: choice.remove_from_folders,
+                });
+            }
+            should_pop = true;
+        }
+        BoxKind::DeleteMessages(s) if action_id == "delete" => {
+            if let Ok(count) = s.submit(backend) {
+                events.push(BoxEvent::Deleted {
+                    peer_id: s.peer_id,
+                    count,
+                    revoked: s.revoke_for_everyone,
+                });
+                events.push(BoxEvent::Toast(strings::TOAST_DELETED.to_owned()));
+                should_pop = true;
+            }
+        }
+        BoxKind::Username(s) if action_id == "save" => {
+            let pid = s.peer_id;
+            if s.submit(backend).is_ok() {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast(strings::TOAST_USERNAME_SAVED.to_owned()));
+                should_pop = true;
+            }
+        }
+        BoxKind::PhotoCrop { state, target_peer } => {
+            if action_id == "reset" {
+                state.reset();
+            } else if action_id == "save" {
+                let saved = state.finalize_jpeg().and_then(|jpeg| match *target_peer {
+                    Some(peer) => {
+                        backend
+                            .start_peer_photo(peer, jpeg)
+                            .map(|_| None)
+                            .map_err(|err| {
+                                tg_app_core::user_error::error_type_toast("photo upload", &err)
+                                    .into_text()
+                                    .unwrap_or_else(tr::lng_attach_failed)
+                            })
+                    }
+                    // The group or channel is not created yet: its box keeps the photo.
+                    None => Ok(Some(jpeg)),
+                });
+                match saved {
+                    Ok(kept) => {
+                        events.push(BoxEvent::PhotoCropped {
+                            target_peer: *target_peer,
+                        });
+                        parent_photo = Some(kept);
+                        should_pop = true;
+                    }
+                    Err(err) => state.error = Some(err), // local error: mapped above
+                }
+            }
+        }
+        BoxKind::TermsOfService(s) => {
+            if action_id == "accept" {
+                if s.accept(backend).is_ok() {
+                    events.push(BoxEvent::TermsResolved { accepted: true });
+                    events.push(BoxEvent::Toast(strings::TOAST_TOS_ACCEPTED.to_owned()));
+                    should_pop = true;
+                }
+            } else if action_id == "decline" {
+                *deferred_push = Some(BoxKind::Confirm(
+                    ConfirmBoxState::new(
+                        strings::TOS_DECLINE_TITLE,
+                        strings::TOS_DECLINE_BODY,
+                        tr::lng_terms_decline(),
+                        ConfirmTag::DeclineTerms,
+                    )
+                    .attention(true),
+                ));
+            }
+        }
+        BoxKind::AddProxy(s) if action_id == "connect" && s.is_valid() => {
+            events.push(BoxEvent::Confirmed(
+                ConfirmTag::ApplyProxy(s.proxy.clone()),
+                true,
+            ));
+            events.push(BoxEvent::Toast(format!(
+                "Connecting to proxy {}:{}...",
+                s.proxy.host, s.proxy.port
+            )));
+            should_pop = true;
+        }
+        BoxKind::JoinInvite(s) if action_id == "join" => {
+            events.push(BoxEvent::JoinInviteConfirmed {
+                hash: s.hash.clone(),
+                is_group: !s.is_broadcast,
+            });
+            should_pop = true;
+        }
+        BoxKind::EditInviteLinks(s) => match action_id {
+            "back_list" => {
+                s.view = InviteLinksView::List;
+                s.error = None;
+                should_refresh_modal = true;
+            }
+            "save_link" => {
+                let pid = s.peer_id;
+                if saved_value(events, s.submit_editor(backend)).is_some() {
+                    events.push(BoxEvent::PeerUpdated(pid));
+                    events.push(BoxEvent::Toast("Invite link saved".to_owned()));
                     should_refresh_modal = true;
                 }
-                "import_start" => {
-                    if let Ok(summary) = s.start_import(backend) {
-                        events.push(BoxEvent::ChatHistoryImported {
-                            peer_id: summary.peer_id,
-                            import_id: summary.import_id,
-                            uploaded_media_count: summary.uploaded_media_count,
-                        });
-                        events.push(BoxEvent::Toast(format!(
-                            "Chat history import started ({} media uploaded)",
-                            summary.uploaded_media_count
-                        )));
-                        should_refresh_modal = true;
-                    }
+            }
+            "edit_stats_link" => {
+                if let InviteLinksView::Stats { ref link, .. } = s.view.clone() {
+                    s.open_edit_form(link);
+                    should_refresh_modal = true;
                 }
-                _ => {}
-            },
-            BoxKind::Calendar(s) if action_id == "jump" => {
-                if let Some(CalendarBoxAction::JumpToDate {
+            }
+            _ => {}
+        },
+        BoxKind::JoinRequests(s) => {
+            let pid = s.peer_id;
+            if action_id == "approve_all" {
+                if let Some(n) = saved_value(events, s.decide_all(true, backend)) {
+                    events.push(BoxEvent::PeerUpdated(pid));
+                    events.push(BoxEvent::Toast(format!("Approved {n} join request(s)")));
+                }
+            } else if action_id == "dismiss_all"
+                && let Some(n) = saved_value(events, s.decide_all(false, backend))
+            {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast(format!("Dismissed {n} join request(s)")));
+            }
+        }
+        BoxKind::EditPeerColor(s) => {
+            let pid = s.peer_id;
+            if action_id == "reset_profile_color" {
+                let color = s.profile_color_index.take();
+                let emoji = std::mem::take(&mut s.profile_background_emoji_id);
+                let typed = std::mem::take(&mut s.custom_emoji_input);
+                let answer = s.submit(backend).inspect_err(|_| {
+                    s.profile_color_index = color;
+                    s.profile_background_emoji_id = emoji;
+                    s.custom_emoji_input = typed;
+                });
+                if saved(events, answer) {
+                    events.push(BoxEvent::PeerUpdated(pid));
+                    events.push(BoxEvent::Toast("Profile color reset".to_owned()));
+                    should_pop = true;
+                }
+            } else if action_id == "apply_color" && saved(events, s.submit(backend)) {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast("Appearance updated".to_owned()));
+                should_pop = true;
+            }
+        }
+        BoxKind::OwnershipTransfer(s) => {
+            let pid = s.peer_id;
+            if action_id == "transfer_confirm" {
+                s.proceed_to_password();
+                should_refresh_modal = true;
+            } else if action_id == "transfer_submit" && s.submit_password(backend).is_ok() {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast(format!(
+                    "Ownership transferred to {}",
+                    s.new_owner_name
+                )));
+                if s.step == OwnershipTransferStep::Completed {
+                    should_refresh_modal = true;
+                }
+            }
+        }
+        BoxKind::ChatImport(s) => match action_id {
+            "import_back" => {
+                s.error = None;
+                s.step = match s.step {
+                    ChatImportStep::Confirm => ChatImportStep::SelectPeer,
+                    _ => ChatImportStep::SelectFile,
+                };
+                should_refresh_modal = true;
+            }
+            "import_start" => {
+                if let Ok(summary) = s.start_import(backend) {
+                    events.push(BoxEvent::ChatHistoryImported {
+                        peer_id: summary.peer_id,
+                        import_id: summary.import_id,
+                        uploaded_media_count: summary.uploaded_media_count,
+                    });
+                    events.push(BoxEvent::Toast(format!(
+                        "Chat history import started ({} media uploaded)",
+                        summary.uploaded_media_count
+                    )));
+                    should_refresh_modal = true;
+                }
+            }
+            _ => {}
+        },
+        BoxKind::Calendar(s) if action_id == "jump" => {
+            if let Some(CalendarBoxAction::JumpToDate {
+                peer_id,
+                msg_id,
+                date_unix,
+            }) = s.build_jump_action()
+            {
+                events.push(BoxEvent::CalendarJumpToMessage {
                     peer_id,
                     msg_id,
                     date_unix,
-                }) = s.build_jump_action()
-                {
-                    events.push(BoxEvent::CalendarJumpToMessage {
-                        peer_id,
-                        msg_id,
-                        date_unix,
-                    });
-                    should_pop = true;
-                }
+                });
+                should_pop = true;
             }
-            BoxKind::PeerQr(s) => {
-                if action_id == "copy_qr_link" {
-                    let link = s.link.clone();
-                    ctx.copy_text(link.clone());
-                    s.status_message = Some(format!("Link copied: {link}"));
-                    events.push(BoxEvent::Toast(format!("QR link copied: {link}")));
-                } else if action_id == "share_qr" {
-                    *deferred_push = Some(BoxKind::Share(ShareBoxState::new(
-                        Vec::new(),
-                        Some(s.link.clone()),
-                    )));
-                }
+        }
+        BoxKind::PeerQr(s) => {
+            if action_id == "copy_qr_link" {
+                let link = s.link.clone();
+                ctx.copy_text(link.clone());
+                s.status_message = Some(format!("Link copied: {link}"));
+                events.push(BoxEvent::Toast(format!("QR link copied: {link}")));
+            } else if action_id == "share_qr" {
+                *deferred_push = Some(BoxKind::Share(ShareBoxState::new(
+                    Vec::new(),
+                    Some(s.link.clone()),
+                )));
             }
-            BoxKind::CollectibleInfo(s) if action_id == "copy_collectible" => {
-                let copy = s.info.copy_text.clone();
-                ctx.copy_text(copy.clone());
-                s.status_message = Some(format!("Copied: {copy}"));
-                events.push(BoxEvent::Toast(format!("Copied: {copy}")));
+        }
+        BoxKind::CollectibleInfo(s) if action_id == "copy_collectible" => {
+            let copy = s.info.copy_text.clone();
+            ctx.copy_text(copy.clone());
+            s.status_message = Some(format!("Copied: {copy}"));
+            events.push(BoxEvent::Toast(format!("Copied: {copy}")));
+        }
+        BoxKind::EmojiUserpic(s) if action_id == "save_emoji_userpic" => {
+            let pid = s.peer_id;
+            if saved(events, s.submit(backend)) {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast("Emoji avatar updated".to_owned()));
+                parent_photo = Some(None);
+                should_pop = true;
             }
-            BoxKind::EmojiUserpic(s) if action_id == "save_emoji_userpic" => {
-                let pid = s.peer_id;
-                if saved(events, s.submit(backend)) {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast("Emoji avatar updated".to_owned()));
-                    parent_photo = Some(None);
-                    should_pop = true;
-                }
+        }
+        BoxKind::EditPeerReactions(s) if action_id == "save_reactions" => {
+            let pid = s.peer_id;
+            if saved(events, s.submit(backend)) {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast("Chat reactions updated".to_owned()));
+                should_pop = true;
             }
-            BoxKind::EditPeerReactions(s) if action_id == "save_reactions" => {
-                let pid = s.peer_id;
-                if saved(events, s.submit(backend)) {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast("Chat reactions updated".to_owned()));
-                    should_pop = true;
+        }
+        BoxKind::VerifyPeers(s) => {
+            if action_id == "verify_back" {
+                s.back_to_list();
+                should_refresh_modal = true;
+            } else if action_id == "verify_submit"
+                && let Ok(msg) = s.submit_current(backend)
+            {
+                if !msg.is_empty() {
+                    events.push(BoxEvent::Toast(msg));
                 }
+                should_refresh_modal = true;
             }
-            BoxKind::VerifyPeers(s) => {
-                if action_id == "verify_back" {
-                    s.back_to_list();
-                    should_refresh_modal = true;
-                } else if action_id == "verify_submit"
-                    && let Ok(msg) = s.submit_current(backend)
-                {
-                    if !msg.is_empty() {
-                        events.push(BoxEvent::Toast(msg));
-                    }
-                    should_refresh_modal = true;
-                }
+        }
+        BoxKind::StickerSet(s) => match action_id {
+            "install_set" => {
+                s.installed = true;
+                s.archived = false;
+                events.push(BoxEvent::StickerSetToggleInstall {
+                    set_id: s.set_id,
+                    short_name: s.short_name.clone(),
+                    title: s.title.clone(),
+                    is_emoji: s.is_emoji,
+                    install: true,
+                });
+                should_pop = true;
             }
-            BoxKind::StickerSet(s) => match action_id {
-                "install_set" => {
-                    s.installed = true;
-                    s.archived = false;
-                    events.push(BoxEvent::StickerSetToggleInstall {
-                        set_id: s.set_id,
-                        short_name: s.short_name.clone(),
-                        title: s.title.clone(),
-                        is_emoji: s.is_emoji,
-                        install: true,
-                    });
-                    should_pop = true;
-                }
-                "remove_set" => {
-                    s.installed = false;
-                    events.push(BoxEvent::StickerSetToggleInstall {
-                        set_id: s.set_id,
-                        short_name: s.short_name.clone(),
-                        title: s.title.clone(),
-                        is_emoji: s.is_emoji,
-                        install: false,
-                    });
-                    should_pop = true;
-                }
-                "done_reorder" => {
-                    s.set_reorder_mode(false);
-                    should_refresh_modal = true;
-                }
-                "copy_link" => {
-                    ctx.copy_text(s.share_url());
-                    events.push(BoxEvent::Toast(format!(
-                        "{} {}",
-                        tr::lng_username_copied(),
-                        s.share_url()
-                    )));
-                }
-                _ => {}
-            },
-            BoxKind::CreateCommunity(s) if action_id == "create" => {
-                if let Ok(cid) = s.submit(backend) {
-                    events.push(BoxEvent::PeerCreated(cid));
-                    events.push(BoxEvent::Toast("Community created".to_owned()));
-                    should_pop = true;
-                }
+            "remove_set" => {
+                s.installed = false;
+                events.push(BoxEvent::StickerSetToggleInstall {
+                    set_id: s.set_id,
+                    short_name: s.short_name.clone(),
+                    title: s.title.clone(),
+                    is_emoji: s.is_emoji,
+                    install: false,
+                });
+                should_pop = true;
             }
-            BoxKind::ManageCommunity(s) if action_id == "save" => {
-                let cid = s.community_id;
-                if s.submit(backend).is_ok() {
-                    events.push(BoxEvent::PeerUpdated(cid));
-                    events.push(BoxEvent::Toast("Community settings saved".to_owned()));
-                    should_pop = true;
-                }
+            "done_reorder" => {
+                s.set_reorder_mode(false);
+                should_refresh_modal = true;
             }
-            BoxKind::CommunityPendingRequests(s) => {
-                let cid = s.community_id;
-                if action_id == "approve_all" && s.decide_all(false, backend).is_ok() {
-                    events.push(BoxEvent::PeerUpdated(cid));
-                    events.push(BoxEvent::Toast("Approved all link requests".to_owned()));
-                    should_refresh_modal = true;
-                } else if action_id == "reject_all" && s.decide_all(true, backend).is_ok() {
-                    events.push(BoxEvent::PeerUpdated(cid));
-                    events.push(BoxEvent::Toast("Rejected all link requests".to_owned()));
-                    should_refresh_modal = true;
-                }
+            "copy_link" => {
+                ctx.copy_text(s.share_url());
+                events.push(BoxEvent::Toast(format!(
+                    "{} {}",
+                    tr::lng_username_copied(),
+                    s.share_url()
+                )));
             }
-            BoxKind::AddToCommunity(s) if action_id == "add" => {
-                let cid = s.community_id;
-                if let Ok(linked_now) = s.submit(backend) {
-                    events.push(BoxEvent::PeerUpdated(cid));
-                    events.push(BoxEvent::Toast(if linked_now {
-                        "Chat added to community".to_owned()
-                    } else {
-                        "Request to add chat sent to community admins".to_owned()
-                    }));
-                    should_pop = true;
-                }
+            _ => {}
+        },
+        BoxKind::CreateCommunity(s) if action_id == "create" => {
+            if let Ok(cid) = s.submit(backend) {
+                events.push(BoxEvent::PeerCreated(cid));
+                events.push(BoxEvent::Toast("Community created".to_owned()));
+                should_pop = true;
             }
-            BoxKind::CreateManagedBot(s) if action_id == "create_bot" => {
-                if let Ok(bot_id) = s.submit(backend) {
-                    events.push(BoxEvent::PeerCreated(bot_id));
-                    events.push(BoxEvent::Toast(format!(
-                        "Managed bot @{} created",
-                        s.full_username()
-                    )));
-                    should_pop = true;
-                }
+        }
+        BoxKind::ManageCommunity(s) if action_id == "save" => {
+            let cid = s.community_id;
+            if s.submit(backend).is_ok() {
+                events.push(BoxEvent::PeerUpdated(cid));
+                events.push(BoxEvent::Toast("Community settings saved".to_owned()));
+                should_pop = true;
             }
-            BoxKind::EditBotInfo(s) if action_id == "save_bot_info" => {
-                let bid = s.bot_id;
-                if let Ok(saved) = s.save_all(backend) {
-                    events.push(BoxEvent::PeerUpdated(bid));
-                    events.push(BoxEvent::Toast(if saved > 0 {
-                        format!("Saved bot info for {saved} language(s)")
-                    } else {
-                        "No changes to save".to_owned()
-                    }));
-                    should_pop = true;
-                }
+        }
+        BoxKind::CommunityPendingRequests(s) => {
+            let cid = s.community_id;
+            if action_id == "approve_all" && s.decide_all(false, backend).is_ok() {
+                events.push(BoxEvent::PeerUpdated(cid));
+                events.push(BoxEvent::Toast("Approved all link requests".to_owned()));
+                should_refresh_modal = true;
+            } else if action_id == "reject_all" && s.decide_all(true, backend).is_ok() {
+                events.push(BoxEvent::PeerUpdated(cid));
+                events.push(BoxEvent::Toast("Rejected all link requests".to_owned()));
+                should_refresh_modal = true;
             }
-            BoxKind::TranslateBotInfo(s) => match action_id {
-                "translate_start" => {
-                    if let Ok(count) = s.start_translate(backend) {
-                        events.push(BoxEvent::Toast(tr::lng_bot_languages_translated(
-                            count as i64,
-                        )));
-                    }
-                    should_refresh_modal = true;
-                }
-                "translate_stop" => {
-                    s.stop();
-                    should_refresh_modal = true;
-                }
-                "translate_save" => {
-                    let bid = s.bot_id;
-                    if let Ok(saved) = s.save_translations(backend) {
-                        events.push(BoxEvent::PeerUpdated(bid));
-                        events.push(BoxEvent::Toast(format!(
-                            "Saved {saved} translated language(s)"
-                        )));
-                        should_pop = true;
-                    }
-                }
-                _ => {}
-            },
-            BoxKind::MusicAttach(s) if action_id == "music_attach_send" => {
-                let tracks = s.selected_tracks();
-                if tracks.is_empty() {
-                    s.error = Some("Select at least one track to send.".to_owned());
+        }
+        BoxKind::AddToCommunity(s) if action_id == "add" => {
+            let cid = s.community_id;
+            if let Ok(linked_now) = s.submit(backend) {
+                events.push(BoxEvent::PeerUpdated(cid));
+                events.push(BoxEvent::Toast(if linked_now {
+                    "Chat added to community".to_owned()
                 } else {
-                    let count = tracks.len();
-                    let peer_id = s.target_peer_id;
-                    events.push(BoxEvent::SendMusicTracks { peer_id, tracks });
-                    events.push(BoxEvent::Toast(format!("Attached {count} track(s)")));
-                    should_pop = true;
-                }
+                    "Request to add chat sent to community admins".to_owned()
+                }));
+                should_pop = true;
             }
-            BoxKind::ModerateMessages(s) if action_id == "moderate_confirm" => {
-                let pid = s.peer_id;
-                if let Ok(res) = s.submit(backend) {
-                    events.push(BoxEvent::Deleted {
-                        peer_id: pid,
-                        count: res.deleted_selected,
-                        revoked: true,
-                    });
+        }
+        BoxKind::CreateManagedBot(s) if action_id == "create_bot" => {
+            if let Ok(bot_id) = s.submit(backend) {
+                events.push(BoxEvent::PeerCreated(bot_id));
+                events.push(BoxEvent::Toast(format!(
+                    "Managed bot @{} created",
+                    s.full_username()
+                )));
+                should_pop = true;
+            }
+        }
+        BoxKind::EditBotInfo(s) if action_id == "save_bot_info" => {
+            let bid = s.bot_id;
+            if let Ok(saved) = s.save_all(backend) {
+                events.push(BoxEvent::PeerUpdated(bid));
+                events.push(BoxEvent::Toast(if saved > 0 {
+                    format!("Saved bot info for {saved} language(s)")
+                } else {
+                    "No changes to save".to_owned()
+                }));
+                should_pop = true;
+            }
+        }
+        BoxKind::TranslateBotInfo(s) => match action_id {
+            "translate_start" => {
+                if let Ok(count) = s.start_translate(backend) {
+                    events.push(BoxEvent::Toast(tr::lng_bot_languages_translated(
+                        count as i64,
+                    )));
+                }
+                should_refresh_modal = true;
+            }
+            "translate_stop" => {
+                s.stop();
+                should_refresh_modal = true;
+            }
+            "translate_save" => {
+                let bid = s.bot_id;
+                if let Ok(saved) = s.save_translations(backend) {
+                    events.push(BoxEvent::PeerUpdated(bid));
                     events.push(BoxEvent::Toast(format!(
-                        "Moderated: {} deleted, {} reported, {} banned",
-                        res.deleted_selected, res.reported_peers, res.banned_peers
+                        "Saved {saved} translated language(s)"
                     )));
                     should_pop = true;
                 }
             }
-            BoxKind::PreviewAiTone(s) => match action_id {
-                "next_example" => {
-                    events.push(BoxEvent::AiToneNextExample);
-                }
-                "toggle_save_tone" => {
-                    events.push(BoxEvent::AiToneToggleSave {
-                        tone: s.tone.clone(),
-                        unsave: s.installed,
-                    });
-                    should_pop = true;
-                }
-                _ => {}
-            },
-            BoxKind::UrlAuth(s) if action_id == "authorize" => {
-                events.push(BoxEvent::UrlAuthResolved {
-                    data: Box::new(s.data.clone()),
-                    choice: s.to_user_choice(true),
+            _ => {}
+        },
+        BoxKind::MusicAttach(s) if action_id == "music_attach_send" => {
+            let tracks = s.selected_tracks();
+            if tracks.is_empty() {
+                s.error = Some("Select at least one track to send.".to_owned());
+            } else {
+                let count = tracks.len();
+                let peer_id = s.target_peer_id;
+                events.push(BoxEvent::SendMusicTracks { peer_id, tracks });
+                events.push(BoxEvent::Toast(format!("Attached {count} track(s)")));
+                should_pop = true;
+            }
+        }
+        BoxKind::ModerateMessages(s) if action_id == "moderate_confirm" => {
+            let pid = s.peer_id;
+            if let Ok(res) = s.submit(backend) {
+                events.push(BoxEvent::Deleted {
+                    peer_id: pid,
+                    count: res.deleted_selected,
+                    revoked: true,
                 });
+                events.push(BoxEvent::Toast(format!(
+                    "Moderated: {} deleted, {} reported, {} banned",
+                    res.deleted_selected, res.reported_peers, res.banned_peers
+                )));
                 should_pop = true;
             }
-            BoxKind::PhoneAction(s) if action_id == "copy_phone" => {
-                ctx.copy_text(s.phone.clone());
-                events.push(BoxEvent::Toast(format!("Phone number copied: {}", s.phone)));
-                should_pop = true;
+        }
+        BoxKind::PreviewAiTone(s) => match action_id {
+            "next_example" => {
+                events.push(BoxEvent::AiToneNextExample);
             }
-            BoxKind::BankCardAction(s) if action_id == "copy_card" => {
-                ctx.copy_text(s.number.clone());
-                events.push(BoxEvent::Toast(format!("Card number copied: {}", s.number)));
-                should_pop = true;
-            }
-            BoxKind::EditHistoryVisibility(s) if action_id == "save" => {
-                let pid = s.peer_id;
-                if saved(events, s.submit(backend)) {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast(
-                        "Chat history visibility updated".to_owned(),
-                    ));
-                    should_pop = true;
-                }
-            }
-            BoxKind::EditGroupStickers(s) => {
-                let pid = s.peer_id;
-                if action_id == "save" && saved(events, s.submit(backend)) {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast("Group sticker pack updated".to_owned()));
-                    should_pop = true;
-                } else if action_id == "clear_stickers" && saved(events, s.clear_all(backend)) {
-                    events.push(BoxEvent::PeerUpdated(pid));
-                    events.push(BoxEvent::Toast("Group sticker packs removed".to_owned()));
-                    should_pop = true;
-                }
-            }
-            BoxKind::HiddenLinkConfirm(s) => match action_id {
-                "open" => {
-                    events.push(BoxEvent::OpenExternalUrl(s.url.clone()));
-                    should_pop = true;
-                }
-                "copy" => {
-                    ctx.copy_text(s.url.clone());
-                    s.copied = true;
-                    events.push(BoxEvent::Toast(tr::lng_username_copied()));
-                }
-                _ => {}
-            },
-            BoxKind::LaunchFileConfirm(s) if action_id == "launch" => {
-                events.push(BoxEvent::LaunchExternalFileConfirmed {
-                    item: s.item,
-                    path: s.path.clone(),
-                    remember_extension: s.remembered_extension().map(ToOwned::to_owned),
-                    disable_ip_reveal_warning: s.should_disable_ip_reveal_warning(),
-                });
-                should_pop = true;
-            }
-            BoxKind::MiniAppOpenConfirm(s) if action_id == "launch" => {
-                events.push(BoxEvent::MiniAppOpenConfirmed {
-                    bot_id: s.bot_id,
-                    url: s.url.clone(),
-                    start_param: s.start_param.clone(),
-                });
-                should_pop = true;
-            }
-            BoxKind::BotStartConfirm(s) if action_id == "start" => {
-                events.push(BoxEvent::BotStartConfirmed {
-                    bot_id: s.bot_id,
-                    start_param: s.start_param.clone(),
+            "toggle_save_tone" => {
+                events.push(BoxEvent::AiToneToggleSave {
+                    tone: s.tone.clone(),
+                    unsave: s.installed,
                 });
                 should_pop = true;
             }
             _ => {}
+        },
+        BoxKind::UrlAuth(s) if action_id == "authorize" => {
+            events.push(BoxEvent::UrlAuthResolved {
+                data: Box::new(s.data.clone()),
+                choice: s.to_user_choice(true),
+            });
+            should_pop = true;
         }
-
-        if should_pop {
-            self.pop(ctx, colors);
-            if let Some(photo) = parent_photo
-                && let Some(parent) = self.stack.last_mut()
-            {
-                match &mut parent.kind {
-                    BoxKind::CreateGroup(g) => {
-                        g.has_custom_photo = true;
-                        g.photo = photo;
-                    }
-                    BoxKind::CreateChannel(c) => {
-                        c.has_custom_photo = true;
-                        c.photo = photo;
-                    }
-                    BoxKind::EditPeerInfo(e) => e.has_custom_photo = true,
-                    _ => {}
-                }
+        BoxKind::PhoneAction(s) if action_id == "copy_phone" => {
+            ctx.copy_text(s.phone.clone());
+            events.push(BoxEvent::Toast(format!("Phone number copied: {}", s.phone)));
+            should_pop = true;
+        }
+        BoxKind::BankCardAction(s) if action_id == "copy_card" => {
+            ctx.copy_text(s.number.clone());
+            events.push(BoxEvent::Toast(format!("Card number copied: {}", s.number)));
+            should_pop = true;
+        }
+        BoxKind::EditHistoryVisibility(s) if action_id == "save" => {
+            let pid = s.peer_id;
+            if saved(events, s.submit(backend)) {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast(
+                    "Chat history visibility updated".to_owned(),
+                ));
+                should_pop = true;
             }
-        } else if should_refresh_modal {
-            self.refresh_top_modal(ctx, colors);
         }
+        BoxKind::EditGroupStickers(s) => {
+            let pid = s.peer_id;
+            if action_id == "save" && saved(events, s.submit(backend)) {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast("Group sticker pack updated".to_owned()));
+                should_pop = true;
+            } else if action_id == "clear_stickers" && saved(events, s.clear_all(backend)) {
+                events.push(BoxEvent::PeerUpdated(pid));
+                events.push(BoxEvent::Toast("Group sticker packs removed".to_owned()));
+                should_pop = true;
+            }
+        }
+        BoxKind::HiddenLinkConfirm(s) => match action_id {
+            "open" => {
+                events.push(BoxEvent::OpenExternalUrl(s.url.clone()));
+                should_pop = true;
+            }
+            "copy" => {
+                ctx.copy_text(s.url.clone());
+                s.copied = true;
+                events.push(BoxEvent::Toast(tr::lng_username_copied()));
+            }
+            _ => {}
+        },
+        BoxKind::LaunchFileConfirm(s) if action_id == "launch" => {
+            events.push(BoxEvent::LaunchExternalFileConfirmed {
+                item: s.item,
+                path: s.path.clone(),
+                remember_extension: s.remembered_extension().map(ToOwned::to_owned),
+                disable_ip_reveal_warning: s.should_disable_ip_reveal_warning(),
+            });
+            should_pop = true;
+        }
+        BoxKind::MiniAppOpenConfirm(s) if action_id == "launch" => {
+            events.push(BoxEvent::MiniAppOpenConfirmed {
+                bot_id: s.bot_id,
+                url: s.url.clone(),
+                start_param: s.start_param.clone(),
+            });
+            should_pop = true;
+        }
+        BoxKind::BotStartConfirm(s) if action_id == "start" => {
+            events.push(BoxEvent::BotStartConfirmed {
+                bot_id: s.bot_id,
+                start_param: s.start_param.clone(),
+            });
+            should_pop = true;
+        }
+        _ => {}
     }
+
+    outcome.pop = should_pop;
+    outcome.refresh = should_refresh_modal;
+    outcome.parent_photo = parent_photo;
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2185,21 +2242,9 @@ fn render_box_kind_body(
                         let is_channel = peer_snap
                             .as_ref()
                             .map_or(s.kind.is_channel(), |p| p.kind.is_channel());
-                        match backend.load_peer_reactions(s.peer_id) {
-                            Ok(cfg) => {
-                                *deferred_push = Some(BoxKind::EditPeerReactions(
-                                    EditPeerReactionsBoxState::new(
-                                        s.peer_id, title, is_channel, cfg,
-                                    ),
-                                ));
-                            }
-                            Err(error) => {
-                                tracing::debug!(%error, "reactions of the chat did not load");
-                                body_events.push(BoxEvent::Toast(
-                                    strings::REACTIONS_NOT_LOADED.to_owned(),
-                                ));
-                            }
-                        }
+                        *deferred_push = Some(BoxKind::EditPeerReactions(
+                            EditPeerReactionsBoxState::later(s.peer_id, title, is_channel),
+                        ));
                     }
                     EditPeerSubAction::OpenLinkedDiscussion => {
                         let current = peer_snap
@@ -2297,9 +2342,20 @@ fn render_box_kind_body(
                 }
             }
         }
-        BoxKind::EditPermissions(s) => s.show_body(ui, colors),
+        BoxKind::EditPermissions(s) => {
+            if let Some(peer) = backend.peer_profile(s.peer_id) {
+                s.follow(&peer);
+            }
+            s.show_body(ui, colors);
+        }
         BoxKind::AdminsList(s) => {
             let members = backend.peer_members(s.peer_id, "");
+            if backend.members_are_old(s.peer_id, "")
+                || (members.is_empty() && backend.members_loading(s.peer_id, ""))
+            {
+                waits::show_loading(ui, colors);
+                return;
+            }
             if let Some(AdminsListAction::EditAdmin(uid)) = s.show_body(ui, &members, colors)
                 && let Some(peer) = backend.peer_profile(s.peer_id)
                 && let Some(member) = members.iter().find(|m| m.peer_id == uid)
@@ -2328,6 +2384,19 @@ fn render_box_kind_body(
         BoxKind::EditPeerTag(s) => s.show_body(ui, colors),
         BoxKind::AutoDeleteTimer(s) => s.show_body(ui, colors),
         BoxKind::PeerList(s) => {
+            let loading = match s.purpose {
+                PeerListPurpose::LinkDiscussion { .. } => backend.discussion_groups_loading(),
+                PeerListPurpose::PickAdmin { peer_id } => {
+                    let members = backend.peer_members(peer_id, "");
+                    backend.members_are_old(peer_id, "")
+                        || (members.is_empty() && backend.members_loading(peer_id, ""))
+                }
+                _ => false,
+            };
+            if loading {
+                waits::show_loading(ui, colors);
+                return;
+            }
             let pool: Vec<_> = match s.purpose {
                 PeerListPurpose::AddMembers { .. } => contacts.to_vec(),
                 PeerListPurpose::LinkDiscussion { .. } => {
@@ -2426,6 +2495,11 @@ fn render_box_kind_body(
         BoxKind::Share(s) => s.show_body(ui, all_peers, colors),
         BoxKind::Report(s) => s.show_body(ui, colors),
         BoxKind::DeleteMessages(s) => {
+            if s.future_creator.is_none()
+                && matches!(s.mode, delete_messages::DeleteMode::DeleteAndLeave)
+            {
+                s.future_creator = backend.future_owner(s.peer_id);
+            }
             if s.show_body(ui, colors) {
                 *deferred_push = Some(BoxKind::AutoDeleteTimer(AutoDeleteTimerBoxState::new(
                     s.peer_id,
@@ -2434,6 +2508,9 @@ fn render_box_kind_body(
             }
         }
         BoxKind::DeleteChat(s) => {
+            if s.future_creator.is_none() {
+                s.future_creator = backend.future_owner(s.peer_id);
+            }
             if s.show_body(ui, colors) {
                 *body_refresh_modal = true;
             }
@@ -2447,17 +2524,6 @@ fn render_box_kind_body(
                             "{} {link}",
                             tr::lng_username_copied()
                         )));
-                    }
-                    UsernameListAction::Toggled { username, active } => {
-                        body_events.push(BoxEvent::PeerUpdated(s.peer_id));
-                        body_events.push(BoxEvent::Toast(format!(
-                            "@{username} {}",
-                            if active { "activated" } else { "hidden" }
-                        )));
-                    }
-                    UsernameListAction::Reordered(_) => {
-                        body_events.push(BoxEvent::PeerUpdated(s.peer_id));
-                        body_events.push(BoxEvent::Toast("Usernames reordered".to_owned()));
                     }
                 }
             }
@@ -2486,34 +2552,10 @@ fn render_box_kind_body(
                 match act {
                     InviteLinksBoxAction::Toast(msg) => body_events.push(BoxEvent::Toast(msg)),
                     InviteLinksBoxAction::RefreshModal => *body_refresh_modal = true,
-                    InviteLinksBoxAction::LinksChanged => {
-                        body_events.push(BoxEvent::PeerUpdated(s.peer_id));
-                    }
                 }
             }
         }
-        BoxKind::JoinRequests(s) => {
-            if let Some(act) = s.show_body(ui, backend, colors) {
-                body_events.push(BoxEvent::PeerUpdated(s.peer_id));
-                match act {
-                    JoinRequestsAction::SingleResolved { approved, .. } => {
-                        body_events.push(BoxEvent::Toast(if approved {
-                            "Join request approved".to_owned()
-                        } else {
-                            "Join request dismissed".to_owned()
-                        }));
-                    }
-                    JoinRequestsAction::AllResolved { count, approved } => {
-                        body_events.push(BoxEvent::Toast(if approved {
-                            format!("Approved {count} join request(s)")
-                        } else {
-                            format!("Dismissed {count} join request(s)")
-                        }));
-                    }
-                }
-                *body_refresh_modal = true;
-            }
-        }
+        BoxKind::JoinRequests(s) => s.show_body(ui, backend, colors),
         BoxKind::EditPeerColor(s) => s.show_body(ui, colors),
         BoxKind::OwnershipTransfer(s) => s.show_body(ui, backend, colors),
         BoxKind::ChatImport(s) => {
@@ -2559,42 +2601,9 @@ fn render_box_kind_body(
                             bytes.len()
                         )));
                     }
-                    PeerQrBodyAction::RefreshContactToken => match backend.export_contact_token() {
-                        Ok(info) => {
-                            s.apply_contact_token(&info);
-                            body_events.push(BoxEvent::Toast(
-                                "Temporary contact QR link refreshed".to_owned(),
-                            ));
-                        }
-                        Err(err) => {
-                            if let Some(text) = tg_app_core::user_error::share_theme_or_qr(
-                                "contacts.exportContactToken",
-                                &err,
-                            )
-                            .into_text()
-                            {
-                                body_events.push(BoxEvent::Toast(text));
-                            }
-                        }
-                    },
+                    PeerQrBodyAction::RefreshContactToken => s.ask_contact_token(),
                     PeerQrBodyAction::ExportNoPaidMessagesToken { revoke, temporary } => {
-                        match backend.export_no_paid_messages_token(revoke, temporary) {
-                            Ok(info) => {
-                                let toast =
-                                    s.apply_no_paid_messages_token(&info, revoke, temporary);
-                                body_events.push(BoxEvent::Toast(toast));
-                            }
-                            Err(err) => {
-                                if let Some(text) = tg_app_core::user_error::share_theme_or_qr(
-                                    "contacts.exportNoPaidMessagesToken",
-                                    &err,
-                                )
-                                .into_text()
-                                {
-                                    body_events.push(BoxEvent::Toast(text));
-                                }
-                            }
-                        }
+                        s.ask_no_paid_messages_token(revoke, temporary);
                     }
                     PeerQrBodyAction::RestoreMessageFee => {
                         s.restore_plain_link();
@@ -2632,7 +2641,10 @@ fn render_box_kind_body(
             }
         }
         BoxKind::EmojiUserpic(s) => s.show_body(ui, colors),
-        BoxKind::EditPeerReactions(s) => s.show_body(ui, colors),
+        BoxKind::EditPeerReactions(s) => {
+            s.load(backend);
+            s.show_body(ui, colors);
+        }
         BoxKind::VerifyPeers(s) => {
             if let Some(VerifyPeersAction::RefreshModal) =
                 s.show_body(ui, all_peers, backend, colors)
@@ -2674,18 +2686,8 @@ fn render_box_kind_body(
                         *deferred_push =
                             Some(BoxKind::AddToCommunity(AddToCommunityBoxState::new(cid)));
                     }
-                    CommunityBoxAction::CollapsedToggled(collapsed) => {
-                        body_events.push(BoxEvent::PeerUpdated(s.community_id));
-                        body_events.push(BoxEvent::Toast(if collapsed {
-                            "Community chats grouped into one row".to_owned()
-                        } else {
-                            "Community chats shown individually".to_owned()
-                        }));
-                    }
-                    CommunityBoxAction::PeerRemoved(_) => {
-                        body_events.push(BoxEvent::PeerUpdated(s.community_id));
-                        body_events.push(BoxEvent::Toast("Chat removed from community".to_owned()));
-                    }
+                    CommunityBoxAction::CollapsedToggled(_)
+                    | CommunityBoxAction::PeerRemoved(_) => {}
                     CommunityBoxAction::Toast(msg) => body_events.push(BoxEvent::Toast(msg)),
                 }
             }
@@ -2706,39 +2708,11 @@ fn render_box_kind_body(
                         *deferred_push =
                             Some(BoxKind::AddToCommunity(AddToCommunityBoxState::new(cid)));
                     }
-                    ManageCommunityAction::Deleted(cid) => {
-                        body_events.push(BoxEvent::PeerUpdated(cid));
-                        body_events.push(BoxEvent::Toast("Community deleted".to_owned()));
-                    }
-                    ManageCommunityAction::PeerLinksChanged => {
-                        body_events.push(BoxEvent::PeerUpdated(s.community_id));
-                    }
                     ManageCommunityAction::Toast(msg) => body_events.push(BoxEvent::Toast(msg)),
                 }
             }
         }
-        BoxKind::CommunityPendingRequests(s) => {
-            if let Some(act) = s.show_body(ui, backend, colors) {
-                body_events.push(BoxEvent::PeerUpdated(s.community_id));
-                match act {
-                    CommunityRequestsBoxAction::SingleResolved { approved, .. } => {
-                        body_events.push(BoxEvent::Toast(if approved {
-                            "Link request approved".to_owned()
-                        } else {
-                            "Link request rejected".to_owned()
-                        }));
-                    }
-                    CommunityRequestsBoxAction::AllResolved { approved } => {
-                        body_events.push(BoxEvent::Toast(if approved {
-                            "Approved all link requests".to_owned()
-                        } else {
-                            "Rejected all link requests".to_owned()
-                        }));
-                    }
-                }
-                *body_refresh_modal = true;
-            }
-        }
+        BoxKind::CommunityPendingRequests(s) => s.show_body(ui, backend, colors),
         BoxKind::AddToCommunity(s) => s.show_body(ui, all_peers, backend, colors),
         BoxKind::CreateManagedBot(s) => s.show_body(ui, backend, colors),
         BoxKind::EditBotInfo(s) => {
@@ -2763,15 +2737,7 @@ fn render_box_kind_body(
         BoxKind::MusicAttach(s) => s.show_body(ui, backend, colors),
         BoxKind::ModerateMessages(s) => s.show_body(ui, colors),
         BoxKind::WelcomeMessages(s) => {
-            if let Some(act) = s.show_body(ui, backend, colors) {
-                match act {
-                    WelcomeMessagesAction::Changed => {
-                        body_events.push(BoxEvent::PeerUpdated(s.section.peer_id));
-                    }
-                    WelcomeMessagesAction::Toast(msg) => body_events.push(BoxEvent::Toast(msg)),
-                    WelcomeMessagesAction::Back => {}
-                }
-            }
+            let _ = s.show_body(ui, backend, colors);
         }
         BoxKind::PreviewAiTone(s) => s.show_box_body(ui, colors),
         BoxKind::UrlAuth(s) => s.show_body(ui, colors),
@@ -2854,7 +2820,9 @@ fn photo_crop_box(
             target_peer,
         }),
         Err(err) => {
-            events.push(BoxEvent::Toast(err));
+            events.push(BoxEvent::Toast(tg_app_core::user_error::toast_error(
+                "boxes", &err,
+            )));
             None
         }
     }

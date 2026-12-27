@@ -71,6 +71,7 @@ pub(crate) enum Thing {
     /// A chat cleared or deleted.
     Removed(DataPeerId),
     Blocked(DataPeerId),
+    Joined(DataPeerId),
 }
 
 impl Thing {

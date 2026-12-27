@@ -800,4 +800,16 @@ fn scheduled_times_are_local() {
         ScheduleDateTime::from_unix_local(i64::from(at))
     );
     assert_eq!(state.confirm_timestamp(), Ok(ScheduleTarget::Timestamp(at)));
+
+    // Topics and saved chats: 2026-11-23 22:15 UTC is 01:15 of the next day here.
+    let sent = 1_795_472_100;
+    let row = |after: i32| super::sections_ui::row_date(sent, sent + after);
+    assert_eq!(row(60), "1:15");
+    assert_eq!(row(3 * 86_400), "Tue");
+    assert_eq!(row(30 * 86_400), "Nov 24");
+    assert_eq!(super::sections_ui::row_date(0, sent), "");
+
+    // A day of the calendar is the local one.
+    let day = tg_app_core::core_types::dto::calendar::CalendarDayInfo::from_period(sent, 1, 2, 2);
+    assert_eq!((day.month, day.day), (11, 24));
 }

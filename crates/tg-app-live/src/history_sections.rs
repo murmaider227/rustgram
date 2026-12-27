@@ -48,7 +48,8 @@ use crate::session::LiveSession;
 use crate::upload::SendMediaOptions;
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::backend::{
-    HistoryMedia, HistoryMessage, PollAttachment, PollOption, SendMessageExtended,
+    HistoryMedia, HistoryMessage, ListState, PollAttachment, PollOption, SendMessageExtended,
+    ServerList,
 };
 use tg_app_core::history::pending_sends::{ChatAction, SendAction, SendPlace, SubmitKind};
 use tg_app_core::history::sections_model::{
@@ -172,8 +173,11 @@ impl AdminLogCacheKey {
     }
 }
 
+#[path = "list_pages.rs"]
+mod list_pages;
 #[path = "place_pages.rs"]
 mod place_pages;
+pub(crate) use list_pages::{lists_skipped, topic_changed};
 pub(crate) use place_pages::{message_added, message_deleted, message_unheard, messages_skipped};
 use tg_app_core::history::places::PageAt;
 
@@ -195,8 +199,6 @@ struct LiveHistorySectionsState {
     // Scheduled messages
     /// The chats whose scheduled messages are known.
     scheduled_loaded: HashSet<PeerId>,
-    /// Those the server was asked about once by itself.
-    scheduled_asked: HashSet<PeerId>,
     scheduled_messages: HashMap<PeerId, Vec<HistoryMessage>>,
     // Channel discussion / replies threads keyed by (channel_peer_id, channel_post_msg_id)
     discussion_threads: HashMap<(PeerId, MsgId), DiscussionThreadMeta>,
@@ -217,6 +219,8 @@ struct LiveHistorySectionsState {
     rich_thread_drafts: HashMap<ThreadKey, RichThreadDraft>,
     // Pages of topics, comments, saved chats and direct messages (`place_pages.rs`)
     pages: place_pages::PlacePages,
+    // Further pages of the lists of topics and saved chats (`list_pages.rs`)
+    lists: list_pages::ListPages,
 }
 
 impl LiveHistorySectionsState {
@@ -234,7 +238,6 @@ impl LiveHistorySectionsState {
             topic_messages: HashMap::new(),
             member_ranks: HashMap::new(),
             scheduled_loaded: HashSet::new(),
-            scheduled_asked: HashSet::new(),
             scheduled_messages: HashMap::new(),
             discussion_threads: HashMap::new(),
             admin_log_cache: HashMap::new(),
@@ -249,6 +252,7 @@ impl LiveHistorySectionsState {
             poll_voters_by_option: HashMap::new(),
             rich_thread_drafts: HashMap::new(),
             pages: place_pages::PlacePages::default(),
+            lists: list_pages::ListPages::default(),
         }
     }
 
@@ -384,6 +388,11 @@ fn ensure_updates_listener(
                         };
                         apply_tl_updates_container(&mut session, &mut guard, &updates)
                     };
+                    if let Some(bridge) = bridge_weak.upgrade() {
+                        for (channel, person) in direct_messages_in(&updates) {
+                            crate::layer233_extras::direct_message_came(&bridge, channel, person);
+                        }
+                    }
                     if changed && let Some(bridge) = bridge_weak.upgrade() {
                         bridge.notify_ui();
                     }
@@ -627,25 +636,68 @@ impl LiveSession {
     /// Loads forum topics for `peer_id` via `messages.getForumTopics` (cached after first fetch).
     #[must_use]
     pub fn get_forum_topics_live(&self, peer_id: PeerId) -> Vec<ForumTopic> {
-        let is_known_non_forum = read_session(self, |s| {
-            s.peer(to_data_peer(peer_id))
-                .is_some_and(|p| !p.as_channel().is_some_and(tg_data::Channel::is_forum))
-        });
-        if is_known_non_forum {
-            return Vec::new();
-        }
-        let state = sections_state_for(self);
-        let first_request = state
-            .lock()
-            .is_ok_and(|mut g| g.forum_topics_loaded.insert(peer_id));
-        if first_request && let Err(err) = self.load_more_forum_topics(peer_id) {
+        if self.topics_wanted(peer_id)
+            && let Err(err) = self.load_more_forum_topics(peer_id)
+        {
             debug!(peer = peer_id.0, error = %err, "messages.getForumTopics failed");
         }
-        state
+        self.known_topics(peer_id)
+    }
+
+    /// The topics of `peer_id` that are known now; the first question asks the server in the
+    /// background, see [`LiveSession::load_list`].
+    pub(crate) fn forum_topics_now(&self, peer_id: PeerId) -> Vec<ForumTopic> {
+        if self.topics_wanted(peer_id) {
+            self.load_list(ServerList::Topics(peer_id), move |live| {
+                live.load_more_forum_topics(peer_id).map(drop)
+            });
+        } else {
+            self.load_unknown_topics(peer_id);
+        }
+        let topics = self.known_topics(peer_id);
+        self.load_topic_icons(&topics);
+        topics
+    }
+
+    /// Asks for the custom emoji of `topics` that cannot be painted yet. Never waits.
+    fn load_topic_icons(&self, topics: &[ForumTopic]) {
+        let icons = topics.iter().filter_map(|t| t.custom_emoji.as_deref());
+        let missing: Vec<u64> = icons
+            .filter(|icon| !tg_ui::custom_emoji::has_registered_custom_emoji(icon))
+            .filter_map(|icon| icon.parse().ok())
+            .collect();
+        if !missing.is_empty() {
+            crate::custom_emoji_loader::request(self, &missing);
+        }
+    }
+
+    /// Whether `peer_id` may have topics that were not loaded.
+    fn topics_wanted(&self, peer_id: PeerId) -> bool {
+        let loaded = sections_state_for(self)
             .lock()
-            .ok()
+            .is_ok_and(|g| g.forum_topics_loaded.contains(&peer_id));
+        !loaded
+            && !read_session(self, |s| {
+                s.peer(to_data_peer(peer_id))
+                    .is_some_and(|p| !p.as_channel().is_some_and(tg_data::Channel::is_forum))
+            })
+    }
+
+    fn known_topics(&self, peer_id: PeerId) -> Vec<ForumTopic> {
+        let state = sections_state_for(self);
+        let known = state.lock().ok();
+        known
             .and_then(|g| g.forum_topics.get(&peer_id).cloned())
             .unwrap_or_default()
+    }
+
+    /// See [`tg_app_core::history::backend::HistoryBackend::list_state`]. What fails or loads for
+    /// one topic alone is not told.
+    pub(crate) fn list_state_live(&self, list: ServerList) -> ListState {
+        if let ServerList::Pinned(peer_id, topic) = list {
+            return crate::search_and_info::pinned_state(self, peer_id, topic);
+        }
+        self.list_loads.state(list)
     }
 
     /// Loads the next paginated page of forum topics via `messages.getForumTopics`
@@ -664,20 +716,48 @@ impl LiveSession {
         let rpc = self.runtime().rpc().clone();
         let session_arc = Arc::clone(self.runtime().session());
         let runtime = Arc::clone(self.runtime());
+        let (sections, list) = (sections_state_for(self), ServerList::Topics(peer_id));
 
         let result = block_on_runtime(self.runtime().tokio_handle(), async move {
             let fut = async move {
-                let page_opt = {
+                use tg_api::forum::{
+                    apply_forum_topics_page, forum_topics_failed, forum_topics_request,
+                };
+                // The session is free while the server thinks: the window reads it in every frame.
+                let page_opt = loop {
                     let mut session = session_arc.write().await;
-                    tg_api::forum::load_forum_topics_page(
-                        &rpc,
-                        &mut session,
-                        None,
-                        data_peer,
-                        None,
-                        now,
-                    )
-                    .await?
+                    if list_pages::take_restart(&sections, list) {
+                        session.ensure_forum(data_peer).begin_reload();
+                    }
+                    let Some(request) = forum_topics_request(&mut session, data_peer, None) else {
+                        break None;
+                    };
+                    let asked_from = session.ensure_forum(data_peer).offset;
+                    drop(session);
+                    let answer = rpc.invoke(&request).await;
+                    let mut session = session_arc.write().await;
+                    // The list starts again from its top: this page is not the next one any more.
+                    if session.ensure_forum(data_peer).offset != asked_from
+                        || list_pages::waits_for_restart(&sections, list)
+                    {
+                        continue;
+                    }
+                    break match answer {
+                        Ok(tl_enums::messages::ForumTopics::ForumTopics(resp)) => {
+                            Some(apply_forum_topics_page(
+                                &mut session,
+                                None,
+                                data_peer,
+                                None,
+                                &resp,
+                                now,
+                            ))
+                        }
+                        Err(error) => {
+                            forum_topics_failed(&mut session, data_peer, &error);
+                            return Err(tg_api::ApiError::Invocation(error));
+                        }
+                    };
                 };
                 // Ported from `Forum::applyReceivedTopics` (`data/data_forum.cpp:390-392`):
                 // feed `resp.pts` (`channel->ptsReceived(pts)`) into `SessionActor`'s single
@@ -700,10 +780,16 @@ impl LiveSession {
 
         match result {
             Ok(Some(page)) => {
+                let total = usize::try_from(page.total_count).unwrap_or(0);
+                self.note_page(list, (!page.all_loaded).then_some(total));
                 self.sync_forum_topics_cache(peer_id, now);
                 Ok(!page.all_loaded)
             }
-            Ok(None) => Ok(false),
+            Ok(None) => {
+                self.note_page(list, None);
+                self.sync_forum_topics_cache(peer_id, now);
+                Ok(false)
+            }
             Err(err) => {
                 if matches!(
                     err,
@@ -716,6 +802,7 @@ impl LiveSession {
                         g.forum_pinned_order.remove(&peer_id);
                         g.forum_topics_loaded.insert(peer_id);
                     }
+                    self.note_page(list, None);
                     self.bridge_state().notify_ui();
                 }
                 Err(err.to_string())
@@ -842,6 +929,12 @@ impl LiveSession {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn topics_from_session(&self, peer_id: PeerId) -> Vec<ForumTopic> {
+        self.note_page(ServerList::Topics(peer_id), None);
+        self.sync_forum_topics_cache(peer_id, now_unix_i32())
+    }
+
     fn sync_forum_topics_cache(&self, peer_id: PeerId, now: i32) -> Vec<ForumTopic> {
         let (mut topics, hidden_ids, pinned_ids) = read_session(self, |session| {
             rebuild_forum_topics_from_session(session, peer_id, now)
@@ -859,7 +952,6 @@ impl LiveSession {
             }
             let order = guard.forum_pinned_order.get(&peer_id).cloned();
             sort_forum_topics(&mut topics, order.as_deref());
-            guard.forum_topics_loaded.insert(peer_id);
             guard.forum_topics.insert(peer_id, topics.clone());
         }
         topics
@@ -1230,8 +1322,9 @@ impl LiveSession {
         let now = now_unix_i32();
         let runtime = Arc::clone(self.runtime());
         let session_arc = Arc::clone(self.runtime().session());
-        let (applied_ids, _deleted_ids) =
+        let (applied_ids, _deleted_ids, rest) =
             block_on_runtime(self.runtime().tokio_handle(), async move {
+                let mut rest = None;
                 let (applied, deleted) = {
                     let mut session = session_arc.write().await;
                     let (applied, deleted, next_offset) =
@@ -1253,6 +1346,8 @@ impl LiveSession {
                         {
                             forum.all_loaded = true;
                         }
+                        let total = usize::try_from(resp.count).unwrap_or(0);
+                        rest = (!forum.all_loaded).then_some(total);
                     }
                     (applied, deleted)
                 };
@@ -1264,10 +1359,11 @@ impl LiveSession {
                 {
                     let _ = runtime.apply_channel_pts(ch_id, resp.pts, 0).await;
                 }
-                (applied, deleted)
+                (applied, deleted, rest)
             });
 
         if store_in_cache {
+            self.note_page(ServerList::Topics(peer_id), rest);
             Ok(self.sync_forum_topics_cache(peer_id, now))
         } else {
             let topics = read_session(self, |session| {
@@ -1323,13 +1419,13 @@ impl LiveSession {
         let updates = invoke_rpc(self, req)?;
         let created_id = extract_created_topic_id(&updates).unwrap_or(MsgId(0));
 
-        let self_name = read_session(self, |s| peer_display_title(s, s.self_peer_id()));
         write_session(self, |session| {
             if let Ok(mut guard) = state.lock() {
                 apply_tl_updates_container(session, &mut guard, &updates);
             }
         });
 
+        let created = tg_lang::tr::lng_action_topic_created(&trimmed);
         let mut topic = ForumTopic {
             root_id: created_id,
             peer_id,
@@ -1342,8 +1438,8 @@ impl LiveSession {
             muted: false,
             unread_count: 0,
             unread_mentions: 0,
-            last_sender: self_name,
-            last_preview: "Topic created".to_owned(),
+            last_sender: String::new(),
+            last_preview: created,
             last_date_unix: now_unix_i32(),
             draft_preview: None,
         };
@@ -1357,7 +1453,6 @@ impl LiveSession {
                 list.push(topic.clone());
                 sort_forum_topics(list, order.as_deref());
             }
-            guard.forum_topics_loaded.insert(peer_id);
         }
         self.bridge_state().notify_ui();
         Ok(topic)
@@ -1812,18 +1907,40 @@ impl LiveSession {
         peer_id: PeerId,
         topic_root_id: Option<MsgId>,
     ) -> Vec<HistoryMessage> {
-        self.settle_section_sends();
-        self.settle_edits();
         let state = sections_state_for(self);
-        let first_request = state.lock().is_ok_and(|mut g| {
-            !g.scheduled_loaded.contains(&peer_id) && g.scheduled_asked.insert(peer_id)
-        });
+        let first_request = state
+            .lock()
+            .is_ok_and(|g| !g.scheduled_loaded.contains(&peer_id));
         if first_request
             && let Err(err) = self.refresh_scheduled_messages(peer_id, now_unix_ms(), false)
         {
             debug!(peer = peer_id.0, error = %err, "messages.getScheduledHistory failed");
         }
+        self.scheduled_messages_now(peer_id, topic_root_id)
+    }
 
+    /// Asks for the scheduled messages of `peer_id` in the background when they are not here.
+    pub(crate) fn ask_for_scheduled(&self, peer_id: PeerId) {
+        let loaded = sections_state_for(self)
+            .lock()
+            .is_ok_and(|g| g.scheduled_loaded.contains(&peer_id));
+        if !loaded {
+            self.load_list(ServerList::Scheduled(peer_id), move |live| {
+                live.refresh_scheduled_messages(peer_id, now_unix_ms(), true)
+                    .map(drop)
+            });
+        }
+    }
+
+    /// The scheduled messages of `peer_id` that are known now.
+    pub(crate) fn scheduled_messages_now(
+        &self,
+        peer_id: PeerId,
+        topic_root_id: Option<MsgId>,
+    ) -> Vec<HistoryMessage> {
+        self.settle_section_sends();
+        self.settle_edits();
+        let state = sections_state_for(self);
         let mut all = state
             .lock()
             .ok()
@@ -1850,27 +1967,10 @@ impl LiveSession {
     /// How many messages are scheduled for `peer_id`, for the button in the chat
     /// (`ScheduledMessages::count`). The first question asks the server in the background.
     pub(crate) fn scheduled_count_live(&self, peer_id: PeerId) -> usize {
-        let state = sections_state_for(self);
-        let (known, first) = state.lock().map_or((0, false), |mut g| {
-            (
-                g.scheduled_messages.get(&peer_id).map_or(0, Vec::len),
-                !g.scheduled_loaded.contains(&peer_id) && g.scheduled_asked.insert(peer_id),
-            )
+        self.ask_for_scheduled(peer_id);
+        let known = sections_state_for(self).lock().map_or(0, |g| {
+            g.scheduled_messages.get(&peer_id).map_or(0, Vec::len)
         });
-        if first {
-            let live = self.clone();
-            let spawned = std::thread::Builder::new()
-                .name("scheduled messages".to_owned())
-                .spawn(move || {
-                    match live.refresh_scheduled_messages(peer_id, now_unix_ms(), false) {
-                        Ok(_) => live.bridge_state().notify_ui(),
-                        Err(err) => debug!(peer = peer_id.0, error = %err, "scheduled messages"),
-                    }
-                });
-            if let Err(err) = spawned {
-                debug!(error = %err, "scheduled messages were not asked for");
-            }
-        }
         known + self.pending_scheduled(peer_id).len()
     }
 
@@ -2366,19 +2466,71 @@ impl LiveSession {
     pub fn load_more_saved_sublists(&self, peer_id: PeerId) -> Result<bool, String> {
         let rpc = self.runtime().rpc().clone();
         let session_arc = Arc::clone(self.runtime().session());
+        let (sections, list) = (sections_state_for(self), ServerList::SavedChats(peer_id));
         let page_opt = block_on_runtime(self.runtime().tokio_handle(), async move {
+            use tg_api::saved::{
+                apply_saved_dialogs_page, apply_tl_saved_dialogs, saved_dialogs_failed,
+                saved_dialogs_request,
+            };
+            // The session is free while the server thinks: the window reads it in every frame.
             let fut = async move {
+                let (unsupported, pinned_known) = {
+                    let mut session = session_arc.write().await;
+                    let saved = session.saved_messages_mut();
+                    if list_pages::take_restart(&sections, list) && !saved.unsupported {
+                        saved.all_loaded = false;
+                        saved.pinned_loaded = false;
+                        saved.offset = tg_data::SavedDialogsOffset::default();
+                    }
+                    (saved.unsupported, saved.pinned_loaded)
+                };
+                if unsupported {
+                    return Ok(None);
+                }
+                let mut pinned = None;
+                if !pinned_known {
+                    let answer = rpc.invoke(&tl_fns::messages::GetPinnedSavedDialogs).await;
+                    let mut session = session_arc.write().await;
+                    match answer {
+                        Ok(resp) => {
+                            pinned =
+                                Some(apply_tl_saved_dialogs(&mut session, None, &resp, true).0);
+                        }
+                        // Without them the list would look complete: it is asked for again.
+                        Err(error) => {
+                            saved_dialogs_failed(&mut session, None, &error);
+                            return Err(error.to_string());
+                        }
+                    }
+                }
+                let request = saved_dialogs_request(&mut *session_arc.write().await, None);
+                let Some(request) = request else {
+                    return Ok(None);
+                };
+                let answer = rpc.invoke(&request).await;
                 let mut session = session_arc.write().await;
-                tg_api::saved::load_saved_dialogs_page(&rpc, &mut session, None).await
+                match answer {
+                    Ok(resp) => {
+                        let page = apply_saved_dialogs_page(&mut session, None, pinned, &resp);
+                        Ok(Some(page))
+                    }
+                    Err(error) => {
+                        saved_dialogs_failed(&mut session, None, &error);
+                        Err(error.to_string())
+                    }
+                }
             };
             match tokio::time::timeout(SECTIONS_RPC_TIMEOUT, fut).await {
-                Ok(Ok(page)) => Ok(page),
-                Ok(Err(err)) => Err(err.to_string()),
+                Ok(answer) => answer,
                 Err(_) => Err("RPC timed out".to_owned()),
             }
         })?;
+        let rest = page_opt.filter(|page| !page.all_loaded);
+        let total = rest.map(|page| page.total_count.unwrap_or(0));
+        let more = total.is_some();
+        self.note_page(list, total.map(|n| usize::try_from(n).unwrap_or(0)));
         self.sync_saved_sublists_cache(peer_id);
-        Ok(page_opt.is_some_and(|p| !p.all_loaded))
+        Ok(more)
     }
 
     fn sync_saved_sublists_cache(&self, peer_id: PeerId) -> Vec<SavedSublist> {
@@ -2392,7 +2544,13 @@ impl LiveSession {
             }
             let order = g.saved_pinned_order.get(&peer_id).cloned();
             sort_saved_sublists(&mut sublists, order.as_deref());
-            g.saved_sublists_loaded.insert(peer_id);
+            // How many messages a chat has was counted when it was opened.
+            for old in g.saved_sublists.get(&peer_id).into_iter().flatten() {
+                let same = |s: &&mut SavedSublist| s.sublist_peer_id == old.sublist_peer_id;
+                if let Some(sub) = sublists.iter_mut().find(same) {
+                    sub.message_count = old.message_count;
+                }
+            }
             g.saved_sublists.insert(peer_id, sublists.clone());
         }
         sublists
@@ -2403,16 +2561,35 @@ impl LiveSession {
     /// (`data/data_saved_messages.cpp:298-372`).
     #[must_use]
     pub fn saved_sublists_live(&self, peer_id: PeerId) -> Vec<SavedSublist> {
-        let state = sections_state_for(self);
-        let first_request = state
-            .lock()
-            .is_ok_and(|mut g| g.saved_sublists_loaded.insert(peer_id));
-        if first_request && let Err(err) = self.load_more_saved_sublists(peer_id) {
+        if self.saved_chats_wanted(peer_id)
+            && let Err(err) = self.load_more_saved_sublists(peer_id)
+        {
             debug!(peer = peer_id.0, error = %err, "messages.getSavedDialogs failed");
         }
-        state
+        self.known_saved_chats(peer_id)
+    }
+
+    /// The chats in Saved Messages that are known now; the first question asks the server in the
+    /// background, see [`LiveSession::load_list`].
+    pub(crate) fn saved_sublists_now(&self, peer_id: PeerId) -> Vec<SavedSublist> {
+        if self.saved_chats_wanted(peer_id) && !self.is_saved_dialogs_unsupported() {
+            self.load_list(ServerList::SavedChats(peer_id), move |live| {
+                live.load_more_saved_sublists(peer_id).map(drop)
+            });
+        }
+        self.known_saved_chats(peer_id)
+    }
+
+    fn saved_chats_wanted(&self, peer_id: PeerId) -> bool {
+        sections_state_for(self)
             .lock()
-            .ok()
+            .is_ok_and(|g| !g.saved_sublists_loaded.contains(&peer_id))
+    }
+
+    fn known_saved_chats(&self, peer_id: PeerId) -> Vec<SavedSublist> {
+        let state = sections_state_for(self);
+        let known = state.lock().ok();
+        known
             .and_then(|g| g.saved_sublists.get(&peer_id).cloned())
             .unwrap_or_default()
     }
@@ -3644,20 +3821,26 @@ fn apply_single_section_update(
         tl_enums::Update::PinnedForumTopic(u) => {
             let peer_id = from_data_peer(peer_id_from_tl(&u.peer));
             let topic_id = MsgId(u.topic_id);
+            state
+                .lists
+                .ask_unless_known(&state.forum_topics, peer_id, topic_id);
             apply_forum_topic_pin_state(state, peer_id, topic_id, u.pinned);
             true
         }
         tl_enums::Update::PinnedForumTopics(u) => {
             let peer_id = from_data_peer(peer_id_from_tl(&u.peer));
-            let order: Vec<MsgId> = u
+            let order: Option<Vec<MsgId>> = u
                 .order
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .copied()
-                .map(MsgId)
-                .collect();
-            apply_forum_pinned_order(state, peer_id, order);
+                .as_ref()
+                .map(|ids| ids.iter().copied().map(MsgId).collect());
+            let known = state.forum_topics.get(&peer_id);
+            let is_known = |id| known.is_some_and(|list| list.iter().any(|t| t.root_id == id));
+            match order.filter(|order| order.iter().all(|&id| is_known(id))) {
+                Some(order) => apply_forum_pinned_order(state, peer_id, order),
+                // The order is not told, or names a topic that is not here
+                // (`mtpc_updatePinnedForumTopics`: `Forum::reloadTopics`).
+                None => list_pages::restart(state, ServerList::Topics(peer_id)),
+            }
             true
         }
         tl_enums::Update::EditForumTopic(u) => {
@@ -3690,7 +3873,7 @@ fn apply_single_section_update(
         }
         tl_enums::Update::DraftMessage(u) => apply_draft_update_to_section_caches(state, u),
         tl_enums::Update::ReadChannelDiscussionInbox(u) => {
-            apply_read_channel_discussion_inbox(state, u)
+            apply_read_channel_discussion_inbox(session, state, u)
         }
         tl_enums::Update::ReadChannelDiscussionOutbox(u) => {
             apply_read_channel_discussion_outbox(state, u)
@@ -3706,19 +3889,23 @@ fn apply_single_section_update(
         }
         tl_enums::Update::PinnedSavedDialogs(u) => {
             let self_peer = from_data_peer(session.self_peer_id());
-            let order: Vec<PeerId> = u
-                .order
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|dp| match dp {
+            let order: Option<Vec<PeerId>> = u.order.as_ref().map(|order| {
+                let peers = order.iter().filter_map(|dp| match dp {
                     tl_enums::DialogPeer::DialogPeer(p) => {
                         Some(from_data_peer(peer_id_from_tl(&p.peer)))
                     }
                     _ => None,
-                })
-                .collect();
-            apply_saved_pinned_order(state, self_peer, order);
+                });
+                peers.collect()
+            });
+            let known = state.saved_sublists.get(&self_peer);
+            let is_known =
+                |id| known.is_some_and(|list| list.iter().any(|s| s.sublist_peer_id == id));
+            match order.filter(|order| order.iter().all(|&id| is_known(id))) {
+                Some(order) => apply_saved_pinned_order(state, self_peer, order),
+                // `SavedMessages::apply`: `loadPinned`.
+                None => list_pages::restart(state, ServerList::SavedChats(self_peer)),
+            }
             true
         }
         tl_enums::Update::NewChannelMessage(u) => {
@@ -3774,8 +3961,43 @@ fn raw_saved_peer(raw: &tl_enums::Message) -> Option<PeerId> {
     peer.map(|peer| from_data_peer(peer_id_from_tl(peer)))
 }
 
+/// Channels and people whose direct messages `updates` bring.
+fn direct_messages_in(updates: &tl_enums::Updates) -> Vec<(PeerId, PeerId)> {
+    let one;
+    let all: &[tl_enums::Update] = match updates {
+        tl_enums::Updates::Updates(u) => &u.updates,
+        tl_enums::Updates::Combined(u) => &u.updates,
+        tl_enums::Updates::UpdateShort(u) => {
+            one = [u.update.clone()];
+            &one
+        }
+        _ => &[],
+    };
+    let person_of = |channel_id, person: &tl_enums::Peer| {
+        let channel = DataPeerId::from_channel(ChannelId::from_tl(channel_id));
+        let person = from_data_peer(peer_id_from_tl(person));
+        Some((from_data_peer(channel), person))
+    };
+    let of = |raw: &tl_enums::Message| {
+        let chat = match raw {
+            tl_enums::Message::Message(m) => &m.peer_id,
+            tl_enums::Message::Service(m) => &m.peer_id,
+            tl_enums::Message::Empty(_) => return None,
+        };
+        Some((from_data_peer(peer_id_from_tl(chat)), raw_saved_peer(raw)?))
+    };
+    let people = all.iter().filter_map(|update| match update {
+        tl_enums::Update::NewChannelMessage(u) => of(&u.message),
+        // Read on another device, or by the other side.
+        tl_enums::Update::ReadMonoForumInbox(u) => person_of(u.channel_id, &u.saved_peer_id),
+        tl_enums::Update::ReadMonoForumOutbox(u) => person_of(u.channel_id, &u.saved_peer_id),
+        _ => None,
+    });
+    people.collect()
+}
+
 fn apply_message_to_section_caches(
-    session: &Session,
+    session: &mut Session,
     state: &mut LiveHistorySectionsState,
     raw_msg: &tl_enums::Message,
 ) -> bool {
@@ -3792,6 +4014,9 @@ fn apply_message_to_section_caches(
         match &svc.action {
             tl_enums::MessageAction::TopicCreate(tc) => {
                 let root_id = MsgId(svc.id);
+                // The next page builds the list from the session: without the topic there it
+                // would be gone.
+                list_pages::topic_created(session, svc, tc);
                 let list = state.forum_topics.entry(peer_id).or_default();
                 if let Some(existing) = list.iter_mut().find(|t| t.root_id == root_id) {
                     existing.title = tc.title.clone();
@@ -3801,11 +4026,6 @@ fn apply_message_to_section_caches(
                         .filter(|&id| id != 0)
                         .map(|id| id.to_string());
                 } else {
-                    let from_name = svc
-                        .from_id
-                        .as_ref()
-                        .map(|p| peer_display_title(session, peer_id_from_tl(p)))
-                        .unwrap_or_default();
                     list.push(ForumTopic {
                         root_id,
                         peer_id,
@@ -3821,11 +4041,12 @@ fn apply_message_to_section_caches(
                         muted: false,
                         unread_count: 0,
                         unread_mentions: 0,
-                        last_sender: from_name,
-                        last_preview: "Topic created".to_owned(),
+                        last_sender: String::new(),
+                        last_preview: tg_lang::tr::lng_action_topic_created(&tc.title),
                         last_date_unix: svc.date,
                         draft_preview: None,
                     });
+                    state.lists.count(ServerList::Topics(peer_id), 1);
                     let order = state.forum_pinned_order.get(&peer_id).cloned();
                     sort_forum_topics(list, order.as_deref());
                 }
@@ -3878,14 +4099,9 @@ fn apply_message_to_section_caches(
             hm.extra.thread_id = Some(tid);
             upsert_topic_message(state, peer_id, tid, hm);
             changed = true;
-        } else if let Some(list) = state.forum_topics.get_mut(&peer_id)
-            && let Some(topic) = list.iter_mut().find(|t| t.root_id == tid)
-        {
+        } else {
             let hm = message_to_history_message(session, &dm);
-            topic.last_sender = hm.sender_name.clone();
-            topic.last_preview = hm.preview_snippet();
-            topic.last_date_unix = hm.date_unix;
-            changed = true;
+            changed |= last_message_of_topic(state, peer_id, tid, &hm);
         }
 
         for ((_, root_msg_id), meta) in &mut state.discussion_threads {
@@ -3919,6 +4135,7 @@ fn apply_message_to_section_caches(
                 .and_then(|f| f.saved_from_peer)
                 .map_or(peer_id, from_data_peer)
         });
+        changed |= list_pages::saved_message(session, state, sub_peer, &dm);
         if state
             .saved_sublist_messages
             .contains_key(&(peer_id, sub_peer))
@@ -4304,6 +4521,7 @@ fn read_comments_till(state: &mut LiveHistorySectionsState, key: (PeerId, MsgId)
 }
 
 fn apply_read_channel_discussion_inbox(
+    session: &Session,
     state: &mut LiveHistorySectionsState,
     u: &tl_types::UpdateReadChannelDiscussionInbox,
 ) -> bool {
@@ -4340,7 +4558,19 @@ fn apply_read_channel_discussion_inbox(
     if let Some(list) = state.forum_topics.get_mut(&channel_peer)
         && let Some(topic) = list.iter_mut().find(|t| t.root_id == top_msg_id)
     {
-        topic.unread_count = left.and_then(|left| u32::try_from(left).ok()).unwrap_or(0);
+        let known = session.forum_topic(to_data_peer(channel_peer), to_data_msg(top_msg_id));
+        let till = to_data_msg(read_max);
+        let all = known.is_some_and(|t| till >= t.last_known_server_msg_id);
+        match left.and_then(|left| u32::try_from(left).ok()) {
+            _ if all => topic.unread_count = 0,
+            Some(left) => topic.unread_count = left,
+            // How many are left nobody knows here: the server says it
+            // (`RepliesList::reloadUnreadCountIfNeeded`).
+            None if topic.unread_count > 0 => {
+                state.lists.ask(channel_peer, top_msg_id);
+            }
+            None => {}
+        }
         changed = true;
     }
 
@@ -4556,6 +4786,11 @@ fn forum_topic_from_data(
         .and_then(|top_id| session.message(DataFullMsgId::new(data_peer, top_id)))
         .map(|msg| {
             let hm = message_to_history_message(session, msg);
+            // A service message names who did it in its text, and says nothing else.
+            if hm.is_service() {
+                let text = crate::preview_text::message_preview_text(session, msg);
+                return (String::new(), text, hm.date_unix);
+            }
             (hm.sender_name.clone(), hm.preview_snippet(), hm.date_unix)
         })
         .unwrap_or_else(|| {
@@ -4581,7 +4816,10 @@ fn forum_topic_from_data(
         peer_id,
         title: topic.title.clone(),
         icon_color: topic.icon_color as u32,
-        custom_emoji: topic.icon_emoji_id.map(|id| id.0.to_string()),
+        custom_emoji: topic
+            .icon_emoji_id
+            .filter(|id| id.0 != 0)
+            .map(|id| id.0.to_string()),
         is_general: root_id == FORUM_GENERAL_TOPIC_ID,
         is_pinned: topic.pinned,
         is_closed: topic.closed,
@@ -4623,13 +4861,25 @@ fn rebuild_forum_topics_from_session(
 
 fn rebuild_saved_sublists_from_session(session: &Session) -> (Vec<SavedSublist>, Vec<PeerId>) {
     let saved = session.saved_messages();
-    let self_data_peer = session.self_peer_id();
-    let self_pid = from_data_peer(self_data_peer);
     let mut sublists = Vec::with_capacity(saved.sublists.len());
     for sub in saved.sublists.values() {
+        sublists.push(saved_sublist_from_data(session, sub));
+    }
+    let pinned: Vec<PeerId> = saved
+        .pinned_order
+        .iter()
+        .copied()
+        .map(from_data_peer)
+        .collect();
+    (sublists, pinned)
+}
+
+fn saved_sublist_from_data(session: &Session, sub: &tg_data::SavedSublistData) -> SavedSublist {
+    let self_data_peer = session.self_peer_id();
+    {
         let sub_data_peer = sub.peer_id;
         let sub_peer = from_data_peer(sub_data_peer);
-        let is_my_notes = sub_peer == self_pid;
+        let is_my_notes = sub_peer == from_data_peer(self_data_peer);
         let title = if is_my_notes {
             "My Notes".to_owned()
         } else {
@@ -4647,25 +4897,18 @@ fn rebuild_saved_sublists_from_session(session: &Session) -> (Vec<SavedSublist>,
                 (hm.preview_snippet(), hm.date_unix)
             })
             .unwrap_or_else(|| (String::new(), sub.last_message_date));
-        sublists.push(SavedSublist {
+        SavedSublist {
             sublist_peer_id: sub_peer,
             initials: initials_from_name(&title),
             title,
             avatar_rgb: avatar_rgb_for_color_index(color_idx),
             is_my_notes,
             is_pinned: sub.pinned,
-            message_count: u32::from(sub.top_message_id.is_some_and(|id| id.0 > 0)),
+            message_count: 0,
             last_preview,
             last_date_unix,
-        });
+        }
     }
-    let pinned: Vec<PeerId> = saved
-        .pinned_order
-        .iter()
-        .copied()
-        .map(from_data_peer)
-        .collect();
-    (sublists, pinned)
 }
 
 fn sort_scheduled_messages(msgs: &mut [HistoryMessage]) {
@@ -4690,19 +4933,39 @@ fn upsert_scheduled_message(
     sort_scheduled_messages(list);
 }
 
+/// Shows `msg` as the last one of its topic, unless an older one was edited. Returns whether the
+/// list changed.
+fn last_message_of_topic(
+    state: &mut LiveHistorySectionsState,
+    peer_id: PeerId,
+    topic_root_id: MsgId,
+    msg: &HistoryMessage,
+) -> bool {
+    let Some(list) = state.forum_topics.get_mut(&peer_id) else {
+        return false;
+    };
+    let topic = list.iter_mut().find(|t| t.root_id == topic_root_id);
+    let Some(topic) = topic.filter(|t| msg.date_unix >= t.last_date_unix) else {
+        return false;
+    };
+    // A service message names who did it in its text; the session says it when it has it.
+    if !msg.is_service() {
+        topic.last_sender = msg.sender_name.clone();
+        topic.last_preview = msg.preview_snippet();
+    }
+    topic.last_date_unix = msg.date_unix;
+    let order = state.forum_pinned_order.get(&peer_id);
+    sort_forum_topics(list, order.map(Vec::as_slice));
+    true
+}
+
 fn upsert_topic_message(
     state: &mut LiveHistorySectionsState,
     peer_id: PeerId,
     topic_root_id: MsgId,
     msg: HistoryMessage,
 ) {
-    if let Some(list) = state.forum_topics.get_mut(&peer_id)
-        && let Some(topic) = list.iter_mut().find(|t| t.root_id == topic_root_id)
-    {
-        topic.last_sender = msg.sender_name.clone();
-        topic.last_preview = msg.preview_snippet();
-        topic.last_date_unix = msg.date_unix;
-    }
+    last_message_of_topic(state, peer_id, topic_root_id, &msg);
     let list = state
         .topic_messages
         .entry((peer_id, topic_root_id))
@@ -4808,7 +5071,7 @@ fn tl_message_text_preview(session: &Session, msg: &tl_enums::Message) -> Option
             }
         }
         tl_enums::Message::Service(_) => message_from_tl(msg, session.self_user_id())
-            .map(|dm| message_to_history_message(session, &dm).preview_snippet()),
+            .map(|dm| crate::preview_text::message_preview_text(session, &dm)),
         tl_enums::Message::Empty(_) => None,
     }
 }

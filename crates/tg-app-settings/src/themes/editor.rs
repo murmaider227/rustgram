@@ -876,13 +876,15 @@ impl ThemeEditorState {
         let title = self.cloud_save.title.trim().to_owned();
         if title.is_empty() {
             let err = "Theme title cannot be empty.".to_owned();
-            self.cloud_save.status_message = Some(err.clone());
+            self.cloud_save.status_message =
+                Some(tg_app_core::user_error::box_error("editor", &err));
             return Err(err);
         }
         let slug = self.cloud_save.slug.trim().to_owned();
         if !is_good_slug(&slug) {
             let err = "Link slug must be 5-64 ASCII letters, digits, or underscores.".to_owned();
-            self.cloud_save.status_message = Some(err.clone());
+            self.cloud_save.status_message =
+                Some(tg_app_core::user_error::box_error("editor", &err));
             return Err(err);
         }
         self.cloud.title = title.clone();
@@ -953,7 +955,8 @@ impl ThemeEditorState {
                 Ok(saved)
             }
             Err(err) => {
-                self.cloud_save.status_message = Some(err.clone());
+                self.cloud_save.status_message =
+                    Some(tg_app_core::user_error::box_error("editor", &err));
                 Err(err)
             }
         }
@@ -1329,7 +1332,7 @@ impl ThemeEditorState {
                                                 Some("Local theme package ready".to_owned());
                                         }
                                         Err(err) => {
-                                            out.toast = Some(err);
+                                            out.toast = Some(tg_app_core::user_error::toast_error("editor", &err));
                                         }
                                     }
                                 }

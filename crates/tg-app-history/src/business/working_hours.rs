@@ -196,7 +196,9 @@ impl WorkingHoursView {
                     }
                     match self.save_to_backend(backend) {
                         Ok(msg) => toast = Some(msg),
-                        Err(e) => toast = Some(e),
+                        Err(e) => {
+                            toast = Some(tg_app_core::user_error::toast_error("working hours", &e))
+                        }
                     }
                 }
             });
@@ -462,7 +464,12 @@ impl WorkingHoursView {
                                 self.choosing_timezone = false;
                                 match self.save_to_backend(backend) {
                                     Ok(msg) => toast = Some(msg),
-                                    Err(e) => toast = Some(e),
+                                    Err(e) => {
+                                        toast = Some(tg_app_core::user_error::toast_error(
+                                            "working hours",
+                                            &e,
+                                        ))
+                                    }
                                 }
                             }
                         });
@@ -483,7 +490,9 @@ impl WorkingHoursView {
                     }
                     match self.save_to_backend(backend) {
                         Ok(msg) => toast = Some(msg),
-                        Err(e) => toast = Some(e),
+                        Err(e) => {
+                            toast = Some(tg_app_core::user_error::toast_error("working hours", &e))
+                        }
                     }
                 }
             });
@@ -692,7 +701,7 @@ impl WorkingHoursView {
             self.apply_day_editor();
             match self.save_to_backend(backend) {
                 Ok(msg) => toast = Some(msg),
-                Err(e) => toast = Some(e),
+                Err(e) => toast = Some(tg_app_core::user_error::toast_error("working hours", &e)),
             }
         } else if cancel_clicked {
             self.editing_day = None;

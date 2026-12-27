@@ -354,7 +354,7 @@ impl LocalPasscodeState {
         if !still_enabled {
             self.stored_hash = None;
         }
-        self.error = Some(err);
+        self.error = Some(tg_app_core::user_error::box_error("local passcode", &err));
     }
 
     /// Verifies a candidate passcode with tdesktop exponential backoff (`GlobalConfig::passcode_can_try`).
@@ -524,17 +524,17 @@ impl LocalPasscodeState {
             }
             Ok(WindowsHelloResult::RetriesExhausted) => {
                 let err = strings::PASSCODE_TOO_MANY_ATTEMPTS.to_owned();
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("local passcode", &err));
                 Err(err)
             }
             Ok(WindowsHelloResult::Canceled) => {
                 let err = "Windows Hello verification was cancelled.".to_owned();
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("local passcode", &err));
                 Err(err)
             }
             Ok(other) => {
                 let err = format!("Windows Hello unavailable ({other:?}).");
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("local passcode", &err));
                 Err(err)
             }
             Err(err) => {
@@ -670,7 +670,12 @@ pub fn render_local_passcode_section(
                                     });
                                     out.toast = Some(strings::PASSCODE_ENABLED_TOAST.to_owned());
                                 }
-                                Err(e) => state.error = Some(e),
+                                Err(e) => {
+                                    state.error = Some(tg_app_core::user_error::box_error(
+                                        "local passcode",
+                                        &e,
+                                    ))
+                                }
                             }
                         }
                         ui.add_space(8.0);
@@ -773,7 +778,10 @@ pub fn render_local_passcode_section(
                             state.error = None;
                             state.step = LocalPasscodeStep::Overview;
                         }
-                        Err(e) => state.error = Some(e),
+                        Err(e) => {
+                            state.error =
+                                Some(tg_app_core::user_error::box_error("local passcode", &e))
+                        }
                     }
                 }
                 if core.system_unlock_enabled {
@@ -791,7 +799,8 @@ pub fn render_local_passcode_section(
                         && let Err(e) =
                             state.start_windows_hello_unlock(core, Some(ui.ctx().clone()))
                     {
-                        state.error = Some(e);
+                        state.error =
+                            Some(tg_app_core::user_error::box_error("local passcode", &e));
                     }
                 }
             });
@@ -913,7 +922,10 @@ pub fn render_local_passcode_section(
                             });
                             out.toast = Some(strings::PASSCODE_CHANGED_TOAST.to_owned());
                         }
-                        Err(e) => state.error = Some(e),
+                        Err(e) => {
+                            state.error =
+                                Some(tg_app_core::user_error::box_error("local passcode", &e))
+                        }
                     }
                 }
                 ui.add_space(8.0);

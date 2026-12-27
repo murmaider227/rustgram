@@ -221,37 +221,5 @@ pub fn char_range_rects(
     from_char: usize,
     to_char: usize,
 ) -> Vec<Rect> {
-    if to_char <= from_char {
-        return Vec::new();
-    }
-    let mut rects = Vec::new();
-    let mut global_char = 0usize;
-
-    for placed in &galley.rows {
-        let row_chars = placed.row.glyphs.len();
-        let row_start = global_char;
-        let row_end = row_start + row_chars;
-        let row_top = origin.y + placed.pos.y;
-        let row_bottom = row_top + placed.row.size.y;
-
-        let ov_start = from_char.max(row_start);
-        let ov_end = to_char.min(row_end);
-        if ov_end > ov_start {
-            let first_g = &placed.row.glyphs[ov_start - row_start];
-            let last_g = &placed.row.glyphs[ov_end - row_start - 1];
-            let min_x = origin.x + placed.pos.x + first_g.pos.x;
-            let max_x = origin.x + placed.pos.x + last_g.pos.x + last_g.advance_width;
-            if max_x > min_x {
-                rects.push(Rect::from_min_max(
-                    Pos2::new(min_x, row_top),
-                    Pos2::new(max_x, row_bottom),
-                ));
-            }
-        }
-        global_char = row_end;
-        if placed.ends_with_newline {
-            global_char += 1;
-        }
-    }
-    rects
+    tg_ui::bidi::char_range_rects(galley, origin, from_char, to_char)
 }

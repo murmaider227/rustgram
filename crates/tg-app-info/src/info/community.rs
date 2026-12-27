@@ -11,13 +11,10 @@ use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::checkbox::Toggle;
 use tg_ui::widgets::labels::{FlatLabel, divider_bar};
 
-use crate::boxes::community::{
-    CommunityDetails, CommunityPeerLinkAction, CommunityPeerRequestsSlice,
-};
+use crate::boxes::community::{CommunityDetails, CommunityPeerRequestsSlice};
 use crate::dialogs::community::{
     CommunityChatsKind, CommunityChatsListAction, CommunityChatsListWidget,
 };
-use crate::info::backend::InfoBackend;
 use tg_app_core::stand_in::types::PeerId;
 
 /// Events emitted by [`CommunityInfoSection`].
@@ -31,10 +28,10 @@ pub enum CommunityInfoAction {
     OpenManage(PeerId),
     /// Open Add Chat to Community modal.
     OpenAddChat(PeerId),
-    /// Toggled "Show as one chat" collapsed grouping.
-    CollapsedToggled(bool),
-    /// Removed a linked peer from the community.
-    PeerRemoved(PeerId),
+    /// "Show as one chat" was clicked: the new state, for the server.
+    SetCollapsed(bool),
+    /// A chat is to be removed from the community.
+    RemovePeer(PeerId),
     /// Display a toast notification.
     Toast(String),
 }
@@ -49,7 +46,6 @@ impl CommunityInfoSection {
     pub fn show(
         ui: &mut Ui,
         details: &CommunityDetails,
-        backend: &mut dyn InfoBackend,
         colors: &dyn Colors,
     ) -> Option<CommunityInfoAction> {
         let mut action = None;
@@ -104,10 +100,7 @@ impl CommunityInfoSection {
                     .show(ui)
                     .changed()
                 {
-                    match backend.toggle_community_collapsed_in_dialogs(details.id, collapsed) {
-                        Ok(()) => action = Some(CommunityInfoAction::CollapsedToggled(collapsed)),
-                        Err(err) => action = Some(CommunityInfoAction::Toast(err)),
-                    }
+                    action = Some(CommunityInfoAction::SetCollapsed(collapsed));
                 }
                 ui.label(
                     egui::RichText::new(
@@ -158,7 +151,7 @@ impl CommunityInfoSection {
                 details.can_manage_linked_peers,
                 colors,
             ) {
-                action = handle_chats_list_action(details.id, ev, backend);
+                action = handle_chats_list_action(ev);
             }
         }
 
@@ -182,7 +175,7 @@ impl CommunityInfoSection {
                 details.can_manage_linked_peers,
                 colors,
             ) {
-                action = handle_chats_list_action(details.id, ev, backend);
+                action = handle_chats_list_action(ev);
             }
         }
 
@@ -206,7 +199,7 @@ impl CommunityInfoSection {
                 details.can_manage_linked_peers,
                 colors,
             ) {
-                action = handle_chats_list_action(details.id, ev, backend);
+                action = handle_chats_list_action(ev);
             }
         }
 
@@ -231,26 +224,13 @@ impl CommunityInfoSection {
     }
 }
 
-fn handle_chats_list_action(
-    community_id: PeerId,
-    ev: CommunityChatsListAction,
-    backend: &mut dyn InfoBackend,
-) -> Option<CommunityInfoAction> {
+fn handle_chats_list_action(ev: CommunityChatsListAction) -> Option<CommunityInfoAction> {
     match ev {
         CommunityChatsListAction::OpenPeer(pid) => Some(CommunityInfoAction::OpenPeer(pid)),
         CommunityChatsListAction::HiddenInaccessible => Some(CommunityInfoAction::Toast(
             "This chat is hidden and not accessible.".to_owned(),
         )),
-        CommunityChatsListAction::RemovePeer(pid) => {
-            match backend.toggle_community_peer_link(
-                community_id,
-                pid,
-                CommunityPeerLinkAction::Deleted,
-            ) {
-                Ok(()) => Some(CommunityInfoAction::PeerRemoved(pid)),
-                Err(err) => Some(CommunityInfoAction::Toast(err)),
-            }
-        }
+        CommunityChatsListAction::RemovePeer(pid) => Some(CommunityInfoAction::RemovePeer(pid)),
     }
 }
 

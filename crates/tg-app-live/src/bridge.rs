@@ -874,9 +874,11 @@ impl LiveRuntimeBridge {
                                     &session_events,
                                     Some(peer),
                                 );
+                                crate::history_sections::lists_skipped(&session_events, Some(peer));
                             }
                             SessionEvent::DifferenceTooLong { .. } => {
                                 crate::history_sections::messages_skipped(&session_events, None);
+                                crate::history_sections::lists_skipped(&session_events, None);
                             }
                             SessionEvent::StoryUpdate(_) => {
                                 if let SessionEvent::StoryUpdate(update) = ev {
@@ -928,7 +930,14 @@ async fn tell_places(
     state: &Arc<LiveBridgeState>,
     event: &ChangeEvent,
 ) {
-    use crate::history_sections::{message_added, message_deleted};
+    use crate::history_sections::{message_added, message_deleted, topic_changed};
+    if let &ChangeEvent::TopicUpdated {
+        peer_id, root_id, ..
+    } = event
+    {
+        topic_changed(session, peer_id, root_id).await;
+        return;
+    }
     let &ChangeEvent::MessageUpdated { id, flags } = event else {
         return;
     };
@@ -937,10 +946,18 @@ async fn tell_places(
         // It cannot come back between the look and the deletion.
         let held = session.read().await;
         if held.message(id).is_none() {
-            message_deleted(session, from_data_peer(id.peer), from_data_msg(id.msg));
+            let (peer, msg) = (from_data_peer(id.peer), from_data_msg(id.msg));
+            message_deleted(session, &held, peer, msg);
+            crate::search_and_info::media_changed(state, &held, id, false);
         }
-    } else if flags.contains(MessageUpdateFlags::NEW_ADDED) && !message_added(session, id).await {
-        look_for_unheard(session, state, id);
+    } else if flags.contains(MessageUpdateFlags::NEW_ADDED) {
+        if id.msg.is_server() {
+            let held = session.read().await;
+            crate::search_and_info::media_changed(state, &held, id, true);
+        }
+        if !message_added(session, id).await {
+            look_for_unheard(session, state, id);
+        }
     }
 }
 

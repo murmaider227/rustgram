@@ -60,6 +60,35 @@ pub fn wait_actions(live: &tg_app::live::LiveSession) {
     assert!(live.wait_chat_actions(Duration::from_secs(10)));
 }
 
+/// Runs `work` where the app runs requests that wait: on a thread of the runtime.
+pub fn in_background<T: Send + 'static>(
+    live: &tg_app::live::LiveSession,
+    work: impl FnOnce(&mut tg_app::live::LiveSession) -> T + Send + 'static,
+) -> T {
+    let (tell, told) = std::sync::mpsc::channel();
+    let mut session = live.clone();
+    let handle = live.runtime().tokio_handle();
+    handle.spawn_blocking(move || tell.send(work(&mut session)));
+    told.recv_timeout(Duration::from_secs(10)).expect("done")
+}
+
+/// Waits until the server has answered everything boxes and clicks asked it for.
+pub fn wait_boxes(live: &tg_app::live::LiveSession) {
+    assert!(live.wait_box_work(Duration::from_secs(10)));
+}
+
+/// Draws the window until `shows` is true: by the clock, as the answer comes from another thread.
+pub fn wait_screen<S>(
+    harness: &mut egui_kittest::Harness<'_, S>,
+    what: &str,
+    mut shows: impl FnMut(&mut egui_kittest::Harness<'_, S>) -> bool,
+) {
+    wait_for(what, || {
+        harness.step();
+        shows(harness).then_some(())
+    });
+}
+
 /// Polls `next` until it has something.
 pub fn wait_for<T>(what: &str, mut next: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(10);

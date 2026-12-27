@@ -301,6 +301,7 @@ fn make_live_session() -> (tokio::runtime::Runtime, FakeRpcClient, LiveSession) 
 
 #[test]
 fn wp66_delete_contacts_clears_local_contact_status_and_encodes_tl() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
     let u201 = from_data_peer(DataPeerId::from_user(DataUserId(201)));
     let u202 = from_data_peer(DataPeerId::from_user(DataUserId(202)));
@@ -344,6 +345,7 @@ fn wp66_delete_contacts_clears_local_contact_status_and_encodes_tl() {
 
 #[test]
 fn wp66_accept_contact_report_spam_and_hide_bar_clear_peer_bar_settings() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
     let u203 = from_data_peer(DataPeerId::from_user(DataUserId(203)));
     let ch301 = from_data_peer(DataPeerId::from_channel(ChannelId(301)));
@@ -430,6 +432,7 @@ fn wp66_accept_contact_report_spam_and_hide_bar_clear_peer_bar_settings() {
 
 #[test]
 fn wp66_contact_tokens_and_no_paid_messages_tokens_round_trip() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
     let u201 = from_data_peer(DataPeerId::from_user(DataUserId(201)));
 
@@ -542,6 +545,7 @@ fn wp66_contact_tokens_and_no_paid_messages_tokens_round_trip() {
 
 #[test]
 fn wp66_update_contact_note_set_and_clear() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
     let u201 = from_data_peer(DataPeerId::from_user(DataUserId(201)));
 
@@ -693,6 +697,7 @@ fn wp66_get_birthdays_filters_self_and_blocked_and_caches_per_day() {
 
 #[test]
 fn wp66_block_from_replies_and_set_blocked_encode_exact_flags() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
     let u201_data = DataPeerId::from_user(DataUserId(201));
     let u202_data = DataPeerId::from_user(DataUserId(202));
@@ -1078,6 +1083,7 @@ fn wp66_photos_delete_and_upload_contact_profile_photo_modes() {
 
 #[test]
 fn wp66_synthetic_import_contacts_and_error_handling() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = make_live_session();
     let u201 = from_data_peer(DataPeerId::from_user(DataUserId(201)));
 

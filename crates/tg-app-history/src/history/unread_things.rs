@@ -115,6 +115,8 @@ pub struct HistoryUnreadThingsWidget {
     poll_votes: KindQueueState,
     /// Currently open right-click "Mark all read" context menu `(kind, anchor_rect)`.
     context_menu: Option<(UnreadThingsKind, Rect)>,
+    /// A button was clicked before the server told where to jump: the jump comes with the answer.
+    jump_later: Option<UnreadThingsKind>,
     /// Last painted button rects for deterministic `egui_kittest` hit-testing.
     last_rects: [(UnreadThingsKind, Option<Rect>); 3],
 }
@@ -135,6 +137,7 @@ impl HistoryUnreadThingsWidget {
             reactions: KindQueueState::default(),
             poll_votes: KindQueueState::default(),
             context_menu: None,
+            jump_later: None,
             last_rects: [
                 (UnreadThingsKind::PollVotes, None),
                 (UnreadThingsKind::Reactions, None),
@@ -151,6 +154,7 @@ impl HistoryUnreadThingsWidget {
             self.reactions.clear();
             self.poll_votes.clear();
             self.context_menu = None;
+            self.jump_later = None;
         }
     }
 
@@ -224,6 +228,8 @@ impl HistoryUnreadThingsWidget {
             }
         }
         let target = self.queue_mut(kind).loaded_ids.pop_front();
+        self.jump_later =
+            (target.is_none() && backend.unread_things_page_loading(scope, kind)).then_some(kind);
         // Top-up opportunistically if few items remain and server indicated more.
         let need_preload = {
             let q = self.queue_mut(kind);
@@ -285,6 +291,12 @@ impl HistoryUnreadThingsWidget {
         let now_secs = ui.ctx().input(|i| i.time);
 
         let mut event = None;
+        if let Some(kind) = self.jump_later
+            && !backend.unread_things_page_loading(scope, kind)
+            && let Some(msg_id) = self.next_unread_target(scope, kind, backend)
+        {
+            event = Some(UnreadThingsEvent::JumpTo { kind, msg_id });
+        }
         let skip = (st::history_unread_things_skip.0 as f32).max(4.0);
         let step_y = UNREAD_FAB_DIAMETER + skip + 8.0; // 54px pitch for badge clearance
         let base_x = list_rect.right() - UNREAD_FAB_RIGHT_MARGIN - UNREAD_FAB_DIAMETER * 0.5;

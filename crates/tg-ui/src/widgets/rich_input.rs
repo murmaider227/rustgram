@@ -1164,6 +1164,70 @@ pub fn build_rich_edit_layout_job(
     job
 }
 
+/// Ctrl+Left goes one word to the left also in a right-to-left paragraph, where that is the next word
+/// (`QTextCursor::movePosition` turns `WordLeft` into `NextWord` there). egui only knows words in reading order.
+fn swap_word_keys_in_rtl_paragraph(ui: &Ui, id: Id, text: &str, cursor_char: usize) {
+    if !crate::bidi::needs_own_selection(text) || !ui.memory(|memory| memory.has_focus(id)) {
+        return;
+    }
+    let cursor = char_to_byte_offset(text, cursor_char);
+    let start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[cursor..]
+        .find('\n')
+        .map_or(text.len(), |at| cursor + at);
+    if !crate::bidi::is_rtl(&text[start..end]) {
+        return;
+    }
+    ui.input_mut(|input| {
+        for event in &mut input.events {
+            if let egui::Event::Key { key, modifiers, .. } = event
+                && (modifiers.ctrl || modifiers.alt || modifiers.command)
+            {
+                *key = match *key {
+                    egui::Key::ArrowLeft => egui::Key::ArrowRight,
+                    egui::Key::ArrowRight => egui::Key::ArrowLeft,
+                    other => other,
+                };
+            }
+        }
+    });
+}
+
+/// Delete takes the whole letter the cursor stands in front of, with its marks, or the whole emoji
+/// (`QTextCursor::deleteChar`). egui takes one char, and what is left of the letter joins the one before it.
+fn select_letter_for_delete(ui: &Ui, id: Id, text: &str) {
+    let deletes = ui.input(|input| {
+        // Only as the first thing of the frame: after other keys the cursor is somewhere else.
+        input.events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => Some(*key == egui::Key::Delete && modifiers.is_none()),
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => Some(false),
+            _ => None,
+        })
+    });
+    if deletes != Some(true) || !ui.memory(|memory| memory.has_focus(id)) {
+        return;
+    }
+    let Some(mut field) = TextEdit::load_state(ui.ctx(), id) else {
+        return;
+    };
+    let Some(cursor) = field.cursor.char_range().and_then(|range| range.single()) else {
+        return;
+    };
+    let from = char_to_byte_offset(text, cursor.index.into());
+    let letter = unicode_segmentation::UnicodeSegmentation::graphemes(&text[from..], true).next();
+    let chars = letter.map_or(0, |letter| letter.chars().count());
+    if 1 < chars {
+        let range = CCursorRange::two(cursor, cursor + chars);
+        field.cursor.set_char_range(Some(range));
+        field.store(ui.ctx(), id);
+    }
+}
+
 /// Renders a live entity-styled multi-line `egui::TextEdit` backed by [`RichEditState`].
 ///
 /// Updates [`RichEditState::entities`] via [`RichEditState::apply_text_diff`] whenever the text
@@ -1191,8 +1255,19 @@ pub fn show_rich_text_edit(
             wrap_width,
             &pal,
         );
-        ui.painter().layout_job(job)
+        crate::bidi::align_rtl_rows(ui.painter().layout_job(job), wrap_width)
     };
+
+    swap_word_keys_in_rtl_paragraph(ui, id, &state.text, state.cursor_char);
+    select_letter_for_delete(ui, id, &state.text);
+
+    // egui marks a selection with one rectangle per line, from the place of its first char to the place of its last
+    // one. In text with right-to-left parts that is the wrong piece of the line, so there it is painted here.
+    let selection_fill = ui.visuals().selection.bg_fill;
+    let own_selection = crate::bidi::needs_own_selection(&state.text).then(|| {
+        ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
+        ui.painter().add(egui::Shape::Noop)
+    });
 
     let edit = TextEdit::multiline(&mut state.text)
         .id(id)
@@ -1203,6 +1278,30 @@ pub fn show_rich_text_edit(
         .layouter(&mut layouter);
 
     let mut output = edit.show(ui);
+
+    if let Some(under_text) = own_selection {
+        ui.visuals_mut().selection.bg_fill = selection_fill;
+        if let Some(range) = output.cursor_range.filter(|range| !range.is_empty())
+            && output.response.has_focus()
+        {
+            let chars = range.as_sorted_char_range();
+            let rects = crate::bidi::char_range_rects(
+                &output.galley,
+                output.galley_pos,
+                chars.start.into(),
+                chars.end.into(),
+            );
+            ui.painter_at(output.text_clip_rect).set(
+                under_text,
+                egui::Shape::Vec(
+                    rects
+                        .into_iter()
+                        .map(|rect| egui::Shape::rect_filled(rect, 0.0, selection_fill))
+                        .collect(),
+                ),
+            );
+        }
+    }
 
     if request_focus {
         output.response.request_focus();

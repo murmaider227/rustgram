@@ -101,7 +101,7 @@ impl ManageDictionariesState {
                 }
             }
             Err(err) => {
-                self.last_error = Some(err.clone());
+                self.last_error = Some(tg_app_core::user_error::box_error("dictionaries", &err));
                 self.entries = combined;
                 self.recompute_states();
                 return Err(err);
@@ -350,7 +350,7 @@ pub fn render_manage_dictionaries_panel(
 
         if let Some((lang_id, enable)) = toggle_action {
             if let Err(err) = state.set_enabled(lang_id, enable, source) {
-                toast = Some(err);
+                toast = Some(tg_app_core::user_error::toast_error("dictionaries", &err));
             } else {
                 state.save_to_core_settings(core);
             }
@@ -361,7 +361,9 @@ pub fn render_manage_dictionaries_panel(
                     state.save_to_core_settings(core);
                     toast = Some("Dictionary removed.".to_owned());
                 }
-                Err(err) => toast = Some(err),
+                Err(err) => {
+                    toast = Some(tg_app_core::user_error::toast_error("dictionaries", &err))
+                }
             }
         }
 
@@ -385,7 +387,7 @@ pub fn render_manage_dictionaries_panel(
                 .clicked()
             {
                 if let Err(err) = state.refresh(system_langs, &core.dictionaries_enabled, source) {
-                    toast = Some(err);
+                    toast = Some(tg_app_core::user_error::toast_error("dictionaries", &err));
                 } else {
                     toast = Some("Dictionary list refreshed.".to_owned());
                 }

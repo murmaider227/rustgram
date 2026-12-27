@@ -21,9 +21,12 @@ use tg_ui::widgets::checkbox::{Radio, Toggle};
 use tg_ui::widgets::input_field::InputField;
 use tg_ui::widgets::labels::{FlatLabel, divider_bar};
 
+use crate::boxes::waits::Asked;
+use crate::boxes::{BoxEvent, waits};
 use crate::info::backend::{
     AdminWithInvitesEntry, InfoBackend, InviteImporterInfo, InviteLinkInfo, InviteLinkRequest,
 };
+use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
 
 /// Maximum invite link label length (`kMaxLabelLength = 32` in `ui/boxes/edit_invite_link.cpp`).
@@ -346,8 +349,6 @@ pub enum InviteLinksBoxAction {
     Toast(String),
     /// Refresh modal buttons because view switched between List / Editor / Stats.
     RefreshModal,
-    /// Invite links changed on the backend.
-    LinksChanged,
 }
 
 /// Modal box state for managing invite links (`EditInviteLinksBox`).
@@ -371,6 +372,10 @@ pub struct EditInviteLinksBoxState {
     pub error: Option<String>,
     /// Reference Unix timestamp used for expiry/progress calculations.
     pub now_unix: i32,
+    /// The lists of the first view, on their way.
+    loading: Loading<Self>,
+    /// What was clicked and has to ask the server.
+    pub asked: Asked<Self>,
 }
 
 impl EditInviteLinksBoxState {
@@ -390,7 +395,54 @@ impl EditInviteLinksBoxState {
             view: InviteLinksView::List,
             error: None,
             now_unix,
+            loading: Loading::new(),
+            asked: Asked::default(),
         }
+    }
+
+    /// Loads the lists without waiting for the server.
+    fn load(&mut self, backend: &dyn InfoBackend) {
+        if self.loaded {
+            return;
+        }
+        if !self.loading.is_waiting() {
+            let mut copy = self.clone();
+            self.loading.start(backend, move |backend| {
+                copy.reload(backend);
+                copy
+            });
+        }
+        // The group can have become a supergroup meanwhile: its links are other ones.
+        if let Some(new) = self.loading.take(backend)
+            && new.peer_id == self.peer_id
+        {
+            self.active_links = new.active_links;
+            self.revoked_links = new.revoked_links;
+            self.admins_with_invites = new.admins_with_invites;
+            self.error = new.error;
+            self.loaded = true;
+        }
+    }
+
+    /// Asks the server to change the links with `change`.
+    fn ask_change(
+        &mut self,
+        change: impl FnOnce(&mut Self, &mut dyn InfoBackend) -> Result<(), String> + Send + 'static,
+    ) {
+        self.asked.ask(move |state, backend| {
+            if change(state, backend).is_err() {
+                return Vec::new();
+            }
+            vec![BoxEvent::PeerUpdated(state.peer_id)]
+        });
+    }
+
+    /// Asks the server who joined with `link`.
+    fn ask_stats(&mut self, link: InviteLinkInfo) {
+        self.asked.ask(move |state, backend| {
+            state.open_stats(link, backend);
+            Vec::new()
+        });
     }
 
     /// Loads active links, revoked links, and other admins with invites from `backend`.
@@ -401,7 +453,7 @@ impl EditInviteLinksBoxState {
                 self.error = None;
             }
             Err(err) => {
-                self.error = Some(err);
+                self.error = Some(tg_app_core::user_error::box_error("invite links", &err));
             }
         }
         if let Ok(revoked) = backend.exported_chat_invites(self.peer_id, true) {
@@ -411,6 +463,13 @@ impl EditInviteLinksBoxState {
             self.admins_with_invites = admins.into_iter().filter(|a| !a.is_self).collect();
         }
         self.loaded = true;
+    }
+
+    /// Reads the lists again after a change that is in them already: when they do not load, it was
+    /// done all the same.
+    fn reload_changed(&mut self, backend: &dyn InfoBackend) {
+        self.reload(backend);
+        self.error = None;
     }
 
     /// Opens the "Create a New Link" sub-form.
@@ -428,15 +487,18 @@ impl EditInviteLinksBoxState {
 
     /// Opens the stats & importers view for `link`, fetching joined + requested importers.
     pub fn open_stats(&mut self, link: InviteLinkInfo, backend: &dyn InfoBackend) {
-        let joined = backend
-            .chat_invite_importers(self.peer_id, Some(&link.link), false, "")
-            .map(|r| r.importers)
-            .unwrap_or_default();
-        let requested = backend
-            .chat_invite_importers(self.peer_id, Some(&link.link), true, "")
-            .map(|r| r.importers)
-            .unwrap_or_default();
         self.error = None;
+        let mut importers = |requested| {
+            backend
+                .chat_invite_importers(self.peer_id, Some(&link.link), requested, "")
+                .map(|r| r.importers)
+                .unwrap_or_else(|err| {
+                    self.error = Some(tg_app_core::user_error::box_error("invite link", &err));
+                    Vec::new()
+                })
+        };
+        let joined = importers(false);
+        let requested = importers(true);
         self.view = InviteLinksView::Stats {
             link,
             joined,
@@ -455,24 +517,32 @@ impl EditInviteLinksBoxState {
         let req = match form.to_request(self.now_unix) {
             Ok(r) => r,
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("invite links", &err));
                 return Err(err);
             }
         };
         let editing_url = form.editing_link.clone();
+        let form_url = editing_url.clone();
         let res = match editing_url {
             Some(url) => backend.edit_exported_chat_invite(self.peer_id, &url, req),
             None => backend.export_chat_invite(self.peer_id, req),
         };
         match res {
             Ok(updated) => {
-                self.error = None;
                 self.view = InviteLinksView::List;
-                self.reload(backend);
+                let edited = form_url.and_then(|url| {
+                    let mut links = self.active_links.iter_mut();
+                    links.find(|link| link.link == url)
+                });
+                match edited {
+                    Some(link) => *link = updated.clone(),
+                    None => self.active_links.push(updated.clone()),
+                }
+                self.reload_changed(backend);
                 Ok(updated)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("invite links", &err));
                 Err(err)
             }
         }
@@ -481,14 +551,16 @@ impl EditInviteLinksBoxState {
     /// Revokes `link` via `backend` and refreshes the list.
     pub fn revoke_link(&mut self, link: &str, backend: &mut dyn InfoBackend) -> Result<(), String> {
         match backend.revoke_exported_chat_invite(self.peer_id, link) {
-            Ok(_) => {
-                self.error = None;
+            Ok((revoked, replacement)) => {
                 self.view = InviteLinksView::List;
-                self.reload(backend);
+                self.active_links.retain(|known| known.link != link);
+                self.active_links.extend(replacement);
+                self.revoked_links.insert(0, revoked);
+                self.reload_changed(backend);
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("invite links", &err));
                 Err(err)
             }
         }
@@ -498,12 +570,12 @@ impl EditInviteLinksBoxState {
     pub fn delete_link(&mut self, link: &str, backend: &mut dyn InfoBackend) -> Result<(), String> {
         match backend.delete_exported_chat_invite(self.peer_id, link) {
             Ok(()) => {
-                self.error = None;
-                self.reload(backend);
+                self.revoked_links.retain(|known| known.link != link);
+                self.reload_changed(backend);
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("invite links", &err));
                 Err(err)
             }
         }
@@ -513,12 +585,12 @@ impl EditInviteLinksBoxState {
     pub fn delete_all_revoked(&mut self, backend: &mut dyn InfoBackend) -> Result<(), String> {
         match backend.delete_revoked_exported_chat_invites(self.peer_id) {
             Ok(()) => {
-                self.error = None;
-                self.reload(backend);
+                self.revoked_links.clear();
+                self.reload_changed(backend);
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("invite links", &err));
                 Err(err)
             }
         }
@@ -574,21 +646,23 @@ impl EditInviteLinksBoxState {
     pub fn show_body(
         &mut self,
         ui: &mut Ui,
-        backend: &mut dyn InfoBackend,
+        backend: &dyn InfoBackend,
         colors: &dyn Colors,
     ) -> Option<InviteLinksBoxAction> {
+        self.load(backend);
         if !self.loaded {
-            self.reload(backend);
+            waits::show_loading(ui, colors);
+            return None;
         }
 
         let action = match self.view.clone() {
-            InviteLinksView::List => self.show_list_body(ui, backend, colors),
+            InviteLinksView::List => self.show_list_body(ui, colors),
             InviteLinksView::Editor(_) => self.show_editor_body(ui, colors),
             InviteLinksView::Stats {
                 link,
                 joined,
                 requested,
-            } => self.show_stats_body(ui, &link, &joined, &requested, backend, colors),
+            } => self.show_stats_body(ui, &link, &joined, &requested, colors),
         };
 
         if let Some(ref err) = self.error {
@@ -603,12 +677,7 @@ impl EditInviteLinksBoxState {
         action
     }
 
-    fn show_list_body(
-        &mut self,
-        ui: &mut Ui,
-        backend: &mut dyn InfoBackend,
-        colors: &dyn Colors,
-    ) -> Option<InviteLinksBoxAction> {
+    fn show_list_body(&mut self, ui: &mut Ui, colors: &dyn Colors) -> Option<InviteLinksBoxAction> {
         let mut action = None;
 
         // 1. Primary permanent invite link card
@@ -666,8 +735,7 @@ impl EditInviteLinksBoxState {
                     colors.color("windowBgOver"),
                     colors.color("windowActiveTextFg"),
                 ) {
-                    self.open_stats(prim.clone(), backend);
-                    action = Some(InviteLinksBoxAction::RefreshModal);
+                    self.ask_stats(prim.clone());
                 }
                 ui.add_space(6.0);
                 if inline_action_pill(
@@ -676,9 +744,9 @@ impl EditInviteLinksBoxState {
                     "Revoke",
                     colors.color("windowBgOver"),
                     colors.color("attentionButtonFg"),
-                ) && self.revoke_link(&prim.link, backend).is_ok()
-                {
-                    action = Some(InviteLinksBoxAction::LinksChanged);
+                ) {
+                    let url = prim.link.clone();
+                    self.ask_change(move |state, backend| state.revoke_link(&url, backend));
                 }
             });
         } else {
@@ -730,7 +798,7 @@ impl EditInviteLinksBoxState {
             );
         } else {
             for link in &extras {
-                if let Some(ev) = self.render_invite_row(ui, link, false, backend, colors) {
+                if let Some(ev) = self.render_invite_row(ui, link, false, colors) {
                     action = Some(ev);
                 }
             }
@@ -757,9 +825,8 @@ impl EditInviteLinksBoxState {
                         "Delete All Revoked",
                         colors.color("windowBgOver"),
                         colors.color("attentionButtonFg"),
-                    ) && self.delete_all_revoked(backend).is_ok()
-                    {
-                        action = Some(InviteLinksBoxAction::LinksChanged);
+                    ) {
+                        self.ask_change(Self::delete_all_revoked);
                     }
                 });
             });
@@ -767,7 +834,7 @@ impl EditInviteLinksBoxState {
 
             let revoked_snapshot = self.revoked_links.clone();
             for link in &revoked_snapshot {
-                if let Some(ev) = self.render_invite_row(ui, link, true, backend, colors) {
+                if let Some(ev) = self.render_invite_row(ui, link, true, colors) {
                     action = Some(ev);
                 }
             }
@@ -804,7 +871,6 @@ impl EditInviteLinksBoxState {
         ui: &mut Ui,
         link: &InviteLinkInfo,
         is_revoked: bool,
-        backend: &mut dyn InfoBackend,
         colors: &dyn Colors,
     ) -> Option<InviteLinksBoxAction> {
         let mut action = None;
@@ -868,14 +934,14 @@ impl EditInviteLinksBoxState {
             colors.color("attentionButtonFg"),
         );
         if btn1_resp.clicked() {
-            let ok = if is_revoked {
-                self.delete_link(&link.link, backend).is_ok()
-            } else {
-                self.revoke_link(&link.link, backend).is_ok()
-            };
-            if ok {
-                action = Some(InviteLinksBoxAction::LinksChanged);
-            }
+            let url = link.link.clone();
+            self.ask_change(move |state, backend| {
+                if is_revoked {
+                    state.delete_link(&url, backend)
+                } else {
+                    state.revoke_link(&url, backend)
+                }
+            });
         }
 
         let mut text_right = btn1_rect.min.x - 6.0;
@@ -937,8 +1003,7 @@ impl EditInviteLinksBoxState {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if open_resp.clicked() && action.is_none() {
-            self.open_stats(link.clone(), backend);
-            action = Some(InviteLinksBoxAction::RefreshModal);
+            self.ask_stats(link.clone());
         }
 
         let clip = ui.painter().with_clip_rect(info_rect);
@@ -1087,7 +1152,6 @@ impl EditInviteLinksBoxState {
         link: &InviteLinkInfo,
         joined: &[InviteImporterInfo],
         requested: &[InviteImporterInfo],
-        backend: &mut dyn InfoBackend,
         colors: &dyn Colors,
     ) -> Option<InviteLinksBoxAction> {
         let mut action = None;
@@ -1145,9 +1209,9 @@ impl EditInviteLinksBoxState {
                     "Revoke Link",
                     colors.color("windowBgOver"),
                     colors.color("attentionButtonFg"),
-                ) && self.revoke_link(&link.link, backend).is_ok()
-                {
-                    action = Some(InviteLinksBoxAction::LinksChanged);
+                ) {
+                    let url = link.link.clone();
+                    self.ask_change(move |state, backend| state.revoke_link(&url, backend));
                 }
             }
         });
@@ -1164,13 +1228,18 @@ impl EditInviteLinksBoxState {
             .show(ui);
             ui.add_space(4.0);
             for req_user in requested {
-                if let Some(approved) = render_importer_row(ui, req_user, true, colors)
-                    && backend
-                        .hide_chat_join_request(self.peer_id, req_user.user_id, approved)
-                        .is_ok()
-                {
-                    self.open_stats(link.clone(), backend);
-                    action = Some(InviteLinksBoxAction::LinksChanged);
+                if let Some(approved) = render_importer_row(ui, req_user, true, colors) {
+                    let (user, link) = (req_user.user_id, link.clone());
+                    self.ask_change(move |state, backend| {
+                        let decided = backend.hide_chat_join_request(state.peer_id, user, approved);
+                        if let Err(err) = &decided {
+                            state.error =
+                                Some(tg_app_core::user_error::box_error("join request", err));
+                        } else {
+                            state.open_stats(link, backend);
+                        }
+                        decided
+                    });
                 }
             }
         }

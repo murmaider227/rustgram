@@ -222,7 +222,12 @@ pub fn render_cloud_password_section(
                             wizard.error = None;
                             wizard.step = CloudPasswordStep::Manage;
                         }
-                        Err(e) => wizard.error = Some(e.to_string()),
+                        Err(e) => {
+                            wizard.error = Some(tg_app_core::user_error::box_error(
+                                "cloud password",
+                                &e.to_string(),
+                            ))
+                        }
                     }
                 }
             });
@@ -366,7 +371,8 @@ pub fn render_cloud_password_section(
                     .clicked()
                         && let Err(e) = wizard.submit_new_password()
                     {
-                        wizard.error = Some(e);
+                        wizard.error =
+                            Some(tg_app_core::user_error::box_error("cloud password", &e));
                     }
                     ui.add_space(8.0);
                     if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
@@ -406,7 +412,8 @@ pub fn render_cloud_password_section(
                     .clicked()
                         && let Err(e) = wizard.submit_hint()
                     {
-                        wizard.error = Some(e);
+                        wizard.error =
+                            Some(tg_app_core::user_error::box_error("cloud password", &e));
                     }
                     ui.add_space(8.0);
                     if RoundButton::new(
@@ -482,7 +489,12 @@ pub fn render_cloud_password_section(
                                     toast =
                                         Some(tr::lng_cloud_password_waiting_code(email_trimmed));
                                 }
-                                Err(e) => wizard.error = Some(e.to_string()),
+                                Err(e) => {
+                                    wizard.error = Some(tg_app_core::user_error::box_error(
+                                        "cloud password",
+                                        &e.to_string(),
+                                    ))
+                                }
                             }
                         }
                     }
@@ -516,7 +528,12 @@ pub fn render_cloud_password_section(
                                         wizard.reset_drafts(true);
                                         toast = Some(tr::lng_cloud_password_was_set());
                                     }
-                                    Err(e) => wizard.error = Some(e.to_string()),
+                                    Err(e) => {
+                                        wizard.error = Some(tg_app_core::user_error::box_error(
+                                            "cloud password",
+                                            &e.to_string(),
+                                        ))
+                                    }
                                 }
                             }
                         }
@@ -567,7 +584,12 @@ pub fn render_cloud_password_section(
                                 wizard.reset_drafts(true);
                                 toast = Some(strings::CLOUD_PWD_EMAIL_CONFIRMED_TOAST.to_owned());
                             }
-                            Err(e) => wizard.error = Some(e.to_string()),
+                            Err(e) => {
+                                wizard.error = Some(tg_app_core::user_error::box_error(
+                                    "cloud password",
+                                    &e.to_string(),
+                                ))
+                            }
                         }
                     }
                     ui.add_space(8.0);
@@ -609,7 +631,12 @@ pub fn render_cloud_password_section(
                                 wizard.reset_drafts(false);
                                 toast = Some(tr::lng_cloud_password_removed());
                             }
-                            Err(e) => wizard.error = Some(e.to_string()),
+                            Err(e) => {
+                                wizard.error = Some(tg_app_core::user_error::box_error(
+                                    "cloud password",
+                                    &e.to_string(),
+                                ))
+                            }
                         }
                     }
                     ui.add_space(8.0);

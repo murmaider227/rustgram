@@ -39,6 +39,7 @@ use crate::convert::{
     now_unix_i64, peer_display_title, peer_primary_username, to_data_msg, to_data_peer,
     ui_text_to_tl_entities,
 };
+use crate::list_loads::{Wanted, may_come_later};
 use crate::media::{block_on_runtime, download_file_bytes, with_rpc_timeout};
 use crate::media_cache::decompress_tgs_to_lottie_json;
 use crate::session::LiveSession;
@@ -352,7 +353,8 @@ impl LiveSession {
 
     /// Lazily loads `channels.getFullChannel` once per channel peer to populate
     /// `slowmode_seconds`, `slowmode_next_send_date`, `default_send_as`, and
-    /// `translations_disabled`.
+    /// `translations_disabled`. The window does not wait for it: until the answer is there it shows
+    /// what is known.
     pub(crate) fn ensure_channel_full_loaded(&self, peer_id: PeerId) {
         let data_peer = to_data_peer(peer_id);
         if !data_peer.is_channel() {
@@ -366,17 +368,22 @@ impl LiveSession {
         let Some(channel) = input_channel(self, peer_id) else {
             return;
         };
-        with_compose_extras(self, |st| {
-            st.channel_full_loaded.insert(peer_id);
+        self.load_list(Wanted::FullChannel(peer_id), move |live| {
+            match invoke_rpc(live, tl_fns::channels::GetFullChannel { channel }) {
+                Ok(tl_enums::messages::ChatFull::ChatFull(full)) => {
+                    live.apply_channel_full_response(peer_id, &full);
+                    Ok(())
+                }
+                Err(err) if may_come_later(&err) => Err(err),
+                Err(err) => {
+                    debug!(peer = peer_id.0, error = %err, "channels.getFullChannel refused");
+                    with_compose_extras(live, |st| {
+                        st.channel_full_loaded.insert(peer_id);
+                    });
+                    Ok(())
+                }
+            }
         });
-        match invoke_rpc(self, tl_fns::channels::GetFullChannel { channel }) {
-            Ok(tl_enums::messages::ChatFull::ChatFull(full)) => {
-                self.apply_channel_full_response(peer_id, &full);
-            }
-            Err(err) => {
-                debug!(peer = peer_id.0, error = %err, "channels.getFullChannel failed");
-            }
-        }
     }
 
     /// Applies a `messages.ChatFull` response into `Session` and compose-extras state
@@ -506,7 +513,8 @@ impl LiveSession {
     // 2. Send-As (`channels.getSendAs`, `messages.saveDefaultSendAs`)
     // =========================================================================
 
-    /// Fetches available "Send As" peers for `peer_id` via `channels.getSendAs` (cached 30s).
+    /// The "Send As" peers known for `peer_id`. They are asked for again in the background when
+    /// they are older than 30 s (`channels.getSendAs`).
     pub(crate) fn send_as_peers_live(&self, peer_id: PeerId) -> Vec<SendAsPeer> {
         let data_peer = to_data_peer(peer_id);
         if !data_peer.is_channel() {
@@ -514,19 +522,20 @@ impl LiveSession {
         }
         self.ensure_channel_full_loaded(peer_id);
 
-        let now = now_unix_i64();
-        if let Some(cached) = with_compose_extras(self, |st| {
-            st.send_as_cache
-                .get(&peer_id)
-                .filter(|(ts, _)| now.saturating_sub(*ts) < SEND_AS_CACHE_TTL_SECS)
-                .map(|(_, list)| list.clone())
-        }) {
-            return cached;
+        let known = with_compose_extras(self, |st| st.send_as_cache.get(&peer_id).cloned());
+        let fresh = known
+            .as_ref()
+            .is_some_and(|(at, _)| now_unix_i64().saturating_sub(*at) < SEND_AS_CACHE_TTL_SECS);
+        if !fresh {
+            self.load_list(Wanted::SendAs(peer_id), move |live| {
+                live.load_send_as(peer_id)
+            });
         }
+        known.map(|(_, list)| list).unwrap_or_default()
+    }
 
-        let Some(peer) = input_peer(self, peer_id) else {
-            return Vec::new();
-        };
+    fn load_send_as(&self, peer_id: PeerId) -> Result<(), String> {
+        let peer = input_peer(self, peer_id).ok_or_else(|| "The chat is not known.".to_owned())?;
         let req = tl_fns::channels::GetSendAs {
             for_paid_reactions: false,
             for_live_stories: false,
@@ -577,16 +586,17 @@ impl LiveSession {
                         .collect::<Vec<_>>()
                 })
             }
+            Err(err) if may_come_later(&err) => return Err(err),
             Err(err) => {
-                debug!(peer = peer_id.0, error = %err, "channels.getSendAs failed");
+                debug!(peer = peer_id.0, error = %err, "channels.getSendAs refused");
                 Vec::new()
             }
         };
 
         with_compose_extras(self, |st| {
-            st.send_as_cache.insert(peer_id, (now, list.clone()));
+            st.send_as_cache.insert(peer_id, (now_unix_i64(), list));
         });
-        list
+        Ok(())
     }
 
     /// Returns the persisted default "Send As" peer for `peer_id`.

@@ -92,6 +92,8 @@ pub struct PeerMenuCaps {
     pub can_create_todo_lists: bool,
     /// `PeerData::canExportChatHistory`.
     pub can_export: bool,
+    /// Administrators let new members in (`ChannelData::requestToJoin`).
+    pub request_to_join: bool,
     /// `Media::Stories::CanPostStory`.
     pub can_post_stories: bool,
     /// `ChannelData::canEditStories`.

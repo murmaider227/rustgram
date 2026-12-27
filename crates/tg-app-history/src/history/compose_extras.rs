@@ -2566,7 +2566,7 @@ pub struct ReactionsPickerState {
     /// Rasterized Lottie frames keyed by `(emoji, step)`.
     lottie_frames: HashMap<(String, u32), TextureHandle>,
     /// Active toggle burst animations: `msg_id -> (emoji, started_at_secs)`.
-    pub active_bursts: HashMap<MsgId, (String, f64)>,
+    pub active_bursts: HashMap<MsgId, (String, Rect, f64)>,
 }
 
 impl fmt::Debug for ReactionsPickerState {
@@ -2614,9 +2614,9 @@ impl ReactionsPickerState {
     }
 
     /// Starts a short `tg-lottie` burst animation for `emoji` on `msg_id`.
-    pub fn trigger_burst(&mut self, msg_id: MsgId, emoji: &str, now_secs: f64) {
+    pub fn trigger_burst(&mut self, msg_id: MsgId, emoji: &str, button: Rect, now_secs: f64) {
         self.active_bursts
-            .insert(msg_id, (emoji.to_owned(), now_secs));
+            .insert(msg_id, (emoji.to_owned(), button, now_secs));
     }
 
     /// Collects the emoji strings for the current tab or search query (backed by full `tg_text::emoji`).
@@ -2686,7 +2686,7 @@ impl ReactionsPickerState {
         let expired: Vec<MsgId> = self
             .active_bursts
             .iter()
-            .filter(|(_, (_, start))| now_secs - *start > 1.2)
+            .filter(|(_, (_, _, start))| now_secs - *start > 1.2)
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
@@ -2695,18 +2695,15 @@ impl ReactionsPickerState {
         if self.active_bursts.is_empty() {
             return;
         }
-        let entries: Vec<(MsgId, String, f64)> = self
-            .active_bursts
-            .iter()
-            .map(|(id, (em, st))| (*id, em.clone(), *st))
-            .collect();
+        let entries: Vec<(String, Rect, f64)> = self.active_bursts.values().cloned().collect();
         let ctx = ui.ctx().clone();
-        for (idx, (_, em, start)) in entries.into_iter().enumerate() {
-            let t = (now_secs - start).clamp(0.0, 1.2);
-            let center = Pos2::new(
-                list_rect.center().x + (idx as f32) * 32.0,
-                list_rect.bottom() - 72.0 - (t as f32) * 28.0,
-            );
+        for (em, button, start) in entries {
+            // It begins when the reaction has reached its button.
+            let t = (now_secs - start).min(1.2);
+            let center = button.center();
+            if t < 0.0 || !list_rect.contains(center) {
+                continue;
+            }
             let burst_rect = Rect::from_center_size(center, Vec2::splat(52.0));
             if let Some(tex) = self.lottie_reaction_frame(&ctx, &em, t) {
                 ui.painter().image(
@@ -2716,9 +2713,6 @@ impl ReactionsPickerState {
                     Color32::WHITE,
                 );
             }
-            let emoji_rect = Rect::from_center_size(center, Vec2::splat(26.0));
-            self.emoji_cache
-                .paint_emoji_str(ui.painter(), &ctx, &em, emoji_rect, Color32::WHITE);
         }
         ui.ctx().request_repaint();
     }
@@ -2893,9 +2887,6 @@ impl ReactionsPickerState {
 
         if close_now || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
             self.target_msg_id = None;
-        }
-        if let Some((mid, ref em)) = selected {
-            self.trigger_burst(mid, em, now_secs);
         }
         selected
     }
@@ -3101,9 +3092,6 @@ impl ReactionsPickerState {
 
         if close_now || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
             self.target_msg_id = None;
-        }
-        if let Some(ReactionsPickerAction::Pick(mid, ref em)) = action {
-            self.trigger_burst(mid, em, now_secs);
         }
         action
     }

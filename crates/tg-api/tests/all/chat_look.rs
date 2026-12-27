@@ -87,6 +87,7 @@ fn a_new_message_about_a_theme_changes_the_theme_of_the_chat() {
     let message = |id: i32, theme: &str| {
         let action = ServiceAction::SetChatTheme {
             theme: theme.to_owned(),
+            gift: None,
         };
         Message::new_service(peer, MsgId::from(id), Some(peer), 1_700_000_000, action)
     };

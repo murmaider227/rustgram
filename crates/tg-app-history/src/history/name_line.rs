@@ -244,7 +244,11 @@ pub fn paint_from_name(
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
-    let galley = painter.layout_job(job);
+    let mut galley = painter.layout_job(job);
+    if status_w == 0.0 && via.is_none() {
+        // A right-to-left name starts on the right, like the text below it.
+        galley = tg_ui::bidi::align_rtl_rows(galley, name_available);
+    }
     let name_w = galley.size().x.min(name_available);
     painter.galley(line.left_top(), galley, name_fg);
 

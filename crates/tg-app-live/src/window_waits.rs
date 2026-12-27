@@ -15,95 +15,32 @@ use tg_app_core::core_types::drawing_thread;
 /// Requests that are still waited for: why, and their names.
 const OPEN: &[(&str, &[&str])] = &[
     (
-        "management of groups, channels and communities: work of its own",
+        "topics, the admin log, photos of chats, links to messages and ephemeral messages: work of their own",
         &[
-            "bots.setCustomVerification",
-            "channels.checkUsername",
-            "channels.convertToGigagroup",
-            "channels.createChannel",
-            "channels.deactivateAllUsernames",
             "channels.deleteChannel",
-            "channels.deleteParticipantHistory",
-            "channels.editAdmin",
-            "channels.editBanned",
             "channels.editPhoto",
-            "channels.editTitle",
             "channels.exportMessageLink",
             "channels.getAdminLog",
             "channels.getAdminedPublicChannels",
-            "channels.getChannelRecommendations",
             "channels.getFullChannel",
-            "channels.getGroupsForDiscussion",
             "channels.getInactiveChannels",
             "channels.getMessageAuthor",
             "channels.getMessages",
             "channels.getParticipants",
             "channels.readMessageContents",
-            "channels.reorderUsernames",
             "channels.reportAntiSpamFalsePositive",
             "channels.reportSpam",
             "channels.restrictSponsoredMessages",
             "channels.searchPosts",
-            "channels.setBoostsToUnblockRestrictions",
-            "channels.setDiscussionGroup",
-            "channels.setEmojiStickers",
-            "channels.setMainProfileTab",
-            "channels.setStickers",
-            "channels.toggleAntiSpam",
-            "channels.toggleAutotranslation",
-            "channels.toggleForum",
-            "channels.toggleParticipantsHidden",
-            "channels.togglePreHistoryHidden",
-            "channels.toggleSlowMode",
-            "channels.toggleUsername",
-            "channels.toggleViewForumAsMessages",
-            "channels.updateColor",
-            "channels.updatePaidMessagesPrice",
-            "channels.updateUsername",
             "chatlists.getLeaveChatlistSuggestions",
-            "communities.create",
-            "communities.getJoinedCommunities",
-            "communities.getParticipantJoinedChats",
-            "communities.getPeerLinkRequests",
-            "communities.toggleAllPeerLinkRequestApproval",
-            "communities.toggleCommunityCollapsedInDialogs",
-            "communities.toggleParticipantBanned",
-            "communities.togglePeerLink",
-            "communities.togglePeerLinkRequestApproval",
-            "ephemeral.deleteAllWelcomeMessages",
             "ephemeral.deleteMessage",
-            "ephemeral.deleteWelcomeMessage",
             "ephemeral.editMessage",
-            "ephemeral.getWelcomeMessages",
             "ephemeral.reportMessage",
             "ephemeral.sendMessage",
-            "messages.addChatUser",
             "messages.createForumTopic",
-            "messages.deleteExportedChatInvite",
-            "messages.deleteParticipantReaction",
-            "messages.deleteParticipantReactions",
-            "messages.deleteRevokedExportedChatInvites",
-            "messages.deleteTopicHistory",
-            "messages.editChatAdmin",
-            "messages.editChatCreator",
-            "messages.editChatDefaultBannedRights",
             "messages.editChatPhoto",
-            "messages.editExportedChatInvite",
             "messages.editForumTopic",
-            "messages.exportChatInvite",
-            "messages.getAdminsWithInvites",
-            "messages.getChatInviteImporters",
-            "messages.getExportedChatInvites",
-            "messages.getForumTopics",
-            "messages.getForumTopicsByID",
             "messages.getFullChat",
-            "messages.getFutureChatCreatorAfterLeave",
-            "messages.hideAllChatJoinRequests",
-            "messages.hideChatJoinRequest",
-            "messages.migrateChat",
-            "messages.setChatAvailableReactions",
-            "messages.setHistoryTTL",
-            "messages.toggleNoForwards",
             "messages.toggleSuggestedPostApproval",
         ],
     ),
@@ -233,27 +170,20 @@ const OPEN: &[(&str, &[&str])] = &[
     (
         "contacts and the profile of a person",
         &[
-            "contacts.acceptContact",
             "contacts.block",
-            "contacts.blockFromReplies",
-            "contacts.deleteContacts",
-            "contacts.exportContactToken",
             "contacts.getBirthdays",
             "contacts.getSponsoredPeers",
             "contacts.getStatuses",
             "contacts.getTopPeers",
             "contacts.importContactToken",
-            "contacts.importContacts",
             "contacts.resetTopPeerRating",
             "contacts.resolveUsername",
             "contacts.search",
             "contacts.setBlocked",
             "contacts.toggleTopPeers",
-            "contacts.updateContactNote",
             "users.getFullUser",
             "users.getRequirementsToContact",
             "users.getSavedMusic",
-            "users.suggestBirthday",
         ],
     ),
     (
@@ -296,9 +226,7 @@ const OPEN: &[(&str, &[&str])] = &[
             "messages.getWidgetPublicData",
             "messages.requestChatJoinWebView",
             "messages.requestSimpleWebView",
-            "messages.sendBotRequestedPeer",
             "messages.sendInlineBotResult",
-            "messages.startBot",
             "messages.toggleBotInAttachMenu",
         ],
     ),
@@ -306,7 +234,6 @@ const OPEN: &[(&str, &[&str])] = &[
         "the sets of stickers and emoji, and the owner of a set",
         &[
             "messages.clearRecentStickers",
-            "messages.faveSticker",
             "messages.getAllStickers",
             "messages.getArchivedStickers",
             "messages.getAttachedStickers",
@@ -320,7 +247,6 @@ const OPEN: &[(&str, &[&str])] = &[
             "messages.installStickerSet",
             "messages.readFeaturedStickers",
             "messages.reorderStickerSets",
-            "messages.saveGif",
             "messages.toggleStickerSets",
             "messages.uninstallStickerSet",
             "stickers.changeStickerPosition",
@@ -337,10 +263,8 @@ const OPEN: &[(&str, &[&str])] = &[
             "messages.editFactCheck",
             "messages.getFactCheck",
             "messages.getSponsoredMessages",
-            "messages.hidePeerSettingsBar",
             "messages.report",
             "messages.reportMessagesDelivery",
-            "messages.reportReaction",
             "messages.reportSpam",
             "messages.reportSponsoredMessage",
             "messages.viewSponsoredMessage",
@@ -362,22 +286,15 @@ const OPEN: &[(&str, &[&str])] = &[
         "what a list or a box shows when it opens",
         &[
             "messages.getAvailableReactions",
-            "messages.getCommonChats",
             "messages.getDefaultTagReactions",
-            "messages.getDiscussionMessage",
             "messages.getExtendedMedia",
             "messages.getMessageReadParticipants",
             "messages.getMessagesReactions",
             "messages.getMessagesViews",
             "messages.getOutboxReadDate",
             "messages.getPeerSettings",
-            "messages.getPinnedSavedDialogs",
             "messages.getPollResults",
-            "messages.getReplies",
-            "messages.getSavedDialogs",
-            "messages.getSavedHistory",
             "messages.getSavedReactionTags",
-            "messages.getScheduledHistory",
             "messages.getSearchResultsCalendar",
             "messages.getTopReactions",
             "messages.getUnreadMentions",
@@ -390,27 +307,46 @@ const OPEN: &[(&str, &[&str])] = &[
     (
         "less frequent actions in a chat",
         &[
-            "messages.deleteChat",
-            "messages.deleteSavedHistory",
             "messages.editMessage",
             "messages.readDiscussion",
             "messages.readMessageContents",
             "messages.readSavedHistory",
             "messages.reorderPinnedSavedDialogs",
             "messages.sendMessage",
-            "messages.toggleSavedDialogPin",
         ],
     ),
 ];
 
 thread_local! {
     static STRICT: Cell<bool> = const { Cell::new(false) };
+    /// The test calls the request functions where the app runs them.
+    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread of a test stands for one of the background.
+pub(crate) fn is_background() -> bool {
+    BACKGROUND.get()
+}
+
+/// The whole test calls request functions as the background does: they wait for their answers. Put
+/// it before the session is made.
+pub(crate) fn as_background() -> AsBackground {
+    drawing_thread::mark(false);
+    AsBackground(BACKGROUND.replace(true))
+}
+
+pub(crate) struct AsBackground(bool);
+
+impl Drop for AsBackground {
+    fn drop(&mut self) {
+        BACKGROUND.set(self.0);
+    }
 }
 
 /// This thread is one that draws from now on. Threads of a runtime are not: the background work
 /// runs on them.
 pub(crate) fn watch_this_thread() {
-    if tokio::runtime::Handle::try_current().is_ok() {
+    if is_background() || tokio::runtime::Handle::try_current().is_ok() {
         return;
     }
     drawing_thread::watch(refuse);
@@ -462,7 +398,19 @@ pub(crate) fn while_drawing<T>(action: impl FnOnce() -> T) -> T {
 
 /// Runs a request function where the app runs it: not on the thread that draws.
 pub(crate) fn in_background<T: Send>(ask: impl FnOnce() -> T + Send) -> T {
+    let ask = || {
+        let _background = as_background();
+        ask()
+    };
     std::thread::scope(|scope| scope.spawn(ask).join().expect("background thread"))
+}
+
+/// What a list shows once the server has sent it: read as the window does, which starts the
+/// request, and once more after the answer.
+pub(crate) fn once_loaded<T>(live: &crate::LiveSession, read: impl Fn() -> T) -> T {
+    let _ = read();
+    assert!(live.wait_for_lists(std::time::Duration::from_secs(20)));
+    read()
 }
 
 #[cfg(test)]

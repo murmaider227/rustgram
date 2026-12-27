@@ -1398,6 +1398,17 @@ fn sanitize_sender_name(name: &str) -> String {
     }
 }
 
+impl MockHistoryStore {
+    /// Where the messages of `thread` live: comments are in the discussion group.
+    fn group_of(&self, peer_id: PeerId, thread: Option<ThreadKey>) -> PeerId {
+        match thread {
+            Some(ThreadKey::Replies { .. }) => self.ext.discussion_groups.get(&peer_id).copied(),
+            _ => None,
+        }
+        .unwrap_or(peer_id)
+    }
+}
+
 impl HistoryBackend for MockHistoryStore {
     fn self_peer(&self) -> (PeerId, String) {
         (self.self_peer_id, self.self_name.clone())
@@ -1416,6 +1427,10 @@ impl HistoryBackend for MockHistoryStore {
     ) -> Loadable<HistorySlice> {
         if self.pending_first_loads.contains(&peer_id) {
             return Loadable::Loading;
+        }
+        if self.ext.refuse_chats {
+            // As the live session: what is there, which is nothing, and that it is not the end.
+            return Loadable::Ready(HistorySlice::default());
         }
         Loadable::Ready(self.load_slice_around(peer_id, around_id, limit_before, limit_after))
     }
@@ -2555,9 +2570,87 @@ impl HistoryBackend for MockHistoryStore {
         let closed = matches!(thread, Some(ThreadKey::Topic { topic_root_id, .. })
             if self.forum_topics(peer_id).iter().any(|t| t.root_id == topic_root_id && t.is_closed));
         FileSendRights {
-            read_only: closed && !self.ext.manages_topics,
+            read_only: (closed && !self.ext.manages_topics)
+                || self.ext.outside.contains(&self.group_of(peer_id, thread)),
             ..FileSendRights::default()
         }
+    }
+
+    fn peer_menu_caps(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::history::peer_menu::PeerMenuCaps> {
+        let info = self.peer_info(peer_id)?;
+        let mut caps = tg_app_core::history::peer_menu::PeerMenuCaps::from_peer_info(&info);
+        caps.am_in &= !self.ext.outside.contains(&peer_id);
+        Some(caps)
+    }
+
+    fn list_state(
+        &self,
+        list: tg_app_core::history::backend::ServerList,
+    ) -> tg_app_core::history::backend::ListState {
+        self.ext.list_states.get(&list).copied().unwrap_or_default()
+    }
+
+    fn list_total(&self, list: tg_app_core::history::backend::ServerList) -> Option<usize> {
+        self.ext.list_totals.get(&list).copied()
+    }
+
+    fn load_more_of_list(&self, list: tg_app_core::history::backend::ServerList) {
+        self.ext.asked_for_more.borrow_mut().push(list);
+    }
+
+    fn search_topics(
+        &self,
+        _peer_id: PeerId,
+        query: &str,
+        _more: bool,
+    ) -> tg_app_core::history::backend::FoundTopics {
+        let mut searches = self.ext.topic_searches.borrow_mut();
+        searches.push(query.to_owned());
+        tg_app_core::history::backend::FoundTopics {
+            ids: self
+                .ext
+                .findable_topics
+                .get(query)
+                .cloned()
+                .unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    fn message_reactions_list(
+        &self,
+        _peer_id: PeerId,
+        msg_id: MsgId,
+        _reaction_filter: Option<&str>,
+        _offset: Option<&str>,
+        _limit: usize,
+    ) -> Result<tg_app_core::history::backend::MessageReactionsPage, String> {
+        use tg_app_core::history::backend::{MessageReactionsPage, ReactionPeerEntry};
+        let Some(who) = self.ext.reactors.get(&msg_id) else {
+            return Ok(MessageReactionsPage::default());
+        };
+        let entry = |&peer_id: &PeerId| ReactionPeerEntry {
+            peer_id,
+            name: format!("Person {}", peer_id.0),
+            username: None,
+            emoji: "\u{1F44D}".to_owned(),
+            date_unix: 0,
+            is_my: peer_id == PeerId(1),
+            color_index: 0,
+        };
+        Ok(MessageReactionsPage {
+            total_count: who.len() as u32,
+            entries: who.iter().map(entry).collect(),
+            next_offset: None,
+        })
+    }
+
+    fn join_chat(&mut self, peer_id: PeerId) -> Result<(), String> {
+        self.ext.outside.remove(&peer_id);
+        Ok(())
     }
 
     fn slow_mode_state(&self, peer_id: PeerId) -> SlowModeState {

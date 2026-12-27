@@ -78,6 +78,8 @@ pub struct Session {
     /// Tracks server messages that reference an unloaded or `min`-only peer so
     /// `inputPeerUserFromMessage` / `inputPeerChannelFromMessage` can be constructed
     /// (`_messagesWithPeer` in `data/data_session.h` / `data/data_session.cpp:6145-6282`).
+    /// Messages the server does not have: deleted, or never there.
+    missing_messages: std::collections::HashSet<FullMsgId>,
     messages_with_peer: FxHashMap<PeerId, Vec<FullMsgId>>,
     contacts_loaded: bool,
     histories: FxHashMap<PeerId, History>,
@@ -186,6 +188,7 @@ impl Session {
             peers: FxHashMap::default(),
             photos: FxHashMap::default(),
             access_hashes: FxHashMap::default(),
+            missing_messages: std::collections::HashSet::new(),
             messages_with_peer: FxHashMap::default(),
             contacts_loaded: false,
             histories: FxHashMap::default(),
@@ -1662,6 +1665,7 @@ impl Session {
             let removed = self.take_message(full_id);
             if removed.is_some() {
                 deleted += 1;
+                self.note_missing(full_id);
                 if !peer_id.is_channel() {
                     self.non_channel_messages.remove(&msg_id);
                 }
@@ -2503,6 +2507,21 @@ impl Session {
         } else {
             false
         }
+    }
+
+    /// The server has no message `id` (`HistoryServiceDependentData::msgId = 0`).
+    pub fn note_missing(&mut self, id: FullMsgId) {
+        const MOST: usize = 8_192;
+        if self.missing_messages.len() >= MOST {
+            self.missing_messages.clear();
+        }
+        self.missing_messages.insert(id);
+    }
+
+    /// Whether the server is known to have no message `id`.
+    #[must_use]
+    pub fn is_missing(&self, id: FullMsgId) -> bool {
+        self.missing_messages.contains(&id) && !self.messages.contains_key(&id)
     }
 
     /// Removes a deleted forum topic from `peer_id` and emits [`TopicUpdateFlags::DESTROYED`].

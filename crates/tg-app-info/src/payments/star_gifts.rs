@@ -547,7 +547,10 @@ impl StarGiftsView {
                                 toast = Some(format!("Created collection \"{}\".", created.title));
                                 changed = true;
                             }
-                            Err(err) => toast = Some(err),
+                            Err(err) => {
+                                toast =
+                                    Some(tg_app_core::user_error::toast_error("star gifts", &err))
+                            }
                         }
                     }
                     if let Some(cid) = self.peer_filter.collection_id
@@ -566,7 +569,10 @@ impl StarGiftsView {
                                 toast = Some(msg);
                                 changed = true;
                             }
-                            Err(err) => toast = Some(err),
+                            Err(err) => {
+                                toast =
+                                    Some(tg_app_core::user_error::toast_error("star gifts", &err))
+                            }
                         }
                     }
                 });
@@ -619,7 +625,8 @@ impl StarGiftsView {
                             }
                             Err(err) => {
                                 self.chat_notifications_enabled = !self.chat_notifications_enabled;
-                                toast = Some(err);
+                                toast =
+                                    Some(tg_app_core::user_error::box_error("star gifts", &err));
                             }
                         }
                     }
@@ -647,14 +654,17 @@ impl StarGiftsView {
                             Ok(detail) => {
                                 self.modal = Some(StarGiftModal::UniqueSlugDetail(detail));
                             }
-                            Err(err) => toast = Some(err),
+                            Err(err) => {
+                                toast =
+                                    Some(tg_app_core::user_error::toast_error("star gifts", &err))
+                            }
                         }
                     }
                 });
             });
 
         if changed && let Err(err) = self.reload_peer_gifts(mp) {
-            toast = Some(err);
+            toast = Some(tg_app_core::user_error::toast_error("star gifts", &err));
         }
 
         toast
@@ -978,7 +988,7 @@ impl StarGiftsView {
                                         toast = Some(msg);
                                         close = true;
                                     }
-                                    Err(err) => toast = Some(err),
+                                    Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
                                 }
                             }
 
@@ -1105,7 +1115,7 @@ impl StarGiftsView {
                                                     close = true;
                                                     need_refresh_id = Some(0);
                                                 }
-                                                Err(err) => toast = Some(err),
+                                                Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
                                             }
                                         } else {
                                             toast = backend
@@ -1149,7 +1159,7 @@ impl StarGiftsView {
                                                         toast = Some(msg);
                                                         need_refresh_id = Some(gift_id);
                                                     }
-                                                    Err(err) => toast = Some(err),
+                                                    Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
                                                 }
                                             }
                                             _ => {
@@ -1178,7 +1188,7 @@ impl StarGiftsView {
                                                 toast = Some(msg);
                                                 need_refresh_id = Some(gift_id);
                                             }
-                                            Err(err) => toast = Some(err),
+                                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
                                         }
                                     }
                                 });
@@ -1216,7 +1226,7 @@ impl StarGiftsView {
                                                 toast = Some(msg);
                                                 need_refresh_id = Some(gift_id);
                                             }
-                                            Err(err) => toast = Some(err),
+                                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
                                         }
                                     } else {
                                         toast = backend
@@ -1259,7 +1269,7 @@ impl StarGiftsView {
                                                 toast = Some(msg);
                                                 need_refresh_id = Some(gift_id);
                                             }
-                                            Err(err) => toast = Some(err),
+                                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
                                         }
                                     }
                                 }
@@ -1284,7 +1294,7 @@ impl StarGiftsView {
                                                 close = true;
                                                 need_refresh_id = Some(0);
                                             }
-                                            Err(err) => toast = Some(err),
+                                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
                                         }
                                     } else {
                                         toast = backend
@@ -1341,7 +1351,7 @@ impl StarGiftsView {
                                                 toast = Some(msg);
                                                 need_refresh_id = Some(gift_id);
                                             }
-                                            Err(err) => toast = Some(err),
+                                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
                                         }
                                     } else if let Ok(msg) = backend.apply_received_gift_action(
                                         gift_id,
@@ -1372,7 +1382,7 @@ impl StarGiftsView {
                                             toast = Some(msg);
                                             need_refresh_id = Some(gift_id);
                                         }
-                                        Err(err) => toast = Some(err),
+                                        Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
                                     }
                                 }
 
@@ -1552,7 +1562,7 @@ impl StarGiftsView {
                                         close = true;
                                     }
                                     Err(err) => {
-                                        error = Some(err);
+                                        error = Some(tg_app_core::user_error::box_error("star gifts", &err));
                                     }
                                 }
                             }
@@ -1792,7 +1802,7 @@ impl StarGiftsView {
                                                             .to_owned(),
                                                     );
                                                 }
-                                                Err(err) => error = Some(err),
+                                                Err(err) => error = Some(tg_app_core::user_error::box_error("star gifts", &err)),
                                             }
                                         }
                                         TonWithdrawalMode::TonWallet => {
@@ -1807,7 +1817,7 @@ impl StarGiftsView {
                                                     toast = Some(msg);
                                                     need_refresh_id = Some(0);
                                                 }
-                                                Err(err) => error = Some(err),
+                                                Err(err) => error = Some(tg_app_core::user_error::box_error("star gifts", &err)),
                                             }
                                         }
                                     }
@@ -1891,7 +1901,7 @@ impl StarGiftsView {
                                                 close = true;
                                                 need_refresh_id = Some(0);
                                             }
-                                            Err(err) => error = Some(err),
+                                            Err(err) => error = Some(tg_app_core::user_error::box_error("star gifts", &err)),
                                         }
                                     } else {
                                         error = Some(

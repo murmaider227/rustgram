@@ -403,8 +403,9 @@ fn render_create_info_card(
                         ));
                     }
                     Err(err) => {
-                        state.last_error = Some(err.clone());
-                        *toast = Some(err);
+                        state.last_error =
+                            Some(tg_app_core::user_error::box_error("passkeys", &err));
+                        *toast = Some(tg_app_core::user_error::toast_error("passkeys", &err));
                     }
                 }
             }
@@ -423,8 +424,9 @@ fn render_create_info_card(
                         state.modal = PasskeysModal::HybridQr { qr_uri };
                     }
                     Err(err) => {
-                        state.last_error = Some(err.clone());
-                        *toast = Some(err);
+                        state.last_error =
+                            Some(tg_app_core::user_error::box_error("passkeys", &err));
+                        *toast = Some(tg_app_core::user_error::toast_error("passkeys", &err));
                     }
                 }
             }
@@ -688,8 +690,9 @@ fn render_confirm_delete_card(
                         *toast = Some(format!("Passkey \"{name}\" deleted."));
                     }
                     Err(err) => {
-                        state.last_error = Some(err.clone());
-                        *toast = Some(err);
+                        state.last_error =
+                            Some(tg_app_core::user_error::box_error("passkeys", &err));
+                        *toast = Some(tg_app_core::user_error::toast_error("passkeys", &err));
                     }
                 }
             }

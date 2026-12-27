@@ -24,6 +24,7 @@ pub mod peer_mgmt_mock;
 pub mod profile_controls;
 pub mod profile_extras_mock;
 pub mod profile_tabs;
+mod profile_work;
 pub mod reactions_list;
 pub mod similar_channels;
 pub mod strings;
@@ -33,6 +34,10 @@ pub mod wrap_widget;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_media_pages;
+#[cfg(test)]
+mod tests_profile_work;
 #[cfg(test)]
 mod tests_tgb2904;
 #[cfg(test)]
@@ -321,6 +326,17 @@ impl InfoBackend for SinglePeerFallback {
     }
     fn shared_media(&self, peer_id: PeerId, tab: SharedMediaTab, query: &str) -> Vec<MediaItem> {
         self.inner.shared_media(peer_id, tab, query)
+    }
+    fn shared_media_state(
+        &self,
+        peer_id: PeerId,
+        tab: SharedMediaTab,
+        query: &str,
+    ) -> tg_app_core::info::backend::SharedMediaState {
+        self.inner.shared_media_state(peer_id, tab, query)
+    }
+    fn load_more_shared_media(&self, peer_id: PeerId, tab: SharedMediaTab, query: &str) {
+        self.inner.load_more_shared_media(peer_id, tab, query);
     }
     fn toggle_notifications(&mut self, peer_id: PeerId) -> bool {
         if peer_id == self.profile.id {

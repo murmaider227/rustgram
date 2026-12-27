@@ -137,7 +137,7 @@ pub fn render_onboarding(
                                     state.error = None;
                                     state.step = OnboardingStep::CreateShowPhrase;
                                 }
-                                Err(err) => state.error = Some(err),
+                                Err(err) => state.error = Some(tg_app_core::user_error::box_error("onboarding", &err)),
                             }
                         }
 
@@ -314,7 +314,7 @@ pub fn render_onboarding(
                                 }
                             }
                             if let Some(err) = mismatch {
-                                state.error = Some(err);
+                                state.error = Some(tg_app_core::user_error::box_error("onboarding", &err));
                             } else if state.passcode != state.passcode_confirm {
                                 state.error = Some("Passcodes do not match".to_owned());
                             } else {
@@ -333,7 +333,7 @@ pub fn render_onboarding(
                                             addr.to_friendly(false, backend.app_config().testnet)
                                         ));
                                     }
-                                    Err(err) => state.error = Some(err),
+                                    Err(err) => state.error = Some(tg_app_core::user_error::box_error("onboarding", &err)),
                                 }
                             }
                         }
@@ -451,7 +451,7 @@ pub fn render_onboarding(
                                         addr.to_friendly(false, backend.app_config().testnet)
                                     ));
                                 }
-                                Err(err) => state.error = Some(err),
+                                Err(err) => state.error = Some(tg_app_core::user_error::box_error("onboarding", &err)),
                             }
                         }
                     });
@@ -500,7 +500,7 @@ pub fn render_onboarding(
                                     state.error = None;
                                     outcome = OnboardingOutcome::Ready("Wallet unlocked".to_owned());
                                 }
-                                Err(err) => state.error = Some(err),
+                                Err(err) => state.error = Some(tg_app_core::user_error::box_error("onboarding", &err)),
                             }
                         }
                     });

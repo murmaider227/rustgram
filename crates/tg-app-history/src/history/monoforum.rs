@@ -14,8 +14,9 @@ use egui::{
     TextEdit, Ui, Vec2,
 };
 
-use crate::history::backend::{HistoryBackend, Layer233ExtrasBackend};
+use crate::history::backend::{HistoryBackend, Layer233ExtrasBackend, ServerList};
 use crate::history::place_list::{PlaceList, PlaceLook};
+use crate::history::sections_ui::{list_end, list_note};
 use crate::history::theme::HistoryColors;
 use tg_app_core::history::pending_sends::RefusedSend;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
@@ -540,7 +541,8 @@ impl SuggestOptionsBoxState {
                                 action = Some(SuggestOptionsBoxAction::Confirmed(opts));
                             }
                             Err(err) => {
-                                self.error = Some(err);
+                                self.error =
+                                    Some(tg_app_core::user_error::box_error("monoforum", &err));
                             }
                         }
                     }
@@ -640,6 +642,8 @@ pub enum MonoforumSectionAction {
     Toast(String),
 }
 
+const PEOPLE_FAILED: &str = "The direct messages could not be loaded.";
+
 /// Stateful Channel Direct Messages (monoforum) section widget: renders both the admin
 /// sublist inbox (`messages.getSavedDialogs`) and an individual direct-message / suggested-post
 /// thread (`messages.getSavedHistory`, `messages.toggleSuggestedPostApproval`, `messages.sendMessage`).
@@ -734,6 +738,10 @@ impl MonoforumSectionWidget {
             .as_layer233_extras_mut()
             .map(|extras| extras.monoforum_sublists(monoforum_peer_id))
             .unwrap_or_default();
+        let note = list_note(
+            backend.list_state(ServerList::DirectMessages(monoforum_peer_id)),
+            PEOPLE_FAILED,
+        );
         let active_sublist_info = self
             .active_sublist
             .and_then(|sid| sublists.iter().find(|s| s.sublist_peer_id == sid).cloned());
@@ -854,8 +862,11 @@ impl MonoforumSectionWidget {
                             ui.add_space(24.0);
                             ui.centered_and_justified(|ui| {
                                 ui.label(
-                                    egui::RichText::new("No channel direct messages yet.")
-                                        .color(colors.sub_text_fg),
+                                    egui::RichText::new(
+                                        note.as_deref()
+                                            .unwrap_or("No channel direct messages yet."),
+                                    )
+                                    .color(colors.sub_text_fg),
                                 );
                             });
                         }
@@ -870,6 +881,9 @@ impl MonoforumSectionWidget {
                                     sub.title.clone(),
                                 )
                             });
+                            if !ui.is_rect_visible(row_rect) {
+                                continue;
+                            }
                             if resp.hovered() {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                 ui.painter().rect_filled(
@@ -945,6 +959,10 @@ impl MonoforumSectionWidget {
                                 self.active_sublist = Some(sub.sublist_peer_id);
                             }
                         }
+                        if !sublists.is_empty() {
+                            let list = ServerList::DirectMessages(monoforum_peer_id);
+                            list_end(ui, list, PEOPLE_FAILED, &*backend, colors);
+                        }
                     });
             });
         }
@@ -967,7 +985,11 @@ impl MonoforumSectionWidget {
                         opts,
                     ) {
                         Ok(()) => self.suggest_box = None,
-                        Err(err) => action = Some(MonoforumSectionAction::Toast(err)),
+                        Err(err) => {
+                            action = Some(MonoforumSectionAction::Toast(
+                                tg_app_core::user_error::toast_error("monoforum", &err),
+                            ))
+                        }
                     },
                     None => {
                         *offer = Some(opts);
@@ -996,7 +1018,9 @@ impl MonoforumSectionWidget {
                             ));
                         }
                         Err(err) => {
-                            action = Some(MonoforumSectionAction::Toast(err));
+                            action = Some(MonoforumSectionAction::Toast(
+                                tg_app_core::user_error::toast_error("monoforum", &err),
+                            ));
                         }
                     }
                     self.decline_box = None;

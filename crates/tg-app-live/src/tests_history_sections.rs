@@ -5,6 +5,7 @@
 //! polls & quizzes (`inputMediaPoll`), forwarding options, rich drafts, and all
 //! matching real-time TL updates.
 
+use crate::window_waits::{in_background, once_loaded};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -97,7 +98,9 @@ impl RpcClient for FakeRpcClient {
             .expect("lock recorded")
             .push((ctor, bytes));
 
-        if is_background_request(ctor) {
+        // The pictures of topics are asked for whenever the list is read.
+        let icons = tl_fns::messages::GetCustomEmojiDocuments::CONSTRUCTOR_ID;
+        if is_background_request(ctor) || ctor == icons {
             return Err(InvocationError::Dropped);
         }
         let next = self.responses.lock().expect("lock responses").pop_front();
@@ -429,6 +432,7 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn forum_topics_crud_pin_reorder_delete_and_replies() {
+    let _background = crate::window_waits::as_background();
     let (rpc, mut live) = build_live_session();
     let forum_peer = PeerId(DataPeerId::from_channel(ChannelId(500)).0);
     let tl_forum_peer = tl_enums::Peer::Channel(tl_types::PeerChannel { channel_id: 500 });
@@ -472,7 +476,7 @@ fn forum_topics_crud_pin_reorder_delete_and_replies() {
         }),
     );
 
-    let topics = live.forum_topics(forum_peer);
+    let topics = once_loaded(&live, || live.forum_topics(forum_peer));
     assert_eq!(topics.len(), 2);
     assert_eq!(topics[0].root_id, MsgId(1));
     assert!(topics[0].is_general);
@@ -627,7 +631,7 @@ fn forum_topics_crud_pin_reorder_delete_and_replies() {
             users: Vec::new(),
         }),
     );
-    let topic_msgs = live.load_topic_messages(forum_peer, MsgId(201));
+    let topic_msgs = in_background(|| live.load_topic_messages(forum_peer, MsgId(201)));
     assert_eq!(topic_msgs.len(), 2);
     assert_eq!(topic_msgs[0].id, MsgId(202));
     assert_eq!(topic_msgs[1].id, MsgId(205));
@@ -699,7 +703,7 @@ fn scheduled_messages_list_send_now_reschedule_delete() {
         }),
     );
 
-    let all_sched = live.scheduled_messages(peer, None);
+    let all_sched = once_loaded(&live, || live.scheduled_messages(peer, None));
     assert_eq!(all_sched.len(), 2);
     // Sorted ascending by schedule timestamp.
     assert_eq!(all_sched[0].id, MsgId(902));
@@ -861,8 +865,7 @@ fn channel_comments_get_discussion_message_and_replies_and_send() {
         }),
     );
 
-    let (root, comments) = live
-        .replies_root_and_comments(chan_peer, MsgId(50))
+    let (root, comments) = in_background(|| live.replies_root_and_comments(chan_peer, MsgId(50)))
         .expect("replies_root_and_comments");
     assert_eq!(root.text.text, "Channel announcement post");
     assert_eq!(comments.len(), 2);
@@ -1125,6 +1128,7 @@ fn admin_log_filters_and_admin_selection() {
 
 #[test]
 fn saved_messages_sublists_history_delete_and_pins() {
+    let _background = crate::window_waits::as_background();
     let (rpc, mut live) = build_live_session();
     let self_peer = PeerId(DataPeerId::from_user(DataUserId(100)).0);
     let sub_peer = PeerId(DataPeerId::from_user(DataUserId(200)).0);
@@ -1177,7 +1181,7 @@ fn saved_messages_sublists_history_delete_and_pins() {
         }),
     );
 
-    let sublists = live.saved_sublists(self_peer);
+    let sublists = once_loaded(&live, || live.saved_sublists(self_peer));
     assert_eq!(sublists.len(), 2);
     assert!(sublists[0].is_my_notes);
     assert!(sublists[0].is_pinned);
@@ -1217,7 +1221,7 @@ fn saved_messages_sublists_history_delete_and_pins() {
         }),
     );
 
-    let saved_msgs = live.load_saved_sublist_messages(self_peer, sub_peer);
+    let saved_msgs = in_background(|| live.load_saved_sublist_messages(self_peer, sub_peer));
     assert_eq!(saved_msgs.len(), 2);
     assert_eq!(saved_msgs[0].id, MsgId(800));
     assert_eq!(saved_msgs[1].id, MsgId(802));
@@ -1599,7 +1603,7 @@ fn real_time_updates_for_scheduled_polls_topics_and_discussion_read() {
             topics: Vec::new(),
         }),
     );
-    assert!(live.scheduled_messages(user_peer, None).is_empty());
+    assert!(once_loaded(&live, || live.scheduled_messages(user_peer, None)).is_empty());
 
     rpc.enqueue_ok(
         tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID,
@@ -1617,7 +1621,10 @@ fn real_time_updates_for_scheduled_polls_topics_and_discussion_read() {
             pts: 1,
         }),
     );
-    assert_eq!(live.forum_topics(forum_peer).len(), 2);
+    assert_eq!(
+        once_loaded(&live, || live.forum_topics(forum_peer)).len(),
+        2
+    );
 
     // Send a poll so it's stored in `Session` and indexed by `poll_id = 88_001`.
     let poll_media = tl_enums::MessageMedia::Poll(tl_types::MessageMediaPoll {
@@ -1777,10 +1784,7 @@ fn real_time_updates_for_scheduled_polls_topics_and_discussion_read() {
             users: Vec::new(),
         }),
     );
-    assert!(
-        live.replies_root_and_comments(chan_peer, MsgId(77))
-            .is_some()
-    );
+    assert!(in_background(|| live.replies_root_and_comments(chan_peer, MsgId(77))).is_some());
 
     // Push real-time updates over broadcast stream!
     rpc.push_updates(tl_enums::Updates::Updates(tl_types::Updates {
@@ -2244,7 +2248,10 @@ fn saved_sublist_realtime_updates_and_delete_messages() {
             users: Vec::new(),
         }),
     );
-    assert_eq!(live.saved_sublists(self_peer).len(), 2);
+    assert_eq!(
+        once_loaded(&live, || live.saved_sublists(self_peer)).len(),
+        2
+    );
 
     rpc.enqueue_ok(
         tl_fns::messages::GetSavedHistory::CONSTRUCTOR_ID,
@@ -2265,7 +2272,7 @@ fn saved_sublist_realtime_updates_and_delete_messages() {
         }),
     );
     assert_eq!(
-        live.load_saved_sublist_messages(self_peer, self_peer).len(),
+        in_background(|| live.load_saved_sublist_messages(self_peer, self_peer)).len(),
         1
     );
 

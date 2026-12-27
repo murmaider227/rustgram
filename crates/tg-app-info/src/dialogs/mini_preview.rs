@@ -312,7 +312,8 @@ pub fn paint_preview_line(
         fg.text,
         f32::INFINITY,
     );
-    let galley = painter.layout_job(job);
+    // Right-to-left text starts at the right end of what the sender and the image left free.
+    let galley = tg_ui::bidi::align_rtl_rows(painter.layout_job(job), avail as f32);
     let line = tg_ui::spoiler_line::SpoilerLine {
         spoilers: tg_ui::spoiler_line::hidden_glyph_rects(&galley, &hidden),
         galley,

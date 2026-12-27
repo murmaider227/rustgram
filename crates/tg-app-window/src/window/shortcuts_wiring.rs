@@ -803,7 +803,8 @@ impl IntroProxyModal {
                 "Unrecognized proxy link (expected tg://proxy or tg://socks).".to_owned()
             })?;
             if let Some(err) = state.validation_error.clone() {
-                self.form.error = Some(err.clone());
+                self.form.error =
+                    Some(tg_app_core::user_error::box_error("shortcuts wiring", &err));
                 self.add_proxy_box = Some(state);
                 return Err(err);
             }
@@ -835,7 +836,7 @@ impl IntroProxyModal {
         };
         let state = AddProxyBoxState::from_proxy(proxy, "intro://settings");
         if let Some(err) = state.validation_error.clone() {
-            self.form.error = Some(err.clone());
+            self.form.error = Some(tg_app_core::user_error::box_error("shortcuts wiring", &err));
             self.add_proxy_box = Some(state);
             return Err(err);
         }

@@ -364,6 +364,7 @@ fn build_live_session() -> (
 
 #[test]
 fn live_communities_create_list_link_collapse_and_rollback() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
     let group_id = PeerId::from_channel(3001);
     let channel_id = PeerId::from_channel(3002);
@@ -486,6 +487,7 @@ fn live_communities_create_list_link_collapse_and_rollback() {
 
 #[test]
 fn live_communities_requests_bans_settings_and_delete() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
     let comm_id = PeerId::from_channel(4001);
     let group_id = PeerId::from_channel(3001);
@@ -680,6 +682,7 @@ fn live_managed_bots_create_info_translate_and_admined() {
 
 #[test]
 fn live_moderate_messages_executes_full_rpc_sequence() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
     let group_id = PeerId::from_channel(3001);
     let comm_id = PeerId::from_channel(4001);
@@ -748,6 +751,7 @@ fn live_moderate_messages_executes_full_rpc_sequence() {
 
 #[test]
 fn live_welcome_messages_crud_and_not_modified_cache() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
     let group_id = PeerId::from_channel(3001);
 
@@ -844,6 +848,7 @@ fn live_welcome_messages_crud_and_not_modified_cache() {
 
 #[test]
 fn live_channel_antispam_toggle_and_false_positive_report() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
     let group_id = PeerId::from_channel(3001);
     assert!(!live.channel_anti_spam_enabled(group_id));

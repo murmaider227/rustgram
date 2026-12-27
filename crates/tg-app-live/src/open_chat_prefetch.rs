@@ -99,6 +99,11 @@ pub(crate) fn started_in_background(
     }
 }
 
+/// Whether [`start`] sent `needed` for `peer` and the answer is not there.
+pub(crate) fn is_running(live: &LiveSession, peer: DataPeerId, needed: OpenChatRequest) -> bool {
+    take_in_flight(live, peer, needed).is_some_and(|done| !done.is_finished())
+}
+
 /// Blocks until the request `needed` for `peer` started by [`start`] finished (tests only).
 #[cfg(test)]
 pub(crate) fn wait_for_test(live: &LiveSession, peer: DataPeerId, needed: OpenChatRequest) {

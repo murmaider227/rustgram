@@ -826,7 +826,9 @@ impl DialogsPanel {
                                 }
                                 Ok(_) => {}
                                 Err(err) => {
-                                    action = Some(DialogsPanelAction::Toast(err));
+                                    action = Some(DialogsPanelAction::Toast(
+                                        tg_app_core::user_error::toast_error("widget", &err),
+                                    ));
                                 }
                             }
                         }

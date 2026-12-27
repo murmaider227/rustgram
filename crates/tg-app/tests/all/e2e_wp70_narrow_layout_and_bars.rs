@@ -977,6 +977,7 @@ fn live_wp70_all_rpc_wire_roundtrip() {
     // The searches and the privacy choice go out in the background: wait until they are answered.
     assert!(live.wait_panel_background_idle(std::time::Duration::from_secs(10)));
     crate::send_wait::wait_actions(&live);
+    crate::send_wait::wait_boxes(&live);
 
     // Assert every single TL constructor hit FakeRpcClient exactly once.
     for (name, ctor) in [

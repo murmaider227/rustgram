@@ -17,7 +17,7 @@
 //! - `Telegram/SourceFiles/api/api_suggest_post.cpp`
 //! - `Telegram/SourceFiles/data/data_saved_sublist.cpp`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ use crate::convert::{
     avatar_rgb_for_color_index, from_data_peer, message_to_history_message, now_unix_i32,
     peer_display_title, to_data_msg, to_data_peer, ui_text_to_data_text, ui_text_to_tl_entities,
 };
+use crate::list_loads::{Wanted, may_come_later};
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::section_sends::SentContent;
 use crate::session::LiveSession;
@@ -53,6 +54,7 @@ use tg_app_core::core_types::dto::sponsored::{
 use tg_app_core::core_types::dto::todo::{
     CreateTodoListRequest, TodoItemInput, TodoListAttachment, TodoTaskItem, TodoToggleBatcher,
 };
+use tg_app_core::history::backend::ServerList;
 use tg_app_core::history::backend::{
     HistoryMedia, HistoryMessage, Layer233ExtrasBackend, SendMessageExtended,
 };
@@ -73,6 +75,10 @@ struct Layer233LiveState {
     factcheck_batcher: FactCheckBatcher,
     can_edit_factcheck: bool,
     monoforum_sublists: HashMap<PeerId, Vec<MonoforumSublist>>,
+    /// Channels with further pages of people, where the next one starts, and how many there are.
+    monoforum_next: HashMap<PeerId, (tg_data::SavedDialogsOffset, usize)>,
+    /// People who wrote after the list was loaded.
+    monoforum_news: HashMap<PeerId, HashSet<PeerId>>,
     monoforum_messages: HashMap<(PeerId, PeerId), Vec<HistoryMessage>>,
     suggested_posts: HashMap<(PeerId, MsgId), SuggestedPostData>,
     random_seq: u64,
@@ -435,6 +441,68 @@ pub(crate) fn note_suggested_posts(
     });
 }
 
+/// Newer entries take the place of older ones; the last message decides the order.
+fn merge_people(list: &mut Vec<MonoforumSublist>, page: Vec<MonoforumSublist>) {
+    for person in page {
+        list.retain(|old| old.sublist_peer_id != person.sublist_peer_id);
+        list.push(person);
+    }
+    list.sort_by_key(|p| std::cmp::Reverse((p.last_date_unix, p.top_message_id.0)));
+}
+
+/// How many people wrote to a channel, while not all of them are here.
+pub(crate) fn direct_messages_total(live: &LiveSession, channel: PeerId) -> Option<usize> {
+    with_state(live, |st| {
+        let total = st.monoforum_next.get(&channel)?.1;
+        let here = st.monoforum_sublists.get(&channel).map_or(0, Vec::len);
+        Some(total.max(here))
+    })
+}
+
+/// `person` wrote to `channel`, or was answered.
+pub(crate) fn direct_message_came(bridge: &Arc<LiveBridgeState>, channel: PeerId, person: PeerId) {
+    let mut map = layer233_state_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(&(Arc::as_ptr(bridge) as usize))
+        && entry.state.monoforum_sublists.contains_key(&channel)
+    {
+        let news = entry.state.monoforum_news.entry(channel).or_default();
+        news.insert(person);
+    }
+}
+
+impl LiveSession {
+    fn load_new_people(&self, channel: PeerId) {
+        let waits = with_state(self, |st| {
+            let news = st.monoforum_news.get(&channel);
+            news.is_some_and(|news| !news.is_empty())
+        });
+        if !waits {
+            return;
+        }
+        self.load_list(Wanted::PeopleById(channel), move |live| {
+            let people: Vec<PeerId> = with_state(live, |st| {
+                let news = st.monoforum_news.get_mut(&channel);
+                news.map(std::mem::take).into_iter().flatten().collect()
+            });
+            for part in people.chunks(tg_data::SAVED_STALE_PER_REQUEST) {
+                let answer = live.load_direct_messages_of(channel, part);
+                if let Err(error) = answer.as_ref()
+                    && may_come_later(error)
+                {
+                    with_state(live, |st| {
+                        let news = st.monoforum_news.entry(channel).or_default();
+                        news.extend(people.iter().copied());
+                    });
+                    return answer;
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
 /// How far the direct messages with a person are read: own, theirs, and how many are not.
 pub(crate) fn direct_read_state(
     live: &LiveSession,
@@ -544,6 +612,181 @@ fn sponsored_message_from_tl(msg: &tl_enums::SponsoredMessage) -> SponsoredMessa
 // -----------------------------------------------------------------------------
 
 impl LiveSession {
+    /// Who wrote to the channel of `monoforum_peer_id`, and waits for it
+    /// (`SavedMessages::sendLoadMore`).
+    pub(crate) fn load_direct_messages(&self, monoforum_peer_id: PeerId) -> Result<(), String> {
+        let input_peer = resolve_input_peer(self, monoforum_peer_id)
+            .ok_or_else(|| "The channel is not known.".to_owned())?;
+        let next = with_state(self, |st| {
+            st.monoforum_next.get(&monoforum_peer_id).map(|next| next.0)
+        });
+        let offset = next.unwrap_or_default();
+        let offset_peer = if offset.peer_id.is_zero() {
+            tl_enums::InputPeer::Empty
+        } else {
+            read_session(self, |s| tg_api::convert::input_peer_for(s, offset.peer_id))
+        };
+        let req = tl_fns::messages::GetSavedDialogs {
+            // Match `SavedMessages::sendLoadMore` (`data/data_saved_messages.cpp:311`):
+            // always set `exclude_pinned = true`.
+            exclude_pinned: true,
+            parent_peer: Some(input_peer),
+            offset_date: offset.date,
+            offset_id: offset.id.as_i32().unwrap_or(0),
+            offset_peer,
+            limit: 100,
+            hash: 0,
+        };
+        let resp = invoke_rpc(self, req)?;
+        let slice_of = match &resp {
+            tl_enums::messages::SavedDialogs::Slice(slice) => usize::try_from(slice.count).ok(),
+            _ => None,
+        };
+        let page = self.take_direct_messages(monoforum_peer_id, resp)?;
+        let last = page.last().map(|last| tg_data::SavedDialogsOffset {
+            date: last.last_date_unix,
+            id: to_data_msg(last.top_message_id),
+            peer_id: to_data_peer(last.sublist_peer_id),
+        });
+        // The end, or a page out of order (`SavedMessages::sendLoadMore`).
+        let more = last.filter(|last| {
+            *last != offset && last.date > 0 && (offset.date == 0 || last.date <= offset.date)
+        });
+        with_state(self, |st| {
+            let list = st.monoforum_sublists.entry(monoforum_peer_id).or_default();
+            merge_people(list, page);
+            match slice_of.zip(more) {
+                Some((total, next)) => st.monoforum_next.insert(monoforum_peer_id, (next, total)),
+                None => st.monoforum_next.remove(&monoforum_peer_id),
+            };
+        });
+        Ok(())
+    }
+
+    /// People who wrote to the channel after their page (`SavedMessages::requestSomeStale`).
+    fn load_direct_messages_of(&self, channel: PeerId, people: &[PeerId]) -> Result<(), String> {
+        let parent = resolve_input_peer(self, channel)
+            .ok_or_else(|| "The channel is not known.".to_owned())?;
+        let ids = people.iter().filter_map(|&id| resolve_input_peer(self, id));
+        let resp = invoke_rpc(
+            self,
+            tl_fns::messages::GetSavedDialogsByID {
+                parent_peer: Some(parent),
+                ids: ids.collect(),
+            },
+        )?;
+        let page = self.take_direct_messages(channel, resp)?;
+        with_state(self, |st| {
+            merge_people(st.monoforum_sublists.entry(channel).or_default(), page);
+        });
+        Ok(())
+    }
+
+    /// Puts what the server sent into the session and returns who is in it.
+    fn take_direct_messages(
+        &self,
+        monoforum_peer_id: PeerId,
+        resp: tl_enums::messages::SavedDialogs,
+    ) -> Result<Vec<MonoforumSublist>, String> {
+        let (dialogs, messages, chats, users) = match resp {
+            tl_enums::messages::SavedDialogs::SavedDialogs(d) => {
+                (d.dialogs, d.messages, d.chats, d.users)
+            }
+            tl_enums::messages::SavedDialogs::Slice(d) => (d.dialogs, d.messages, d.chats, d.users),
+            tl_enums::messages::SavedDialogs::NotModified(_) => {
+                return Err("Nothing was sent.".to_owned());
+            }
+        };
+
+        let mut msg_previews: HashMap<i32, (String, i32)> = HashMap::new();
+        write_session(self, |s| {
+            apply_tl_users_and_chats(s, &users, &chats);
+            for dialog in &dialogs {
+                if let tl_enums::SavedDialog::MonoForumDialog(mf) = dialog
+                    && let Some(draft) = mf.draft.as_ref().and_then(tg_api::convert::draft_from_tl)
+                {
+                    let sublist = data_peer_from_tl(&mf.peer);
+                    let key = tg_data::DraftKey::cloud(tg_data::MsgId::ZERO, sublist);
+                    if key != tg_data::DraftKey::NONE {
+                        s.set_draft(to_data_peer(monoforum_peer_id), key, draft);
+                    }
+                }
+            }
+            let self_uid = s.self_user_id();
+            for tl_msg in &messages {
+                if let Some(m) = message_from_tl(tl_msg, self_uid) {
+                    let preview = crate::preview_text::message_preview_text(s, &m);
+                    msg_previews.insert(m.id.0 as i32, (preview, m.date));
+                    s.insert_message(m);
+                }
+            }
+        });
+
+        let sublists: Vec<MonoforumSublist> = read_session(self, |s| {
+            dialogs
+                .iter()
+                .map(|dlg| match dlg {
+                    tl_enums::SavedDialog::MonoForumDialog(mf) => {
+                        let sub_dp = data_peer_from_tl(&mf.peer);
+                        let title = peer_display_title(s, sub_dp);
+                        let color_idx = s.peer(sub_dp).map_or(0, |p| p.common().color_index);
+                        let (last_preview, last_date_unix) = msg_previews
+                            .get(&mf.top_message)
+                            .cloned()
+                            .unwrap_or_else(|| (String::new(), 0));
+                        let draft_text = mf.draft.as_ref().and_then(|d| match d {
+                            tl_enums::DraftMessage::DraftMessage(dm) => Some(dm.message.clone()),
+                            tl_enums::DraftMessage::Empty(_) => None,
+                        });
+                        MonoforumSublist {
+                            parent_peer_id: monoforum_peer_id,
+                            sublist_peer_id: from_data_peer(sub_dp),
+                            title,
+                            avatar_rgb: avatar_rgb_for_color_index(color_idx),
+                            top_message_id: MsgId(mf.top_message),
+                            last_preview,
+                            last_date_unix,
+                            read_inbox_max_id: MsgId(mf.read_inbox_max_id),
+                            read_outbox_max_id: MsgId(mf.read_outbox_max_id),
+                            unread_count: mf.unread_count.max(0) as u32,
+                            unread_reactions_count: mf.unread_reactions_count.max(0) as u32,
+                            unread_mark: mf.unread_mark,
+                            nopaid_messages_exception: mf.nopaid_messages_exception,
+                            draft_text,
+                        }
+                    }
+                    tl_enums::SavedDialog::SavedDialog(sd) => {
+                        let sub_dp = data_peer_from_tl(&sd.peer);
+                        let title = peer_display_title(s, sub_dp);
+                        let color_idx = s.peer(sub_dp).map_or(0, |p| p.common().color_index);
+                        let (last_preview, last_date_unix) = msg_previews
+                            .get(&sd.top_message)
+                            .cloned()
+                            .unwrap_or_else(|| (String::new(), 0));
+                        MonoforumSublist {
+                            parent_peer_id: monoforum_peer_id,
+                            sublist_peer_id: from_data_peer(sub_dp),
+                            title,
+                            avatar_rgb: avatar_rgb_for_color_index(color_idx),
+                            top_message_id: MsgId(sd.top_message),
+                            last_preview,
+                            last_date_unix,
+                            read_inbox_max_id: MsgId(0),
+                            read_outbox_max_id: MsgId(0),
+                            unread_count: 0,
+                            unread_reactions_count: 0,
+                            unread_mark: false,
+                            nopaid_messages_exception: false,
+                            draft_text: None,
+                        }
+                    }
+                })
+                .collect()
+        });
+
+        Ok(sublists)
+    }
+
     /// Configures whether this account may edit fact-checks (`appConfig.can_edit_factcheck`).
     pub fn set_can_edit_factcheck_config(&self, allowed: bool) {
         with_state(self, |st| st.can_edit_factcheck = allowed);
@@ -1038,127 +1281,19 @@ impl Layer233ExtrasBackend for LiveSession {
     }
 
     fn monoforum_sublists(&mut self, monoforum_peer_id: PeerId) -> Vec<MonoforumSublist> {
-        if let Some(cached) = with_state(self, |st| {
+        let known = with_state(self, |st| {
             st.monoforum_sublists.get(&monoforum_peer_id).cloned()
-        }) {
-            return cached;
+        });
+        if known.is_some() {
+            self.load_new_people(monoforum_peer_id);
         }
-        let Some(input_peer) = resolve_input_peer(self, monoforum_peer_id) else {
-            return Vec::new();
-        };
-        let req = tl_fns::messages::GetSavedDialogs {
-            // Match `SavedMessages::sendLoadMore` (`data/data_saved_messages.cpp:311`):
-            // always set `exclude_pinned = true`.
-            exclude_pinned: true,
-            parent_peer: Some(input_peer),
-            offset_date: 0,
-            offset_id: 0,
-            offset_peer: tl_enums::InputPeer::Empty,
-            limit: 100,
-            hash: 0,
-        };
-        let Ok(resp) = invoke_rpc(self, req) else {
-            return Vec::new();
-        };
-        let (dialogs, messages, chats, users) = match resp {
-            tl_enums::messages::SavedDialogs::SavedDialogs(d) => {
-                (d.dialogs, d.messages, d.chats, d.users)
-            }
-            tl_enums::messages::SavedDialogs::Slice(d) => (d.dialogs, d.messages, d.chats, d.users),
-            tl_enums::messages::SavedDialogs::NotModified(_) => return Vec::new(),
-        };
-
-        let mut msg_previews: HashMap<i32, (String, i32)> = HashMap::new();
-        write_session(self, |s| {
-            apply_tl_users_and_chats(s, &users, &chats);
-            for dialog in &dialogs {
-                if let tl_enums::SavedDialog::MonoForumDialog(mf) = dialog
-                    && let Some(draft) = mf.draft.as_ref().and_then(tg_api::convert::draft_from_tl)
-                {
-                    let sublist = data_peer_from_tl(&mf.peer);
-                    let key = tg_data::DraftKey::cloud(tg_data::MsgId::ZERO, sublist);
-                    if key != tg_data::DraftKey::NONE {
-                        s.set_draft(to_data_peer(monoforum_peer_id), key, draft);
-                    }
-                }
-            }
-            let self_uid = s.self_user_id();
-            for tl_msg in &messages {
-                if let Some(m) = message_from_tl(tl_msg, self_uid) {
-                    let preview = tg_session::runtime::format_message_preview(&m);
-                    msg_previews.insert(m.id.0 as i32, (preview, m.date));
-                    s.insert_message(m);
-                }
-            }
-        });
-
-        let sublists: Vec<MonoforumSublist> = read_session(self, |s| {
-            dialogs
-                .iter()
-                .map(|dlg| match dlg {
-                    tl_enums::SavedDialog::MonoForumDialog(mf) => {
-                        let sub_dp = data_peer_from_tl(&mf.peer);
-                        let title = peer_display_title(s, sub_dp);
-                        let color_idx = s.peer(sub_dp).map_or(0, |p| p.common().color_index);
-                        let (last_preview, last_date_unix) = msg_previews
-                            .get(&mf.top_message)
-                            .cloned()
-                            .unwrap_or_else(|| (String::new(), 0));
-                        let draft_text = mf.draft.as_ref().and_then(|d| match d {
-                            tl_enums::DraftMessage::DraftMessage(dm) => Some(dm.message.clone()),
-                            tl_enums::DraftMessage::Empty(_) => None,
-                        });
-                        MonoforumSublist {
-                            parent_peer_id: monoforum_peer_id,
-                            sublist_peer_id: from_data_peer(sub_dp),
-                            title,
-                            avatar_rgb: avatar_rgb_for_color_index(color_idx),
-                            top_message_id: MsgId(mf.top_message),
-                            last_preview,
-                            last_date_unix,
-                            read_inbox_max_id: MsgId(mf.read_inbox_max_id),
-                            read_outbox_max_id: MsgId(mf.read_outbox_max_id),
-                            unread_count: mf.unread_count.max(0) as u32,
-                            unread_reactions_count: mf.unread_reactions_count.max(0) as u32,
-                            unread_mark: mf.unread_mark,
-                            nopaid_messages_exception: mf.nopaid_messages_exception,
-                            draft_text,
-                        }
-                    }
-                    tl_enums::SavedDialog::SavedDialog(sd) => {
-                        let sub_dp = data_peer_from_tl(&sd.peer);
-                        let title = peer_display_title(s, sub_dp);
-                        let color_idx = s.peer(sub_dp).map_or(0, |p| p.common().color_index);
-                        let (last_preview, last_date_unix) = msg_previews
-                            .get(&sd.top_message)
-                            .cloned()
-                            .unwrap_or_else(|| (String::new(), 0));
-                        MonoforumSublist {
-                            parent_peer_id: monoforum_peer_id,
-                            sublist_peer_id: from_data_peer(sub_dp),
-                            title,
-                            avatar_rgb: avatar_rgb_for_color_index(color_idx),
-                            top_message_id: MsgId(sd.top_message),
-                            last_preview,
-                            last_date_unix,
-                            read_inbox_max_id: MsgId(0),
-                            read_outbox_max_id: MsgId(0),
-                            unread_count: 0,
-                            unread_reactions_count: 0,
-                            unread_mark: false,
-                            nopaid_messages_exception: false,
-                            draft_text: None,
-                        }
-                    }
-                })
-                .collect()
-        });
-
-        with_state(self, |st| {
-            st.monoforum_sublists
-                .insert(monoforum_peer_id, sublists.clone());
-        });
-        sublists
+        known.unwrap_or_else(|| {
+            let list = ServerList::DirectMessages(monoforum_peer_id);
+            self.load_list(list, move |live| {
+                live.load_direct_messages(monoforum_peer_id)
+            });
+            Vec::new()
+        })
     }
 
     fn monoforum_sublist_messages(

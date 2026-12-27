@@ -72,7 +72,7 @@ impl EditHistoryVisibilityBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("edit peer extras", &err));
                 Err(err)
             }
         }
@@ -193,7 +193,7 @@ impl EditGroupStickersBoxState {
         if sticker_changed || !emoji_changed {
             let set_ref = slug_to_sticker_ref(&next_sticker);
             if let Err(err) = backend.set_channel_sticker_set(self.peer_id, set_ref) {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("edit peer extras", &err));
                 return Err(err);
             }
             self.initial_sticker_short_name = next_sticker.clone();
@@ -202,7 +202,7 @@ impl EditGroupStickersBoxState {
         if emoji_changed {
             let emoji_ref = slug_to_sticker_ref(&next_emoji);
             if let Err(err) = backend.set_channel_emoji_sticker_set(self.peer_id, emoji_ref) {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("edit peer extras", &err));
                 return Err(err);
             }
             self.initial_emoji_short_name = next_emoji.clone();
@@ -216,13 +216,13 @@ impl EditGroupStickersBoxState {
     pub fn clear_all(&mut self, backend: &mut dyn InfoBackend) -> Result<(), String> {
         if let Err(err) = backend.set_channel_sticker_set(self.peer_id, ChannelStickerSetRef::Empty)
         {
-            self.error = Some(err.clone());
+            self.error = Some(tg_app_core::user_error::box_error("edit peer extras", &err));
             return Err(err);
         }
         if let Err(err) =
             backend.set_channel_emoji_sticker_set(self.peer_id, ChannelStickerSetRef::Empty)
         {
-            self.error = Some(err.clone());
+            self.error = Some(tg_app_core::user_error::box_error("edit peer extras", &err));
             return Err(err);
         }
         self.sticker_short_name.clear();

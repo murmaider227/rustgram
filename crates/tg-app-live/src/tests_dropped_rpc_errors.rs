@@ -254,7 +254,10 @@ fn a_pin_in_a_folder_drops_no_chat_that_is_not_loaded_yet() {
         &[data_peer(), unknown],
         &[],
     );
+    // The refusal does not come before the click was looked at.
+    rpc.hold();
     assert!(live.toggle_pin(peer(), FOLDER), "it shows at once");
+    rpc.answer();
     assert!(live.wait_chat_actions(Duration::from_secs(10)));
     let pinned = live.read_session(|s| s.filters().get(5).expect("folder").pinned.clone());
     assert!(pinned.is_empty(), "the pin is taken back: {pinned:?}");

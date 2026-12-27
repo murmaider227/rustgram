@@ -11,16 +11,12 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use super::*;
-use tg_app_core::history::backend::{HistorySlice, Loadable};
+use crate::list_loads::retry_after;
+use tg_app_core::history::backend::{HistorySlice, Loadable, ServiceAction as UiServiceAction};
 use tg_app_core::history::places::{HeldRange, PageAt, comments_divider, held_of, page_of};
 
 /// Most messages of a place that stay when nothing shows it any more.
 const KEPT_WHEN_CLOSED: usize = 2 * SECTION_HISTORY_LIMIT as usize;
-/// A failed page is asked for again only after this time (the list asks every frame), twice as
-/// long after every further failure: the comments of a deleted post never come.
-const RETRY_AFTER: Duration = Duration::from_secs(2);
-/// The longest pause is `RETRY_AFTER` doubled this many times.
-const MAX_DOUBLED: u32 = 5;
 const NEWEST: i32 = i32::MAX;
 
 /// Message numbers known without a gap: from (0: from the first message on) and to ([`NEWEST`]:
@@ -66,10 +62,6 @@ enum Request {
     Done(u32),
     /// Refused at that moment, so many times in a row.
     Failed(Instant, u32),
-}
-
-fn retry_after(times: u32) -> Duration {
-    RETRY_AFTER * 2_u32.pow(times.saturating_sub(1).min(MAX_DOUBLED))
 }
 
 /// What is loaded and asked for, by place.
@@ -174,6 +166,12 @@ pub(super) fn thread_root_of(session: &Session, message: &tg_data::Message) -> O
     if let Some(topic) = message.topic_root_id() {
         return Some(from_data_msg(topic));
     }
+    // The notice about a new topic is its first message.
+    if let MessageContent::Service(action) = &message.content
+        && matches!(**action, tg_data::ServiceAction::TopicCreate { .. })
+    {
+        return Some(from_data_msg(message.id));
+    }
     let in_forum = session
         .peer(message.peer_id)
         .and_then(tg_data::Peer::as_channel)
@@ -200,6 +198,7 @@ pub(crate) async fn message_added(session: &Arc<RwLock<Session>>, id: DataFullMs
     let state = &mut *guard;
     let (peer, msg_id) = (from_data_peer(id.peer), from_data_msg(id.msg));
     if let Some(root) = thread_root_of(&session, message) {
+        list_pages::topic_message(state, &session, message, root);
         let topic = state.topic_messages.get_mut(&(peer, root));
         let topic = topic.map(|list| (root, list));
         let comments = state
@@ -222,7 +221,9 @@ pub(crate) async fn message_added(session: &Arc<RwLock<Session>>, id: DataFullMs
         }
     }
     let has = |lists: &HashMap<(PeerId, PeerId), _>| lists.keys().any(|(p, _)| *p == peer);
-    let of_a_person = has(&state.saved_sublist_messages) || has(&state.pages.direct);
+    let of_a_person = has(&state.saved_sublist_messages)
+        || has(&state.pages.direct)
+        || state.saved_sublists_loaded.contains(&peer);
     !of_a_person || state.pages.heard.contains(&(peer, msg_id))
 }
 
@@ -239,6 +240,7 @@ pub(crate) fn message_unheard(session: &Arc<RwLock<Session>>, peer: PeerId, id: 
     let unheard = !state.pages.heard.contains(&(peer, id));
     if unheard {
         open_ends(&mut state, Some(peer));
+        list_pages::restart(&mut state, ServerList::SavedChats(peer));
     }
     unheard
 }
@@ -331,11 +333,17 @@ impl Hidden {
 }
 
 /// The session has let go of a message: it was deleted, whoever said so.
-pub(crate) fn message_deleted(session: &Arc<RwLock<Session>>, peer: PeerId, id: MsgId) {
+pub(crate) fn message_deleted(
+    session: &Arc<RwLock<Session>>,
+    held: &Session,
+    peer: PeerId,
+    id: MsgId,
+) {
     if id.0 > 0
         && let Some(state) = known_sections_state(session)
         && let Ok(mut state) = state.lock()
     {
+        list_pages::topic_message_deleted(&mut state, held, peer, id);
         forget_deleted(&mut state, peer, &HashSet::from([id.0]));
     }
 }
@@ -781,6 +789,13 @@ impl LiveSession {
 
     /// Whether the page `at` can be cut from what is loaded; asks for it otherwise.
     fn place_ready(&self, place: SendPlace, at: PageAt) -> Loadable<()> {
+        if let ThreadKey::Topic {
+            peer_id,
+            topic_root_id,
+        } = place.thread
+        {
+            self.topic_opened(peer_id, topic_root_id);
+        }
         let state = sections_state_for(self);
         let opening = match at {
             PageAt::Around(MsgId::SHOW_AT_UNREAD) => self.opening_anchor(place),
@@ -1334,7 +1349,12 @@ pub(super) fn mark_thread(message: &mut HistoryMessage, thread: ThreadKey) {
         }
         | ThreadKey::Replies {
             root_msg_id: root, ..
-        } => message.extra.thread_id = Some(root),
+        } => {
+            message.extra.thread_id = Some(root);
+            if let Some(UiServiceAction::AboutTopic { inside, .. }) = &message.service {
+                message.service = Some(UiServiceAction::Custom(inside.clone()));
+            }
+        }
         ThreadKey::SavedSublist {
             sublist_peer_id, ..
         } => message.extra.saved_from_peer = Some(sublist_peer_id),
@@ -1361,11 +1381,5 @@ mod tests {
         loaded.add(Interval { from: 18, to: 50 });
         assert_eq!(loaded.0.len(), 1);
         assert_eq!(loaded.around(15).map(|i| i.to), Some(NEWEST));
-    }
-
-    #[test]
-    fn a_page_that_keeps_failing_is_asked_for_less_and_less() {
-        let waits: Vec<u64> = (1..=8).map(|times| retry_after(times).as_secs()).collect();
-        assert_eq!(waits, [2, 4, 8, 16, 32, 64, 64, 64]);
     }
 }

@@ -109,6 +109,8 @@ mod tests_article_bar;
 #[cfg(test)]
 mod tests_attach_files;
 #[cfg(test)]
+mod tests_bidi;
+#[cfg(test)]
 mod tests_bubble_layout_snap;
 #[cfg(test)]
 mod tests_chat_search;
@@ -127,7 +129,13 @@ mod tests_file_entry;
 #[cfg(test)]
 mod tests_hostile_entities;
 #[cfg(test)]
+mod tests_join;
+#[cfg(test)]
 mod tests_large_emoji_snap;
+#[cfg(test)]
+mod tests_lists_review;
+#[cfg(test)]
+mod tests_lists_that_do_not_come;
 #[cfg(test)]
 mod tests_local_and_unread;
 #[cfg(test)]
@@ -153,7 +161,11 @@ mod tests_places;
 #[cfg(test)]
 mod tests_places_snap;
 #[cfg(test)]
+mod tests_reaction_flight;
+#[cfg(test)]
 mod tests_reactions_row_snap;
+#[cfg(test)]
+mod tests_report_reaction;
 #[cfg(test)]
 mod tests_round_video;
 #[cfg(test)]
@@ -167,7 +179,11 @@ mod tests_sec3a;
 #[cfg(test)]
 mod tests_send_box;
 #[cfg(test)]
+mod tests_service_snap;
+#[cfg(test)]
 mod tests_shortcuts;
+#[cfg(test)]
+mod tests_silent_server;
 #[cfg(test)]
 mod tests_slow_server;
 #[cfg(test)]
@@ -180,6 +196,8 @@ mod tests_tgb2971_pull;
 mod tests_tgb3012_name_colors;
 #[cfg(test)]
 mod tests_tgb3161_corner_buttons;
+#[cfg(test)]
+mod tests_topic_icons;
 #[cfg(test)]
 mod tests_transcribe_failure_snap;
 #[cfg(test)]
@@ -557,6 +575,15 @@ pub enum HistoryAction {
     },
 }
 
+/// A reaction on its way from the menu to its button.
+#[derive(Debug)]
+struct ReactionFlight {
+    msg_id: MsgId,
+    key: String,
+    from: Option<Pos2>,
+    since: f64,
+}
+
 /// Complete stateful chat history view (`HistoryWidget`).
 ///
 /// Retains `Default`, `Debug`, `request_scroll_to_bottom`, and `show(...)` compatibility with
@@ -733,6 +760,11 @@ pub struct HistoryWidget {
     /// Deleted messages waiting for the frame they dissolve from (TGB-3011).
     pending_dissolve: Option<delete_dissolve::PendingDissolve>,
     fly_effects: tg_ui::effects::FlyEffectsManager,
+    /// What the chat says while its first page is not there, and when it is asked for again.
+    first_page: place_list::FirstPage,
+    ask_first_page_at: f64,
+    /// A reaction whose button was not painted yet.
+    reaction_flight: Option<ReactionFlight>,
     /// The text message flying from the field into the list (`MessageSendingTextFlight`).
     send_flight: Option<send_flight::SendFlight>,
     effects_chat_enabled: bool,
@@ -953,6 +985,9 @@ impl HistoryWidget {
             thanos_effect: tg_ui::effects::ThanosEffect::new(),
             pending_dissolve: None,
             fly_effects: tg_ui::effects::FlyEffectsManager::new(),
+            first_page: place_list::FirstPage::default(),
+            ask_first_page_at: 0.0,
+            reaction_flight: None,
             send_flight: None,
             effects_chat_enabled: true,
             effects_reactions_enabled: true,
@@ -1869,7 +1904,10 @@ impl HistoryWidget {
                 );
                 self.reload_active_peer(backend);
             }
-            Err(err) => self.show_toast(err, now_secs),
+            Err(err) => self.show_toast(
+                tg_app_core::user_error::toast_error("history", &err),
+                now_secs,
+            ),
         }
     }
 
@@ -2486,7 +2524,10 @@ impl HistoryWidget {
             }
             Err(err) => {
                 self.attach_box = Some(box_state);
-                self.show_toast(err, now_secs);
+                self.show_toast(
+                    tg_app_core::user_error::toast_error("history", &err),
+                    now_secs,
+                );
             }
         }
     }
@@ -2536,6 +2577,46 @@ impl HistoryWidget {
             | tg_core::settings::InputSubmitSettings::Both
             | tg_core::settings::InputSubmitSettings::None => SendShortcut::Enter,
         };
+    }
+
+    /// Opens the list of who reacted to `msg_id`.
+    fn open_who_reacted(
+        &mut self,
+        msg_id: MsgId,
+        peer_info: &HistoryPeerInfo,
+        backend: &dyn HistoryBackend,
+        now_secs: f64,
+    ) {
+        let peer_id = peer_info.summary.id;
+        let summary = self
+            .find_loaded_message(msg_id)
+            .map(|m| m.reactions.clone())
+            .unwrap_or_default();
+        let can_moderate = peer_info.can_delete
+            && !msg_id.is_old_part()
+            && matches!(peer_info.summary.kind, PeerKind::Group | PeerKind::Channel);
+        let has_paid = summary.iter().any(|r| r.emoji == "⭐" || r.emoji == "★");
+        let paid_privacy = if has_paid {
+            Some(
+                backend
+                    .as_chat_helpers_backend()
+                    .and_then(|ch| ch.paid_reaction_privacy(false).ok())
+                    .unwrap_or(tg_app_core::chat_helpers::backend::PaidReactionPrivacy::Default),
+            )
+        } else {
+            None
+        };
+        match backend.message_reactions_list(peer_id, msg_id, None, None, PEER_LIST_PAGE_LIMIT) {
+            Ok(page) => {
+                let modal = ReactionsListWidget::new(peer_id, msg_id, summary, page)
+                    .with_moderation(can_moderate)
+                    .with_paid_privacy(paid_privacy);
+                self.who_reacted_modal = Some(modal);
+            }
+            Err(err) => {
+                self.show_user_error(tg_app_core::user_error::reactions_list(&err), now_secs)
+            }
+        }
     }
 
     fn thanos_policy(&self) -> tg_ui::effects::ThanosPolicy {
@@ -2976,7 +3057,7 @@ impl HistoryWidget {
                     self.admin_log.show(ui, rect, sp, backend, &colors)
                 }
             };
-            let field = self.show_place_field(ui, read_only.as_deref(), &look, backend, now_secs);
+            let field = self.show_place_field(ui, read_only.as_ref(), &look, backend, now_secs);
             let action = self
                 .finish_place(ui, rect, &look, backend, now_secs)
                 .or(field);
@@ -3055,6 +3136,8 @@ impl HistoryWidget {
             }
             backend.set_history_open(peer_id, true);
             self.active_peer = peer_id;
+            self.first_page.is_here();
+            self.stop_flights();
             self.pinned_bar_index = 0;
             self.search_open = false;
             self.search_query.clear();
@@ -3099,6 +3182,14 @@ impl HistoryWidget {
             // `HistoryWidget::newItemAdded`, `itemEdited`, `itemRemoved`). While the first page
             // loads they wait: the page includes them.
             self.sync_live_history_updates(peer_id, &peer_info, backend, ui.ctx());
+            // The first page did not come: the backend is asked again, and waits longer after
+            // every failure.
+            if self.inner.first_page_missing() && now_secs >= self.ask_first_page_at {
+                self.ask_first_page_at = now_secs + 0.5;
+                let kind = peer_info.summary.kind;
+                self.inner
+                    .load_peer(peer_id, MsgId::SHOW_AT_UNREAD, backend, kind);
+            }
         }
         self.begin_files(ui, rect, Some(FilePlace::chat(peer_id)), backend, now_secs);
         self.give_back_to_field(SendPlace::scheduled(peer_id, None), backend, now_secs);
@@ -3843,7 +3934,7 @@ impl HistoryWidget {
         let bot_start = peer_info.summary.can_send
             && is_bot_chat
             && (self.bot_start_tokens.contains_key(&peer_id)
-                || (self.inner.messages().is_empty() && !self.inner.is_loading_peer()));
+                || (self.inner.messages().is_empty() && !self.inner.first_page_missing()));
         self.bot_start_shown = bot_start;
 
         // 5. Compute bottom reply keyboard & compose controls heights & rects.
@@ -3918,7 +4009,10 @@ impl HistoryWidget {
                     self.show_toast("Stopped bot response", now_secs);
                 }
                 Ok(false) => {}
-                Err(err) => self.show_toast(err, now_secs),
+                Err(err) => self.show_toast(
+                    tg_app_core::user_error::toast_error("history", &err),
+                    now_secs,
+                ),
             }
         }
 
@@ -3954,6 +4048,12 @@ impl HistoryWidget {
             bot_snapshot.as_ref().is_some_and(|s| s.bot_verified),
             backend,
         );
+        if self.inner.first_page_missing() {
+            let failed = !self.inner.is_loading_peer();
+            self.first_page.show(ui, list_rect, failed, &colors);
+        } else {
+            self.first_page.is_here();
+        }
         self.request_dissolve_snapshot(ui.ctx());
         let flight_row = self.inner.take_send_flight_row();
         if let Some(flight) = self.send_flight.as_mut()
@@ -3982,7 +4082,7 @@ impl HistoryWidget {
 
         // 6b. Empty bot chat info header ("What can this bot do?" + START button).
         if self.inner.messages().is_empty()
-            && !self.inner.is_loading_peer()
+            && !self.inner.first_page_missing()
             && is_bot_chat
             && let Some(ref snap) = bot_snapshot
         {
@@ -4531,6 +4631,63 @@ impl HistoryWidget {
         self.show_bot_modal(ui, rect, peer_id, backend, palette, now_secs)
     }
 
+    /// The reaction `key` was put on `msg_id`: it flies from `from` (the menu) to its button, once
+    /// the list has painted it. Without `from` it only shines at the button
+    /// (`Message::animateReaction`).
+    fn fly_reaction(&mut self, msg_id: MsgId, key: String, from: Option<Pos2>, now_secs: f64) {
+        self.list_mut()
+            .look_for_reaction(Some((msg_id, key.clone())));
+        self.reaction_flight = Some(ReactionFlight {
+            msg_id,
+            key,
+            from,
+            since: now_secs,
+        });
+    }
+
+    /// Where the last reaction in the air started and where it lands (tests only).
+    #[cfg(test)]
+    pub(crate) fn reaction_flight_path(&self) -> Option<(Rect, Rect)> {
+        self.fly_effects.last_reaction_path()
+    }
+
+    fn start_reaction_flight(&mut self, tint: egui::Color32, now_secs: f64) {
+        let Some(flight) = &self.reaction_flight else {
+            return;
+        };
+        let Some(button) = self.list().found_reaction() else {
+            // The message went off screen, or another chat was opened.
+            if now_secs - flight.since > 1.0 {
+                self.reaction_flight = None;
+                self.list_mut().look_for_reaction(None);
+            }
+            return;
+        };
+        let Some(flight) = self.reaction_flight.take() else {
+            return;
+        };
+        self.list_mut().look_for_reaction(None);
+        // The picture stands at the left of the button, the number behind it.
+        let side = button.height().min(20.0);
+        let picture = Pos2::new(button.left() + button.height() * 0.5, button.center().y);
+        let target = Rect::from_center_size(picture, Vec2::splat(side));
+        let mut lands_at = now_secs;
+        if let Some(from) = flight.from {
+            let from = Rect::from_center_size(from, Vec2::splat(26.0));
+            let mut args = tg_ui::effects::ReactionFlyArgs::new(flight.key.clone(), from, target);
+            args.tint = tint;
+            let duration = f64::from(tg_ui::effects::fly::REACTION_FLY_DURATION_MS) / 1000.0;
+            if self
+                .fly_effects
+                .push_reaction_fly(args, now_secs, self.fly_policy())
+            {
+                lands_at += duration;
+            }
+        }
+        self.reactions_picker
+            .trigger_burst(flight.msg_id, &flight.key, target, lands_at);
+    }
+
     /// Reaction bursts, message effects, dust of deleted messages and the reactions picker, above
     /// the list in `list_rect`.
     fn show_effects_and_picker(
@@ -4544,6 +4701,7 @@ impl HistoryWidget {
     ) {
         let thanos_pol = self.thanos_policy();
         let fly_pol = self.fly_policy();
+        self.start_reaction_flight(colors.accent, now_secs);
         self.thanos_effect.paint(ui, now_secs, thanos_pol);
         self.fly_effects.paint(ui, now_secs, fly_pol);
         self.reactions_picker
@@ -4574,24 +4732,12 @@ impl HistoryWidget {
                         && let Some(mut copy) = self.find_loaded_message(mid).cloned()
                     {
                         copy.reactions = updated;
+                        let from = ui.ctx().pointer_latest_pos();
+                        let from = from.unwrap_or(self.reactions_picker.anchor_pos);
+                        let added = copy.reactions.iter().any(|r| r.chosen && r.emoji == emoji);
                         self.list_mut().update_message_in_place(copy);
-                        if self.last_list_rect.is_positive() {
-                            let from = Rect::from_center_size(
-                                self.reactions_picker.anchor_pos,
-                                Vec2::splat(26.0),
-                            );
-                            let to = Rect::from_center_size(
-                                Pos2::new(
-                                    self.last_list_rect.center().x,
-                                    (self.reactions_picker.anchor_pos.y + 42.0)
-                                        .min(self.last_list_rect.bottom() - 24.0),
-                                ),
-                                Vec2::splat(20.0),
-                            );
-                            let mut args = tg_ui::effects::ReactionFlyArgs::new(emoji, from, to);
-                            args.tint = colors.accent;
-                            self.fly_effects
-                                .push_reaction_fly(args, now_secs, self.fly_policy());
+                        if added {
+                            self.fly_reaction(mid, emoji, Some(from), now_secs);
                         }
                     }
                 }
@@ -4667,7 +4813,10 @@ impl HistoryWidget {
                 Some("/start".to_owned())
             }
             Err(err) => {
-                self.show_toast(err, now_secs);
+                self.show_toast(
+                    tg_app_core::user_error::toast_error("history", &err),
+                    now_secs,
+                );
                 None
             }
         }
@@ -5775,23 +5924,11 @@ impl HistoryWidget {
                         && let Some(mut copy) = self.find_loaded_message(msg_id).cloned()
                     {
                         copy.reactions = updated_reactions;
+                        let added = copy.reactions.iter().any(|r| r.chosen && r.emoji == emoji);
                         self.list_mut().update_message_in_place(copy);
-                        self.reactions_picker
-                            .trigger_burst(msg_id, &emoji, now_secs);
-                        if self.last_list_rect.is_positive() {
-                            let target = Rect::from_center_size(
-                                self.last_list_rect.center(),
-                                Vec2::splat(20.0),
-                            );
-                            let from = Rect::from_center_size(
-                                Pos2::new(target.center().x - 36.0, target.center().y - 28.0),
-                                Vec2::splat(24.0),
-                            );
-                            self.fly_effects.push_reaction_fly(
-                                tg_ui::effects::ReactionFlyArgs::new(emoji, from, target),
-                                now_secs,
-                                self.fly_policy(),
-                            );
+                        let from = self.list_mut().take_reaction_picked_at();
+                        if added {
+                            self.fly_reaction(msg_id, emoji, from, now_secs);
                         }
                     }
                 }
@@ -5864,19 +6001,28 @@ impl HistoryWidget {
                         && let Err(err) =
                             backend.toggle_saved_gif_from_message(peer_id, msg_id, true)
                     {
-                        self.show_toast(err, now_secs);
+                        self.show_toast(
+                            tg_app_core::user_error::toast_error("history", &err),
+                            now_secs,
+                        );
                     }
                 }
                 InnerEvent::FaveSticker(msg_id) => {
                     match backend.toggle_faved_sticker_from_message(peer_id, msg_id, true) {
                         Ok(_) => self.show_toast("Sticker added to favorites", now_secs),
-                        Err(err) => self.show_toast(err, now_secs),
+                        Err(err) => self.show_toast(
+                            tg_app_core::user_error::toast_error("history", &err),
+                            now_secs,
+                        ),
                     }
                 }
                 InnerEvent::SaveRingtone(msg_id) => {
                     match backend.toggle_saved_ringtone_from_message(peer_id, msg_id, true) {
                         Ok(_) => self.show_toast("Saved for notifications", now_secs),
-                        Err(err) => self.show_toast(err, now_secs),
+                        Err(err) => self.show_toast(
+                            tg_app_core::user_error::toast_error("history", &err),
+                            now_secs,
+                        ),
                     }
                 }
                 InnerEvent::TapInteractiveEmoji {
@@ -5920,7 +6066,10 @@ impl HistoryWidget {
                             );
                             self.reload_active_peer(backend);
                         }
-                        Err(err) => self.show_toast(err, now_secs),
+                        Err(err) => self.show_toast(
+                            tg_app_core::user_error::toast_error("history", &err),
+                            now_secs,
+                        ),
                     }
                 }
                 InnerEvent::ToggleSummary(msg_id) => {
@@ -5933,7 +6082,10 @@ impl HistoryWidget {
                         }
                         Err(err) => {
                             self.list_mut().invalidate_message_layout(msg_id);
-                            self.show_toast(err, now_secs);
+                            self.show_toast(
+                                tg_app_core::user_error::toast_error("history", &err),
+                                now_secs,
+                            );
                         }
                     }
                 }
@@ -5972,7 +6124,10 @@ impl HistoryWidget {
                                 now_secs,
                             );
                         }
-                        Err(err) => self.show_toast(err, now_secs),
+                        Err(err) => self.show_toast(
+                            tg_app_core::user_error::toast_error("history", &err),
+                            now_secs,
+                        ),
                     }
                 }
                 // Only direct messages and the scheduled list have these (`place_list.rs`).
@@ -6069,44 +6224,7 @@ impl HistoryWidget {
                     self.reactions_picker.open(msg_id, pos);
                 }
                 InnerEvent::OpenWhoReacted(msg_id) => {
-                    let summary = self
-                        .find_loaded_message(msg_id)
-                        .map(|m| m.reactions.clone())
-                        .unwrap_or_default();
-                    let can_moderate = peer_info.can_delete
-                        && !msg_id.is_old_part()
-                        && matches!(peer_info.summary.kind, PeerKind::Group | PeerKind::Channel);
-                    let has_paid = summary.iter().any(|r| r.emoji == "⭐" || r.emoji == "★");
-                    let paid_privacy = if has_paid {
-                        Some(
-                            backend
-                                .as_chat_helpers_backend()
-                                .and_then(|ch| ch.paid_reaction_privacy(false).ok())
-                                .unwrap_or(
-                                    tg_app_core::chat_helpers::backend::PaidReactionPrivacy::Default,
-                                ),
-                        )
-                    } else {
-                        None
-                    };
-                    match backend.message_reactions_list(
-                        peer_id,
-                        msg_id,
-                        None,
-                        None,
-                        PEER_LIST_PAGE_LIMIT,
-                    ) {
-                        Ok(page) => {
-                            let modal = ReactionsListWidget::new(peer_id, msg_id, summary, page)
-                                .with_moderation(can_moderate)
-                                .with_paid_privacy(paid_privacy);
-                            self.who_reacted_modal = Some(modal);
-                        }
-                        Err(err) => self.show_user_error(
-                            tg_app_core::user_error::reactions_list(&err),
-                            now_secs,
-                        ),
-                    }
+                    self.open_who_reacted(msg_id, peer_info, backend, now_secs);
                 }
                 InnerEvent::TogglePaidReactionPrivacy(msg_id) => {
                     if let Some(ch) = backend.as_chat_helpers_backend_mut() {
@@ -6139,19 +6257,15 @@ impl HistoryWidget {
                     }
                 }
                 InnerEvent::ReportMessageReaction(msg_id) => {
-                    let target_peer = backend
-                        .message_reactions_list(peer_id, msg_id, None, None, 10)
-                        .ok()
-                        .and_then(|page| {
-                            page.entries
-                                .into_iter()
-                                .find(|e| !e.is_my)
-                                .map(|e| e.peer_id)
-                        })
-                        .or_else(|| self.find_loaded_message(msg_id).map(|m| m.from_id));
-                    if let Some(reaction_peer_id) = target_peer
-                        && let Some(ch) = backend.as_chat_helpers_backend()
-                    {
+                    // The report names one person (`Api::ReportReaction`): who it is about is
+                    // chosen in the list, unless only one other person reacted.
+                    let Some(reaction_peer_id) =
+                        inner::only_other_reactor(backend, peer_id, msg_id)
+                    else {
+                        self.open_who_reacted(msg_id, peer_info, backend, now_secs);
+                        continue;
+                    };
+                    if let Some(ch) = backend.as_chat_helpers_backend() {
                         match ch.report_reaction(peer_id, msg_id, reaction_peer_id) {
                             Ok(_) => self.show_toast(tg_lang::tr::lng_report_spam_done(), now_secs),
                             Err(err) => self.show_user_error(
@@ -6161,20 +6275,13 @@ impl HistoryWidget {
                         }
                     }
                 }
-                InnerEvent::RemoveParticipantReactions {
-                    msg_id,
-                    participant_id,
-                } => {
-                    let resolved_participant = backend
-                        .message_reactions_list(peer_id, msg_id, None, None, 10)
-                        .ok()
-                        .and_then(|page| {
-                            page.entries
-                                .into_iter()
-                                .find(|e| !e.is_my)
-                                .map(|e| e.peer_id)
-                        })
-                        .unwrap_or(participant_id);
+                InnerEvent::RemoveParticipantReactions { msg_id } => {
+                    let Some(resolved_participant) =
+                        inner::only_other_reactor(backend, peer_id, msg_id)
+                    else {
+                        self.open_who_reacted(msg_id, peer_info, backend, now_secs);
+                        continue;
+                    };
                     if let Some(ch) = backend.as_chat_helpers_backend_mut() {
                         match ch.delete_participant_reactions(peer_id, resolved_participant) {
                             Ok(_) => {
@@ -6284,7 +6391,10 @@ impl HistoryWidget {
                         self.reread(peer_id, msg_id, &*backend);
                         self.show_toast("Poll stopped", now_secs);
                     }
-                    Err(err) => self.show_toast(err, now_secs),
+                    Err(err) => self.show_toast(
+                        tg_app_core::user_error::toast_error("history", &err),
+                        now_secs,
+                    ),
                 },
                 InnerEvent::OpenComments(root_msg_id) => {
                     self.active_section = Some(HistorySectionKind::Replies {
@@ -6673,7 +6783,8 @@ impl HistoryWidget {
                         );
                     }
                     Err(err) => {
-                        self.active_widget_query_status = Some(err);
+                        self.active_widget_query_status =
+                            Some(tg_app_core::user_error::box_error("history", &err));
                     }
                 }
             }
@@ -6691,7 +6802,8 @@ impl HistoryWidget {
                             Some(format!("Not modified (next poll {}s)", period_ms / 1000));
                     }
                     Err(err) => {
-                        self.active_widget_query_status = Some(err);
+                        self.active_widget_query_status =
+                            Some(tg_app_core::user_error::box_error("history", &err));
                     }
                 }
             }
@@ -6889,7 +7001,8 @@ impl HistoryWidget {
                                 peer_info.summary.kind,
                             );
                         }
-                        self.show_toast(format!("Blocked {sender_name} from Replies"), now_secs);
+                        let name = tg_lang::bidi::isolate(&sender_name);
+                        self.show_toast(format!("Blocked {name} from Replies"), now_secs);
                     }
                     Err(err) => self.show_user_error(
                         tg_app_core::user_error::chat_silent("contacts.blockFromReplies", &err),
@@ -6941,7 +7054,10 @@ impl HistoryWidget {
                         self.show_toast("Tasks added to checklist", now_secs);
                     }
                     Ok(None) => {}
-                    Err(err) => self.show_toast(err, now_secs),
+                    Err(err) => self.show_toast(
+                        tg_app_core::user_error::toast_error("history", &err),
+                        now_secs,
+                    ),
                 }
             }
             self.add_todo_tasks_box = None;

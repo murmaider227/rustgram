@@ -155,6 +155,7 @@ fn parity_session() -> Session {
         from_request: false,
         domain: None,
         app_id: None,
+        app_title: None,
     }));
     s.insert_message(allowed);
     s

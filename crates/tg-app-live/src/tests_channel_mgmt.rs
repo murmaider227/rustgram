@@ -360,6 +360,7 @@ fn synthetic_tl_user(id: i64, first_name: &str, username: &str, is_self: bool) -
 
 #[test]
 fn check_username_dispatches_channels_check_username_for_channels_and_handles_errors() {
+    let _background = crate::window_waits::as_background();
     let f = make_fixture();
 
     // 1. Channel peer -> MUST invoke `channels.checkUsername(InputChannel)` (NEVER `account.checkUsername`).
@@ -473,6 +474,7 @@ fn check_username_dispatches_channels_check_username_for_channels_and_handles_er
 
 #[test]
 fn channel_toggles_and_boosts_wire_bytes_and_session_state_updates() {
+    let _background = crate::window_waits::as_background();
     let mut f = make_fixture();
     f.live.seed_updates_pts(100, Some((f.megagroup_cid, 20)));
 
@@ -695,6 +697,7 @@ fn channel_toggles_and_boosts_wire_bytes_and_session_state_updates() {
 
 #[test]
 fn deactivate_usernames_stickers_paid_price_discussion_delete_chat_and_admins_with_invites() {
+    let _background = crate::window_waits::as_background();
     let mut f = make_fixture();
 
     // 1. `channels.deactivateAllUsernames` keeps editable username and drops collectible ones.
@@ -1003,6 +1006,7 @@ fn new_input() -> tl_enums::InputChannel {
 
 #[test]
 fn topics_of_a_basic_group_are_switched_on_in_the_supergroup_it_becomes() {
+    let _background = crate::window_waits::as_background();
     let mut f = make_fixture();
     answer_migration(&f);
     f.rpc.enqueue_ok(
@@ -1065,6 +1069,7 @@ fn a_group_too_small_for_topics_stays_a_basic_group_and_says_why() {
 
 #[test]
 fn settings_a_basic_group_has_do_not_turn_it_into_a_supergroup() {
+    let _background = crate::window_waits::as_background();
     let mut f = make_fixture();
     let group = f.basic_chat_pid;
     let state = f.live.channel_management_state(group).expect("state");
@@ -1111,6 +1116,7 @@ fn settings_a_basic_group_has_do_not_turn_it_into_a_supergroup() {
 
 #[test]
 fn slow_mode_history_and_a_public_link_need_a_supergroup() {
+    let _background = crate::window_waits::as_background();
     type Save = fn(&mut LiveSession, PeerId) -> Result<(), String>;
     let cases: [(u32, Save); 4] = [
         (
@@ -1164,6 +1170,7 @@ fn slow_mode_history_and_a_public_link_need_a_supergroup() {
 
 #[test]
 fn only_an_unusual_choice_of_admin_rights_needs_a_supergroup() {
+    let _background = crate::window_waits::as_background();
     use tg_data::ChatAdminRights;
     let mut f = make_fixture();
     let member = DataUserId(300);
@@ -1199,6 +1206,7 @@ fn only_an_unusual_choice_of_admin_rights_needs_a_supergroup() {
 
 #[test]
 fn a_basic_group_becomes_a_supergroup_to_be_the_discussion_of_a_channel() {
+    let _background = crate::window_waits::as_background();
     let mut f = make_fixture();
     answer_migration(&f);
     f.rpc
@@ -1215,6 +1223,7 @@ fn a_basic_group_becomes_a_supergroup_to_be_the_discussion_of_a_channel() {
 
 #[test]
 fn a_refused_migration_keeps_its_error_type() {
+    let _background = crate::window_waits::as_background();
     let mut f = make_fixture();
     f.rpc.enqueue_rpc_err(
         tl_fns::messages::MigrateChat::CONSTRUCTOR_ID,

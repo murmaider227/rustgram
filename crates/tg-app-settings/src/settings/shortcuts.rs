@@ -1067,7 +1067,8 @@ pub fn render_shortcuts_section(
                     .manager
                     .change_binding(rec_cmd, old_chord.as_ref(), Some(new_chord));
                 if let Err(err) = state.manager.persist_if_attached() {
-                    state.status_notice = Some(err);
+                    state.status_notice =
+                        Some(tg_app_core::user_error::box_error("shortcuts", &err));
                 } else if !conflicts.is_empty() {
                     let prev_name = conflicts[0].label();
                     state.status_notice = Some(format!(

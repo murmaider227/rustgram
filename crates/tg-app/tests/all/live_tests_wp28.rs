@@ -623,6 +623,7 @@ fn wp28_layer233_poll_option_attachments_and_add_delete_option_live_rpc() {
     let _ = live
         .add_poll_option(peer_id, MsgId(777), add_req)
         .expect("addPollAnswer");
+    crate::send_wait::wait_boxes(&live);
     assert_eq!(
         live.cached_poll_extras(peer_id, MsgId(777))
             .map(|e| e.option_bytes.len()),

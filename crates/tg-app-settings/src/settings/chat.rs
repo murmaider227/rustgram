@@ -915,7 +915,12 @@ fn choose_background_file(ctx: &egui::Context, out: &mut ChatSettingsOutput) {
             }
             out.toast = Some(tr::lng_settings_section_background());
         }
-        Err(err) => out.toast = Some(err.to_string()),
+        Err(err) => {
+            out.toast = Some(tg_app_core::user_error::toast_error(
+                "chat",
+                &err.to_string(),
+            ))
+        }
     }
 }
 

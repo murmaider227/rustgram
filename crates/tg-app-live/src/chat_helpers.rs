@@ -38,6 +38,7 @@ use crate::convert::{
     avatar_rgb_for_color_index, history_messages_ordered, known_peer_ids, now_unix_i32,
     to_data_peer,
 };
+use crate::list_loads::Wanted;
 use crate::media::{block_on_runtime, download_file_bytes_async, with_rpc_timeout};
 use crate::session::LiveSession;
 use tg_app_core::chat_helpers::backend::{
@@ -50,6 +51,7 @@ use tg_app_core::core_types::dto::rich_compose::MentionCandidate;
 use tg_app_core::core_types::erased_rpc::ErasedRpcClient;
 use tg_app_core::dialogs::backend::DialogsBackend;
 use tg_app_core::history::backend::{HistoryMedia, StickerAttachment, VideoAttachment};
+use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::settings::backend::StickerSetInfo;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_session::SessionRuntime;
@@ -3014,7 +3016,8 @@ impl LiveSession {
         peer_id: PeerId,
         query: &str,
     ) -> Vec<MentionCandidate> {
-        chat_mention_candidates_filtered(self, peer_id, query)
+        ask_for_members(self, peer_id, query);
+        known_mention_candidates(self, peer_id, query)
     }
 
     /// Returns cached bot commands discovered for bots participating in `peer_id`
@@ -3052,7 +3055,7 @@ impl LiveSession {
     /// Synchronizes borrowed autocomplete slices (`autocomplete_users`, `autocomplete_last_authors`,
     /// `autocomplete_bot_commands`) for the active chat `peer_id`.
     pub fn prepare_chat_autocomplete(&mut self, peer_id: PeerId) {
-        let _ = chat_mention_candidates_filtered(self, peer_id, "");
+        ask_for_members(self, peer_id, "");
         let data_peer = to_data_peer(peer_id);
         let (users, last_authors, bot_commands, is_premium) = self.ch_read_session(|session| {
             let self_id = session.self_peer_id();
@@ -3380,6 +3383,9 @@ impl LiveSession {
     }
 }
 
+/// The queue of the lists that belong to no chat: favorite stickers, saved GIFs, sets.
+const OWN_LISTS: PeerId = PeerId(0);
+
 impl ChatHelpersBackend for LiveSession {
     fn recent_emoji(&mut self) -> Vec<String> {
         if let Ok(shared) = self.chat_helpers.shared_variants.lock()
@@ -3648,27 +3654,41 @@ impl ChatHelpersBackend for LiveSession {
             .unwrap_or(false);
         let next = !currently_faved;
 
-        if let Some(input_doc) = self.resolve_input_document(id) {
-            if let Err(err) = self.ch_invoke_rpc(tl_fns::messages::FaveSticker {
+        let Some(input_doc) = self.resolve_input_document(id) else {
+            return currently_faved;
+        };
+        let show = move |live: &Self, faved: bool| {
+            let is_premium = live.chat_helpers.is_premium;
+            if let Ok(mut g) = live.ch_state().inner.lock() {
+                g.store.set_faved(id, faved, None, is_premium);
+            }
+            live.bridge_state().notify_ui();
+        };
+        show(self, next);
+        self.do_later(OWN_LISTS, ChatAction::FaveSticker, move |live| {
+            let request = tl_fns::messages::FaveSticker {
                 id: input_doc,
                 unfave: !next,
-            }) {
-                debug!(doc_id = id.0, error = %err, "messages.faveSticker failed");
-                return currently_faved;
-            }
-        } else {
-            return currently_faved;
-        }
-
-        let is_premium = self.chat_helpers.is_premium;
-        if let Ok(mut g) = self.ch_state().inner.lock() {
-            g.store.set_faved(id, next, None, is_premium);
-        }
-        self.bridge_state().notify_ui();
+            };
+            live.ch_invoke_rpc(request)
+                .map(drop)
+                .inspect_err(|_| show(live, currently_faved))
+        });
         next
     }
 
     fn install_sticker_set(&mut self, set_id: StickerSetId) -> bool {
+        if !crate::box_work::may_wait() {
+            // The box and the panel show the set as added; it comes with its stickers.
+            self.do_later(OWN_LISTS, ChatAction::AddStickerSet, move |live| {
+                if ChatHelpersBackend::install_sticker_set(live, set_id) {
+                    Ok(())
+                } else {
+                    Err("The set was not added.".to_owned())
+                }
+            });
+            return true;
+        }
         let (input, now_secs, needs_full_load) = {
             let Ok(g) = self.ch_state().inner.lock() else {
                 return false;
@@ -3874,31 +3894,34 @@ impl ChatHelpersBackend for LiveSession {
         let Some(input_doc) = self.resolve_input_document(id) else {
             return currently_saved;
         };
-        match self.ch_invoke_rpc(tl_fns::messages::SaveGif {
-            id: input_doc,
-            unsave: currently_saved,
-        }) {
-            Ok(true) => {
-                let is_premium = self.chat_helpers.is_premium;
-                if let Ok(mut g) = self.ch_state().inner.lock() {
-                    if next {
-                        g.store.add_saved_gif(id, is_premium);
-                    } else {
-                        g.store.remove_saved_gif(id);
-                    }
-                    if let Some(item) = g.gif_items.get_mut(&id) {
-                        item.saved = next;
-                    }
+        let show = move |live: &Self, saved: bool| {
+            let is_premium = live.chat_helpers.is_premium;
+            if let Ok(mut g) = live.ch_state().inner.lock() {
+                if saved {
+                    g.store.add_saved_gif(id, is_premium);
+                } else {
+                    g.store.remove_saved_gif(id);
                 }
-                self.bridge_state().notify_ui();
-                next
+                if let Some(item) = g.gif_items.get_mut(&id) {
+                    item.saved = saved;
+                }
             }
-            Ok(false) => currently_saved,
-            Err(err) => {
-                debug!(doc_id = id.0, error = %err, "messages.saveGif failed");
-                currently_saved
-            }
-        }
+            live.bridge_state().notify_ui();
+        };
+        show(self, next);
+        self.do_later(OWN_LISTS, ChatAction::SaveGif, move |live| {
+            let request = tl_fns::messages::SaveGif {
+                id: input_doc,
+                unsave: currently_saved,
+            };
+            let saved = match live.ch_invoke_rpc(request) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("The GIF was not saved.".to_owned()),
+                Err(err) => Err(err),
+            };
+            saved.inspect_err(|_| show(live, currently_saved))
+        });
+        next
     }
 
     fn gif_frame_rgba(&self, id: ChatDocId, frame_index: usize) -> Option<(u32, u32, Vec<u8>)> {
@@ -4061,7 +4084,14 @@ impl ChatHelpersBackend for LiveSession {
         reaction_peer_id: PeerId,
     ) -> Result<bool, String> {
         let (peer_id, msg_id) = self.home(peer_id, msg_id);
-        self.report_reaction_live(peer_id, msg_id, reaction_peer_id)
+        if crate::box_work::may_wait() {
+            return self.report_reaction_live(peer_id, msg_id, reaction_peer_id);
+        }
+        self.do_later(peer_id, ChatAction::ReportReaction, move |live| {
+            live.report_reaction_live(peer_id, msg_id, reaction_peer_id)
+                .map(drop)
+        });
+        Ok(true)
     }
 
     fn delete_participant_reaction(
@@ -4071,7 +4101,13 @@ impl ChatHelpersBackend for LiveSession {
         participant_id: PeerId,
     ) -> Result<(), String> {
         let (peer_id, msg_id) = self.home(peer_id, msg_id);
-        self.delete_participant_reaction_live(peer_id, msg_id, participant_id)
+        if crate::box_work::may_wait() {
+            return self.delete_participant_reaction_live(peer_id, msg_id, participant_id);
+        }
+        self.do_later(peer_id, ChatAction::DeleteReaction, move |live| {
+            live.delete_participant_reaction_live(peer_id, msg_id, participant_id)
+        });
+        Ok(())
     }
 
     fn delete_participant_reactions(
@@ -4079,7 +4115,14 @@ impl ChatHelpersBackend for LiveSession {
         peer_id: PeerId,
         participant_id: PeerId,
     ) -> Result<bool, String> {
-        self.delete_participant_reactions_live(peer_id, participant_id)
+        if crate::box_work::may_wait() {
+            return self.delete_participant_reactions_live(peer_id, participant_id);
+        }
+        self.do_later(peer_id, ChatAction::DeleteReaction, move |live| {
+            live.delete_participant_reactions_live(peer_id, participant_id)
+                .map(drop)
+        });
+        Ok(true)
     }
 }
 
@@ -4207,14 +4250,38 @@ pub(super) fn chat_mention_candidates(
     live: &LiveSession,
     peer_id: PeerId,
 ) -> Vec<MentionCandidate> {
-    chat_mention_candidates_filtered(live, peer_id, "")
+    if members_are_due(live, peer_id) {
+        live.load_list(Wanted::Members(peer_id), move |live| {
+            ask_for_members(live, peer_id, "");
+            Ok(())
+        });
+    }
+    known_mention_candidates(live, peer_id, "")
 }
 
-fn chat_mention_candidates_filtered(
-    live: &LiveSession,
-    peer_id: PeerId,
-    query: &str,
-) -> Vec<MentionCandidate> {
+/// Whether the server is to be asked who is in the chat: never asked, or long ago. The window
+/// does not wait for it and suggests whom it knows.
+fn members_are_due(live: &LiveSession, peer_id: PeerId) -> bool {
+    let (is_channel, needs_full) =
+        live.ch_read_session(|session| match session.peer(to_data_peer(peer_id)) {
+            Some(tg_data::Peer::Channel(ch)) => {
+                (true, ch.common.loaded_status != tg_data::LoadedStatus::Full)
+            }
+            Some(tg_data::Peer::Chat(chat)) => (false, chat.participants.is_empty()),
+            _ => (false, false),
+        });
+    live.ch_state().inner.lock().is_ok_and(|g| {
+        let members_due = is_channel
+            && g.participants_cache
+                .get(&(peer_id, String::new()))
+                .is_none_or(|entry| g.now_ms() >= entry.fetched_at_ms + PARTICIPANTS_CACHE_TTL_MS);
+        members_due || (needs_full && !g.full_chat_fetched.contains(&peer_id))
+    })
+}
+
+/// Asks the server for the members whose names fit `query`, and once for the full information of
+/// the chat with the commands of its bots.
+fn ask_for_members(live: &LiveSession, peer_id: PeerId, query: &str) {
     let data_peer = to_data_peer(peer_id);
     let q = query.trim();
     let cache_key = (peer_id, q.to_lowercase());
@@ -4392,6 +4459,17 @@ fn chat_mention_candidates_filtered(
         }
         PeerFetchKind::Other => {}
     }
+}
+
+/// Whom the client knows in the chat and who fits `query`.
+fn known_mention_candidates(
+    live: &LiveSession,
+    peer_id: PeerId,
+    query: &str,
+) -> Vec<MentionCandidate> {
+    let data_peer = to_data_peer(peer_id);
+    let q = query.trim();
+    let cache_key = (peer_id, q.to_lowercase());
 
     // 2. Collect cached remote participants for `(peer_id, query)` (and fallback to `""` cache if present).
     let remote_uids: Vec<u64> = live

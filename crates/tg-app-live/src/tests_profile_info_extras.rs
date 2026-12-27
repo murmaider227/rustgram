@@ -332,6 +332,7 @@ fn make_stars_status(stars: i64, ton_nanos: Option<i64>) -> tl_enums::payments::
 
 #[test]
 fn live_personal_channel_hydrates_from_get_full_user_and_candidates_from_admined_channels() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, live) = make_live_session();
     let self_uid = DataUserId(100);
     let self_pid = from_data_peer(DataPeerId::from_user(self_uid));
@@ -396,6 +397,7 @@ fn live_personal_channel_hydrates_from_get_full_user_and_candidates_from_admined
 
 #[test]
 fn live_peer_profile_balance_reuses_payments_cache_and_hydrates_channel_balance() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, live) = make_live_session();
     let self_pid = from_data_peer(DataPeerId::from_user(DataUserId(100)));
     let ch_id = ChannelId(9100);

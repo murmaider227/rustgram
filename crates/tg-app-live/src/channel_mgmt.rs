@@ -319,7 +319,7 @@ pub(crate) fn check_username(
             "USERNAME_OCCUPIED" => UsernameAvailability::Occupied,
             _ => UsernameAvailability::Occupied,
         },
-        Err(_) => UsernameAvailability::Occupied,
+        Err(_) => UsernameAvailability::NoAnswer,
     }
 }
 

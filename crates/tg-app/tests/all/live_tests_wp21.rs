@@ -902,7 +902,7 @@ fn sticker_set_box_deep_links_render_grid_and_install_remove_and_themes_bg_route
             ],
         }),
     );
-    ctrl.open_link("tg://addstickers?set=CosmicPack");
+    crate::send_wait::open_link(&mut ctrl, "tg://addstickers?set=CosmicPack");
     assert!(
         !ctrl.layer_stack().is_layer_shown(),
         "addstickers must open StickerSetBox, not ModalBox::Inform"
@@ -940,6 +940,10 @@ fn sticker_set_box_deep_links_render_grid_and_install_remove_and_themes_bg_route
             .install_sticker_set_preview(set_id as u64, "CosmicPack")
             .expect("install_sticker_set_preview")
     );
+    crate::send_wait::wait_for("the request", || {
+        let sent = fake.invoked_count(tl_fns::messages::InstallStickerSet::CONSTRUCTOR_ID);
+        (sent > 0).then_some(())
+    });
     assert_eq!(
         fake.invoked_count(tl_fns::messages::InstallStickerSet::CONSTRUCTOR_ID),
         1
@@ -997,7 +1001,7 @@ fn sticker_set_box_deep_links_render_grid_and_install_remove_and_themes_bg_route
             )],
         }),
     );
-    ctrl.open_link("tg://addemoji?set=SparkleEmoji");
+    crate::send_wait::open_link(&mut ctrl, "tg://addemoji?set=SparkleEmoji");
     match ctrl.box_host().top_kind() {
         Some(BoxKind::StickerSet(s)) => {
             assert!(s.is_emoji);
@@ -1025,7 +1029,7 @@ fn sticker_set_box_deep_links_render_grid_and_install_remove_and_themes_bg_route
             installs_count: Some(99),
         }),
     );
-    ctrl.open_link("https://t.me/addtheme/NordDark");
+    crate::send_wait::open_link(&mut ctrl, "https://t.me/addtheme/NordDark");
 
     fake.enqueue_ok(
         tl_fns::account::GetWallPaper::CONSTRUCTOR_ID,
@@ -1036,7 +1040,10 @@ fn sticker_set_box_deep_links_render_grid_and_install_remove_and_themes_bg_route
             settings: None,
         }),
     );
-    ctrl.open_link("https://t.me/bg/forest_wp?mode=blur+motion&intensity=40");
+    crate::send_wait::open_link(
+        &mut ctrl,
+        "https://t.me/bg/forest_wp?mode=blur+motion&intensity=40",
+    );
     ctrl.open_link("https://t.me/bg/112233-445566?rotation=90");
 
     let overlays = ctrl.take_deep_link_overlay_requests();

@@ -709,7 +709,8 @@ impl AppStoriesHost {
             }
             SendStoryOutcome::UpdateCloseFriends(peers) => {
                 if let Err(err) = self.backend.set_close_friends(peers) {
-                    composer.error_message = Some(err);
+                    composer.error_message =
+                        Some(tg_app_core::user_error::box_error("stories", &err));
                 } else {
                     self.show_toast("Close Friends updated", now_ms);
                 }
@@ -731,7 +732,8 @@ impl AppStoriesHost {
                         );
                     }
                     Err(err) => {
-                        composer.error_message = Some(err);
+                        composer.error_message =
+                            Some(tg_app_core::user_error::box_error("stories", &err));
                     }
                 }
                 true
@@ -750,7 +752,8 @@ impl AppStoriesHost {
                         false
                     }
                     Err(err) => {
-                        composer.error_message = Some(err);
+                        composer.error_message =
+                            Some(tg_app_core::user_error::box_error("stories", &err));
                         true
                     }
                 }
@@ -765,7 +768,8 @@ impl AppStoriesHost {
                         false
                     }
                     Err(err) => {
-                        composer.error_message = Some(err);
+                        composer.error_message =
+                            Some(tg_app_core::user_error::box_error("stories", &err));
                         true
                     }
                 }

@@ -193,8 +193,10 @@ fn same_layout_options(a: &RichTextOptions, b: &RichTextOptions) -> bool {
         spoiler_reveal: _,
         expanded_blockquotes: _,
         external_selection: _,
+        rtl_from_right_edge,
     } = a;
     *max_width == b.max_width
+        && *rtl_from_right_edge == b.rtl_from_right_edge
         && *max_lines == b.max_lines
         && *elide == b.elide
         && *base_color == b.base_color
@@ -261,6 +263,8 @@ pub(super) struct RichTextCache {
     shown: Option<ShownGalley>,
     /// Galley with no hover underline and revealed spoilers (selection and drag hit-tests).
     plain: Option<Arc<Galley>>,
+    /// See [`PreparedRichText::rtl_from_right_edge`].
+    rtl_from_right_edge: bool,
 }
 
 impl RichTextCache {
@@ -320,6 +324,14 @@ impl PreparedRichText {
         }
     }
 
+    /// Starts the lines of right-to-left paragraphs at the right edge of the width the text is painted with, not
+    /// at the right edge of its widest line (a message in its bubble).
+    #[must_use]
+    pub fn rtl_from_right_edge(mut self) -> Self {
+        self.cache.rtl_from_right_edge = true;
+        self
+    }
+
     /// The text this was prepared from.
     #[must_use]
     pub const fn rich(&self) -> &RichText {
@@ -351,7 +363,10 @@ impl PreparedRichText {
         let job = layout_job_for_segments(
             &rich.text, segments, style, palette, base_color, wrap_w, None, true,
         );
-        let galley = ui.painter().layout_job(job);
+        let mut galley = ui.painter().layout_job(job);
+        if self.cache.rtl_from_right_edge {
+            galley = crate::bidi::align_rtl_rows(galley, wrap_w);
+        }
         self.cache.plain = Some(Arc::clone(&galley));
         galley
     }
@@ -480,8 +495,16 @@ pub(super) fn render_rich_text_cached(
         segments,
         shown,
         plain,
+        rtl_from_right_edge,
         ..
     } = cache;
+    let place = |galley: Arc<Galley>| {
+        if *rtl_from_right_edge {
+            crate::bidi::align_rtl_rows(galley, wrap_w)
+        } else {
+            galley
+        }
+    };
     let segments: &[LegacySegment] = segments.get_or_insert_with(|| split_legacy_segments(rich));
 
     // The hover underline and the spoiler reveal are part of the job, so each state has its own
@@ -503,7 +526,7 @@ pub(super) fn render_rich_text_cached(
         *shown = Some(ShownGalley {
             hovered: prev_hovered.clone(),
             revealed,
-            galley: ui.painter().layout_job(job),
+            galley: place(ui.painter().layout_job(job)),
             hits: None,
         });
     }
@@ -602,7 +625,7 @@ pub(super) fn render_rich_text_cached(
                     let job = layout_job_for_segments(
                         &rich.text, segments, style, palette, base_color, wrap_w, None, true,
                     );
-                    ui.painter().layout_job(job)
+                    place(ui.painter().layout_job(job))
                 }));
                 for srect in spoiler_rects {
                     let mut fade = ui

@@ -463,7 +463,7 @@ impl InstantViewWindow {
             dark_mode,
             None,
         );
-        win.runtime_error = Some(error);
+        win.runtime_error = Some(error); // local error: a kind, the page puts it into words
         win.webview_init_attempted = true;
         win
     }
@@ -1893,7 +1893,7 @@ impl InstantViewWindow {
 
         let avail = availability();
         if let Some(err) = RuntimeErrorKind::from_availability(&avail) {
-            self.runtime_error = Some(err);
+            self.runtime_error = Some(err); // local error: a kind, the page puts it into words
             return;
         }
 

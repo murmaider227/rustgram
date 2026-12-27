@@ -98,6 +98,45 @@ fn change_folder(now: &mut ChatFilter, from: &ChatFilter, to: &ChatFilter) {
 }
 
 impl LiveSession {
+    /// `ApiWrap::joinChannel`: the button goes when the server says that the account is in.
+    pub(crate) fn join_in_background(&self, peer_id: PeerId) -> Result<(), String> {
+        let peer = to_data_peer(peer_id);
+        let found = self.read_session(|s| {
+            let channel = s.peer(peer)?.as_channel()?;
+            let input = tl_types::InputChannel {
+                channel_id: channel.common.id.bare() as i64,
+                access_hash: channel.access_hash as i64,
+            };
+            Some((input, !channel.is_broadcast(), channel.am_in()))
+        });
+        let Some((channel, is_group, am_in)) = found else {
+            return Err("Channel not found in session.".to_owned());
+        };
+        let _screen = self.chat_actions.click();
+        let (lane, thing) = (Lane::Chat(peer), Thing::Joined(peer));
+        if am_in || self.chat_actions.is_waiting(lane, &thing) {
+            return Ok(());
+        }
+        let request = tl_fns::channels::JoinChannel {
+            for_news: false,
+            channel: tl_enums::InputChannel::InputChannel(channel),
+        };
+        let ask = move |live: Self| async move {
+            use tl_enums::messages::ChatInviteJoinResult;
+            let answer = live.runtime().rpc().invoke(&request).await;
+            match answer.map_err(|e| e.to_string())? {
+                ChatInviteJoinResult::Ok(ok) => Ok(Answer::Updates(ok.updates)),
+                ChatInviteJoinResult::WebView(_) => {
+                    let error = tg_api::RpcError::new(400, "JOIN_WEB_VIEW");
+                    Err(tg_api::ApiError::Invocation(error.into()).to_string())
+                }
+            }
+        };
+        let nothing = |_: &Self| {};
+        self.act(Change::new(lane, ChatAction::Join(is_group), nothing, nothing, ask).of(thing));
+        Ok(())
+    }
+
     fn notify_settings_changed(&self) {
         if let Ok(mut c) = self.cache.lock() {
             c.notify_settings_version = c.notify_settings_version.wrapping_add(1);

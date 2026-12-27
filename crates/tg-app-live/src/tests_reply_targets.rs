@@ -5,6 +5,7 @@
 //! and the open history gets a `MessageEdited` with the real author and text (or "Deleted
 //! message") when the answer arrives (`ApiWrap::requestMessageData` / `resolveMessageDatas`).
 
+use crate::window_waits::in_background;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -989,9 +990,8 @@ fn comment_thread_replies_resolve_inside_the_page_and_fetch_older_comments() {
         }
     });
 
-    let (_, comments) = live
-        .replies_root_and_comments(broadcast, MsgId(90))
-        .expect("comments");
+    let (_, comments) =
+        in_background(|| live.replies_root_and_comments(broadcast, MsgId(90))).expect("comments");
     assert_eq!(
         reply_of(&comments, 4010),
         ("Peer Two".to_owned(), "first comment".to_owned(), None)

@@ -214,6 +214,16 @@ pub enum LinkQuestion {
     BusinessChat(String),
     /// A link that logs in somewhere.
     Login(String),
+    /// What is in a set of stickers, or of emoji (`true`).
+    StickerSet(String, bool),
+    /// A theme.
+    Theme(String),
+    /// A wallpaper.
+    WallPaper(String),
+    /// The chats of a shared folder.
+    Folder(String),
+    /// Whose contact this is.
+    ContactToken(String),
 }
 
 /// Unified object-safe session contract consumed by [`crate::window::controller::WindowController`]

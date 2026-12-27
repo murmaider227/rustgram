@@ -19,7 +19,10 @@ use tg_ui::tg_style::st;
 use tg_ui::widgets::input_field::InputField;
 use tg_ui::widgets::labels::{FlatLabel, divider_bar};
 
+use crate::boxes::BoxEvent;
 use crate::boxes::strings;
+use crate::boxes::username_check::UsernameCheck;
+use crate::boxes::waits::Asked;
 use crate::info::backend::{InfoBackend, PeerProfile, PeerUsername};
 use crate::info::values::{
     MAX_USERNAME_LENGTH, UsernameAvailability, format_username_link, normalize_username,
@@ -31,15 +34,6 @@ use tg_app_core::stand_in::types::PeerId;
 pub enum UsernameListAction {
     /// Copied a collectible username link.
     CopiedLink(String),
-    /// Activated or deactivated a collectible username (`toggleUsername`).
-    Toggled {
-        /// Handle without leading `@`.
-        username: String,
-        /// New active state.
-        active: bool,
-    },
-    /// Reordered active usernames (`reorderUsernames`).
-    Reordered(Vec<String>),
 }
 
 /// Stateful Edit Username modal box (`UsernameBox` + `UsernamesList`).
@@ -59,6 +53,10 @@ pub struct UsernameBoxState {
     pub collectibles: Vec<PeerUsername>,
     /// Submission or collectible-list RPC error message.
     pub error: Option<String>,
+    /// Asks whether the name is free.
+    check: UsernameCheck,
+    /// What was clicked and has to ask the server.
+    pub asked: Asked<Self>,
 }
 
 impl UsernameBoxState {
@@ -86,6 +84,8 @@ impl UsernameBoxState {
             all_usernames,
             collectibles,
             error: None,
+            check: UsernameCheck::default(),
+            asked: Asked::default(),
         }
     }
 
@@ -132,7 +132,7 @@ impl UsernameBoxState {
         backend
             .toggle_peer_username(self.peer_id, username, active)
             .inspect_err(|e| {
-                self.error = Some(e.clone());
+                self.error = Some(tg_app_core::user_error::box_error("username", e));
             })?;
         self.error = None;
         self.sync_from_backend(backend);
@@ -169,7 +169,7 @@ impl UsernameBoxState {
             .inspect_err(|e| {
                 // Revert local swap on failure.
                 self.all_usernames.swap(index, target);
-                self.error = Some(e.clone());
+                self.error = Some(tg_app_core::user_error::box_error("username", e));
             })?;
         self.error = None;
         self.sync_from_backend(backend);
@@ -198,7 +198,7 @@ impl UsernameBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("username", &err));
                 Err(err)
             }
         }
@@ -218,7 +218,7 @@ impl UsernameBoxState {
     pub fn show_body(
         &mut self,
         ui: &mut Ui,
-        backend: &mut dyn InfoBackend,
+        backend: &dyn InfoBackend,
         colors: &dyn Colors,
     ) -> Option<UsernameListAction> {
         let mut action = None;
@@ -238,7 +238,9 @@ impl UsernameBoxState {
 
         if resp.changed() {
             self.error = None;
-            self.refresh_check(backend);
+            self.availability = self.check.ask(&self.draft, Some(self.peer_id), backend);
+        } else if let Some(answer) = self.check.answer(&self.draft, Some(self.peer_id), backend) {
+            self.availability = answer;
         }
 
         if let Some(ref err) = self.error {
@@ -424,17 +426,27 @@ impl UsernameBoxState {
                 }
             }
 
-            if let Some((uname, new_active)) = pending_toggle
-                && self.toggle_collectible(&uname, new_active, backend).is_ok()
-            {
-                action = Some(UsernameListAction::Toggled {
-                    username: uname,
-                    active: new_active,
+            if let Some((name, active)) = pending_toggle {
+                self.asked.ask(move |state, backend| {
+                    if state.toggle_collectible(&name, active, backend).is_err() {
+                        return Vec::new();
+                    }
+                    let done = if active { "activated" } else { "hidden" };
+                    vec![
+                        BoxEvent::PeerUpdated(state.peer_id),
+                        BoxEvent::Toast(format!("@{name} {done}")),
+                    ]
                 });
-            } else if let Some((idx, up)) = pending_move
-                && let Ok(order) = self.move_active_username(idx, up, backend)
-            {
-                action = Some(UsernameListAction::Reordered(order));
+            } else if let Some((index, up)) = pending_move {
+                self.asked.ask(move |state, backend| {
+                    if state.move_active_username(index, up, backend).is_err() {
+                        return Vec::new();
+                    }
+                    vec![
+                        BoxEvent::PeerUpdated(state.peer_id),
+                        BoxEvent::Toast("Usernames reordered".to_owned()),
+                    ]
+                });
             }
         }
 

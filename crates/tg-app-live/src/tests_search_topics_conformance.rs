@@ -37,6 +37,7 @@
 //! 14. `compose_extras.rs`: `messages.getSavedReactionTags` resets cached hash to `0`
 //!     on RPC error (`data/data_message_reactions.cpp:1053-1077`).
 
+use crate::window_waits::in_background;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -392,8 +393,7 @@ fn item5_scheduled_history_sends_count_list_hash_and_enforces_60s_cooldown() {
         }),
     );
 
-    let out1 = live
-        .refresh_scheduled_messages(peer, 1_000_000, false)
+    let out1 = in_background(|| live.refresh_scheduled_messages(peer, 1_000_000, false))
         .expect("first scheduled fetch");
     assert_eq!(out1, ScheduledHistoryOutcome::Updated(2));
 
@@ -403,8 +403,7 @@ fn item5_scheduled_history_sends_count_list_hash_and_enforces_60s_cooldown() {
     assert_eq!(req1.hash, 0, "initial fetch must send hash=0");
 
     // Second fetch within 60 s (`kRequestTimeLimit = 60_000 ms`) must be skipped without RPC.
-    let out_skipped = live
-        .refresh_scheduled_messages(peer, 1_030_000, false)
+    let out_skipped = in_background(|| live.refresh_scheduled_messages(peer, 1_030_000, false))
         .expect("cooldown skip");
     assert_eq!(out_skipped, ScheduledHistoryOutcome::Skipped);
     assert_eq!(
@@ -432,8 +431,7 @@ fn item5_scheduled_history_sends_count_list_hash_and_enforces_60s_cooldown() {
         }),
     );
 
-    let out2 = live
-        .refresh_scheduled_messages(peer, 1_060_000, false)
+    let out2 = in_background(|| live.refresh_scheduled_messages(peer, 1_060_000, false))
         .expect("post-cooldown refresh");
     assert_eq!(out2, ScheduledHistoryOutcome::NotModified);
 
@@ -508,9 +506,8 @@ fn item6_saved_dialogs_pinned_pagination_out_of_order_and_unsupported() {
         }),
     );
 
-    let has_more_1 = live
-        .load_more_saved_sublists(self_peer)
-        .expect("saved page 1");
+    let has_more_1 =
+        in_background(|| live.load_more_saved_sublists(self_peer)).expect("saved page 1");
     assert!(has_more_1, "Slice with advancing cursor should have more");
 
     // Page 2: sends offset from Page 1 (date=1_795_340_400, id=20, peer=200),
@@ -539,18 +536,16 @@ fn item6_saved_dialogs_pinned_pagination_out_of_order_and_unsupported() {
         }),
     );
 
-    let has_more_2 = live
-        .load_more_saved_sublists(self_peer)
-        .expect("saved page 2");
+    let has_more_2 =
+        in_background(|| live.load_more_saved_sublists(self_peer)).expect("saved page 2");
     assert!(
         !has_more_2,
         "out-of-order date (applied.date > prev.date) must stop pagination"
     );
 
     // Calling load_more again must be a no-op (no extra RPC).
-    let has_more_3 = live
-        .load_more_saved_sublists(self_peer)
-        .expect("saved page 3 noop");
+    let has_more_3 =
+        in_background(|| live.load_more_saved_sublists(self_peer)).expect("saved page 3 noop");
     assert!(!has_more_3);
 
     let calls = rpc.recorded_calls();
@@ -580,8 +575,7 @@ fn item6_saved_dialogs_pinned_pagination_out_of_order_and_unsupported() {
         tl_fns::messages::GetPinnedSavedDialogs::CONSTRUCTOR_ID,
         rpc_error(400, "SAVED_DIALOGS_UNSUPPORTED"),
     );
-    let err = live_unsup
-        .load_more_saved_sublists(self_peer)
+    let err = in_background(|| live_unsup.load_more_saved_sublists(self_peer))
         .expect_err("SAVED_DIALOGS_UNSUPPORTED should return error");
     assert!(err.contains("SAVED_DIALOGS_UNSUPPORTED"));
     assert!(
@@ -591,8 +585,7 @@ fn item6_saved_dialogs_pinned_pagination_out_of_order_and_unsupported() {
     // Subsequent call short-circuits without sending another RPC.
     let _ = tl_p4;
     assert!(
-        !live_unsup
-            .load_more_saved_sublists(self_peer)
+        !in_background(|| live_unsup.load_more_saved_sublists(self_peer))
             .expect("unsupported subsequent call")
     );
     assert_eq!(rpc_unsup.recorded_calls().len(), 1);
@@ -650,9 +643,7 @@ fn item7_forum_topics_pagination_pts_deleted_by_id_and_forum_missing() {
         }),
     );
 
-    let more1 = live
-        .load_more_forum_topics(forum_peer)
-        .expect("forum page 1");
+    let more1 = in_background(|| live.load_more_forum_topics(forum_peer)).expect("forum page 1");
     assert!(more1, "more forum topics remain when topics.len() < count");
     assert_eq!(
         live.updates_channel_pts(ChannelId(500)),
@@ -689,9 +680,7 @@ fn item7_forum_topics_pagination_pts_deleted_by_id_and_forum_missing() {
         }),
     );
 
-    let more2 = live
-        .load_more_forum_topics(forum_peer)
-        .expect("forum page 2");
+    let more2 = in_background(|| live.load_more_forum_topics(forum_peer)).expect("forum page 2");
     assert!(
         !more2,
         "count == resp.topics.len() marks forum fully loaded"
@@ -743,8 +732,7 @@ fn item7_forum_topics_pagination_pts_deleted_by_id_and_forum_missing() {
             pts: 44,
         }),
     );
-    let fetched = live
-        .load_forum_topics_by_id(forum_peer, &[MsgId(305)])
+    let fetched = in_background(|| live.load_forum_topics_by_id(forum_peer, &[MsgId(305)]))
         .expect("load_forum_topics_by_id");
     assert_eq!(fetched.len(), 1);
     assert_eq!(fetched[0].root_id, MsgId(305));
@@ -760,8 +748,7 @@ fn item7_forum_topics_pagination_pts_deleted_by_id_and_forum_missing() {
         tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID,
         rpc_error(400, "CHANNEL_FORUM_MISSING"),
     );
-    let err = live
-        .load_more_forum_topics(forum_peer)
+    let err = in_background(|| live.load_more_forum_topics(forum_peer))
         .expect_err("CHANNEL_FORUM_MISSING should error");
     assert!(err.contains("CHANNEL_FORUM_MISSING"));
 
@@ -784,6 +771,7 @@ fn item7_forum_topics_pagination_pts_deleted_by_id_and_forum_missing() {
 
 #[test]
 fn item8_delete_topic_and_saved_history_feed_affected_history_pts() {
+    let _background = crate::window_waits::as_background();
     let (rpc, mut live) = build_live_session();
     let forum_peer = PeerId(DataPeerId::from_channel(ChannelId(500)).0);
     let self_peer = PeerId(DataPeerId::from_user(DataUserId(100)).0);

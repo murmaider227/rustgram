@@ -478,6 +478,16 @@ impl MainWidget {
         &mut self.main_info
     }
 
+    /// What the server answered to clicks in the profiles, open or closed.
+    pub fn settle_profiles(
+        &mut self,
+        backend: &dyn tg_app_info::info::backend::InfoBackend,
+    ) -> Vec<InfoWrapEvent> {
+        let mut events = self.main_info.settle(backend);
+        events.extend(self.third_info.settle(backend));
+        events
+    }
+
     /// Returns a shared reference to the right-side third-column [`InfoWrapWidget`].
     #[must_use]
     pub const fn third_info(&self) -> &InfoWrapWidget {
@@ -2926,7 +2936,10 @@ pub(crate) fn show_info_with_sound_toggle(
     if let Some((peer, enable)) = info.take_sound_toggle_request()
         && let Err(err) = DialogsBackend::set_dialog_sound_enabled(session_backend, peer, enable)
     {
-        events.push(InfoWrapEvent::Toast(err));
+        events.push(InfoWrapEvent::Toast(tg_app_core::user_error::toast_error(
+            "main widget",
+            &err,
+        )));
     }
     events
 }

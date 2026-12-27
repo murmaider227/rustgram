@@ -37,6 +37,15 @@ pub(super) struct FieldState {
     bot_attach_open: bool,
 }
 
+/// What is at the bottom of a place where nothing can be written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReadOnly {
+    /// The reason (`Controls::WriteRestriction`).
+    Why(String),
+    /// A button: to join, or to mute a channel (`BottomControls`).
+    Button,
+}
+
 impl HistoryWidget {
     fn swap_field(&mut self, other: &mut FieldState) {
         use std::mem::swap;
@@ -299,27 +308,96 @@ impl HistoryWidget {
         }
     }
 
-    /// Why nothing can be written in the open place (`Controls::WriteRestriction`).
-    pub(super) fn why_read_only(&self, backend: &dyn HistoryBackend) -> Option<String> {
+    /// What takes the place of the field when nothing can be written in the open place.
+    pub(super) fn why_read_only(&self, backend: &dyn HistoryBackend) -> Option<ReadOnly> {
         let open = self.open_place.as_ref()?;
+        let outside = |peer_id| {
+            let caps = backend.peer_menu_caps(peer_id);
+            // A basic group one has left takes nobody back who asks (`updateSendAction` asks for
+            // `asChannel()`).
+            caps.is_some_and(|caps| {
+                !caps.am_in
+                    && !caps.monoforum
+                    && caps.kind != tg_app_core::history::peer_menu::PeerMenuKind::BasicGroup
+            })
+        };
         let thread = match open.place.thread {
             ThreadKey::Main(peer_id) => {
                 let info = open.info.as_ref()?;
-                let read_only = !info.summary.can_send && info.summary.id == peer_id;
-                return read_only.then(tg_lang::tr::lng_group_not_accessible);
+                if info.summary.can_send || info.summary.id != peer_id {
+                    return None;
+                }
+                let button = !open.place.scheduled
+                    && (outside(peer_id) || info.summary.kind == PeerKind::Channel);
+                return Some(if button {
+                    ReadOnly::Button
+                } else {
+                    ReadOnly::Why(tg_lang::tr::lng_group_not_accessible())
+                });
             }
             // Whom the server lets write to a channel, it says when a message is refused.
             ThreadKey::SavedSublist { .. } => return None,
             thread => thread,
         };
         // Not known before the discussion group is.
-        open.info.as_ref()?;
+        // Of comments the discussion group, not the channel.
+        let info = open.info.as_ref()?;
         let rights = backend.file_send_rights(thread.peer_id(), Some(thread));
-        rights.read_only.then(|| {
-            rights
-                .nothing_allowed()
-                .map_or_else(tg_lang::tr::lng_group_not_accessible, str::to_owned)
-        })
+        if !rights.read_only {
+            return None;
+        }
+        // `BottomControls::isJoinGroup`.
+        if !open.place.scheduled && outside(info.summary.id) {
+            return Some(ReadOnly::Button);
+        }
+        let why = rights.nothing_allowed();
+        Some(ReadOnly::Why(why.map_or_else(
+            tg_lang::tr::lng_group_not_accessible,
+            str::to_owned,
+        )))
+    }
+
+    /// "JOIN GROUP", or "MUTE" of a channel, instead of the field (`BottomControls`).
+    fn show_place_button(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        look: &PlaceLook<'_>,
+        backend: &mut dyn HistoryBackend,
+        now_secs: f64,
+    ) {
+        let info = self.open_place.as_ref().and_then(|open| open.info.clone());
+        let Some(info) = info else {
+            return;
+        };
+        let (peer_id, muted) = (info.summary.id, info.summary.muted);
+        let events = self.compose.show_extended_with_bots(
+            ui,
+            rect,
+            peer_id,
+            false,
+            muted,
+            "",
+            look.colors,
+            &*backend,
+            0,
+            &[],
+            false,
+            None,
+        );
+        for event in events {
+            match event {
+                ComposeEvent::JoinChat => {
+                    if let Err(error) = backend.join_chat(peer_id) {
+                        self.show_send_failure(&error, info.summary.kind, now_secs);
+                    }
+                }
+                ComposeEvent::ToggleMute => {
+                    let _ = backend.toggle_mute(peer_id);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Height of the field of the open place at this width.
@@ -332,7 +410,7 @@ impl HistoryWidget {
     pub(super) fn show_place_field(
         &mut self,
         ui: &mut Ui,
-        read_only: Option<&str>,
+        read_only: Option<&ReadOnly>,
         look: &PlaceLook<'_>,
         backend: &mut dyn HistoryBackend,
         now_secs: f64,
@@ -344,9 +422,16 @@ impl HistoryWidget {
         }
         let list_rect = open.list_rect;
         let hint = open.field_hint.clone();
-        if let Some(why) = read_only {
-            paint_read_only(ui, rect, why, look.colors);
-            return None;
+        match read_only {
+            Some(ReadOnly::Why(why)) => {
+                paint_read_only(ui, rect, why, look.colors);
+                return None;
+            }
+            Some(ReadOnly::Button) => {
+                self.show_place_button(ui, rect, look, backend, now_secs);
+                return None;
+            }
+            None => {}
         }
         let info = open
             .info

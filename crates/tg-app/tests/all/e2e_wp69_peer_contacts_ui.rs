@@ -1304,7 +1304,7 @@ fn live_wp69_contact_token_deep_link_dispatches_import_and_fee_waiver_rpcs() {
         &tl_enums::User::User(waived_user),
     );
 
-    ctrl.open_link("tg://contact?token=tok_live_42&free=waiver_99");
+    crate::send_wait::open_link(&mut ctrl, "tg://contact?token=tok_live_42&free=waiver_99");
 
     assert_eq!(
         fake.invoked_count(tl_fns::contacts::ImportContactToken::CONSTRUCTOR_ID),
@@ -1340,7 +1340,7 @@ fn live_wp69_contact_token_deep_link_dispatches_import_and_fee_waiver_rpcs() {
             value: Some(30),
         }),
     );
-    ctrl.open_link("tg://contact?token=rate_limited");
+    crate::send_wait::open_link(&mut ctrl, "tg://contact?token=rate_limited");
     assert_eq!(
         ctrl.layer_stack().toast_text(),
         Some(tr::lng_flood_error().as_str())
@@ -1525,7 +1525,10 @@ fn live_wp69_channel_contacts_and_attached_stickers_rpcs() {
     InfoBackend::set_boosts_to_unblock_restrictions(&mut live, group_peer, 3).expect("boosts");
     InfoBackend::update_channel_paid_messages_price(&mut live, group_peer, true, 20)
         .expect("paid price");
-    let groups = InfoBackend::groups_for_discussion(&live).expect("discussion groups");
+    let groups = crate::send_wait::wait_for("the discussion groups", || {
+        let groups = InfoBackend::groups_for_discussion(&live).ok()?;
+        (!groups.is_empty()).then_some(groups)
+    });
     assert_eq!(groups.len(), 1);
     InfoBackend::set_channel_sticker_set(
         &mut live,

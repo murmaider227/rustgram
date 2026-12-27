@@ -4320,14 +4320,14 @@ fn live_session_bots_backend_all_rpcs() {
             seq: 7,
         }),
     );
-    let req_peer_msg = h
-        .live
-        .send_requested_peers(
-            BotFullMsgId::new(bot_peer, BotMsgId(150)),
-            7,
-            &[BotPeerId(h.bob_peer.0)],
-        )
-        .expect("send_requested_peers");
+    let (item, bob) = (
+        BotFullMsgId::new(bot_peer, BotMsgId(150)),
+        BotPeerId(h.bob_peer.0),
+    );
+    let req_peer_msg = crate::send_wait::in_background(&h.live, move |live| {
+        live.send_requested_peers(item, 7, &[bob])
+    })
+    .expect("send_requested_peers");
     assert_eq!(req_peer_msg.id.msg, BotMsgId(202));
 
     let ctors = h.fake.recorded_ctors();

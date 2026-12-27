@@ -173,6 +173,10 @@ pub fn validate_external_url(raw: &str) -> Result<String, UrlPolicyError> {
             if authority.bytes().any(|b| SHELL_UNSAFE_ASCII.contains(&b)) {
                 return Err(UrlPolicyError::InvalidAuthority);
             }
+            // `QUrl` knows no such host. Shown in a question it would turn the address around.
+            if authority.chars().any(crate::file_safety::is_bidi_control) {
+                return Err(UrlPolicyError::InvalidAuthority);
+            }
             if extract_host_slice(authority).is_none() {
                 return Err(UrlPolicyError::InvalidAuthority);
             }
@@ -192,14 +196,17 @@ pub fn validate_external_url(raw: &str) -> Result<String, UrlPolicyError> {
 /// ASCII characters that are not valid unescaped in a URL and can split a shell argument.
 const SHELL_UNSAFE_ASCII: &[u8] = b" \"<>`{}|^";
 
-/// Percent-encodes [`SHELL_UNSAFE_ASCII`] and, when `encode_non_ascii` is set, every non-ASCII
-/// character (as UTF-8 bytes), leaving existing `%XX` escapes alone.
+/// Percent-encodes [`SHELL_UNSAFE_ASCII`], direction characters and, when `encode_non_ascii` is set, every
+/// non-ASCII character (as UTF-8 bytes), leaving existing `%XX` escapes alone.
 fn percent_encode_unsafe(part: &str, encode_non_ascii: bool) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(part.len());
     for ch in part.chars() {
         let unsafe_ascii = ch.is_ascii() && SHELL_UNSAFE_ASCII.contains(&(ch as u8));
-        if unsafe_ascii || (encode_non_ascii && !ch.is_ascii()) {
+        if unsafe_ascii
+            || (encode_non_ascii && !ch.is_ascii())
+            || crate::file_safety::is_bidi_control(ch)
+        {
             let mut buf = [0u8; 4];
             for b in ch.encode_utf8(&mut buf).bytes() {
                 let _ = write!(out, "%{b:02X}");
@@ -209,6 +216,12 @@ fn percent_encode_unsafe(part: &str, encode_non_ascii: bool) -> String {
         }
     }
     out
+}
+
+/// `url` with every non-ASCII character percent-encoded, also in the host.
+#[must_use]
+pub fn percent_encode_non_ascii(url: &str) -> String {
+    percent_encode_unsafe(url, true)
 }
 
 /// Returns `true` if `path` is an absolute path on a local drive (`C:\dir\file`, or `/dir/file`
@@ -531,6 +544,29 @@ mod tests {
                 "expected rejected URL: {bad}"
             );
         }
+    }
+
+    /// `QUrl` has no valid host with such a character, and the address is refused as unsupported.
+    #[test]
+    fn direction_characters_never_get_into_a_shown_address() {
+        for bad in [
+            "https://exa\u{202E}mple.com/",
+            "https://moc.knab\u{202E}/x",
+            "https://\u{2067}bank.com",
+            "tg://res\u{200F}olve?domain=x",
+        ] {
+            assert_eq!(
+                validate_external_url(bad),
+                Err(UrlPolicyError::InvalidAuthority),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_external_url("mailto:a\u{202E}moc.knab@b.com").as_deref(),
+            Ok("mailto:a%E2%80%AEmoc.knab@b.com")
+        );
+        assert!(validate_external_url("https://президент.рф/").is_ok());
+        assert!(validate_external_url("https://דוגמה.קום/").is_ok());
     }
 
     #[test]

@@ -74,6 +74,9 @@ pub fn peer_menu_caps(session: &Session, peer_id: PeerId) -> Option<PeerMenuCaps
                 PeerMenuKind::Broadcast
             };
             caps.am_in = channel.am_in();
+            caps.request_to_join = channel
+                .flags
+                .contains(tg_data::ChannelFlags::REQUEST_TO_JOIN);
             caps.am_creator = channel.am_creator();
             caps.can_delete_messages = channel.can_delete_messages();
             caps.public = channel.is_public();

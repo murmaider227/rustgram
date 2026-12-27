@@ -260,7 +260,9 @@ pub fn render_send(
                                 state.last_receipt = Some(receipt);
                                 outcome = SendOutcome::Sent(toast);
                             }
-                            Err(err) => state.error = Some(err),
+                            Err(err) => {
+                                state.error = Some(tg_app_core::user_error::box_error("send", &err))
+                            }
                         }
                     }
                 });
@@ -397,10 +399,16 @@ pub fn render_send(
                                     state.pending_quote = Some(quote);
                                     state.error = None;
                                 }
-                                Err(err) => state.error = Some(err),
+                                Err(err) => {
+                                    state.error =
+                                        Some(tg_app_core::user_error::box_error("send", &err))
+                                }
                             }
                         }
-                        Err(err) => state.error = Some(err.to_string()),
+                        Err(err) => {
+                            state.error =
+                                Some(tg_app_core::user_error::box_error("send", &err.to_string()))
+                        }
                     }
                 }
             });

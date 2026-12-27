@@ -13,6 +13,7 @@ tg-style = { path = "../tg-style" }
 tg-text = { path = "../tg-text" }
 tg-theme = { path = "../tg-theme" }
 tg-video = { path = "../tg-video" }
+unicode-bidi = "0.3.18"
 unicode-segmentation = "1.13"
 image = { version = "0.25.9", default-features = false, features = ["png"], optional = true }
 

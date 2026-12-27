@@ -885,7 +885,8 @@ fn render_edit_filter_box(
                         out.toast = Some(format!("Folder invite link copied: {url}"));
                     }
                     Err(err) => {
-                        state.editor_error = Some(err);
+                        state.editor_error =
+                            Some(tg_app_core::user_error::box_error("folders", &err));
                     }
                 }
             }
@@ -906,7 +907,9 @@ fn render_edit_filter_box(
                 out.toast = Some(format!("{}: '{}'", tr::lng_settings_save(), saved.title));
                 close = true;
             }
-            Err(err) => state.editor_error = Some(err),
+            Err(err) => {
+                state.editor_error = Some(tg_app_core::user_error::box_error("folders", &err))
+            }
         }
     }
 

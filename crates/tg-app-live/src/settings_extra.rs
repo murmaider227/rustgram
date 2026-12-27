@@ -277,7 +277,7 @@ fn ringtone_from_tl_document(doc: &tl_enums::Document) -> Option<SavedRingtone> 
     for attr in &d.attributes {
         match attr {
             tl_enums::DocumentAttribute::Filename(f) => {
-                file_name = f.file_name.clone();
+                file_name = tg_lang::bidi::file_name_without_bidi_controls(&f.file_name);
             }
             tl_enums::DocumentAttribute::Audio(a) => {
                 duration_secs = f64::from(a.duration.max(0));

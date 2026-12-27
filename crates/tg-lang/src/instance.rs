@@ -15,6 +15,7 @@ use crate::auto::{
     COUNT_TAG_ID, KEYS_COUNT, get_key_index, get_original_value, get_tag_index, is_tag_replaced,
     key_ids, tags,
 };
+use crate::bidi::isolate;
 use crate::file_parser::{FileParser, FileParserError, read_lang_file};
 use crate::keys::{default_language_id, language_id_or_default};
 use crate::strings_parser::{
@@ -696,11 +697,11 @@ impl Instance {
         self.get_value(key).to_string()
     }
 
-    /// Format a non-plural phrase with `(tag_id, replacement)` substitutions.
+    /// Format a non-plural phrase with `(tag_id, replacement)` substitutions, each isolated ([`isolate`]).
     pub fn format_tagged(&self, key: u16, replacements: &[(u16, &str)]) -> String {
         let mut out = self.get_value(key).to_string();
         for &(tag_id, value) in replacements {
-            out = replace_tag_str(out, tag_id, value);
+            out = replace_tag_str(out, tag_id, &isolate(value));
         }
         out
     }
@@ -722,7 +723,7 @@ impl Instance {
             &plural.replacement,
         );
         for &(tag_id, value) in extra_tags {
-            out = replace_tag_str(out, tag_id, value);
+            out = replace_tag_str(out, tag_id, &isolate(value));
         }
         out
     }

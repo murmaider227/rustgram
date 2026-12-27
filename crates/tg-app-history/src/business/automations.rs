@@ -161,7 +161,11 @@ impl GreetingView {
                             self.settings.shortcut_id = sc.id;
                             action = Some(AutomationAction::EditShortcut(sc.id));
                         }
-                        Err(e) => action = Some(AutomationAction::Toast(e)),
+                        Err(e) => {
+                            action = Some(AutomationAction::Toast(
+                                tg_app_core::user_error::toast_error("automations", &e),
+                            ))
+                        }
                     }
                 }
             });
@@ -409,7 +413,11 @@ impl AwayMessageView {
                             self.settings.shortcut_id = sc.id;
                             action = Some(AutomationAction::EditShortcut(sc.id));
                         }
-                        Err(e) => action = Some(AutomationAction::Toast(e)),
+                        Err(e) => {
+                            action = Some(AutomationAction::Toast(
+                                tg_app_core::user_error::toast_error("automations", &e),
+                            ))
+                        }
                     }
                 }
             });

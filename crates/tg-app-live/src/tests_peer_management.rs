@@ -503,6 +503,7 @@ fn synthetic_srp_password(
 
 #[test]
 fn live_invite_links_crud_and_importers_rpcs() {
+    let _background = crate::window_waits::as_background();
     let mut h = PeerMgmtTestHarness::start();
 
     // 1. messages.getExportedChatInvites (active)
@@ -767,6 +768,7 @@ fn live_invite_links_crud_and_importers_rpcs() {
 
 #[test]
 fn live_join_requests_approve_dismiss_and_history_bar_rpcs() {
+    let _background = crate::window_waits::as_background();
     let mut h = PeerMgmtTestHarness::start();
     let req_uid_1 = 610_081i64;
     let req_uid_2 = 610_082i64;
@@ -878,6 +880,7 @@ fn live_join_requests_approve_dismiss_and_history_bar_rpcs() {
 
 #[test]
 fn live_peer_color_account_and_channel_rpcs() {
+    let _background = crate::window_waits::as_background();
     let mut h = PeerMgmtTestHarness::start();
 
     // 1. Self name color -> account.updateColor(for_profile: false)
@@ -953,6 +956,7 @@ fn live_peer_color_account_and_channel_rpcs() {
 
 #[test]
 fn live_ownership_transfer_precheck_and_srp_edit_chat_creator() {
+    let _background = crate::window_waits::as_background();
     let mut h = PeerMgmtTestHarness::start();
 
     // 1. Precheck blocked by PASSWORD_TOO_FRESH_604800
@@ -1060,6 +1064,7 @@ fn live_ownership_transfer_precheck_and_srp_edit_chat_creator() {
 
 #[test]
 fn live_similar_channels_and_downloads_manager() {
+    let _background = crate::window_waits::as_background();
     let mut h = PeerMgmtTestHarness::start();
 
     // 1. channels.getChannelRecommendations returning messages.chatsSlice with more for Premium

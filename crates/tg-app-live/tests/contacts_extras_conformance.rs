@@ -1127,6 +1127,7 @@ fn wp66_all_18_rpcs_exact_tl_bytes_over_encrypted_mtproto_2() {
 
     // 2. contacts.acceptContact
     HistoryBackend::accept_contact(&mut h.live, h.u2003).expect("accept_contact");
+    assert!(h.live.wait_box_work(std::time::Duration::from_secs(10)));
     assert_eq!(
         h.server.rpcs_of::<tl_fns::contacts::AcceptContact>()[0].body,
         tl_fns::contacts::AcceptContact {
@@ -1149,6 +1150,7 @@ fn wp66_all_18_rpcs_exact_tl_bytes_over_encrypted_mtproto_2() {
 
     // 3. messages.reportSpam
     assert!(HistoryBackend::report_spam(&mut h.live, h.ch5001).expect("report_spam"));
+    assert!(h.live.wait_box_work(std::time::Duration::from_secs(10)));
     assert_eq!(
         h.server.rpcs_of::<tl_fns::messages::ReportSpam>()[0].body,
         tl_fns::messages::ReportSpam {
@@ -1171,6 +1173,10 @@ fn wp66_all_18_rpcs_exact_tl_bytes_over_encrypted_mtproto_2() {
 
     // 4. messages.hidePeerSettingsBar
     assert!(HistoryBackend::hide_peer_settings_bar(&mut h.live, h.u2003).expect("hide_bar"));
+    assert!(
+        h.live
+            .flush_background_rpcs(std::time::Duration::from_secs(10))
+    );
     assert_eq!(
         h.server.rpcs_of::<tl_fns::messages::HidePeerSettingsBar>()[0].body,
         tl_fns::messages::HidePeerSettingsBar {
@@ -1283,6 +1289,7 @@ fn wp66_all_18_rpcs_exact_tl_bytes_over_encrypted_mtproto_2() {
         },
     )
     .expect("block_from_replies");
+    assert!(h.live.wait_box_work(std::time::Duration::from_secs(10)));
     assert_eq!(
         h.server.rpcs_of::<tl_fns::contacts::BlockFromReplies>()[0].body,
         tl_fns::contacts::BlockFromReplies {

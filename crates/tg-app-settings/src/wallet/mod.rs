@@ -393,7 +393,8 @@ impl WalletPanel {
                             }
                             OverviewAction::Refresh => {
                                 if let Err(err) = self.backend.refresh() {
-                                    self.toast = Some(err);
+                                    self.toast =
+                                        Some(tg_app_core::user_error::box_error("wallet", &err));
                                 } else {
                                     self.toast = Some("Wallet refreshed".to_owned());
                                 }

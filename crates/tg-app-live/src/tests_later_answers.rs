@@ -15,6 +15,7 @@ use crate::LiveSession;
 use crate::window_waits::while_drawing;
 use tg_app_core::bots::backend::{BotAnswer, BotAsk, BotRequest, BotsBackend};
 use tg_app_core::chat_helpers::backend::{ChatHelpersBackend, SearchStickersRequest};
+use tg_app_core::info::backend::InfoBackend;
 use tg_app_core::session_api::{AppSession, LinkQuestion};
 use tg_app_core::stand_in::types::PeerId;
 
@@ -182,6 +183,11 @@ fn questions() -> Vec<LinkQuestion> {
         LinkQuestion::Join("hash".to_owned()),
         LinkQuestion::BusinessChat("slug".to_owned()),
         LinkQuestion::Login("tg://oauth?token=1".to_owned()),
+        LinkQuestion::StickerSet("cats".to_owned(), false),
+        LinkQuestion::Theme("night".to_owned()),
+        LinkQuestion::WallPaper("sky".to_owned()),
+        LinkQuestion::Folder("work".to_owned()),
+        LinkQuestion::ContactToken("token".to_owned()),
     ]
 }
 
@@ -197,6 +203,11 @@ fn open(live: &mut LiveSession, question: &LinkQuestion) -> Result<(), String> {
             let source = UrlAuthSource::Url { url: url.clone() };
             live.request_url_auth(&source).map(drop)
         }
+        LinkQuestion::StickerSet(name, emoji) => live.resolve_sticker_set(name, *emoji).map(drop),
+        LinkQuestion::Theme(slug) => live.resolve_cloud_theme(slug).map(drop),
+        LinkQuestion::WallPaper(slug) => live.resolve_wallpaper(slug).map(drop),
+        LinkQuestion::Folder(slug) => live.check_chatlist_invite(slug).map(drop),
+        LinkQuestion::ContactToken(token) => live.import_contact_token(token).map(drop),
     }
 }
 

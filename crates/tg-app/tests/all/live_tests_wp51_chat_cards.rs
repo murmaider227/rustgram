@@ -633,6 +633,7 @@ fn wp51_live_suggestion_cards_birthday_and_userpic_rpcs() {
                     ttl_seconds: None,
                     live_photo_video_id: None,
                 })),
+                is_video: false,
             },
         );
         s.insert_message(bday_msg);

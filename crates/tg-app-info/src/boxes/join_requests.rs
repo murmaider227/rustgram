@@ -16,8 +16,11 @@ use tg_ui::tg_style::st;
 use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::input_field::InputField;
 
+use crate::boxes::waits::Asked;
+use crate::boxes::{BoxEvent, waits};
 use crate::info::backend::{InfoBackend, InviteImporterInfo};
 use tg_app_core::history::backend::HistoryBackend;
+use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
 
 /// Events emitted by [`JoinRequestsBoxState`] body actions.
@@ -56,6 +59,12 @@ pub struct JoinRequestsBoxState {
     pub loaded: bool,
     /// Last inline error message.
     pub error: Option<String>,
+    /// People who were answered in the overlay; the list may still have them for a moment.
+    decided: Vec<PeerId>,
+    /// The list for a query, on its way.
+    loading: Loading<Self>,
+    /// What was clicked and has to ask the server.
+    pub asked: Asked<Self>,
 }
 
 impl JoinRequestsBoxState {
@@ -70,6 +79,9 @@ impl JoinRequestsBoxState {
             requests: Vec::new(),
             loaded: false,
             error: None,
+            decided: Vec::new(),
+            loading: Loading::new(),
+            asked: Asked::default(),
         }
     }
 
@@ -81,7 +93,7 @@ impl JoinRequestsBoxState {
                 self.error = None;
             }
             Err(err) => {
-                self.error = Some(err);
+                self.error = Some(tg_app_core::user_error::box_error("join requests", &err));
             }
         }
         self.last_query = self.search_query.clone();
@@ -109,7 +121,7 @@ impl JoinRequestsBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("join requests", &err));
                 Err(err)
             }
         }
@@ -128,7 +140,7 @@ impl JoinRequestsBoxState {
                 Ok(n)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("join requests", &err));
                 Err(err)
             }
         }
@@ -149,42 +161,52 @@ impl JoinRequestsBoxState {
     }
 
     /// Renders the join-requests modal body wired to [`InfoBackend`].
-    pub fn show_body(
-        &mut self,
-        ui: &mut Ui,
-        backend: &mut dyn InfoBackend,
-        colors: &dyn Colors,
-    ) -> Option<JoinRequestsAction> {
-        if !self.loaded || self.search_query != self.last_query {
-            self.reload(backend);
-        }
-
-        let mut action = None;
+    pub fn show_body(&mut self, ui: &mut Ui, backend: &dyn InfoBackend, colors: &dyn Colors) {
+        self.load(backend);
         let accept_label = if self.is_group {
             "Add to Group"
         } else {
             "Add to Channel"
         };
-
-        let pending_decision = self.render_common_list(ui, accept_label, false, colors);
-        if let Some(dec) = pending_decision {
-            match dec {
-                ListDecision::One(uid, approved) => {
-                    if self.decide_one(uid, approved, backend).is_ok() {
-                        action = Some(JoinRequestsAction::SingleResolved {
-                            user_id: uid,
-                            approved,
-                        });
-                    }
+        match self.render_common_list(ui, accept_label, false, colors) {
+            Some(ListDecision::One(user, approved)) => self.asked.ask(move |state, backend| {
+                if state.decide_one(user, approved, backend).is_err() {
+                    return Vec::new();
                 }
-                ListDecision::All(approved) => {
-                    if let Ok(count) = self.decide_all(approved, backend) {
-                        action = Some(JoinRequestsAction::AllResolved { count, approved });
-                    }
-                }
-            }
+                let done = if approved {
+                    "Join request approved"
+                } else {
+                    "Join request dismissed"
+                };
+                vec![
+                    BoxEvent::PeerUpdated(state.peer_id),
+                    BoxEvent::Toast(done.to_owned()),
+                ]
+            }),
+            // The bulk buttons of the box are in its footer.
+            Some(ListDecision::All(_)) | None => {}
         }
-        action
+    }
+
+    /// Loads the list for what is typed, without waiting for the server. One question is on its way
+    /// at a time: only the last text of someone who types is asked for next.
+    fn load(&mut self, backend: &dyn InfoBackend) {
+        let wanted = !self.loaded || self.search_query != self.last_query;
+        if wanted && !self.loading.is_waiting() {
+            let mut copy = self.clone();
+            self.loading.start(backend, move |backend| {
+                copy.reload(backend);
+                copy
+            });
+        }
+        if let Some(new) = self.loading.take(backend)
+            && new.peer_id == self.peer_id
+        {
+            self.requests = new.requests;
+            self.last_query = new.last_query;
+            self.error = new.error;
+            self.loaded = true;
+        }
     }
 
     /// Renders the join-requests body wired to [`HistoryBackend`] (for the in-chat overlay).
@@ -194,9 +216,9 @@ impl JoinRequestsBoxState {
         backend: &mut dyn HistoryBackend,
         colors: &dyn Colors,
     ) -> Option<JoinRequestsAction> {
-        if !self.loaded || self.search_query != self.last_query {
-            self.reload_from_history(backend);
-        }
+        // The list comes later than the first look, and goes on changing.
+        self.reload_from_history(backend);
+        self.requests.retain(|r| !self.decided.contains(&r.user_id));
 
         let mut action = None;
         let accept_label = if self.is_group {
@@ -212,23 +234,31 @@ impl JoinRequestsBoxState {
                     match backend.decide_join_request(self.peer_id, uid, approved) {
                         Ok(()) => {
                             self.requests.retain(|r| r.user_id != uid);
+                            self.decided.push(uid);
                             self.error = None;
                             action = Some(JoinRequestsAction::SingleResolved {
                                 user_id: uid,
                                 approved,
                             });
                         }
-                        Err(err) => self.error = Some(err),
+                        Err(err) => {
+                            self.error =
+                                Some(tg_app_core::user_error::box_error("join requests", &err))
+                        }
                     }
                 }
                 ListDecision::All(approved) => {
                     match backend.decide_all_join_requests(self.peer_id, approved) {
                         Ok(count) => {
-                            self.requests.clear();
+                            let all = self.requests.drain(..).map(|r| r.user_id);
+                            self.decided.extend(all);
                             self.error = None;
                             action = Some(JoinRequestsAction::AllResolved { count, approved });
                         }
-                        Err(err) => self.error = Some(err),
+                        Err(err) => {
+                            self.error =
+                                Some(tg_app_core::user_error::box_error("join requests", &err))
+                        }
                     }
                 }
             }
@@ -289,7 +319,9 @@ impl JoinRequestsBoxState {
             ui.add_space(6.0);
         }
 
-        if self.requests.is_empty() {
+        if !self.loaded {
+            waits::show_loading(ui, colors);
+        } else if self.requests.is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -350,7 +382,7 @@ fn render_request_card(
 
     let text_x = av_rect.max.x + 12.0;
     let name_line = if let Some(ref uname) = req.username {
-        format!("{} (@{uname})", req.name)
+        format!("{} (@{uname})", tg_lang::bidi::isolate(&req.name))
     } else {
         req.name.clone()
     };

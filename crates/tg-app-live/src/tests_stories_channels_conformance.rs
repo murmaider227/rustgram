@@ -317,6 +317,7 @@ fn shutdown_live(live: LiveSession, runtime: Arc<SessionRuntime<crate::ErasedRpc
 
 #[test]
 fn edit_admin_sends_explicit_empty_rank_when_clearing_or_demoting() {
+    let _background = crate::window_waits::as_background();
     let self_uid = 800_001i64;
     let member_uid = 800_002i64;
     let channel_id = 900_001i64;
@@ -424,6 +425,7 @@ fn edit_admin_sends_explicit_empty_rank_when_clearing_or_demoting() {
 
 #[test]
 fn remove_member_uses_kicked_restrictions_without_legacy_bits_and_view_only_for_non_users() {
+    let _background = crate::window_waits::as_background();
     let self_uid = 800_011i64;
     let member_uid = 800_012i64;
     let group_id = 900_011i64;
@@ -576,6 +578,7 @@ fn synthetic_tl_exported_invite(
 
 #[test]
 fn get_exported_chat_invites_paginates_with_offset_date_and_offset_link_cursors() {
+    let _background = crate::window_waits::as_background();
     let self_uid = 800_021i64;
     let channel_id = 900_021i64;
     let (rpc, runtime, live) = build_live_session(self_uid);
@@ -674,6 +677,7 @@ fn get_exported_chat_invites_paginates_with_offset_date_and_offset_link_cursors(
 
 #[test]
 fn get_chat_invite_importers_paginates_with_offset_date_and_offset_user_cursors() {
+    let _background = crate::window_waits::as_background();
     let self_uid = 800_031i64;
     let channel_id = 900_031i64;
     let u1 = 800_101i64;

@@ -23,6 +23,7 @@ use tg_ui::widgets::buttons::RoundButton;
 use crate::boxes::strings;
 
 /// State for the Photo Crop modal powered by `tg_editor::CropController`.
+#[derive(Clone)]
 pub struct PhotoCropBoxState {
     /// Dialog heading (e.g. `"Crop Profile Photo"`).
     pub title: String,

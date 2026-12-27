@@ -695,7 +695,10 @@ impl StickersListWidget {
                 self.remote_search_next_offset = page.next_offset;
             }
             Err(err) => {
-                self.remote_search_error = Some(err);
+                self.remote_search_error = Some(tg_app_core::user_error::box_error(
+                    "stickers list widget",
+                    &err,
+                ));
             }
         }
         match backend.search_emoji_sticker_sets(trimmed, false) {
@@ -704,7 +707,10 @@ impl StickersListWidget {
             }
             Err(err) => {
                 if self.remote_search_error.is_none() {
-                    self.remote_search_error = Some(err);
+                    self.remote_search_error = Some(tg_app_core::user_error::box_error(
+                        "stickers list widget",
+                        &err,
+                    ));
                 }
             }
         }
@@ -744,7 +750,10 @@ impl StickersListWidget {
                 self.remote_search_error = None;
             }
             Err(err) => {
-                self.remote_search_error = Some(err);
+                self.remote_search_error = Some(tg_app_core::user_error::box_error(
+                    "stickers list widget",
+                    &err,
+                ));
             }
         }
     }
@@ -769,7 +778,10 @@ impl StickersListWidget {
                 self.old_featured_error = None;
             }
             Err(err) => {
-                self.old_featured_error = Some(err);
+                self.old_featured_error = Some(tg_app_core::user_error::box_error(
+                    "stickers list widget",
+                    &err,
+                ));
             }
         }
     }
@@ -1480,7 +1492,10 @@ impl StickersListWidget {
                                     Some("Could not clear recent stickers. Try again.".to_owned());
                             }
                             Err(err) => {
-                                self.clear_recent_error = Some(err);
+                                self.clear_recent_error = Some(tg_app_core::user_error::box_error(
+                                    "stickers list widget",
+                                    &err,
+                                ));
                             }
                         }
                     }

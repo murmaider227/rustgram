@@ -114,7 +114,7 @@ impl EditCaptionBoxState {
         let limit = self.caption_limit();
         if len > limit {
             let err = format!("Caption is too long ({len}/{limit} characters).");
-            self.error = Some(err.clone());
+            self.error = Some(tg_app_core::user_error::box_error("edit caption", &err));
             return Err(err);
         }
         self.error = None;

@@ -99,7 +99,7 @@ impl StarRefView {
         if !self.loaded
             && let Err(err) = self.reload(backend)
         {
-            toast = Some(err);
+            toast = Some(tg_app_core::user_error::toast_error("starref ui", &err));
         }
 
         Frame::NONE
@@ -267,7 +267,13 @@ impl StarRefView {
                                                     });
                                                     let _ = self.reload(backend);
                                                 }
-                                                Err(err) => toast = Some(err),
+                                                Err(err) => {
+                                                    toast =
+                                                        Some(tg_app_core::user_error::box_error(
+                                                            "starref ui",
+                                                            &err,
+                                                        ))
+                                                }
                                             }
                                         }
                                     },
@@ -313,7 +319,8 @@ impl StarRefView {
                         {
                             self.sort = sort;
                             if let Err(err) = self.reload(backend) {
-                                toast = Some(err);
+                                toast =
+                                    Some(tg_app_core::user_error::box_error("starref ui", &err));
                             }
                         }
                     }
@@ -375,7 +382,12 @@ impl StarRefView {
                                         ));
                                         let _ = self.reload(backend);
                                     }
-                                    Err(err) => toast = Some(err),
+                                    Err(err) => {
+                                        toast = Some(tg_app_core::user_error::toast_error(
+                                            "starref ui",
+                                            &err,
+                                        ))
+                                    }
                                 }
                             }
                         });
@@ -518,7 +530,10 @@ impl StarRefView {
                                     ));
                                     let _ = self.reload(backend);
                                 }
-                                Err(err) => toast = Some(err),
+                                Err(err) => {
+                                    toast =
+                                        Some(tg_app_core::user_error::box_error("starref ui", &err))
+                                }
                             }
                         }
 
@@ -543,7 +558,12 @@ impl StarRefView {
                                             Some("Affiliate program scheduled to end.".to_owned());
                                         let _ = self.reload(backend);
                                     }
-                                    Err(err) => toast = Some(err),
+                                    Err(err) => {
+                                        toast = Some(tg_app_core::user_error::toast_error(
+                                            "starref ui",
+                                            &err,
+                                        ))
+                                    }
                                 }
                             }
                         }

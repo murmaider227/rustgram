@@ -96,10 +96,16 @@ fn a_public_channel_opened_from_a_link_can_be_joined() {
         }),
     );
     let channel = env.channel_peer;
+    env.workspace.live_session_mut().write_session(|s| {
+        let id = tg_data::PeerId(channel.0).to_channel().expect("a channel");
+        let channel = s.channel_mut(id).expect("the channel");
+        channel.flags |= tg_data::ChannelFlags::LEFT;
+    });
     env.workspace
         .live_session_mut()
         .join_chat(channel)
         .expect("join");
+    crate::send_wait::wait_actions(env.workspace.live_session_mut());
     let id = tl_fns::channels::JoinChannel::CONSTRUCTOR_ID;
     assert_eq!(env.fake.invoked_count(id), 1);
 }
@@ -589,10 +595,22 @@ fn a_refused_request_is_not_called_a_success() {
     type SetPrivacy = tl_fns::account::SetPrivacy;
     let mut live = env.workspace.live_session().clone();
     fake.enqueue_error(Block::CONSTRUCTOR_ID, "PEER_ID_INVALID");
-    assert!(live.block_peer(alice.0).is_err());
+    // The refusal comes later, as a note; nobody says before that it is done.
+    let refusal = |live: &mut tg_app::live::LiveSession| {
+        crate::send_wait::wait_actions(live);
+        let failures = tg_app::history::backend::HistoryBackend::take_background_failures(live);
+        let told: Vec<_> = failures
+            .iter()
+            .filter_map(|f| tg_app_core::user_error::background_failure(f).into_text())
+            .collect();
+        told.join("; ")
+    };
+    live.block_peer(alice.0).expect("asked");
+    assert!(refusal(&mut live).starts_with("The user was not blocked."));
     fake.enqueue_error(Block::CONSTRUCTOR_ID, "PEER_ID_INVALID");
     let told = tg_app::dialogs::inner::toggle_block_from_chat_list(&mut live, alice);
-    assert_eq!(told.as_deref(), Some("PEER_ID_INVALID"));
+    assert_eq!(told, None);
+    assert!(refusal(&mut live).starts_with("The user was not blocked."));
 
     // The privacy page: "Save" with a server that refuses.
     let rule = PrivacyRule {

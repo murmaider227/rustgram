@@ -963,7 +963,12 @@ fn render_ringtones_subsection(
                         if ui.small_button(&delete_lbl).clicked() {
                             match backend.save_ringtone(tone.id, true) {
                                 Ok(()) => *toast = Some(strings::RINGTONE_REMOVED_TOAST.to_owned()),
-                                Err(err) => *toast = Some(err),
+                                Err(err) => {
+                                    *toast = Some(tg_app_core::user_error::toast_error(
+                                        "notifications",
+                                        &err,
+                                    ))
+                                }
                             }
                         }
                     });
@@ -997,7 +1002,10 @@ fn render_ringtones_subsection(
                     let mime = ringtone_mime_for_filename(&file_name);
                     match backend.upload_ringtone(&file_name, mime, &bytes) {
                         Ok(_) => *toast = Some(tr::lng_ringtones_toast_added()),
-                        Err(err) => *toast = Some(err),
+                        Err(err) => {
+                            *toast =
+                                Some(tg_app_core::user_error::toast_error("notifications", &err))
+                        }
                     }
                 }
                 Err(err) => *toast = Some(format!("Failed to read ringtone file: {err}")),

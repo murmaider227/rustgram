@@ -913,6 +913,7 @@ fn edit_message_message_not_modified_after_retry_syncs_difference_and_converges(
 
 #[test]
 fn send_message_extended_and_create_channel_apply_updates_once_and_advance_state() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, runtime, mut live) = build_harness(300, 1);
     let user_peer = PeerId::from_user(201);
     let data_user_peer = DataPeerId::from_user(DataUserId(201));
@@ -1031,6 +1032,7 @@ fn send_message_extended_and_create_channel_apply_updates_once_and_advance_state
 
 #[test]
 fn moderate_messages_uses_kicked_restrictions_for_peer_per_peer_and_deletes_via_runtime() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, _runtime, mut live) = build_harness(400, 1);
     let group_ch_id = ChannelId(501);
     let group_peer = PeerId::from_channel(501);

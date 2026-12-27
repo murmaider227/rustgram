@@ -108,6 +108,8 @@ pub struct IncomingMessageNotification {
     pub is_reply_to_me: bool,
     /// Whether the message is a pinned-message service notification.
     pub is_pinned: bool,
+    /// Whether `text` is the whole sentence of a service message, with who did it.
+    pub is_service: bool,
     /// Whether the message originated from a scheduled message / reminder (`isFromScheduled()`).
     pub is_from_scheduled: bool,
     /// Whether this is a "contact joined" signup service message (`MessageFlag::IsContactSignUp`).
@@ -163,6 +165,7 @@ impl Default for IncomingMessageNotification {
             mentions_me: false,
             is_reply_to_me: false,
             is_pinned: false,
+            is_service: false,
             is_from_scheduled: false,
             is_contact_signup: false,
             is_imported_forward: false,

@@ -409,7 +409,10 @@ impl GroupSettingsDialog {
                                     self.export_error = None;
                                 }
                                 Err(err) => {
-                                    self.export_error = Some(err);
+                                    self.export_error = Some(tg_app_core::user_error::box_error(
+                                        "group settings",
+                                        &err,
+                                    ));
                                 }
                             }
                         }
@@ -652,7 +655,7 @@ impl GroupRtmpDialog {
                 }
             }
             Err(err) => {
-                self.error = Some(err);
+                self.error = Some(tg_app_core::user_error::box_error("group settings", &err));
             }
         }
     }

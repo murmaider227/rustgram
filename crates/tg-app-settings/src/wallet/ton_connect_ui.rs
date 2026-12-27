@@ -227,7 +227,12 @@ pub fn render_ton_connect(
                                             card.manifest.name
                                         ));
                                     }
-                                    Err(err) => state.error = Some(err),
+                                    Err(err) => {
+                                        state.error = Some(tg_app_core::user_error::box_error(
+                                            "ton connect ui",
+                                            &err,
+                                        ))
+                                    }
                                 }
                             }
                             if ui
@@ -300,7 +305,10 @@ pub fn render_ton_connect(
                             state.link_input.clear();
                             state.error = None;
                         }
-                        Err(err) => state.error = Some(err),
+                        Err(err) => {
+                            state.error =
+                                Some(tg_app_core::user_error::box_error("ton connect ui", &err))
+                        }
                     }
                 }
             });
@@ -370,7 +378,11 @@ pub fn render_ton_connect(
                                             if let Err(err) =
                                                 backend.disconnect_ton_connect(sess.session_id)
                                             {
-                                                state.error = Some(err);
+                                                state.error =
+                                                    Some(tg_app_core::user_error::box_error(
+                                                        "ton connect ui",
+                                                        &err,
+                                                    ));
                                             } else {
                                                 outcome = TonConnectOutcome::Toast(format!(
                                                     "Disconnected {}",
@@ -548,7 +560,10 @@ fn render_pending_tx_box(
                                 &receipt.message_hash_hex[..12.min(receipt.message_hash_hex.len())]
                             ));
                         }
-                        Err(err) => state.error = Some(err),
+                        Err(err) => {
+                            state.error =
+                                Some(tg_app_core::user_error::box_error("ton connect ui", &err))
+                        }
                     }
                 }
                 if ui
@@ -960,7 +975,10 @@ fn render_pending_sign_data_box(
                                 res.domain
                             ));
                         }
-                        Err(err) => state.error = Some(err),
+                        Err(err) => {
+                            state.error =
+                                Some(tg_app_core::user_error::box_error("ton connect ui", &err))
+                        }
                     }
                 }
                 if ui

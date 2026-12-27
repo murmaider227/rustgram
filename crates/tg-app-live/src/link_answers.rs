@@ -7,7 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tg_app_core::bots::backend::BotsBackend;
-use tg_app_core::session_api::{AppSession, ChatInvitePreview, LinkQuestion};
+use tg_app_core::info::backend::InfoBackend;
+use tg_app_core::session_api::{
+    AppSession, ChatInvitePreview, ChatlistInvitePreview, CloudThemePreview, LinkQuestion,
+    StickerSetPreview, WallPaperPreview,
+};
 use tg_app_core::stand_in::types::PeerId;
 use tg_bots::callback::{UrlAuthResultInput, UrlAuthSource};
 
@@ -23,6 +27,10 @@ pub(crate) enum LinkAnswer {
     Invite(Result<ChatInvitePreview, String>),
     BusinessChat(Result<(PeerId, String), String>),
     Login(Result<UrlAuthResultInput, String>),
+    StickerSet(Box<Result<StickerSetPreview, String>>),
+    Theme(Result<CloudThemePreview, String>),
+    WallPaper(Result<WallPaperPreview, String>),
+    Folder(Result<ChatlistInvitePreview, String>),
 }
 
 #[derive(Default)]
@@ -81,6 +89,15 @@ fn ask_and_wait(live: &mut LiveSession, question: &LinkQuestion) -> LinkAnswer {
         LinkQuestion::Login(url) => {
             let source = UrlAuthSource::Url { url: url.clone() };
             LinkAnswer::Login(live.request_url_auth(&source))
+        }
+        LinkQuestion::StickerSet(name, is_emoji) => {
+            LinkAnswer::StickerSet(Box::new(live.resolve_sticker_set(name, *is_emoji)))
+        }
+        LinkQuestion::Theme(slug) => LinkAnswer::Theme(live.resolve_cloud_theme(slug)),
+        LinkQuestion::WallPaper(slug) => LinkAnswer::WallPaper(live.resolve_wallpaper(slug)),
+        LinkQuestion::Folder(slug) => LinkAnswer::Folder(live.check_chatlist_invite(slug)),
+        LinkQuestion::ContactToken(token) => {
+            LinkAnswer::Peer(InfoBackend::import_contact_token(live, token))
         }
     }
 }

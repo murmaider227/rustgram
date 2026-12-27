@@ -419,6 +419,13 @@ fn make_live_harness(ctrl: WindowController) -> egui_kittest::Harness<'static, W
         )
 }
 
+/// Draws the window until the server has answered the box.
+fn box_answered(harness: &mut egui_kittest::Harness<'_, WindowController>) {
+    crate::send_wait::wait_screen(harness, "the answer", |h| {
+        !h.state().box_host().is_waiting()
+    });
+}
+
 fn step_n<S>(harness: &mut egui_kittest::Harness<'_, S>, count: usize) {
     for _ in 0..count {
         harness.step();
@@ -510,6 +517,12 @@ fn kittest_edit_bot_info_click_path_and_rpc() {
     step_n(&mut harness, 3);
     harness.get_by_label("Edit Bot Info").click();
     step_n(&mut harness, 3);
+    crate::send_wait::wait_screen(&mut harness, "the texts of the bot", |h| {
+        matches!(
+            h.state().box_host().top_kind(),
+            Some(BoxKind::EditBotInfo(state)) if !state.loaded_langs.is_empty()
+        )
+    });
 
     assert!(
         matches!(
@@ -538,6 +551,7 @@ fn kittest_edit_bot_info_click_path_and_rpc() {
         .get_by_label(&tg_lang::tr::lng_settings_save())
         .click();
     step_n(&mut harness, 3);
+    box_answered(&mut harness);
 
     assert_eq!(
         fake.invoked_count(tl_fns::bots::SetBotInfo::CONSTRUCTOR_ID),
@@ -651,6 +665,7 @@ fn kittest_moderate_messages_context_menu_and_rpc() {
 
     harness.get_by_label(&tg_lang::tr::lng_box_delete()).click();
     step_n(&mut harness, 3);
+    box_answered(&mut harness);
 
     assert_eq!(
         fake.invoked_count(tl_fns::channels::DeleteMessages::CONSTRUCTOR_ID),
@@ -764,6 +779,7 @@ fn kittest_chat_import_menu_select_file_and_rpc() {
         .get_by_label("Choose Export File (.zip / .txt)...")
         .click();
     step_n(&mut harness, 3);
+    box_answered(&mut harness);
 
     assert_eq!(
         fake.invoked_count(tl_fns::messages::CheckHistoryImport::CONSTRUCTOR_ID),
@@ -784,6 +800,7 @@ fn kittest_chat_import_menu_select_file_and_rpc() {
     // Click "Import" to run upload + initHistoryImport + startHistoryImport.
     harness.get_by_label("Import").click();
     step_n(&mut harness, 3);
+    box_answered(&mut harness);
 
     assert_eq!(
         fake.invoked_count(tl_fns::messages::InitHistoryImport::CONSTRUCTOR_ID),

@@ -98,11 +98,13 @@ impl View {
 #[test]
 fn a_refused_reaction_shows_at_once_and_goes_back_with_a_note() {
     let mut view = open_chat();
+    view.rpc.hold(true);
     view.click(InnerEvent::ToggleReaction {
         msg_id: TARGET,
         emoji: "👍".to_owned(),
     });
     assert_eq!(view.message().reactions.len(), 1, "before any answer");
+    view.rpc.hold(false);
     // The server of the fixture refuses what no answer was queued for.
     view.wait_for_toast("The reaction was not changed.");
     view.frame();
@@ -118,11 +120,13 @@ fn a_refused_reaction_shows_at_once_and_goes_back_with_a_note() {
 #[test]
 fn a_refused_pin_shows_at_once_and_goes_back_with_a_note() {
     let mut view = open_chat();
+    view.rpc.hold(true);
     view.click(InnerEvent::TogglePin {
         msg_id: TARGET,
         unpin: false,
     });
     assert!(view.message().is_pinned);
+    view.rpc.hold(false);
     view.wait_for_toast("The message was not pinned.");
     view.frame();
     assert!(!view.message().is_pinned);

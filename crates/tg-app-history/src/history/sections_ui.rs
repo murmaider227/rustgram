@@ -17,7 +17,9 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Pos2, Rect, ScrollArea, Sense,
     Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
+use tg_app_info::dialogs::layout::format_localized_dialogs_date;
 use tg_emoji::EmojiTextureCache;
+use tg_history::LocalDateTime;
 use tg_ui::anim::{SimpleAnimation, Transition, color_lerp, with_alpha};
 use tg_ui::fonts::family_semibold;
 use tg_ui::icons::paint_style_icon;
@@ -26,7 +28,7 @@ use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::buttons::{IconKind, paint_icon};
 
 use crate::history::HISTORY_TOP_BAR_HEIGHT;
-use crate::history::backend::{HistoryBackend, HistoryMessage};
+use crate::history::backend::{FoundTopics, HistoryBackend, HistoryMessage, ListState, ServerList};
 use crate::history::compose_boxes::{ScheduleBoxAction, ScheduleBoxMode, ScheduleBoxState};
 use crate::history::place_list::{PlaceList, PlaceLook};
 use crate::history::sections_model::{
@@ -149,6 +151,79 @@ pub enum HistorySectionAction {
     },
 }
 
+const TOPICS_FAILED: &str = "The topics could not be loaded.";
+const SAVED_FAILED: &str = "The saved chats could not be loaded.";
+/// The server is asked so many seconds after the last key (`kSearchRequestDelay`).
+const SEARCH_AFTER: f64 = 0.9;
+
+/// What a page says in place of a list the server has not sent (`Dialogs::EmptyState`); `None`
+/// when the list is there.
+pub(super) fn list_note(state: ListState, failed: &str) -> Option<String> {
+    match state {
+        ListState::Ready => None,
+        ListState::Loading => Some(tg_lang::tr::lng_contacts_loading()),
+        ListState::Failed => Some(format!("{failed}\nTrying again soon.")),
+    }
+}
+
+/// Ends a list whose further pages are not here: what they are doing, and asks for the next one
+/// when less than three screens are left (`Dialogs::InnerWidget::loadMoreRows`).
+pub(super) fn list_end(
+    ui: &mut Ui,
+    list: ServerList,
+    failed: &str,
+    backend: &dyn HistoryBackend,
+    colors: &HistoryColors,
+) {
+    if backend.list_total(list).is_none() {
+        return;
+    }
+    if near_the_end(ui) {
+        backend.load_more_of_list(list);
+    }
+    // Before it is asked for the row already keeps its place: nothing jumps.
+    let text = list_note(backend.list_state(list), failed).unwrap_or_default();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 68.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_list_note(ui, rect, &text, colors);
+    }
+}
+
+/// The order of topics: pinned ones stay as they come, others by their last message.
+fn by_place(a: &ForumTopic, b: &ForumTopic) -> std::cmp::Ordering {
+    let by_date = || b.last_date_unix.cmp(&a.last_date_unix);
+    match (a.is_pinned, b.is_pinned) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (false, false) => by_date(),
+        _ => b.is_pinned.cmp(&a.is_pinned),
+    }
+}
+
+/// Whether less than three screens of a list are below what is seen of it.
+fn near_the_end(ui: &Ui) -> bool {
+    let seen = ui.clip_rect();
+    ui.cursor().top() - seen.bottom() < 3.0 * seen.height()
+}
+
+/// Writes `text` in the middle of an empty list.
+pub(super) fn paint_list_note(ui: &Ui, rect: Rect, text: &str, colors: &HistoryColors) {
+    let width = (rect.width() - 48.0).clamp(60.0, 320.0);
+    let font = FontId::proportional(13.5);
+    let job = egui::text::LayoutJob {
+        halign: egui::Align::Center,
+        ..egui::text::LayoutJob::simple(text.to_owned(), font, colors.sub_text_fg, width)
+    };
+    let galley = ui.painter().layout_job(job);
+    let top = rect.center().y - galley.size().y * 0.5;
+    let at = Pos2::new(rect.center().x, top);
+    ui.painter()
+        .with_clip_rect(rect)
+        .galley(at, galley, colors.sub_text_fg);
+    let id = ui.scope_id().with(("list_note", text));
+    let response = ui.interact(rect, id, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+}
+
 /// The note after a request: `success`, or why it was refused.
 fn told(site: &str, done: Result<(), String>, success: &str) -> HistorySectionAction {
     HistorySectionAction::Toast(match done {
@@ -224,7 +299,7 @@ impl ScheduledSectionWidget {
         } else {
             "Scheduled Messages"
         };
-        let subtitle = if list.is_loading() {
+        let subtitle = if !list.is_counted() {
             peer_title.clone()
         } else {
             format!("{} scheduled · {}", list.count(), peer_title)
@@ -317,7 +392,16 @@ impl PinnedSectionWidget {
 
         let top_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
-        let heading = format!("{} Pinned Message(s)", pinned.len());
+        let note = list_note(
+            backend.list_state(ServerList::Pinned(peer_id, topic_root_id)),
+            "The pinned messages could not be loaded.",
+        )
+        .filter(|_| pinned.is_empty());
+        let heading = if note.is_some() {
+            tg_lang::tr::lng_pinned_message()
+        } else {
+            format!("{} Pinned Message(s)", pinned.len())
+        };
         if paint_section_top_bar(ui, top_rect, &heading, &peer_title, None, colors) {
             action = Some(HistorySectionAction::Back);
         }
@@ -338,7 +422,8 @@ impl PinnedSectionWidget {
             paint_empty_section_pill(
                 ui.painter(),
                 list_rect,
-                "No pinned messages in this chat.",
+                note.as_deref()
+                    .unwrap_or("No pinned messages in this chat."),
                 colors,
             );
         } else {
@@ -526,7 +611,7 @@ impl RepliesSectionWidget {
             .map_or_else(|| "Channel".to_owned(), |p| p.summary.title);
         let top_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
-        let subtitle = if list.is_loading() {
+        let subtitle = if !list.is_counted() {
             peer_title
         } else {
             format!("{} comments · {peer_title}", list.count())
@@ -565,6 +650,10 @@ impl RepliesSectionWidget {
 /// icon colors, custom emoji icons, General `#` icon, pinned/closed/unread/mention badges,
 /// search, and topic creation.
 pub struct ForumTopicsWidget {
+    /// Since when the search has its text: the server is asked once nobody types any more.
+    search_since: f64,
+    /// The text the time above is for.
+    search_typed: String,
     /// Filter query for topic search.
     pub search_query: String,
     /// True when the search box is expanded.
@@ -607,6 +696,8 @@ impl ForumTopicsWidget {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            search_since: 0.0,
+            search_typed: String::new(),
             search_query: String::new(),
             search_open: false,
             create_open: false,
@@ -618,6 +709,37 @@ impl ForumTopicsWidget {
             editing_topic: None,
             emoji_cache: EmojiTextureCache::new(),
         }
+    }
+
+    /// Topics that fit the search and may be on pages that are not here.
+    fn found_by_server(
+        &mut self,
+        ui: &Ui,
+        peer_id: PeerId,
+        query: &str,
+        more: bool,
+        backend: &dyn HistoryBackend,
+    ) -> FoundTopics {
+        let now = ui.input(|i| i.time);
+        if self.search_typed != query {
+            self.search_typed = query.to_owned();
+            self.search_since = now;
+        }
+        let list = ServerList::Topics(peer_id);
+        if query.is_empty() || backend.list_total(list).is_none() {
+            return FoundTopics::default();
+        }
+        let rest = self.search_since + SEARCH_AFTER - now;
+        if rest > 0.0 {
+            let rest = std::time::Duration::from_secs_f64(rest);
+            ui.ctx().request_repaint_after(rest);
+            let state = ListState::Loading;
+            return FoundTopics {
+                ids: Vec::new(),
+                state,
+            };
+        }
+        backend.search_topics(peer_id, query, more)
     }
 
     /// Renders the forum topics list inside `rect`.
@@ -634,17 +756,22 @@ impl ForumTopicsWidget {
             .peer_info(peer_id)
             .map_or_else(|| "Forum".to_owned(), |p| p.summary.title);
         let mut topics = backend.forum_topics(peer_id);
-        // Sort pinned topics first (General first among pinned), then newest message date.
-        topics.sort_by(|a, b| {
-            b.is_pinned
-                .cmp(&a.is_pinned)
-                .then_with(|| b.is_general.cmp(&a.is_general))
-                .then_with(|| b.last_date_unix.cmp(&a.last_date_unix))
-        });
+        // The pinned ones first, in their order (`Session::applyPinnedTopics`).
+        topics.sort_by(by_place);
 
         let top_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
-        let subtitle = format!("{} topics · Forum", topics.len());
+        let note = list_note(
+            backend.list_state(ServerList::Topics(peer_id)),
+            TOPICS_FAILED,
+        )
+        .filter(|_| topics.is_empty());
+        let subtitle = if note.is_some() {
+            "Forum".to_owned()
+        } else {
+            let all = backend.list_total(ServerList::Topics(peer_id));
+            format!("{} topics · Forum", all.unwrap_or(topics.len()))
+        };
         let right_action = paint_section_top_bar_with_actions(
             ui,
             top_rect,
@@ -869,7 +996,9 @@ impl ForumTopicsWidget {
                                     keep_editing = false;
                                 }
                                 Err(err) => {
-                                    action = Some(HistorySectionAction::Toast(err));
+                                    action = Some(HistorySectionAction::Toast(
+                                        tg_app_core::user_error::toast_error("sections ui", &err),
+                                    ));
                                 }
                             }
                         }
@@ -901,14 +1030,25 @@ impl ForumTopicsWidget {
             .rect_filled(list_rect, CornerRadius::ZERO, colors.bar_bg);
 
         let q = self.search_query.trim().to_lowercase();
+        let found = self.found_by_server(ui, peer_id, &q, false, &*backend);
         let filtered: Vec<&ForumTopic> = topics
             .iter()
             .filter(|t| {
                 q.is_empty()
+                    || found.ids.contains(&t.root_id)
                     || t.title.to_lowercase().contains(&q)
                     || t.last_preview.to_lowercase().contains(&q)
             })
             .collect();
+
+        if topics.is_empty() {
+            let none = tg_lang::tr::lng_forum_no_topics();
+            paint_list_note(ui, list_rect, note.as_deref().unwrap_or(&none), colors);
+        } else if filtered.is_empty() {
+            let searching = list_note(found.state, TOPICS_FAILED);
+            let none = tg_lang::tr::lng_search_tab_no_results();
+            paint_list_note(ui, list_rect, searching.as_deref().unwrap_or(&none), colors);
+        }
 
         let mut open_topic_id = None;
         let mut toggle_pin_id = None;
@@ -933,6 +1073,9 @@ impl ForumTopicsWidget {
                             };
                             egui::WidgetInfo::labeled(egui::Role::Button, true, label)
                         });
+                        if !ui.is_rect_visible(row_r) {
+                            continue;
+                        }
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             ui.painter()
@@ -954,8 +1097,7 @@ impl ForumTopicsWidget {
                         );
 
                         // Right-side timestamp & badges
-                        let dt = ScheduleDateTime::from_unix_utc(i64::from(topic.last_date_unix));
-                        let time_str = format!("{:02}:{:02}", dt.hour, dt.minute);
+                        let time_str = row_date(topic.last_date_unix, section_now_unix(backend));
                         ui.painter().text(
                             Pos2::new(row_r.right() - 16.0, row_r.top() + 14.0),
                             Align2::RIGHT_TOP,
@@ -1071,7 +1213,12 @@ impl ForumTopicsWidget {
                                 colors.attention_fg,
                             );
                         } else {
-                            let line = format!("{}: {}", topic.last_sender, topic.last_preview);
+                            let line =
+                                if topic.last_sender.is_empty() || topic.last_preview.is_empty() {
+                                    topic.last_preview.clone()
+                                } else {
+                                    format!("{}: {}", topic.last_sender, topic.last_preview)
+                                };
                             let line_galley = ui.painter().layout_no_wrap(
                                 line,
                                 FontId::proportional(12.5),
@@ -1111,6 +1258,12 @@ impl ForumTopicsWidget {
                             open_topic_id = Some(topic.root_id);
                         }
                     }
+                    if !topics.is_empty() && q.is_empty() {
+                        let list = ServerList::Topics(peer_id);
+                        list_end(ui, list, TOPICS_FAILED, &*backend, colors);
+                    } else if !q.is_empty() && near_the_end(ui) {
+                        let _ = self.found_by_server(ui, peer_id, &q, true, &*backend);
+                    }
                 });
         });
 
@@ -1131,6 +1284,26 @@ impl ForumTopicsWidget {
 
         action
     }
+}
+
+/// Paints the emoji `icon` of a topic: an emoji, or the number of a custom one. `false` when it is
+/// not there (yet): the topic keeps its bubble with a letter
+/// (`ForumTopic::validateDefaultIcon`).
+fn paint_topic_emoji(
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    emoji_cache: &mut EmojiTextureCache,
+    icon: &str,
+    rect: Rect,
+    colors: &HistoryColors,
+) -> bool {
+    if icon.chars().all(|c| c.is_ascii_digit()) {
+        let now = ctx.input(|i| i.time);
+        let look = tg_ui::custom_emoji::CustomEmojiPaintContext::playing(now, colors.text_fg);
+        return tg_ui::custom_emoji::has_registered_custom_emoji(icon)
+            && tg_ui::custom_emoji::paint_registered_custom_emoji(ctx, painter, icon, rect, look);
+    }
+    emoji_cache.paint_emoji_str(painter, ctx, icon, rect, Color32::WHITE)
 }
 
 /// Paints a tdesktop forum topic icon (`#` for General, custom emoji sprite, or colored speech
@@ -1154,8 +1327,9 @@ pub fn paint_forum_topic_icon(
         );
         return;
     }
-    if let Some(ref em) = topic.custom_emoji {
-        emoji_cache.paint_emoji_str(painter, ctx, em, rect.shrink(2.0), Color32::WHITE);
+    if let Some(icon) = &topic.custom_emoji
+        && paint_topic_emoji(painter, ctx, emoji_cache, icon, rect.shrink(2.0), colors)
+    {
         return;
     }
     let [r, g, b] = topic.icon_rgb();
@@ -1215,7 +1389,11 @@ impl ForumTopicHistoryWidget {
             peer_id,
             topic_root_id,
         };
+        // Who is not in the group is offered to join it, closed or not.
         let is_closed = topic.as_ref().is_some_and(|t| t.is_closed)
+            && backend
+                .peer_menu_caps(peer_id)
+                .is_none_or(|caps| caps.am_in)
             && backend.file_send_rights(peer_id, Some(thread)).read_only;
 
         let top_rect =
@@ -1334,7 +1512,17 @@ impl SavedSublistsWidget {
 
         let top_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
-        let subtitle = format!("{} saved chats", sublists.len());
+        let note = list_note(
+            backend.list_state(ServerList::SavedChats(peer_id)),
+            SAVED_FAILED,
+        )
+        .filter(|_| sublists.is_empty());
+        let subtitle = if note.is_some() {
+            String::new()
+        } else {
+            let all = backend.list_total(ServerList::SavedChats(peer_id));
+            format!("{} saved chats", all.unwrap_or(sublists.len()))
+        };
         if paint_section_top_bar(
             ui,
             top_rect,
@@ -1350,6 +1538,11 @@ impl SavedSublistsWidget {
         ui.painter()
             .rect_filled(list_rect, CornerRadius::ZERO, colors.bar_bg);
 
+        if sublists.is_empty() {
+            let none = tg_lang::tr::lng_no_saved_sublists();
+            paint_list_note(ui, list_rect, note.as_deref().unwrap_or(&none), colors);
+        }
+
         let ui_colors = colors.ui_colors();
         ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
             ScrollArea::vertical()
@@ -1361,6 +1554,12 @@ impl SavedSublistsWidget {
                             Vec2::new(list_rect.width(), 66.0),
                             Sense::click(),
                         );
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &sub.title)
+                        });
+                        if !ui.is_rect_visible(row_r) {
+                            continue;
+                        }
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             ui.painter()
@@ -1390,11 +1589,10 @@ impl SavedSublistsWidget {
                         }
 
                         let text_x = av_rect.right() + 12.0;
-                        let dt = ScheduleDateTime::from_unix_utc(i64::from(sub.last_date_unix));
                         ui.painter().text(
                             Pos2::new(row_r.right() - 16.0, row_r.top() + 13.0),
                             Align2::RIGHT_TOP,
-                            format!("{:02}:{:02}", dt.hour, dt.minute),
+                            row_date(sub.last_date_unix, section_now_unix(backend)),
                             FontId::proportional(11.5),
                             colors.sub_text_fg,
                         );
@@ -1414,7 +1612,11 @@ impl SavedSublistsWidget {
                         );
 
                         // Message count badge
-                        let count_str = format!("{} saved", sub.message_count);
+                        let count_str = match sub.message_count {
+                            // Nobody counted them yet.
+                            0 => String::new(),
+                            count => format!("{count} saved"),
+                        };
                         ui.painter().text(
                             Pos2::new(row_r.right() - 16.0, row_r.bottom() - 16.0),
                             Align2::RIGHT_CENTER,
@@ -1439,6 +1641,10 @@ impl SavedSublistsWidget {
                                 },
                             ));
                         }
+                    }
+                    if !sublists.is_empty() {
+                        let list = ServerList::SavedChats(peer_id);
+                        list_end(ui, list, SAVED_FAILED, backend, colors);
                     }
                 });
         });
@@ -1472,7 +1678,7 @@ impl SavedSublistsWidget {
             ui,
             top_rect,
             &title,
-            &if list.is_loading() {
+            &if !list.is_counted() {
                 String::new()
             } else {
                 format!("{} saved messages", list.count())
@@ -1497,6 +1703,10 @@ impl SavedSublistsWidget {
             &sublists,
             colors,
         );
+        let chats = ServerList::SavedChats(peer_id);
+        if self.subsection_tabs.near_the_end() && backend.list_total(chats).is_some() {
+            backend.load_more_of_list(chats);
+        }
         if let Some(ev) = tabs_act {
             action = Some(ev);
         }
@@ -1762,6 +1972,17 @@ impl AdminLogSectionWidget {
     }
 }
 
+/// The date at the right of a topic or a saved chat, as in the list of chats
+/// (`Dialogs::Ui::RowPainter`): the time today, the day of the week, or the date.
+pub(crate) fn row_date(date_unix: i32, now_unix: i32) -> String {
+    if date_unix <= 0 {
+        return String::new();
+    }
+    let date = LocalDateTime::from_unix_local(i64::from(date_unix));
+    let now = LocalDateTime::from_unix_local(i64::from(now_unix));
+    format_localized_dialogs_date(date, now, true)
+}
+
 fn paint_admin_log_card(
     ui: &mut Ui,
     entry: &AdminLogEntry,
@@ -1769,7 +1990,7 @@ fn paint_admin_log_card(
     ui_colors: &crate::history::theme::HistoryUiColors,
     colors: &HistoryColors,
 ) {
-    let dt = ScheduleDateTime::from_unix_utc(i64::from(entry.date_unix));
+    let dt = ScheduleDateTime::from_unix_local(i64::from(entry.date_unix));
     ui.horizontal(|ui| {
         ui.add_space(16.0);
         egui::Frame::NONE
@@ -2551,23 +2772,14 @@ impl SubsectionTabsWidget {
             sublist_peer_id: None,
         });
         let mut sorted = topics.to_vec();
-        sorted.sort_by(|a, b| {
-            b.is_pinned
-                .cmp(&a.is_pinned)
-                .then_with(|| b.is_general.cmp(&a.is_general))
-                .then_with(|| b.last_date_unix.cmp(&a.last_date_unix))
-        });
+        sorted.sort_by(by_place);
         for t in &sorted {
             let letter = if t.is_general {
                 "#".to_owned()
             } else {
                 extract_non_emoji_letter(&t.title).unwrap_or_else(|| "T".to_owned())
             };
-            let custom_emoji = t
-                .custom_emoji
-                .as_ref()
-                .filter(|em| !em.is_empty() && !em.chars().all(|c| c.is_ascii_digit()))
-                .cloned();
+            let custom_emoji = t.custom_emoji.clone();
             items.push(SubsectionTabItem {
                 title: t.title.clone(),
                 icon_glyph: letter,
@@ -2592,6 +2804,10 @@ impl SubsectionTabsWidget {
             &items,
             colors,
         );
+        let list = ServerList::Topics(peer_id);
+        if self.near_the_end() && backend.list_total(list).is_some() {
+            backend.load_more_of_list(list);
+        }
         let mut action = None;
         if let Some(ev) = click {
             match ev {
@@ -2639,6 +2855,11 @@ impl SubsectionTabsWidget {
             }
         }
         (remaining, action)
+    }
+
+    /// Whether the last tabs come into sight.
+    fn near_the_end(&self) -> bool {
+        self.last_max_scroll - self.scroll_offset < 600.0
     }
 
     /// Renders the subsection tabs slider for Saved Messages sublists around `outer_rect`.
@@ -2748,9 +2969,7 @@ impl SubsectionTabsWidget {
             return;
         }
         if let Some(ref em) = item.custom_emoji
-            && self
-                .emoji_cache
-                .paint_emoji_str(painter, ctx, em, icon_rect, Color32::WHITE)
+            && paint_topic_emoji(painter, ctx, &mut self.emoji_cache, em, icon_rect, colors)
         {
             return;
         }

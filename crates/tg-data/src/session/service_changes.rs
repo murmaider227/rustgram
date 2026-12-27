@@ -109,7 +109,7 @@ impl Session {
         let Some(action) = service.service_action() else {
             return;
         };
-        if let ServiceAction::SetChatTheme { theme } = action {
+        if let ServiceAction::SetChatTheme { theme, .. } = action {
             let token = theme.clone();
             if let Some(peer) = self.peer_mut(service.peer_id) {
                 peer.common_mut().theme_token = token;

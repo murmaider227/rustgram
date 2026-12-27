@@ -118,9 +118,21 @@ pub fn apply_tl_saved_dialogs(
                         peer_id,
                     };
                     last_valid = true;
+                    // The answer may be older than a message that came meanwhile
+                    // (`SavedSublist::applyMaybeLast`).
+                    let known = state_for(session, parent_chat).sublist(peer_id);
+                    let known = known.and_then(|sub| sub.top_message_id);
+                    let newer = known.is_some_and(|known| {
+                        known > top_id
+                            && session
+                                .message(FullMsgId::new(parent_peer_id, known))
+                                .is_some()
+                    });
                     let sub = state_for(session, parent_chat).ensure_sublist(peer_id);
-                    sub.top_message_id = Some(top_id);
-                    sub.last_message_date = date;
+                    if !newer {
+                        sub.top_message_id = Some(top_id);
+                        sub.last_message_date = date;
+                    }
                     sub.pinned = entry_pinned;
                     applied_peers.push(peer_id);
                 } else {
@@ -199,6 +211,84 @@ pub async fn load_pinned_saved_dialogs<C: RpcClient>(
     Ok(peers)
 }
 
+/// The request for the next page of the chats in Saved Messages, or of the direct messages of
+/// `parent_chat`; `None` when all of them are here. The session is free while the server thinks:
+/// the answer goes to [`apply_saved_dialogs_page`], an error to [`saved_dialogs_failed`].
+pub fn saved_dialogs_request(
+    session: &mut Session,
+    parent_chat: Option<ChannelId>,
+) -> Option<tl_fns::messages::GetSavedDialogs> {
+    let st = state_for(session, parent_chat);
+    if st.all_loaded || st.unsupported {
+        return None;
+    }
+    let offset = st.offset;
+    Some(tl_fns::messages::GetSavedDialogs {
+        exclude_pinned: true,
+        parent_peer: parent_chat.map(|ch| input_peer_for(session, PeerId::from_channel(ch))),
+        offset_date: offset.date,
+        offset_id: offset.id.as_i32().unwrap_or(0),
+        offset_peer: if offset.peer_id.is_zero() {
+            tl_enums::InputPeer::Empty
+        } else {
+            input_peer_for(session, offset.peer_id)
+        },
+        limit: if offset.id.is_zero() {
+            SAVED_LIST_FIRST_PER_PAGE
+        } else {
+            SAVED_LIST_PER_PAGE
+        },
+        hash: 0,
+    })
+}
+
+/// Applies the answer to [`saved_dialogs_request`].
+pub fn apply_saved_dialogs_page(
+    session: &mut Session,
+    parent_chat: Option<ChannelId>,
+    pinned_peers: Option<Vec<PeerId>>,
+    resp: &tl_enums::messages::SavedDialogs,
+) -> SavedDialogsPageResult {
+    let prev_offset = state_for(session, parent_chat).offset;
+    let (sublist_peers, applied_offset, resp_all_loaded, total_count) =
+        apply_tl_saved_dialogs(session, parent_chat, resp, false);
+
+    // Match `data_saved_messages.cpp:321-328`:
+    // mark loaded if all_loaded, offset unchanged, or date moved backwards (out-of-order slice).
+    let out_of_order = prev_offset.date > 0 && applied_offset.date > prev_offset.date;
+    let done = resp_all_loaded || applied_offset == prev_offset || out_of_order;
+    let st = state_for(session, parent_chat);
+    if done {
+        st.all_loaded = true;
+    } else {
+        st.offset = applied_offset;
+    }
+    SavedDialogsPageResult {
+        sublist_peers,
+        pinned_peers,
+        total_count,
+        all_loaded: done,
+        next_offset: if done { prev_offset } else { applied_offset },
+    }
+}
+
+/// The server refused a page: `true` when it has no such list at all
+/// (`SAVED_DIALOGS_UNSUPPORTED`), so nobody needs to ask again.
+pub fn saved_dialogs_failed(
+    session: &mut Session,
+    parent_chat: Option<ChannelId>,
+    error: &InvocationError,
+) -> bool {
+    let unsupported = matches!(
+        error,
+        InvocationError::Rpc(rpc_err) if rpc_err.name == "SAVED_DIALOGS_UNSUPPORTED"
+    );
+    if unsupported {
+        state_for(session, parent_chat).mark_unsupported();
+    }
+    unsupported
+}
+
 /// Loads the next page of Saved Messages or monoforum sublists via `messages.getSavedDialogs`
 /// (`SavedMessages::sendLoadMore` in `data/data_saved_messages.cpp:298-343`).
 ///
@@ -216,12 +306,11 @@ pub async fn load_saved_dialogs_page<C: RpcClient>(
     session: &mut Session,
     parent_chat: Option<ChannelId>,
 ) -> Result<Option<SavedDialogsPageResult>, ApiError> {
-    let (already_loaded, need_pinned, prev_offset) = {
+    let (already_loaded, need_pinned) = {
         let st = state_for(session, parent_chat);
         (
             st.all_loaded || st.unsupported,
             parent_chat.is_none() && !st.pinned_loaded,
-            st.offset,
         )
     };
     if already_loaded {
@@ -242,66 +331,24 @@ pub async fn load_saved_dialogs_page<C: RpcClient>(
         None
     };
 
-    let parent_peer = parent_chat.map(|ch| input_peer_for(session, PeerId::from_channel(ch)));
-    let offset_peer = if prev_offset.peer_id.is_zero() {
-        tl_enums::InputPeer::Empty
-    } else {
-        input_peer_for(session, prev_offset.peer_id)
+    let Some(req) = saved_dialogs_request(session, parent_chat) else {
+        return Ok(None);
     };
-    let limit = if prev_offset.id.is_zero() {
-        SAVED_LIST_FIRST_PER_PAGE
-    } else {
-        SAVED_LIST_PER_PAGE
-    };
-
-    let req = tl_fns::messages::GetSavedDialogs {
-        exclude_pinned: true,
-        parent_peer,
-        offset_date: prev_offset.date,
-        offset_id: prev_offset.id.as_i32().unwrap_or(0),
-        offset_peer,
-        limit,
-        hash: 0,
-    };
-
-    let resp = match rpc.invoke(&req).await {
-        Ok(r) => r,
+    match rpc.invoke(&req).await {
+        Ok(resp) => Ok(Some(apply_saved_dialogs_page(
+            session,
+            parent_chat,
+            pinned_peers,
+            &resp,
+        ))),
         Err(err) => {
-            let inv: InvocationError = err.into();
-            if let InvocationError::Rpc(ref rpc_err) = inv
-                && rpc_err.name == "SAVED_DIALOGS_UNSUPPORTED"
-            {
-                state_for(session, parent_chat).mark_unsupported();
-            } else {
+            let error: InvocationError = err.into();
+            if !saved_dialogs_failed(session, parent_chat, &error) {
                 state_for(session, parent_chat).all_loaded = true;
             }
-            return Err(ApiError::Invocation(inv));
-        }
-    };
-
-    let (sublist_peers, applied_offset, resp_all_loaded, total_count) =
-        apply_tl_saved_dialogs(session, parent_chat, &resp, false);
-
-    // Match `data_saved_messages.cpp:321-328`:
-    // mark loaded if all_loaded, offset unchanged, or date moved backwards (out-of-order slice).
-    let out_of_order = prev_offset.date > 0 && applied_offset.date > prev_offset.date;
-    let done = resp_all_loaded || applied_offset == prev_offset || out_of_order;
-    {
-        let st = state_for(session, parent_chat);
-        if done {
-            st.all_loaded = true;
-        } else {
-            st.offset = applied_offset;
+            Err(ApiError::Invocation(error))
         }
     }
-
-    Ok(Some(SavedDialogsPageResult {
-        sublist_peers,
-        pinned_peers,
-        total_count,
-        all_loaded: done,
-        next_offset: if done { prev_offset } else { applied_offset },
-    }))
 }
 
 /// Loads specific monoforum sublists by peer ID via `messages.getSavedDialogsByID`

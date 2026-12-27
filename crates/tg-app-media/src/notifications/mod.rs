@@ -793,6 +793,34 @@ mod tests {
     // 3. Pinned message, reaction, and poll-vote notifications + 1h dedup
     // -------------------------------------------------------------------------
 
+    /// The text of a service message names who did it (`HistoryItem::notificationHeader`).
+    #[test]
+    fn a_service_message_is_told_once_and_without_a_header() {
+        let now_unix = 1_700_000_000;
+        let mut backend = MockNotifyBackend::new();
+        let store = NotifySettingsStore::default();
+        let mut sys = make_headless_system(NotificationPreferences::default(), store);
+        let focus = WindowFocusState::with_defaults(1);
+        let pin = IncomingMessageNotification {
+            session_id: 1,
+            peer_id: MockNotifyBackend::PEER_SUPPORT_DESK,
+            peer_kind: PeerKind::Group,
+            sender_name: "Anna".to_owned(),
+            chat_title: "Hikers".to_owned(),
+            msg_id: MsgId(300),
+            notification_type: ItemNotificationType::PinnedMessage,
+            is_pinned: true,
+            is_service: true,
+            text: "Anna pinned \"hello\"".to_owned(),
+            ..IncomingMessageNotification::default()
+        };
+        let _ = sys.schedule(pin, &focus, 1_000, now_unix);
+        sys.tick(&mut backend, &focus, 1_000 + MINIMAL_DELAY_MS, now_unix);
+        let told = &sys.dispatched_notifications()[0];
+        assert_eq!(told.message, "Anna pinned \"hello\"");
+        assert_eq!(told.subtitle, None);
+    }
+
     #[test]
     fn pinned_and_reaction_notifications_and_one_hour_reaction_dedup() {
         let now_unix = 1_700_000_000;

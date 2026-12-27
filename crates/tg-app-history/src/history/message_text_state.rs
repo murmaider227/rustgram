@@ -112,3 +112,10 @@ pub fn ends_with_quote(text: &TextWithEntities) -> bool {
                 && entity_utf16_range(e, total).is_some_and(|range| range.end >= end)
         })
 }
+
+/// Whether the time stands on a line of its own below the text, whatever the last line has room for: the text ends
+/// with a quote or with a right-to-left paragraph, whose last line starts on the right, where the time is.
+#[must_use]
+pub fn time_needs_own_line(text: &TextWithEntities) -> bool {
+    ends_with_quote(text) || tg_ui::bidi::ends_rtl(&text.text)
+}

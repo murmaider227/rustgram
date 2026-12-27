@@ -12,8 +12,9 @@ use tg_data::{
 
 use crate::preview_text::{
     caption_spoilers_in, message_media_preview, one_line_with_spoilers, peer_real_name,
-    regular_preview, service_action_text,
+    regular_preview,
 };
+use crate::service_texts::service_text;
 
 /// One-line text of a replied-to message (`HistoryItem::inReplyText`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -39,7 +40,7 @@ pub fn reply_preview_text(session: &Session, msg: &Message) -> ReplyPreviewText 
     match &msg.content {
         MessageContent::Empty => ReplyPreviewText::default(),
         MessageContent::Service(action) => {
-            let full = service_action_text(session, msg, action);
+            let full = service_text(session, msg, action);
             let name = peer_real_name(session, msg.from_id.unwrap_or(msg.peer_id));
             let trimmed = full.trim();
             let text = trimmed

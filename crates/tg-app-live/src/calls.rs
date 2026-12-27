@@ -5332,7 +5332,7 @@ impl CallsBackend for LiveSession {
                     invited.extend(chunk.iter().map(|(pid, _)| *pid));
                 }
                 Err(err) => {
-                    last_error = Some(err);
+                    last_error = Some(err); // local error: for the code and the log
                 }
             }
         }

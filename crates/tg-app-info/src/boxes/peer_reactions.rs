@@ -15,6 +15,7 @@ use tg_ui::widgets::labels::{FlatLabel, divider_bar};
 use crate::info::backend::{
     ChatAvailableReactionsMode, InfoBackend, PeerReactionsConfig, default_standard_reactions,
 };
+use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
 
 /// Minimum allowed unique reactions per message.
@@ -58,6 +59,9 @@ pub struct EditPeerReactionsBoxState {
     pub available_standard: Vec<String>,
     /// Optional validation/RPC error message.
     pub error: Option<String>,
+    /// The settings of the chat, on their way: nothing is shown or saved before.
+    loading: Loading<Result<PeerReactionsConfig, String>>,
+    loaded: bool,
 }
 
 impl EditPeerReactionsBoxState {
@@ -107,7 +111,47 @@ impl EditPeerReactionsBoxState {
             paid_enabled: config.paid_enabled,
             available_standard,
             error: None,
+            loading: Loading::new(),
+            loaded: true,
         }
+    }
+
+    /// The editor before the server told what is allowed in the chat.
+    #[must_use]
+    pub fn later(peer_id: PeerId, peer_title: impl Into<String>, is_channel: bool) -> Self {
+        let empty = PeerReactionsConfig::default();
+        Self {
+            loaded: false,
+            ..Self::new(peer_id, peer_title, is_channel, empty)
+        }
+    }
+
+    /// Loads the settings without waiting for the server; `true` when they are here.
+    pub(super) fn load(&mut self, backend: &dyn InfoBackend) -> bool {
+        if self.loaded || self.error.is_some() {
+            return self.loaded;
+        }
+        if !self.loading.is_waiting() {
+            let peer_id = self.peer_id;
+            self.loading
+                .start(backend, move |backend| backend.load_peer_reactions(peer_id));
+        }
+        match self.loading.take(backend) {
+            Some(Ok(config)) => {
+                *self = Self::new(
+                    self.peer_id,
+                    std::mem::take(&mut self.peer_title),
+                    self.is_channel,
+                    config,
+                );
+            }
+            Some(Err(error)) => {
+                tracing::debug!(%error, "reactions of the chat did not load");
+                self.error = Some(crate::boxes::strings::REACTIONS_NOT_LOADED.to_owned());
+            }
+            None => {}
+        }
+        self.loaded
     }
 
     /// Toggles inclusion of `emoji` when editing `ReactionsModeChoice::Some`.
@@ -158,7 +202,7 @@ impl EditPeerReactionsBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("peer reactions", &err));
                 Err(err)
             }
         }
@@ -167,8 +211,11 @@ impl EditPeerReactionsBoxState {
     /// Builds the `tg-ui` [`BoxModal`] descriptor.
     #[must_use]
     pub fn to_modal(&self, id: &str) -> BoxModal {
-        BoxModal::new(id, "Reactions")
-            .width(st::box_wide_width.0 as f32)
+        let modal = BoxModal::new(id, "Reactions").width(st::box_wide_width.0 as f32);
+        if !self.loaded {
+            return modal.add_button(BoxButton::default_btn("close", tr::lng_close()));
+        }
+        modal
             .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
             .add_button(BoxButton::default_btn(
                 "save_reactions",
@@ -178,6 +225,17 @@ impl EditPeerReactionsBoxState {
 
     /// Renders mode radio options, per-reaction toggle grid, max reactions limit, and Star reactions toggle.
     pub fn show_body(&mut self, ui: &mut Ui, colors: &dyn Colors) {
+        if !self.loaded {
+            match &self.error {
+                Some(error) => {
+                    FlatLabel::plain(error, FlatLabelStyle::box_label(colors))
+                        .id_salt("peer_reactions_error")
+                        .show(ui);
+                }
+                None => crate::boxes::waits::show_loading(ui, colors),
+            }
+            return;
+        }
         FlatLabel::plain(
             &format!("Available Reactions — {}", self.peer_title),
             FlatLabelStyle::subsection_title(colors),

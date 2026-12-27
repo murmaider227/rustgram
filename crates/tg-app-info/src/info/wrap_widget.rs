@@ -32,7 +32,7 @@ use crate::info::community::{
 use crate::info::cover::{CoverAction, CoverButton, ProfileCover, cover_buttons};
 use crate::info::downloads::{DownloadsAction, DownloadsSection};
 use crate::info::global_media::{GLOBAL_MEDIA_PAGE_SIZE, GlobalMediaAction, GlobalMediaSection};
-use crate::info::media::{MediaListAction, MediaListWidget, MediaProvider};
+use crate::info::media::{MediaListAction, MediaListWidget};
 use crate::info::members::{CommonGroupsSection, MembersAction, MembersSection};
 use crate::info::mute_menu::{MuteMenuCommand, ProfileMuteMenu};
 use crate::info::profile_controls::{
@@ -49,6 +49,9 @@ use crate::info::profile_tabs::{
     PeerGiftsAction, PeerGiftsSection, ProfileStoriesAction, ProfileStoriesSection,
     SavedMusicAction, SavedMusicSection,
 };
+use tg_app_core::core_types::dto::community::CommunityPeerLinkAction;
+
+use crate::info::profile_work::{Card, ProfileWork};
 use crate::info::similar_channels::{SimilarChannelsAction, SimilarChannelsSection};
 use crate::info::strings;
 use crate::info::top_bar::{INFO_TOP_BAR_HEIGHT, InfoTopBar, TopBarAction, TopBarConfig};
@@ -353,8 +356,8 @@ pub struct InfoWrapWidget {
     personal_channel_picker_open: bool,
     suggest_birthday_draft: Option<SuggestBirthdayDraft>,
     report_photo_draft: Option<ReportProfilePhotoDraft>,
-    contact_note_draft: Option<ContactNoteDraft>,
-    delete_contact_draft: Option<DeleteContactDraft>,
+    pub(super) contact_note_draft: Option<ContactNoteDraft>,
+    pub(super) delete_contact_draft: Option<DeleteContactDraft>,
     delete_own_photo_draft: Option<DeleteOwnPhotoDraft>,
     contact_photo_draft: Option<ContactPhotoDraft>,
     /// Show inline shared media tabs below profile actions (used for user/channel/saved profiles).
@@ -372,8 +375,7 @@ pub struct InfoWrapWidget {
     /// Optional explicit real [`ProfilePhotoRef`] override for tests (until WP-71 lands
     /// `InfoBackend::active_profile_photo_ref` on `master`).
     active_photo_ref_override: Option<(PeerId, ProfilePhotoRef)>,
-    /// The backend's answer for the profile last shown, so the cover (painted every frame)
-    /// asks the backend once per peer; the live backend may need an RPC to answer.
+    /// The photo of the profile last shown, for the cover, which is painted in every frame.
     active_photo_ref_cache: std::cell::RefCell<Option<(PeerId, Option<ProfilePhotoRef>)>>,
     /// The Mute button's right-click menu (`MuteMenu::SetupMuteMenu`).
     mute_menu: ProfileMuteMenu,
@@ -385,6 +387,8 @@ pub struct InfoWrapWidget {
     /// Shown as `Info::LayerWidget` (`Wrap::Layer`): the top bar has the x, and a back arrow
     /// only for a sub-section.
     layer_wrap: bool,
+    /// What was clicked and asks the server.
+    pub(super) work: ProfileWork,
 }
 
 impl InfoWrapWidget {
@@ -429,6 +433,7 @@ impl InfoWrapWidget {
             notify_silent: None,
             sound_toggle_request: None,
             layer_wrap: false,
+            work: ProfileWork::default(),
         }
     }
 
@@ -535,8 +540,11 @@ impl InfoWrapWidget {
         let resolved = backend
             .active_profile_photo_ref(peer_id)
             .filter(is_valid_profile_photo_ref);
-        self.active_photo_ref_cache
-            .replace(Some((peer_id, resolved.clone())));
+        // A live session answers later: what it does not know yet is asked again.
+        if resolved.is_some() {
+            self.active_photo_ref_cache
+                .replace(Some((peer_id, resolved.clone())));
+        }
         resolved
     }
 
@@ -666,12 +674,7 @@ impl InfoWrapWidget {
             self.members_search.clear();
             self.selected_media_ids.clear();
             self.personal_channel_picker_open = false;
-            self.suggest_birthday_draft = None;
-            self.report_photo_draft = None;
-            self.contact_note_draft = None;
-            self.delete_contact_draft = None;
-            self.delete_own_photo_draft = None;
-            self.contact_photo_draft = None;
+            self.clear_inline_drafts();
         }
     }
 
@@ -784,8 +787,8 @@ impl InfoWrapWidget {
             {
                 self.handle_top_bar_action(act, peer_id, peer.as_ref(), backend, &mut events);
             }
-            return events;
         }
+        events.extend(self.settle(&*backend));
         events
     }
 
@@ -859,10 +862,11 @@ impl InfoWrapWidget {
                 .auto_shrink([false, false])
                 .show(ui, |ui| match self.current {
                     InfoSection::Community { peer_id: cid } => {
-                        if let Some(details) = backend.community_details(cid) {
-                            if let Some(act) =
-                                CommunityInfoSection::show(ui, &details, backend, colors)
-                            {
+                        if let Some(mut details) = backend.community_details(cid) {
+                            if let Some(collapsed) = self.clicked_collapsed(cid) {
+                                details.collapsed_in_dialogs = collapsed;
+                            }
+                            if let Some(act) = CommunityInfoSection::show(ui, &details, colors) {
                                 match act {
                                     CommunityInfoAction::OpenPeer(pid) => {
                                         events.push(InfoWrapEvent::OpenHistory(pid));
@@ -876,17 +880,19 @@ impl InfoWrapWidget {
                                     | CommunityInfoAction::OpenAddChat(cid) => {
                                         events.push(InfoWrapEvent::OpenEditPeer(cid));
                                     }
-                                    CommunityInfoAction::CollapsedToggled(collapsed) => {
-                                        events.push(InfoWrapEvent::Toast(if collapsed {
-                                            "Community chats grouped into one row".to_owned()
-                                        } else {
-                                            "Community chats shown individually".to_owned()
-                                        }));
+                                    CommunityInfoAction::SetCollapsed(collapsed) => {
+                                        self.ask_collapsed(backend, cid, collapsed);
                                     }
-                                    CommunityInfoAction::PeerRemoved(_) => {
-                                        events.push(InfoWrapEvent::Toast(
-                                            "Chat removed from community".to_owned(),
-                                        ));
+                                    CommunityInfoAction::RemovePeer(peer) => {
+                                        self.ask(backend, cid, "community", move |backend| {
+                                            backend
+                                                .toggle_community_peer_link(
+                                                    cid,
+                                                    peer,
+                                                    CommunityPeerLinkAction::Deleted,
+                                                )
+                                                .map(|()| "Chat removed from community".to_owned())
+                                        });
                                     }
                                     CommunityInfoAction::Toast(msg) => {
                                         events.push(InfoWrapEvent::Toast(msg));
@@ -902,48 +908,26 @@ impl InfoWrapWidget {
                             .community_peer_link_requests(cid, "", 50)
                             .unwrap_or_default();
                         if let Some(act) = CommunityRequestsSection::show(ui, &slice, colors) {
-                            match act {
-                                CommunityRequestsSectionAction::Approve(pid) => {
-                                    match backend.toggle_community_peer_link_request_approval(
-                                        cid, pid, false,
-                                    ) {
-                                        Ok(()) => events.push(InfoWrapEvent::Toast(
-                                            "Link request approved".to_owned(),
-                                        )),
-                                        Err(err) => events.push(InfoWrapEvent::Toast(err)),
-                                    }
+                            use CommunityRequestsSectionAction as Act;
+                            let (peer, reject, done) = match act {
+                                Act::Approve(peer) => (Some(peer), false, "Link request approved"),
+                                Act::Reject(peer) => (Some(peer), true, "Link request rejected"),
+                                Act::ApproveAll => (None, false, "Approved all link requests"),
+                                Act::RejectAll => (None, true, "Rejected all link requests"),
+                            };
+                            self.ask(backend, cid, "community", move |backend| {
+                                match peer {
+                                    Some(peer) => backend
+                                        .toggle_community_peer_link_request_approval(
+                                            cid, peer, reject,
+                                        ),
+                                    None => backend
+                                        .toggle_all_community_peer_link_request_approval(
+                                            cid, reject,
+                                        ),
                                 }
-                                CommunityRequestsSectionAction::Reject(pid) => {
-                                    match backend
-                                        .toggle_community_peer_link_request_approval(cid, pid, true)
-                                    {
-                                        Ok(()) => events.push(InfoWrapEvent::Toast(
-                                            "Link request rejected".to_owned(),
-                                        )),
-                                        Err(err) => events.push(InfoWrapEvent::Toast(err)),
-                                    }
-                                }
-                                CommunityRequestsSectionAction::ApproveAll => {
-                                    match backend
-                                        .toggle_all_community_peer_link_request_approval(cid, false)
-                                    {
-                                        Ok(()) => events.push(InfoWrapEvent::Toast(
-                                            "Approved all link requests".to_owned(),
-                                        )),
-                                        Err(err) => events.push(InfoWrapEvent::Toast(err)),
-                                    }
-                                }
-                                CommunityRequestsSectionAction::RejectAll => {
-                                    match backend
-                                        .toggle_all_community_peer_link_request_approval(cid, true)
-                                    {
-                                        Ok(()) => events.push(InfoWrapEvent::Toast(
-                                            "Rejected all link requests".to_owned(),
-                                        )),
-                                        Err(err) => events.push(InfoWrapEvent::Toast(err)),
-                                    }
-                                }
-                            }
+                                .map(|()| done.to_owned())
+                            });
                         }
                     }
                     _ => {}
@@ -972,7 +956,9 @@ impl InfoWrapWidget {
                         match dl_act {
                             DownloadsAction::TogglePause(id) => {
                                 if let Err(err) = backend.toggle_download_pause(id) {
-                                    events.push(InfoWrapEvent::Toast(err));
+                                    events.push(InfoWrapEvent::Toast(
+                                        tg_app_core::user_error::toast_error("wrap widget", &err),
+                                    ));
                                 }
                             }
                             DownloadsAction::Delete {
@@ -986,7 +972,9 @@ impl InfoWrapWidget {
                                 match backend.cancel_or_delete_download(download_id, delete_file) {
                                     Ok(()) => events
                                         .push(InfoWrapEvent::Toast("Download removed".to_owned())),
-                                    Err(err) => events.push(InfoWrapEvent::Toast(err)),
+                                    Err(err) => events.push(InfoWrapEvent::Toast(
+                                        tg_app_core::user_error::toast_error("wrap widget", &err),
+                                    )),
                                 }
                             }
                             DownloadsAction::Open(id) => {
@@ -1247,156 +1235,23 @@ impl InfoWrapWidget {
                                 }
                             }
                             PersonalChannelAction::SelectChannel(cid) => {
-                                match backend.update_personal_channel(Some(cid)) {
-                                    Ok(()) => events.push(InfoWrapEvent::Toast(
-                                        tr::lng_settings_channel_saved(),
-                                    )),
-                                    Err(err) => events.push(InfoWrapEvent::Toast(err)),
-                                }
+                                self.ask(backend, peer_id, "personal channel", move |backend| {
+                                    backend
+                                        .update_personal_channel(Some(cid))
+                                        .map(|()| tr::lng_settings_channel_saved())
+                                });
                             }
                             PersonalChannelAction::RemoveChannel => {
-                                match backend.update_personal_channel(None) {
-                                    Ok(()) => events.push(InfoWrapEvent::Toast(
-                                        tr::lng_settings_channel_removed(),
-                                    )),
-                                    Err(err) => events.push(InfoWrapEvent::Toast(err)),
-                                }
+                                self.ask(backend, peer_id, "personal channel", |backend| {
+                                    backend
+                                        .update_personal_channel(None)
+                                        .map(|()| tr::lng_settings_channel_removed())
+                                });
                             }
                         }
                     }
 
-                    // Inline Suggest Date of Birth card (`users.suggestBirthday`)
-                    if let Some(mut draft) = self.suggest_birthday_draft.take() {
-                        match show_suggest_birthday_card(ui, &mut draft, colors) {
-                            Some(SuggestBirthdayOutcome::Submit(bday)) => {
-                                match backend.suggest_user_birthday(draft.peer_id, bday) {
-                                    Ok(()) => events.push(InfoWrapEvent::Toast(format!(
-                                        "Suggested birthday to {}",
-                                        draft.peer_title
-                                    ))),
-                                    Err(err) => {
-                                        draft.error = Some(err);
-                                        self.suggest_birthday_draft = Some(draft);
-                                    }
-                                }
-                            }
-                            Some(SuggestBirthdayOutcome::Cancel) => {}
-                            None => self.suggest_birthday_draft = Some(draft),
-                        }
-                    }
-
-                    // Inline Report Profile Photo card (`account.reportProfilePhoto`)
-                    if let Some(mut draft) = self.report_photo_draft.take() {
-                        match show_report_profile_photo_card(ui, &mut draft, colors) {
-                            Some(ReportProfilePhotoOutcome::Submit { reason, comment }) => {
-                                if !is_valid_profile_photo_ref(&draft.photo) {
-                                    events.push(InfoWrapEvent::Toast(
-                                        "Profile photo metadata is unavailable.".to_owned(),
-                                    ));
-                                } else {
-                                    match backend.report_profile_photo(
-                                        draft.peer_id,
-                                        draft.photo.clone(),
-                                        reason,
-                                        &comment,
-                                    ) {
-                                        Ok(()) => events.push(InfoWrapEvent::Toast(
-                                            "Profile photo reported".to_owned(),
-                                        )),
-                                        Err(err) => {
-                                            draft.error = Some(err);
-                                            self.report_photo_draft = Some(draft);
-                                        }
-                                    }
-                                }
-                            }
-                            Some(ReportProfilePhotoOutcome::Cancel) => {}
-                            None => self.report_photo_draft = Some(draft),
-                        }
-                    }
-
-                    // Inline Contact Note editor (`contacts.updateContactNote`)
-                    if let Some(mut draft) = self.contact_note_draft.take() {
-                        match show_contact_note_card(ui, &mut draft, colors) {
-                            Some(ContactNoteOutcome::Save(text)) => {
-                                let payload = tg_text::TextWithEntities::simple(text.clone());
-                                match backend.update_contact_note(draft.peer_id, payload) {
-                                    Ok(_) => {
-                                        events.push(InfoWrapEvent::Toast(if text.is_empty() {
-                                            "Contact note deleted".to_owned()
-                                        } else {
-                                            "Contact note saved".to_owned()
-                                        }))
-                                    }
-                                    Err(err) => {
-                                        draft.error = Some(err);
-                                        self.contact_note_draft = Some(draft);
-                                    }
-                                }
-                            }
-                            Some(ContactNoteOutcome::Delete) => {
-                                match backend.update_contact_note(
-                                    draft.peer_id,
-                                    tg_text::TextWithEntities::default(),
-                                ) {
-                                    Ok(_) => events.push(InfoWrapEvent::Toast(
-                                        "Contact note deleted".to_owned(),
-                                    )),
-                                    Err(err) => {
-                                        draft.error = Some(err);
-                                        self.contact_note_draft = Some(draft);
-                                    }
-                                }
-                            }
-                            Some(ContactNoteOutcome::Cancel) => {}
-                            None => self.contact_note_draft = Some(draft),
-                        }
-                    }
-
-                    // Inline Delete Contact confirmation (`contacts.deleteContacts`)
-                    if let Some(mut draft) = self.delete_contact_draft.take() {
-                        match show_delete_contact_card(ui, &draft, colors) {
-                            Some(DeleteContactOutcome::Confirm) => {
-                                match backend.delete_contact(draft.peer_id) {
-                                    Ok(()) => events.push(InfoWrapEvent::Toast(format!(
-                                        "{} removed from contacts",
-                                        draft.peer_title
-                                    ))),
-                                    Err(err) => {
-                                        draft.error = Some(err);
-                                        self.delete_contact_draft = Some(draft);
-                                    }
-                                }
-                            }
-                            Some(DeleteContactOutcome::Cancel) => {}
-                            None => self.delete_contact_draft = Some(draft),
-                        }
-                    }
-
-                    // Inline Delete Own Profile Photo confirmation (`photos.deletePhotos`)
-                    if let Some(mut draft) = self.delete_own_photo_draft.take() {
-                        match show_delete_own_photo_card(ui, &draft, colors) {
-                            Some(DeleteOwnPhotoOutcome::Confirm) => {
-                                if !is_valid_profile_photo_ref(&draft.photo) {
-                                    events.push(InfoWrapEvent::Toast(
-                                        "Profile photo metadata is unavailable.".to_owned(),
-                                    ));
-                                } else {
-                                    match backend.delete_profile_photos(&[draft.photo.clone()]) {
-                                        Ok(_) => events.push(InfoWrapEvent::Toast(
-                                            "Profile photo deleted".to_owned(),
-                                        )),
-                                        Err(err) => {
-                                            draft.error = Some(err);
-                                            self.delete_own_photo_draft = Some(draft);
-                                        }
-                                    }
-                                }
-                            }
-                            Some(DeleteOwnPhotoOutcome::Cancel) => {}
-                            None => self.delete_own_photo_draft = Some(draft),
-                        }
-                    }
+                    self.show_cards(ui, backend, colors, &mut events);
 
                     // Inline Suggest / Set Personal Contact Photo card (`photos.uploadContactProfilePhoto`)
                     if let Some(mut draft) = self.contact_photo_draft.take() {
@@ -1412,24 +1267,24 @@ impl InfoWrapWidget {
                                     Ok(Started::Done) => events.push(InfoWrapEvent::Toast(done)),
                                     Ok(Started::Running) => {}
                                     Err(err) => {
-                                        draft.error = Some(err);
+                                        draft.error = Some(tg_app_core::user_error::box_error(
+                                            "wrap widget",
+                                            &err,
+                                        ));
                                         self.contact_photo_draft = Some(draft);
                                     }
                                 }
                             }
                             Some(ContactPhotoOutcome::ClearPersonal) => {
-                                match backend.clear_contact_profile_photo(draft.peer_id) {
-                                    Ok(_) => events.push(InfoWrapEvent::Toast(format!(
-                                        "Personal photo cleared for {}",
-                                        draft.peer_title
-                                    ))),
-                                    Err(err) => {
-                                        draft.error = Some(err);
-                                        self.contact_photo_draft = Some(draft);
-                                    }
-                                }
+                                let (peer, title) = (draft.peer_id, draft.peer_title.clone());
+                                self.contact_photo_draft = Some(draft);
+                                self.ask_card(Card::ContactPhoto, backend, peer, move |backend| {
+                                    backend
+                                        .clear_contact_profile_photo(peer)
+                                        .map(|_| format!("Personal photo cleared for {title}"))
+                                });
                             }
-                            Some(ContactPhotoOutcome::Cancel) => {}
+                            Some(ContactPhotoOutcome::Cancel) => self.card_closed(),
                             None => self.contact_photo_draft = Some(draft),
                         }
                     }
@@ -1506,13 +1361,14 @@ impl InfoWrapWidget {
                         if let Some(chosen_main) =
                             show_main_profile_tab_bar(ui, &peer, current_main, colors)
                         {
-                            match backend.set_main_profile_tab(peer_id, chosen_main) {
-                                Ok(()) => events.push(InfoWrapEvent::Toast(format!(
-                                    "Main profile tab set to {}",
-                                    profile_main_tab_label(chosen_main)
-                                ))),
-                                Err(err) => events.push(InfoWrapEvent::Toast(err)),
-                            }
+                            self.ask(backend, peer_id, "main profile tab", move |backend| {
+                                backend
+                                    .set_main_profile_tab(peer_id, chosen_main)
+                                    .map(|()| {
+                                        let label = profile_main_tab_label(chosen_main);
+                                        format!("Main profile tab set to {label}")
+                                    })
+                            });
                         }
                         let current_main = backend.main_profile_tab(peer_id);
                         let ordered_tabs = ordered_shared_media_tabs(current_main);
@@ -1529,13 +1385,12 @@ impl InfoWrapWidget {
                             can_set_media_main,
                             colors,
                         ) {
-                            match backend.set_main_profile_tab(peer_id, ctx_main) {
-                                Ok(()) => events.push(InfoWrapEvent::Toast(format!(
-                                    "Main profile tab set to {}",
-                                    profile_main_tab_label(ctx_main)
-                                ))),
-                                Err(err) => events.push(InfoWrapEvent::Toast(err)),
-                            }
+                            self.ask(backend, peer_id, "main profile tab", move |backend| {
+                                backend.set_main_profile_tab(peer_id, ctx_main).map(|()| {
+                                    let label = profile_main_tab_label(ctx_main);
+                                    format!("Main profile tab set to {label}")
+                                })
+                            });
                         }
                         if let InfoSection::Profile {
                             media_tab: stored, ..
@@ -1543,14 +1398,13 @@ impl InfoWrapWidget {
                         {
                             *stored = media_tab;
                         }
-                        let items = MediaProvider::load(backend, peer_id, media_tab, &top_query);
-                        let thumbs_backend: &dyn InfoBackend = &*backend;
-                        if let Some(m_ev) = self.media_list.show_items_with_thumbs(
+                        if let Some(m_ev) = self.media_list.show_all(
                             ui,
+                            peer_id,
                             media_tab,
-                            &items,
+                            &top_query,
                             &self.selected_media_ids,
-                            &|msg_id| thumbs_backend.shared_media_thumb(peer_id, msg_id),
+                            &*backend,
                             colors,
                         ) {
                             self.handle_media_event(m_ev, &mut events);
@@ -1572,14 +1426,13 @@ impl InfoWrapWidget {
                     if let InfoSection::SharedMedia { tab: stored, .. } = &mut self.current {
                         *stored = tab;
                     }
-                    let items = MediaProvider::load(backend, peer_id, tab, &top_query);
-                    let thumbs_backend: &dyn InfoBackend = &*backend;
-                    if let Some(m_ev) = self.media_list.show_items_with_thumbs(
+                    if let Some(m_ev) = self.media_list.show_all(
                         ui,
+                        peer_id,
                         tab,
-                        &items,
+                        &top_query,
                         &self.selected_media_ids,
-                        &|msg_id| thumbs_backend.shared_media_thumb(peer_id, msg_id),
+                        &*backend,
                         colors,
                     ) {
                         self.handle_media_event(m_ev, &mut events);
@@ -1658,7 +1511,9 @@ impl InfoWrapWidget {
                         match dl_act {
                             DownloadsAction::TogglePause(id) => {
                                 if let Err(err) = backend.toggle_download_pause(id) {
-                                    events.push(InfoWrapEvent::Toast(err));
+                                    events.push(InfoWrapEvent::Toast(
+                                        tg_app_core::user_error::toast_error("wrap widget", &err),
+                                    ));
                                 }
                             }
                             DownloadsAction::Delete {
@@ -1672,7 +1527,9 @@ impl InfoWrapWidget {
                                 match backend.cancel_or_delete_download(download_id, delete_file) {
                                     Ok(()) => events
                                         .push(InfoWrapEvent::Toast("Download removed".to_owned())),
-                                    Err(err) => events.push(InfoWrapEvent::Toast(err)),
+                                    Err(err) => events.push(InfoWrapEvent::Toast(
+                                        tg_app_core::user_error::toast_error("wrap widget", &err),
+                                    )),
                                 }
                             }
                             DownloadsAction::Open(id) => {
@@ -1832,7 +1689,9 @@ impl InfoWrapWidget {
                                 } else {
                                     "Gift displayed on profile".to_owned()
                                 })),
-                                Err(err) => events.push(InfoWrapEvent::Toast(err)),
+                                Err(err) => events.push(InfoWrapEvent::Toast(
+                                    tg_app_core::user_error::toast_error("wrap widget", &err),
+                                )),
                             },
                             PeerGiftsAction::ToggleNotifications(enabled) => {
                                 match backend.toggle_chat_star_gift_notifications(peer_id, enabled)
@@ -1843,7 +1702,9 @@ impl InfoWrapWidget {
                                     Ok(false) => events.push(InfoWrapEvent::Toast(
                                         "Channel gift notifications disabled".to_owned(),
                                     )),
-                                    Err(err) => events.push(InfoWrapEvent::Toast(err)),
+                                    Err(err) => events.push(InfoWrapEvent::Toast(
+                                        tg_app_core::user_error::toast_error("wrap widget", &err),
+                                    )),
                                 }
                             }
                         }
@@ -1869,14 +1730,14 @@ impl InfoWrapWidget {
                                 });
                             }
                             SavedMusicAction::ToggleSaveProfile { track, unsave } => {
-                                match backend.save_profile_music(&track, unsave) {
-                                    Ok(()) => events.push(InfoWrapEvent::Toast(if unsave {
+                                self.ask(backend, peer_id, "saved music", move |backend| {
+                                    backend.save_profile_music(&track, unsave)?;
+                                    Ok(if unsave {
                                         format!("Removed \"{}\" from profile music", track.title)
                                     } else {
                                         format!("Saved \"{}\" to profile music", track.title)
-                                    })),
-                                    Err(err) => events.push(InfoWrapEvent::Toast(err)),
-                                }
+                                    })
+                                });
                             }
                         }
                     }
@@ -1986,11 +1847,7 @@ impl InfoWrapWidget {
                 if peer.is_blocked && bot {
                     events.push(InfoWrapEvent::RestartBot(pid));
                 } else if peer.is_blocked || bot {
-                    events.push(InfoWrapEvent::Toast(match backend.toggle_block_user(pid) {
-                        Ok(true) => tr::lng_new_contact_block_done(&peer.title),
-                        Ok(false) => format!("{} unblocked", peer.title),
-                        Err(err) => tg_app_core::user_error::refused_text("contacts.block", &err),
-                    }));
+                    self.ask_block(backend, pid, &peer.title, !peer.is_blocked);
                 } else {
                     events.push(InfoWrapEvent::OpenBlockUser {
                         peer_id: pid,
@@ -2075,7 +1932,150 @@ impl InfoWrapWidget {
         }
     }
 
-    fn clear_inline_drafts(&mut self) {
+    /// The cards that save something with one request. While a card is being saved only Cancel
+    /// counts.
+    fn show_cards(
+        &mut self,
+        ui: &mut Ui,
+        backend: &mut dyn InfoBackend,
+        colors: &dyn Colors,
+        events: &mut Vec<InfoWrapEvent>,
+    ) {
+        let no_photo = || InfoWrapEvent::Toast("Profile photo metadata is unavailable.".to_owned());
+        // Inline Suggest Date of Birth card (`users.suggestBirthday`)
+        if let Some(mut draft) = self.suggest_birthday_draft.take() {
+            let outcome = show_suggest_birthday_card(ui, &mut draft, colors);
+            let (peer, title) = (draft.peer_id, draft.peer_title.clone());
+            if matches!(outcome, Some(SuggestBirthdayOutcome::Cancel)) {
+                self.card_closed();
+            } else {
+                self.suggest_birthday_draft = Some(draft);
+            }
+            if let Some(SuggestBirthdayOutcome::Submit(birthday)) = outcome {
+                self.ask_card(Card::Birthday, backend, peer, move |backend| {
+                    backend
+                        .suggest_user_birthday(peer, birthday)
+                        .map(|()| format!("Suggested birthday to {title}"))
+                });
+            }
+        }
+
+        // Inline Report Profile Photo card (`account.reportProfilePhoto`)
+        if let Some(mut draft) = self.report_photo_draft.take() {
+            match show_report_profile_photo_card(ui, &mut draft, colors) {
+                Some(ReportProfilePhotoOutcome::Cancel) => self.card_closed(),
+                Some(ReportProfilePhotoOutcome::Submit { .. })
+                    if !is_valid_profile_photo_ref(&draft.photo) =>
+                {
+                    events.push(no_photo());
+                }
+                Some(ReportProfilePhotoOutcome::Submit { reason, comment }) => {
+                    let (peer, photo) = (draft.peer_id, draft.photo.clone());
+                    self.report_photo_draft = Some(draft);
+                    self.ask_card(Card::ReportPhoto, backend, peer, move |backend| {
+                        backend
+                            .report_profile_photo(peer, photo, reason, &comment)
+                            .map(|()| "Profile photo reported".to_owned())
+                    });
+                }
+                None => self.report_photo_draft = Some(draft),
+            }
+        }
+
+        // Inline Contact Note editor (`contacts.updateContactNote`)
+        if let Some(mut draft) = self.contact_note_draft.take() {
+            let text = match show_contact_note_card(ui, &mut draft, colors) {
+                Some(ContactNoteOutcome::Save(text)) => Some(text),
+                Some(ContactNoteOutcome::Delete) => Some(String::new()),
+                Some(ContactNoteOutcome::Cancel) => {
+                    self.card_closed();
+                    None
+                }
+                None => {
+                    self.contact_note_draft = Some(draft.clone());
+                    None
+                }
+            };
+            if let Some(text) = text {
+                let peer = draft.peer_id;
+                self.contact_note_draft = Some(draft);
+                self.ask_card(Card::Note, backend, peer, move |backend| {
+                    let done = if text.is_empty() {
+                        "Contact note deleted"
+                    } else {
+                        "Contact note saved"
+                    };
+                    let note = tg_text::TextWithEntities::simple(text);
+                    backend
+                        .update_contact_note(peer, note)
+                        .map(|_| done.to_owned())
+                });
+            }
+        }
+
+        // Inline Delete Contact confirmation (`contacts.deleteContacts`)
+        if let Some(draft) = self.delete_contact_draft.take() {
+            let outcome = show_delete_contact_card(ui, &draft, colors);
+            let (peer, title) = (draft.peer_id, draft.peer_title.clone());
+            if matches!(outcome, Some(DeleteContactOutcome::Cancel)) {
+                self.card_closed();
+            } else {
+                self.delete_contact_draft = Some(draft);
+            }
+            if matches!(outcome, Some(DeleteContactOutcome::Confirm)) {
+                self.ask_card(Card::DeleteContact, backend, peer, move |backend| {
+                    backend.delete_contact(peer).map(|()| {
+                        format!("{} removed from contacts", tg_lang::bidi::isolate(&title))
+                    })
+                });
+            }
+        }
+
+        // Inline Delete Own Profile Photo confirmation (`photos.deletePhotos`)
+        if let Some(draft) = self.delete_own_photo_draft.take() {
+            match show_delete_own_photo_card(ui, &draft, colors) {
+                Some(DeleteOwnPhotoOutcome::Cancel) => self.card_closed(),
+                Some(DeleteOwnPhotoOutcome::Confirm)
+                    if !is_valid_profile_photo_ref(&draft.photo) =>
+                {
+                    events.push(no_photo());
+                }
+                Some(DeleteOwnPhotoOutcome::Confirm) => {
+                    let photo = draft.photo.clone();
+                    self.delete_own_photo_draft = Some(draft);
+                    let own = self.current.peer_id();
+                    self.ask_card(Card::DeleteOwnPhoto, backend, own, move |backend| {
+                        backend
+                            .delete_profile_photos(&[photo])
+                            .map(|_| "Profile photo deleted".to_owned())
+                    });
+                }
+                None => self.delete_own_photo_draft = Some(draft),
+            }
+        }
+        if self.is_card_busy() {
+            crate::boxes::waits::show_loading(ui, colors);
+        }
+    }
+
+    /// Shows why the server refused `card`.
+    pub(super) fn set_card_error(&mut self, card: Card, text: String) {
+        let error = match card {
+            Card::Birthday => self.suggest_birthday_draft.as_mut().map(|d| &mut d.error),
+            Card::ReportPhoto => self.report_photo_draft.as_mut().map(|d| &mut d.error),
+            Card::Note => self.contact_note_draft.as_mut().map(|d| &mut d.error),
+            Card::DeleteContact => self.delete_contact_draft.as_mut().map(|d| &mut d.error),
+            Card::DeleteOwnPhoto => self.delete_own_photo_draft.as_mut().map(|d| &mut d.error),
+            Card::ContactPhoto => self.contact_photo_draft.as_mut().map(|d| &mut d.error),
+        };
+        if let Some(error) = error {
+            *error = Some(text);
+        }
+    }
+
+    pub(super) fn clear_inline_drafts(&mut self) {
+        // What is being saved goes on without its card.
+        self.card_closed();
         self.suggest_birthday_draft = None;
         self.report_photo_draft = None;
         self.contact_note_draft = None;
@@ -2107,12 +2107,9 @@ impl InfoWrapWidget {
                 peer_id: group_id,
                 user_id: uid,
             }),
-            MembersAction::RemoveMember(uid) => match backend.remove_member(group_id, uid) {
-                Ok(()) => events.push(InfoWrapEvent::Toast(
-                    strings::TOAST_MEMBER_REMOVED.to_owned(),
-                )),
-                Err(err) => events.push(InfoWrapEvent::Toast(err)),
-            },
+            MembersAction::RemoveMember(uid) => {
+                self.ask_remove_member(backend, group_id, uid);
+            }
         }
     }
 

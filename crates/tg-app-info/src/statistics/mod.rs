@@ -308,7 +308,10 @@ impl StatisticsScreenHost {
                         Ok(bundle) => {
                             self.channel_view = Some(ChannelStatsView::new(bundle, &self.palette));
                         }
-                        Err(err) => self.load_error = Some(err),
+                        Err(err) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("statistics", &err))
+                        }
                     }
                 }
             }
@@ -319,7 +322,10 @@ impl StatisticsScreenHost {
                             self.supergroup_view =
                                 Some(SupergroupStatsView::new(bundle, &self.palette));
                         }
-                        Err(err) => self.load_error = Some(err),
+                        Err(err) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("statistics", &err))
+                        }
                     }
                 }
             }
@@ -327,13 +333,17 @@ impl StatisticsScreenHost {
                 Ok(bundle) => {
                     self.message_view = Some(MessageStatsView::new(bundle, &self.palette));
                 }
-                Err(err) => self.load_error = Some(err),
+                Err(err) => {
+                    self.load_error = Some(tg_app_core::user_error::box_error("statistics", &err))
+                }
             },
             StatisticsScreen::Story(id) => match self.backend.story_statistics(id) {
                 Ok(bundle) => {
                     self.message_view = Some(MessageStatsView::new(bundle, &self.palette));
                 }
-                Err(err) => self.load_error = Some(err),
+                Err(err) => {
+                    self.load_error = Some(tg_app_core::user_error::box_error("statistics", &err))
+                }
             },
             StatisticsScreen::Boosts => {
                 if self.boosts_view.is_none() {
@@ -341,7 +351,10 @@ impl StatisticsScreenHost {
                         Ok(bundle) => {
                             self.boosts_view = Some(BoostsView::new(bundle));
                         }
-                        Err(err) => self.load_error = Some(err),
+                        Err(err) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("statistics", &err))
+                        }
                     }
                 }
             }
@@ -352,7 +365,10 @@ impl StatisticsScreenHost {
                             self.channel_earn_view =
                                 Some(ChannelEarnView::new(bundle, &self.palette));
                         }
-                        Err(err) => self.load_error = Some(err),
+                        Err(err) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("statistics", &err))
+                        }
                     }
                 }
             }
@@ -362,7 +378,10 @@ impl StatisticsScreenHost {
                         Ok(bundle) => {
                             self.bot_earn_view = Some(BotEarnView::new(bundle, &self.palette));
                         }
-                        Err(err) => self.load_error = Some(err),
+                        Err(err) => {
+                            self.load_error =
+                                Some(tg_app_core::user_error::box_error("statistics", &err))
+                        }
                     }
                 }
             }
@@ -533,7 +552,10 @@ impl StatisticsScreenHost {
                                             }
                                         }
                                     }
-                                    Err(err) => self.show_toast(err, now_ms),
+                                    Err(err) => self.show_toast(
+                                        tg_app_core::user_error::toast_error("statistics", &err),
+                                        now_ms,
+                                    ),
                                 }
                             }
                         });

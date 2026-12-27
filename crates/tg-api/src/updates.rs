@@ -1597,14 +1597,31 @@ impl UpdatesHandler {
                     let msg_id = msg.id;
                     let date = msg.date;
                     let outgoing = msg.is_outgoing();
-                    let topic_root = msg.topic_root_id();
+                    // What names no topic is in "General" (`HistoryItem::topicRootId`); the notice
+                    // about a new topic is in its own.
+                    let created = matches!(
+                        msg.service_action(),
+                        Some(tg_data::ServiceAction::TopicCreate { .. })
+                    );
+                    let no_topic = if created {
+                        msg_id
+                    } else {
+                        tg_data::FORUM_GENERAL_TOPIC_ID
+                    };
+                    let topic_root = msg.topic_root_id().or(Some(no_topic));
+                    let mentions =
+                        msg.mentions_me() && msg.flags.contains(MessageFlags::MEDIA_IS_UNREAD);
                     session.apply_sent_or_new_message_typed(msg, is_new);
                     if let Some(root_id) = topic_root
                         && let Some(topic) = session
                             .forum_mut(peer_id)
                             .and_then(|f| f.topic_mut(root_id))
                     {
+                        let known = topic.last_known_server_msg_id;
                         topic.apply_new_message(msg_id, date, outgoing);
+                        if mentions && msg_id > known {
+                            topic.unread_mentions_count += 1;
+                        }
                         session.changes().topic_updated(
                             peer_id,
                             root_id,

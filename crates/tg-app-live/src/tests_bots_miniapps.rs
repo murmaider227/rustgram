@@ -320,6 +320,7 @@ fn build_live_session() -> (tokio::runtime::Runtime, BotsFakeRpcClient, LiveSess
 
 #[test]
 fn live_start_bot_private_group_broadcast_and_empty_token() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
     let group_peer = BotPeerId(DataPeerId::from_chat(ChatId(800)).0);
     let broadcast_peer = BotPeerId(DataPeerId::from_channel(ChannelId(900)).0);
@@ -433,6 +434,7 @@ fn live_check_url_auth_match_code_and_bot_recommendations() {
 
 #[test]
 fn live_webview_get_bot_app_chat_join_and_all_bots_permission_rpcs() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
 
     // 1. messages.getBotApp (fresh -> caches hash -> NotModified resolves cached descriptor)

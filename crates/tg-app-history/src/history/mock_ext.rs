@@ -46,6 +46,22 @@ pub struct MockSectionsData {
     pub refuse_scheduled: Option<String>,
     /// The pages of places do not come.
     pub refuse_pages: bool,
+    /// The first page of the chats does not come.
+    pub refuse_chats: bool,
+    /// Lists the server has not sent.
+    pub list_states: HashMap<
+        tg_app_core::history::backend::ServerList,
+        tg_app_core::history::backend::ListState,
+    >,
+    /// Lists with further pages, and how many entries they have in all.
+    pub list_totals: HashMap<tg_app_core::history::backend::ServerList, usize>,
+    /// Lists whose next page was asked for.
+    pub asked_for_more: std::cell::RefCell<Vec<tg_app_core::history::backend::ServerList>>,
+    /// What the server finds among the topics, by query, and what was looked for.
+    pub findable_topics: HashMap<String, Vec<MsgId>>,
+    pub topic_searches: std::cell::RefCell<Vec<String>>,
+    /// Who reacted to a message; a message that is not here gets an error.
+    pub reactors: HashMap<MsgId, Vec<PeerId>>,
     /// The version of the places stands still.
     pub quiet: bool,
     /// Channel post discussion comments keyed by `(channel_peer_id, root_msg_id)`.
@@ -72,6 +88,8 @@ pub struct MockSectionsData {
     pub groups_unknown: bool,
     /// The discussion group of a channel.
     pub discussion_groups: HashMap<PeerId, PeerId>,
+    /// Public groups and channels the account has not joined.
+    pub outside: std::collections::HashSet<PeerId>,
     /// The person runs the topics: a closed one is open to them.
     pub manages_topics: bool,
     /// Saved "Send As" choices.
@@ -692,6 +710,14 @@ impl MockSectionsData {
             slow_mode,
             groups_unknown: false,
             discussion_groups: HashMap::new(),
+            refuse_chats: false,
+            list_states: HashMap::new(),
+            list_totals: HashMap::new(),
+            asked_for_more: std::cell::RefCell::default(),
+            findable_topics: HashMap::new(),
+            topic_searches: std::cell::RefCell::default(),
+            reactors: HashMap::new(),
+            outside: std::collections::HashSet::new(),
             manages_topics: false,
             default_send_as: HashMap::new(),
             reports_log: Vec::new(),

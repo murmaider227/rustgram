@@ -143,7 +143,7 @@ impl WebProxyCarrierHost {
                 }
                 Err(err) => {
                     warn!(error = %err, "failed to open the Web proxy carrier");
-                    self.last_error = Some(err);
+                    self.last_error = Some(err); // local error: for the code and the log
                     self.failed_for = Some(server);
                     return false;
                 }
@@ -153,7 +153,7 @@ impl WebProxyCarrierHost {
             for out in proxy.drain_web_proxy_carrier_outbound() {
                 if let Err(err) = active.view.eval(&out.script) {
                     warn!(error = %err, "Web proxy carrier eval failed");
-                    self.last_error = Some(err);
+                    self.last_error = Some(err); // local error: for the code and the log
                 }
             }
         }

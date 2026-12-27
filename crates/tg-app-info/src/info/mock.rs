@@ -3,7 +3,10 @@
 //! All names, phone numbers (`+999 ...`), handles, and media metadata are strictly
 //! fictional and contain no real people's names or real Telegram accounts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use tg_app_core::info::later::LaterJob;
 
 use tg_data::rights::{ChatAdminRights, ChatBannedRights};
 
@@ -83,6 +86,84 @@ pub struct ForwardRecord {
     pub comment: String,
 }
 
+/// How the mock server answers what boxes and profiles ask for in the background.
+#[derive(Clone, Default)]
+pub struct MockServer {
+    /// Which account the session is of.
+    pub account: u64,
+    /// Every request is refused with this text.
+    pub refusal: Option<String>,
+    /// A new channel is created, but its link and its other settings are refused.
+    pub refuse_channel_settings: bool,
+    /// Who gets a group its owner leaves.
+    pub next_owner: NextOwner,
+    /// Lists are not told, everything else is done.
+    pub refuse_lists: bool,
+    /// The members are those from before a change.
+    pub members_are_old: bool,
+    /// Jobs wait here from [`Self::hold`] on.
+    held: Option<Arc<Mutex<VecDeque<LaterJob>>>>,
+}
+
+/// What is known of who gets a group.
+#[derive(Debug, Clone, Default)]
+pub enum NextOwner {
+    /// Nobody.
+    #[default]
+    Nobody,
+    /// The server was asked.
+    Loading,
+    /// This person.
+    Known(tg_app_core::history::backend::FutureChatCreatorInfo),
+}
+
+impl std::fmt::Debug for MockServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockServer")
+            .field("account", &self.account)
+            .field("refusal", &self.refusal)
+            .field("waiting", &self.waiting())
+            .finish()
+    }
+}
+
+impl MockServer {
+    /// Answers only come with [`MockBackend::answer_next`] from now on.
+    pub fn hold(&mut self) {
+        self.held = Some(Arc::default());
+    }
+
+    /// Jobs without an answer.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        let jobs = self.held.as_ref().and_then(|jobs| jobs.lock().ok());
+        jobs.map_or(0, |jobs| jobs.len())
+    }
+
+    fn take(&self, job: LaterJob) -> Option<LaterJob> {
+        match self.held.as_ref().map(|jobs| jobs.lock()) {
+            Some(Ok(mut jobs)) => {
+                jobs.push_back(job);
+                None
+            }
+            _ => Some(job),
+        }
+    }
+
+    fn refused(&self) -> Result<(), String> {
+        self.refusal.clone().map_or(Ok(()), Err)
+    }
+}
+
+impl MockBackend {
+    /// Runs the job that waits longest; `false` when none does.
+    pub fn answer_next(&mut self) -> bool {
+        let jobs = self.server.held.clone();
+        let job = jobs.and_then(|jobs| jobs.lock().ok()?.pop_front());
+        job.map(|job| job(self)).is_some()
+    }
+}
+
 /// Full in-memory mock implementation of [`InfoBackend`].
 #[derive(Debug, Clone)]
 pub struct MockBackend {
@@ -90,6 +171,9 @@ pub struct MockBackend {
     members: HashMap<PeerId, Vec<MemberEntry>>,
     common_groups: HashMap<PeerId, Vec<CommonGroupEntry>>,
     media: HashMap<(PeerId, SharedMediaTab), Vec<MediaItem>>,
+    /// How far the shared media is, and how often the next page was asked for.
+    pub media_state: crate::info::backend::SharedMediaState,
+    pub asked_for_media: std::cell::Cell<usize>,
     languages: Vec<LanguageEntry>,
     active_language: String,
     tos: TermsOfServiceData,
@@ -110,6 +194,8 @@ pub struct MockBackend {
     pub profile_extras: ProfileExtrasMockStore,
     /// WP-27 communities, managed bots, moderation, welcome messages, and anti-spam mock store.
     pub communities: CommunitiesMockStore,
+    /// The server a test can slow down or let refuse.
+    pub server: MockServer,
 }
 
 impl Default for MockBackend {
@@ -979,10 +1065,13 @@ impl MockBackend {
             members,
             common_groups,
             media,
+            media_state: Default::default(),
+            asked_for_media: Default::default(),
             languages,
             active_language: "en".to_owned(),
             tos,
             set_photos: Vec::new(),
+            server: MockServer::default(),
             next_user_bare: 1100,
             next_chat_bare: 2100,
             next_channel_bare: 3100,
@@ -1259,6 +1348,14 @@ fn populate_sample_media(
 }
 
 impl InfoBackend for MockBackend {
+    fn account_number(&self) -> u64 {
+        self.server.account
+    }
+
+    fn run_later(&self, _chat: Option<PeerId>, job: LaterJob) -> Option<LaterJob> {
+        self.server.take(job)
+    }
+
     fn peer_profile(&self, peer_id: PeerId) -> Option<PeerProfile> {
         self.peers.iter().find(|p| p.id == peer_id).cloned()
     }
@@ -1273,6 +1370,24 @@ impl InfoBackend for MockBackend {
             .filter(|p| p.kind == InfoPeerKind::User && p.is_contact)
             .cloned()
             .collect()
+    }
+
+    fn future_owner(
+        &self,
+        _peer_id: PeerId,
+    ) -> Option<tg_app_core::history::backend::FutureChatCreatorInfo> {
+        match &self.server.next_owner {
+            NextOwner::Known(next) => Some(next.clone()),
+            NextOwner::Nobody | NextOwner::Loading => None,
+        }
+    }
+
+    fn future_owner_loading(&self, _peer_id: PeerId) -> bool {
+        matches!(self.server.next_owner, NextOwner::Loading)
+    }
+
+    fn members_are_old(&self, _peer_id: PeerId, _query: &str) -> bool {
+        self.server.members_are_old
     }
 
     fn peer_members(&self, peer_id: PeerId, query: &str) -> Vec<MemberEntry> {
@@ -1319,6 +1434,19 @@ impl InfoBackend for MockBackend {
             .unwrap_or_default()
     }
 
+    fn shared_media_state(
+        &self,
+        _peer_id: PeerId,
+        _tab: SharedMediaTab,
+        _query: &str,
+    ) -> crate::info::backend::SharedMediaState {
+        self.media_state
+    }
+
+    fn load_more_shared_media(&self, _peer_id: PeerId, _tab: SharedMediaTab, _query: &str) {
+        self.asked_for_media.set(self.asked_for_media.get() + 1);
+    }
+
     fn shared_media(&self, peer_id: PeerId, tab: SharedMediaTab, query: &str) -> Vec<MediaItem> {
         let q = query.trim().to_lowercase();
         self.media
@@ -1343,6 +1471,7 @@ impl InfoBackend for MockBackend {
     }
 
     fn toggle_block_user(&mut self, peer_id: PeerId) -> Result<bool, String> {
+        self.server.refused()?;
         let peer = self
             .peer_mut(peer_id)
             .ok_or_else(|| "Peer not found.".to_owned())?;
@@ -1356,6 +1485,7 @@ impl InfoBackend for MockBackend {
         last_name: &str,
         phone: &str,
     ) -> Result<PeerId, String> {
+        self.server.refused()?;
         let first = first_name.trim();
         let last = last_name.trim();
         if first.is_empty() {
@@ -1421,6 +1551,7 @@ impl InfoBackend for MockBackend {
     }
 
     fn create_group(&mut self, req: CreateGroupRequest) -> Result<PeerId, String> {
+        self.server.refused()?;
         let title = req.title.trim();
         if title.is_empty() {
             return Err("Group name cannot be empty.".to_owned());
@@ -1507,7 +1638,20 @@ impl InfoBackend for MockBackend {
         Ok(id)
     }
 
+    fn create_channel_in_steps(
+        &mut self,
+        req: CreateChannelRequest,
+    ) -> Result<(PeerId, Option<String>), String> {
+        let refused = self.server.refuse_channel_settings;
+        let id = self.create_channel(req)?;
+        Ok((
+            id,
+            refused.then(|| "CHANNELS_ADMIN_PUBLIC_TOO_MUCH".to_owned()),
+        ))
+    }
+
     fn create_channel(&mut self, req: CreateChannelRequest) -> Result<PeerId, String> {
+        self.server.refused()?;
         let title = req.title.trim();
         if title.is_empty() {
             return Err("Channel name cannot be empty.".to_owned());
@@ -1600,6 +1744,7 @@ impl InfoBackend for MockBackend {
         peer_id: PeerId,
         req: UpdatePeerInfoRequest,
     ) -> Result<(), String> {
+        self.server.refused()?;
         let title = req.title.trim();
         if title.is_empty() {
             return Err("Title cannot be empty.".to_owned());
@@ -1658,6 +1803,7 @@ impl InfoBackend for MockBackend {
         rights: ChatBannedRights,
         slowmode_seconds: u32,
     ) -> Result<(), String> {
+        self.server.refused()?;
         let Some(peer) = self.peer_mut(peer_id) else {
             return Err("Peer not found.".to_owned());
         };
@@ -1673,6 +1819,7 @@ impl InfoBackend for MockBackend {
         rights: ChatAdminRights,
         custom_title: String,
     ) -> Result<(), String> {
+        self.server.refused()?;
         let trimmed_title = custom_title.trim();
         if trimmed_title.chars().count() > MAX_ADMIN_TITLE_LENGTH {
             return Err(format!(
@@ -1707,6 +1854,7 @@ impl InfoBackend for MockBackend {
     }
 
     fn add_members(&mut self, peer_id: PeerId, member_ids: &[PeerId]) -> Result<usize, String> {
+        self.server.refused()?;
         let profiles: Vec<PeerProfile> = member_ids
             .iter()
             .filter_map(|&id| self.peer_profile(id))
@@ -1739,7 +1887,18 @@ impl InfoBackend for MockBackend {
         Ok(added)
     }
 
+    fn edit_member_rank(
+        &mut self,
+        _peer_id: PeerId,
+        _user_id: PeerId,
+        rank: &str,
+    ) -> Result<String, String> {
+        self.server.refused()?;
+        Ok(crate::info::backend::sanitize_peer_tag_rank(rank))
+    }
+
     fn remove_member(&mut self, peer_id: PeerId, user_id: PeerId) -> Result<(), String> {
+        self.server.refused()?;
         let list = self
             .members
             .get_mut(&peer_id)
@@ -1768,6 +1927,7 @@ impl InfoBackend for MockBackend {
     }
 
     fn set_auto_delete_ttl(&mut self, peer_id: PeerId, ttl_seconds: u32) -> Result<(), String> {
+        self.server.refused()?;
         let Some(peer) = self.peer_mut(peer_id) else {
             return Err("Peer not found.".to_owned());
         };
@@ -1780,6 +1940,7 @@ impl InfoBackend for MockBackend {
         channel_id: PeerId,
         group_id: Option<PeerId>,
     ) -> Result<(), String> {
+        self.server.refused()?;
         let linked = match group_id {
             Some(gid) => {
                 let title = self
@@ -1823,6 +1984,7 @@ impl InfoBackend for MockBackend {
     }
 
     fn update_username(&mut self, peer_id: PeerId, username: &str) -> Result<(), String> {
+        self.server.refused()?;
         let clean = normalize_username(username);
         if clean.is_empty() {
             let Some(peer) = self.peer_mut(peer_id) else {
@@ -1939,6 +2101,10 @@ impl InfoBackend for MockBackend {
         peer_id: PeerId,
         revoked: bool,
     ) -> Result<InviteLinksList, String> {
+        self.server.refused()?;
+        if self.server.refuse_lists {
+            return Err("request timed out".to_owned());
+        }
         Ok(self.peer_mgmt.exported_chat_invites(peer_id, revoked))
     }
 
@@ -1947,6 +2113,7 @@ impl InfoBackend for MockBackend {
         peer_id: PeerId,
         req: InviteLinkRequest,
     ) -> Result<InviteLinkInfo, String> {
+        self.server.refused()?;
         let entry =
             self.peer_mgmt
                 .export_chat_invite(peer_id, mock_peers::SAVED_MESSAGES, "You", req);
@@ -1972,6 +2139,7 @@ impl InfoBackend for MockBackend {
         peer_id: PeerId,
         link: &str,
     ) -> Result<(InviteLinkInfo, Option<InviteLinkInfo>), String> {
+        self.server.refused()?;
         let (revoked, replacement) = self.peer_mgmt.revoke_exported_chat_invite(
             peer_id,
             link,
@@ -2002,6 +2170,7 @@ impl InfoBackend for MockBackend {
         requested: bool,
         query: &str,
     ) -> Result<InviteImportersList, String> {
+        self.server.refused()?;
         Ok(self
             .peer_mgmt
             .chat_invite_importers(peer_id, link, requested, query))
@@ -2013,6 +2182,7 @@ impl InfoBackend for MockBackend {
         user_id: PeerId,
         approved: bool,
     ) -> Result<(), String> {
+        self.server.refused()?;
         let entry = self
             .peer_mgmt
             .hide_chat_join_request(peer_id, user_id, approved)?;
@@ -2248,6 +2418,7 @@ impl InfoBackend for MockBackend {
         peer_id: PeerId,
         config: PeerReactionsConfig,
     ) -> Result<(), String> {
+        self.server.refused()?;
         self.profile_extras
             .set_peer_available_reactions(peer_id, config)
     }
@@ -2619,6 +2790,7 @@ impl InfoBackend for MockBackend {
     }
 
     fn toggle_pre_history_hidden(&mut self, peer_id: PeerId, hidden: bool) -> Result<(), String> {
+        self.server.refused()?;
         self.peer_mgmt.toggle_pre_history_hidden(peer_id, hidden);
         Ok(())
     }
@@ -2642,6 +2814,7 @@ impl InfoBackend for MockBackend {
     }
 
     fn convert_to_gigagroup(&mut self, peer_id: PeerId) -> Result<(), String> {
+        self.server.refused()?;
         self.peer_mgmt.convert_to_gigagroup(peer_id);
         Ok(())
     }
@@ -2664,6 +2837,7 @@ impl InfoBackend for MockBackend {
         enabled: bool,
         tabs: bool,
     ) -> Result<(), String> {
+        self.server.refused()?;
         if let Some(p) = self.peer_mut(peer_id) {
             p.is_forum = enabled;
         }
@@ -2672,6 +2846,7 @@ impl InfoBackend for MockBackend {
     }
 
     fn toggle_participants_hidden(&mut self, peer_id: PeerId, hidden: bool) -> Result<(), String> {
+        self.server.refused()?;
         self.peer_mgmt.toggle_participants_hidden(peer_id, hidden);
         Ok(())
     }
@@ -2681,6 +2856,7 @@ impl InfoBackend for MockBackend {
         peer_id: PeerId,
         as_messages: bool,
     ) -> Result<(), String> {
+        self.server.refused()?;
         self.peer_mgmt
             .toggle_view_forum_as_messages(peer_id, as_messages);
         Ok(())
@@ -2752,6 +2928,7 @@ impl InfoBackend for MockBackend {
     }
 
     fn delete_contacts(&mut self, peer_ids: &[PeerId]) -> Result<(), String> {
+        self.server.refused()?;
         for &pid in peer_ids {
             if let Some(p) = self.peer_mut(pid) {
                 p.is_contact = false;
@@ -2806,6 +2983,7 @@ impl InfoBackend for MockBackend {
         peer_id: PeerId,
         note: tg_text::TextWithEntities,
     ) -> Result<bool, String> {
+        self.server.refused()?;
         Ok(self.peer_mgmt.update_contact_note(peer_id, note))
     }
 

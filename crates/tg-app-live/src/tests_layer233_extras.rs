@@ -15,6 +15,7 @@
 //!    `inputReplyToMonoForum` + `suggestedPost`, `messages.toggleSuggestedPostApproval`, and
 //!    suggested-post service action conversions).
 
+use crate::window_waits::in_background;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -529,17 +530,14 @@ fn live_todo_create_edit_toggle_batch_and_append() {
             },
         );
         let ui_comp = message_to_history_message(&s, &svc_comp);
-        assert!(matches!(
-            ui_comp.service,
-            Some(UiServiceAction::TodoCompletions { .. })
-        ));
+        assert!(matches!(ui_comp.service, Some(UiServiceAction::Custom(_))));
         assert!(
             ui_comp
                 .service
                 .as_ref()
                 .unwrap()
                 .display_text("Taylor")
-                .contains("completed 2 tasks")
+                .contains("marked 2 tasks as done.")
         );
 
         let svc_app = Message::new_service(
@@ -588,7 +586,7 @@ fn live_todo_create_edit_toggle_batch_and_append() {
                 .as_ref()
                 .unwrap()
                 .display_text("Taylor")
-                .contains("250 Stars")
+                .contains("Agreement reached!")
         );
     });
 }
@@ -875,6 +873,8 @@ fn live_monoforum_sublists_history_send_and_suggest_approval() {
         &saved_dlgs,
     );
 
+    let _ = live.monoforum_sublists(mf_peer);
+    assert!(live.wait_for_lists(std::time::Duration::from_secs(20)));
     let sublists = live.monoforum_sublists(mf_peer);
     assert_eq!(sublists.len(), 1);
     assert_eq!(sublists[0].sublist_peer_id, mira);
@@ -909,7 +909,7 @@ fn live_monoforum_sublists_history_send_and_suggest_approval() {
         &saved_hist,
     );
 
-    let msgs = live.monoforum_sublist_messages(mf_peer, mira);
+    let msgs = in_background(|| live.monoforum_sublist_messages(mf_peer, mira));
     assert_eq!(msgs.len(), 1);
     let sp = live
         .suggested_post_for(mf_peer, MsgId(55))
@@ -986,7 +986,7 @@ fn live_monoforum_sublists_history_send_and_suggest_approval() {
     assert!(sent.id.is_local() && sent.is_sending);
     let shown = |live: &mut LiveSession, id: MsgId| {
         super::tests_reply_targets::wait_until(|| {
-            let list = live.monoforum_sublist_messages(mf_peer, mira);
+            let list = in_background(|| live.monoforum_sublist_messages(mf_peer, mira));
             list.iter().any(|m| m.id == id) && list.iter().all(|m| !m.is_sending)
         })
     };

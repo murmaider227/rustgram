@@ -24,8 +24,11 @@ use tg_ui::widgets::labels::FlatLabel;
 
 use crate::boxes::peer_list::{PeerListBoxState, PeerListPurpose, PeerSelectionMode};
 use crate::boxes::strings;
+use crate::boxes::username_check::UsernameCheck;
 use crate::dialogs::entry_menu::{EntryMenu, EntryMenuRow};
-use crate::info::backend::{CreateChannelRequest, CreateGroupRequest, InfoBackend, PeerProfile};
+use crate::info::backend::{
+    CreateChannelRequest, CreateGroupRequest, InfoBackend, PeerProfile, UpdatePeerInfoRequest,
+};
 use crate::info::values::{
     AUTO_DELETE_TTL_PRESETS, MAX_CHANNEL_DESCRIPTION, MAX_GROUP_CHANNEL_TITLE, MAX_USERNAME_LENGTH,
     UsernameAvailability, format_auto_delete_ttl, format_username_link,
@@ -147,7 +150,7 @@ impl CreateGroupBoxState {
                 Ok(id)
             }
             Err(err) => {
-                self.error = tg_app_core::user_error::visible_toast_text(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("create chat", &err));
                 Err(err)
             }
         }
@@ -382,6 +385,11 @@ pub struct CreateChannelBoxState {
     pub no_forwards: bool,
     /// Validation error text.
     pub error: Option<String>,
+    /// Asks whether the name is free.
+    check: UsernameCheck,
+    /// The channel, when the server created it but did not take its link or its other settings: the
+    /// next click on Save only repeats those.
+    created: Option<PeerId>,
 }
 
 impl Default for CreateChannelBoxState {
@@ -406,6 +414,8 @@ impl CreateChannelBoxState {
             username_status: UsernameAvailability::Empty,
             no_forwards: false,
             error: None,
+            check: UsernameCheck::default(),
+            created: None,
         }
     }
 
@@ -461,19 +471,44 @@ impl CreateChannelBoxState {
             no_forwards: self.no_forwards,
             has_custom_photo: self.has_custom_photo,
         };
-        match backend.create_channel(req) {
-            Ok(id) => {
-                // `GroupInfoBox::createDone`: the photo goes up once the chat exists.
-                if let Some(jpeg) = self.photo.take() {
-                    self.photo_error = backend.start_peer_photo(id, jpeg).err().and_then(|err| {
-                        tg_app_core::user_error::error_type_toast("photo upload", &err).into_text()
-                    });
+        let answer = match self.created {
+            Some(id) => backend
+                .update_peer_info(
+                    id,
+                    UpdatePeerInfoRequest {
+                        title: req.title,
+                        description: req.description,
+                        is_public: req.is_public,
+                        username: req.username,
+                        no_forwards: req.no_forwards,
+                    },
+                )
+                .map(|()| id),
+            None => match backend.create_channel_in_steps(req) {
+                Ok((id, None)) => Ok(id),
+                Ok((id, Some(err))) => {
+                    self.created = Some(id);
+                    Err(err)
                 }
+                Err(err) => Err(err),
+            },
+        };
+        // `GroupInfoBox::createDone`: the photo goes up once the chat exists, also when its link was
+        // refused: the box can be closed now.
+        if let Some(id) = self.created.or_else(|| answer.as_ref().ok().copied())
+            && let Some(jpeg) = self.photo.take()
+        {
+            self.photo_error = backend.start_peer_photo(id, jpeg).err().and_then(|err| {
+                tg_app_core::user_error::error_type_toast("photo upload", &err).into_text()
+            });
+        }
+        match answer {
+            Ok(id) => {
                 self.error = None;
                 Ok(id)
             }
             Err(err) => {
-                self.error = tg_app_core::user_error::visible_toast_text(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("create chat", &err));
                 Err(err)
             }
         }
@@ -616,8 +651,12 @@ impl CreateChannelBoxState {
                         .error(uname_err)
                         .main_field()
                         .show(ui);
-                        if resp.changed() || !self.username.is_empty() {
-                            self.check_username(backend);
+                        if resp.changed() {
+                            self.username_status = self.check.ask(&self.username, None, backend);
+                        } else if let Some(answer) =
+                            self.check.answer(&self.username, None, backend)
+                        {
+                            self.username_status = answer;
                         }
                         if self.username_status != UsernameAvailability::Empty {
                             let fg = if self.username_status.is_valid_public() {

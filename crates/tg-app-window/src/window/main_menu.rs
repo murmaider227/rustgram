@@ -204,7 +204,9 @@ pub fn remove_menu_bot(controller: &mut crate::window::controller::WindowControl
         });
     match result {
         Some(Ok(_)) => controller.show_toast(tg_lang::tr::lng_bot_remove_from_menu_done()),
-        Some(Err(err)) => controller.show_toast(err),
+        Some(Err(err)) => {
+            controller.show_toast(tg_app_core::user_error::toast_error("main menu", &err))
+        }
         None => {}
     }
 }

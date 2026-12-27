@@ -385,6 +385,26 @@ impl ReactionFlyAnimation {
         &self.mini_copies
     }
 
+    /// The reaction as a picture: an emoji, or a custom one (`custom:<document id>`).
+    fn paint_picture(
+        &self,
+        painter: &Painter,
+        center: Pos2,
+        size: f32,
+        tint: Color32,
+        now_sec: f64,
+    ) {
+        if let Some(id) = self.emoji.strip_prefix("custom:") {
+            let rect = Rect::from_center_size(center, Vec2::splat(size));
+            let look = crate::custom_emoji::CustomEmojiPaintContext::playing(now_sec, tint);
+            let ctx = painter.ctx().clone();
+            crate::custom_emoji::paint_registered_custom_emoji(&ctx, painter, id, rect, look);
+            return;
+        }
+        let font = FontId::proportional(size);
+        painter.text(center, Align2::CENTER_CENTER, &self.emoji, font, tint);
+    }
+
     /// Paints the flying reaction or landing burst onto `painter`.
     /// Returns the painted bounding area (or `Rect::NOTHING` when finished).
     pub fn paint(&mut self, painter: &Painter, now_sec: f64, policy: FlyEffectPolicy) -> Rect {
@@ -400,13 +420,7 @@ impl ReactionFlyAnimation {
             ReactionFlyStage::Flying => {
                 let rect = self.rect_at(now_sec);
                 let font_size = (rect.height() * 0.85).clamp(12.0, 36.0);
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    &self.emoji,
-                    FontId::proportional(font_size),
-                    Color32::WHITE,
-                );
+                self.paint_picture(painter, rect.center(), font_size, Color32::WHITE, now_sec);
                 rect
             }
             ReactionFlyStage::Bursting => {
@@ -433,13 +447,8 @@ impl ReactionFlyAnimation {
                         let pos = Pos2::new(center.x + ox as f32, center.y + oy as f32);
                         let sz = (base_size * scale as f32).clamp(6.0, 24.0);
                         let alpha = (scale / mini.max_scale.max(0.01)).clamp(0.0, 1.0);
-                        painter.text(
-                            pos,
-                            Align2::CENTER_CENTER,
-                            &self.emoji,
-                            FontId::proportional(sz),
-                            with_alpha(Color32::WHITE, alpha),
-                        );
+                        let tint = with_alpha(Color32::WHITE, alpha);
+                        self.paint_picture(painter, pos, sz, tint, now_sec);
                         bounds = bounds.union(Rect::from_center_size(pos, Vec2::splat(sz)));
                     }
                 }
@@ -763,6 +772,12 @@ impl FlyEffectsManager {
     pub fn animating(&self, now_sec: f64) -> bool {
         self.reactions.iter().any(|r| !r.finished(now_sec))
             || self.emojis.iter().any(|e| !e.finished(now_sec))
+    }
+
+    /// Where the last reaction in the air started, and where it lands.
+    #[must_use]
+    pub fn last_reaction_path(&self) -> Option<(Rect, Rect)> {
+        self.reactions.last().map(|r| (r.fly_from, r.target))
     }
 
     /// Returns total count of currently queued animations.

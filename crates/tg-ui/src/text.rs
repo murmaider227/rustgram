@@ -657,6 +657,9 @@ pub struct RichTextOptions {
     /// `selection`, reports left-button drags in [`EntityTextResponse::drag`] and neither keeps
     /// nor copies a selection of its own.
     pub external_selection: bool,
+    /// The lines of right-to-left paragraphs start at the right edge of `max_width`, not at the right edge of the
+    /// widest line. For painting into a box of that width; without it the size is the size of the text.
+    pub rtl_from_right_edge: bool,
 }
 
 /// A left-button text drag over a [`RichTextOptions::external_selection`] widget.
@@ -705,6 +708,7 @@ impl RichTextOptions {
             spoiler_reveal: None,
             expanded_blockquotes: None,
             external_selection: false,
+            rtl_from_right_edge: false,
         }
     }
 
@@ -1559,7 +1563,10 @@ pub fn layout_text_with_entities_expanded(
         // Emoji glyphs are sized in physical pixels (`tg_emoji::text_glyphs`), and this layout
         // may run outside a pass.
         tg_emoji::set_text_pixels_per_point(ctx.pixels_per_point());
-        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let mut galley = ctx.fonts_mut(|f| f.layout_job(job));
+        if options.rtl_from_right_edge {
+            galley = crate::bidi::align_rtl_rows(galley, text_wrap_w);
+        }
         let galley_rows = galley.rows.len().max(1);
         total_lines += galley_rows;
 
@@ -2321,6 +2328,10 @@ fn hit_test_galley(galley: &Galley, slice: &str, rel_pos: Pos2) -> (usize, bool,
         return (byte_off, false, false);
     }
 
+    if placed.row.complex {
+        return hit_test_complex_row(&placed.row, &char_bytes, row_char_start, local_x, row_y_ok);
+    }
+
     for (gi, g) in placed.row.glyphs.iter().enumerate() {
         let g_left = g.pos.x;
         let g_right = g.pos.x + g.advance_width;
@@ -2354,6 +2365,29 @@ fn hit_test_galley(galley: &Galley, slice: &str, rel_pos: Pos2) -> (usize, bool,
     (byte_off, true, false)
 }
 
+/// [`hit_test_galley`] in a row whose glyphs need not lie from left to right.
+fn hit_test_complex_row(
+    row: &egui::epaint::text::Row,
+    char_bytes: &[usize],
+    row_char_start: usize,
+    local_x: f32,
+    row_y_ok: bool,
+) -> (usize, bool, bool) {
+    let column = usize::from(row.char_at(local_x));
+    let byte_at = |column: usize| {
+        let last = char_bytes.last().copied().unwrap_or(0);
+        char_bytes
+            .get(row_char_start + column)
+            .copied()
+            .unwrap_or(last)
+    };
+    let under = row.glyphs.iter().position(|glyph| {
+        glyph.advance_width > 0.0 && (glyph.pos.x..=glyph.max_x()).contains(&local_x)
+    });
+    let after = under.map_or(column == row.glyphs.len(), |under| column > under);
+    (byte_at(column), after, under.is_some() && row_y_ok)
+}
+
 /// Map a UTF-8 byte range `[start_byte, end_byte)` in `full_text` to per-row screen rectangles
 /// in `galley`.
 fn byte_range_rects(
@@ -2374,38 +2408,7 @@ fn byte_range_rects(
         return Vec::new();
     }
 
-    let mut rects = Vec::new();
-    let mut global_char = 0usize;
-
-    for placed in &galley.rows {
-        let row_chars = placed.row.glyphs.len();
-        let row_start = global_char;
-        let row_end = row_start + row_chars;
-        let row_top = origin.y + placed.pos.y;
-        let row_bottom = row_top + placed.row.size.y;
-
-        let ov_start = start_char.max(row_start);
-        let ov_end = end_char.min(row_end);
-        if ov_end > ov_start {
-            let first_g = &placed.row.glyphs[ov_start - row_start];
-            let last_g = &placed.row.glyphs[ov_end - row_start - 1];
-            let min_x = origin.x + placed.pos.x + first_g.pos.x;
-            let max_x = origin.x + placed.pos.x + last_g.pos.x + last_g.advance_width;
-            if max_x > min_x {
-                rects.push(Rect::from_min_max(
-                    Pos2::new(min_x, row_top),
-                    Pos2::new(max_x, row_bottom),
-                ));
-            }
-        }
-        // Account for newline characters skipped between rows.
-        global_char = row_end;
-        if placed.ends_with_newline {
-            global_char += 1;
-        }
-    }
-
-    rects
+    crate::bidi::char_range_rects(galley, origin, start_char, end_char)
 }
 
 #[cfg(test)]

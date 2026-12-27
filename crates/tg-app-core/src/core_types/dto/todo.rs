@@ -328,35 +328,6 @@ pub fn parse_pasted_todo_lines(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Formats `messageActionTodoCompletions` into human-readable service pill text.
-#[must_use]
-pub fn format_todo_completions_service(
-    actor_name: &str,
-    completed: &[i32],
-    incompleted: &[i32],
-) -> String {
-    let c = completed.len();
-    let u = incompleted.len();
-    match (c, u) {
-        (0, 0) => format!("{actor_name} updated the checklist"),
-        (1, 0) => format!("{actor_name} completed 1 task in the checklist"),
-        (n, 0) => format!("{actor_name} completed {n} tasks in the checklist"),
-        (0, 1) => format!("{actor_name} marked 1 task as incomplete"),
-        (0, n) => format!("{actor_name} marked {n} tasks as incomplete"),
-        (cn, un) => format!("{actor_name} completed {cn} and unchecked {un} checklist tasks"),
-    }
-}
-
-/// Formats `messageActionTodoAppendTasks` into human-readable service pill text.
-#[must_use]
-pub fn format_todo_append_service(actor_name: &str, titles: &[String]) -> String {
-    match titles.len() {
-        0 => format!("{actor_name} added tasks to the checklist"),
-        1 => format!("{actor_name} added \"{}\" to the checklist", titles[0]),
-        n => format!("{actor_name} added {n} tasks to the checklist"),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 3-second debounced toggle batcher (`api/api_todo_lists.cpp`)
 // ---------------------------------------------------------------------------

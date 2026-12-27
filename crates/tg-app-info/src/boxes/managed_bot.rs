@@ -18,11 +18,17 @@ use tg_ui::tg_style::st;
 use tg_ui::widgets::input_field::InputField;
 use tg_ui::widgets::labels::{FlatLabel, divider_bar};
 
+use crate::boxes::waits::Asked;
 use crate::info::backend::InfoBackend;
 use crate::info::values::{MAX_GROUP_CHANNEL_TITLE, MAX_USERNAME_LENGTH, MIN_USERNAME_LENGTH};
+use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::user_error;
 
 pub use tg_app_core::core_types::dto::managed_bot::*;
+
+/// A language of the bot info that is being loaded.
+type LoadedLang = (String, Result<BotInfoTexts, String>);
 
 /// Create Managed Bot modal (`boxes/peers/create_managed_bot_box.cpp`).
 #[derive(Debug, Clone)]
@@ -47,6 +53,8 @@ pub struct CreateManagedBotBoxState {
     pub had_occupied_error: bool,
     /// Optional submit error message.
     pub error: Option<String>,
+    /// Whether a name is free, on its way: the name and the answer.
+    checking: Loading<(String, Result<bool, String>)>,
 }
 
 impl CreateManagedBotBoxState {
@@ -78,6 +86,7 @@ impl CreateManagedBotBoxState {
             username_status: BotUsernameStatus::Empty,
             had_occupied_error: false,
             error: None,
+            checking: Loading::new(),
         };
         state.validate_syntax();
         state
@@ -130,24 +139,45 @@ impl CreateManagedBotBoxState {
         self.username_status = BotUsernameStatus::Available(full);
     }
 
-    /// Checks availability of [`Self::full_username`] against `backend` (`bots.checkUsername`).
+    /// Checks the typed name; the server says later whether it is free (`bots.checkUsername`).
     pub fn check_availability(&mut self, backend: &dyn InfoBackend) {
         self.validate_syntax();
-        let BotUsernameStatus::Available(ref full) = self.username_status else {
+        if let BotUsernameStatus::Available(full) = &self.username_status
+            && !self.checking.is_waiting()
+        {
+            let full = full.clone();
+            self.checking.start(backend, move |backend| {
+                let answer = backend.check_bot_username(&full);
+                (full, answer)
+            });
+        }
+        self.take_availability(backend);
+    }
+
+    /// Takes the answer about the typed name. When it is about a name that was typed before, the
+    /// server is asked again.
+    fn take_availability(&mut self, backend: &dyn InfoBackend) {
+        let Some((name, answer)) = self.checking.take(backend) else {
             return;
         };
-        match backend.check_bot_username(full) {
-            Ok(true) => {
-                self.error = None;
-            }
+        if name != self.full_username() {
+            self.check_availability(backend);
+            return;
+        }
+        match answer {
+            Ok(true) => self.error = None,
             Ok(false) => {
                 self.had_occupied_error = true;
                 self.username_status = BotUsernameStatus::Taken;
             }
-            Err(_) => {
-                self.had_occupied_error = true;
-                self.username_status = BotUsernameStatus::Taken;
-            }
+            Err(err) => match user_error::ApiFailure::parse("bots.checkUsername", &err).rpc() {
+                Some(_) => {
+                    self.had_occupied_error = true;
+                    self.username_status = BotUsernameStatus::Taken;
+                }
+                // Nobody said that it is taken.
+                None => self.error = Some(user_error::box_error("managed bot", &err)),
+            },
         }
     }
 
@@ -203,7 +233,7 @@ impl CreateManagedBotBoxState {
                     self.error = Some(msg.clone());
                     Err(msg)
                 } else {
-                    self.error = Some(err.clone());
+                    self.error = Some(user_error::box_error("managed bot", &err));
                     Err(err)
                 }
             }
@@ -252,6 +282,8 @@ impl CreateManagedBotBoxState {
         .show(ui);
         if resp.changed() {
             self.check_availability(backend);
+        } else {
+            self.take_availability(backend);
         }
 
         // Status line mirroring create_managed_bot_box.cpp
@@ -322,6 +354,12 @@ pub struct EditBotInfoBoxState {
     pub error: Option<String>,
     /// Animated live Bot Intro chat bubble preview (`boxes/peers/bot_intro_preview.cpp`).
     pub intro_preview: crate::boxes::bot_info_extras::BotIntroPreviewState,
+    /// A language on its way.
+    loading: Loading<LoadedLang>,
+    /// The language that did not load: it is asked for again when it is chosen again.
+    failed_lang: Option<String>,
+    /// What was clicked and has to ask the server.
+    pub asked: Asked<Self>,
 }
 
 /// Optional sub-action emitted by [`EditBotInfoBoxState::show_body`].
@@ -353,6 +391,9 @@ impl EditBotInfoBoxState {
                 preview_name,
                 None,
             ),
+            loading: Loading::new(),
+            failed_lang: None,
+            asked: Asked::default(),
         }
     }
 
@@ -361,8 +402,13 @@ impl EditBotInfoBoxState {
         if self.loaded_langs.iter().any(|l| l == lang_code) {
             return;
         }
+        let answer = backend.get_bot_info(self.bot_id, lang_code);
+        self.lang_loaded(lang_code, answer);
+    }
+
+    fn lang_loaded(&mut self, lang_code: &str, answer: Result<BotInfoTexts, String>) {
         let has_local_draft = self.draft.current.contains_key(lang_code);
-        match backend.get_bot_info(self.bot_id, lang_code) {
+        match answer {
             Ok(texts) => {
                 if has_local_draft {
                     self.draft.original.insert(lang_code.to_owned(), texts);
@@ -370,12 +416,36 @@ impl EditBotInfoBoxState {
                     self.draft.set_loaded(lang_code, texts);
                 }
                 self.loaded_langs.push(lang_code.to_owned());
+                self.failed_lang = None;
                 self.error = None;
             }
             Err(err) => {
-                self.error = Some(err);
+                self.failed_lang = Some(lang_code.to_owned());
+                self.error = Some(user_error::box_error("managed bot", &err));
             }
         }
+    }
+
+    /// Loads the chosen language without waiting for the server; `true` when it is here, or did not
+    /// load.
+    fn load_active_lang(&mut self, backend: &dyn InfoBackend) -> bool {
+        let ready = |state: &Self| {
+            state.loaded_langs.contains(&state.active_lang)
+                || state.failed_lang.as_ref() == Some(&state.active_lang)
+        };
+        if !ready(self) && !self.loading.is_waiting() {
+            let (bot, lang) = (self.bot_id, self.active_lang.clone());
+            self.loading.start(backend, move |backend| {
+                let answer = backend.get_bot_info(bot, &lang);
+                (lang, answer)
+            });
+        }
+        if let Some((lang, answer)) = self.loading.take(backend)
+            && !self.loaded_langs.contains(&lang)
+        {
+            self.lang_loaded(&lang, answer);
+        }
+        ready(self)
     }
 
     /// Translates the Default (`""`) bot info fields into `self.active_lang` via `backend`.
@@ -413,7 +483,7 @@ impl EditBotInfoBoxState {
                 continue;
             }
             if let Err(err) = backend.set_bot_info(self.bot_id, &lang, &change) {
-                self.error = Some(err.clone());
+                self.error = Some(user_error::box_error("managed bot", &err));
                 return Err(err);
             }
             self.draft.commit_saved(&lang);
@@ -449,8 +519,7 @@ impl EditBotInfoBoxState {
         colors: &dyn Colors,
     ) -> Option<EditBotInfoSubAction> {
         let mut sub_action = None;
-        let active = self.active_lang.clone();
-        self.ensure_lang_loaded(&active, backend);
+        let loaded = self.load_active_lang(backend);
 
         // Reserve 12px on the right so `TgScrollArea`'s scrollbar never overlaps counters or action buttons.
         let inner_w = (ui.available_width() - 12.0).max(200.0);
@@ -486,7 +555,7 @@ impl EditBotInfoBoxState {
                 };
                 if ui.selectable_label(selected, chip_label).clicked() {
                     self.active_lang = code.to_owned();
-                    self.ensure_lang_loaded(code, backend);
+                    self.failed_lang = None;
                 }
             }
         });
@@ -494,6 +563,11 @@ impl EditBotInfoBoxState {
         ui.add_space(8.0);
         divider_bar(ui, 6.0, colors);
         ui.add_space(6.0);
+
+        if !loaded {
+            crate::boxes::waits::show_loading(ui, colors);
+            return sub_action;
+        }
 
         let input_st = InputFieldStyle::default_input(colors);
         let cur = self.draft.current_mut(&self.active_lang);
@@ -531,10 +605,13 @@ impl EditBotInfoBoxState {
 
         if !self.active_lang.is_empty() {
             ui.add_space(6.0);
-            if ui.button("Translate from Default").clicked()
-                && let Err(err) = self.translate_from_default(backend)
-            {
-                self.error = Some(err);
+            if ui.button("Translate from Default").clicked() {
+                self.asked.ask(|state, backend| {
+                    if let Err(err) = state.translate_from_default(&*backend) {
+                        state.error = Some(user_error::box_error("managed bot", &err));
+                    }
+                    Vec::new()
+                });
             }
         }
 

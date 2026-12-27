@@ -9,6 +9,7 @@ pub mod auto {
     include!(concat!(env!("OUT_DIR"), "/lang_auto.rs"));
 }
 
+pub mod bidi;
 pub mod cloud_manager;
 pub mod countries;
 pub mod file_parser;

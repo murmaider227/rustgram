@@ -10,6 +10,7 @@
 //! ranges must be requested, not skipped (tdesktop keeps one contiguous block per history and
 //! loads from `minMsgId()` / `maxMsgId()`, `HistoryWidget::loadMessages` / `loadMessagesDown`).
 
+use crate::window_waits::once_loaded;
 use std::time::{Duration, Instant};
 
 use tg_data::{
@@ -501,8 +502,7 @@ fn pinned_message_comes_twice_then_scroll_up(kind: Kind) {
     let mut view = View::open(&live, peer, MsgId::SHOW_AT_END);
     assert!(!view.at_top, "{kind:?}: the first page is not the top");
     for _ in 0..2 {
-        let pinned: Vec<i32> = live
-            .pinned_full_messages(peer, None)
+        let pinned: Vec<i32> = once_loaded(&live, || live.pinned_full_messages(peer, None))
             .iter()
             .map(|m| m.id.0)
             .collect();

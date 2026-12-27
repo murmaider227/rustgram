@@ -311,8 +311,36 @@ pub enum ChatAction {
     Block(bool),
     /// A chat reported as spam.
     ReportSpam,
+    /// Someone added to the contacts.
+    AddContact,
+    /// The reaction a double click puts on a message.
+    DefaultReaction,
+    /// A topic, or a chat of Saved Messages, deleted.
+    DeleteTopic,
+    /// A sticker put among the favorite ones or taken away.
+    FaveSticker,
+    /// A set of stickers or emoji added.
+    AddStickerSet,
+    /// A GIF saved or taken away.
+    SaveGif,
+    /// The reaction of someone else reported.
+    ReportReaction,
+    /// The reaction of someone else deleted.
+    DeleteReaction,
+    /// A request to join accepted or turned down.
+    JoinRequest,
+    /// A command sent to a bot, or a bot started.
+    BotCommand,
+    /// Chats or people shared with a bot.
+    SharePeers,
+    /// The own phone number shown to someone.
+    SharePhone,
+    /// An answer added to a poll of someone else.
+    AddPollOption,
     /// The "/start" for a bot that was unblocked.
     StartBot,
+    /// A group (`true`) or a channel joined.
+    Join(bool),
 }
 
 /// Something done in the background failed while its place was not on screen.

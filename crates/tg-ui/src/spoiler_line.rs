@@ -154,6 +154,28 @@ pub fn hidden_glyph_rects(galley: &Galley, hidden: &[bool]) -> Vec<Rect> {
     for placed in &galley.rows {
         let row = &placed.row;
         let count = row.glyphs.len();
+        if row.complex {
+            let top = placed.pos.y;
+            let shown = count - usize::from(galley.elided);
+            let mut at = 0;
+            while at < shown {
+                let is_hidden = |i: &usize| hidden.get(char_index + *i).copied().unwrap_or(false);
+                let len = (at..shown).take_while(is_hidden).count();
+                rects.extend(
+                    row.char_range_spans(at..at + len)
+                        .into_iter()
+                        .map(|(l, r)| {
+                            Rect::from_min_max(
+                                Pos2::new(placed.pos.x + l, top),
+                                Pos2::new(placed.pos.x + r, top + row.size.y),
+                            )
+                        }),
+                );
+                at += len + 1;
+            }
+            char_index += count;
+            continue;
+        }
         let mut run: Option<Rect> = None;
         for (i, glyph) in row.glyphs.iter().enumerate() {
             let elision = galley.elided && i + 1 == count;

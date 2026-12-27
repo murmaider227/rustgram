@@ -24,8 +24,8 @@ use tg_api::convert::{
 use tg_api::{InvocationError, LoadDirection, RpcClient};
 use tg_data::{
     ChatAdminRights, ChatFlags, DialogKey, FullMsgId as DataFullMsgId, MessageContent,
-    MessageFlags, MessageMedia, MsgId as DataMsgId, Peer, PeerId as DataPeerId, SERVER_MAX_MSG_ID,
-    Session, UserId as DataUserId,
+    MessageFlags, MessageMedia, Peer, PeerId as DataPeerId, SERVER_MAX_MSG_ID, Session,
+    UserId as DataUserId,
 };
 use tg_media::transfer::download::CancelToken;
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
@@ -39,12 +39,11 @@ use crate::convert::{
     peer_primary_username, peer_status_text, stored_messages_ordered, to_data_msg, to_data_peer,
     unix_to_local_datetime,
 };
+use crate::list_loads::Wanted;
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
 use crate::upload::{LiveUploadConfig, upload_file_bytes_async};
-use tg_app_core::core_types::dto::calendar::{
-    CalendarDayInfo, month_end_unix_utc, month_start_unix_utc,
-};
+use tg_app_core::core_types::dto::calendar::{CalendarDayInfo, month_end_unix, month_start_unix};
 use tg_app_core::core_types::dto::edit_caption::{EditMediaCaptionRequest, ReplacementMediaFile};
 use tg_app_core::core_types::dto::global_media::{GlobalMediaEntry, GlobalMediaPage};
 use tg_app_core::dialogs::backend::{
@@ -52,9 +51,11 @@ use tg_app_core::dialogs::backend::{
     PostsSearchFloodInfo, SearchRequest, SearchResults, SearchTab, SpecialRowKind, TopPeerItem,
 };
 use tg_app_core::history::backend::{HistoryMessage, PinnedMessageSummary};
+use tg_app_core::history::backend::{ListState, ServerList};
 use tg_app_core::history::sections_model::{ContactAttachment, MessageReportReason, VenueItem};
 use tg_app_core::info::backend::{
-    CommonGroupEntry, MediaItem as InfoMediaItem, MemberEntry, MemberRole, SharedMediaTab,
+    CommonGroupEntry, MediaItem as InfoMediaItem, MemberEntry, MemberRole, SharedMediaState,
+    SharedMediaTab,
 };
 use tg_app_core::stand_in::types::{FilterId, MsgId, PeerId};
 
@@ -533,6 +534,8 @@ struct InChatCacheEntry {
     exhausted: bool,
     loaded: bool,
     rpc_ok: bool,
+    /// The list of shared media as it was at that version of the chat.
+    shown: Option<(u64, Vec<InfoMediaItem>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -620,6 +623,8 @@ struct SearchAndInfoState {
     top_peers: Vec<(PeerId, f64)>,
     removed_top_peers: HashSet<PeerId>,
     members: HashMap<(PeerId, ParticipantFilter), MembersCacheEntry>,
+    /// Goes up with every change about members: a list asked for before one is from before it.
+    members_changes: u64,
     common_groups: HashMap<PeerId, CommonGroupsCacheEntry>,
     pinned: HashMap<(PeerId, Option<MsgId>), PinnedCacheEntry>,
     calendar: HashMap<(PeerId, i32, u32), Vec<CalendarDayInfo>>,
@@ -942,6 +947,7 @@ impl LiveSession {
             st.peer_search.clear();
             st.top_peers_loaded = false;
             st.members.clear();
+            st.members_changes += 1;
             st.common_groups.clear();
             st.pinned.clear();
         });
@@ -958,6 +964,7 @@ impl LiveSession {
     pub fn invalidate_members_cache(&self, peer_id: PeerId) {
         with_state(self, |st| {
             st.members.retain(|&(pid, _), _| pid != peer_id);
+            st.members_changes += 1;
         });
     }
 
@@ -1977,8 +1984,8 @@ impl LiveSession {
             return Err("Peer not found.".to_owned());
         };
         let clamped_month = month.clamp(1, 12);
-        let month_start = month_start_unix_utc(year, clamped_month);
-        let mut offset_date = month_end_unix_utc(year, clamped_month);
+        let month_start = month_start_unix(year, clamped_month);
+        let mut offset_date = month_end_unix(year, clamped_month);
         let mut offset_id: i32 = 0;
 
         let mut days_by_day: BTreeMap<u32, CalendarDayInfo> = BTreeMap::new();
@@ -3141,8 +3148,99 @@ pub(crate) fn is_top_peers_enabled(live: &LiveSession) -> bool {
     with_state(live, |st| !st.top_peers_disabled)
 }
 
+/// The name of a list of members for [`LiveSession::read_shown`].
+pub(crate) fn members_name(peer_id: PeerId, query: &str) -> String {
+    // The members of a basic group come all at once.
+    let query = if to_data_peer(peer_id).is_channel() {
+        query.trim()
+    } else {
+        ""
+    };
+    format!("members {} {query}", peer_id.0)
+}
+
+fn members_filter(peer_id: PeerId, query: &str) -> ParticipantFilter {
+    let query = query.trim();
+    if !query.is_empty() && to_data_peer(peer_id).is_channel() {
+        ParticipantFilter::Search(query.to_owned())
+    } else {
+        ParticipantFilter::Recent
+    }
+}
+
+/// Whether the list of members is loaded and nothing about them changed since.
+pub(crate) fn members_are_known(live: &LiveSession, peer_id: PeerId, query: &str) -> bool {
+    let key = (peer_id, members_filter(peer_id, query));
+    with_state(live, |st| st.members.contains_key(&key))
+}
+
+/// The members for a view that draws: what is loaded, and the rest later. While a search is on its
+/// way the known members that match are shown.
+pub(crate) fn shown_members(live: &LiveSession, peer_id: PeerId, query: &str) -> Vec<MemberEntry> {
+    if crate::box_work::may_wait() {
+        return peer_members(live, peer_id, query);
+    }
+    let trimmed = query.trim();
+    let is_search = !trimmed.is_empty() && to_data_peer(peer_id).is_channel();
+    let filter = members_filter(peer_id, query);
+    let known = |filter: &ParticipantFilter| {
+        with_state(live, |st| {
+            let entry = st.members.get(&(peer_id, filter.clone()));
+            entry.map(|e| e.members.clone())
+        })
+    };
+    let words = trimmed.to_ascii_lowercase();
+    let matching = |list: Vec<MemberEntry>| -> Vec<MemberEntry> {
+        list.into_iter()
+            .filter(|m| words.is_empty() || member_matches_query(m, &words))
+            .collect()
+    };
+    let name = members_name(peer_id, trimmed);
+    if let Some(list) = known(&filter) {
+        live.keep_shown(name, list.clone());
+        return if is_search { list } else { matching(list) };
+    }
+    let query = if is_search {
+        trimmed.to_owned()
+    } else {
+        String::new()
+    };
+    // Not in the cache any more: something about the members changed.
+    let shown = live.read_shown(name, std::time::Duration::ZERO, move |live| {
+        let members = peer_members(live, peer_id, &query);
+        if members_are_known(live, peer_id, &query) {
+            Ok(members)
+        } else {
+            Err("the members did not load".to_owned())
+        }
+    });
+    match shown {
+        Some(list) if is_search => list,
+        Some(list) => matching(list),
+        None => matching(known(&ParticipantFilter::Recent).unwrap_or_default()),
+    }
+}
+
+/// How often a list of members is asked for again when they change while it is on its way.
+const MEMBERS_TRIES: usize = 3;
+
 /// Hook for [`tg_app_core::info::backend::InfoBackend::peer_members`].
 pub(super) fn peer_members(live: &LiveSession, peer_id: PeerId, query: &str) -> Vec<MemberEntry> {
+    let changes = || with_state(live, |st| st.members_changes);
+    let mut members = Vec::new();
+    for _ in 0..MEMBERS_TRIES {
+        let before = changes();
+        members = load_members(live, peer_id, query);
+        if changes() == before {
+            break;
+        }
+    }
+    members
+}
+
+/// The members as they are loaded, or from the server. A list from before a change is not kept.
+fn load_members(live: &LiveSession, peer_id: PeerId, query: &str) -> Vec<MemberEntry> {
+    let before = with_state(live, |st| st.members_changes);
     let trimmed = query.trim();
     let data_peer = to_data_peer(peer_id);
     if data_peer.is_channel() {
@@ -3161,6 +3259,9 @@ pub(super) fn peer_members(live: &LiveSession, peer_id: PeerId, query: &str) -> 
         match live.load_channel_participants(peer_id, filter.clone(), 0, PARTICIPANTS_PER_PAGE, 0) {
             Ok(page) => {
                 with_state(live, |st| {
+                    if st.members_changes != before {
+                        return;
+                    }
                     st.members.insert(
                         (peer_id, filter),
                         MembersCacheEntry {
@@ -3204,6 +3305,9 @@ pub(super) fn peer_members(live: &LiveSession, peer_id: PeerId, query: &str) -> 
             None => match live.load_basic_chat_members(peer_id) {
                 Ok(list) => {
                     with_state(live, |st| {
+                        if st.members_changes != before {
+                            return;
+                        }
                         st.members.insert(
                             (peer_id, ParticipantFilter::Recent),
                             MembersCacheEntry {
@@ -3259,6 +3363,71 @@ pub(super) fn common_groups(live: &LiveSession, user_id: PeerId) -> Vec<CommonGr
     }
 }
 
+fn media_key(peer_id: PeerId, tab: SharedMediaTab, query: &str) -> InChatCacheKey {
+    InChatCacheKey {
+        peer_id,
+        query: query.trim().to_owned(),
+        filter: SharedMediaFilter::from_tab(tab),
+        selected_tag: None,
+    }
+}
+
+/// Asks for the first page of shared media, or for the one after `oldest_id`, and keeps it.
+fn load_media_page(
+    live: &LiveSession,
+    peer_id: PeerId,
+    tab: SharedMediaTab,
+    query: &str,
+) -> Result<(), String> {
+    let key = media_key(peer_id, tab, query);
+    let from = |st: &SearchAndInfoState| {
+        let entry = st.in_chat_search.get(&key).filter(|e| e.rpc_ok);
+        entry.and_then(|e| e.oldest_id).unwrap_or(MsgId(0))
+    };
+    let asked_from = with_state(live, |st| from(st));
+    let mut params = InChatSearchParams::new(peer_id, &key.query, key.filter);
+    params.around_id = asked_from;
+    params.direction = LoadDirection::Before;
+    params.limit = SHARED_MEDIA_PER_PAGE;
+    let page = live.search_in_chat(&params)?;
+    with_state(live, |st| {
+        if from(st) != asked_from {
+            return;
+        }
+        let data_peer = to_data_peer(peer_id);
+        let entry = st.in_chat_search.entry(key.clone()).or_default();
+        for message in &page.messages {
+            let id = DataFullMsgId::new(data_peer, to_data_msg(message.id));
+            entry.message_ids.insert(message.id.0, id);
+        }
+        entry.loaded = true;
+        entry.rpc_ok = true;
+        entry.total_count = page.total_count;
+        // A page may be shorter than asked for; only an empty one is the end for sure
+        // (`Api::ParseSearchResult`).
+        let grew = page.oldest_id.is_some() && page.oldest_id != Some(asked_from);
+        entry.exhausted =
+            !grew || (!page.has_more_older && entry.message_ids.len() >= page.total_count);
+        entry.oldest_id = page.oldest_id.or(entry.oldest_id);
+        entry.shown = None;
+    });
+    Ok(())
+}
+
+fn ask_for_media(live: &LiveSession, peer_id: PeerId, tab: SharedMediaTab, query: &str) {
+    let query = query.trim().to_owned();
+    if crate::box_work::may_wait() {
+        if let Err(error) = load_media_page(live, peer_id, tab, &query) {
+            debug!(peer = peer_id.0, ?tab, %error, "messages.search (shared media) failed");
+        }
+        return;
+    }
+    let wanted = Wanted::Media(peer_id, tab, query.clone());
+    live.load_list(wanted, move |live| {
+        load_media_page(live, peer_id, tab, &query)
+    });
+}
+
 /// Hook for [`tg_app_core::info::backend::InfoBackend::shared_media`].
 pub(super) fn shared_media(
     live: &LiveSession,
@@ -3266,82 +3435,53 @@ pub(super) fn shared_media(
     tab: SharedMediaTab,
     query: &str,
 ) -> Vec<InfoMediaItem> {
-    let trimmed = query.trim();
-    let filter = SharedMediaFilter::from_tab(tab);
-    let cache_key = InChatCacheKey {
-        peer_id,
-        query: trimmed.to_owned(),
-        filter,
-        selected_tag: None,
+    let key = media_key(peer_id, tab, query);
+    let is_here = || {
+        with_state(live, |st| {
+            st.in_chat_search.get(&key).is_some_and(|e| e.rpc_ok)
+        })
     };
-    let loaded = with_state(live, |st| {
-        st.in_chat_search.get(&cache_key).is_some_and(|e| e.loaded)
-    });
-    if !loaded {
-        match live.load_shared_media_page(
-            peer_id,
-            tab,
-            trimmed,
-            MsgId(0),
-            LoadDirection::Before,
-            SHARED_MEDIA_PER_PAGE,
-        ) {
-            Ok(page) => {
-                let data_peer = to_data_peer(peer_id);
-                with_state(live, |st| {
-                    let entry = st.in_chat_search.entry(cache_key.clone()).or_default();
-                    entry.loaded = true;
-                    entry.rpc_ok = true;
-                    entry.total_count = page.total_count;
-                    entry.oldest_id = page.oldest_id;
-                    entry.exhausted = !page.has_more_older;
-                    for item in &page.items {
-                        let mid = item.id();
-                        entry.message_ids.insert(
-                            mid,
-                            DataFullMsgId::new(data_peer, DataMsgId(i64::from(mid))),
-                        );
-                    }
-                });
-                return page.items;
-            }
-            Err(err) => {
-                debug!(peer = peer_id.0, ?tab, error = %err, "messages.search (shared media) failed");
-                with_state(live, |st| {
-                    let entry = st.in_chat_search.entry(cache_key.clone()).or_default();
-                    entry.loaded = true;
-                    entry.rpc_ok = false;
-                    entry.exhausted = true;
-                });
-            }
-        }
+    if !is_here() {
+        ask_for_media(live, peer_id, tab, query);
     }
-
-    let (rpc_ok, ids_desc) = with_state(live, |st| {
-        st.in_chat_search
-            .get(&cache_key)
-            .map(|e| {
-                (
-                    e.rpc_ok,
-                    e.message_ids.values().rev().copied().collect::<Vec<_>>(),
-                )
-            })
-            .unwrap_or((false, Vec::new()))
-    });
-
-    if rpc_ok {
-        return read_session(live, |session| {
-            ids_desc
-                .iter()
-                .filter_map(|&fid| session.message(fid))
-                .filter_map(|m| message_to_info_media_item(session, m, tab))
-                .collect()
-        });
-    }
-
-    // Fallback to scanning locally loaded history when offline / RPC unavailable.
     let data_peer = to_data_peer(peer_id);
-    let q_lower = trimmed.to_ascii_lowercase();
+    let version = live.bridge_state().chat_version(data_peer);
+    let known = with_state(live, |st| {
+        let entry = st.in_chat_search.get(&key).filter(|e| e.rpc_ok)?;
+        let shown = entry.shown.as_ref().filter(|(of, _)| *of == version);
+        Some(match shown {
+            Some((_, items)) => Ok(items.clone()),
+            None => Err(entry
+                .message_ids
+                .values()
+                .rev()
+                .copied()
+                .collect::<Vec<_>>()),
+        })
+    });
+    match known {
+        Some(Ok(items)) => return items,
+        Some(Err(ids)) => {
+            let items: Vec<InfoMediaItem> = read_session(live, |session| {
+                ids.iter()
+                    .filter_map(|&id| session.message(id))
+                    .filter_map(|m| message_to_info_media_item(session, m, tab))
+                    .collect()
+            });
+            with_state(live, |st| {
+                if let Some(entry) = st.in_chat_search.get_mut(&key)
+                    && entry.message_ids.len() == ids.len()
+                {
+                    entry.shown = Some((version, items.clone()));
+                }
+            });
+            return items;
+        }
+        None => {}
+    }
+
+    // Until the server answers: what is in the loaded part of the chat.
+    let q_lower = key.query.to_lowercase();
     read_session(live, |session| {
         stored_messages_ordered(session, data_peer)
             .into_iter()
@@ -3352,22 +3492,83 @@ pub(super) fn shared_media(
     })
 }
 
-/// Whether [`shared_media`] gave everything `peer_id` has for `tab` and `query`.
-pub(super) fn shared_media_complete(
+/// How far [`shared_media`] is.
+pub(super) fn shared_media_state(
     live: &LiveSession,
     peer_id: PeerId,
     tab: SharedMediaTab,
     query: &str,
-) -> bool {
-    let key = InChatCacheKey {
-        peer_id,
-        query: query.trim().to_owned(),
-        filter: SharedMediaFilter::from_tab(tab),
-        selected_tag: None,
+) -> SharedMediaState {
+    let key = media_key(peer_id, tab, query);
+    let complete = with_state(live, |st| {
+        let entry = st.in_chat_search.get(&key);
+        entry.is_some_and(|e| e.rpc_ok && e.exhausted)
+    });
+    let wanted = Wanted::Media(peer_id, tab, key.query);
+    SharedMediaState {
+        complete,
+        next: live.list_loads.state(wanted),
+    }
+}
+
+/// Asks for the next page of [`shared_media`] when there is one.
+pub(super) fn load_more_shared_media(
+    live: &LiveSession,
+    peer_id: PeerId,
+    tab: SharedMediaTab,
+    query: &str,
+) {
+    if !shared_media_state(live, peer_id, tab, query).complete {
+        ask_for_media(live, peer_id, tab, query);
+    }
+}
+
+/// A message came into the session, or left it: the loaded lists of shared media follow
+/// (`Storage::SharedMediaAddNew`, `SharedMediaRemoveOne`).
+pub(crate) fn media_changed(
+    bridge: &Arc<LiveBridgeState>,
+    session: &Session,
+    id: DataFullMsgId,
+    is_here: bool,
+) {
+    let mut map = state_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = map.get_mut(&(Arc::as_ptr(bridge) as usize)) else {
+        return;
     };
-    with_state(live, |st| {
-        st.in_chat_search.get(&key).is_none_or(|e| e.exhausted)
-    })
+    let (peer_id, number) = (from_data_peer(id.peer), from_data_msg(id.msg).0);
+    let lists = entry.state.in_chat_search.iter_mut();
+    for (key, list) in lists.filter(|(key, list)| key.peer_id == peer_id && list.rpc_ok) {
+        let changed = if is_here {
+            let fits = |tab: &SharedMediaTab| {
+                SharedMediaFilter::from_tab(*tab) == key.filter
+                    && session
+                        .message(id)
+                        .is_some_and(|m| message_to_info_media_item(session, m, *tab).is_some())
+            };
+            // A page of the chat brings old messages too: they wait for their page here, or the
+            // list would have a gap above them.
+            let is_new = list
+                .message_ids
+                .last_key_value()
+                .is_none_or(|(newest, _)| number > *newest);
+            // What a search would find is for the server to say.
+            is_new
+                && key.query.is_empty()
+                && key.selected_tag.is_none()
+                && SharedMediaTab::ALL.iter().any(fits)
+                && list.message_ids.insert(number, id).is_none()
+        } else {
+            list.message_ids.remove(&number).is_some()
+        };
+        if changed {
+            list.shown = None;
+            list.total_count = if is_here {
+                list.total_count + 1
+            } else {
+                list.total_count.saturating_sub(1)
+            };
+        }
+    }
 }
 
 /// Hook for [`tg_app_core::history::backend::HistoryBackend::pinned_messages`].
@@ -3499,6 +3700,25 @@ fn load_pinned_into_cache(
     }
 }
 
+/// How far the pinned messages are, whoever asked for them.
+pub(crate) fn pinned_state(
+    live: &LiveSession,
+    peer_id: PeerId,
+    topic_root_id: Option<MsgId>,
+) -> ListState {
+    let prefetched = topic_root_id.is_none()
+        && crate::open_chat_prefetch::is_running(
+            live,
+            to_data_peer(peer_id),
+            crate::open_chat_prefetch::OpenChatRequest::Pinned,
+        );
+    if prefetched {
+        return ListState::Loading;
+    }
+    live.list_loads
+        .state(ServerList::Pinned(peer_id, topic_root_id))
+}
+
 /// Hook for [`tg_app_core::history::backend::HistoryBackend::pinned_full_messages`].
 pub(super) fn pinned_full_messages(
     live: &LiveSession,
@@ -3506,24 +3726,24 @@ pub(super) fn pinned_full_messages(
     topic_root_id: Option<MsgId>,
 ) -> Vec<HistoryMessage> {
     let key = (peer_id, topic_root_id);
-    let is_loaded = || with_state(live, |st| st.pinned.get(&key).is_some_and(|e| e.loaded));
-    let mut loaded = is_loaded();
-    if !loaded
+    let is_loaded = || with_state(live, |st| st.pinned.get(&key).is_some_and(|e| e.rpc_ok));
+    let started = !is_loaded()
         && topic_root_id.is_none()
         && crate::open_chat_prefetch::started_in_background(
             live,
             to_data_peer(peer_id),
             crate::open_chat_prefetch::OpenChatRequest::Pinned,
-        )
-    {
-        loaded = is_loaded();
-        if !loaded {
-            // Still loading in the background: no pinned bar until it lands (it wakes the UI).
-            return Vec::new();
-        }
-    }
-    if !loaded && let Some(messages) = load_pinned_into_cache(live, peer_id, topic_root_id) {
-        return messages;
+        );
+    // The bar and the list come when the answer is there (it wakes the UI); until then what is
+    // pinned among the loaded messages is shown.
+    if !started && !is_loaded() && crate::box_work::may_wait() {
+        let _ = load_pinned_into_cache(live, peer_id, topic_root_id);
+    } else if !started && !is_loaded() {
+        live.load_list(ServerList::Pinned(peer_id, topic_root_id), move |live| {
+            load_pinned_into_cache(live, peer_id, topic_root_id)
+                .map(drop)
+                .ok_or_else(|| "the pinned messages did not come".to_owned())
+        });
     }
 
     let cached = with_state(live, |st| {

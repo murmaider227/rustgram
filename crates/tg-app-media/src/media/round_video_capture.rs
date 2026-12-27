@@ -135,7 +135,10 @@ impl RoundVideoWebcamCapture {
                     }
                     Err(e) => {
                         if let Ok(mut st) = shared_bg.lock() {
-                            st.last_error = Some(e.to_string());
+                            st.last_error = Some(tg_app_core::user_error::box_error(
+                                "round video capture",
+                                &e.to_string(),
+                            ));
                         }
                         break;
                     }

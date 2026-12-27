@@ -205,12 +205,22 @@ pub(crate) fn delete_contacts(live: &mut LiveSession, peer_ids: &[PeerId]) -> Re
 pub(crate) fn accept_contact(live: &mut LiveSession, peer_id: PeerId) -> Result<(), String> {
     let id = resolve_input_user(live, peer_id)?;
     let data_peer = to_data_peer(peer_id);
+    let bar = read_session(live, |s| s.peer(data_peer).map(|p| p.common().bar_settings));
     write_session(live, |s| clear_peer_bar_settings(s, data_peer));
     if let Ok(mut c) = live.cache.lock() {
         c.dismissed_contact_banners.insert(peer_id);
     }
 
-    let updates = invoke_rpc(live, tl_fns::contacts::AcceptContact { id })?;
+    let request = tl_fns::contacts::AcceptContact { id };
+    let updates = invoke_rpc(live, request).inspect_err(|_| {
+        // The number was not shared: the bar offers it again.
+        write_session(live, |s| {
+            if let (Some(peer), Some(bar)) = (s.peer_mut(data_peer), bar) {
+                peer.common_mut().bar_settings = bar;
+            }
+        });
+        live.show_contact_status(peer_id);
+    })?;
     apply_updates_via_actor(live, updates);
     // Ensure bar settings stay cleared even if updates omitted `updatePeerSettings`.
     write_session(live, |s| clear_peer_bar_settings(s, data_peer));
@@ -246,9 +256,15 @@ pub(crate) fn hide_peer_settings_bar(
     if let Ok(mut c) = live.cache.lock() {
         c.dismissed_contact_banners.insert(peer_id);
     }
-    let ok = invoke_rpc(live, tl_fns::messages::HidePeerSettingsBar { peer })?;
     live.bridge_state().notify_ui();
-    Ok(ok)
+    if !crate::box_work::may_wait() {
+        // It is gone from the chat already; Telegram Desktop tells nothing either.
+        live.queue_background_rpc(tl_fns::messages::HidePeerSettingsBar { peer }, |error| {
+            tracing::debug!(%error, "messages.hidePeerSettingsBar failed");
+        });
+        return Ok(true);
+    }
+    invoke_rpc(live, tl_fns::messages::HidePeerSettingsBar { peer })
 }
 
 // =============================================================================
@@ -463,7 +479,7 @@ pub(crate) fn poll_contact_birthdays(
             with_state(&session, |st| {
                 st.birthdays_fetching = false;
                 if let Err(err) = res {
-                    st.birthdays_fetch_error = Some(err);
+                    st.birthdays_fetch_error = Some(err); // local error: for the code and the log
                 }
             });
             session.bridge_state().notify_ui();

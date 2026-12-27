@@ -318,6 +318,24 @@ impl SharedMediaTab {
     }
 }
 
+/// How far a list of shared media is, see [`InfoBackend::shared_media_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedMediaState {
+    /// Every page is here.
+    pub complete: bool,
+    /// What the next page is doing.
+    pub next: crate::history::backend::ListState,
+}
+
+impl Default for SharedMediaState {
+    fn default() -> Self {
+        Self {
+            complete: true,
+            next: crate::history::backend::ListState::Ready,
+        }
+    }
+}
+
 /// Summary counts displayed on profile action buttons and shared media tabs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SharedMediaCounts {
@@ -1167,6 +1185,23 @@ impl DownloadEntry {
 /// Implemented by [`crate::info::mock::MockBackend`] for standalone development, tests,
 /// and screenshots; integration swaps in an adapter over `tg-data` + `tg-api`.
 pub trait InfoBackend: Send {
+    /// Tells sessions apart: an answer goes only to the account that asked.
+    fn account_number(&self) -> u64 {
+        0
+    }
+
+    /// Runs `job` on another thread. Jobs about the same `chat` run one after another. A session
+    /// that has no server gives the job back: the caller runs it at once.
+    ///
+    /// Views use [`crate::info::later::Later`].
+    fn run_later(
+        &self,
+        _chat: Option<PeerId>,
+        job: crate::info::later::LaterJob,
+    ) -> Option<crate::info::later::LaterJob> {
+        Some(job)
+    }
+
     /// Returns the full profile for `peer_id`, if present.
     fn peer_profile(&self, peer_id: PeerId) -> Option<PeerProfile>;
 
@@ -1201,11 +1236,52 @@ pub trait InfoBackend: Send {
     /// Returns members of a group or channel filtered by case-insensitive `query`.
     fn peer_members(&self, peer_id: PeerId, query: &str) -> Vec<MemberEntry>;
 
+    /// Who will own a group or channel when its owner leaves it, once the server told
+    /// (`messages.getFutureChatCreatorAfterLeave`).
+    fn future_owner(
+        &self,
+        _peer_id: PeerId,
+    ) -> Option<crate::history::backend::FutureChatCreatorInfo> {
+        None
+    }
+
+    /// Whether the server was asked for [`Self::future_owner`] and did not answer yet.
+    fn future_owner_loading(&self, _peer_id: PeerId) -> bool {
+        false
+    }
+
+    /// Whether [`Self::peer_members`] for `query` is still on its way.
+    fn members_loading(&self, _peer_id: PeerId, _query: &str) -> bool {
+        false
+    }
+
+    /// Whether [`Self::peer_members`] still gives the list from before a change, while the new one
+    /// is on its way. Nobody's rights are edited from it.
+    fn members_are_old(&self, _peer_id: PeerId, _query: &str) -> bool {
+        false
+    }
+
     /// Returns groups shared in common with `user_id`.
     fn common_groups(&self, user_id: PeerId) -> Vec<CommonGroupEntry>;
 
     /// Returns shared media items for `peer_id` in `tab`, filtered by `query`.
+    ///
+    /// They are what is here: [`Self::shared_media_state`] says whether that is all.
     fn shared_media(&self, peer_id: PeerId, tab: SharedMediaTab, query: &str) -> Vec<MediaItem>;
+
+    /// How far [`Self::shared_media`] is; ask after it, for reading it starts the first request.
+    fn shared_media_state(
+        &self,
+        _peer_id: PeerId,
+        _tab: SharedMediaTab,
+        _query: &str,
+    ) -> SharedMediaState {
+        SharedMediaState::default()
+    }
+
+    /// The end of what is here of the shared media comes near: asks for the next page, unless it
+    /// is on its way or was refused a moment ago.
+    fn load_more_shared_media(&self, _peer_id: PeerId, _tab: SharedMediaTab, _query: &str) {}
 
     /// Loads or returns the cached thumbnail image for a shared-media item (`msg_id` in `peer_id`).
     ///
@@ -1219,6 +1295,12 @@ pub trait InfoBackend: Send {
 
     /// Toggles notification mute state for `peer_id` and returns the new `muted` flag.
     fn toggle_notifications(&mut self, peer_id: PeerId) -> bool;
+
+    /// Whether a click is only asked for when its function returns: a refusal comes later, as a
+    /// note, and nobody says that it is done.
+    fn answers_later(&self) -> bool {
+        false
+    }
 
     /// Toggles block status for a user/bot and returns the new `is_blocked` flag.
     fn toggle_block_user(&mut self, peer_id: PeerId) -> Result<bool, String>;
@@ -1236,6 +1318,15 @@ pub trait InfoBackend: Send {
 
     /// Creates a new broadcast channel and returns its [`PeerId`].
     fn create_channel(&mut self, req: CreateChannelRequest) -> Result<PeerId, String>;
+
+    /// [`Self::create_channel`] for a box that can be saved again: when the channel is there and
+    /// only its link or another setting was refused, the answer is the channel and the error.
+    fn create_channel_in_steps(
+        &mut self,
+        req: CreateChannelRequest,
+    ) -> Result<(PeerId, Option<String>), String> {
+        self.create_channel(req).map(|id| (id, None))
+    }
 
     /// Saves edits to a peer's title, description, type, and username.
     fn update_peer_info(
@@ -2117,6 +2208,11 @@ pub trait InfoBackend: Send {
     /// (`channels.getGroupsForDiscussion`, `edit_peer_info_box.cpp:1044-1064`).
     fn groups_for_discussion(&self) -> Result<Vec<DiscussionGroupCandidate>, String> {
         Ok(Vec::new())
+    }
+
+    /// Whether the first answer to [`Self::groups_for_discussion`] is still on its way.
+    fn discussion_groups_loading(&self) -> bool {
+        false
     }
 
     /// Upgrades a supergroup to a broadcast-style gigagroup

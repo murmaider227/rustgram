@@ -2,6 +2,7 @@
 //! on the caller's thread: they show at once, keep their place in the chat, and a refusal is
 //! reported (TGB-3465, TGB-3202).
 
+use crate::window_waits::{in_background, once_loaded};
 use std::sync::{Arc, Condvar, Mutex};
 
 use tg_data::{FullMsgId as DataFullMsgId, PeerId as DataPeerId, UserId as DataUserId};
@@ -488,7 +489,10 @@ fn the_open_chat_marks_a_refused_forward_without_calling_it_a_typed_text() {
 #[test]
 fn scheduled_forwards_and_polls_wait_in_the_scheduled_list() {
     let (_rpc, server, mut live) = chat();
-    assert_eq!(live.scheduled_messages(user(), None).len(), 1);
+    assert_eq!(
+        once_loaded(&live, || live.scheduled_messages(user(), None)).len(),
+        1
+    );
     let options = LiveForwardOptions {
         schedule_date: Some(LATER),
         ..LiveForwardOptions::default()
@@ -535,7 +539,10 @@ fn scheduled_forwards_and_polls_wait_in_the_scheduled_list() {
 #[test]
 fn send_now_keeps_the_message_in_its_list_until_the_server_sent_it() {
     let (_rpc, server, mut live) = chat();
-    assert_eq!(live.scheduled_messages(user(), None).len(), 1);
+    assert_eq!(
+        once_loaded(&live, || live.scheduled_messages(user(), None)).len(),
+        1
+    );
     send_text(&mut live, "before");
     let message = live.send_scheduled_now(user(), MsgId(901)).expect("now");
     assert!(message.is_sending);
@@ -558,7 +565,10 @@ fn send_now_keeps_the_message_in_its_list_until_the_server_sent_it() {
 #[test]
 fn a_refused_send_now_leaves_the_message_scheduled() {
     let (_rpc, server, mut live) = chat();
-    assert_eq!(live.scheduled_messages(user(), None).len(), 1);
+    assert_eq!(
+        once_loaded(&live, || live.scheduled_messages(user(), None)).len(),
+        1
+    );
     live.send_scheduled_now(user(), MsgId(901)).expect("now");
     server.refuse_all();
     let (submits, _) = finished(&mut live, 1);
@@ -575,7 +585,10 @@ fn at(date: i32) -> ScheduleTarget {
 #[test]
 fn a_new_time_shows_once_the_server_took_it_and_the_old_one_stays_when_refused() {
     let (_rpc, server, mut live) = chat();
-    assert_eq!(live.scheduled_messages(user(), None).len(), 1);
+    assert_eq!(
+        once_loaded(&live, || live.scheduled_messages(user(), None)).len(),
+        1
+    );
     send_text(&mut live, "before");
     let message = live
         .reschedule_message(user(), MsgId(901), at(EVEN_LATER))
@@ -609,7 +622,10 @@ fn a_new_time_shows_once_the_server_took_it_and_the_old_one_stays_when_refused()
 #[test]
 fn a_slow_server_is_no_refusal_of_a_new_time() {
     let (rpc, server, mut live) = chat();
-    assert_eq!(live.scheduled_messages(user(), None).len(), 1);
+    assert_eq!(
+        once_loaded(&live, || live.scheduled_messages(user(), None)).len(),
+        1
+    );
     live.reschedule_message(user(), MsgId(901), at(EVEN_LATER))
         .expect("new time");
     std::thread::sleep(std::time::Duration::from_secs(11));
@@ -875,7 +891,10 @@ fn a_caption_saved_twice_is_answered_twice_and_in_order() {
 #[test]
 fn deleting_a_scheduled_message_does_not_wait_and_a_refusal_brings_it_back() {
     let (_rpc, server, mut live) = chat();
-    assert_eq!(live.scheduled_messages(user(), None).len(), 1);
+    assert_eq!(
+        once_loaded(&live, || live.scheduled_messages(user(), None)).len(),
+        1
+    );
     let delete = |live: &mut LiveSession| {
         live.delete_scheduled_messages(user(), &[MsgId(901)])
             .expect("delete");
@@ -884,8 +903,7 @@ fn deleting_a_scheduled_message_does_not_wait_and_a_refusal_brings_it_back() {
     delete(&mut live);
     assert!(wait_until(|| server.received() == ["delete scheduled"]));
     // Loading the list again does not show what is being deleted.
-    live.refresh_scheduled_messages(user(), 0, true)
-        .expect("list");
+    in_background(|| live.refresh_scheduled_messages(user(), 0, true)).expect("list");
     assert!(live.scheduled_messages(user(), None).is_empty());
     server.refuse_all();
     let mut failures = Vec::new();
@@ -916,7 +934,10 @@ fn deleting_a_scheduled_message_does_not_wait_and_a_refusal_brings_it_back() {
 #[test]
 fn answers_of_every_kind_are_reported_in_the_order_of_the_clicks() {
     let (_rpc, server, mut live) = chat();
-    assert_eq!(live.scheduled_messages(user(), None).len(), 1);
+    assert_eq!(
+        once_loaded(&live, || live.scheduled_messages(user(), None)).len(),
+        1
+    );
     let mut clicked = Vec::new();
     for _ in 0..5 {
         live.forward_messages(user(), &[MsgId(10)], user())

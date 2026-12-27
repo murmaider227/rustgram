@@ -15,6 +15,7 @@ pub use tg_text;
 pub use tg_theme;
 
 pub mod anim;
+pub mod bidi;
 pub mod clipboard;
 pub mod colored;
 pub mod custom_emoji;

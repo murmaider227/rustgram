@@ -1551,7 +1551,10 @@ impl SendStoryBox {
                                 self.error_message = None;
                                 outcome = SendStoryOutcome::SubmitEdit(req);
                             }
-                            Err(err) => self.error_message = Some(err),
+                            Err(err) => {
+                                self.error_message =
+                                    Some(tg_app_core::user_error::box_error("compose", &err))
+                            }
                         }
                     } else {
                         match self.build_send_request() {
@@ -1559,7 +1562,10 @@ impl SendStoryBox {
                                 self.error_message = None;
                                 outcome = SendStoryOutcome::SubmitSend(req);
                             }
-                            Err(err) => self.error_message = Some(err),
+                            Err(err) => {
+                                self.error_message =
+                                    Some(tg_app_core::user_error::box_error("compose", &err))
+                            }
                         }
                     }
                 }
@@ -1770,7 +1776,8 @@ impl SendStoryBox {
                                     .pick_file()
                                 && let Err(err) = self.load_media_from_path(&path)
                             {
-                                self.error_message = Some(err);
+                                self.error_message =
+                                    Some(tg_app_core::user_error::box_error("compose", &err));
                             }
                             if ui.button("Choose Video...").clicked()
                                 && let Some(path) = rfd::FileDialog::new()
@@ -1779,7 +1786,8 @@ impl SendStoryBox {
                                     .pick_file()
                                 && let Err(err) = self.load_media_from_path(&path)
                             {
-                                self.error_message = Some(err);
+                                self.error_message =
+                                    Some(tg_app_core::user_error::box_error("compose", &err));
                             }
                             if ui
                                 .add_enabled(self.media.is_some(), egui::Button::new("Clear"))
@@ -1803,7 +1811,8 @@ impl SendStoryBox {
                             if ui.button("Load").clicked() {
                                 let raw_path = self.media_path_input.trim().to_owned();
                                 if let Err(err) = self.load_media_from_path(Path::new(&raw_path)) {
-                                    self.error_message = Some(err);
+                                    self.error_message =
+                                        Some(tg_app_core::user_error::box_error("compose", &err));
                                 }
                             }
                         });

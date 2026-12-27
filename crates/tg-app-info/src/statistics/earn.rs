@@ -131,7 +131,7 @@ impl WithdrawalPromptState {
                     Ok(v) if v > 0 => Some(v),
                     _ => {
                         let err = "Enter a positive Stars amount to withdraw.".to_owned();
-                        self.error = Some(err.clone());
+                        self.error = Some(tg_app_core::user_error::box_error("earn", &err));
                         return Err(err);
                     }
                 }
@@ -145,7 +145,7 @@ impl WithdrawalPromptState {
                 Ok(url)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("earn", &err));
                 Err(err)
             }
         }
@@ -219,7 +219,7 @@ impl WithdrawalPromptState {
                                 *toast = Some("Withdrawal URL generated.".to_owned());
                             }
                             Err(err) => {
-                                *toast = Some(err);
+                                *toast = Some(tg_app_core::user_error::toast_error("earn", &err));
                             }
                         }
                     }

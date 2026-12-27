@@ -150,7 +150,7 @@ impl TranslateBoxState {
                 self.error = None;
             }
             Err(err) => {
-                self.error = Some(err);
+                self.error = Some(tg_app_core::user_error::box_error("compose ai", &err));
             }
         }
     }
@@ -447,7 +447,7 @@ impl ComposeAiBoxState {
                 self.tones_loaded = true;
             }
             Err(err) => {
-                self.error = Some(err);
+                self.error = Some(tg_app_core::user_error::box_error("compose ai", &err));
                 self.tones_loaded = true;
             }
         }
@@ -488,7 +488,7 @@ impl ComposeAiBoxState {
                 self.error = None;
             }
             Err(err) => {
-                self.error = Some(err);
+                self.error = Some(tg_app_core::user_error::box_error("compose ai", &err));
             }
         }
     }
@@ -953,7 +953,7 @@ impl CreateAiToneBoxState {
                 Ok(saved)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("compose ai", &err));
                 Err(err)
             }
         }
@@ -1064,7 +1064,10 @@ impl CreateAiToneBoxState {
                 {
                     match backend.delete_ai_tone(existing) {
                         Ok(()) => action = Some(CreateAiToneAction::Deleted(existing.id)),
-                        Err(err) => self.error = Some(err),
+                        Err(err) => {
+                            self.error =
+                                Some(tg_app_core::user_error::box_error("compose ai", &err))
+                        }
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1140,7 +1143,7 @@ impl PreviewAiToneBoxState {
                 self.example = Some(ex);
                 self.error = None;
             }
-            Err(err) => self.error = Some(err),
+            Err(err) => self.error = Some(tg_app_core::user_error::box_error("compose ai", &err)),
         }
     }
 
@@ -1284,7 +1287,10 @@ impl PreviewAiToneBoxState {
                                     PreviewAiToneAction::Saved
                                 });
                             }
-                            Err(err) => self.error = Some(err),
+                            Err(err) => {
+                                self.error =
+                                    Some(tg_app_core::user_error::box_error("compose ai", &err))
+                            }
                         }
                     }
                     ui.add_space(8.0);

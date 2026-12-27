@@ -248,8 +248,8 @@ impl PremiumView {
                             }
                             Err(err) => {
                                 self.invoice_preview = None;
-                                self.invoice_error = Some(err.clone());
-                                toast = Some(err);
+                                self.invoice_error = Some(tg_app_core::user_error::box_error("premium", &err));
+                                toast = Some(tg_app_core::user_error::toast_error("premium", &err));
                             }
                         }
                     } else {
@@ -822,8 +822,8 @@ impl BoostsGiveawaysView {
                                                         ));
                                                     }
                                                     Err(err) => {
-                                                        self.boost_error = Some(err.clone());
-                                                        toast = Some(err);
+                                                        self.boost_error = Some(tg_app_core::user_error::box_error("premium", &err));
+                                                        toast = Some(tg_app_core::user_error::toast_error("premium", &err));
                                                     }
                                                 }
                                             } else {

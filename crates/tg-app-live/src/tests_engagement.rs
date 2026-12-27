@@ -732,6 +732,7 @@ fn wp53_views_batching_and_extended_media_refresh() {
 
 #[test]
 fn wp53_unread_things_pagination_mark_read_and_read_discussion() {
+    let _background = crate::window_waits::as_background();
     let mut h = TestHarness::new();
     let mg_tl_peer = tl_enums::Peer::Channel(tl_types::PeerChannel { channel_id: 5002 });
     let scope = UnreadThingsScope::history(h.megagroup_peer);
@@ -1016,6 +1017,7 @@ fn wp53_unread_things_pagination_mark_read_and_read_discussion() {
 
 #[test]
 fn wp53_read_receipts_delivery_ephemeral_links_author_migration_and_future_creator() {
+    let _background = crate::window_waits::as_background();
     let mut h = TestHarness::new();
 
     // 1. Group read participants (`messages.getMessageReadParticipants`).

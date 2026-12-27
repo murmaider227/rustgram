@@ -28,7 +28,9 @@ use tg_ui::widgets::sliders::SettingsSlider;
 
 use crate::boxes::create_peer::{ChannelVisibility, photo_picker_circle};
 use crate::boxes::edit_peer_extras::format_sticker_set_badge;
+use crate::boxes::edit_peer_switches::{Switch, Switches};
 use crate::boxes::strings;
+use crate::boxes::username_check::UsernameCheck;
 use crate::info::backend::{
     ChannelManagementState, InfoBackend, InfoPeerKind, MemberEntry, MemberRole, PeerProfile,
     UpdatePeerInfoRequest,
@@ -155,6 +157,40 @@ pub enum EditPeerSubAction {
     DeactivateAllUsernames,
 }
 
+/// What can be typed or chosen in [`EditPeerInfoBoxState`], as the server has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KnownInfo {
+    title: String,
+    description: String,
+    visibility: ChannelVisibility,
+    username: String,
+    no_forwards: bool,
+}
+
+impl KnownInfo {
+    fn of(peer: &PeerProfile) -> Self {
+        Self {
+            title: peer.title.clone(),
+            description: peer.bio.clone(),
+            visibility: if peer.is_public {
+                ChannelVisibility::Public
+            } else {
+                ChannelVisibility::Private
+            },
+            username: peer.editable_username().unwrap_or_default().to_owned(),
+            no_forwards: peer.no_forwards,
+        }
+    }
+}
+
+/// Puts what the server has `now` into a field nobody changed.
+fn follow<T: Clone + PartialEq>(field: &mut T, known: &mut T, now: &T) {
+    if field == known {
+        field.clone_from(now);
+        known.clone_from(now);
+    }
+}
+
 /// State for editing a group, channel, or profile (`EditPeerInfoBox`).
 #[derive(Debug, Clone)]
 pub struct EditPeerInfoBoxState {
@@ -186,6 +222,8 @@ pub struct EditPeerInfoBoxState {
     pub mgmt_loaded: bool,
     /// Draft text for Paid Messages price in Telegram Stars (`0..=10000`).
     pub paid_stars_draft: String,
+    /// The price the draft was filled with.
+    known_stars: i64,
     /// Inline status/error message for WP-69 management toggles.
     pub mgmt_notice: Option<String>,
     /// Whether a custom photo was updated via crop box.
@@ -197,25 +235,26 @@ pub struct EditPeerInfoBoxState {
     /// A setting that was just refused, for the window to show
     /// ([`Self::take_refusal`]): the box scrolls, and a note in it can be out of sight.
     refusal: Option<UserFacingError>,
+    /// Asks whether the link is free.
+    check: UsernameCheck,
+    /// The switches that were clicked.
+    pub(super) switches: Switches,
+    /// What the fields had when they were filled.
+    known: KnownInfo,
 }
 
 impl EditPeerInfoBoxState {
     /// Initializes an editor from an existing [`PeerProfile`].
     #[must_use]
     pub fn from_profile(peer: &PeerProfile) -> Self {
-        let username = peer.editable_username().unwrap_or_default().to_owned();
-        let visibility = if peer.is_public {
-            ChannelVisibility::Public
-        } else {
-            ChannelVisibility::Private
-        };
+        let known = KnownInfo::of(peer);
         Self {
             peer_id: peer.id,
             kind: peer.kind,
-            title: peer.title.clone(),
-            description: peer.bio.clone(),
-            visibility,
-            username,
+            title: known.title.clone(),
+            description: known.description.clone(),
+            visibility: known.visibility,
+            username: known.username.clone(),
             username_status: UsernameAvailability::Empty,
             no_forwards: peer.no_forwards,
             anti_spam_enabled: false,
@@ -227,12 +266,36 @@ impl EditPeerInfoBoxState {
             },
             mgmt_loaded: false,
             paid_stars_draft: "0".to_owned(),
+            known_stars: 0,
             mgmt_notice: None,
             has_custom_photo: false,
             color_index: peer.color_index,
             error: None,
             refusal: None,
+            check: UsernameCheck::default(),
+            switches: Switches::default(),
+            known,
         }
+    }
+
+    /// The full info of a chat can come after the box was opened, and another administrator can
+    /// change it: a field nobody touched here follows, so that "Save" does not write the old value
+    /// over it.
+    fn follow(&mut self, peer: &PeerProfile) {
+        let (now, known) = (KnownInfo::of(peer), &mut self.known);
+        follow(&mut self.title, &mut known.title, &now.title);
+        follow(
+            &mut self.description,
+            &mut known.description,
+            &now.description,
+        );
+        follow(&mut self.visibility, &mut known.visibility, &now.visibility);
+        follow(&mut self.username, &mut known.username, &now.username);
+        follow(
+            &mut self.no_forwards,
+            &mut known.no_forwards,
+            &now.no_forwards,
+        );
     }
 
     /// What to show about a setting that was refused since the last call.
@@ -252,6 +315,11 @@ impl EditPeerInfoBoxState {
         self.refusal = Some(error);
     }
 
+    /// The switches, for their own module.
+    pub(super) const fn switches_mut(&mut self) -> &mut Switches {
+        &mut self.switches
+    }
+
     /// The basic group became the supergroup `peer_id` (`Controller::migrate`): the box goes on
     /// with it, and what was typed stays.
     pub(super) fn migrated(&mut self, peer_id: PeerId) {
@@ -264,10 +332,15 @@ impl EditPeerInfoBoxState {
     /// Synchronizes [`Self::mgmt`] from `backend.channel_management_state(self.peer_id)`.
     pub fn sync_management_state(&mut self, backend: &dyn InfoBackend) {
         if let Some(st) = backend.channel_management_state(self.peer_id) {
-            self.paid_stars_draft = st.stars_per_message.max(0).to_string();
+            // What is typed stays while the server has the same price.
+            if !self.mgmt_loaded || self.known_stars != st.stars_per_message {
+                self.paid_stars_draft = st.stars_per_message.max(0).to_string();
+                self.known_stars = st.stars_per_message;
+            }
             self.mgmt = st;
         }
         self.mgmt_loaded = true;
+        self.show_waiting_switches();
     }
 
     /// Toggles forum topics mode (`channels.toggleForum`) and updates cached state.
@@ -493,6 +566,9 @@ impl EditPeerInfoBoxState {
         colors: &dyn Colors,
     ) -> Option<EditPeerSubAction> {
         // Reserve right gutter so right-aligned badges and wrapped labels clear the modal scrollbar.
+        if let Some(peer) = peer {
+            self.follow(peer);
+        }
         let safe_w = (ui.available_width() - 14.0).max(200.0);
         ui.set_max_width(safe_w);
         let mut sub_action = None;
@@ -592,9 +668,14 @@ impl EditPeerInfoBoxState {
                 )
                 .max_length(MAX_USERNAME_LENGTH)
                 .show(ui);
-                if resp.changed() || !self.username.is_empty() {
+                if resp.changed() {
                     self.username_status =
-                        backend.check_username(&self.username, Some(self.peer_id));
+                        self.check.ask(&self.username, Some(self.peer_id), backend);
+                } else if let Some(answer) =
+                    self.check
+                        .answer(&self.username, Some(self.peer_id), backend)
+                {
+                    self.username_status = answer;
                 }
                 if self.username_status != UsernameAvailability::Empty {
                     let fg = if self.username_status.is_valid_public() {
@@ -732,10 +813,9 @@ impl EditPeerInfoBoxState {
 
                 // Channel / Supergroup Aggressive Anti-Spam toggle (`channels.toggleAntiSpam`)
                 if matches!(p.kind, InfoPeerKind::Supergroup | InfoPeerKind::Channel) {
-                    if !self.anti_spam_loaded {
-                        self.anti_spam_enabled = backend.channel_anti_spam_enabled(p.id);
-                        self.anti_spam_loaded = true;
-                    }
+                    self.anti_spam_enabled = backend.channel_anti_spam_enabled(p.id);
+                    self.anti_spam_loaded = true;
+                    self.show_waiting_switches();
                     ui.add_space(6.0);
                     let mut next_antispam = self.anti_spam_enabled;
                     let locked = p.members_count < ANTISPAM_MIN_MEMBERS;
@@ -749,7 +829,10 @@ impl EditPeerInfoBoxState {
                         .show(ui)
                         .changed()
                     {
-                        let _ = self.try_toggle_anti_spam(next_antispam, p.members_count, backend);
+                        self.click_switch(Switch::AntiSpam {
+                            on: next_antispam,
+                            members: p.members_count,
+                        });
                     }
                     if let Some(ref notice) = self.anti_spam_notice {
                         ui.label(
@@ -795,14 +878,8 @@ impl EditPeerInfoBoxState {
                 // -------------------------------------------------------------
                 // WP-69: Channel & Supergroup Management Controls (WP-65 RPCs)
                 // -------------------------------------------------------------
-                if !self.mgmt_loaded {
-                    self.sync_management_state(backend);
-                } else if let Some(fresh) = backend.channel_management_state(p.id) {
-                    self.mgmt.pre_history_hidden = fresh.pre_history_hidden;
-                    self.mgmt.is_gigagroup = fresh.is_gigagroup;
-                    self.mgmt.sticker_set = fresh.sticker_set;
-                    self.mgmt.emoji_set = fresh.emoji_set;
-                }
+                // Also what came after the box was opened. Clicks without an answer stay.
+                self.sync_management_state(backend);
 
                 ui.add_space(8.0);
                 divider_bar(ui, 6.0, colors);
@@ -841,12 +918,11 @@ impl EditPeerInfoBoxState {
                         .show(ui)
                         .changed()
                     {
-                        let _ = self.try_toggle_forum(
-                            forum_on,
-                            self.mgmt.forum_tabs,
-                            p.linked_discussion_peer.is_some(),
-                            backend,
-                        );
+                        self.click_switch(Switch::Forum {
+                            on: forum_on,
+                            tabs: self.mgmt.forum_tabs,
+                            linked: p.linked_discussion_peer.is_some(),
+                        });
                     }
                     if self.mgmt.is_forum {
                         ui.horizontal_wrapped(|ui| {
@@ -857,12 +933,11 @@ impl EditPeerInfoBoxState {
                                 .show(ui)
                                 .changed()
                             {
-                                let _ = self.try_toggle_forum(
-                                    true,
-                                    tabs_on,
-                                    p.linked_discussion_peer.is_some(),
-                                    backend,
-                                );
+                                self.click_switch(Switch::Forum {
+                                    on: true,
+                                    tabs: tabs_on,
+                                    linked: p.linked_discussion_peer.is_some(),
+                                });
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
@@ -874,7 +949,7 @@ impl EditPeerInfoBoxState {
                                 .show(ui)
                                 .changed()
                             {
-                                let _ = self.try_toggle_view_as_messages(view_msgs, backend);
+                                self.click_switch(Switch::ViewAsMessages(view_msgs));
                             }
                         });
                     }
@@ -891,7 +966,7 @@ impl EditPeerInfoBoxState {
                         .show(ui)
                         .changed()
                     {
-                        let _ = self.try_toggle_participants_hidden(hide_members, backend);
+                        self.click_switch(Switch::MembersHidden(hide_members));
                     }
                     FlatLabel::plain(
                         &tr::lng_profile_hide_participants_about(),
@@ -926,7 +1001,7 @@ impl EditPeerInfoBoxState {
                             .clicked()
                         {
                             let next = self.mgmt.boosts_unrestrict.saturating_sub(1);
-                            let _ = self.try_set_boosts_unrestrict(next, backend);
+                            self.click_switch(Switch::Boosts(next));
                         }
                         if ui
                             .add_enabled(self.mgmt.boosts_unrestrict < 5, egui::Button::new("+"))
@@ -934,7 +1009,7 @@ impl EditPeerInfoBoxState {
                             .clicked()
                         {
                             let next = (self.mgmt.boosts_unrestrict + 1).min(5);
-                            let _ = self.try_set_boosts_unrestrict(next, backend);
+                            self.click_switch(Switch::Boosts(next));
                         }
                     });
                 }
@@ -964,7 +1039,7 @@ impl EditPeerInfoBoxState {
                         .show(ui)
                         .changed()
                     {
-                        let _ = self.try_toggle_autotranslation(auto_tr, backend);
+                        self.click_switch(Switch::AutoTranslation(auto_tr));
                     }
                 }
 
@@ -989,11 +1064,10 @@ impl EditPeerInfoBoxState {
                             .show(ui)
                             .changed()
                         {
-                            let _ = self.try_apply_paid_messages_price(
-                                dm_allowed,
-                                self.mgmt.stars_per_message,
-                                backend,
-                            );
+                            self.click_switch(Switch::PaidMessages {
+                                direct: dm_allowed,
+                                stars: self.mgmt.stars_per_message,
+                            });
                         }
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -1010,11 +1084,10 @@ impl EditPeerInfoBoxState {
                         if ui.button("Apply Price").clicked() {
                             match self.paid_stars_draft.trim().parse::<i64>() {
                                 Ok(stars) => {
-                                    let _ = self.try_apply_paid_messages_price(
-                                        self.mgmt.broadcast_messages_allowed,
+                                    self.click_switch(Switch::PaidMessages {
+                                        direct: self.mgmt.broadcast_messages_allowed,
                                         stars,
-                                        backend,
-                                    );
+                                    });
                                 }
                                 Err(_) => {
                                     self.refuse("Enter a whole number of Stars (0 to 10,000).");
@@ -1094,19 +1167,35 @@ pub struct EditPermissionsBoxState {
     pub slowmode_index: usize,
     /// Whether the nested "Send media" section is expanded.
     pub media_expanded: bool,
+    /// What the server had when the switches were set: the rights and the slow mode.
+    known: (ChatBannedRights, usize),
 }
 
 impl EditPermissionsBoxState {
     /// Initializes from an existing [`PeerProfile`].
     #[must_use]
     pub fn from_profile(peer: &PeerProfile) -> Self {
+        let slowmode_index = slowmode_index_for_seconds(peer.slowmode_seconds);
         Self {
             peer_id: peer.id,
             is_forum: peer.is_forum,
             banned_rights: peer.default_banned_rights,
-            slowmode_index: slowmode_index_for_seconds(peer.slowmode_seconds),
+            slowmode_index,
             media_expanded: true,
+            known: (peer.default_banned_rights, slowmode_index),
         }
+    }
+
+    /// Takes over what the server told since the box was opened, but for what was changed here:
+    /// "Save" sends all rights at once and would put the old ones back.
+    pub(super) fn follow(&mut self, peer: &PeerProfile) {
+        let now = peer.default_banned_rights;
+        let changed_here = self.banned_rights ^ self.known.0;
+        self.banned_rights = now ^ changed_here;
+        self.known.0 = now;
+        let slowmode_index = slowmode_index_for_seconds(peer.slowmode_seconds);
+        follow(&mut self.slowmode_index, &mut self.known.1, &slowmode_index);
+        self.is_forum = peer.is_forum;
     }
 
     /// Returns the currently selected slow-mode delay in seconds.
@@ -1460,7 +1549,7 @@ impl EditAdminRightsBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = Some(tg_app_core::user_error::box_error("edit peer", &err));
                 Err(err)
             }
         }
@@ -1468,9 +1557,13 @@ impl EditAdminRightsBoxState {
 
     /// Dismisses the administrator (clears all admin rights).
     pub fn dismiss_admin(&mut self, backend: &mut dyn InfoBackend) -> Result<(), String> {
-        self.rights = ChatAdminRights::empty();
-        self.custom_title.clear();
-        self.submit(backend)
+        let rights = std::mem::replace(&mut self.rights, ChatAdminRights::empty());
+        let title = std::mem::take(&mut self.custom_title);
+        // Refused: with what is left here "Save" would remove the administrator.
+        self.submit(backend).inspect_err(|_| {
+            self.rights = rights;
+            self.custom_title = title;
+        })
     }
 
     /// Builds the `tg-ui` [`BoxModal`] descriptor.

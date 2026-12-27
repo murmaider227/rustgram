@@ -18,7 +18,7 @@ use crate::history::HistoryWidget;
 const GROUP_ID: i64 = 601;
 const SENDER_ID: i64 = 301;
 
-fn group_message(id: i32, text: &str, mentions_me: bool) -> tl_enums::Message {
+pub(super) fn group_message(id: i32, text: &str, mentions_me: bool) -> tl_enums::Message {
     let mut msg = tl_text_message(
         id,
         tl_enums::Peer::Channel(tl_types::PeerChannel {

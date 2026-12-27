@@ -233,7 +233,7 @@ impl VideoCoverPickerState {
                 Ok(())
             }
             Err(err) => {
-                self.error_message = Some(err.clone());
+                self.error_message = Some(tg_app_core::user_error::box_error("video cover", &err));
                 Err(err)
             }
         }
@@ -530,7 +530,11 @@ impl VideoCoverPickerState {
                                                 });
                                             }
                                             Err(err) => {
-                                                self.error_message = Some(err);
+                                                self.error_message =
+                                                    Some(tg_app_core::user_error::box_error(
+                                                        "video cover",
+                                                        &err,
+                                                    ));
                                             }
                                         }
                                     }

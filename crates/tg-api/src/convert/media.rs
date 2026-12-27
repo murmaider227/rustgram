@@ -10,8 +10,8 @@ use tg_data::{
     MessageReactionsSummary, MsgId, PaidMediaData, PeerId, PhoneCallDiscardReason, PhotoData,
     PhotoId, PhotoSize, PollAnswer, PollAnswerVoters, PollData, PollId, PollMedia, PollResults,
     ReactionId, RecentReactor, ServiceAction, StarsAmount, StickerMeta, StoryMediaData,
-    TextWithEntities, TodoCompletionData, TodoItemData, TodoListData, UserId, VenueData,
-    VideoStreamData, WallPaperId, WebDocumentData, WebPageData, WebPageId, WidgetData,
+    TextWithEntities, TodoCompletionData, TodoItemData, TodoListData, UniqueGiftName, UserId,
+    VenueData, VideoStreamData, WallPaperId, WebDocumentData, WebPageData, WebPageId, WidgetData,
 };
 use tg_tl::enums as tl_enums;
 use tg_tl::types as tl_types;
@@ -185,7 +185,7 @@ pub fn document_from_tl(doc: &tl_enums::Document) -> Option<DocumentData> {
                 waveform = a.waveform.clone();
             }
             tl_enums::DocumentAttribute::Filename(f) => {
-                file_name = f.file_name.clone();
+                file_name = tg_lang::bidi::file_name_without_bidi_controls(&f.file_name);
             }
             tl_enums::DocumentAttribute::HasStickers => {}
         }
@@ -728,6 +728,16 @@ fn star_gift_id_and_stars(gift: &tl_enums::StarGift) -> (u64, i64, String) {
     }
 }
 
+fn unique_gift_name(gift: &tl_enums::StarGift) -> Option<UniqueGiftName> {
+    match gift {
+        tl_enums::StarGift::StarGift(_) => None,
+        tl_enums::StarGift::Unique(u) => Some(UniqueGiftName {
+            title: u.title.clone(),
+            number: u.num,
+        }),
+    }
+}
+
 /// Converts any TL `MessageAction` (all 74 Layer 237 constructors) into `tg_data::ServiceAction`.
 #[must_use]
 pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction {
@@ -812,6 +822,11 @@ pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction
                 tl_enums::BotApp::BotApp(b) => Some(BotAppId::from_tl(b.id)),
                 tl_enums::BotApp::NotModified => None,
             }),
+            // An app the server does not describe is still an app (`action.vapp()`).
+            app_title: a.app.as_ref().map(|app| match app {
+                tl_enums::BotApp::BotApp(b) => b.title.clone(),
+                tl_enums::BotApp::NotModified => String::new(),
+            }),
         },
         tl_enums::MessageAction::SecureValuesSentMe(a) => ServiceAction::SecureValuesSentMe {
             values_count: a.values.len(),
@@ -849,7 +864,11 @@ pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction
                     tl_enums::StarGift::StarGift(s) => s.title.clone().unwrap_or_default(),
                 },
             };
-            ServiceAction::SetChatTheme { theme }
+            let gift = match &a.theme {
+                tl_enums::ChatTheme::ChatTheme(_) => None,
+                tl_enums::ChatTheme::UniqueGift(g) => unique_gift_name(&g.gift),
+            };
+            ServiceAction::SetChatTheme { theme, gift }
         }
         tl_enums::MessageAction::ChatJoinedByRequest => ServiceAction::ChatJoinedByRequest,
         tl_enums::MessageAction::WebViewDataSentMe(a) => ServiceAction::WebViewDataSentMe {
@@ -881,6 +900,10 @@ pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction
         },
         tl_enums::MessageAction::SuggestProfilePhoto(a) => ServiceAction::SuggestProfilePhoto {
             photo: photo_from_tl(&a.photo).map(Box::new),
+            is_video: match &a.photo {
+                tl_enums::Photo::Photo(p) => p.video_sizes.as_ref().is_some_and(|v| !v.is_empty()),
+                tl_enums::Photo::Empty(_) => false,
+            },
         },
         tl_enums::MessageAction::RequestedPeer(a) => ServiceAction::RequestedPeer {
             button_id: a.button_id,
@@ -969,6 +992,11 @@ pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction
                 message: a.message.as_ref().map(text_with_entities_from_tl),
                 from_id: a.from_id.as_ref().map(peer_id_from_tl),
                 to_id: a.to_id.as_ref().map(peer_id_from_tl),
+                peer: a.peer.as_ref().map(peer_id_from_tl),
+                upgrade_stars: a.upgrade_stars,
+                prepaid_upgrade: a.prepaid_upgrade,
+                upgrade_separate: a.upgrade_separate,
+                auction_acquired: a.auction_acquired,
             }
         }
         tl_enums::MessageAction::StarGiftUnique(a) => {
@@ -976,6 +1004,12 @@ pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction
             ServiceAction::StarGiftUnique {
                 gift_id,
                 slug,
+                name: unique_gift_name(&a.gift),
+                peer: a.peer.as_ref().map(peer_id_from_tl),
+                prepaid_upgrade: a.prepaid_upgrade,
+                assigned: a.assigned,
+                from_offer: a.from_offer,
+                craft: a.craft,
                 upgrade: a.upgrade,
                 transferred: a.transferred,
                 saved: a.saved,
@@ -1047,6 +1081,7 @@ pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction
         }
         tl_enums::MessageAction::StarGiftPurchaseOffer(a) => ServiceAction::StarGiftPurchaseOffer {
             gift_id: star_gift_id_and_stars(&a.gift).0,
+            name: unique_gift_name(&a.gift),
             price: stars_amount_from_tl(&a.price),
             expires_at: a.expires_at,
             accepted: a.accepted,
@@ -1055,12 +1090,21 @@ pub fn message_action_from_tl(action: &tl_enums::MessageAction) -> ServiceAction
         tl_enums::MessageAction::StarGiftPurchaseOfferDeclined(a) => {
             ServiceAction::StarGiftPurchaseOfferDeclined {
                 gift_id: star_gift_id_and_stars(&a.gift).0,
+                name: unique_gift_name(&a.gift),
                 price: stars_amount_from_tl(&a.price),
                 expired: a.expired,
             }
         }
         tl_enums::MessageAction::StarGiftOnchainOffer(a) => ServiceAction::StarGiftOnchainOffer {
             offer_id: a.offer_id,
+            name: unique_gift_name(&a.gift),
+            amount: a.amount,
+            expires_at: a.expires_at,
+            buyer: a.buyer,
+            accepted: a.accepted,
+            declined: a.declined,
+            cancelled: a.cancelled,
+            expired: a.expired,
         },
         tl_enums::MessageAction::BotInvite(a) => ServiceAction::BotInvite {
             inviter_id: UserId::from_tl(a.inviter_id),

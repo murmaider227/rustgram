@@ -344,7 +344,7 @@ pub struct SavedSublist {
     pub is_my_notes: bool,
     /// True if pinned to the top of the sublists list.
     pub is_pinned: bool,
-    /// Number of saved messages in this sublist.
+    /// Number of saved messages in this sublist; 0 until they were counted.
     pub message_count: u32,
     /// Preview of the newest saved message in this sublist.
     pub last_preview: String,

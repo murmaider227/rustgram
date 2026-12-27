@@ -932,7 +932,10 @@ fn wp38_no_forwards_request_card_and_toggle_rpc() {
             friend_dp,
             DataMsgId(601),
             Some(friend_dp),
-            1_735_000_300,
+            // It can be answered for a day.
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |now| now.as_secs() as i32 - 60),
             DataServiceAction::NoForwardsRequest {
                 expired: false,
                 prev_value: true,

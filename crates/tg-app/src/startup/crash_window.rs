@@ -174,7 +174,7 @@ impl CrashRecoveryState {
                 Ok(())
             }
             Err(err) => {
-                self.status_notice = Some(err.clone());
+                self.status_notice = Some(tg_app_core::user_error::box_error("crash window", &err));
                 Err(err)
             }
         }

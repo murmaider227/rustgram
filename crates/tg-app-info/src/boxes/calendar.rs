@@ -49,7 +49,7 @@ impl CalendarBoxState {
     /// Creates a new [`CalendarBoxState`] positioned on the month containing `now_unix`.
     #[must_use]
     pub fn new(peer_id: PeerId, peer_title: impl Into<String>, now_unix: i32) -> Self {
-        let dt = ScheduleDateTime::from_unix_utc(i64::from(now_unix));
+        let dt = ScheduleDateTime::from_unix_local(i64::from(now_unix));
         Self {
             peer_id,
             peer_title: peer_title.into(),
@@ -184,7 +184,7 @@ impl CalendarBoxState {
         Some(CalendarBoxAction::JumpToDate {
             peer_id: self.peer_id,
             msg_id: MsgId(0),
-            date_unix: dt.to_unix_utc() as i32,
+            date_unix: dt.to_unix_local() as i32,
         })
     }
 
@@ -232,7 +232,7 @@ impl CalendarBoxState {
                 Ok(days) => self.set_month_days(self.view_year, self.view_month, days),
                 Err(err) => {
                     self.set_month_days(self.view_year, self.view_month, Vec::new());
-                    self.error = Some(err);
+                    self.error = Some(tg_app_core::user_error::box_error("calendar", &err));
                 }
             }
         }
@@ -352,7 +352,7 @@ impl CalendarBoxState {
                 Ok(days) => self.set_month_days(self.view_year, self.view_month, days),
                 Err(err) => {
                     self.set_month_days(self.view_year, self.view_month, Vec::new());
-                    self.error = Some(err);
+                    self.error = Some(tg_app_core::user_error::box_error("calendar", &err));
                 }
             }
         }

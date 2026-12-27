@@ -491,11 +491,11 @@ fn wp36_live_window_forum_icons_subsection_tabs_and_peer_tags() {
     );
 
     // Fetch participants (populates `mg_info.member_ranks` -> `InfoBackend::member_rank`).
-    let members = InfoBackend::peer_members(
-        harness.state().controller().session_backend(),
-        forum_peer,
-        "",
-    );
+    let members = crate::send_wait::wait_for("the members", || {
+        let backend = harness.state().controller().session_backend();
+        let members = InfoBackend::peer_members(backend, forum_peer, "");
+        (!members.is_empty()).then_some(members)
+    });
     assert_eq!(members.len(), 1);
     assert_eq!(
         InfoBackend::member_rank(
@@ -528,6 +528,9 @@ fn wp36_live_window_forum_icons_subsection_tabs_and_peer_tags() {
     harness.get_by_label("Save").click();
     harness.step();
     harness.step();
+    crate::send_wait::wait_screen(&mut harness, "the answer", |h| {
+        !h.state_mut().controller_mut().box_host_mut().is_waiting()
+    });
     assert_eq!(
         fake.invoked_count(tl_fns::messages::EditChatParticipantRank::CONSTRUCTOR_ID),
         1,

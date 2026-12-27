@@ -1,4 +1,4 @@
-//! Pure calendar day/month DTOs and UTC month boundary helpers.
+//! Pure calendar day/month DTOs and the boundaries of a local month.
 
 use std::collections::BTreeMap;
 
@@ -33,7 +33,7 @@ impl CalendarDayInfo {
     /// Constructs a [`CalendarDayInfo`] from raw `messages.getSearchResultsCalendar` period fields.
     #[must_use]
     pub fn from_period(date_unix: i32, min_msg_id: i32, max_msg_id: i32, count: i32) -> Self {
-        let dt = ScheduleDateTime::from_unix_utc(i64::from(date_unix));
+        let dt = ScheduleDateTime::from_unix_local(i64::from(date_unix));
         Self {
             year: dt.year,
             month: dt.month,
@@ -78,10 +78,10 @@ impl CalendarMonthData {
     }
 }
 
-/// Computes the Unix UTC timestamp for the end of `(year, month)` (`23:59:59` on the last day),
+/// The moment of the local end of `(year, month)` (`23:59:59` on the last day),
 /// matching `SearchCalendarController::performMonthRequest` (`data_search_calendar.cpp:104-108`).
 #[must_use]
-pub fn month_end_unix_utc(year: i32, month: u32) -> i32 {
+pub fn month_end_unix(year: i32, month: u32) -> i32 {
     let clamped_month = month.clamp(1, 12);
     let last_day = days_in_month(year, clamped_month);
     let dt = ScheduleDateTime {
@@ -91,12 +91,12 @@ pub fn month_end_unix_utc(year: i32, month: u32) -> i32 {
         hour: 23,
         minute: 59,
     };
-    (dt.to_unix_utc() + 59) as i32
+    (dt.to_unix_local() + 59) as i32
 }
 
-/// Computes the Unix UTC timestamp for the start of `(year, month)` (`00:00:00` on day 1).
+/// The moment of the local start of `(year, month)` (`00:00:00` on day 1).
 #[must_use]
-pub fn month_start_unix_utc(year: i32, month: u32) -> i32 {
+pub fn month_start_unix(year: i32, month: u32) -> i32 {
     let clamped_month = month.clamp(1, 12);
     let dt = ScheduleDateTime {
         year,
@@ -105,7 +105,7 @@ pub fn month_start_unix_utc(year: i32, month: u32) -> i32 {
         hour: 0,
         minute: 0,
     };
-    dt.to_unix_utc() as i32
+    dt.to_unix_local() as i32
 }
 
 /// Action emitted by [`CalendarBoxState`].
@@ -117,7 +117,7 @@ pub enum CalendarBoxAction {
         peer_id: PeerId,
         /// Target message ID returned by `messages.getSearchResultsCalendar` (`MsgId(0)` if date-only).
         msg_id: MsgId,
-        /// Selected day Unix timestamp (UTC).
+        /// A moment of the selected local day.
         date_unix: i32,
     },
     /// User closed / cancelled the calendar modal.

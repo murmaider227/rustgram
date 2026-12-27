@@ -381,7 +381,7 @@ pub fn render_language_section(
                         ));
                     }
                     Err(err) => {
-                        toast = Some(err);
+                        toast = Some(tg_app_core::user_error::toast_error("language", &err));
                     }
                 }
             }
@@ -426,7 +426,7 @@ pub fn render_language_section(
                         toast = Some(tr::lng_languages());
                     }
                     Err(err) => {
-                        toast = Some(err);
+                        toast = Some(tg_app_core::user_error::toast_error("language", &err));
                     }
                 }
             }
@@ -677,7 +677,9 @@ fn render_prompt_card(
                                         ));
                                     }
                                     Err(err) => {
-                                        *toast = Some(err);
+                                        *toast = Some(tg_app_core::user_error::toast_error(
+                                            "language", &err,
+                                        ));
                                     }
                                 }
                             }
@@ -772,7 +774,9 @@ fn render_prompt_card(
                                         ));
                                     }
                                     Err(err) => {
-                                        *toast = Some(err);
+                                        *toast = Some(tg_app_core::user_error::toast_error(
+                                            "language", &err,
+                                        ));
                                     }
                                 }
                             }

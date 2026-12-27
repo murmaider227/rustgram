@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tg_api::RpcClient;
 use tg_api::convert::document_from_tl;
@@ -31,6 +31,7 @@ use tracing::debug;
 
 use crate::ErasedRpcClient;
 use crate::bridge::LiveBridgeState;
+use crate::list_loads::retry_after;
 use crate::media::{document_to_location, download_file_bytes_async};
 use crate::media_cache::{LiveMediaCache, MediaCacheTag};
 use crate::session::LiveSession;
@@ -47,6 +48,8 @@ const TEXT_COLOR_BIT: u8 = 0b100;
 
 #[derive(Default)]
 struct LoaderState {
+    /// Ids that did not come: when, and how many times in a row.
+    failed: HashMap<u64, (Instant, u32)>,
     /// Ids queued, in flight, or done in this session.
     seen: HashSet<u64>,
     pending: Vec<u64>,
@@ -120,6 +123,14 @@ pub(crate) fn request(live: &LiveSession, ids: &[u64]) {
     let start = {
         let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
         for &id in ids {
+            // Views ask in every frame: what does not come is asked for less and less.
+            let waits = st
+                .failed
+                .get(&id)
+                .is_some_and(|(at, times)| at.elapsed() < retry_after(*times));
+            if waits {
+                continue;
+            }
             if id != 0 && !st.seen.contains(&id) && !has_registered_custom_emoji(&id.to_string()) {
                 st.seen.insert(id);
                 st.pending.push(id);
@@ -251,6 +262,8 @@ impl LoaderJob {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for id in ids {
             st.seen.remove(id);
+            let times = st.failed.get(id).map_or(0, |(_, times)| *times);
+            st.failed.insert(*id, (Instant::now(), times + 1));
         }
     }
 }

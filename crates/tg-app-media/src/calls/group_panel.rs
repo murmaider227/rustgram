@@ -1489,7 +1489,10 @@ impl GroupInviteDialog {
                                     close_requested = true;
                                 }
                                 Err(err) => {
-                                    self.error = Some(err);
+                                    self.error = Some(tg_app_core::user_error::box_error(
+                                        "group panel",
+                                        &err,
+                                    ));
                                 }
                             }
                         }

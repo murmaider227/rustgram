@@ -475,7 +475,7 @@ fn live_addlist_stickers_theme_bg_giftcode_nft_iv_and_unknown_fallback() {
             users: Vec::new(),
         }),
     );
-    ctrl.open_link("https://t.me/addlist/work_folder");
+    crate::send_wait::open_link(&mut ctrl, "https://t.me/addlist/work_folder");
     match ctrl.box_host().top_kind() {
         Some(BoxKind::Confirm(c)) => match &c.tag {
             ConfirmTag::JoinChatlist { slug, peers } => {
@@ -552,7 +552,7 @@ fn live_addlist_stickers_theme_bg_giftcode_nft_iv_and_unknown_fallback() {
             documents: Vec::new(),
         }),
     );
-    ctrl.open_link("https://t.me/addstickers/AnimalsPack");
+    crate::send_wait::open_link(&mut ctrl, "https://t.me/addstickers/AnimalsPack");
     assert_eq!(
         fake.invoked_count(tl_fns::messages::GetStickerSet::CONSTRUCTOR_ID),
         1
@@ -574,7 +574,7 @@ fn live_addlist_stickers_theme_bg_giftcode_nft_iv_and_unknown_fallback() {
             installs_count: Some(42),
         }),
     );
-    ctrl.open_link("https://t.me/addtheme/NordDark");
+    crate::send_wait::open_link(&mut ctrl, "https://t.me/addtheme/NordDark");
     assert_eq!(
         fake.invoked_count(tl_fns::account::GetTheme::CONSTRUCTOR_ID),
         1
@@ -589,7 +589,7 @@ fn live_addlist_stickers_theme_bg_giftcode_nft_iv_and_unknown_fallback() {
             settings: None,
         }),
     );
-    ctrl.open_link("https://t.me/bg/forest_wp");
+    crate::send_wait::open_link(&mut ctrl, "https://t.me/bg/forest_wp");
     assert_eq!(
         fake.invoked_count(tl_fns::account::GetWallPaper::CONSTRUCTOR_ID),
         1

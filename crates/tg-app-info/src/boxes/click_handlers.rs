@@ -100,7 +100,10 @@ impl UrlAuthConfirmBoxState {
             ui.add_space(10.0);
             Checkbox::new(
                 &mut self.write_allowed,
-                &format!("Allow {bot_name} to send you messages"),
+                &format!(
+                    "Allow {} to send you messages",
+                    tg_lang::bidi::isolate(bot_name)
+                ),
                 cb_st,
                 check_st,
             )

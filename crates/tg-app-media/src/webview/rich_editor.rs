@@ -2589,6 +2589,12 @@ fn paint_galley_selection_rects(
     if char_start >= char_end {
         return;
     }
+    if galley.rows.iter().any(|row| row.row.complex) {
+        for rect in tg_ui::bidi::char_range_rects(galley, origin, char_start, char_end) {
+            painter.rect_filled(rect, CornerRadius::same(2), fill);
+        }
+        return;
+    }
     let start_pos = galley.pos_from_cursor(egui::text::CCursor::new(char_start));
     let end_pos = galley.pos_from_cursor(egui::text::CCursor::new(char_end));
     if (start_pos.min.y - end_pos.min.y).abs() < 2.0 {

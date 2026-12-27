@@ -274,7 +274,7 @@ impl CardFormState {
                     ),
                     other => (CardField::Number, format!("Validation error: {other}")),
                 };
-                self.submit_error = Some(err.clone());
+                self.submit_error = Some(err.clone()); // local error: a check of one field
                 Err(err)
             }
         }
@@ -300,7 +300,7 @@ impl EditInfoState {
                     InformationField::ShippingStreet,
                     "Street address line 1 is required (max 64 chars).".to_owned(),
                 );
-                self.error = Some(err.clone());
+                self.error = Some(err.clone()); // local error: a check of one field
                 return Err(err);
             }
             if a.city.trim().len() < 2 || a.city.chars().count() > 64 {
@@ -308,7 +308,7 @@ impl EditInfoState {
                     InformationField::ShippingCity,
                     "City must be 2 to 64 characters.".to_owned(),
                 );
-                self.error = Some(err.clone());
+                self.error = Some(err.clone()); // local error: a check of one field
                 return Err(err);
             }
             if !is_valid_country_iso2(&a.country_iso2) {
@@ -316,7 +316,7 @@ impl EditInfoState {
                     InformationField::ShippingCountry,
                     "Enter a 2-letter ISO country code (e.g. US, DE).".to_owned(),
                 );
-                self.error = Some(err.clone());
+                self.error = Some(err.clone()); // local error: a check of one field
                 return Err(err);
             }
             if a.postcode.trim().is_empty() || a.postcode.chars().count() > 10 {
@@ -324,7 +324,7 @@ impl EditInfoState {
                     InformationField::ShippingPostcode,
                     "Postcode is required (max 10 chars).".to_owned(),
                 );
-                self.error = Some(err.clone());
+                self.error = Some(err.clone()); // local error: a check of one field
                 return Err(err);
             }
         }
@@ -335,7 +335,7 @@ impl EditInfoState {
                 InformationField::Name,
                 "Full name is required (max 64 chars).".to_owned(),
             );
-            self.error = Some(err.clone());
+            self.error = Some(err.clone()); // local error: a check of one field
             return Err(err);
         }
         if form.invoice.is_email_requested {
@@ -352,7 +352,7 @@ impl EditInfoState {
                     InformationField::Email,
                     "Enter a valid email address.".to_owned(),
                 );
-                self.error = Some(err.clone());
+                self.error = Some(err.clone()); // local error: a check of one field
                 return Err(err);
             }
         }
@@ -361,7 +361,7 @@ impl EditInfoState {
                 InformationField::Phone,
                 "Enter a valid phone number.".to_owned(),
             );
-            self.error = Some(err.clone());
+            self.error = Some(err.clone()); // local error: a check of one field
             return Err(err);
         }
         self.error = None;
@@ -626,7 +626,7 @@ impl CheckoutView {
         if let Some(ref mut host) = self.verification_host
             && let Err(err) = host.open_verification(&url, &provider)
         {
-            self.verification_host_error = Some(err.clone());
+            self.verification_host_error = Some(err.clone()); // local error: the web view
             self.verification = VerificationFlowState::Failed { error: err.clone() };
             return Some(format!("Could not open 3-D Secure verification: {err}"));
         }
@@ -658,7 +658,7 @@ impl CheckoutView {
                     break;
                 }
                 PaymentVerificationEvent::Failed(err) => {
-                    self.verification_host_error = Some(err.clone());
+                    self.verification_host_error = Some(err.clone()); // local error: the web view
                     self.verification = VerificationFlowState::Failed { error: err.clone() };
                     last_toast = Some(format!("3-D Secure verification failed: {err}"));
                     break;
@@ -676,7 +676,7 @@ impl CheckoutView {
             }
             PaymentVerificationEvent::Cancelled => Some(self.cancel_verification()),
             PaymentVerificationEvent::Failed(err) => {
-                self.verification_host_error = Some(err.clone());
+                self.verification_host_error = Some(err.clone()); // local error: the web view
                 self.verification = VerificationFlowState::Failed { error: err };
                 Some("3-D Secure verification failed.".to_owned())
             }
@@ -2321,7 +2321,7 @@ impl CheckoutView {
                                     return;
                                 }
                                 Err(e) => {
-                                    error = Some(e);
+                                    error = Some(tg_app_core::user_error::box_error("checkout", &e));
                                 }
                             }
                         }

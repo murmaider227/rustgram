@@ -756,8 +756,9 @@ pub fn set_peer_available_reactions(
         reactions_limit: config.reactions_limit,
         paid_enabled: Some(config.paid_enabled),
     };
-    let updates = invoke_rpc(live, req)?;
-    let _ = live.apply_updates_to_session(&updates);
+    if let Some(updates) = crate::admin::unless_there(invoke_rpc(live, req))? {
+        let _ = live.apply_updates_to_session(&updates);
+    }
     // `ChannelData::setAllowedReactions`.
     let allowed = allowed_reactions_of(&config);
     live.write_session(|s| match s.peer_mut(to_data_peer(peer_id)) {

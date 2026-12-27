@@ -1843,19 +1843,20 @@ impl NotificationSystem {
             && (item.outgoing || item.is_self_chat)
             && item.is_from_scheduled;
 
+        use tg_lang::bidi::isolate;
         let base_title = if options.hide_name_and_photo {
             strings::APP_NAME.to_owned()
         } else if scheduled && item.is_self_chat {
             tg_lang::tr::lng_notification_reminder()
         } else if let Some(ref topic_title) = item.topic_title {
-            format!("{topic_title} ({})", item.chat_title)
+            format!("{} ({})", isolate(topic_title), isolate(&item.chat_title))
         } else {
             item.chat_title.clone()
         };
 
         let title_with_account = if backend.has_multiple_accounts() {
             if let Some(acct) = backend.account_name(item.session_id) {
-                format!("{base_title} \u{279C} {acct}")
+                format!("{} \u{279C} {acct}", isolate(&base_title))
             } else {
                 base_title
             }
@@ -1877,6 +1878,9 @@ impl NotificationSystem {
             } else {
                 None
             }
+        } else if item.is_service {
+            // `HistoryItem::notificationHeader`.
+            None
         } else if item.peer_kind == PeerKind::Group && !item.sender_name.is_empty() {
             Some(item.sender_name.clone())
         } else {
@@ -1895,7 +1899,7 @@ impl NotificationSystem {
             tg_lang::tr::lng_forward_messages(forwarded_count as i64)
         } else if item.group_id != 0 {
             tg_lang::tr::lng_in_dlg_album()
-        } else if is_pinned {
+        } else if is_pinned && !item.is_service {
             compose_pinned_text(item)
         } else {
             let mut body = apply_permanent_spoilers(&item.text, &item.spoiler_ranges);

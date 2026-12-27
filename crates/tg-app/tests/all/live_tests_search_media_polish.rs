@@ -32,7 +32,7 @@ use tg_tl::{
 };
 use tokio::sync::broadcast;
 
-use tg_app::boxes::calendar::{CalendarBoxAction, CalendarBoxState, month_start_unix_utc};
+use tg_app::boxes::calendar::{CalendarBoxAction, CalendarBoxState, month_start_unix};
 use tg_app::dialogs::backend::{DialogsBackend, SearchRequest, SearchTab};
 use tg_app::history::backend::{EditStart, HistoryBackend, HistoryMedia, PhotoAttachment};
 use tg_app::history::edit_caption::{
@@ -544,8 +544,8 @@ fn calendar_get_search_results_multi_page_and_box_jump() {
     let h = Harness::start();
 
     // November 2026: day 20 (page 1) and day 5 (page 2).
-    let nov_20 = month_start_unix_utc(2026, 11) + 19 * 86_400 + 3600;
-    let nov_05 = month_start_unix_utc(2026, 11) + 4 * 86_400 + 3600;
+    let nov_20 = month_start_unix(2026, 11) + 19 * 86_400 + 3600;
+    let nov_05 = month_start_unix(2026, 11) + 4 * 86_400 + 3600;
 
     h.fake.enqueue_ok(
         tl_fns::messages::GetSearchResultsCalendar::CONSTRUCTOR_ID,

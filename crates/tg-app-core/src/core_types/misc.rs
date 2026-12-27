@@ -251,26 +251,26 @@ pub fn default_stars_colorings() -> Vec<StarsColoring> {
 #[must_use]
 pub fn format_no_forwards_request_title(actor_name: &str, outgoing: bool) -> String {
     if outgoing {
-        "You requested to enable sharing in this chat:".to_owned()
+        tg_lang::tr::lng_action_no_forwards_request_you()
     } else {
-        format!("{actor_name} requested to enable sharing in this chat:")
+        tg_lang::tr::lng_action_no_forwards_request(actor_name)
     }
 }
 
 /// Formats the compact service pill shown for an expired, un-acted `NoForwardsRequest`.
 #[must_use]
 pub fn format_no_forwards_request_expired_text() -> String {
-    "Request to enable sharing expired".to_owned()
+    tg_lang::tr::lng_action_no_forwards_request_expired()
 }
 
 /// Formats the service pill text for `messageActionNoForwardsToggle`.
 #[must_use]
 pub fn format_no_forwards_toggle_text(actor_name: &str, outgoing: bool, new_value: bool) -> String {
     match (outgoing, new_value) {
-        (true, true) => "You disabled sharing in this chat".to_owned(),
-        (true, false) => "You enabled sharing in this chat".to_owned(),
-        (false, true) => format!("{actor_name} disabled sharing in this chat"),
-        (false, false) => format!("{actor_name} enabled sharing in this chat"),
+        (true, true) => tg_lang::tr::lng_action_no_forwards_you_disabled(),
+        (true, false) => tg_lang::tr::lng_action_no_forwards_you_enabled(),
+        (false, true) => tg_lang::tr::lng_action_no_forwards_disabled(actor_name),
+        (false, false) => tg_lang::tr::lng_action_no_forwards_enabled(actor_name),
     }
 }
 

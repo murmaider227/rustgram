@@ -291,6 +291,15 @@ impl LiveLangPackHandle {
         }
     }
 
+    /// [`Self::languages`] without asking the server: English alone while the list is not here.
+    #[must_use]
+    pub fn known_languages(&self) -> (Vec<LangPackLanguageInfo>, bool) {
+        match self.inner.snapshot.lock() {
+            Ok(snap) if snap.languages_loaded => (snap.languages.clone(), true),
+            _ => (vec![fallback_english_info()], false),
+        }
+    }
+
     /// Fetches the cloud language list via `langpack.getLanguages("tdesktop")`.
     pub fn fetch_languages(&self) -> Result<Vec<LangPackLanguageInfo>, String> {
         let inner = Arc::clone(&self.inner);

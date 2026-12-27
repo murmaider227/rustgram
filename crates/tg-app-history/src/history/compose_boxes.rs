@@ -1701,7 +1701,10 @@ impl LocationPickerBoxState {
         self.tile_requested_key = Some(self.current_tile_key());
         self.tile_rgba = None;
         self.tile_texture = None;
-        self.tile_error = Some(error.into());
+        self.tile_error = Some(tg_app_core::user_error::box_error(
+            "compose boxes",
+            &error.into(),
+        ));
     }
 
     /// Fetches a static map tile using `fetcher` when [`Self::needs_tile_fetch`] is `true`.

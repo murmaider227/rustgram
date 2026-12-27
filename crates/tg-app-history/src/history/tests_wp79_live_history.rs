@@ -7,6 +7,7 @@
 //! `HistoryWidget::newItemAdded`).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,7 @@ pub(super) struct FakeRpcClient {
     responses: Arc<Mutex<VecDeque<QueuedReply>>>,
     recorded: RecordedCalls,
     updates_tx: broadcast::Sender<tl_enums::Updates>,
+    held: Arc<AtomicBool>,
 }
 
 impl FakeRpcClient {
@@ -50,7 +52,13 @@ impl FakeRpcClient {
             responses: Arc::new(Mutex::new(VecDeque::new())),
             recorded: Arc::new(Mutex::new(Vec::new())),
             updates_tx,
+            held: Arc::default(),
         }
+    }
+
+    /// While `held`, requests are taken but not answered.
+    pub(super) fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::SeqCst);
     }
 
     pub(super) fn enqueue_ok<T: Serializable>(&self, expected_ctor: u32, resp: &T) {
@@ -94,6 +102,9 @@ impl RpcClient for FakeRpcClient {
             .lock()
             .expect("lock recorded")
             .push((ctor, bytes));
+        while self.held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         let popped = {
             let mut q = self.responses.lock().expect("lock responses");
             q.iter()

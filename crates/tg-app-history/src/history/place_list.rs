@@ -18,6 +18,48 @@ use super::file_entry::FilePlace;
 use super::sections_ui::{HistorySectionKind, paint_empty_section_pill};
 use super::*;
 
+/// What a list says while its first page is not there. A page that comes quickly brings no word
+/// with it.
+#[derive(Debug, Default)]
+pub(super) struct FirstPage {
+    /// Since when it is waited for.
+    since: Option<f64>,
+}
+
+/// So long nothing is said.
+const SAY_LOADING_AFTER: f64 = 0.4;
+
+impl FirstPage {
+    /// The page is there, or another list is shown.
+    pub(super) fn is_here(&mut self) {
+        self.since = None;
+    }
+
+    /// It says that the page could not be loaded, or did so the last time.
+    #[cfg(test)]
+    pub(super) fn failed(&self) -> bool {
+        self.since == Some(f64::NEG_INFINITY)
+    }
+
+    pub(super) fn show(&mut self, ui: &Ui, rect: Rect, failed: bool, colors: &HistoryColors) {
+        let now = ui.ctx().input(|i| i.time);
+        if failed {
+            // Asked for again, it says at once that it loads.
+            self.since = Some(f64::NEG_INFINITY);
+            paint_not_loaded(ui, rect, colors);
+            return;
+        }
+        let waited = now - *self.since.get_or_insert(now);
+        if waited >= SAY_LOADING_AFTER {
+            let text = tg_lang::tr::lng_contacts_loading();
+            paint_empty_section_pill(ui.painter(), rect, &text, colors);
+        } else {
+            let rest = std::time::Duration::from_secs_f64(SAY_LOADING_AFTER - waited);
+            ui.ctx().request_repaint_after(rest);
+        }
+    }
+}
+
 /// How a place is painted this frame.
 #[derive(Debug, Clone, Copy)]
 pub struct PlaceLook<'a> {
@@ -45,6 +87,8 @@ pub struct PlaceList {
     pub(super) field_hint: String,
     /// The chat of the messages could not be asked for.
     failed: bool,
+    /// What an empty list says while its first page is not there.
+    first_page: FirstPage,
     /// The post above the comments was there.
     had_post: bool,
 }
@@ -63,6 +107,7 @@ impl PlaceList {
             field_rect: Rect::NOTHING,
             field_hint: String::new(),
             failed: false,
+            first_page: FirstPage::default(),
             had_post: false,
         }
     }
@@ -82,6 +127,12 @@ impl PlaceList {
     #[must_use]
     pub fn is_loading(&self) -> bool {
         self.info.is_none() || self.list.peer_id().is_zero() || self.list.is_loading_peer()
+    }
+
+    /// Whether [`Self::count`] is known: the first page is there.
+    #[must_use]
+    pub fn is_counted(&self) -> bool {
+        !self.is_loading() && !self.list.first_page_missing()
     }
 
     /// Messages of the place, without the post and the line above comments.
@@ -141,9 +192,7 @@ impl PlaceList {
         let Some(info) = &self.info else {
             ui.painter()
                 .rect_filled(rect, egui::CornerRadius::ZERO, look.colors.canvas_bg);
-            if self.failed {
-                paint_not_loaded(ui, rect, look.colors);
-            }
+            self.first_page.show(ui, rect, self.failed, look.colors);
             return;
         };
         self.events = self.list.show_with_bots(
@@ -158,11 +207,14 @@ impl PlaceList {
             false,
             backend,
         );
-        if self.is_loading() {
-        } else if self.list.first_page_missing() {
-            paint_not_loaded(ui, rect, look.colors);
-        } else if self.list.messages().is_empty() {
-            paint_empty_section_pill(ui.painter(), rect, empty, look.colors);
+        if self.list.first_page_missing() {
+            let failed = !self.is_loading();
+            self.first_page.show(ui, rect, failed, look.colors);
+        } else {
+            self.first_page.is_here();
+            if self.list.messages().is_empty() {
+                paint_empty_section_pill(ui.painter(), rect, empty, look.colors);
+            }
         }
         if self.list.show_scroll_down_button()
             && paint_scroll_to_bottom_button(ui, rect, self.list.unread_count(), look.colors)
@@ -248,7 +300,7 @@ impl HistoryWidget {
             open.place_field(field_rect, tg_lang::tr::lng_message_ph());
             open.show(ui, list_rect, "No messages here yet...", look, backend);
         }
-        let field = self.show_place_field(ui, read_only.as_deref(), look, backend, now_secs);
+        let field = self.show_place_field(ui, read_only.as_ref(), look, backend, now_secs);
         let action = self
             .finish_place(ui, whole, look, backend, now_secs)
             .or(field);
@@ -422,6 +474,7 @@ impl HistoryWidget {
             return;
         }
         self.close_message_boxes();
+        self.stop_flights();
         self.inner.close_menu();
         if let Some(mut open) = self.open_place.take() {
             self.close_field(open.place, backend);
@@ -444,6 +497,13 @@ impl HistoryWidget {
             open.refresh(&*backend);
             self.open_place = Some(open);
         }
+    }
+
+    /// What flies or bursts over the list belongs to its messages: it ends with them.
+    pub(super) fn stop_flights(&mut self) {
+        self.reaction_flight = None;
+        self.fly_effects.clear();
+        self.reactions_picker.active_bursts.clear();
     }
 
     /// Closes every box that is about messages of the list on screen.
@@ -820,7 +880,7 @@ enum PlaceEvent {
 
 /// The first page was refused, or did not come.
 fn paint_not_loaded(ui: &Ui, rect: Rect, colors: &HistoryColors) {
-    let text = "These messages could not be loaded.";
+    let text = "These messages could not be loaded.\nTrying again soon.";
     paint_empty_section_pill(ui.painter(), rect, text, colors);
     // The backend waits a moment before it asks again.
     ui.ctx()

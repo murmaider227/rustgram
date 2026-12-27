@@ -1,0 +1,236 @@
+//! What is clicked in a profile and asks the server: the profile goes on, and the result is told
+//! when it is there, also when the profile was closed or shows something else by then
+//! ([`InfoWrapWidget::settle`]).
+//!
+//! The small cards in a profile (a note, a birthday, deleting a contact) work like boxes: the card
+//! stays and shows that it works, a second click does nothing, Cancel closes it, and an error keeps
+//! it open with what was typed.
+
+use tg_app_core::info::backend::InfoBackend;
+use tg_app_core::info::later::{Later, Progress};
+use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::user_error;
+
+use crate::info::wrap_widget::{InfoWrapEvent, InfoWrapWidget};
+
+/// The cards of a profile; one is open at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Card {
+    Birthday,
+    ReportPhoto,
+    Note,
+    DeleteContact,
+    DeleteOwnPhoto,
+    ContactPhoto,
+}
+
+/// What the profile does with an answer.
+type End = Box<dyn FnOnce(&mut InfoWrapWidget) -> Vec<InfoWrapEvent> + Send>;
+
+/// What the server was asked for.
+#[derive(Default)]
+pub(super) struct ProfileWork {
+    running: Vec<Later<End>>,
+    /// The card that is being saved, and the number of its question.
+    busy: Option<(Card, u64)>,
+    last_number: u64,
+    /// Members on their way out of a group.
+    removing: Vec<(PeerId, PeerId)>,
+    /// "Show as one chat" of a community as it was clicked, until the server answered.
+    collapsed: Option<(PeerId, bool)>,
+}
+
+impl std::fmt::Debug for ProfileWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileWork")
+            .field("running", &self.running.len())
+            .field("busy", &self.busy)
+            .finish()
+    }
+}
+
+fn toast(site: &str, answer: Result<String, String>) -> InfoWrapEvent {
+    InfoWrapEvent::Toast(answer.unwrap_or_else(|raw| user_error::toast_error(site, &raw)))
+}
+
+impl InfoWrapWidget {
+    fn work_mut(&mut self) -> &mut ProfileWork {
+        &mut self.work
+    }
+
+    fn start(&mut self, later: Later<End>) {
+        self.work_mut().running.push(later);
+    }
+
+    /// Asks the server; `ask` returns what to tell when it agreed.
+    pub(super) fn ask(
+        &mut self,
+        backend: &mut dyn InfoBackend,
+        chat: PeerId,
+        site: &'static str,
+        ask: impl FnOnce(&mut dyn InfoBackend) -> Result<String, String> + Send + 'static,
+    ) {
+        let later = Later::ask(backend, Some(chat), move |backend| -> End {
+            let answer = ask(backend);
+            Box::new(move |_| vec![toast(site, answer)])
+        });
+        self.start(later);
+    }
+
+    /// Saves `card`. Nothing happens while it is being saved already.
+    pub(super) fn ask_card(
+        &mut self,
+        card: Card,
+        backend: &mut dyn InfoBackend,
+        chat: PeerId,
+        ask: impl FnOnce(&mut dyn InfoBackend) -> Result<String, String> + Send + 'static,
+    ) {
+        let work = self.work_mut();
+        if work.busy.is_some() {
+            return;
+        }
+        work.last_number += 1;
+        let number = work.last_number;
+        work.busy = Some((card, number));
+        let later = Later::ask(backend, Some(chat), move |backend| -> End {
+            let answer = ask(backend);
+            Box::new(move |profile| profile.card_saved(card, number, answer))
+        });
+        self.start(later);
+    }
+
+    fn card_saved(
+        &mut self,
+        card: Card,
+        number: u64,
+        answer: Result<String, String>,
+    ) -> Vec<InfoWrapEvent> {
+        // Closed with Cancel, or another card is open: what was saved is told all the same.
+        let is_open = self.work_mut().busy == Some((card, number));
+        if is_open {
+            self.work_mut().busy = None;
+        }
+        match answer {
+            Err(raw) if is_open => {
+                self.set_card_error(card, user_error::box_error("profile", &raw));
+                Vec::new()
+            }
+            answer => {
+                if is_open {
+                    self.clear_inline_drafts();
+                }
+                vec![toast("profile", answer)]
+            }
+        }
+    }
+
+    /// Blocks or unblocks `peer`. A second click before the answer is about the same, not about the
+    /// opposite.
+    pub(super) fn ask_block(
+        &mut self,
+        backend: &mut dyn InfoBackend,
+        peer: PeerId,
+        title: &str,
+        block: bool,
+    ) {
+        let title = title.to_owned();
+        self.ask(backend, peer, "contacts.block", move |backend| {
+            let is_blocked = backend.peer_profile(peer).is_some_and(|p| p.is_blocked);
+            if is_blocked != block {
+                backend.toggle_block_user(peer)?;
+            }
+            Ok(if block {
+                tg_lang::tr::lng_new_contact_block_done(&title)
+            } else {
+                format!("{} unblocked", tg_lang::bidi::isolate(&title))
+            })
+        });
+    }
+
+    /// Removes a member; they stay in the list until the answer, and a second click does nothing.
+    pub(super) fn ask_remove_member(
+        &mut self,
+        backend: &mut dyn InfoBackend,
+        group: PeerId,
+        user: PeerId,
+    ) {
+        if self.work.removing.contains(&(group, user)) {
+            return;
+        }
+        self.work_mut().removing.push((group, user));
+        let later = Later::ask(backend, Some(group), move |backend| -> End {
+            let answer = backend.remove_member(group, user);
+            Box::new(move |profile| {
+                profile
+                    .work_mut()
+                    .removing
+                    .retain(|&who| who != (group, user));
+                let done = || crate::info::strings::TOAST_MEMBER_REMOVED.to_owned();
+                vec![toast("members", answer.map(|()| done()))]
+            })
+        });
+        self.start(later);
+    }
+
+    /// Whether `card` is being saved.
+    pub(super) fn is_card_busy(&self) -> bool {
+        self.work.busy.is_some()
+    }
+
+    /// The card was closed.
+    pub(super) fn card_closed(&mut self) {
+        self.work_mut().busy = None;
+    }
+
+    /// Switches "Show as one chat" of a community.
+    pub(super) fn ask_collapsed(
+        &mut self,
+        backend: &mut dyn InfoBackend,
+        community: PeerId,
+        collapsed: bool,
+    ) {
+        self.work_mut().collapsed = Some((community, collapsed));
+        let later = Later::ask(backend, Some(community), move |backend| -> End {
+            let answer = backend
+                .toggle_community_collapsed_in_dialogs(community, collapsed)
+                .map(|()| {
+                    if collapsed {
+                        "Community chats grouped into one row".to_owned()
+                    } else {
+                        "Community chats shown individually".to_owned()
+                    }
+                });
+            Box::new(move |profile| {
+                let work = profile.work_mut();
+                if work.collapsed == Some((community, collapsed)) {
+                    work.collapsed = None;
+                }
+                vec![toast("community", answer)]
+            })
+        });
+        self.start(later);
+    }
+
+    /// "Show as one chat" as it was clicked last.
+    pub(super) fn clicked_collapsed(&self, community: PeerId) -> Option<bool> {
+        let (id, collapsed) = self.work.collapsed?;
+        (id == community).then_some(collapsed)
+    }
+
+    /// What the server answered since the last call. The window calls it in every frame, also while
+    /// no profile is open.
+    pub fn settle(&mut self, backend: &dyn InfoBackend) -> Vec<InfoWrapEvent> {
+        let mut events = Vec::new();
+        for later in std::mem::take(&mut self.work_mut().running) {
+            match later.poll(backend) {
+                Progress::Waiting => self.work_mut().running.push(later),
+                Progress::Done(end) => events.extend(end(self)),
+                Progress::Lost => {
+                    self.card_closed();
+                    events.push(InfoWrapEvent::Toast(user_error::no_answer_text()));
+                }
+            }
+        }
+        events
+    }
+}

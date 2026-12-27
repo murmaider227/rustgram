@@ -489,7 +489,7 @@ impl ReportSponsoredBoxState {
                     Some("Telegram Premium is required to hide all ads.".to_owned());
             }
             SponsoredReportOutcome::Error(err) => {
-                self.status_message = Some(err);
+                self.status_message = Some(tg_app_core::user_error::box_error("sponsored", &err));
             }
         }
     }

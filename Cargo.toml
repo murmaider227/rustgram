@@ -161,3 +161,4 @@ codegen-units = 4
 
 [patch.crates-io]
 zbus = { path = "vendor/zbus" }
+epaint = { path = "vendor/epaint" }

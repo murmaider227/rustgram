@@ -12,6 +12,7 @@ use tg_ui::widgets::input_field::InputField;
 use tg_ui::widgets::labels::FlatLabel;
 
 use crate::info::backend::{InfoBackend, OwnershipTransferCheck, OwnershipTransferError};
+use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
 
 /// Multi-step state machine matching `ChannelOwnershipTransfer` (`channel_ownership_transfer.cpp`).
@@ -55,6 +56,8 @@ pub struct OwnershipTransferBoxState {
     pub password: String,
     /// Inline error text (wrong password, server limit error, etc.).
     pub error: Option<String>,
+    /// The answer to the check, on its way.
+    checking: Loading<Self>,
 }
 
 impl OwnershipTransferBoxState {
@@ -78,6 +81,7 @@ impl OwnershipTransferBoxState {
             password_hint: String::new(),
             password: String::new(),
             error: None,
+            checking: Loading::new(),
         }
     }
 
@@ -96,7 +100,10 @@ impl OwnershipTransferBoxState {
                 self.error = None;
             }
             Err(err) => {
-                self.error = Some(err);
+                self.error = Some(tg_app_core::user_error::box_error(
+                    "ownership transfer",
+                    &err,
+                ));
             }
         }
     }
@@ -163,8 +170,21 @@ impl OwnershipTransferBoxState {
 
     /// Renders the active ownership-transfer step body.
     pub fn show_body(&mut self, ui: &mut Ui, backend: &dyn InfoBackend, colors: &dyn Colors) {
-        if !self.precheck_done {
-            self.run_precheck(backend);
+        if !self.precheck_done && !self.checking.is_waiting() {
+            let mut copy = self.clone();
+            self.checking.start(backend, move |backend| {
+                copy.run_precheck(backend);
+                copy
+            });
+        }
+        // Not when the person is at the password already: the transfer itself is checked again.
+        if let Some(checked) = self.checking.take(backend) {
+            self.precheck_done = true;
+            self.password_hint = checked.password_hint;
+            if self.step == OwnershipTransferStep::Confirm {
+                self.step = checked.step;
+                self.error = checked.error;
+            }
         }
 
         let entity_noun = if self.is_channel { "channel" } else { "group" };

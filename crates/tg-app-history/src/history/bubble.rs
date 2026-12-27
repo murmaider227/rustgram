@@ -331,13 +331,6 @@ pub fn service_font() -> FontId {
 pub fn service_text(msg: &HistoryMessage, svc: &crate::history::backend::ServiceAction) -> String {
     use crate::history::backend::ServiceAction;
     match svc {
-        ServiceAction::NoForwardsToggle { new_value, .. } => {
-            crate::history::no_forwards_request::format_no_forwards_toggle_text(
-                &msg.sender_name,
-                msg.outgoing,
-                *new_value,
-            )
-        }
         ServiceAction::ChatCreated { title } => {
             let broadcast = matches!(
                 msg.peer_id.kind(),
@@ -1289,6 +1282,7 @@ fn paint_message_element_internal(
                     SyntaxHighlightPalette::day()
                 });
                 opts.spoiler_reveal = spoiler_reveal;
+                opts.rtl_from_right_edge = true;
                 opts.expanded_blockquotes = text_state.map(|s| s.expanded_quotes.clone());
                 let mut clicked_link: Option<(String, bool)> = None;
                 let mut toggled_quote = None;
