@@ -632,8 +632,13 @@ fn release_workflow_builds_prerelease_draft_with_pubkey_guard_and_all_artifacts(
 
     assert!(yml.contains("\"v*\""));
     assert!(yml.contains("vars.RUSTGRAM_UPDATE_PUBKEY"));
-    assert!(yml.contains("draft: true"));
-    assert!(yml.contains("prerelease: ${{ steps.meta.outputs.prerelease }}"));
+    assert!(yml.contains("run: bash tools/draft_release.sh"));
+    assert!(yml.contains("PRERELEASE: ${{ steps.meta.outputs.prerelease }}"));
+    let script = fs::read_to_string(root.join("tools").join("draft_release.sh"))
+        .expect("read tools/draft_release.sh");
+    assert!(script.contains("flags=(--draft --verify-tag "));
+    assert!(script.contains("if [ \"$PRERELEASE\" = true ]; then flags+=(--prerelease); fi"));
+    assert!(!script.contains("--draft=false"));
     assert!(
         yml.contains("$channel = if ($isPrerelease -eq \"true\") { \"beta\" } else { \"stable\" }")
     );
@@ -646,6 +651,19 @@ fn release_workflow_builds_prerelease_draft_with_pubkey_guard_and_all_artifacts(
         assert!(
             yml.contains(artifact),
             "release.yml missing artifact reference '{artifact}'"
+        );
+    }
+    for artifact in [
+        "Rustgram-Setup-$VERSION-win-x64.exe",
+        "rustgram-$VERSION-win-x64-portable.zip",
+        "rustgram-$VERSION-win-x64.tupdate",
+        "rustgram-$VERSION-linux-x64.tar.gz",
+        "rustgram-$VERSION-linux-amd64.deb",
+        "SHA256SUMS.txt",
+    ] {
+        assert!(
+            script.contains(&format!("dist/{artifact}")),
+            "draft_release.sh leaves out '{artifact}'"
         );
     }
 }
