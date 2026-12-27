@@ -54,7 +54,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Build release binaries
         env:
@@ -116,7 +116,7 @@ jobs:
         run: cargo clippy --workspace $EXCLUDE_CRATES --all-targets -- -D warnings
 
       - name: Run tests (all crates but the Windows desktop app)
-        run: cargo test --workspace $EXCLUDE_CRATES
+        run: cargo test --workspace --no-fail-fast $EXCLUDE_CRATES
 
   # RustSec advisories, GPL-3.0 compatible licenses, registry sources (deny.toml).
   deny:

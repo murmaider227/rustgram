@@ -1084,7 +1084,9 @@ fn the_list_of_downloads_shows_what_runs_and_what_is_done() {
     });
     let done = list(&mut harness);
     assert_eq!(done.len(), 1, "the failed row stayed");
-    assert_eq!(done[0].local_path, Some(path.display().to_string()));
+    // Windows may give the folder's long name for a short one (`RUNNER~1`).
+    let saved = tg_platform::file_safety::plain_path(path.canonicalize().expect("saved"));
+    assert_eq!(done[0].local_path, Some(saved.display().to_string()));
     assert_eq!(done[0].peer_title, "Alice Tester");
 
     // "Delete" asks, and only then the file goes.

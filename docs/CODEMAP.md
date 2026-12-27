@@ -3087,7 +3087,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-platform/src/cable_scanner.rs` (950): Windows caBLEv2 BLE proximity scanner and FIDO2/Google service-data EID parser. tdesktop: `webauthn/cable_scanner.h`, `webauthn/cable_scanner_win.cpp`
 - `crates/tg-platform/src/cable_tunnel.rs` (2.5k): caBLEv2 / CTAP 2.2 hybrid transport WebSocket tunnel client, Noise `KNpsk0`/`NKpsk0` handshake driver … tdesktop: `webauthn/cable_ceremony.cpp`, `webauthn/cable_core.cpp`, +1
 - `crates/tg-platform/src/error.rs` (110): Error types for `tg-platform`.
-- `crates/tg-platform/src/file_safety.rs` (370): Safe remote filename sanitization, directory containment, and non-overwriting file creation. tdesktop: `lib_base/base/base_file_utilities.cpp`, `lib_base/base/platform/win/base_file_utilities_win.cpp`, +1
+- `crates/tg-platform/src/file_safety.rs` (420): Safe remote filename sanitization, directory containment, and non-overwriting file creation. tdesktop: `lib_base/base/base_file_utilities.cpp`, `lib_base/base/platform/win/base_file_utilities_win.cpp`, +1
 - `crates/tg-platform/src/frameless.rs` (360): Win32 custom frameless title bar, Aero snap styles, and DWM window attributes. tdesktop: `platform/win/main_window_win.cpp`
 - `crates/tg-platform/src/fuzz_untrusted.rs` (160): Panic fuzz over URLs, file names, passkey (WebAuthn/CTAP/caBLE) data and instance IPC (TGB-3065).
 - `crates/tg-platform/src/geolocation.rs` (450): Native Windows geolocation via WinRT `Windows.Devices.Geolocation.Geolocator`, behind a testable … tdesktop: `core/current_geo_location.h`, `platform/platform_current_geo_location.h`, +1

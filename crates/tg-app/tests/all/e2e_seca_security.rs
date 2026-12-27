@@ -171,7 +171,8 @@ fn seca_a2_remote_filenames_sanitized_contained_and_unique() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let chosen = tmp.path().join("chosen_downloads");
     std::fs::create_dir_all(&chosen).expect("mkdir");
-    let canon_chosen = std::fs::canonicalize(&chosen).expect("canon");
+    let canon_chosen =
+        tg_platform::file_safety::plain_path(std::fs::canonicalize(&chosen).expect("canon"));
 
     // Pre-seed `x.bat` to verify non-overwrite unique naming (`x (1).bat`).
     std::fs::write(chosen.join("x.bat"), b"KEEP_ME").expect("seed existing");

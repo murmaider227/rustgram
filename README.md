@@ -8,7 +8,7 @@
 
 Its own MTProto protocol, encryption, sync and interface. No TDLib, no Qt, no C++.
 
-[**Download**](https://github.com/murmaider227/rustgram/releases) · [Supported systems](#supported-systems) · [What works](#what-works) · [Privacy](docs/PRIVACY.md)
+[**Download**](https://github.com/murmaider227/rustgram/releases) · [Supported systems](#supported-systems) · [What works](#what-works) · [Code signing policy](#code-signing-policy) · [Privacy](docs/PRIVACY.md)
 
 [![Latest release](https://img.shields.io/github/v/release/murmaider227/rustgram?include_prereleases&label=release)](https://github.com/murmaider227/rustgram/releases)
 [![CI](https://github.com/murmaider227/rustgram/actions/workflows/ci.yml/badge.svg)](https://github.com/murmaider227/rustgram/actions/workflows/ci.yml)

@@ -163,6 +163,31 @@ fn ensure_single_normal_component(name: &str) -> Result<()> {
     }
 }
 
+/// Longest path (`MAX_PATH` without the closing zero) that programs open without the `\\?\` prefix.
+const MAX_PLAIN_PATH: usize = 259;
+
+/// The path as people and other programs write it. `std::fs::canonicalize` answers `\\?\C:\...`
+/// on Windows: Explorer and many programs do not open that form, and it is shown in the list of
+/// downloads. A path too long for the plain form stays as it is; elsewhere nothing changes.
+#[must_use]
+pub fn plain_path(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    let Some(rest) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) else {
+        return path;
+    };
+    let plain = match rest.strip_prefix(r"UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        None => return path,
+    };
+    if plain.encode_utf16().count() > MAX_PLAIN_PATH {
+        return path;
+    }
+    PathBuf::from(plain)
+}
+
 fn canonicalize_base_dir(base_dir: &Path) -> Result<PathBuf> {
     if path_has_parent_traversal(base_dir) {
         return Err(PlatformError::InvalidArgument(format!(
@@ -171,7 +196,7 @@ fn canonicalize_base_dir(base_dir: &Path) -> Result<PathBuf> {
         )));
     }
     std::fs::create_dir_all(base_dir)?;
-    let canon = std::fs::canonicalize(base_dir)?;
+    let canon = plain_path(std::fs::canonicalize(base_dir)?);
     if !canon.is_dir() {
         return Err(PlatformError::InvalidArgument(format!(
             "save target is not a directory: '{}'",
@@ -346,7 +371,7 @@ mod tests {
             std::env::temp_dir().join(format!("rustgram_file_safety_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let canon_base = std::fs::canonicalize(&base).unwrap();
+        let canon_base = plain_path(std::fs::canonicalize(&base).unwrap());
 
         let p1 = write_unique_file_in_dir(&base, r"..\..\Startup\x.bat", b"first").unwrap();
         assert_eq!(p1.parent(), Some(canon_base.as_path()));
@@ -363,5 +388,31 @@ mod tests {
         assert!(write_unique_file_at_destination(&base.join(r"..\escape.txt"), b"x").is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn saved_files_have_paths_other_programs_open() {
+        let dir = tempfile_dir("plain");
+        let saved = write_unique_file_in_dir(&dir, "plan.pdf", b"x").unwrap();
+        assert!(!saved.to_string_lossy().starts_with(r"\\?\"), "{saved:?}");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_paths_that_stay_valid_lose_the_long_prefix() {
+        let plain = |text: &str| plain_path(PathBuf::from(text)).display().to_string();
+        assert_eq!(plain(r"\\?\C:\a\b.txt"), r"C:\a\b.txt");
+        assert_eq!(plain(r"\\?\UNC\nas\home\b.txt"), r"\\nas\home\b.txt");
+        assert_eq!(plain(r"C:\a"), r"C:\a");
+        let volume = r"\\?\Volume{1b3b1146}\b.txt";
+        assert_eq!(plain(volume), volume);
+        let long = format!(r"\\?\C:\{}", "d".repeat(300));
+        assert_eq!(plain(&long), long);
+    }
+
+    fn tempfile_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("rustgram_{name}_{}", std::process::id()))
     }
 }
