@@ -15,12 +15,11 @@ use std::sync::{Mutex, OnceLock, Weak};
 use tg_app_core::notifications::settings::NotifySound;
 use tg_app_core::stand_in::types::PeerId;
 use tg_crypto::random_u64;
-use tg_data::{BlockStatus, MsgId as DataMsgId, PeerBarSettings, PeerNotifySettings};
+use tg_data::{PeerBarSettings, PeerNotifySettings};
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
-use tracing::warn;
 
 use crate::bridge::LiveBridgeState;
-use crate::convert::{history_messages_ordered, now_unix_i32, to_data_peer};
+use crate::convert::{now_unix_i32, to_data_peer};
 use crate::session::LiveSession;
 
 #[derive(Default)]
@@ -113,7 +112,7 @@ pub(crate) fn ui_sound_to_tl_and_token(
     }
 }
 
-fn build_input_notify_settings(
+pub(crate) fn build_input_notify_settings(
     existing: &PeerNotifySettings,
     mute_until_override: Option<i32>,
     sound_override: Option<&NotifySound>,
@@ -162,38 +161,13 @@ pub(crate) fn mute_dialog_for(
     peer_id: PeerId,
     seconds: i32,
 ) -> Result<bool, String> {
-    let Some(input_peer) = live.input_peer(peer_id) else {
+    if live.input_peer(peer_id).is_none() {
         return Err("Peer not found in session for account.updateNotifySettings.".to_owned());
-    };
-    let data_peer = to_data_peer(peer_id);
+    }
     let now = now_unix_i32();
     let mute_until = compute_mute_until(now, seconds);
-    let existing = live.read_session(|s| {
-        s.peer(data_peer)
-            .map(|p| p.common().notify.clone())
-            .unwrap_or_default()
-    });
-    let settings = build_input_notify_settings(&existing, Some(mute_until), None);
-    let req = tl_fns::account::UpdateNotifySettings {
-        peer: tl_enums::InputNotifyPeer::InputNotifyPeer(tl_types::InputNotifyPeer {
-            peer: input_peer,
-        }),
-        settings,
-    };
-    let _ = live.invoke_rpc(req)?;
-
-    let is_muted = mute_until > now;
-    live.write_session(|s| {
-        if let Some(peer) = s.peer_mut(data_peer) {
-            peer.common_mut().notify.mute_until = Some(mute_until);
-        }
-        s.set_history_muted(data_peer, is_muted);
-    });
-    if let Ok(mut c) = live.cache.lock() {
-        c.notify_settings_version = c.notify_settings_version.wrapping_add(1);
-    }
-    live.bridge.state().notify_ui();
-    Ok(is_muted)
+    live.mute_until(peer_id, mute_until);
+    Ok(mute_until > now)
 }
 
 /// Returns the active mute expiration timestamp for `peer_id` (`None` when unmuted).
@@ -235,31 +209,17 @@ pub(crate) fn set_dialog_notify_sound(
     peer_id: PeerId,
     sound: NotifySound,
 ) -> Result<(), String> {
-    let Some(input_peer) = live.input_peer(peer_id) else {
+    if live.input_peer(peer_id).is_none() {
         return Err("Peer not found in session for account.updateNotifySettings.".to_owned());
-    };
-    let data_peer = to_data_peer(peer_id);
-    let existing = live.read_session(|s| {
-        s.peer(data_peer)
-            .map(|p| p.common().notify.clone())
-            .unwrap_or_default()
-    });
-    let (_, token) = ui_sound_to_tl_and_token(&sound);
-    let settings = build_input_notify_settings(&existing, None, Some(&sound));
-    let req = tl_fns::account::UpdateNotifySettings {
-        peer: tl_enums::InputNotifyPeer::InputNotifyPeer(tl_types::InputNotifyPeer {
-            peer: input_peer,
-        }),
-        settings,
-    };
-    let _ = live.invoke_rpc(req)?;
+    }
+    let prev = dialog_notify_sound(live, peer_id);
+    live.set_chat_sound(peer_id, sound.clone());
 
     if !sound.none {
         with_notify_extras(live, |st| {
             st.previous_sounds.insert(peer_id, sound);
         });
     } else {
-        let prev = data_sound_to_ui(existing.sound.as_deref());
         if !prev.none {
             with_notify_extras(live, |st| {
                 st.previous_sounds.entry(peer_id).or_insert(prev);
@@ -267,15 +227,6 @@ pub(crate) fn set_dialog_notify_sound(
         }
     }
 
-    live.write_session(|s| {
-        if let Some(peer) = s.peer_mut(data_peer) {
-            peer.common_mut().notify.sound = Some(token);
-        }
-    });
-    if let Ok(mut c) = live.cache.lock() {
-        c.notify_settings_version = c.notify_settings_version.wrapping_add(1);
-    }
-    live.bridge.state().notify_ui();
     Ok(())
 }
 
@@ -321,80 +272,6 @@ pub(crate) fn dialog_suggests_report_spam(live: &LiveSession, peer_id: PeerId) -
     })
 }
 
-/// Deletes/leaves a conversation (`ApiWrap::deleteConversation`, `window_peer_menu.cpp:2864`):
-/// - Supergroup/channel: `channels.leaveChannel` (updates applied via `SessionRuntime`).
-/// - Basic group: `messages.deleteChatUser(self)` if still in group, followed by paginated
-///   `messages.deleteHistory(just_clear: false, revoke)`.
-/// - DM user/bot: paginated `messages.deleteHistory(just_clear: false, revoke)` with
-///   `AffectedHistory` PTS fed into `SessionRuntime`.
-pub(crate) fn delete_chat(live: &LiveSession, peer_id: PeerId, revoke: bool) -> Result<(), String> {
-    let data_peer = to_data_peer(peer_id);
-    let (max_id, basic_chat_leave) = live.read_session(|s| {
-        let max_id = s
-            .history(data_peer)
-            .and_then(|h| h.top_message_id.or_else(|| h.loaded_ranges.max_id()))
-            .map(|m| m.0 as i32)
-            .unwrap_or(0);
-        let chat_leave = data_peer.to_chat().and_then(|cid| {
-            s.chat(cid)
-                .is_some_and(|c| !c.have_left())
-                .then_some(cid.to_tl())
-        });
-        (max_id, chat_leave)
-    });
-
-    if let Some(ch) = live.input_channel(peer_id) {
-        let updates = live.invoke_rpc(tl_fns::channels::LeaveChannel { channel: ch })?;
-        let _ = live.apply_updates_to_session(&updates);
-    } else if let Some(input_peer) = live.input_peer(peer_id) {
-        if let Some(chat_id) = basic_chat_leave {
-            let updates = live.invoke_rpc(tl_fns::messages::DeleteChatUser {
-                revoke_history: revoke,
-                chat_id,
-                user_id: tl_enums::InputUser::Self_,
-            })?;
-            let _ = live.apply_updates_to_session(&updates);
-        }
-        for _ in 0..tg_api::DELETE_HISTORY_RETRY_LIMIT {
-            let tl_enums::messages::AffectedHistory::AffectedHistory(aff) =
-                live.invoke_rpc(tl_fns::messages::DeleteHistory {
-                    just_clear: false,
-                    revoke,
-                    peer: input_peer.clone(),
-                    max_id,
-                    min_date: None,
-                    max_date: None,
-                })?;
-            let _ = live.apply_affected_history(Some(peer_id), aff.pts, aff.pts_count);
-            if aff.offset <= 0 {
-                break;
-            }
-        }
-    } else {
-        return Err("Peer not found in session for delete_chat.".to_owned());
-    }
-
-    let ids: Vec<DataMsgId> = live.read_session(|s| {
-        history_messages_ordered(s, data_peer)
-            .into_iter()
-            .map(|m| m.id)
-            .collect()
-    });
-    live.write_session(|s| {
-        if !ids.is_empty() {
-            s.delete_messages(data_peer, &ids);
-        }
-        s.set_history_unread_count(data_peer, 0);
-        s.set_history_unread_mark(data_peer, false);
-        if let Some(h) = s.history_mut(data_peer) {
-            h.in_chat_list = false;
-        }
-        s.sync_dialog_lists(data_peer);
-    });
-    live.bridge.state().notify_ui();
-    Ok(())
-}
-
 /// Blocks `peer_id` (`contacts.block`) and optionally reports spam (`messages.reportSpam`)
 /// and/or deletes the chat (`delete_chat`) — matching `Window::PeerMenuBlockUserBox`
 /// (`window/window_peer_menu.cpp:2855-2868`).
@@ -404,42 +281,13 @@ pub(crate) fn report_spam_and_block(
     report_spam: bool,
     should_delete_chat: bool,
 ) -> Result<(), String> {
-    let Some(input_peer) = live.input_peer(peer_id) else {
-        return Err("Peer not found in session for contacts.block.".to_owned());
-    };
-    let data_peer = to_data_peer(peer_id);
-
-    // 1. Block peer (`contacts.block`).
-    let _ = live.invoke_rpc(tl_fns::contacts::Block {
-        my_stories_from: false,
-        id: input_peer.clone(),
-    })?;
-    live.write_session(|s| {
-        if let Some(peer) = s.peer_mut(data_peer) {
-            peer.common_mut().block_status = BlockStatus::Blocked;
-        }
-    });
-    if let Ok(mut c) = live.cache.lock() {
-        c.invalidate_blocked_users();
-    }
-
-    // 2. Optionally report spam (`messages.reportSpam`).
+    live.set_blocked(peer_id, true, None)?;
     if report_spam {
-        let _ = live.invoke_rpc(tl_fns::messages::ReportSpam { peer: input_peer })?;
-        live.write_session(|s| {
-            if let Some(peer) = s.peer_mut(data_peer) {
-                peer.common_mut().bar_settings = PeerBarSettings::empty();
-            }
-        });
+        live.report_chat_as_spam(peer_id)?;
     }
-
-    // 3. Optionally delete conversation (`ApiWrap::deleteConversation(peer, false)`).
     if should_delete_chat {
-        delete_chat(live, peer_id, false)?;
-    } else {
-        live.bridge.state().notify_ui();
+        live.delete_whole_chat(peer_id, false)?;
     }
-
     Ok(())
 }
 
@@ -450,59 +298,33 @@ pub(crate) fn unblock_and_restart_bot(live: &LiveSession, peer_id: PeerId) -> Re
         return Err("Peer not found in session for contacts.unblock.".to_owned());
     };
     let data_peer = to_data_peer(peer_id);
-
-    let _ = live.invoke_rpc(tl_fns::contacts::Unblock {
-        my_stories_from: false,
-        id: input_peer.clone(),
-    })?;
-    let is_restartable_bot = live.write_session(|s| {
-        if let Some(peer) = s.peer_mut(data_peer) {
-            peer.common_mut().block_status = BlockStatus::NotBlocked;
-        }
-        s.peer(data_peer)
-            .and_then(|p| p.as_user())
-            .is_some_and(|u| u.is_bot() && !u.is_support())
+    let is_restartable_bot = live.read_session(|s| {
+        let user = s.peer(data_peer).and_then(|p| p.as_user());
+        user.is_some_and(|u| u.is_bot() && !u.is_support())
     });
-    if let Ok(mut c) = live.cache.lock() {
-        c.invalidate_blocked_users();
-    }
-
-    if is_restartable_bot {
-        let req = tl_fns::messages::SendMessage {
-            no_webpage: false,
-            silent: false,
-            background: false,
-            clear_draft: false,
-            noforwards: false,
-            update_stickersets_order: false,
-            invert_media: false,
-            allow_paid_floodskip: false,
-            peer: input_peer,
-            reply_to: None,
-            message: "/start".to_owned(),
-            random_id: random_u64() as i64,
-            reply_markup: None,
-            entities: None,
-            schedule_date: None,
-            schedule_repeat_period: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-            rich_message: None,
-        };
-        match live.invoke_rpc(req) {
-            Ok(updates) => {
-                let _ = live.apply_updates_to_session(&updates);
-            }
-            Err(err) => {
-                warn!(peer = peer_id.0, error = %err, "failed to send /start after unblocking bot");
-                return Err(err);
-            }
-        }
-    }
-
-    live.bridge.state().notify_ui();
-    Ok(())
+    let start = is_restartable_bot.then(|| tl_fns::messages::SendMessage {
+        no_webpage: false,
+        silent: false,
+        background: false,
+        clear_draft: false,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        allow_paid_floodskip: false,
+        peer: input_peer,
+        reply_to: None,
+        message: "/start".to_owned(),
+        random_id: random_u64() as i64,
+        reply_markup: None,
+        entities: None,
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_stars: None,
+        suggested_post: None,
+        rich_message: None,
+    });
+    live.set_blocked(peer_id, false, start)
 }

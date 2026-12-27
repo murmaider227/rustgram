@@ -22,6 +22,7 @@ use tg_ui::widgets::labels::{FlatLabel, divider_bar};
 
 use crate::boxes::moderate_messages::{ModerateMessagesBoxState, ModerateParticipant};
 use crate::info::backend::InfoBackend;
+use tg_app_core::bots::backend::{BotAnswer, BotAsk, BotRequest};
 use tg_app_core::session_api::{BankCardInfo, BankCardOpenUrl};
 use tg_app_core::stand_in::types::PeerId;
 
@@ -420,8 +421,19 @@ pub enum UrlAuthResolutionEffect {
     OpenExternalUrl(String),
     /// Show a transient toast message.
     Toast(String),
+    /// The server was asked; [`url_auth_answered`] goes on with the answer.
+    Waiting(UrlAuthWait),
     /// No visible UI action needed.
     None,
+}
+
+/// A login the person agreed to and the server has not confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlAuthWait {
+    /// The number of the request ([`tg_app_core::bots::backend::BotAsk::Waiting`]).
+    pub number: u64,
+    source: tg_bots::callback::UrlAuthSource,
+    display_name: String,
 }
 
 /// Executes `messages.acceptUrlAuth` or `messages.declineUrlAuth` for a resolved
@@ -445,30 +457,51 @@ pub fn execute_url_auth_decision(
                 UrlAuthResolutionEffect::Toast("Authorization cancelled".to_owned())
             }
         }
-        AcceptUrlAuthDecision::Accept(params) => match backend.accept_url_auth(&params) {
-            Ok(result) => match handle_url_auth_accept_result(&data.source, result) {
-                UrlAuthAcceptOutcome::OpenUrl { url, .. } => {
-                    UrlAuthResolutionEffect::OpenExternalUrl(url)
+        AcceptUrlAuthDecision::Accept(params) => {
+            let mut wait = UrlAuthWait {
+                number: 0,
+                source: data.source,
+                display_name: data.display_name,
+            };
+            match backend.ask_bot(BotRequest::AcceptUrlAuth(params)) {
+                BotAsk::Answered(answer) => url_auth_answered(&wait, *answer),
+                BotAsk::Waiting(number) => {
+                    wait.number = number;
+                    UrlAuthResolutionEffect::Waiting(wait)
                 }
-                UrlAuthAcceptOutcome::ShowSuccessToast => UrlAuthResolutionEffect::Toast(format!(
-                    "Authorized login to {}",
-                    data.display_name
-                )),
-                UrlAuthAcceptOutcome::DoneWithoutNavigation => UrlAuthResolutionEffect::None,
-            },
-            Err(err) => {
-                let shown = match &data.source {
-                    tg_bots::callback::UrlAuthSource::Url { .. } => {
-                        tg_app_core::user_error::accept_url_auth_link(&err, &data.display_name)
-                    }
-                    _ => tg_app_core::user_error::accept_url_auth_button(&err),
-                };
-                shown.into_text().map_or(
-                    UrlAuthResolutionEffect::None,
-                    UrlAuthResolutionEffect::Toast,
-                )
             }
+        }
+    }
+}
+
+/// What the answer to an accepted login does.
+#[must_use]
+pub fn url_auth_answered(wait: &UrlAuthWait, answer: BotAnswer) -> UrlAuthResolutionEffect {
+    let BotAnswer::UrlAuth(answer) = answer else {
+        return UrlAuthResolutionEffect::None;
+    };
+    match answer {
+        Ok(result) => match handle_url_auth_accept_result(&wait.source, result) {
+            UrlAuthAcceptOutcome::OpenUrl { url, .. } => {
+                UrlAuthResolutionEffect::OpenExternalUrl(url)
+            }
+            UrlAuthAcceptOutcome::ShowSuccessToast => {
+                UrlAuthResolutionEffect::Toast(format!("Authorized login to {}", wait.display_name))
+            }
+            UrlAuthAcceptOutcome::DoneWithoutNavigation => UrlAuthResolutionEffect::None,
         },
+        Err(err) => {
+            let shown = match &wait.source {
+                tg_bots::callback::UrlAuthSource::Url { .. } => {
+                    tg_app_core::user_error::accept_url_auth_link(&err, &wait.display_name)
+                }
+                _ => tg_app_core::user_error::login_refused(&err),
+            };
+            shown.into_text().map_or(
+                UrlAuthResolutionEffect::None,
+                UrlAuthResolutionEffect::Toast,
+            )
+        }
     }
 }
 

@@ -52,12 +52,14 @@ use crate::convert::{
     format_short_time, history_messages_ordered, known_peer_ids, now_unix_i32, peer_display_title,
     peer_status_text,
 };
+use crate::link_answers::LinkAnswer;
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
 use tg_app_core::bots::backend::{
-    BotChatMessage, BotChatSnapshot, BotMessageAttachment, BotPeerCandidate, BotsBackend,
-    SubmittedPoll,
+    BotAnswer, BotAsk, BotChatMessage, BotChatSnapshot, BotMessageAttachment, BotPeerCandidate,
+    BotRequest, BotsBackend, SubmittedPoll,
 };
+use tg_app_core::session_api::LinkQuestion;
 
 const BOTS_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -201,6 +203,20 @@ impl LiveSession {
         }
     }
 
+    /// The chat message `msg_id` of the view of `peer_id` is in, and its id there
+    /// ([`LiveSession::home`]).
+    fn bots_message(
+        &self,
+        peer_id: BotPeerId,
+        msg_id: BotMsgId,
+    ) -> Result<(tl_enums::InputPeer, i32), String> {
+        let (peer, msg) = self.home(
+            tg_app_core::stand_in::types::PeerId(peer_id.0),
+            tg_app_core::stand_in::types::MsgId(msg_id.0),
+        );
+        Ok((self.bots_input_peer(BotPeerId(peer.0))?, msg.0))
+    }
+
     fn bots_input_user(&self, user_id: BotUserId) -> Result<tl_enums::InputUser, String> {
         let user = self.bots_read_session(|s| input_user_for(s, DataUserId(user_id.0)));
         if matches!(user, tl_enums::InputUser::Empty) {
@@ -276,12 +292,12 @@ impl LiveSession {
         request: &CallbackQueryRequest,
         password: &str,
     ) -> Result<CallbackAnswerInput, String> {
-        let peer = self.bots_input_peer(request.peer_id)?;
+        let (peer, msg_id) = self.bots_message(request.peer_id, request.msg_id)?;
         let srp = self.compute_srp_password_check(password)?;
         let resp = self.bots_invoke_rpc(tl_fns::messages::GetBotCallbackAnswer {
             game: request.is_game,
             peer,
-            msg_id: request.msg_id.0,
+            msg_id,
             data: request.data.clone(),
             password: Some(srp),
         })?;
@@ -372,13 +388,13 @@ impl LiveSession {
 
     /// Executes `messages.setGameScore` and applies returned `Updates` to `Session`.
     pub fn set_game_score(&self, req: &SetGameScoreRequest) -> Result<(), String> {
-        let peer = self.bots_input_peer(req.peer_id)?;
+        let (peer, id) = self.bots_message(req.peer_id, req.msg_id)?;
         let user_id = self.bots_input_user(req.user_id)?;
         let updates = self.bots_invoke_rpc(tl_fns::messages::SetGameScore {
             edit_message: req.edit_message,
             force: req.force,
             peer,
-            id: req.msg_id.0,
+            id,
             user_id,
             score: req.score,
         })?;
@@ -394,11 +410,11 @@ impl LiveSession {
         msg_id: BotMsgId,
         user_id: BotUserId,
     ) -> Result<Vec<GameHighScore>, String> {
-        let peer = self.bots_input_peer(peer_id)?;
+        let (peer, id) = self.bots_message(peer_id, msg_id)?;
         let tl_user = self.bots_input_user(user_id)?;
         let resp = self.bots_invoke_rpc(tl_fns::messages::GetGameHighScores {
             peer,
-            id: msg_id.0,
+            id,
             user_id: tl_user,
         })?;
         let tl_enums::messages::HighScores::HighScores(ref hs) = resp;
@@ -829,6 +845,14 @@ impl BotsBackend for LiveSession {
         })
     }
 
+    fn ask_bot(&mut self, request: BotRequest) -> BotAsk {
+        self.ask_bot_later(request)
+    }
+
+    fn take_bot_answer(&mut self, number: u64) -> Option<BotAnswer> {
+        self.bot_answers.take(number)
+    }
+
     fn send_callback_query(
         &mut self,
         request: &CallbackQueryRequest,
@@ -846,6 +870,7 @@ impl BotsBackend for LiveSession {
             return Ok(callback_answer_from_tl(&resp));
         }
 
+        let (peer, msg_id) = self.bots_message(request.peer_id, request.msg_id)?;
         let password = if request.requires_password {
             Some(tl_enums::InputCheckPasswordSRP::InputCheckPasswordEmpty)
         } else {
@@ -862,7 +887,7 @@ impl BotsBackend for LiveSession {
         let resp = self.bots_invoke_rpc(tl_fns::messages::GetBotCallbackAnswer {
             game: request.is_game,
             peer,
-            msg_id: request.msg_id.0,
+            msg_id,
             data,
             password,
         })?;
@@ -885,19 +910,28 @@ impl BotsBackend for LiveSession {
     }
 
     fn request_url_auth(&mut self, source: &UrlAuthSource) -> Result<UrlAuthResultInput, String> {
+        if let UrlAuthSource::Url { url } = source {
+            let question = LinkQuestion::Login(url.clone());
+            if let Some(LinkAnswer::Login(answer)) = self.link_answers.take(&question) {
+                return answer;
+            }
+        }
         let req = match source {
             UrlAuthSource::Button {
                 peer_id,
                 msg_id,
                 button_id,
                 ..
-            } => tl_fns::messages::RequestUrlAuth {
-                peer: Some(self.bots_input_peer(*peer_id)?),
-                msg_id: Some(msg_id.0),
-                button_id: Some(*button_id as i32),
-                url: None,
-                in_app_origin: None,
-            },
+            } => {
+                let (peer, msg_id) = self.bots_message(*peer_id, *msg_id)?;
+                tl_fns::messages::RequestUrlAuth {
+                    peer: Some(peer),
+                    msg_id: Some(msg_id),
+                    button_id: Some(*button_id as i32),
+                    url: None,
+                    in_app_origin: None,
+                }
+            }
             UrlAuthSource::Url { url } => tl_fns::messages::RequestUrlAuth {
                 peer: None,
                 msg_id: None,
@@ -925,12 +959,10 @@ impl BotsBackend for LiveSession {
                 msg_id,
                 button_id,
                 ..
-            } => (
-                Some(self.bots_input_peer(*peer_id)?),
-                Some(msg_id.0),
-                Some(*button_id as i32),
-                None,
-            ),
+            } => {
+                let (peer, msg_id) = self.bots_message(*peer_id, *msg_id)?;
+                (Some(peer), Some(msg_id), Some(*button_id as i32), None)
+            }
             UrlAuthSource::Url { url } => (None, None, None, Some(url.clone())),
         };
         // Port of `UrlAuthBox::RequestButton` / `RequestUrl` (`boxes/url_auth_box.cpp:398,522`):
@@ -950,9 +982,13 @@ impl BotsBackend for LiveSession {
     }
 
     fn decline_url_auth(&mut self, url: &str) -> Result<(), String> {
-        let _ = self.bots_invoke_rpc(tl_fns::messages::DeclineUrlAuth {
-            url: url.to_owned(),
-        })?;
+        // Nothing depends on the answer (`UrlAuthBox`, `messages.declineUrlAuth`).
+        self.queue_background_rpc(
+            tl_fns::messages::DeclineUrlAuth {
+                url: url.to_owned(),
+            },
+            |error| debug!(%error, "messages.declineUrlAuth failed"),
+        );
         Ok(())
     }
 
@@ -1246,14 +1282,14 @@ impl BotsBackend for LiveSession {
         if selected_peers.is_empty() {
             return Err("Select at least one peer.".to_owned());
         }
-        let peer = self.bots_input_peer(item_id.peer)?;
+        let (peer, msg_id) = self.bots_message(item_id.peer, item_id.msg)?;
         let mut requested_peers = Vec::with_capacity(selected_peers.len());
         for &pid in selected_peers {
             requested_peers.push(self.bots_input_peer(pid)?);
         }
         let updates = self.bots_invoke_rpc(tl_fns::messages::SendBotRequestedPeer {
             peer,
-            msg_id: Some(item_id.msg.0),
+            msg_id: Some(msg_id),
             webapp_req_id: None,
             button_id: button_id as i32,
             requested_peers,
@@ -1318,7 +1354,7 @@ impl BotsBackend for LiveSession {
         message_id: BotFullMsgId,
         target_peer: BotPeerId,
     ) -> Result<String, String> {
-        let from_peer = self.bots_input_peer(message_id.peer)?;
+        let (from_peer, id) = self.bots_message(message_id.peer, message_id.msg)?;
         let to_peer = self.bots_input_peer(target_peer)?;
         let random_id = self.bots_next_random_id();
         let updates = self.bots_invoke_rpc(tl_fns::messages::ForwardMessages {
@@ -1331,7 +1367,7 @@ impl BotsBackend for LiveSession {
             allow_paid_floodskip: false,
             from_ephemeral: false,
             from_peer,
-            id: vec![message_id.msg.0],
+            id: vec![id],
             random_id: vec![random_id],
             to_peer,
             top_msg_id: None,

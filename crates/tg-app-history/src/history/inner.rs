@@ -733,8 +733,10 @@ impl HistoryInnerWidget {
     /// after them, so a binary search finds a loaded server message in `O(log n)`. Whatever it
     /// does not find is looked up by a scan, so the result never depends on that order.
     fn index_of(&self, id: MsgId) -> Option<usize> {
-        if id.0 > 0 {
-            let guess = self.messages.partition_point(|m| m.id.0 > 0 && m.id < id);
+        if id.is_regular() {
+            let guess = self
+                .messages
+                .partition_point(|m| m.id.is_regular() && m.id < id);
             if self.messages.get(guess).is_some_and(|m| m.id == id) {
                 return Some(guess);
             }
@@ -1284,6 +1286,16 @@ impl HistoryInnerWidget {
         peer_kind: PeerKind,
         now_ms: i64,
     ) {
+        if msg_id == MsgId::SHOW_AT_END {
+            // `ShowAtTheEndMsgId` is the end of the chat and not a message: the view stays there
+            // while older pages come in above.
+            if self.list.loaded_at_bottom && !self.messages.is_empty() {
+                self.request_scroll_to_bottom();
+            } else {
+                self.load_peer(self.peer_id, msg_id, backend, peer_kind);
+            }
+            return;
+        }
         let loaded = self.index_of(msg_id).is_some();
         if !loaded && self.owner.is_some() {
             // The highlight waits for the page.
@@ -1298,6 +1310,10 @@ impl HistoryInnerWidget {
         }
         if !loaded {
             let slice = backend.load_slice_around(self.peer_id, msg_id, 40, 40);
+            if slice.messages.is_empty() && !self.messages.is_empty() {
+                // It did not come. Without a message the chat would never load another one.
+                return;
+            }
             self.register_media_descriptors(self.peer_id, &slice.messages, backend);
             self.apply_slice(self.peer_id, slice, peer_kind, false);
         }
@@ -1801,10 +1817,8 @@ impl HistoryInnerWidget {
             {
                 self.last_inbox_read_sent = self.last_inbox_read_sent.max(max_loaded);
             }
-        } else if let Some(first_unread) = slice.first_unread_id
-            && first_unread.0 > 1
-        {
-            self.last_inbox_read_sent = self.last_inbox_read_sent.max(MsgId(first_unread.0 - 1));
+        } else if let Some(first_unread) = slice.first_unread_id {
+            self.expect_unread_from(first_unread);
         }
 
         let is_group = matches!(peer_kind, PeerKind::Group);
@@ -1834,6 +1848,17 @@ impl HistoryInnerWidget {
             self.pending_scroll_to_bottom = false;
         } else {
             self.restore_scroll_state(reload_anchor);
+        }
+    }
+
+    /// Everything below `first_unread` is read.
+    pub(super) fn expect_unread_from(&mut self, first_unread: MsgId) {
+        let read = MsgId(first_unread.0 - 1);
+        if first_unread.is_old_part() && self.last_inbox_read_sent == MsgId(0) {
+            // The unread messages begin in the older part: nothing of this chat is read yet.
+            self.last_inbox_read_sent = read;
+        } else if first_unread.0 > 1 {
+            self.last_inbox_read_sent = self.last_inbox_read_sent.max(read);
         }
     }
 
@@ -1918,7 +1943,7 @@ impl HistoryInnerWidget {
                 .messages
                 .iter()
                 .rev()
-                .find(|m| m.id.0 > 0)
+                .find(|m| m.id.is_regular())
                 .is_none_or(|last_server| msg.id > last_server.id);
         // The session stores a history page through `Session::insert_message`, which announces
         // each of its messages as a new one. A message older than the loaded range belongs to
@@ -1930,7 +1955,7 @@ impl HistoryInnerWidget {
             && self
                 .messages
                 .iter()
-                .find(|m| m.id.0 > 0)
+                .find(|m| m.id.is_regular())
                 .is_some_and(|first_server| msg.id < first_server.id)
         {
             return false;
@@ -1958,7 +1983,7 @@ impl HistoryInnerWidget {
             let idx = self
                 .messages
                 .iter()
-                .position(|m| m.id.0 > 0 && m.id > msg.id)
+                .position(|m| m.id.is_regular() && m.id > msg.id)
                 .unwrap_or(self.messages.len());
             if idx > 0 {
                 self.layout_cache.remove(&self.messages[idx - 1].id);
@@ -2273,7 +2298,7 @@ impl HistoryInnerWidget {
                 Some(Removal {
                     top: item.y,
                     height: item.height,
-                    animated: m.id.0 > 0 && !m.is_service() && !below,
+                    animated: m.id.is_regular() && !m.is_service() && !below,
                 })
             })
             .collect();
@@ -2319,6 +2344,14 @@ impl HistoryInnerWidget {
         };
         self.register_media_descriptors(self.peer_id, &older.messages, backend);
         self.prepend_older_slice(older, peer_kind);
+    }
+
+    /// The chat goes on above the first loaded message after all
+    /// (`HistoryInner::notifyMigrateUpdated`): the preload asks for it.
+    pub fn older_messages_found(&mut self) {
+        if !self.messages.first().is_some_and(|m| m.id.is_old_part()) {
+            self.list.loaded_at_top = false;
+        }
     }
 
     /// Loads the slice after the last loaded message (`HistoryList::check_preload` bottom) and
@@ -2952,7 +2985,7 @@ impl HistoryInnerWidget {
                     .filter_map(|v| {
                         let msg = self.messages.get(v.index)?;
                         let unread = !msg.outgoing
-                            && msg.id.0 > 0
+                            && msg.id.is_regular()
                             && msg.id > self.last_inbox_read_sent;
                         (unread
                             && crate::history::marking_read::unread_item_shown(
@@ -3272,7 +3305,7 @@ impl HistoryInnerWidget {
                                     .or_else(|| {
                                         if matches!(peer.summary.kind, PeerKind::User)
                                             && !msg.is_service()
-                                            && msg.id.0 > 0
+                                            && msg.id.is_regular()
                                             && msg.media.is_none()
                                             && msg.extra.rich_message.is_none()
                                             && backend
@@ -3794,7 +3827,7 @@ impl HistoryInnerWidget {
                                     row_rect,
                                     has_right_layout,
                                     msg,
-                                    self.corner_reply,
+                                    self.corner_reply && !msg.id.is_old_part(),
                                     self.corner_reaction,
                                     &self.quick_reaction_emoji,
                                     qa_opacity,
@@ -5600,6 +5633,7 @@ pub fn can_moderate_message(msg: &HistoryMessage, peer: &HistoryPeerInfo) -> boo
     peer.can_delete
         && !msg.outgoing
         && !msg.is_service()
+        && !msg.id.is_old_part()
         && peer.summary.kind == PeerKind::Group
         && msg.from_id != peer.summary.id
 }
@@ -6198,7 +6232,7 @@ fn add_translate_item(items: &mut Vec<MenuItem>, msg: &HistoryMessage) {
 /// Builds the message context menu in Telegram Desktop 7.4.6 order
 /// (`HistoryInner::showContextMenu`): Reply, Edit, Pin, Copy Text, Copy Link, media actions,
 /// Forward, Delete, Report, Select. Reactions are chosen from the strip above the menu.
-fn build_context_menu_items(
+pub(super) fn build_context_menu_items(
     msg: &HistoryMessage,
     peer: &HistoryPeerInfo,
     has_quote_selection: bool,
@@ -6386,7 +6420,40 @@ fn build_context_menu_items(
         tg_lang::tr::lng_context_select_msg(),
     ));
     drop_items_of_timed_media(&mut items, msg);
+    drop_items_of_old_part(&mut items, msg);
     items
+}
+
+/// What the old group does not allow any more. It is deactivated, so nothing is written or pinned
+/// there (`CanSendReply`, `PeerData::canPinMessages`), a message of a basic group has no link
+/// (`HistoryItem::hasDirectLink`), and nobody is moderated in one. Editing one's own message,
+/// reactions, forwarding and deleting stay.
+fn drop_items_of_old_part(items: &mut Vec<MenuItem>, msg: &HistoryMessage) {
+    if !msg.id.is_old_part() {
+        return;
+    }
+    items.retain(|item| {
+        !matches!(item, MenuItem::Action { id, .. } if matches!(
+            id.as_str(),
+            "reply"
+                | "reply_quote"
+                | "draw_to_reply"
+                | "pin"
+                | "copy_link"
+                | "moderate"
+                | "remove_participant_reactions"
+        ))
+    });
+    let is =
+        |item: &MenuItem, name: &str| matches!(item, MenuItem::Action { id, .. } if id == name);
+    if !items.iter().any(|item| is(item, "delete")) {
+        // `HistoryItem::canDelete`: in a basic group everyone deletes any message, for themselves.
+        let after = items.iter().position(|item| is(item, "forward"));
+        items.insert(
+            after.map_or(items.len(), |i| i + 1),
+            MenuItem::action("delete", tg_lang::tr::lng_context_delete_msg()),
+        );
+    }
 }
 
 /// Drops what would keep or pass on media with a self-destruct timer

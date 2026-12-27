@@ -26,7 +26,7 @@ use tg_bots::stand_in::ChatAdminRights;
 use crate::window::layer_stack::ModalBox;
 use crate::window::section::{SectionShow, SettingsPage};
 use crate::window::session_controller::SessionController;
-use tg_app_core::session_api::{AppSession, ChatInvitePreview};
+use tg_app_core::session_api::{AppSession, ChatInvitePreview, LinkQuestion};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_history::bots::backend::BotsBackend;
 use tg_app_info::boxes::BoxKind;
@@ -1247,6 +1247,27 @@ pub fn dispatch_deep_link(
     dispatch_parsed_deep_link(session, link, backend)
 }
 
+/// What the server has to tell before `uri` can be opened ([`dispatch_deep_link`] asks the same).
+#[must_use]
+pub fn question_of_link(uri: &str) -> Option<LinkQuestion> {
+    let name = |name: String, referral| Some(LinkQuestion::Username(name, referral));
+    match parse_deep_link(uri)? {
+        DeepLink::Resolve(info) => match (info.domain, info.phone) {
+            (Some(domain), _) => name(domain, info.referral),
+            (None, phone) => phone.map(LinkQuestion::Phone),
+        },
+        DeepLink::Boost { domain, .. } => name(domain?, None),
+        DeepLink::JoinChat { hash } => Some(LinkQuestion::Invite(hash)),
+        DeepLink::BusinessChatLink { slug } => Some(LinkQuestion::BusinessChat(slug)),
+        DeepLink::OAuth { token } => Some(LinkQuestion::Login(oauth_url(&token))),
+        _ => None,
+    }
+}
+
+fn oauth_url(token: &str) -> String {
+    format!("tg://oauth?token={}", percent_encode_value(token))
+}
+
 /// Dispatches a deep link when no authenticated session is active (e.g. Intro screen).
 ///
 /// Handles `requiresAuth = false` routes (`tg://login`, `tg://setlanguage`, `tg://proxy`,
@@ -1647,8 +1668,9 @@ fn dispatch_parsed_deep_link(
             transfer_uri,
         } => dispatch_send_grams(to, amount, startapp, transfer_uri),
         DeepLink::OAuth { token } => {
-            let oauth_url = format!("tg://oauth?token={}", percent_encode_value(&token));
-            let source = UrlAuthSource::Url { url: oauth_url };
+            let source = UrlAuthSource::Url {
+                url: oauth_url(&token),
+            };
             match BotsBackend::request_url_auth(backend, &source) {
                 Ok(result) => match handle_url_auth_request_result(source, result) {
                     UrlAuthDecision::OpenAcceptedUrl { url, .. }

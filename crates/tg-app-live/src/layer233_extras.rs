@@ -26,8 +26,7 @@ use tg_api::convert::{
     apply_tl_users_and_chats, entities_from_tl_for_text, input_peer_for, message_from_tl,
 };
 use tg_data::{
-    FullMsgId as DataFullMsgId, MessageContent, MessageMedia, Peer, PeerId as DataPeerId, Session,
-    TodoCompletionData, TodoItemData,
+    FullMsgId as DataFullMsgId, Peer, PeerId as DataPeerId, Session, TodoItemData, TodoListData,
 };
 use tg_text::TextWithEntities;
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
@@ -679,6 +678,11 @@ impl Layer233ExtrasBackend for LiveSession {
         msg_id: MsgId,
         request: CreateTodoListRequest,
     ) -> Result<HistoryMessage, String> {
+        if msg_id.is_old_part() {
+            let (home, id) = self.home(peer_id, msg_id);
+            let message = self.edit_todo_list(home, id, request)?;
+            return Ok(self.as_asked(peer_id, msg_id, message));
+        }
         let input_peer =
             resolve_input_peer(self, peer_id).ok_or_else(|| "Peer not found.".to_owned())?;
         let media = read_session(self, |s| todo_request_to_input_media(&request, s));
@@ -696,18 +700,24 @@ impl Layer233ExtrasBackend for LiveSession {
             quick_reply_shortcut_id: None,
             rich_message: None,
         };
-        if let Some(updates) = self.edit_message_via_runtime(req)? {
-            self.apply_updates_side_caches(&updates);
-            let _ = extract_layer233_extras_from_updates(self, &updates);
-        }
-        read_session(self, |s| {
-            s.message(DataFullMsgId::new(
-                to_data_peer(peer_id),
-                to_data_msg(msg_id),
-            ))
-            .map(|m| message_to_history_message(s, m))
-        })
-        .ok_or_else(|| "Edited checklist message not found in session.".to_owned())
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        let items = request
+            .items
+            .iter()
+            .zip(1..)
+            .map(|(item, place)| TodoItemData {
+                id: if item.id > 0 { item.id } else { place },
+                title: ui_text_to_data_text(&item.text),
+            });
+        let new = TodoListData {
+            title: ui_text_to_data_text(&request.title),
+            items: items.collect(),
+            completions: Vec::new(),
+            others_can_append: request.others_can_append,
+            others_can_complete: request.others_can_complete,
+        };
+        self.edit_checklist(id, new, req)
+            .ok_or_else(|| "Edited checklist message not found in session.".to_owned())
     }
 
     fn toggle_todo_completed(
@@ -717,45 +727,9 @@ impl Layer233ExtrasBackend for LiveSession {
         completed: &[i32],
         incompleted: &[i32],
     ) -> Result<Option<HistoryMessage>, String> {
-        let input_peer =
-            resolve_input_peer(self, peer_id).ok_or_else(|| "Peer not found.".to_owned())?;
-        let req = tl_fns::messages::ToggleTodoCompleted {
-            peer: input_peer,
-            msg_id: msg_id.0,
-            completed: completed.to_vec(),
-            incompleted: incompleted.to_vec(),
-        };
-        let updates = invoke_rpc(self, req)?;
-        let _ = apply_updates_to_session(self, &updates);
-
-        // Apply completion delta locally to cached session message so UI updates immediately.
-        let now = now_unix_i32();
-        let data_peer = to_data_peer(peer_id);
-        let data_msg = to_data_msg(msg_id);
-        let updated = write_session(self, |s| {
-            let self_peer = s.self_peer_id();
-            if let Some(msg) = s.message_mut(DataFullMsgId::new(data_peer, data_msg))
-                && let MessageContent::Regular {
-                    media: MessageMedia::TodoList(todo),
-                    ..
-                } = &mut msg.content
-            {
-                for &cid in completed {
-                    if !todo.completions.iter().any(|c| c.id == cid) {
-                        todo.completions.push(TodoCompletionData {
-                            id: cid,
-                            completed_by: self_peer,
-                            date: now,
-                        });
-                    }
-                }
-                todo.completions.retain(|c| !incompleted.contains(&c.id));
-            }
-            s.message(DataFullMsgId::new(data_peer, data_msg))
-                .map(|m| message_to_history_message(s, m))
-        });
-        self.bridge_state().notify_ui();
-        Ok(updated)
+        let (home, id) = self.home(peer_id, msg_id);
+        let message = self.tick_tasks(home, id, completed, incompleted)?;
+        Ok(message.map(|m| self.as_asked(peer_id, msg_id, m)))
     }
 
     fn append_todo_list(
@@ -764,43 +738,16 @@ impl Layer233ExtrasBackend for LiveSession {
         msg_id: MsgId,
         items: Vec<TodoItemInput>,
     ) -> Result<Option<HistoryMessage>, String> {
+        if msg_id.is_old_part() {
+            let (home, id) = self.home(peer_id, msg_id);
+            let message = self.append_todo_list(home, id, items)?;
+            return Ok(message.map(|m| self.as_asked(peer_id, msg_id, m)));
+        }
         if items.is_empty() {
             return Ok(None);
         }
-        let input_peer =
-            resolve_input_peer(self, peer_id).ok_or_else(|| "Peer not found.".to_owned())?;
         let list = read_session(self, |s| todo_items_to_tl(&items, s));
-        let req = tl_fns::messages::AppendTodoList {
-            peer: input_peer,
-            msg_id: msg_id.0,
-            list,
-        };
-        let updates = invoke_rpc(self, req)?;
-        let _ = apply_updates_to_session(self, &updates);
-
-        let data_peer = to_data_peer(peer_id);
-        let data_msg = to_data_msg(msg_id);
-        let updated = write_session(self, |s| {
-            if let Some(msg) = s.message_mut(DataFullMsgId::new(data_peer, data_msg))
-                && let MessageContent::Regular {
-                    media: MessageMedia::TodoList(todo),
-                    ..
-                } = &mut msg.content
-            {
-                for item in &items {
-                    if !todo.items.iter().any(|it| it.id == item.id) {
-                        todo.items.push(TodoItemData {
-                            id: item.id,
-                            title: ui_text_to_data_text(&item.text),
-                        });
-                    }
-                }
-            }
-            s.message(DataFullMsgId::new(data_peer, data_msg))
-                .map(|m| message_to_history_message(s, m))
-        });
-        self.bridge_state().notify_ui();
-        Ok(updated)
+        self.add_tasks(peer_id, msg_id, &items, list)
     }
 
     fn is_sponsored_hidden(&self) -> bool {
@@ -995,6 +942,7 @@ impl Layer233ExtrasBackend for LiveSession {
     }
 
     fn cached_factcheck(&self, peer_id: PeerId, msg_id: MsgId) -> Option<FactCheckData> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         with_state(self, |st| st.factchecks.get(&(peer_id, msg_id)).cloned())
             .filter(|fc| !fc.is_empty())
     }
@@ -1008,6 +956,12 @@ impl Layer233ExtrasBackend for LiveSession {
         peer_id: PeerId,
         msg_ids: &[MsgId],
     ) -> Result<Vec<(MsgId, FactCheckData)>, String> {
+        // Only posts of channels have fact checks, and no old group was a channel.
+        let msg_ids: Vec<MsgId> = msg_ids
+            .iter()
+            .copied()
+            .filter(|id| !id.is_old_part())
+            .collect();
         if msg_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1041,6 +995,7 @@ impl Layer233ExtrasBackend for LiveSession {
         msg_id: MsgId,
         text: TextWithEntities,
     ) -> Result<Option<FactCheckData>, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         let input_peer =
             resolve_input_peer(self, peer_id).ok_or_else(|| "Peer not found.".to_owned())?;
         if text.text.trim().is_empty() {

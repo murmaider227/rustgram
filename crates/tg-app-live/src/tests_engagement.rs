@@ -929,13 +929,15 @@ fn wp53_unread_things_pagination_mark_read_and_read_discussion() {
             },
         ),
     );
-    let read_m = h
+    let answered = std::time::Duration::from_secs(10);
+    let _ = h
         .live
         .read_unread_mentions(h.megagroup_peer, None)
         .expect("read_unread_mentions");
-    assert_eq!(read_m.pages, 2);
-    assert_eq!(read_m.last_pts, 61);
-    assert_eq!(read_m.total_pts_count, 3);
+    assert!(h.live.wait_chat_actions(answered));
+    let pages = h.fake.recorded_calls().into_iter();
+    let pages = pages.filter(|(c, _)| *c == tl_fns::messages::ReadMentions::CONSTRUCTOR_ID);
+    assert_eq!(pages.count(), 2);
 
     h.fake.enqueue_ok(
         tl_fns::messages::ReadReactions::CONSTRUCTOR_ID,
@@ -951,6 +953,7 @@ fn wp53_unread_things_pagination_mark_read_and_read_discussion() {
         .live
         .read_unread_reactions(h.megagroup_peer, None, None)
         .expect("read_unread_reactions");
+    assert!(h.live.wait_chat_actions(answered));
 
     h.fake.enqueue_ok(
         tl_fns::messages::ReadPollVotes::CONSTRUCTOR_ID,
@@ -966,6 +969,7 @@ fn wp53_unread_things_pagination_mark_read_and_read_discussion() {
         .live
         .read_unread_poll_votes(h.megagroup_peer, None)
         .expect("read_unread_poll_votes");
+    assert!(h.live.wait_chat_actions(answered));
 
     // Verify all local counters zeroed in both engagement state and tg_data::Session.
     let zeroed = h.live.unread_things_counts(scope);

@@ -285,6 +285,8 @@ pub struct PeerHistoryDelta {
     pub outbox_read_changed: bool,
     /// True if `HistoryUpdateFlags::UNREAD_VIEW` fired for this peer.
     pub unread_changed: bool,
+    /// The group turned out to come from a basic group ([`PeerUpdateFlags::MIGRATION`]).
+    pub older_found: bool,
     /// True if the open history should reload its slice (e.g. broadcast lag or delta overflow).
     pub reload_required: bool,
 }
@@ -314,6 +316,8 @@ pub(crate) struct ViewVersions {
     seq: AtomicU64,
     epoch: AtomicU64,
     chats: Mutex<HashMap<DataPeerId, u64>>,
+    /// Basic group -> the supergroup whose view shows its messages.
+    old_parts: Mutex<HashMap<DataPeerId, DataPeerId>>,
 }
 
 impl ViewVersions {
@@ -327,8 +331,22 @@ impl ViewVersions {
         self.epoch.fetch_max(seq, Ordering::AcqRel);
     }
 
+    /// The supergroup whose view shows the messages of `peer` too.
+    fn shown_in(&self, peer: DataPeerId) -> Option<DataPeerId> {
+        // Only a basic group can be the older part of another chat.
+        peer.to_chat()?;
+        self.old_parts.lock().ok()?.get(&peer).copied()
+    }
+
     /// A change only `peer`'s chat view and the chat list show.
     pub(crate) fn bump_chat(&self, peer: DataPeerId) {
+        if let Some(shown_in) = self.shown_in(peer) {
+            self.bump_one_chat(shown_in);
+        }
+        self.bump_one_chat(peer);
+    }
+
+    fn bump_one_chat(&self, peer: DataPeerId) {
         let seq = self.next();
         let Ok(mut chats) = self.chats.lock() else {
             self.epoch.fetch_max(seq, Ordering::AcqRel);
@@ -574,6 +592,29 @@ impl LiveBridgeState {
         if let Ok(mut guard) = self.history_deltas.lock() {
             guard.remove(&peer_id);
         }
+    }
+
+    /// The view of supergroup `peer` shows the messages of basic group `from` from now on.
+    pub fn link_old_part(&self, peer: DataPeerId, from: DataPeerId) {
+        if let Ok(mut parts) = self.versions.old_parts.lock() {
+            parts.insert(from, peer);
+        }
+    }
+
+    /// The basic group [`Self::link_old_part`] named for `peer`.
+    #[must_use]
+    pub fn old_part_of(&self, peer: DataPeerId) -> Option<DataPeerId> {
+        peer.to_channel()?;
+        let parts = self.versions.old_parts.lock().ok()?;
+        parts
+            .iter()
+            .find(|(_, to)| **to == peer)
+            .map(|(from, _)| *from)
+    }
+
+    /// Records that supergroup `peer_id` turned out to have an older part.
+    pub fn record_older_found(&self, peer_id: DataPeerId) {
+        self.with_peer_delta(peer_id, |delta| delta.older_found = true);
     }
 
     /// Drains any pending history delta for `peer_id`.
@@ -930,6 +971,12 @@ async fn handle_change_event(
     session_id: u64,
     event: ChangeEvent,
 ) {
+    if let ChangeEvent::PeerUpdated { peer_id, flags, .. } = &event
+        && flags.contains(PeerUpdateFlags::MIGRATION)
+        && peer_id.to_channel().is_some()
+    {
+        state.record_older_found(*peer_id);
+    }
     match event {
         // Bumped before any later message of the same stream is queued, so the notification
         // system re-syncs its mute view before it evaluates that message (TGB-2969).

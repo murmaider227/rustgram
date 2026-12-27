@@ -37,6 +37,8 @@ pub(super) struct FailingBackend {
     pub(super) articles_in_background: bool,
     /// Forwards and polls are answered later, through `finished`.
     pub(super) sends_in_background: bool,
+    /// How many messages were forwarded in the background.
+    forwarded: i32,
     pub(super) edits: Vec<(MsgId, String)>,
     pub(super) finished: Vec<FinishedSubmit>,
     pub(super) refused: Vec<RefusedSend>,
@@ -181,8 +183,9 @@ impl HistoryBackend for FailingBackend {
             .inner
             .forward_messages_with_options(from_peer, msg_ids, to_peer, options)?;
         if self.sends_in_background {
-            for (i, message) in (1..).zip(&mut sent) {
-                message.id = MsgId::local((1 << 29) + i).expect("local id");
+            for message in &mut sent {
+                self.forwarded += 1;
+                message.id = MsgId::local((1 << 29) + self.forwarded).expect("local id");
                 message.is_sending = true;
             }
         }

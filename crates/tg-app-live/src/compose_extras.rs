@@ -27,7 +27,7 @@ use tg_api::convert::{
 };
 use tg_api::{RpcClient, SendOptions};
 use tg_data::{
-    DocumentId, FullMsgId as DataFullMsgId, MessageContent, MessageMedia, MsgId as DataMsgId, Peer,
+    DocumentId, FullMsgId as DataFullMsgId, MessageMedia, MsgId as DataMsgId, Peer,
     PeerId as DataPeerId, ReactionId, Session,
 };
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
@@ -234,86 +234,6 @@ fn input_channel(live: &LiveSession, peer_id: PeerId) -> Option<tl_enums::InputC
     })
 }
 
-struct AppliedUpdates {
-    reaction_updates: HashSet<DataFullMsgId>,
-}
-
-fn apply_updates(live: &LiveSession, updates: &tl_enums::Updates) -> AppliedUpdates {
-    live.apply_updates_to_session(updates);
-    let mut reaction_updates = HashSet::new();
-    let mut poll_updates: Vec<&tl_types::UpdateMessagePoll> = Vec::new();
-    let list: &[tl_enums::Update] = match updates {
-        tl_enums::Updates::Updates(u) => &u.updates,
-        tl_enums::Updates::Combined(u) => &u.updates,
-        tl_enums::Updates::UpdateShort(s) => std::slice::from_ref(&s.update),
-        _ => &[],
-    };
-    for upd in list {
-        match upd {
-            tl_enums::Update::MessageReactions(u) => {
-                reaction_updates.insert(DataFullMsgId::new(
-                    peer_id_from_tl(&u.peer),
-                    DataMsgId(i64::from(u.msg_id)),
-                ));
-            }
-            tl_enums::Update::MessagePoll(u) => {
-                poll_updates.push(u);
-            }
-            _ => {}
-        }
-    }
-    if !poll_updates.is_empty() {
-        write_session(live, |session| {
-            for poll_upd in poll_updates {
-                apply_poll_update(session, poll_upd);
-            }
-        });
-    }
-    AppliedUpdates { reaction_updates }
-}
-
-fn apply_poll_update(session: &mut Session, upd: &tl_types::UpdateMessagePoll) {
-    let target_peer = upd.peer.as_ref().map(peer_id_from_tl);
-    let target_msg = upd.msg_id.map(|id| DataMsgId(i64::from(id)));
-    let (Some(peer_id), Some(msg_id)) = (target_peer, target_msg) else {
-        return;
-    };
-    let Some(msg) = session.message_mut(DataFullMsgId::new(peer_id, msg_id)) else {
-        return;
-    };
-    let MessageContent::Regular {
-        media: MessageMedia::Poll(ref mut poll),
-        ..
-    } = msg.content
-    else {
-        return;
-    };
-    if let Some(tl_enums::Poll::Poll(tl_p)) = &upd.poll {
-        poll.closed = tl_p.closed;
-        poll.public_voters = tl_p.public_voters;
-        poll.multiple_choice = tl_p.multiple_choice;
-        poll.quiz = tl_p.quiz;
-    }
-    let tl_enums::PollResults::PollResults(res) = &upd.results;
-    if let Some(total) = res.total_voters {
-        poll.results.total_voters = Some(total);
-    }
-    if let Some(ref voters_list) = res.results {
-        poll.results.results = voters_list
-            .iter()
-            .map(|v| {
-                let tl_enums::PollAnswerVoters::PollAnswerVoters(av) = v;
-                tg_data::PollAnswerVoters {
-                    option: av.option.clone(),
-                    voters: av.voters.unwrap_or(0),
-                    chosen: av.chosen,
-                    correct: av.correct,
-                }
-            })
-            .collect();
-    }
-}
-
 fn make_input_reply_to(msg_id: MsgId, quote_text: Option<String>) -> tl_enums::InputReplyTo {
     tl_enums::InputReplyTo::Message(tl_types::InputReplyToMessage {
         quote_rich: None,
@@ -389,7 +309,7 @@ pub fn reaction_str_to_data(emoji: &str) -> ReactionId {
 
 /// Converts a `tg_data::ReactionId` into a TL [`tl_enums::Reaction`].
 #[must_use]
-fn reaction_data_to_tl(id: &ReactionId) -> tl_enums::Reaction {
+pub(crate) fn reaction_data_to_tl(id: &ReactionId) -> tl_enums::Reaction {
     match id {
         ReactionId::Emoji(e) => tl_enums::Reaction::Emoji(tl_types::ReactionEmoji {
             emoticon: e.clone(),
@@ -1327,105 +1247,17 @@ impl LiveSession {
         msg_id: MsgId,
         emoji: &str,
     ) -> Result<Vec<ReactionCounter>, String> {
-        let Some(peer) = input_peer(self, peer_id) else {
-            return Err("Peer not found.".to_owned());
-        };
-        let data_peer = to_data_peer(peer_id);
-        let data_msg = to_data_msg(msg_id);
-        let target_id = reaction_str_to_data(emoji);
-
-        let (is_premium, mut chosen_ordered) = read_session(self, |s| {
-            let premium = s
-                .peer(s.self_peer_id())
-                .and_then(|p| p.as_user())
-                .is_some_and(|u| u.is_premium());
-            let mut chosen: Vec<(i32, ReactionId)> = s
-                .message(DataFullMsgId::new(data_peer, data_msg))
-                .and_then(|m| m.reactions.as_ref())
-                .map(|r| {
-                    r.results
-                        .iter()
-                        .filter_map(|c| c.chosen_order.map(|ord| (ord, c.id.clone())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            chosen.sort_by_key(|(ord, _)| *ord);
-            (
-                premium,
-                chosen.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
-            )
-        });
-
-        let max_reactions = if is_premium {
-            MAX_REACTIONS_PREMIUM
-        } else {
-            MAX_REACTIONS_STANDARD
-        };
-
-        let mut removed_ids = Vec::new();
-        let mut added_id = None;
-        if let Some(pos) = chosen_ordered.iter().position(|id| id == &target_id) {
-            removed_ids.push(chosen_ordered.remove(pos));
-        } else {
-            while chosen_ordered.len() >= max_reactions && !chosen_ordered.is_empty() {
-                removed_ids.push(chosen_ordered.remove(0));
+        self.toggle_own_reaction(peer_id, msg_id, reaction_str_to_data(emoji), |s| {
+            let own = s.peer(s.self_peer_id()).and_then(|p| p.as_user());
+            if own.is_some_and(|u| u.is_premium()) {
+                MAX_REACTIONS_PREMIUM
+            } else {
+                MAX_REACTIONS_STANDARD
             }
-            chosen_ordered.push(target_id.clone());
-            added_id = Some(target_id);
-        }
-
-        let tl_reactions: Vec<tl_enums::Reaction> =
-            chosen_ordered.iter().map(reaction_data_to_tl).collect();
-        let req = tl_fns::messages::SendReaction {
-            big: false,
-            add_to_recent: true,
-            peer,
-            msg_id: msg_id.0,
-            reaction: Some(tl_reactions),
-        };
-        let updates = invoke_rpc(self, req)?;
-        let applied = apply_updates(self, &updates);
-        let full_id = DataFullMsgId::new(data_peer, data_msg);
-
-        if !applied.reaction_updates.contains(&full_id) {
-            write_session(self, |s| {
-                if let Some(m) = s.message_mut(full_id) {
-                    let reactions = m.reactions.get_or_insert_with(Default::default);
-                    for rem in &removed_ids {
-                        if let Some(existing) = reactions.results.iter_mut().find(|c| &c.id == rem)
-                        {
-                            existing.chosen_order = None;
-                            existing.count = existing.count.saturating_sub(1);
-                        }
-                    }
-                    if let Some(ref added) = added_id {
-                        if let Some(existing) =
-                            reactions.results.iter_mut().find(|c| &c.id == added)
-                        {
-                            existing.count = existing.count.saturating_add(1);
-                        } else {
-                            reactions.results.push(tg_data::MessageReactionCount {
-                                id: added.clone(),
-                                count: 1,
-                                chosen_order: Some(0),
-                            });
-                        }
-                    }
-                    // Reassign sequential `chosen_order` matching `chosen_ordered`.
-                    for c in &mut reactions.results {
-                        c.chosen_order = chosen_ordered
-                            .iter()
-                            .position(|id| id == &c.id)
-                            .map(|idx| idx as i32);
-                    }
-                    reactions.results.retain(|c| c.count > 0);
-                }
-            });
-            self.bridge_state().notify_ui();
-        }
-
+        })?;
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
         Ok(read_session(self, |s| {
-            s.message(DataFullMsgId::new(data_peer, data_msg))
+            s.message(id)
                 .map(|m| message_to_history_message(s, m).reactions)
                 .unwrap_or_default()
         }))
@@ -1684,65 +1516,6 @@ impl LiveSession {
         })
     }
 
-    /// Retracts the current user's vote via `messages.sendVote` with an empty `options` vector.
-    pub(crate) fn retract_poll_vote_live(
-        &self,
-        peer_id: PeerId,
-        msg_id: MsgId,
-    ) -> Result<(), String> {
-        let Some(peer) = input_peer(self, peer_id) else {
-            return Err("Peer not found in session.".to_owned());
-        };
-        let data_peer = to_data_peer(peer_id);
-        let data_msg = to_data_msg(msg_id);
-        let check = read_session(self, |s| {
-            let msg = s.message(DataFullMsgId::new(data_peer, data_msg))?;
-            match msg.media() {
-                Some(MessageMedia::Poll(p)) => Some((p.closed, p.quiz)),
-                _ => None,
-            }
-        });
-        if let Some((closed, quiz)) = check {
-            if closed {
-                return Err("Cannot retract vote on a closed poll.".to_owned());
-            }
-            if quiz {
-                return Err("Cannot retract vote in quiz mode.".to_owned());
-            }
-        }
-        let req = tl_fns::messages::SendVote {
-            peer,
-            msg_id: msg_id.0,
-            options: Vec::new(),
-        };
-        let updates = invoke_rpc(self, req)?;
-        let _ = apply_updates(self, &updates);
-
-        // Optimistically clear local chosen flags in case the update did not include a full poll.
-        write_session(self, |s| {
-            if let Some(msg) = s.message_mut(DataFullMsgId::new(data_peer, data_msg))
-                && let MessageContent::Regular {
-                    media: MessageMedia::Poll(ref mut poll),
-                    ..
-                } = msg.content
-            {
-                let mut had_any = false;
-                for res in &mut poll.results.results {
-                    if res.chosen {
-                        res.chosen = false;
-                        res.voters = res.voters.saturating_sub(1);
-                        had_any = true;
-                    }
-                }
-                if had_any && let Some(ref mut total) = poll.results.total_voters {
-                    *total = total.saturating_sub(1);
-                }
-            }
-        });
-        self.bridge_state().notify_ui();
-        Ok(())
-    }
-
     /// Stops/closes a poll via `messages.editMessage` with `InputMediaPoll { poll.closed = true }`.
     ///
     /// Direct port of `Api::Polls::close` (`api/api_polls.cpp:430-459`).
@@ -1828,34 +1601,7 @@ impl LiveSession {
             quick_reply_shortcut_id: None,
             rich_message: None,
         };
-        if let Some(updates) = self.edit_message_via_runtime(req)? {
-            self.apply_updates_side_caches(&updates);
-            write_session(self, |session| {
-                let mut inspect = |upd: &tl_enums::Update| {
-                    if let tl_enums::Update::MessagePoll(u) = upd {
-                        apply_poll_update(session, u);
-                    }
-                };
-                match &updates {
-                    tl_enums::Updates::Updates(u) => u.updates.iter().for_each(&mut inspect),
-                    tl_enums::Updates::Combined(u) => u.updates.iter().for_each(&mut inspect),
-                    tl_enums::Updates::UpdateShort(s) => inspect(&s.update),
-                    _ => {}
-                }
-            });
-        }
-
-        write_session(self, |s| {
-            if let Some(msg) = s.message_mut(DataFullMsgId::new(data_peer, data_msg))
-                && let MessageContent::Regular {
-                    media: MessageMedia::Poll(ref mut poll),
-                    ..
-                } = msg.content
-            {
-                poll.closed = true;
-            }
-        });
-        self.bridge_state().notify_ui();
+        self.close_poll(DataFullMsgId::new(data_peer, data_msg), req);
         Ok(())
     }
 

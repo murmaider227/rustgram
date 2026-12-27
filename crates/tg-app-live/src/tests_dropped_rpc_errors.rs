@@ -12,6 +12,7 @@ use tg_tl::{
 use super::tests_reply_targets::{FakeRpcClient, PEER_ID, build_live, tl_message, tl_user_peer};
 use crate::LiveSession;
 use tg_app_core::dialogs::backend::{DialogListQuery, DialogsBackend};
+use tg_app_core::history::backend::HistoryBackend;
 use tg_app_core::settings::backend::SettingsBackend;
 use tg_app_core::stand_in::types::{FilterId, PeerId};
 
@@ -60,6 +61,7 @@ fn mark_dialog_read_clears_the_unread_mark_without_waiting() {
     live.mark_dialog_read(peer());
     assert_returned_at_once(started, "mark_dialog_read");
 
+    assert!(live.wait_chat_actions(Duration::from_secs(10)));
     assert!(live.flush_background_rpcs(Duration::from_secs(10)));
     assert_eq!(rpc.calls::<tl_fns::messages::MarkDialogUnread>().len(), 1);
     let still_marked = live.read_session(|s| s.history(data_peer()).is_some_and(|h| h.unread_mark));
@@ -186,6 +188,7 @@ fn a_pin_in_a_shared_folder_keeps_it_shared_and_keeps_its_name() {
     let flags = ChatFilterFlags::CHATLIST | ChatFilterFlags::STATIC_TITLE;
     set_folder(&live, flags, &[data_peer()], &[]);
     assert!(live.toggle_pin(peer(), FOLDER));
+    assert!(live.wait_chat_actions(Duration::from_secs(10)));
     let sent = rpc.calls::<tl_fns::messages::UpdateDialogFilter>();
     let Some(tl_enums::DialogFilter::Chatlist(folder)) = &sent[0].filter else {
         panic!("the shared folder is sent as {:?}", sent[0].filter);
@@ -236,13 +239,14 @@ fn a_pin_in_a_folder_drops_no_chat_that_is_not_loaded_yet() {
         &[],
     );
     assert!(live.toggle_pin(peer(), FOLDER));
+    assert!(live.wait_chat_actions(Duration::from_secs(10)));
     let sent = rpc.calls::<tl_fns::messages::UpdateDialogFilter>();
     let Some(tl_enums::DialogFilter::DialogFilter(folder)) = &sent[0].filter else {
         panic!("{:?}", sent[0].filter);
     };
     assert_eq!(folder.include_peers, vec![later]);
 
-    // Without an answer the folder stays as it is.
+    // Without an answer the folder goes back to what it was.
     let (rpc, mut live) = folder_server(None);
     set_folder(
         &live,
@@ -250,7 +254,11 @@ fn a_pin_in_a_folder_drops_no_chat_that_is_not_loaded_yet() {
         &[data_peer(), unknown],
         &[],
     );
-    assert!(!live.toggle_pin(peer(), FOLDER));
+    assert!(live.toggle_pin(peer(), FOLDER), "it shows at once");
+    assert!(live.wait_chat_actions(Duration::from_secs(10)));
+    let pinned = live.read_session(|s| s.filters().get(5).expect("folder").pinned.clone());
+    assert!(pinned.is_empty(), "the pin is taken back: {pinned:?}");
+    assert_eq!(live.take_background_failures().len(), 1);
     assert!(
         rpc.calls::<tl_fns::messages::UpdateDialogFilter>()
             .is_empty()
@@ -283,6 +291,7 @@ fn dragging_a_pin_in_a_folder_moves_the_chat_that_was_dragged() {
     assert_eq!(rows, vec![peer(), PeerId(second.0)]);
 
     assert!(live.reorder_pinned(FOLDER, 0, 1));
+    assert!(live.wait_chat_actions(Duration::from_secs(10)));
     let order = live.read_session(|s| s.filters().get(5).expect("folder").pinned.clone());
     assert_eq!(order, vec![hidden, second, data_peer()]);
 }

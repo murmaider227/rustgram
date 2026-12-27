@@ -58,6 +58,7 @@ pub mod suggestion_cards;
 pub mod summary_header;
 pub mod text_bridge;
 pub use tg_app_core::history::theme;
+mod bot_waits;
 mod field_events;
 mod place_field;
 pub mod recording;
@@ -132,6 +133,8 @@ mod tests_local_and_unread;
 #[cfg(test)]
 mod tests_message_links;
 #[cfg(test)]
+mod tests_old_part;
+#[cfg(test)]
 mod tests_open_at_bottom;
 #[cfg(test)]
 mod tests_open_at_unread;
@@ -165,6 +168,8 @@ mod tests_sec3a;
 mod tests_send_box;
 #[cfg(test)]
 mod tests_shortcuts;
+#[cfg(test)]
+mod tests_slow_server;
 #[cfg(test)]
 mod tests_spoiler_snap;
 #[cfg(test)]
@@ -293,6 +298,8 @@ use crate::history::sections_ui::{
     SubsectionTabsWidget, section_now_unix,
 };
 use crate::history::theme::HistoryColors;
+use bot_waits::WaitsFor;
+use tg_app_core::bots::backend::BotRequest;
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::peer_menu::PeerMenuCaps;
 use tg_app_core::history::pending_sends::EditStart;
@@ -680,6 +687,8 @@ pub struct HistoryWidget {
     pending_callbacks: Vec<PendingHistoryCallback>,
     /// Those of the chat while another place is on screen.
     chat_callbacks: Vec<PendingHistoryCallback>,
+    /// Buttons of bots that wait for their answers, in whichever chat they are.
+    bot_waits: Vec<bot_waits::BotWait>,
     bot_commands_open: bool,
     bot_commands_opened_by_slash: bool,
     bot_commands_dismissed_for: Option<String>,
@@ -910,6 +919,7 @@ impl HistoryWidget {
             callback_cache: CallbackAnswerCache::new(),
             pending_callbacks: Vec::new(),
             chat_callbacks: Vec::new(),
+            bot_waits: Vec::new(),
             bot_commands_open: false,
             bot_commands_opened_by_slash: false,
             bot_commands_dismissed_for: None,
@@ -1910,6 +1920,9 @@ impl HistoryWidget {
                         .load_peer(peer_id, anchor, backend, peer_info.summary.kind);
                     reply_markup_dirty = true;
                 }
+                tg_app_core::history::backend::HistoryLiveUpdate::OlderMessagesFound => {
+                    self.inner.older_messages_found();
+                }
                 tg_app_core::history::backend::HistoryLiveUpdate::MessagesDeleted(ids) => {
                     self.remove_messages_with_effect(ctx, peer_id, &ids, peer_info.summary.kind);
                     // Cancel active edit/reply targeting a deleted message (`HistoryWidget::itemRemoved`).
@@ -2273,39 +2286,49 @@ impl HistoryWidget {
         let mut to = self.send_action();
         (to.reply_to, to.reply_quote, to.suggest) = (None, None, None);
         to.silent = silent;
-        let forwarded = match backend.forward_messages_to(from_peer, &msg_ids, options, &to) {
-            Ok(forwarded) => forwarded,
-            Err(err) => {
-                // Nothing went out: the text and the bar over it are back.
-                self.compose
-                    .restore_refused(comment.unwrap_or_default(), None, None);
-                if matches!(
-                    self.compose.mode,
-                    crate::history::compose::ComposeMode::Normal
-                ) {
-                    self.compose.mode = crate::history::compose::ComposeMode::Forward {
-                        from_peer,
-                        summary: forward_summary(&*backend, from_peer, msg_ids.len()),
-                        msg_ids,
-                        options,
-                    };
+        // Messages of a supergroup and of the basic group it was are two requests with two answers:
+        // the server can take one and refuse the other.
+        let (old, own): (Vec<MsgId>, Vec<MsgId>) =
+            msg_ids.into_iter().partition(|id| id.is_old_part());
+        let mut parts = [old, own].into_iter().filter(|ids| !ids.is_empty());
+        let (mut ids, mut sending) = (Vec::new(), false);
+        while let Some(msg_ids) = parts.next() {
+            let forwarded = backend.forward_messages_to(from_peer, &msg_ids, options, &to);
+            let forwarded = match forwarded {
+                Ok(forwarded) => forwarded,
+                Err(err) => {
+                    let msg_ids: Vec<MsgId> = msg_ids.into_iter().chain(parts.flatten()).collect();
+                    // These did not go out: the text and the bar over it are back.
+                    self.compose
+                        .restore_refused(comment.unwrap_or_default(), None, None);
+                    if matches!(
+                        self.compose.mode,
+                        crate::history::compose::ComposeMode::Normal
+                    ) {
+                        self.compose.mode = crate::history::compose::ComposeMode::Forward {
+                            from_peer,
+                            summary: forward_summary(&*backend, from_peer, msg_ids.len()),
+                            msg_ids,
+                            options,
+                        };
+                    }
+                    self.show_send_failure_to(&err, peer_id, &*backend, now_secs);
+                    return;
                 }
-                self.show_send_failure_to(&err, peer_id, &*backend, now_secs);
-                return;
+            };
+            ids.extend(forwarded.iter().map(|m| m.id));
+            let bar = crate::history::compose::ComposeMode::Forward {
+                from_peer,
+                summary: forward_summary(&*backend, from_peer, msg_ids.len()),
+                msg_ids,
+                options,
+            };
+            let content = submitted::SubmittedContent::Forward(bar);
+            sending |=
+                !forwarded.is_empty() && self.remember_submitted(to.place, &forwarded, content);
+            for message in forwarded {
+                self.show_sent(message, kind);
             }
-        };
-        let ids: Vec<MsgId> = forwarded.iter().map(|m| m.id).collect();
-        let bar = crate::history::compose::ComposeMode::Forward {
-            from_peer,
-            summary: forward_summary(&*backend, from_peer, msg_ids.len()),
-            msg_ids,
-            options,
-        };
-        let content = submitted::SubmittedContent::Forward(bar);
-        let sending =
-            !forwarded.is_empty() && self.remember_submitted(to.place, &forwarded, content);
-        for message in forwarded {
-            self.show_sent(message, kind);
         }
         if let Some(text) = comment {
             self.send_forward_comment((text, silent), backend, kind, now_secs);
@@ -3341,6 +3364,7 @@ impl HistoryWidget {
                             backend.current_unix_time().unwrap_or_else(|| {
                                 i64::from(DEFAULT_SECTION_NOW_UNIX) + now_secs.floor() as i64
                             }),
+                            backend,
                         ));
                     }
                 }
@@ -3386,12 +3410,17 @@ impl HistoryWidget {
                 Pos2::new(rect.left(), list_top),
                 Vec2::new(rect.width(), PINNED_BAR_HEIGHT),
             );
+            // `PeerData::canPinMessages` of the group the message is in.
+            let can_unpin = peer_info.can_pin
+                && !pinned[self.pinned_bar_index % pinned.len()]
+                    .msg_id
+                    .is_old_part();
             if let Some(pev) = paint_pinned_bar(
                 ui,
                 pin_rect,
                 &pinned,
                 self.pinned_bar_index,
-                peer_info.can_pin,
+                can_unpin,
                 &colors,
             ) {
                 match pev {
@@ -4594,7 +4623,7 @@ impl HistoryWidget {
         self.bot_modal = None;
         self.join_requests_box = None;
         self.pending_game_url_bot = None;
-        self.pending_callbacks.clear();
+        // Buttons just pressed still go out: they know their chat.
         self.last_inline_compose_text.clear();
         self.compose.bot_popup_active = false;
         self.sync_reply_keyboard_from_loaded(peer_id, backend);
@@ -4645,7 +4674,9 @@ impl HistoryWidget {
     }
 
     fn sync_reply_keyboard_from_loaded(&mut self, peer_id: PeerId, backend: &dyn HistoryBackend) {
-        let from_msgs = self.inner.messages().iter().rev().find_map(|m| {
+        // The buttons of the old group are gone with it (`History::lastKeyboardId`).
+        let shown = self.inner.messages().iter().rev();
+        let from_msgs = shown.take_while(|m| !m.id.is_old_part()).find_map(|m| {
             m.extra
                 .reply_markup
                 .as_ref()
@@ -4680,8 +4711,9 @@ impl HistoryWidget {
         now_secs: f64,
         now_ms_u64: u64,
     ) -> Option<HistoryAction> {
-        if self.pending_callbacks.is_empty() {
-            return None;
+        let answered = self.take_bot_answers(backend, now_secs);
+        if answered.is_some() || self.pending_callbacks.is_empty() {
+            return answered;
         }
         let mut remaining = Vec::new();
         let mut ready = Vec::new();
@@ -4696,62 +4728,11 @@ impl HistoryWidget {
 
         let mut out_action = None;
         for item in ready {
-            self.list_mut()
-                .inline_kb_state_mut()
-                .clear_loading(item.msg_id, item.row, item.col);
-            if let Some(act) = self.execute_bot_callback_now(
-                &item.request,
-                item.bot_id,
-                &item.bot_name,
-                item.bot_verified,
-                item.bot_trusted_for_game,
-                backend,
-                now_secs,
-                now_ms_u64,
-            ) {
-                out_action = Some(act);
-            }
+            let request = BotRequest::Callback(item.request.clone());
+            let act = self.ask_bot(request, WaitsFor::Callback(item), backend, now_secs);
+            out_action = act.or(out_action);
         }
         out_action
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn execute_bot_callback_now(
-        &mut self,
-        request: &CallbackQueryRequest,
-        bot_id: PeerId,
-        bot_name: &str,
-        bot_verified: bool,
-        bot_trusted_for_game: bool,
-        backend: &mut dyn HistoryBackend,
-        now_secs: f64,
-        now_ms_u64: u64,
-    ) -> Option<HistoryAction> {
-        let bots_be = backend.as_bots_backend_mut()?;
-        match bots_be.send_callback_query(request) {
-            Ok(answer) => {
-                let cache_key = CallbackCacheKey {
-                    item_id: tg_bots::stand_in::FullMsgId::new(request.peer_id, request.msg_id),
-                    is_game: request.is_game,
-                    data: request.data.clone().unwrap_or_default(),
-                };
-                self.callback_cache
-                    .insert(cache_key, answer.clone(), now_ms_u64 / 1_000);
-                self.apply_bot_callback_answer(
-                    request,
-                    &answer,
-                    bot_id,
-                    bot_name,
-                    bot_verified,
-                    bot_trusted_for_game,
-                    now_secs,
-                )
-            }
-            Err(err) => {
-                let _ = tg_app_core::user_error::bot_callback(&err);
-                None
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4876,37 +4857,31 @@ impl HistoryWidget {
                     ));
                     return None;
                 }
-                if req.requires_password {
-                    let tried = backend
-                        .as_bots_backend_mut()?
-                        .try_callback_without_password(&req);
-                    let err = match tried {
-                        Ok(answer) => {
-                            return self.apply_bot_callback_answer(
-                                &req,
-                                &answer,
-                                bot_id,
-                                &bot_name,
-                                bot_verified,
-                                bot_trusted_for_game,
-                                now_secs,
-                            );
-                        }
-                        Err(err) => err,
-                    };
-                    self.bot_modal =
-                        Some(match tg_app_core::user_error::bot_password_blocked(&err) {
-                            Some((title, message)) => BotModalBox::CallbackAlert {
-                                bot_name: title,
-                                message,
-                            },
-                            None => BotModalBox::CallbackPassword {
-                                request: req,
-                                password_input: String::new(),
-                                error: None,
-                            },
-                        });
+                // `SendBotCallbackData`: the button waits for its answer already.
+                if self
+                    .list_mut()
+                    .inline_kb_state_mut()
+                    .is_loading(act.msg_id, act.row, act.col)
+                {
                     return None;
+                }
+                if req.requires_password {
+                    self.list_mut()
+                        .inline_kb_state_mut()
+                        .set_loading(act.msg_id, act.row, act.col, now_secs);
+                    let item = PendingHistoryCallback {
+                        msg_id: act.msg_id,
+                        row: act.row,
+                        col: act.col,
+                        request: req.clone(),
+                        bot_id,
+                        bot_name,
+                        bot_verified,
+                        bot_trusted_for_game,
+                        deliver_at_ms: now_ms_u64,
+                    };
+                    let request = BotRequest::CallbackWithoutPassword(req);
+                    return self.ask_bot(request, WaitsFor::NeedsPassword(item), backend, now_secs);
                 }
                 let cache_key = CallbackCacheKey {
                     item_id: act.msg_id,
@@ -5052,43 +5027,18 @@ impl HistoryWidget {
         backend: &mut dyn HistoryBackend,
         now_secs: f64,
     ) -> Option<HistoryAction> {
+        if self.waits_for_login(&source) {
+            return None;
+        }
         let account_name = bot_snapshot
             .map(|s| s.current_user_name.clone())
             .unwrap_or_else(|| backend.self_peer().1);
-        let bots_be = backend.as_bots_backend_mut()?;
-        match bots_be.request_url_auth(&source) {
-            Ok(result) => match handle_url_auth_request_result(source, result) {
-                UrlAuthDecision::OpenAcceptedUrl { url, .. } => {
-                    self.show_toast(format!("Authenticated redirect: {url}"), now_secs);
-                    Some(HistoryAction::OpenLink(url))
-                }
-                UrlAuthDecision::OpenDefaultUrl { url, .. } => {
-                    self.bot_modal = Some(BotModalBox::UrlConfirm {
-                        url,
-                        bot_name: bot_name.to_owned(),
-                    });
-                    None
-                }
-                UrlAuthDecision::ShowConfirmation(box_data) => {
-                    self.bot_modal = Some(BotModalBox::url_auth(*box_data, account_name));
-                    None
-                }
-                UrlAuthDecision::NoOp => None,
-            },
-            Err(err_type) => match handle_url_auth_request_error(&source, &err_type) {
-                tg_bots::callback::UrlAuthErrorAction::ShowExpiredToast => {
-                    self.show_toast("Login link has expired.", now_secs);
-                    None
-                }
-                tg_bots::callback::UrlAuthErrorAction::OpenDefaultUrl { url, .. } => {
-                    self.bot_modal = Some(BotModalBox::UrlConfirm {
-                        url,
-                        bot_name: bot_name.to_owned(),
-                    });
-                    None
-                }
-            },
-        }
+        let wait = WaitsFor::Login {
+            source: source.clone(),
+            bot_name: bot_name.to_owned(),
+            account_name,
+        };
+        self.ask_bot(BotRequest::UrlAuth(source), wait, backend, now_secs)
     }
 
     fn handle_reply_keyboard_activation(
@@ -5582,78 +5532,28 @@ impl HistoryWidget {
                         } else {
                             ""
                         };
-                        let res = backend
-                            .as_bots_backend_mut()
-                            .map(|b| b.accept_url_auth(&params));
-                        match res {
-                            Some(Ok(auth_res)) => {
-                                match handle_url_auth_accept_result(&source, auth_res) {
-                                    UrlAuthAcceptOutcome::OpenUrl { url, .. } => {
-                                        self.show_toast(
-                                            format!(
-                                                "Logged in to {}{write_note}",
-                                                data.display_name
-                                            ),
-                                            now_secs,
-                                        );
-                                        Some(HistoryAction::OpenLink(url))
-                                    }
-                                    UrlAuthAcceptOutcome::ShowSuccessToast => {
-                                        self.show_toast(
-                                            format!("Authorization succeeded{write_note}"),
-                                            now_secs,
-                                        );
-                                        None
-                                    }
-                                    UrlAuthAcceptOutcome::DoneWithoutNavigation => {
-                                        self.show_toast("Login completed.", now_secs);
-                                        None
-                                    }
-                                }
-                            }
-                            Some(Err(err)) => {
-                                let _ = tg_app_core::user_error::accept_url_auth_button(&err);
-                                None
-                            }
-                            None => None,
-                        }
+                        let wait = WaitsFor::LoginAccepted {
+                            source,
+                            display_name: data.display_name,
+                            write_note,
+                        };
+                        self.ask_bot(BotRequest::AcceptUrlAuth(params), wait, backend, now_secs)
                     }
                 }
             }
             BotModalOutcome::CallbackPasswordSubmitted { request, password } => {
-                let sent = backend
-                    .as_bots_backend_mut()?
-                    .send_callback_query_with_password(&request, &password);
-                match sent {
-                    Ok(answer) => {
-                        let title = backend
-                            .peer_info(peer_id)
-                            .map(|info| info.summary.title)
-                            .unwrap_or_default();
-                        self.apply_bot_callback_answer(
-                            &request, &answer, peer_id, &title, false, false, now_secs,
-                        )
-                    }
-                    Err(err) => {
-                        // The box stays with the reason (`PasscodeBox::setPasswordFail`).
-                        self.bot_modal = Some(BotModalBox::CallbackPassword {
-                            request,
-                            password_input: String::new(),
-                            error: Some(tg_app_core::user_error::bot_password_failed(&err)),
-                        });
-                        None
-                    }
-                }
+                let title = backend.peer_info(peer_id).map(|info| info.summary.title);
+                let wait = WaitsFor::Password {
+                    request: request.clone(),
+                    peer_id,
+                    title: title.unwrap_or_default(),
+                };
+                let request = BotRequest::CallbackWithPassword(request, password);
+                self.ask_bot(request, wait, backend, now_secs)
             }
             BotModalOutcome::SharePhoneConfirmed(item_id) => {
-                let ok = backend
-                    .as_bots_backend_mut()
-                    .is_some_and(|b| b.share_phone(item_id.peer, Some(item_id.msg)).is_ok());
-                if ok {
-                    self.reload_active_peer(backend);
-                    self.show_toast("Phone number shared with bot", now_secs);
-                }
-                None
+                let request = BotRequest::SharePhone(item_id.peer, Some(item_id.msg));
+                self.ask_bot(request, WaitsFor::PhoneShared(peer_id), backend, now_secs)
             }
             BotModalOutcome::ShareLocationRequested => {
                 self.start_bot_location_share(peer_id, Some(ui.ctx().clone()), now_secs);
@@ -5698,16 +5598,8 @@ impl HistoryWidget {
                 message_id,
                 target_peer,
             } => {
-                if let Some(bots_be) = backend.as_bots_backend_mut() {
-                    match bots_be.share_game_score(message_id, target_peer) {
-                        Ok(summary) => self.show_toast(summary, now_secs),
-                        Err(err) => self.show_user_error(
-                            tg_app_core::user_error::forward_media(&err, ""),
-                            now_secs,
-                        ),
-                    }
-                }
-                None
+                let request = BotRequest::ShareScore(message_id, target_peer);
+                self.ask_bot(request, WaitsFor::ScoreShared, backend, now_secs)
             }
             BotModalOutcome::CopyGameLink(link) => {
                 ui.ctx().copy_text(link.clone());
@@ -5833,6 +5725,7 @@ impl HistoryWidget {
                         backend.current_unix_time().unwrap_or_else(|| {
                             i64::from(DEFAULT_SECTION_NOW_UNIX) + now_secs.floor() as i64
                         }),
+                        backend,
                     ));
                 }
                 InnerEvent::Moderate(msg_ids) => {
@@ -6181,6 +6074,7 @@ impl HistoryWidget {
                         .map(|m| m.reactions.clone())
                         .unwrap_or_default();
                     let can_moderate = peer_info.can_delete
+                        && !msg_id.is_old_part()
                         && matches!(peer_info.summary.kind, PeerKind::Group | PeerKind::Channel);
                     let has_paid = summary.iter().any(|r| r.emoji == "⭐" || r.emoji == "★");
                     let paid_privacy = if has_paid {
@@ -6417,6 +6311,11 @@ impl HistoryWidget {
                         peer: peer_id,
                         msg: msg_id,
                     });
+                    // It waits for its answer already.
+                    let buttons = self.list_mut().inline_kb_state_mut();
+                    if buttons.is_loading(bot_full, 0, 0) {
+                        continue;
+                    }
                     let req = CallbackQueryRequest {
                         peer_id: bot_full.peer,
                         msg_id: bot_full.msg,
@@ -7081,7 +6980,7 @@ impl HistoryWidget {
             })
         {
             if let CalendarBoxAction::JumpToDate { msg_id, .. } = ev {
-                let jump_id = if msg_id.0 > 0 {
+                let jump_id = if msg_id.is_regular() {
                     msg_id
                 } else {
                     MsgId::SHOW_AT_END
@@ -7713,6 +7612,7 @@ impl HistoryWidget {
         peer_info: &HistoryPeerInfo,
         is_bot: bool,
         now_unix: i64,
+        backend: &dyn HistoryBackend,
     ) -> DeleteConfirmBoxState {
         let summary = &peer_info.summary;
         let chat = delete_box::DeleteChat::from_peer(
@@ -7724,6 +7624,10 @@ impl HistoryWidget {
             is_bot,
             peer_info.can_delete,
         );
+        let chat = chat.of_messages(&msg_ids, || {
+            let old_group = backend.migrated_from(summary.id)?;
+            Some(backend.peer_info(old_group)?.can_delete)
+        });
         DeleteConfirmBoxState::for_messages(msg_ids, &chat, self.list().messages(), now_unix)
     }
 

@@ -240,6 +240,21 @@ fn a_refused_article_never_shows_the_raw_failure() {
 }
 
 #[test]
+fn a_request_without_an_answer_shows_no_technical_words() {
+    let plain = tg_lang::hardcoded::server_error();
+    for raw in [
+        "messages.migrateChat failed: request dropped",
+        "request timed out after 30s",
+        "Could not save: transport error: connection reset",
+    ] {
+        assert_eq!(visible_toast_text(raw.to_owned()).as_deref(), Some(plain));
+        assert_eq!(group_setting(raw), UserFacingError::Toast(plain.to_owned()));
+    }
+    let own = "Your request was sent to the administrators.";
+    assert_eq!(visible_toast_text(own.to_owned()).as_deref(), Some(own));
+}
+
+#[test]
 fn a_failure_in_the_background_is_told_in_plain_words() {
     let text = |error| match error {
         UserFacingError::Toast(text) => text,

@@ -43,10 +43,12 @@ pub fn resolve_double_click_action(
     msg: &HistoryMessage,
     default_reaction: &str,
 ) -> Option<HistoryQuickActionOutcome> {
-    if msg.is_service() || msg.id.0 <= 0 {
+    if msg.is_service() || !msg.id.is_regular() {
         return None;
     }
     match configured {
+        // Nobody answers in the group that is no more (`CanSendReply`).
+        DoubleClickQuickAction::Reply if msg.id.is_old_part() => None,
         DoubleClickQuickAction::Reply => Some(HistoryQuickActionOutcome::Reply(msg.id)),
         DoubleClickQuickAction::React => {
             let emoji = if default_reaction.trim().is_empty() {
@@ -225,7 +227,7 @@ pub fn show_bubble_hover_quick_actions(
     opacity: f32,
     colors: &HistoryColors,
 ) -> Option<HistoryQuickActionOutcome> {
-    if msg.is_service() || msg.id.0 <= 0 || opacity <= 0.02 {
+    if msg.is_service() || !msg.id.is_regular() || opacity <= 0.02 {
         return None;
     }
     let btn_size = 26.0;

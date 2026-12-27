@@ -89,6 +89,7 @@ pub(crate) struct SectionRequest {
 }
 
 /// The place forwards go to, when it is not named by a topic alone.
+#[derive(Clone)]
 pub(crate) struct ForwardInto {
     pub place: SendPlace,
     /// The person, in the direct messages of a channel.
@@ -298,6 +299,17 @@ impl LiveSession {
         }
         if msg_ids.iter().any(|id| id.is_local()) {
             return Err("A message that is still being sent cannot be forwarded.".to_owned());
+        }
+        if msg_ids.iter().any(|id| id.is_old_part()) {
+            if self.old_group(from_peer).is_none() {
+                return Err("It is not known yet where the older messages are.".to_owned());
+            }
+            // One request per group the messages are in (`ApiWrap::forwardMessages`).
+            let mut pending = Vec::with_capacity(msg_ids.len());
+            for (home, ids) in self.homes(from_peer, msg_ids) {
+                pending.extend(self.queue_forwards(home, &ids, to_peer, options, into.clone())?);
+            }
+            return Ok(pending);
         }
         if self.has_timed_media(from_peer, msg_ids) {
             return Err("Media with a self-destruct timer can't be forwarded.".to_owned());

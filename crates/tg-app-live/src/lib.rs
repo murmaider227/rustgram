@@ -9,14 +9,17 @@ pub mod auto_download_gate;
 mod background_deletes;
 mod background_edits;
 mod background_sends;
+mod bot_answers;
 pub mod bots;
 pub mod bridge;
 pub mod business;
 pub mod calls;
 pub mod channel_mgmt;
+mod chat_actions;
 pub mod chat_helpers;
 pub mod chat_import;
 pub mod chat_l233;
+mod chat_list_actions;
 pub mod chat_search;
 pub mod chatlists;
 pub mod clipboard_files;
@@ -45,14 +48,17 @@ pub mod inline_reactions;
 mod kept_sends;
 pub mod langpack;
 pub mod layer233_extras;
+mod link_answers;
 pub mod live_extras;
 mod local_drafts;
 mod local_fields;
 pub mod media;
 pub mod media_cache;
 pub mod media_download;
+mod message_actions;
 pub mod music_send;
 mod notify_sync;
+mod old_part;
 mod open_at_unread;
 mod open_chat_prefetch;
 mod optimistic_send;
@@ -88,6 +94,7 @@ pub mod settings_sync;
 pub mod star_gifts;
 pub mod stats;
 pub mod sticker_owner;
+mod sticker_searches;
 pub mod sticker_set_thumbs;
 pub mod stickers_reactions_extras;
 pub mod stories;
@@ -113,6 +120,8 @@ pub mod web_proxy_carrier;
 pub mod web_thumb;
 pub mod webview;
 pub mod widgets;
+#[cfg(test)]
+mod window_waits;
 pub mod wp40_polish;
 pub mod wp52_ux_extras;
 
@@ -130,6 +139,8 @@ mod tests_business_themes_conformance;
 mod tests_calls_polls_extras;
 #[cfg(test)]
 mod tests_channel_mgmt;
+#[cfg(test)]
+mod tests_chat_actions;
 #[cfg(test)]
 mod tests_chat_helpers;
 #[cfg(test)]
@@ -161,6 +172,8 @@ mod tests_history_live_diag;
 #[cfg(test)]
 mod tests_history_sections;
 #[cfg(test)]
+mod tests_later_answers;
+#[cfg(test)]
 mod tests_layer233_extras;
 #[cfg(test)]
 mod tests_live_wiring_gaps;
@@ -174,6 +187,8 @@ mod tests_media_cache;
 mod tests_music_attach;
 #[cfg(test)]
 mod tests_nonblocking;
+#[cfg(test)]
+mod tests_old_part;
 #[cfg(test)]
 mod tests_optimistic_send;
 #[cfg(test)]

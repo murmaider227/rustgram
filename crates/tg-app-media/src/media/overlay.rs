@@ -90,16 +90,16 @@ impl GalleryNavigator {
         }
     }
 
-    /// Moves to the item of message `msg_id` when it shows the same media: the chat may have it
-    /// more than once.
-    fn focus_message(&mut self, msg_id: i32) {
+    /// Moves to the item of message `msg_id` of chat `peer_id` when it shows the same media: the
+    /// gallery may have it more than once, also in both parts of a supergroup.
+    fn focus_message(&mut self, peer_id: i64, msg_id: i32) {
         let Some(id) = self.current().map(|item| item.id) else {
             return;
         };
         if let Some(index) = self
             .items
             .iter()
-            .position(|item| item.id == id && item.msg_id == msg_id)
+            .position(|item| item.id == id && item.msg_id == msg_id && item.peer_id == peer_id)
         {
             self.current_index = index;
         }
@@ -1009,7 +1009,7 @@ impl MediaOverlayWidget {
             siblings.push(item);
         }
         self.gallery = GalleryNavigator::new(siblings, item_id);
-        self.gallery.focus_message(msg_id);
+        self.gallery.focus_message(peer_id, msg_id);
         self.disappearing = disappearing
             .zip(self.gallery.current())
             .map(|(media, item)| ShownDisappearing::new(media, item, world_now_ms));
@@ -1037,7 +1037,7 @@ impl MediaOverlayWidget {
             siblings.push(item.clone());
         }
         self.gallery = GalleryNavigator::new(siblings, item.id);
-        self.gallery.focus_message(item.msg_id);
+        self.gallery.focus_message(item.peer_id, item.msg_id);
         self.open = !self.gallery.is_empty();
         self.last_world_ms = world_now_ms;
         self.controls_fade = ControlsFade::default();
@@ -1075,7 +1075,7 @@ impl MediaOverlayWidget {
         let items = filter_gallery_siblings(items, shown.id);
         if items.iter().any(|item| item.media_ref() == shown) {
             self.gallery = GalleryNavigator::new(items, shown.id);
-            self.gallery.focus_message(shown.msg_id);
+            self.gallery.focus_message(shown.peer_id, shown.msg_id);
         }
     }
 

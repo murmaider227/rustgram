@@ -3,9 +3,7 @@
 //! user wrote is lost: a refused text goes back into its field, a refused Article into the editor
 //! (`ApiWrap::sendMessage`, `fail`; `ApiWrap::sendRichMessage`, `recoverRichFailure`).
 
-use tg_app_core::history::backend::{
-    BackgroundFailure, FinishedSubmit, HistoryBackend, SendPlace, SubmitKind,
-};
+use tg_app_core::history::backend::{FinishedSubmit, HistoryBackend, SendPlace, SubmitKind};
 use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_core::user_error::{self, UserFacingError};
@@ -167,14 +165,7 @@ impl HistoryWidget {
             }
         }
         for failure in backend.take_background_failures() {
-            let error = match failure {
-                BackgroundFailure::Send { error } => user_error::unsent_message(&error),
-                BackgroundFailure::Delete {
-                    scheduled,
-                    count,
-                    error,
-                } => user_error::delete_messages(&error, count, scheduled),
-            };
+            let error = user_error::background_failure(&failure);
             self.show_user_error(error, now_secs);
         }
         self.give_back_submitted(backend);

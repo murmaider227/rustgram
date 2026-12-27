@@ -407,6 +407,7 @@ fn e2e_deep_links_resolve_invite_preview_share_settings_and_instant_view() {
             },
             &ctx,
         );
+    crate::send_wait::link_answered(harness.state_mut().workspace.controller_mut());
     step_n(&mut harness, 6);
 
     assert_eq!(
@@ -487,6 +488,7 @@ fn e2e_deep_links_resolve_invite_preview_share_settings_and_instant_view() {
         .workspace
         .controller_mut()
         .open_link("https://t.me/+InviteHashE2E");
+    crate::send_wait::link_answered(harness.state_mut().workspace.controller_mut());
     step_n(&mut harness, 6);
 
     assert!(matches!(
@@ -504,6 +506,7 @@ fn e2e_deep_links_resolve_invite_preview_share_settings_and_instant_view() {
     );
     harness.get_by_label("Join Group").click();
     step_n(&mut harness, 6);
+    crate::send_wait::link_answered(harness.state_mut().workspace.controller_mut());
 
     assert!(
         harness.state().workspace.controller().box_host().is_empty(),

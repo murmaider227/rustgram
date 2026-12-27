@@ -256,7 +256,7 @@ impl HistoryInnerWidget {
             self.load_peer(peer_id, MsgId::SHOW_AT_UNREAD, backend, peer_kind);
             return;
         }
-        let server = |m: &&HistoryMessage| m.id.0 > 0;
+        let server = |m: &&HistoryMessage| m.id.is_regular();
         let held = HeldRange {
             count: self.messages.len(),
             first: self.messages.iter().find(server).map_or(MsgId(1), |m| m.id),
@@ -362,9 +362,8 @@ impl HistoryInnerWidget {
     fn take_over(&mut self, now: HistorySlice, backend: &dyn HistoryBackend, peer_kind: PeerKind) {
         if now.unread_count > 0
             && let Some(first_unread) = now.first_unread_id
-            && first_unread.0 > 1
         {
-            self.last_inbox_read_sent = self.last_inbox_read_sent.max(MsgId(first_unread.0 - 1));
+            self.expect_unread_from(first_unread);
         }
         self.unread_count = now.unread_count;
         if let Some(owner) = &mut self.owner {
@@ -456,7 +455,7 @@ impl HistoryInnerWidget {
             .messages
             .iter()
             .filter(arrived)
-            .find(|m| !m.outgoing && m.id.0 > 0)
+            .find(|m| !m.outgoing && m.id.is_regular())
             .map(|m| m.id);
         let bar = if own || (was_at_bottom && first_unread.is_some()) {
             None

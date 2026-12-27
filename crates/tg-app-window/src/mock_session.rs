@@ -7082,6 +7082,7 @@ impl BotsBackend for SharedSessionHandle {
                 .collect(),
             total_voters: 0,
             explanation: None,
+            sending: Vec::new(),
         };
         let sent = HistoryBackend::send_message_extended(
             self,
@@ -13697,6 +13698,7 @@ fn build_initial_histories() -> (
                         },
                     ],
                     total_voters: 27,
+                    sending: Vec::new(),
                 })),
                 service: None,
                 reply: None,
@@ -13833,6 +13835,7 @@ fn build_initial_histories() -> (
                         },
                     ],
                     total_voters: 9,
+                    sending: Vec::new(),
                 })),
                 service: None,
                 reply: None,

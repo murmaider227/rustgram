@@ -189,3 +189,59 @@ fn message_with_a_file(ctrl: &WindowController) -> (PeerId, MsgId) {
         })
         .expect("a message with a file")
 }
+
+fn window_in(peer: PeerId) -> WindowController {
+    let mut ctrl = window();
+    go_to(&mut ctrl, peer);
+    ctrl
+}
+
+fn go_to(ctrl: &mut WindowController, peer: PeerId) {
+    let session = ctrl.session_mut().expect("session");
+    session.show_peer_history(peer, SectionShow::clear_stack(), MsgId::SHOW_AT_UNREAD);
+}
+
+/// The server answers after the person has opened another chat: that one stays.
+#[test]
+fn the_answer_to_a_link_does_not_replace_a_chat_opened_meanwhile() {
+    let (first, second) = (PeerId::from_user(1002), PeerId::from_user(1001));
+    let active = |ctrl: &WindowController| ctrl.session().expect("session").active_peer();
+    let links = || {
+        [
+            (
+                LinkQuestion::Username("rustgram_core".to_owned(), None),
+                WaitingLink::Open {
+                    url: "tg://resolve?domain=rustgram_core".to_owned(),
+                    is_hidden: false,
+                    force_confirm: false,
+                    telegram_only: false,
+                },
+            ),
+            (
+                LinkQuestion::Join("hash".to_owned()),
+                WaitingLink::Join {
+                    hash: "hash".to_owned(),
+                    is_group: true,
+                },
+            ),
+        ]
+    };
+    for (question, link) in links() {
+        // The person waits for it.
+        let mut ctrl = window_in(first);
+        ctrl.waiting_link = Some((question, link, first));
+        ctrl.take_link_answers();
+        assert_eq!(
+            active(&ctrl),
+            crate::mock_session::session_peers::GROUP_CORE
+        );
+    }
+    for (question, link) in links() {
+        let mut ctrl = window_in(first);
+        ctrl.waiting_link = Some((question, link, first));
+        go_to(&mut ctrl, second);
+        ctrl.take_link_answers();
+        assert!(ctrl.waiting_link.is_none());
+        assert_eq!(active(&ctrl), second);
+    }
+}

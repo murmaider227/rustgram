@@ -1307,17 +1307,20 @@ fn multi_reaction_toggle_supports_three_for_premium_and_one_for_standard() {
     let r1 = live
         .toggle_reaction(chan_peer, MsgId(42), "🔥")
         .expect("r1");
+    crate::send_wait::wait_actions(&live);
     assert!(r1.iter().any(|r| r.emoji == "🔥" && r.chosen));
 
     let r2 = live
         .toggle_reaction(chan_peer, MsgId(42), "❤️")
         .expect("r2");
+    crate::send_wait::wait_actions(&live);
     assert!(r2.iter().any(|r| r.emoji == "🔥" && r.chosen));
     assert!(r2.iter().any(|r| r.emoji == "❤️" && r.chosen));
 
     let r3 = live
         .toggle_reaction(chan_peer, MsgId(42), "🎉")
         .expect("r3");
+    crate::send_wait::wait_actions(&live);
     let chosen_emojis: Vec<&str> = r3
         .iter()
         .filter(|r| r.chosen)
@@ -1329,6 +1332,7 @@ fn multi_reaction_toggle_supports_three_for_premium_and_one_for_standard() {
     let r4 = live
         .toggle_reaction(chan_peer, MsgId(42), "👏")
         .expect("r4");
+    crate::send_wait::wait_actions(&live);
     assert!(!r4.iter().any(|r| r.emoji == "🔥" && r.chosen));
     assert!(r4.iter().any(|r| r.emoji == "❤️" && r.chosen));
     assert!(r4.iter().any(|r| r.emoji == "🎉" && r.chosen));
@@ -1348,6 +1352,7 @@ fn multi_reaction_toggle_supports_three_for_premium_and_one_for_standard() {
     let r5 = live
         .toggle_reaction(chan_peer, MsgId(42), "🎉")
         .expect("r5");
+    crate::send_wait::wait_actions(&live);
     assert_eq!(r5.iter().filter(|r| r.chosen).count(), 2);
 
     // Standard (non-premium) account: max 1 simultaneous reaction, server UpdateMessageReactions authoritative
@@ -1394,9 +1399,13 @@ fn multi_reaction_toggle_supports_three_for_premium_and_one_for_standard() {
             seq: 1,
         }),
     );
-    let s1 = live_std
+    let _ = live_std
         .toggle_reaction(chan_peer_std, MsgId(42), "🔥")
         .expect("std r1");
+    crate::send_wait::wait_actions(&live_std);
+    let answered = live_std.load_slice_around(chan_peer_std, MsgId(42), 0, 0);
+    let s1 = answered.messages.iter().find(|m| m.id == MsgId(42));
+    let s1 = &s1.expect("message 42").reactions;
     let fire_count = s1
         .iter()
         .find(|r| r.emoji == "🔥")
@@ -1571,6 +1580,7 @@ fn poll_votes_retract_vote_and_stop_poll() {
     );
     live.retract_poll_vote(chan_peer, MsgId(43))
         .expect("retract poll vote");
+    crate::send_wait::wait_actions(&live);
 
     let vote_bytes = rpc
         .recorded()
@@ -1612,6 +1622,7 @@ fn poll_votes_retract_vote_and_stop_poll() {
         }),
     );
     live.stop_poll(chan_peer, MsgId(43)).expect("stop poll");
+    crate::send_wait::wait_actions(&live);
 
     let edit_bytes = rpc
         .recorded()
@@ -1734,6 +1745,7 @@ fn reactions_list_and_poll_voters_widgets_paginate_and_filter_cleanly() {
         ],
         total_voters: 2,
         explanation: None,
+        sending: Vec::new(),
     };
     let mut p_widget = PollVotersWidget::new(
         PeerId::from_chat(1),

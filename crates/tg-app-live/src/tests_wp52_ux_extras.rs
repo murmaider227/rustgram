@@ -333,10 +333,12 @@ fn wp52_dialog_quick_actions_dispatch_expected_tl_rpcs() {
     // 1. Mute -> account.updateNotifySettings
     rpc.enqueue_ok(tl_fns::account::UpdateNotifySettings::CONSTRUCTOR_ID, &true);
     assert!(live.toggle_mute_dialog(peer));
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
 
     // 2. Pin -> messages.toggleDialogPin
     rpc.enqueue_ok(tl_fns::messages::ToggleDialogPin::CONSTRUCTOR_ID, &true);
     assert!(live.toggle_pin(peer, DialogListQuery::Filter(FilterId::ALL)));
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
 
     // 3. Mark read -> messages.readHistory
     rpc.enqueue_ok(
@@ -355,6 +357,7 @@ fn wp52_dialog_quick_actions_dispatch_expected_tl_rpcs() {
     // 4. Mark unread -> messages.markDialogUnread
     rpc.enqueue_ok(tl_fns::messages::MarkDialogUnread::CONSTRUCTOR_ID, &true);
     live.mark_dialog_unread(peer);
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
 
     // 5. Archive -> folders.editPeerFolders
     rpc.enqueue_ok(
@@ -362,6 +365,7 @@ fn wp52_dialog_quick_actions_dispatch_expected_tl_rpcs() {
         &empty_updates(),
     );
     assert!(live.toggle_archive(peer));
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
 
     let ctors: Vec<u32> = rpc
         .recorded_calls()
@@ -391,6 +395,7 @@ fn wp52_history_quick_react_sends_messages_send_reaction() {
         &empty_updates(),
     );
     let _ = live.toggle_reaction(peer, MsgId(50), "❤️");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
 
     let calls = rpc.recorded_calls();
     assert!(

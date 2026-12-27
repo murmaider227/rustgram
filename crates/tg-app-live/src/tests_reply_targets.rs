@@ -19,7 +19,7 @@ use tg_tl::{
     Deserializable, Identifiable, RemoteCall, Serializable, enums as tl_enums, functions as tl_fns,
     types as tl_types,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::LiveSession;
 use tg_app_core::history::backend::{HistoryBackend, HistoryLiveUpdate, HistoryMessage};
@@ -41,15 +41,50 @@ pub(super) struct FakeRpcClient {
     recorded: Recorded,
     handler: Arc<Mutex<Option<Arc<Handler>>>>,
     updates_tx: broadcast::Sender<tl_enums::Updates>,
+    /// Requests wait for their answers while this is `true`.
+    held: Arc<watch::Sender<bool>>,
+    /// The error of a request the handler does not answer.
+    refusal: Arc<Mutex<Option<&'static str>>>,
+    /// The server never answers this request.
+    silent: Arc<Mutex<Option<u32>>>,
 }
 
 impl FakeRpcClient {
+    /// Answers wait from now on, without blocking a thread, until [`Self::answer`].
+    pub(super) fn hold(&self) {
+        self.held.send_replace(true);
+    }
+
+    pub(super) fn answer(&self) {
+        self.held.send_replace(false);
+    }
+
+    /// Requests without an answer of the handler are refused with this error; `None`: the
+    /// connection is lost.
+    pub(super) fn refuse_with(&self, error: Option<&'static str>) {
+        *self.refusal.lock().expect("refusal") = error;
+    }
+
+    pub(super) fn never_answer(&self, ctor: u32) {
+        *self.silent.lock().expect("silent") = Some(ctor);
+    }
+
+    /// The requests so far, without those the session makes by itself.
+    pub(super) fn constructors(&self) -> Vec<u32> {
+        let recorded = self.recorded.lock().expect("recorded");
+        let all = recorded.iter().map(|(ctor, _)| *ctor);
+        all.filter(|&ctor| !is_background_request(ctor)).collect()
+    }
+
     pub(super) fn new() -> Self {
         let (updates_tx, _) = broadcast::channel(16);
         Self {
             recorded: Arc::new(Mutex::new(Vec::new())),
             handler: Arc::new(Mutex::new(None)),
             updates_tx,
+            held: Arc::new(watch::Sender::new(false)),
+            refusal: Arc::default(),
+            silent: Arc::default(),
         }
     }
 
@@ -85,12 +120,20 @@ impl RpcClient for FakeRpcClient {
             .lock()
             .expect("recorded")
             .push((ctor, bytes.clone()));
+        if *self.silent.lock().expect("silent") == Some(ctor) {
+            std::future::pending::<()>().await;
+        }
+        let mut held = self.held.subscribe();
+        held.wait_for(|held| !*held).await.expect("held");
+        let refusal = *self.refusal.lock().expect("refusal");
         let handler = self.handler.lock().expect("handler").clone();
         match handler.and_then(|h| h(ctor, &bytes)) {
             Some(raw) => {
                 R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
             }
-            None => Err(InvocationError::Dropped),
+            None => Err(refusal.map_or(InvocationError::Dropped, |name| {
+                InvocationError::Rpc(tg_api::rpc::RpcError::new(400, name))
+            })),
         }
     }
 

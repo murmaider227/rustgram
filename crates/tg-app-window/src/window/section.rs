@@ -59,13 +59,13 @@ impl SectionMemento {
         }
     }
 
-    /// Shows `new` where `old` was shown. A message of `old` does not exist in `new`.
+    /// Shows `new` where `old` was shown. A message of `old` is one of the older part of `new`.
     pub(crate) fn replace_peer(&mut self, old: PeerId, new: PeerId) {
         match self {
             Self::PeerHistory { peer_id, msg_id } if *peer_id == old => {
                 *peer_id = new;
-                if msg_id.0 > 0 {
-                    *msg_id = MsgId::SHOW_AT_UNREAD;
+                if msg_id.0 > 0 && *msg_id != MsgId::SHOW_AT_END {
+                    *msg_id = msg_id.to_old_part().unwrap_or(MsgId::SHOW_AT_UNREAD);
                 }
             }
             Self::PeerInfo { peer_id, .. } | Self::Statistics { peer_id, .. }

@@ -30,6 +30,7 @@ use crate::chat_helpers::{
     count_saved_gifs_hash, count_stickers_hash, hash_init, hash_update_u64,
 };
 use crate::session::LiveSession;
+use crate::window_waits::in_background;
 use tg_app_core::chat_helpers::backend::{ChatHelpersBackend, StickerMedia};
 use tg_app_core::history::backend::HistoryBackend;
 use tg_app_core::settings::backend::SettingsBackend;
@@ -964,6 +965,8 @@ fn test_search_sticker_sets_and_get_stickers_by_emoji() {
         }),
     );
 
+    let _ = live.stickers_for_emoji("🔥");
+    assert!(live.wait_panel_background_idle(std::time::Duration::from_secs(10)));
     let hits = live.stickers_for_emoji("🔥");
     assert_eq!(hits, vec![ChatDocId(5001)]);
     assert!(live.sticker_document(ChatDocId(5001)).is_some());
@@ -1001,6 +1004,8 @@ fn test_search_sticker_sets_and_get_stickers_by_emoji() {
             },
         ),
     );
+    let _ = live.search_stickers("nebula");
+    assert!(live.wait_panel_background_idle(std::time::Duration::from_secs(10)));
     let search_hits = live.search_stickers("nebula");
     assert!(search_hits.contains(&ChatDocId(5002)));
     assert_eq!(
@@ -1079,6 +1084,8 @@ fn test_saved_gifs_save_gif_and_at_gif_inline_search() {
         }),
     );
 
+    let _ = live.search_gifs("cats");
+    assert!(live.wait_panel_background_idle(std::time::Duration::from_secs(10)));
     let found = live.search_gifs("cats");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, ChatDocId(6002));
@@ -2088,7 +2095,7 @@ fn test_hash_not_modified_for_saved_gifs_emoji_stickers_and_search_sets() {
         }),
     );
     assert_eq!(
-        live.fetch_stickers_by_emoji("🎯").expect("emoji fetch"),
+        in_background(|| live.fetch_stickers_by_emoji("🎯")).expect("emoji fetch"),
         vec![ChatDocId(5201)]
     );
 
@@ -2101,8 +2108,7 @@ fn test_hash_not_modified_for_saved_gifs_emoji_stickers_and_search_sets() {
         &tl_enums::messages::Stickers::NotModified,
     );
     assert_eq!(
-        live.fetch_stickers_by_emoji("🎯")
-            .expect("emoji not modified"),
+        in_background(|| live.fetch_stickers_by_emoji("🎯")).expect("emoji not modified"),
         vec![ChatDocId(5201)]
     );
     let emoji_reqs = fake.recorded_requests_of(tl_fns::messages::GetStickers::CONSTRUCTOR_ID);
@@ -2138,8 +2144,7 @@ fn test_hash_not_modified_for_saved_gifs_emoji_stickers_and_search_sets() {
         ),
     );
     assert_eq!(
-        live.search_sticker_sets("cosmos", false)
-            .expect("search sets"),
+        in_background(|| live.search_sticker_sets("cosmos", false)).expect("search sets"),
         vec![StickerSetId(52_002)]
     );
 
@@ -2152,7 +2157,7 @@ fn test_hash_not_modified_for_saved_gifs_emoji_stickers_and_search_sets() {
         &tl_enums::messages::FoundStickerSets::NotModified,
     );
     assert_eq!(
-        live.search_sticker_sets("cosmos", false)
+        in_background(|| live.search_sticker_sets("cosmos", false))
             .expect("search sets not modified"),
         vec![StickerSetId(52_002)]
     );

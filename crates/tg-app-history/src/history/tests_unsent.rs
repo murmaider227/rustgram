@@ -783,3 +783,38 @@ fn a_forward_kept_over_a_restart_is_in_the_bar_of_its_chat() {
     widget.save_unsent(&mut backend);
     assert_eq!(backend.forward_bars.get(&peer), Some(&kept));
 }
+
+/// Messages of a supergroup and of the basic group it was go out in two requests. The server took
+/// one and refused the other: only the refused ones are offered again, or the others would be
+/// there twice.
+#[test]
+fn of_a_forward_from_both_parts_only_the_refused_one_comes_back() {
+    let (mut backend, peer, _) = backend();
+    backend.sends_in_background = true;
+    let ctx = egui::Context::default();
+    let mut widget = HistoryWidget::new();
+    frame(&mut widget, &mut backend, &ctx, peer, Vec::new());
+    let own = originals(&widget)[0];
+    let old = MsgId(own.0).to_old_part().expect("a server id");
+    let mut before = widget.find_loaded_message(own).expect("loaded").clone();
+    before.id = old;
+    backend.inner.push_message(peer, before);
+    widget
+        .compose
+        .start_forward(peer, vec![old, own], "2 messages".to_owned());
+    frame(&mut widget, &mut backend, &ctx, peer, Vec::new());
+    frame(&mut widget, &mut backend, &ctx, peer, enter());
+
+    let refused = answered(peer, local(1), SubmitKind::Forward, true);
+    let taken = answered(peer, local(2), SubmitKind::Forward, false);
+    backend.finished.extend([refused, taken]);
+    let not_sent = HistoryLiveUpdate::LocalMessageNotSent(local(1));
+    backend.updates.push(not_sent);
+    frame(&mut widget, &mut backend, &ctx, peer, Vec::new());
+    frame(&mut widget, &mut backend, &ctx, peer, Vec::new());
+    let ComposeMode::Forward { msg_ids, .. } = &widget.compose.mode else {
+        panic!("no forward bar: {:?}", widget.compose.mode);
+    };
+    assert_eq!(*msg_ids, [old]);
+    assert!(widget.submitted_messages.is_empty());
+}

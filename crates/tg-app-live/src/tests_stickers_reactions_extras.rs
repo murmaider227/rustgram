@@ -33,6 +33,7 @@ use tg_tl::{
 use tokio::sync::broadcast;
 
 use crate::session::LiveSession;
+use crate::window_waits::in_background;
 use tg_app_core::chat_helpers::backend::{
     AttachedStickersMedia, CLOUD_SEARCH_PAGE_LIMIT, ChatHelpersBackend, DefaultEmojiCatalogKind,
     DefaultTagReaction, OLD_FEATURED_LOAD_LIMIT, PaidReactionPrivacy, SearchStickersRequest,
@@ -341,7 +342,7 @@ fn search_stickers_remote_exact_tl_bytes_not_modified_error_reset_and_doc_pool()
         offset: 0,
         limit: 0, // should default to CLOUD_SEARCH_PAGE_LIMIT (50)
     };
-    let page1 = live.search_stickers_remote(&req).expect("first search");
+    let page1 = in_background(|| live.search_stickers_remote_live(&req)).expect("first search");
     assert_eq!(page1.stickers, vec![ChatDocId(7001), ChatDocId(7002)]);
     assert_eq!(page1.next_offset, Some(2));
     assert_eq!(page1.hash, server_hash);
@@ -376,7 +377,7 @@ fn search_stickers_remote_exact_tl_bytes_not_modified_error_reset_and_doc_pool()
     assert_eq!(recorded[0], expected_first.to_bytes());
 
     // Inside TTL: cached hit sends 0 extra RPCs.
-    let cached_hit = live.search_stickers_remote(&req).expect("cached hit");
+    let cached_hit = in_background(|| live.search_stickers_remote_live(&req)).expect("cached hit");
     assert_eq!(cached_hit.stickers, page1.stickers);
     assert_eq!(
         rpc.recorded_of(tl_fns::messages::SearchStickers::CONSTRUCTOR_ID)
@@ -394,7 +395,8 @@ fn search_stickers_remote_exact_tl_bytes_not_modified_error_reset_and_doc_pool()
             },
         ),
     );
-    let revalidated = live.search_stickers_remote(&req).expect("not modified");
+    let revalidated =
+        in_background(|| live.search_stickers_remote_live(&req)).expect("not modified");
     assert!(revalidated.not_modified);
     assert_eq!(revalidated.stickers, vec![ChatDocId(7001), ChatDocId(7002)]);
     assert_eq!(revalidated.next_offset, Some(2));
@@ -417,7 +419,7 @@ fn search_stickers_remote_exact_tl_bytes_not_modified_error_reset_and_doc_pool()
         420,
         "FLOOD_WAIT_5",
     );
-    assert!(live.search_stickers_remote(&req).is_err());
+    assert!(in_background(|| live.search_stickers_remote_live(&req)).is_err());
 
     rpc.enqueue_ok(
         tl_fns::messages::SearchStickers::CONSTRUCTOR_ID,
@@ -427,7 +429,8 @@ fn search_stickers_remote_exact_tl_bytes_not_modified_error_reset_and_doc_pool()
             stickers: vec![make_sticker_doc(7003, 17003, "🐈", 801, false)],
         }),
     );
-    let after_err = live.search_stickers_remote(&req).expect("retry after err");
+    let after_err =
+        in_background(|| live.search_stickers_remote_live(&req)).expect("retry after err");
     assert_eq!(after_err.stickers, vec![ChatDocId(7003)]);
     let recorded = rpc.recorded_of(tl_fns::messages::SearchStickers::CONSTRUCTOR_ID);
     assert_eq!(recorded.len(), 4);
@@ -451,9 +454,8 @@ fn search_stickers_remote_exact_tl_bytes_not_modified_error_reset_and_doc_pool()
         offset: 5,
         limit: 20,
     };
-    let emoji_page = live
-        .search_stickers_remote(&emoji_req)
-        .expect("emoji search");
+    let emoji_page =
+        in_background(|| live.search_stickers_remote_live(&emoji_req)).expect("emoji search");
     assert_eq!(emoji_page.stickers, vec![ChatDocId(7101)]);
     assert_eq!(emoji_page.next_offset, Some(10));
     assert_eq!(emoji_page.hash, count_document_vector_hash(&[7101]) as i64);
@@ -495,8 +497,7 @@ fn search_emoji_sticker_sets_exact_tl_bytes_not_modified_and_hydration() {
         ),
     );
 
-    let first = live
-        .search_emoji_sticker_sets("star", true)
+    let first = in_background(|| live.search_emoji_sticker_sets_live("star", true))
         .expect("searchEmojiStickerSets");
     assert_eq!(first.set_ids, vec![StickerSetId(910)]);
     assert_eq!(first.hash, server_hash);
@@ -518,9 +519,8 @@ fn search_emoji_sticker_sets_exact_tl_bytes_not_modified_and_hydration() {
         tl_fns::messages::SearchEmojiStickerSets::CONSTRUCTOR_ID,
         &tl_enums::messages::FoundStickerSets::NotModified,
     );
-    let second = live
-        .search_emoji_sticker_sets("star", true)
-        .expect("not modified");
+    let second =
+        in_background(|| live.search_emoji_sticker_sets_live("star", true)).expect("not modified");
     assert!(second.not_modified);
     assert_eq!(second.set_ids, vec![StickerSetId(910)]);
     assert_eq!(second.hash, server_hash);
@@ -1350,6 +1350,7 @@ fn paid_reaction_privacy_get_toggle_and_live_update_push() {
         )
         .expect("toggle self peer -> default")
     );
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
 
     let recorded_toggle =
         rpc.recorded_of(tl_fns::messages::TogglePaidReactionPrivacy::CONSTRUCTOR_ID);

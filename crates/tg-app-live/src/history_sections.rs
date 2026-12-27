@@ -34,6 +34,8 @@ use tracing::debug;
 use crate::background_edits::Edit;
 use crate::background_sends::{MediaSend, MediaSource, action_place};
 use crate::bridge::LiveBridgeState;
+use crate::chat_actions::{Change, Lane, Thing, ask_updates};
+use crate::chat_list_actions::changed;
 use crate::convert::{
     avatar_rgb_for_color_index, data_text_to_ui_text, from_data_msg, from_data_peer,
     history_messages_ordered, initials_from_name, known_peer_ids, message_to_history_message,
@@ -48,7 +50,7 @@ use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::backend::{
     HistoryMedia, HistoryMessage, PollAttachment, PollOption, SendMessageExtended,
 };
-use tg_app_core::history::pending_sends::{SendAction, SendPlace, SubmitKind};
+use tg_app_core::history::pending_sends::{ChatAction, SendAction, SendPlace, SubmitKind};
 use tg_app_core::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, AdminLogFilterFlags, CreatePollRequest,
     FORUM_GENERAL_TOPIC_ID, FORUM_TOPIC_ICON_COLORS, ForumTopic, ForumTopicIconEntry,
@@ -1527,15 +1529,31 @@ impl LiveSession {
             topic_id: topic_root_id.0,
             pinned,
         };
-        let updates = invoke_rpc(self, req)?;
-        let state = sections_state_for(self);
-        write_session(self, |session| {
-            if let Ok(mut guard) = state.lock() {
-                apply_tl_updates_container(session, &mut guard, &updates);
-                apply_forum_topic_pin_state(&mut guard, peer_id, topic_root_id, pinned);
+        let peer = to_data_peer(peer_id);
+        let _click = self.chat_actions.click();
+        let place = topic_pins(self, peer_id)
+            .iter()
+            .position(|&id| id == topic_root_id);
+        let show = move |live: &Self, place: Option<usize>| {
+            let mut order = topic_pins(live, peer_id);
+            order.retain(|&id| id != topic_root_id);
+            if let Some(place) = place {
+                order.insert(place.min(order.len()), topic_root_id);
             }
-        });
-        self.bridge_state().notify_ui();
+            show_topic_pins(live, peer_id, order);
+        };
+        let change = Change::new(
+            Lane::Chat(peer),
+            ChatAction::PinTopic,
+            move |live| show(live, pinned.then_some(0)),
+            move |live| {
+                if topic_pins(live, peer_id).contains(&topic_root_id) == pinned {
+                    show(live, place);
+                }
+            },
+            move |live| ask_updates(live, req),
+        );
+        self.act(change.of(Thing::TopicPinned(peer, topic_root_id)));
         Ok(pinned)
     }
 
@@ -1570,20 +1588,34 @@ impl LiveSession {
         let Some(peer) = input_peer(self, peer_id) else {
             return Err("Forum peer not found in session.".to_owned());
         };
-        let req = tl_fns::messages::ReorderPinnedForumTopics {
-            force,
-            peer,
-            order: order.iter().map(|m| m.0).collect(),
+        let input_peer = peer;
+        let peer = to_data_peer(peer_id);
+        let _click = self.chat_actions.click();
+        let before = topic_pins(self, peer_id);
+        let after = order.to_vec();
+        let back = (after.clone(), before.clone());
+        let show = move |live: &Self, from: &[MsgId], to: &[MsgId]| {
+            // Topics that were pinned or unpinned meanwhile stay so.
+            let order = changed(from, to, &topic_pins(live, peer_id));
+            show_topic_pins(live, peer_id, order);
         };
-        let updates = invoke_rpc(self, req)?;
-        let state = sections_state_for(self);
-        write_session(self, |session| {
-            if let Ok(mut guard) = state.lock() {
-                apply_tl_updates_container(session, &mut guard, &updates);
-                apply_forum_pinned_order(&mut guard, peer_id, order.to_vec());
-            }
-        });
-        self.bridge_state().notify_ui();
+        let change = Change::new(
+            Lane::Chat(peer),
+            ChatAction::OrderPins,
+            move |live| show(live, &before, &after),
+            move |live| show(live, &back.0, &back.1),
+            move |live| {
+                let order = topic_pins(&live, peer_id);
+                let request = tl_fns::messages::ReorderPinnedForumTopics {
+                    force,
+                    peer: input_peer,
+                    order: order.iter().map(|id| id.0).collect(),
+                };
+                ask_updates(live, request)
+            },
+        );
+        let change = change.of(Thing::TopicOrder(peer));
+        self.act(change.sends_the_screen());
         Ok(())
     }
 
@@ -2740,6 +2772,7 @@ impl LiveSession {
                 options,
                 total_voters: 0,
                 explanation: solution,
+                sending: Vec::new(),
             }),
             options: SendMediaOptions::of(action),
             update_stickersets_order: false,
@@ -4361,6 +4394,20 @@ fn index_poll_message(
     let pair = (peer_id, msg_id);
     if !list.contains(&pair) {
         list.push(pair);
+    }
+}
+
+/// The pinned topics of a forum in their order.
+fn topic_pins(live: &LiveSession, peer_id: PeerId) -> Vec<MsgId> {
+    let state = sections_state_for(live);
+    let guard = state.lock().ok();
+    let order = guard.and_then(|g| g.forum_pinned_order.get(&peer_id).cloned());
+    order.unwrap_or_default()
+}
+
+fn show_topic_pins(live: &LiveSession, peer_id: PeerId, order: Vec<MsgId>) {
+    if let Ok(mut guard) = sections_state_for(live).lock() {
+        apply_forum_pinned_order(&mut guard, peer_id, order);
     }
 }
 

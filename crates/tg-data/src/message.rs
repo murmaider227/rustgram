@@ -467,6 +467,8 @@ pub struct PollData {
     pub close_date: Option<TimeId>,
     /// Current results.
     pub results: PollResults,
+    /// The own vote that is on its way to the server (`PollData::sendingVotes`).
+    pub sending: Vec<Vec<u8>>,
     /// Media attached to the poll (`messageMediaPoll.attached_media`).
     pub attached_media: Option<Box<PollMedia>>,
     /// Media attached to answers (`pollAnswer.media`), by the answer's `option` bytes.

@@ -739,6 +739,7 @@ impl MockSectionsData {
             options,
             total_voters: 0,
             explanation: req.explanation,
+            sending: Vec::new(),
         };
         let id = self.alloc_id();
         Ok(HistoryMessage {

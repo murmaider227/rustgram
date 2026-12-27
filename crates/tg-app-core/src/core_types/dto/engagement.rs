@@ -151,6 +151,7 @@ pub struct UnreadThingsCounts {
 }
 
 /// Outcome of draining `messages.AffectedHistory` for `readMentions`/`readReactions`/`readPollVotes`.
+/// All zero when the request goes out in the background: the pages are not known yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UnreadThingsReadResult {
     /// Number of RPC pages executed before `affected.offset <= 0`.

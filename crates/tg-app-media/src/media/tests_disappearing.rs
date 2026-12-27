@@ -273,8 +273,17 @@ fn the_gallery_opens_at_the_message_and_not_at_the_first_with_the_same_photo() {
             .expect("item")
     };
     let mut gallery = crate::media::overlay::GalleryNavigator::new(vec![at(5), at(8), at(9)], ID);
-    gallery.focus_message(8);
+    gallery.focus_message(PEER, 8);
     assert_eq!(gallery.current().map(|item| item.msg_id), Some(8));
-    gallery.focus_message(700);
+    gallery.focus_message(PEER, 700);
     assert_eq!(gallery.current().map(|item| item.msg_id), Some(8));
+
+    // A supergroup and the group it was have a message 5 each.
+    let new = MediaItem {
+        peer_id: PEER + 1,
+        ..at(5)
+    };
+    let mut gallery = crate::media::overlay::GalleryNavigator::new(vec![at(5), new], ID);
+    gallery.focus_message(PEER + 1, 5);
+    assert_eq!(gallery.current().map(|item| item.peer_id), Some(PEER + 1));
 }

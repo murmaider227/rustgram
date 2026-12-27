@@ -398,7 +398,7 @@ struct ParticipantsCacheEntry {
 /// Decoded RGBA8 animation frame `(width, height, rgba_bytes)`.
 type GifFrameRgba = (u32, u32, Vec<u8>);
 
-struct LiveChatHelpersInner {
+pub(crate) struct LiveChatHelpersInner {
     store: StickersStore,
     doc_meta: HashMap<ChatDocId, LiveDocumentMeta>,
     sticker_keywords: HashMap<ChatDocId, Vec<String>>,
@@ -408,6 +408,7 @@ struct LiveChatHelpersInner {
     gif_frames_cache: HashMap<ChatDocId, Option<Vec<GifFrameRgba>>>,
     gif_frames_in_flight: HashSet<ChatDocId>,
     panel_refreshes_in_flight: HashSet<PanelRefresh>,
+    pub(crate) searches: crate::sticker_searches::Searches,
     // Bumped by `invalidate_all`; a panel refresh that started before the bump re-marks its
     // timestamps stale when it finishes, so the invalidation is not lost.
     invalidation_epoch: u64,
@@ -452,6 +453,7 @@ impl LiveChatHelpersInner {
             gif_frames_cache: HashMap::new(),
             gif_frames_in_flight: HashSet::new(),
             panel_refreshes_in_flight: HashSet::new(),
+            searches: crate::sticker_searches::Searches::default(),
             invalidation_epoch: 0,
             emoji_statuses_sync: tg_api::cached_lists::EmojiStatusesSync::default(),
             stickers_by_emoji: HashMap::new(),
@@ -488,10 +490,10 @@ impl LiveChatHelpersInner {
 
 /// Shared live cache state for stickers, custom emoji, GIFs, and mention participants.
 pub(super) struct LiveChatHelpersState {
-    inner: Mutex<LiveChatHelpersInner>,
+    pub(crate) inner: Mutex<LiveChatHelpersInner>,
     doc_pool: StickerDocPool,
     /// Signalled whenever a panel refresh or a GIF frame download finishes.
-    background_idle: Condvar,
+    pub(crate) background_idle: Condvar,
 }
 
 impl LiveChatHelpersState {
@@ -1143,7 +1145,7 @@ impl LiveSession {
         })
     }
 
-    fn ch_state(&self) -> &Arc<LiveChatHelpersState> {
+    pub(crate) fn ch_state(&self) -> &Arc<LiveChatHelpersState> {
         &self.chat_helpers.state
     }
 
@@ -1205,7 +1207,9 @@ impl LiveSession {
         state
             .background_idle
             .wait_timeout_while(g, timeout, |g| {
-                !g.panel_refreshes_in_flight.is_empty() || !g.gif_frames_in_flight.is_empty()
+                !g.panel_refreshes_in_flight.is_empty()
+                    || !g.gif_frames_in_flight.is_empty()
+                    || g.searches.are_running()
             })
             .is_ok_and(|(_, res)| !res.timed_out())
     }
@@ -2125,6 +2129,52 @@ impl LiveSession {
                 Ok(set_ids)
             }
         }
+    }
+
+    /// The sets found before for `query`, and whether the server is to be asked.
+    pub(crate) fn known_sticker_sets(&self, query: &str) -> (Vec<StickerSetId>, bool) {
+        let Ok(g) = self.ch_state().inner.lock() else {
+            return (Vec::new(), false);
+        };
+        match g.search_sets_cache.get(&(query.to_lowercase(), false)) {
+            Some(entry) => {
+                let stale = StickersStore::update_needed(entry.received_ms, g.now_ms());
+                (entry.set_ids.clone(), stale)
+            }
+            None => (Vec::new(), true),
+        }
+    }
+
+    /// The stickers found before for an emoji, and whether the server is to be asked.
+    pub(crate) fn known_stickers_by_emoji(&self, emoticon: &str) -> (Vec<ChatDocId>, bool) {
+        let emoticon = strip_skin_tone(emoticon.trim());
+        let Ok(g) = self.ch_state().inner.lock() else {
+            return (Vec::new(), false);
+        };
+        match g.stickers_by_emoji.get(&emoticon) {
+            Some(entry) => {
+                let until = entry.received_ms + STICKERS_BY_EMOJI_TIMEOUT_MS;
+                let stale = entry.received_ms == 0 || g.now_ms() >= until;
+                (entry.docs.clone(), stale)
+            }
+            None => (Vec::new(), true),
+        }
+    }
+
+    /// The GIFs found before for `query`, and whether the server is to be asked.
+    pub(crate) fn known_gifs(&self, query: &str) -> (Vec<GifItem>, bool) {
+        let Ok(g) = self.ch_state().inner.lock() else {
+            return (Vec::new(), false);
+        };
+        let Some(entry) = g.inline_gif_cache.get(query) else {
+            return (Vec::new(), true);
+        };
+        let items = entry.items.iter().cloned().map(|mut item| {
+            item.saved = g.store.saved_gifs.contains(&item.id);
+            item
+        });
+        let stale = g.now_ms() >= entry.fetched_at_ms + entry.ttl_ms;
+        (items.collect(), stale)
     }
 
     /// Fetches remote stickers matching `emoticon` via `messages.getStickers` with hash caching.
@@ -3468,7 +3518,7 @@ impl ChatHelpersBackend for LiveSession {
         if q.is_empty() {
             return Vec::new();
         }
-        let _ = self.refresh_all_stickers(false);
+        self.start_panel_refresh(PanelRefresh::MyStickers);
 
         // 1. Direct emoji or keyword -> emojis -> `messages.getStickers` + local `get_list_by_emoji`.
         let mut emojis: Vec<String> = Vec::new();
@@ -3483,15 +3533,14 @@ impl ChatHelpersBackend for LiveSession {
             }
         }
 
-        let mut remote_emoji_docs: Vec<ChatDocId> = Vec::new();
-        if let Some(first_emoji) = emojis.first()
-            && let Ok(fetched) = self.fetch_stickers_by_emoji(first_emoji)
-        {
-            remote_emoji_docs = fetched;
-        }
+        // What the server found is added when it is there.
+        let remote_emoji_docs = emojis
+            .first()
+            .map(|emoji| self.found_for_emoji(emoji))
+            .unwrap_or_default();
 
         // 2. Remote set search via `messages.searchStickerSets`.
-        let remote_set_ids = self.search_sticker_sets(q, false).unwrap_or_default();
+        let remote_set_ids = self.found_sets(q);
 
         let Ok(g) = self.ch_state().inner.lock() else {
             return Vec::new();
@@ -3809,9 +3858,7 @@ impl ChatHelpersBackend for LiveSession {
         if q.is_empty() {
             return self.saved_gifs();
         }
-        self.search_gifs_page(q, "")
-            .map(|(items, _)| items)
-            .unwrap_or_default()
+        self.found_gifs(q)
     }
 
     fn toggle_saved_gif(&mut self, id: ChatDocId) -> bool {
@@ -3912,9 +3959,8 @@ impl ChatHelpersBackend for LiveSession {
         if canonical.is_empty() {
             return Vec::new();
         }
-        let _ = self.refresh_all_stickers(false);
-        let _ = self.refresh_recent_stickers(false, false);
-        let remote = self.fetch_stickers_by_emoji(&canonical).ok();
+        self.start_panel_refresh(PanelRefresh::MyStickers);
+        let remote = Some(self.found_for_emoji(&canonical)).filter(|found| !found.is_empty());
         self.ch_state()
             .inner
             .lock()
@@ -3933,11 +3979,15 @@ impl ChatHelpersBackend for LiveSession {
             .unwrap_or_default()
     }
 
+    fn is_searching(&self, query: &str) -> bool {
+        self.is_search_running(query)
+    }
+
     fn search_stickers_remote(
         &self,
         req: &SearchStickersRequest,
     ) -> Result<SearchStickersPage, String> {
-        self.search_stickers_remote_live(req)
+        self.found_remote_stickers(req)
     }
 
     fn search_emoji_sticker_sets(
@@ -3945,7 +3995,7 @@ impl ChatHelpersBackend for LiveSession {
         query: &str,
         exclude_featured: bool,
     ) -> Result<SearchStickerSetsResult, String> {
-        self.search_emoji_sticker_sets_live(query, exclude_featured)
+        self.found_emoji_sets(query, exclude_featured)
     }
 
     fn load_old_featured_stickers(
@@ -3980,7 +4030,10 @@ impl ChatHelpersBackend for LiveSession {
     }
 
     fn refresh_messages_reactions(&self, peer_id: PeerId, msg_ids: &[MsgId]) -> Result<(), String> {
-        self.refresh_messages_reactions_live(peer_id, msg_ids)
+        for (home, ids) in self.homes(peer_id, msg_ids) {
+            self.refresh_messages_reactions_live(home, &ids)?;
+        }
+        Ok(())
     }
 
     fn default_tag_reactions(&self, force: bool) -> Result<DefaultTagReactionsResult, String> {
@@ -3997,6 +4050,7 @@ impl ChatHelpersBackend for LiveSession {
         msg_id: MsgId,
         privacy: PaidReactionPrivacy,
     ) -> Result<bool, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.toggle_paid_reaction_privacy_live(peer_id, msg_id, privacy)
     }
 
@@ -4006,6 +4060,7 @@ impl ChatHelpersBackend for LiveSession {
         msg_id: MsgId,
         reaction_peer_id: PeerId,
     ) -> Result<bool, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.report_reaction_live(peer_id, msg_id, reaction_peer_id)
     }
 
@@ -4015,6 +4070,7 @@ impl ChatHelpersBackend for LiveSession {
         msg_id: MsgId,
         participant_id: PeerId,
     ) -> Result<(), String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.delete_participant_reaction_live(peer_id, msg_id, participant_id)
     }
 

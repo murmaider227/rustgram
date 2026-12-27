@@ -1173,6 +1173,7 @@ fn wp61_fake_rpc_engagement_context_menu_and_leave_owner() {
     .expect("load_unread_things_page");
     let _ = HistoryBackend::read_unread_mentions(&mut live, group_peer, None)
         .expect("read_unread_mentions");
+    crate::send_wait::wait_actions(&live);
 
     assert_eq!(
         fake.recorded_of(tl_fns::messages::GetMessageReadParticipants::CONSTRUCTOR_ID)

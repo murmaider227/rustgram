@@ -475,6 +475,7 @@ fn live_todo_create_edit_toggle_batch_and_append() {
     live.queue_todo_toggle(peer, MsgId(77), 2, false, 1_500);
     assert_eq!(live.flush_todo_toggles(4_000, false).unwrap(), 0);
     assert_eq!(live.flush_todo_toggles(4_500, false).unwrap(), 1);
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
 
     let toggle_bytes = rpc
         .recorded_payloads(tl_fns::messages::ToggleTodoCompleted::CONSTRUCTOR_ID)
@@ -502,6 +503,7 @@ fn live_todo_create_edit_toggle_batch_and_append() {
         )
         .expect("append_todo_list")
         .expect("updated checklist message");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     match &appended.media {
         Some(HistoryMedia::TodoList(todo)) => {
             assert_eq!(todo.items.len(), 3);

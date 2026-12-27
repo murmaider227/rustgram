@@ -361,7 +361,11 @@ impl GifsListWidget {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         Frame::NONE.inner_margin(gifs_padding()).show(ui, |ui| {
-                            if items.is_empty() {
+                            let query = self.effective_query();
+                            if items.is_empty() && backend.is_searching(&query) {
+                                ui.add_space(28.0);
+                                ui.vertical_centered(|ui| ui.spinner());
+                            } else if items.is_empty() {
                                 // `GifsListWidget::paintInlineResults`: the empty text is
                                 // centered in the top two thirds of the list.
                                 let empty_label = if self.effective_query().is_empty() {

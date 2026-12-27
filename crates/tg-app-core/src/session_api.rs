@@ -199,6 +199,23 @@ pub struct BankCardInfo {
     pub open_urls: Vec<BankCardOpenUrl>,
 }
 
+/// What the server has to tell before a link can be opened.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LinkQuestion {
+    /// Whose name this is, with the referral code of the link.
+    Username(String, Option<String>),
+    /// Whose phone number this is.
+    Phone(String),
+    /// What an invite leads to.
+    Invite(String),
+    /// Joining by an invite.
+    Join(String),
+    /// Whom a business link leads to.
+    BusinessChat(String),
+    /// A link that logs in somewhere.
+    Login(String),
+}
+
 /// Unified object-safe session contract consumed by [`crate::window::controller::WindowController`]
 /// and [`crate::window::main_widget::MainWidget`].
 ///
@@ -470,6 +487,13 @@ pub trait AppSession:
     /// history view asks for its data, so a live session can send the chat's requests together
     /// (tdesktop sends them asynchronously from `HistoryWidget::showHistory`).
     fn prepare_open_chat(&self, _peer_id: PeerId) {}
+
+    /// Asks the server what a link needs, in the background. `true`: the answer is not here yet, ask
+    /// again later. After `false` the methods below that answer the question do not wait.
+    fn link_needs_time(&mut self, question: &LinkQuestion) -> bool {
+        let _ = question;
+        false
+    }
 
     /// Resolves a username (`@handle` or `handle`), hitting `contacts.resolveUsername` in live mode
     /// when not yet present in the local cache.

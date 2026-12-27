@@ -1900,6 +1900,7 @@ fn unpin_all_messages_loops_until_offset_zero_and_clears_local_flags() {
 
     HistoryBackend::unpin_all_messages(&mut h.live, h.peer_alpha, Some(MsgId(500)))
         .expect("unpin_all_messages");
+    assert!(h.live.wait_chat_actions(std::time::Duration::from_secs(10)));
 
     let reqs = h
         .fake

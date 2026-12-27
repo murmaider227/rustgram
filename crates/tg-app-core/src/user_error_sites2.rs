@@ -39,6 +39,32 @@ pub fn bot_callback(raw: &str) -> UserFacingError {
     silent("messages.getBotCallbackAnswer", raw)
 }
 
+/// Pressing a bot button in a chat. tdesktop stops the turning button without a word; here the
+/// person is told that nothing will come.
+#[must_use]
+pub fn bot_button(raw: &str) -> UserFacingError {
+    let failure = ApiFailure::parse("messages.getBotCallbackAnswer", raw);
+    toast(match failure.error_type() {
+        None | Some("BOT_RESPONSE_TIMEOUT") => "The bot did not answer.".to_owned(),
+        Some(_) if failure.is_flood() => tr::lng_flood_error(),
+        Some(_) => "The button did not work.".to_owned(),
+    })
+}
+
+/// The own phone number was not sent to a bot.
+#[must_use]
+pub fn phone_not_shared(raw: &str) -> UserFacingError {
+    let reason = refused_text("messages.sendMedia", raw);
+    toast(format!("Your phone number was not shared. {reason}"))
+}
+
+/// A login button was agreed to, and the server did not do it.
+#[must_use]
+pub fn login_refused(raw: &str) -> UserFacingError {
+    let reason = refused_text("messages.acceptUrlAuth", raw);
+    toast(format!("You are not logged in. {reason}"))
+}
+
 /// Why a bot button that needs the cloud password cannot be used at all (`PrePasswordErrorBox` and
 /// `TransferPasswordError`, `boxes/passcode_box.cpp`): title and text of the box. `None` when the
 /// password is to be asked for.

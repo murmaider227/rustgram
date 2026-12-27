@@ -166,14 +166,35 @@ pub fn silent(site: &str, raw: &str) -> UserFacingError {
 /// Last line of defence in every toast sink: a text that still carries a raw RPC error (a call
 /// site not yet mapped above) shows only the bare error type, tdesktop's most common handler
 /// (`showToast(error.type())`), instead of `Could not X: RPC error 400: NAME`. A `406` shows
-/// nothing (`MTP::IgnoreError`). Any other text passes unchanged.
+/// nothing (`MTP::IgnoreError`). A request that got no answer reads as such, without its technical
+/// words. Any other text passes unchanged.
 #[must_use]
 pub fn visible_toast_text(text: String) -> Option<String> {
     let Some(rpc) = RpcError::find_in_text(&text) else {
-        return Some(text);
+        return Some(if got_no_answer(&text) {
+            tracing::warn!(target: "user_error", error = %text, "unmapped request failure reached a toast");
+            tg_lang::hardcoded::server_error().to_owned()
+        } else {
+            text
+        });
     };
     tracing::warn!(target: "user_error", error = %text, "unmapped request failure reached a toast");
     (!rpc.is_ignored()).then_some(rpc.name)
+}
+
+/// Whether `raw` is the text of a request that ended without an answer of the server
+/// (`InvocationError` and the time limits of the live backend).
+fn got_no_answer(raw: &str) -> bool {
+    [
+        "request dropped",
+        "request timed out",
+        "request cancelled",
+        "transport error: ",
+        "deserialization error: ",
+        "deserialize error",
+    ]
+    .iter()
+    .any(|words| raw.contains(words))
 }
 
 /// Removes tdesktop's `**bold**` markers from a `tr::rich` phrase shown as plain text.

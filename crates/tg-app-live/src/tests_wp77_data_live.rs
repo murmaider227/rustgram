@@ -747,6 +747,7 @@ fn mute_dialog_for_timed_forever_unmute_sound_toggle_and_per_chat_tone() {
     let muted_1h = live
         .mute_dialog_for(ui_peer, 3600)
         .expect("mute for 1h succeeds");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert!(muted_1h);
     let until_1h = live.dialog_mute_until(ui_peer).expect("mute_until set");
     assert!(
@@ -760,12 +761,14 @@ fn mute_dialog_for_timed_forever_unmute_sound_toggle_and_per_chat_tone() {
     let muted_forever = live
         .mute_dialog_for(ui_peer, i32::MAX)
         .expect("mute forever succeeds");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert!(muted_forever);
     assert_eq!(live.dialog_mute_until(ui_peer), Some(i32::MAX));
 
     // 3. Unmute (seconds == 0)
     rpc.enqueue_ok(tl_fns::account::UpdateNotifySettings::CONSTRUCTOR_ID, &true);
     let muted_after_unmute = live.mute_dialog_for(ui_peer, 0).expect("unmute succeeds");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert!(!muted_after_unmute);
     assert_eq!(live.dialog_mute_until(ui_peer), None);
     assert!(!live.dialog_by_peer(ui_peer).expect("dialog").muted);
@@ -774,6 +777,7 @@ fn mute_dialog_for_timed_forever_unmute_sound_toggle_and_per_chat_tone() {
     rpc.enqueue_ok(tl_fns::account::UpdateNotifySettings::CONSTRUCTOR_ID, &true);
     live.set_dialog_notify_sound(ui_peer, NotifySound::ringtone(55_501))
         .expect("set ringtone succeeds");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(
         live.dialog_notify_sound(ui_peer),
         NotifySound::ringtone(55_501)
@@ -784,6 +788,7 @@ fn mute_dialog_for_timed_forever_unmute_sound_toggle_and_per_chat_tone() {
     let sound_off = live
         .set_dialog_sound_enabled(ui_peer, false)
         .expect("disable sound succeeds");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert!(!sound_off);
     assert!(live.dialog_notify_sound(ui_peer).none);
 
@@ -792,6 +797,7 @@ fn mute_dialog_for_timed_forever_unmute_sound_toggle_and_per_chat_tone() {
     let sound_on = live
         .set_dialog_sound_enabled(ui_peer, true)
         .expect("enable sound succeeds");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert!(sound_on);
     assert_eq!(
         live.dialog_notify_sound(ui_peer),
@@ -890,6 +896,7 @@ fn report_spam_and_block_with_delete_chat_and_unblock_restart_bot() {
 
     live.report_spam_and_block(spammer_ui, true, true)
         .expect("report_spam_and_block ok");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
 
     assert!(live.is_peer_blocked(spammer_ui));
     assert!(!live.dialog_suggests_report_spam(spammer_ui));
@@ -922,6 +929,7 @@ fn report_spam_and_block_with_delete_chat_and_unblock_restart_bot() {
     );
     live.unblock_and_restart_bot(bot_ui)
         .expect("unblock_and_restart_bot ok");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
 
     assert!(!live.is_peer_blocked(bot_ui));
     assert_eq!(rpc.recorded_decoded::<tl_fns::contacts::Unblock>().len(), 1);

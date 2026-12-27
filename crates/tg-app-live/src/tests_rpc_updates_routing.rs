@@ -520,6 +520,7 @@ fn returned_updates_applied_once_advances_pts_and_covers_all_cases() {
     let _ = live
         .pin_message(user_peer, MsgId(201), false)
         .expect("pin_message");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(live.updates_common_pts(), 103);
     live.read_session(|s| {
         let msg = s
@@ -580,9 +581,12 @@ fn returned_updates_applied_once_advances_pts_and_covers_all_cases() {
             seq: 0,
         }),
     );
-    let reactions = live
-        .toggle_reaction(user_peer, MsgId(201), "👍")
+    live.toggle_reaction(user_peer, MsgId(201), "👍")
         .expect("toggle_reaction");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
+    let slice = live.load_slice_around(user_peer, MsgId(201), 0, 0);
+    let reacted = slice.messages.iter().find(|m| m.id == MsgId(201));
+    let reactions = &reacted.expect("reacted message").reactions;
     assert_eq!(reactions.len(), 1);
     assert_eq!(reactions[0].count, 7);
     live.read_session(|s| {
@@ -794,6 +798,7 @@ fn returned_updates_applied_once_advances_pts_and_covers_all_cases() {
     let _ = live
         .pin_message(ch_peer, MsgId(401), false)
         .expect("pin channel msg");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(live.updates_channel_pts(ch_id), Some(53));
     assert!(live.read_session(|s| {
         s.message(DataFullMsgId::new(data_ch_peer, DataMsgId(401)))

@@ -66,7 +66,7 @@ pub fn page_of(all: &[HistoryMessage], at: PageAt, before: usize, after: usize) 
         })
     };
     let (from, to) = match at {
-        PageAt::Around(id) if id.0 <= 0 || id == MsgId::SHOW_AT_END => {
+        PageAt::Around(id) if !id.is_regular() || id == MsgId::SHOW_AT_END => {
             (all.len().saturating_sub(before + after), all.len())
         }
         PageAt::Around(id) => {
@@ -115,7 +115,7 @@ pub fn held_of(all: &[HistoryMessage], held: HeldRange) -> HistorySlice {
         .unwrap_or(all.len());
     let to = held.last.map_or(all.len(), |last| {
         all.iter()
-            .rposition(|m| m.id.0 > 0 && m.id.0 <= last.0)
+            .rposition(|m| m.id.is_regular() && m.id.0 <= last.0)
             .map_or(from, |i| i + 1)
             .max(from)
     });

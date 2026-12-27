@@ -389,6 +389,26 @@ fn open_chats_unread_tails_and_sending_chats_stay_loaded() {
     assert!(naive_ordered(&session, open).len() <= 600);
 }
 
+/// The view of a supergroup shows the messages of the basic group it came from too.
+#[test]
+fn the_older_part_of_an_open_supergroup_stays_loaded() {
+    let mut session = Session::new(SELF_ID);
+    session.set_message_budget(None);
+    let (old, new) = (crate::id::ChatId(6), crate::id::ChannelId(7));
+    let (old_peer, new_peer) = (PeerId::from_chat(old), PeerId::from_channel(new));
+    session.apply_migration(old, new);
+    add_slice(&mut session, old_peer, 1..=600, true);
+
+    session.set_history_open(new_peer, true);
+    assert!(session.is_history_open(old_peer));
+    assert_eq!(session.unload_history_messages(old_peer), 0);
+    session.set_history_open(new_peer, false);
+    assert_eq!(
+        session.unload_history_messages(old_peer),
+        600 - UNLOAD_KEEP_TAIL
+    );
+}
+
 #[test]
 fn a_long_session_stays_within_budget() {
     let mut session = Session::new(SELF_ID);

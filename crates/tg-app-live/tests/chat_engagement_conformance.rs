@@ -1450,11 +1450,13 @@ fn conformance_unread_things_and_read_discussion_over_mtproto2() {
         .load_unread_things_page(topic_scope, UnreadThingsKind::PollVotes)
         .expect("topic poll votes");
 
-    let rm = h
+    let _ = h
         .live
         .read_unread_mentions(h.megagroup_peer, None)
         .expect("readMentions");
-    assert_eq!(rm.pages, 2);
+    // It goes out in the background; both pages are asked for.
+    let answered = std::time::Duration::from_secs(10);
+    assert!(h.live.wait_chat_actions(answered));
     assert_eq!(read_mentions_calls.load(Ordering::Relaxed), 2);
     assert_eq!(h.live.unread_things_counts(hist_scope).mentions, 0);
 
@@ -1466,6 +1468,8 @@ fn conformance_unread_things_and_read_discussion_over_mtproto2() {
         .live
         .read_unread_poll_votes(h.megagroup_peer, Some(MsgId(700)))
         .expect("readPollVotes");
+    assert!(h.live.wait_chat_actions(answered));
+    assert!(h.live.take_background_failures().is_empty());
     assert_eq!(h.live.unread_things_counts(topic_scope).reactions, 0);
     assert_eq!(h.live.unread_things_counts(topic_scope).poll_votes, 0);
 

@@ -31,7 +31,7 @@ use crate::window::security_policy::{
 };
 use crate::window::session_controller::SessionController;
 use tg_app_core::media::transfers::FileTarget;
-use tg_app_core::session_api::AppSession;
+use tg_app_core::session_api::{AppSession, LinkQuestion};
 use tg_app_core::stand_in::backend::Backend;
 use tg_app_core::stand_in::settings::{ShellSettings, WindowPosition};
 use tg_app_core::stand_in::strings::{Strings, TgLangStrings};
@@ -110,6 +110,21 @@ pub enum WebViewHostRequest {
     OpenExternalUrl(String),
 }
 
+/// Something with a link that waits for the server.
+#[derive(Debug, Clone)]
+enum WaitingLink {
+    Open {
+        url: String,
+        is_hidden: bool,
+        force_confirm: bool,
+        telegram_only: bool,
+    },
+    Join {
+        hash: String,
+        is_group: bool,
+    },
+}
+
 /// Top-level window coordinator (`Window::Controller` + `MainWindow`).
 ///
 /// Generic over any [`AppSession`] implementation (defaults to [`MockSession`] for demo mode
@@ -150,6 +165,10 @@ pub struct WindowController {
     round_float: RoundVideoFloat,
     pending_webview_requests: Vec<WebViewHostRequest>,
     pending_overlay_requests: Vec<DeepLinkOverlayRequest>,
+    /// The link that is opened when the server has answered, and the chat it was clicked in.
+    waiting_link: Option<(LinkQuestion, WaitingLink, PeerId)>,
+    /// Logins the person agreed to, without an answer.
+    waiting_logins: Vec<tg_app_info::boxes::click_handlers::UrlAuthWait>,
     pending_login_code: Option<String>,
     pending_open_recent_calls: bool,
     pending_start_call: Option<(PeerId, bool)>,
@@ -278,6 +297,8 @@ impl WindowController {
             round_float: RoundVideoFloat::new(1280, 800),
             pending_webview_requests: Vec::new(),
             pending_overlay_requests: Vec::new(),
+            waiting_link: None,
+            waiting_logins: Vec::new(),
             pending_login_code: None,
             pending_open_recent_calls: false,
             pending_start_call: None,
@@ -1030,6 +1051,9 @@ impl WindowController {
             .save_drafts(&mut *self.session_backend);
         self.pending_webview_requests.clear();
         self.pending_overlay_requests.clear();
+        // They belong to the account that is left.
+        self.waiting_link = None;
+        self.waiting_logins.clear();
     }
 
     /// Reports view-once and timed photos and videos the viewer showed, and drops the ones
@@ -1247,6 +1271,132 @@ impl WindowController {
         if self.is_passcode_locked() {
             return;
         }
+        self.open_when_answered(WaitingLink::Open {
+            url: url.to_owned(),
+            is_hidden,
+            force_confirm,
+            telegram_only,
+        });
+    }
+
+    /// Opens a link now, or as soon as the server has told where it leads. The last click counts,
+    /// like in `Window::SessionNavigation::showPeerByLink`.
+    fn open_when_answered(&mut self, link: WaitingLink) {
+        self.waiting_link = None;
+        let question = match &link {
+            WaitingLink::Open { url, .. } => crate::window::deep_links::question_of_link(url),
+            WaitingLink::Join { hash, .. } => Some(LinkQuestion::Join(hash.clone())),
+        };
+        if self.session.is_some()
+            && let Some(question) = question
+            && self.session_backend.link_needs_time(&question)
+        {
+            self.waiting_link = Some((question, link, self.chat_on_screen()));
+            return;
+        }
+        match link {
+            WaitingLink::Open {
+                url,
+                is_hidden,
+                force_confirm,
+                telegram_only,
+            } => self.open_answered_link(&url, is_hidden, force_confirm, telegram_only),
+            WaitingLink::Join { hash, is_group } => self.join_answered(&hash, is_group, true),
+        }
+    }
+
+    fn chat_on_screen(&self) -> PeerId {
+        self.session
+            .as_ref()
+            .map_or_else(PeerId::default, SessionController::active_peer)
+    }
+
+    /// Goes on with what waited for the server: a link and logins.
+    fn take_link_answers(&mut self) {
+        if self.is_passcode_locked() {
+            return;
+        }
+        if let Some((question, ..)) = &self.waiting_link
+            && !self.session_backend.link_needs_time(question)
+            && let Some((question, link, from)) = self.waiting_link.take()
+        {
+            let stayed = self.chat_on_screen() == from;
+            match link {
+                link if stayed || matches!(question, LinkQuestion::Login(_)) => {
+                    self.open_when_answered(link);
+                }
+                // The person went to another chat meanwhile: that one stays on screen.
+                WaitingLink::Join { hash, is_group } => self.join_answered(&hash, is_group, false),
+                WaitingLink::Open { .. } => {}
+            }
+        }
+        let mut at = 0;
+        while let Some(wait) = self.waiting_logins.get(at) {
+            let bots: &mut dyn tg_app_core::bots::backend::BotsBackend = &mut *self.session_backend;
+            let Some(answer) = bots.take_bot_answer(wait.number) else {
+                at += 1;
+                continue;
+            };
+            let wait = self.waiting_logins.remove(at);
+            let effect = tg_app_info::boxes::click_handlers::url_auth_answered(&wait, answer);
+            self.url_auth_done(effect);
+        }
+    }
+
+    /// Waits until every link that was opened has its answer. For tests: the window never waits.
+    #[doc(hidden)]
+    pub fn wait_link_answers(&mut self, limit: Duration) -> bool {
+        let deadline = tg_app_core::clock::now() + limit;
+        loop {
+            self.take_link_answers();
+            if self.waiting_link.is_none() && self.waiting_logins.is_empty() {
+                return true;
+            }
+            if tg_app_core::clock::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn url_auth_done(
+        &mut self,
+        effect: tg_app_info::boxes::click_handlers::UrlAuthResolutionEffect,
+    ) {
+        use tg_app_info::boxes::click_handlers::UrlAuthResolutionEffect;
+        match effect {
+            UrlAuthResolutionEffect::OpenExternalUrl(url) => self.queue_external_url(&url),
+            UrlAuthResolutionEffect::Toast(message) => self.layer_stack.show_toast(message),
+            UrlAuthResolutionEffect::Waiting(wait) => self.waiting_logins.push(wait),
+            UrlAuthResolutionEffect::None => {}
+        }
+    }
+
+    fn join_answered(&mut self, hash: &str, is_group: bool, show: bool) {
+        match self.session_backend.import_chat_invite(hash) {
+            Ok(peer_id) => {
+                if show && let Some(session) = self.session.as_mut() {
+                    session.show_peer_history(
+                        peer_id,
+                        SectionShow::clear_stack(),
+                        MsgId::SHOW_AT_UNREAD,
+                    );
+                }
+                self.layer_stack.show_toast("Joined chat");
+            }
+            Err(err) => {
+                self.show_user_error(tg_app_core::user_error::import_chat_invite(&err, is_group));
+            }
+        }
+    }
+
+    fn open_answered_link(
+        &mut self,
+        url: &str,
+        is_hidden: bool,
+        force_confirm: bool,
+        telegram_only: bool,
+    ) {
         let outcome = if let Some(session) = self.session.as_mut() {
             session.route_deep_link(url, &mut *self.session_backend)
         } else {
@@ -1524,6 +1674,7 @@ impl WindowController {
             return;
         };
         let now_ms = self.elapsed_ms();
+        let (peer_id, msg_id) = self.session_backend.message_home(peer_id, msg_id);
         if let Err(err) = self.media_overlay.open_message_item(
             &*self.session_backend,
             MediaRef::new(peer_id.0, msg_id.0, item_id),
@@ -1617,6 +1768,7 @@ impl WindowController {
             self.layer_stack
                 .show_toast("Unable to open media: item not loaded yet");
         }
+        let (peer_id, msg_id) = self.session_backend.message_home(peer_id, msg_id);
         id.map(|id| MediaRef::new(peer_id.0, msg_id.0, id))
     }
 
@@ -1673,6 +1825,8 @@ impl WindowController {
                     return;
                 };
                 let now_ms = self.elapsed_ms();
+                let (peer_id, MsgId(item_id)) =
+                    self.session_backend.message_home(peer_id, MsgId(item_id));
                 if let Err(err) = self.media_overlay.open_message_item(
                     &*self.session_backend,
                     MediaRef::new(peer_id.0, item_id, media_id),
@@ -2511,6 +2665,12 @@ impl WindowController {
                 self.show_toast(toast);
             }
             self.sync_separate_windows();
+            self.take_link_answers();
+            // What the open chat has not shown: it looked before this frame's clicks, or no chat is
+            // open (a chat muted or archived in the list).
+            for failure in HistoryBackend::take_background_failures(&mut *self.session_backend) {
+                self.show_user_error(tg_app_core::user_error::background_failure(&failure));
+            }
             crate::window::shortcuts_wiring::run_window_shortcuts(self, &ctx);
             if self.main_widget.take_kept_recording()
                 | self.shell_extras.saved_windows.take_kept_recording()
@@ -3640,17 +3800,18 @@ impl WindowController {
                         Ok(()) => {
                             forwarded += 1;
                             if !trimmed_comment.is_empty() {
-                                let _ = tg_app_history::history::backend::HistoryBackend::send_message(
-                                    &mut *self.session_backend,
-                                    target,
-                                    tg_app_history::history::backend::SendMessageRequest {
-                                        text: tg_text::TextWithEntities::simple(
-                                            trimmed_comment.clone(),
-                                        ),
-                                        reply_to: None,
-                                        silent: false,
-                                    },
-                                );
+                                let _ =
+                                    tg_app_history::history::backend::HistoryBackend::send_message(
+                                        &mut *self.session_backend,
+                                        target,
+                                        tg_app_history::history::backend::SendMessageRequest {
+                                            text: tg_text::TextWithEntities::simple(
+                                                trimmed_comment.clone(),
+                                            ),
+                                            reply_to: None,
+                                            silent: false,
+                                        },
+                                    );
                             }
                             self.main_widget
                                 .notify_external_message(target, &*self.session_backend);
@@ -3698,9 +3859,13 @@ impl WindowController {
                     remove_from_folders,
                 );
                 let result = if just_clear {
-                    tg_app_core::dialogs::backend::DialogsBackend::clear_history_for(backend, peer_id, revoke)
+                    tg_app_core::dialogs::backend::DialogsBackend::clear_history_for(
+                        backend, peer_id, revoke,
+                    )
                 } else {
-                    tg_app_core::dialogs::backend::DialogsBackend::delete_chat(backend, peer_id, revoke)
+                    tg_app_core::dialogs::backend::DialogsBackend::delete_chat(
+                        backend, peer_id, revoke,
+                    )
                 };
                 if let Err(err) = result {
                     self.layer_stack.show_toast(err);
@@ -3778,7 +3943,9 @@ impl WindowController {
                         )
                     };
                     if let Err(err) = result {
-                        self.show_user_error(tg_app_core::user_error::apply_proxy(&err.to_string()));
+                        self.show_user_error(tg_app_core::user_error::apply_proxy(
+                            &err.to_string(),
+                        ));
                     }
                 }
                 ConfirmTag::JoinChatlist { slug, peers } => {
@@ -3786,7 +3953,9 @@ impl WindowController {
                         Ok(count) => self
                             .layer_stack
                             .show_toast(format!("Added folder with {count} chat(s)")),
-                        Err(err) => self.show_user_error(tg_app_core::user_error::join_chatlist(&err)),
+                        Err(err) => {
+                            self.show_user_error(tg_app_core::user_error::join_chatlist(&err))
+                        }
                     }
                 }
                 ConfirmTag::ApplyLanguage(code) => {
@@ -3803,7 +3972,9 @@ impl WindowController {
                         Ok(()) => self
                             .layer_stack
                             .show_toast(format!("Redeemed {days}-day Telegram Premium gift code!")),
-                        Err(err) => self.show_user_error(tg_app_core::user_error::apply_gift_code(&err)),
+                        Err(err) => {
+                            self.show_user_error(tg_app_core::user_error::apply_gift_code(&err))
+                        }
                     }
                 }
                 ConfirmTag::Custom(_)
@@ -3813,21 +3984,7 @@ impl WindowController {
                 | ConfirmTag::DeactivateAllUsernames(_) => {}
             },
             BoxEvent::JoinInviteConfirmed { hash, is_group } => {
-                match self.session_backend.import_chat_invite(&hash) {
-                    Ok(peer_id) => {
-                        if let Some(session) = self.session.as_mut() {
-                            session.show_peer_history(
-                                peer_id,
-                                SectionShow::clear_stack(),
-                                MsgId::SHOW_AT_UNREAD,
-                            );
-                        }
-                        self.layer_stack.show_toast("Joined chat");
-                    }
-                    Err(err) => self.show_user_error(
-                        tg_app_core::user_error::import_chat_invite(&err, is_group),
-                    ),
-                }
+                self.open_when_answered(WaitingLink::Join { hash, is_group });
             }
             BoxEvent::TermsResolved { .. } => {}
             BoxEvent::SwitchInlinePeerChosen {
@@ -3845,7 +4002,7 @@ impl WindowController {
                     session.show_peer_history(
                         peer_id,
                         SectionShow::clear_stack(),
-                        if msg_id.0 > 0 {
+                        if msg_id.is_regular() {
                             msg_id
                         } else {
                             MsgId::SHOW_AT_END
@@ -3888,94 +4045,101 @@ impl WindowController {
                     }),
                 }
             }
-            BoxEvent::StickerSetOwnerAction(act) => match act {
-                tg_app_info::boxes::sticker_set::StickerSetOwnerAction::RenamePack {
-                    set_id,
-                    short_name,
-                    new_title,
-                } => match self
-                    .session_backend
-                    .rename_sticker_set_preview(set_id, &short_name, &new_title)
-                {
-                    Ok(maybe_preview) => {
-                        let shown_title = maybe_preview
-                            .as_ref()
-                            .map(|p| p.title.clone())
-                            .unwrap_or(new_title);
-                        if let Some(preview) = maybe_preview
-                            && let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
-                        {
-                            st.apply_preview(preview);
+            BoxEvent::StickerSetOwnerAction(act) => {
+                match act {
+                    tg_app_info::boxes::sticker_set::StickerSetOwnerAction::RenamePack {
+                        set_id,
+                        short_name,
+                        new_title,
+                    } => match self.session_backend.rename_sticker_set_preview(
+                        set_id,
+                        &short_name,
+                        &new_title,
+                    ) {
+                        Ok(maybe_preview) => {
+                            let shown_title = maybe_preview
+                                .as_ref()
+                                .map(|p| p.title.clone())
+                                .unwrap_or(new_title);
+                            if let Some(preview) = maybe_preview
+                                && let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
+                            {
+                                st.apply_preview(preview);
+                            }
+                            self.layer_stack
+                                .show_toast(format!("Renamed sticker pack to \"{shown_title}\""));
                         }
-                        self.layer_stack
-                            .show_toast(format!("Renamed sticker pack to \"{shown_title}\""));
-                    }
-                    Err(err) => self.show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
-                },
-                tg_app_info::boxes::sticker_set::StickerSetOwnerAction::ReorderSticker {
-                    set_id,
-                    short_name,
-                    document_id,
-                    new_position,
-                } => match self.session_backend.change_sticker_position_preview(
-                    set_id,
-                    &short_name,
-                    document_id,
-                    new_position,
-                ) {
-                    Ok(maybe_preview) => {
-                        if let Some(preview) = maybe_preview
-                            && let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
-                        {
-                            st.apply_preview(preview);
+                        Err(err) => self
+                            .show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
+                    },
+                    tg_app_info::boxes::sticker_set::StickerSetOwnerAction::ReorderSticker {
+                        set_id,
+                        short_name,
+                        document_id,
+                        new_position,
+                    } => match self.session_backend.change_sticker_position_preview(
+                        set_id,
+                        &short_name,
+                        document_id,
+                        new_position,
+                    ) {
+                        Ok(maybe_preview) => {
+                            if let Some(preview) = maybe_preview
+                                && let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
+                            {
+                                st.apply_preview(preview);
+                            }
+                            self.layer_stack.show_toast(format!(
+                                "Moved sticker to position #{}",
+                                new_position + 1
+                            ));
                         }
-                        self.layer_stack.show_toast(format!(
-                            "Moved sticker to position #{}",
-                            new_position + 1
-                        ));
-                    }
-                    Err(err) => self.show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
-                },
-                tg_app_info::boxes::sticker_set::StickerSetOwnerAction::RemoveSticker {
-                    set_id,
-                    short_name,
-                    document_id,
-                } => match self.session_backend.remove_sticker_from_set_preview(
-                    set_id,
-                    &short_name,
-                    document_id,
-                ) {
-                    Ok(maybe_preview) => {
-                        if let Some(preview) = maybe_preview
-                            && let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
-                        {
-                            st.apply_preview(preview);
+                        Err(err) => self
+                            .show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
+                    },
+                    tg_app_info::boxes::sticker_set::StickerSetOwnerAction::RemoveSticker {
+                        set_id,
+                        short_name,
+                        document_id,
+                    } => match self.session_backend.remove_sticker_from_set_preview(
+                        set_id,
+                        &short_name,
+                        document_id,
+                    ) {
+                        Ok(maybe_preview) => {
+                            if let Some(preview) = maybe_preview
+                                && let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
+                            {
+                                st.apply_preview(preview);
+                            }
+                            self.layer_stack.show_toast("Removed sticker from pack");
                         }
-                        self.layer_stack.show_toast("Removed sticker from pack");
-                    }
-                    Err(err) => self.show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
-                },
-                tg_app_info::boxes::sticker_set::StickerSetOwnerAction::DeletePack {
-                    set_id,
-                    short_name,
-                } => match self
-                    .session_backend
-                    .delete_sticker_set_preview(set_id, &short_name)
-                {
-                    Ok(()) => {
-                        if let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
-                            && (st.set_id == set_id
-                                || (!short_name.is_empty()
-                                    && st.short_name.eq_ignore_ascii_case(&short_name)))
-                        {
-                            self.box_host.pop_immediate();
+                        Err(err) => self
+                            .show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
+                    },
+                    tg_app_info::boxes::sticker_set::StickerSetOwnerAction::DeletePack {
+                        set_id,
+                        short_name,
+                    } => match self
+                        .session_backend
+                        .delete_sticker_set_preview(set_id, &short_name)
+                    {
+                        Ok(()) => {
+                            if let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
+                                && (st.set_id == set_id
+                                    || (!short_name.is_empty()
+                                        && st.short_name.eq_ignore_ascii_case(&short_name)))
+                            {
+                                self.box_host.pop_immediate();
+                            }
+                            self.layer_stack
+                                .show_toast(format!("Deleted sticker pack \"{short_name}\""));
                         }
-                        self.layer_stack
-                            .show_toast(format!("Deleted sticker pack \"{short_name}\""));
-                    }
-                    Err(err) => self.show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
-                },
-            },
+                        Err(err) => self
+                            .show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
+                    },
+                }
+            }
             BoxEvent::AiToneToggleSave { tone, unsave } => {
                 let res = self
                     .session_backend
@@ -3988,7 +4152,9 @@ impl WindowController {
                     } else {
                         format!("Added AI style \"{}\"", tone.title)
                     }),
-                    Err(err) => self.show_user_error(tg_app_core::user_error::save_ai_tone(&err, unsave, false)),
+                    Err(err) => self.show_user_error(tg_app_core::user_error::save_ai_tone(
+                        &err, unsave, false,
+                    )),
                 }
             }
             BoxEvent::AiToneNextExample => {
@@ -3999,19 +4165,12 @@ impl WindowController {
                 }
             }
             BoxEvent::UrlAuthResolved { data, choice } => {
-                match tg_app_info::boxes::click_handlers::execute_url_auth_decision(
+                let effect = tg_app_info::boxes::click_handlers::execute_url_auth_decision(
                     &mut *self.session_backend,
                     *data,
                     choice,
-                ) {
-                    tg_app_info::boxes::click_handlers::UrlAuthResolutionEffect::OpenExternalUrl(url) => {
-                        self.queue_external_url(&url);
-                    }
-                    tg_app_info::boxes::click_handlers::UrlAuthResolutionEffect::Toast(msg) => {
-                        self.layer_stack.show_toast(msg);
-                    }
-                    tg_app_info::boxes::click_handlers::UrlAuthResolutionEffect::None => {}
-                }
+                );
+                self.url_auth_done(effect);
             }
             BoxEvent::OpenPeerProfile(peer_id) => {
                 if let Some(session) = self.session.as_mut() {
@@ -4048,7 +4207,9 @@ impl WindowController {
                     let windows = &mut self.shell_extras.saved_windows;
                     windows.send_music(tracks, backend, now_secs);
                 } else if let Err(err) =
-                    tg_app_core::history::backend::HistoryBackend::send_saved_music(backend, peer_id, &tracks)
+                    tg_app_core::history::backend::HistoryBackend::send_saved_music(
+                        backend, peer_id, &tracks,
+                    )
                 {
                     // The box was not opened from a field: it names the chat itself.
                     self.layer_stack.show_toast(err);
@@ -4108,9 +4269,8 @@ impl WindowController {
                     official: false,
                     items: Vec::new(),
                 });
-                let st_box = tg_app_info::boxes::sticker_set::StickerSetBoxState::from_preview(
-                    preview,
-                );
+                let st_box =
+                    tg_app_info::boxes::sticker_set::StickerSetBoxState::from_preview(preview);
                 self.box_host
                     .push(ctx, BoxKind::StickerSet(st_box), &self.theme_manager);
             }
@@ -4192,7 +4352,11 @@ impl WindowController {
     }
 
     /// Sends a bot command that was clicked in a caption.
-    fn send_caption_command(&mut self, peer_id: PeerId, command: &str) {
+    /// Media from before a group became a supergroup is of the old group, where nobody writes any
+    /// more.
+    #[doc(hidden)]
+    pub fn send_caption_command(&mut self, peer_id: PeerId, command: &str) {
+        let peer_id = InfoBackend::migrated_to(&*self.session_backend, peer_id).unwrap_or(peer_id);
         let request = tg_app_core::history::backend::SendMessageRequest {
             text: tg_text::TextWithEntities::simple(command.to_owned()),
             reply_to: None,

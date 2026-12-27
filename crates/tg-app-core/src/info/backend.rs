@@ -340,6 +340,18 @@ pub struct SharedMediaCounts {
 }
 
 impl SharedMediaCounts {
+    /// Adds the media of `other`, the older part of the same group. Groups in common are of the
+    /// person, not of the chat, and stay.
+    pub const fn add(&mut self, other: &Self) {
+        self.photos_videos += other.photos_videos;
+        self.videos += other.videos;
+        self.files += other.files;
+        self.links += other.links;
+        self.voice += other.voice;
+        self.music += other.music;
+        self.gifs += other.gifs;
+    }
+
     /// Returns the count for a specific [`SharedMediaTab`].
     #[must_use]
     pub const fn for_tab(&self, tab: SharedMediaTab) -> u32 {
@@ -467,6 +479,19 @@ pub enum MediaItem {
 }
 
 impl MediaItem {
+    /// Gives the item another message identifier.
+    pub const fn set_id(&mut self, new: i32) {
+        match self {
+            Self::Photo { id, .. }
+            | Self::Video { id, .. }
+            | Self::File { id, .. }
+            | Self::Link { id, .. }
+            | Self::Voice { id, .. }
+            | Self::Music { id, .. }
+            | Self::Gif { id, .. } => *id = new,
+        }
+    }
+
     /// Returns the item's message identifier.
     #[must_use]
     pub const fn id(&self) -> i32 {

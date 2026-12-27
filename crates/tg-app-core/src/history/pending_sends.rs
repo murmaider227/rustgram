@@ -258,6 +258,63 @@ pub enum LocalField {
     },
 }
 
+/// An everyday action that shows at once and goes to the server in the background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatAction {
+    /// A vote in a poll or quiz.
+    Vote,
+    /// The own vote taken back.
+    RetractVote,
+    /// A poll closed.
+    StopPoll,
+    /// A reaction put on a message or taken away.
+    Reaction,
+    /// A reaction with Stars.
+    PaidReaction,
+    /// Who is seen as the sender of paid reactions.
+    PaidPrivacy,
+    /// A message pinned.
+    Pin,
+    /// A message unpinned.
+    Unpin,
+    /// All messages unpinned.
+    UnpinAll,
+    /// Tasks of a checklist ticked, or the ticks taken away.
+    Tick,
+    /// Tasks added to a checklist: their texts.
+    AddTasks(Vec<String>),
+    /// The title or the tasks of a checklist changed.
+    EditChecklist,
+    /// Notifications of a chat turned off, on, or off for a time.
+    Mute,
+    /// The sound of a chat.
+    Sound,
+    /// A chat moved into the archive or out of it.
+    Archive,
+    /// A chat pinned or unpinned.
+    PinChat,
+    /// A chat put into a folder or taken out of it.
+    Folder,
+    /// A topic pinned or unpinned.
+    PinTopic,
+    /// The order of pinned chats or topics.
+    OrderPins,
+    /// A chat marked as unread (`true`), or the mark taken away.
+    MarkUnread(bool),
+    /// All mentions, reactions or votes of a chat marked as read.
+    ReadAll,
+    /// The messages of a chat deleted.
+    ClearHistory,
+    /// A chat deleted, or a group or channel left.
+    DeleteChat,
+    /// Someone blocked (`true`) or unblocked.
+    Block(bool),
+    /// A chat reported as spam.
+    ReportSpam,
+    /// The "/start" for a bot that was unblocked.
+    StartBot,
+}
+
 /// Something done in the background failed while its place was not on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackgroundFailure {
@@ -272,6 +329,13 @@ pub enum BackgroundFailure {
         scheduled: bool,
         /// How many.
         count: usize,
+        /// The error.
+        error: String,
+    },
+    /// The server refused an action or did not answer; what it changed is back as it was.
+    Action {
+        /// What was done.
+        action: ChatAction,
         /// The error.
         error: String,
     },

@@ -231,10 +231,29 @@ pub fn history_messages_iter(
 
 /// `true` for a message tdesktop draws as nothing: the "history cleared" service item
 /// (`messageActionHistoryClear`) has empty text (`PrepareEmptyText`, `history_item.cpp`), so its
-/// view has no bubble, no date and no height.
+/// view has no bubble, no date and no height. So have the two about a basic group that became a
+/// supergroup, one at the end of the old group and one at the start of the new.
 #[must_use]
 pub fn displays_nothing(msg: &Message) -> bool {
-    matches!(msg.service_action(), Some(DataServiceAction::HistoryClear))
+    matches!(
+        msg.service_action(),
+        Some(
+            DataServiceAction::HistoryClear
+                | DataServiceAction::ChatMigrateTo { .. }
+                | DataServiceAction::ChannelMigrateFrom { .. }
+        )
+    )
+}
+
+/// The last message of the basic group `peer_id` came from that is not the notice about the change,
+/// when it is loaded.
+fn last_before_change(session: &Session, peer_id: DataPeerId) -> Option<&Message> {
+    let from = session.migrated_from(peer_id)?;
+    session
+        .history_page_newest(from, 2)
+        .messages
+        .into_iter()
+        .rfind(|m| !displays_nothing(m))
 }
 
 /// Returns all unique peer IDs known via self, main dialogs, and archive dialogs.
@@ -1009,6 +1028,14 @@ pub fn dialog_item_from_session(
     let loaded_top = history
         .top_message_id
         .and_then(|mid| session.message(tg_data::FullMsgId::new(peer_id, mid)));
+    // A supergroup with nothing but the notice about the change shows the last message of the group
+    // it was (`History::computeChatListMessageFromLast`).
+    let loaded_top = loaded_top.map(|top| match top.service_action() {
+        Some(DataServiceAction::ChannelMigrateFrom { .. }) => {
+            last_before_change(session, peer_id).unwrap_or(top)
+        }
+        _ => top,
+    });
     // An item that displays nothing (`item->isEmpty()`) paints no date, preview or ticks in
     // the row (`Dialogs::Ui::PaintRow`), like a chat with no last message.
     let top_is_empty = loaded_top.is_some_and(displays_nothing);
@@ -1018,8 +1045,9 @@ pub fn dialog_item_from_session(
             let preview = crate::preview_text::message_preview(session, msg);
             let sender = crate::preview_text::preview_sender(session, msg);
             let send_state = message_send_state(session, msg);
+            let shown_id = crate::old_part::id_in_view(session, peer_id, msg.peer_id, msg.id);
             (
-                from_data_msg(msg.id),
+                shown_id.unwrap_or(MsgId(0)),
                 preview,
                 sender,
                 unix_to_local_datetime(msg.date),
@@ -1358,8 +1386,13 @@ pub fn reply_header_for(
         }
         other => other,
     };
+    // A message of another chat has no id here: the number may be that of another message.
+    let shown_id = r
+        .target_full_msg_id(msg.peer_id)
+        .and_then(|id| crate::old_part::id_in_view(session, msg.peer_id, id.peer, id.msg))
+        .unwrap_or(MsgId(0));
     let state_header = |text: String| ReplyHeader {
-        reply_to_msg_id: from_data_msg(target_id),
+        reply_to_msg_id: shown_id,
         author_name: String::new(),
         author_color_id: 0,
         author_accent: None,
@@ -1387,7 +1420,7 @@ pub fn reply_header_for(
                 },
             );
             Some(ReplyHeader {
-                reply_to_msg_id: from_data_msg(target_id),
+                reply_to_msg_id: shown_id,
                 author_name,
                 author_color_id: author_pid.bare(),
                 author_accent: Some(crate::peer_accent::peer_accent(
@@ -1967,6 +2000,9 @@ fn convert_message_media(
                     options,
                     total_voters: poll.results.total_voters.unwrap_or(0).max(0) as u32,
                     explanation: poll.results.solution.as_ref().map(|s| s.text.clone()),
+                    sending: (0..poll.answers.len())
+                        .filter(|&at| poll.sending.contains(&poll.answers[at].option))
+                        .collect(),
                 })),
                 None,
                 None,

@@ -842,6 +842,7 @@ impl MockHistoryStore {
                     ],
                     total_voters: 21,
                     explanation: None,
+                    sending: Vec::new(),
                 })),
                 service: None,
                 reply: None,

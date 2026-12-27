@@ -348,7 +348,7 @@ fn live_resolve_username_and_phone_route_to_chat_and_prefill_text() {
         }),
     );
 
-    ctrl.open_link("https://t.me/dave_live/99?text=Hello%20Dave");
+    crate::send_wait::open_link(&mut ctrl, "https://t.me/dave_live/99?text=Hello%20Dave");
     assert_eq!(
         ctrl.session().expect("session").active_peer(),
         PeerId::from_user(dave_uid as u64)
@@ -375,7 +375,7 @@ fn live_resolve_username_and_phone_route_to_chat_and_prefill_text() {
         }),
     );
 
-    ctrl.open_link("https://t.me/+9990001122");
+    crate::send_wait::open_link(&mut ctrl, "https://t.me/+9990001122");
     assert_eq!(
         ctrl.session().expect("session").active_peer(),
         PeerId::from_user(eva_uid as u64)
@@ -418,7 +418,7 @@ fn live_join_invite_shows_preview_box_and_imports_chat() {
         }),
     );
 
-    ctrl.open_link("https://t.me/+InviteHash42");
+    crate::send_wait::open_link(&mut ctrl, "https://t.me/+InviteHash42");
     match ctrl.box_host().top_kind() {
         Some(BoxKind::JoinInvite(inv)) => {
             assert_eq!(inv.hash, "InviteHash42");
@@ -631,7 +631,7 @@ fn live_addlist_stickers_theme_bg_giftcode_nft_iv_and_unknown_fallback() {
             },
         ),
     );
-    ctrl.open_link("https://t.me/m/order_42");
+    crate::send_wait::open_link(&mut ctrl, "https://t.me/m/order_42");
     assert_eq!(
         ctrl.session().expect("session").active_peer(),
         PeerId::from_user(biz_uid as u64)

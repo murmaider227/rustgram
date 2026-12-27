@@ -1292,7 +1292,7 @@ impl MainWidget {
         };
         self.leaving = Some((shown, self.history.take_view_place()));
         let (peer_id, msg_id) = there.chat();
-        self.last_jumped_msg = (msg_id.0 > 0).then_some((peer_id, msg_id));
+        self.last_jumped_msg = msg_id.is_regular().then_some((peer_id, msg_id));
         session.show_again(there);
         self.history.go_to_view_place(of);
         self.history.ask_to_discard();
@@ -1952,7 +1952,7 @@ impl MainWidget {
         self.intercept_message_menu_forward(peer_id, mode_before);
 
         let target_msg = session.active_msg_id();
-        if target_msg.0 > 0 && self.last_jumped_msg != Some((peer_id, target_msg)) {
+        if target_msg.is_regular() && self.last_jumped_msg != Some((peer_id, target_msg)) {
             self.history
                 .jump_to_message(target_msg, session_backend, now_ms);
             self.last_jumped_msg = Some((peer_id, target_msg));

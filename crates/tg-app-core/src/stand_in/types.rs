@@ -122,10 +122,55 @@ impl MsgId {
         self.0 >= Self::LOCAL_MIN && self.0 < Self::LOCAL_MIN + Self::LOCAL_COUNT
     }
 
-    /// `true` for a streamed bot draft id (negative, not local).
+    /// Shift of the messages from before a basic group became a supergroup, as the chat view of
+    /// the supergroup numbers them (tdesktop's `UniversalMsgId`: `id - ServerMaxMsgId`). The same
+    /// shift as `kMigratedMessagesIdShift` of the export. The server numbers the messages of the
+    /// two groups apart, so both can have a message 5; shifted, the older part keeps its order and
+    /// lies below every message of the supergroup.
+    const OLD_PART_SHIFT: i32 = -1_000_000_000;
+    /// The ids an older part can have. What lies above, up to `-100_000`, are streamed drafts.
+    const OLD_PART_COUNT: i32 = 900_000_000;
+
+    /// The id the view of a supergroup gives message `self` of the basic group it came from.
+    /// `None` for anything but a server id.
+    #[must_use]
+    pub const fn to_old_part(self) -> Option<Self> {
+        if self.0 > 0 && self.0 < Self::OLD_PART_COUNT {
+            Some(Self(self.0 + Self::OLD_PART_SHIFT))
+        } else {
+            None
+        }
+    }
+
+    /// The server id of a message from the older part of a supergroup, `None` for every other
+    /// message (see [`Self::to_old_part`]).
+    #[must_use]
+    pub const fn old_part_id(self) -> Option<Self> {
+        let id = self.0.wrapping_sub(Self::OLD_PART_SHIFT);
+        if self.0 < 0 && id > 0 && id < Self::OLD_PART_COUNT {
+            Some(Self(id))
+        } else {
+            None
+        }
+    }
+
+    /// `true` for a message from before the basic group became this supergroup.
+    #[must_use]
+    pub const fn is_old_part(self) -> bool {
+        self.old_part_id().is_some()
+    }
+
+    /// `true` for a message the server has: one of this chat, or of its older part
+    /// (`HistoryItem::isRegular`). Not a message being sent and not a streamed draft.
+    #[must_use]
+    pub const fn is_regular(self) -> bool {
+        self.0 > 0 || self.is_old_part()
+    }
+
+    /// `true` for a streamed bot draft id (negative, not local, not of the older part).
     #[must_use]
     pub const fn is_streamed_draft(self) -> bool {
-        self.0 < 0 && !self.is_local()
+        self.0 < 0 && !self.is_local() && !self.is_old_part()
     }
 }
 
@@ -283,4 +328,39 @@ pub enum CodeVerifyOutcome {
         /// Password hint configured on the account.
         hint: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every kind of id has a range of its own, so none is taken for another.
+    #[test]
+    fn ids_of_the_older_part_are_apart_from_all_others() {
+        for id in [1, 5, 120, 899_999_999] {
+            let old = MsgId(id).to_old_part().unwrap();
+            assert_eq!(old.old_part_id(), Some(MsgId(id)));
+            assert!(old.is_old_part() && old.is_regular());
+            assert!(!old.is_local() && !old.is_streamed_draft());
+            assert!(old < MsgId(1), "above every message of the supergroup");
+        }
+        assert!(MsgId(4).to_old_part() < MsgId(5).to_old_part());
+        let others = [
+            MsgId(0),
+            MsgId(1),
+            MsgId(-100_000),
+            MsgId(-200_000),
+            MsgId::SHOW_AT_END,
+            MsgId::local(0).unwrap(),
+            MsgId::local(MsgId::LOCAL_COUNT - 1).unwrap(),
+            MsgId(i32::MIN),
+        ];
+        for id in others {
+            assert_eq!(id.old_part_id(), None, "{id:?}");
+        }
+        assert!(MsgId(-100_000).is_streamed_draft());
+        for id in [MsgId(0), MsgId(-3), MsgId::SHOW_AT_END, MsgId(900_000_000)] {
+            assert_eq!(id.to_old_part(), None, "{id:?}");
+        }
+    }
 }

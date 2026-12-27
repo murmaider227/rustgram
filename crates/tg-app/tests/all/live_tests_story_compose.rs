@@ -1388,9 +1388,17 @@ fn multi_account_open_story_deep_link_targets_each_account_independently() {
 
     harness.step();
 
+    // The server tells whose name it is; the window goes on drawing meanwhile.
+    let wait_link = |harness: &mut Harness<'_, MultiState>| {
+        let workspace = harness.state_mut().host.active_workspace_mut();
+        let window = workspace.expect("active workspace").controller_mut();
+        assert!(window.wait_link_answers(TEST_TIMEOUT));
+    };
+
     // 1. Open story 501 on Account 0 (active) via deep link.
     harness.state_mut().pending_url = Some("tg://resolve?domain=peer_alpha&story=501".to_owned());
     harness.step();
+    wait_link(&mut harness);
     harness.step();
 
     let peer_a = DataPeerId::from_user(DataUserId::from_tl(peer_a_uid));
@@ -1433,6 +1441,7 @@ fn multi_account_open_story_deep_link_targets_each_account_independently() {
     assert!(harness.state_mut().host.switch_to(1));
     harness.state_mut().pending_url = Some("tg://resolve?domain=peer_beta&story=602".to_owned());
     harness.step();
+    wait_link(&mut harness);
     harness.step();
 
     assert_eq!(
@@ -1467,6 +1476,7 @@ fn multi_account_open_story_deep_link_targets_each_account_independently() {
     // 3. Unavailable/expired story on Account 1 fails gracefully without switching shown story.
     harness.state_mut().pending_url = Some("tg://resolve?domain=peer_beta&story=999".to_owned());
     harness.step();
+    wait_link(&mut harness);
     harness.step();
     assert_eq!(
         harness

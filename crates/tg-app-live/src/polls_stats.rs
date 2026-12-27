@@ -100,6 +100,7 @@ fn poll_data_to_attachment(poll: &PollData) -> PollAttachment {
         options,
         total_voters: poll.results.total_voters.unwrap_or(0).max(0) as u32,
         explanation: poll.results.solution.as_ref().map(|s| s.text.clone()),
+        sending: Vec::new(),
     }
 }
 

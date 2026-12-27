@@ -276,7 +276,7 @@ pub fn can_play_emoji_interaction_message(
 ) -> Option<&'static str> {
     if !matches!(peer_kind, PeerKind::User)
         || msg.is_service()
-        || msg.id.0 <= 0
+        || !msg.id.is_regular()
         || msg.media.is_some()
         || msg.extra.rich_message.is_some()
     {

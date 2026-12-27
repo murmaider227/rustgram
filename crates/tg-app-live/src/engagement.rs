@@ -36,28 +36,27 @@ use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_type
 use tokio::sync::{RwLock, broadcast};
 use tracing::{debug, warn};
 
+use crate::chat_actions::{Change, Lane, Thing};
 use crate::convert::{
     from_data_msg, from_data_peer, message_to_history_message, peer_display_title, to_data_msg,
     to_data_peer,
 };
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::message_actions::MOST_PARTS;
 use crate::session::LiveSession;
 use tg_app_core::history::backend::{
     ChatMigrationResult, EphemeralReportOption, EphemeralReportOutcome, ExportedMessageLinkInfo,
     ExtendedMediaRefreshEntry, FutureChatCreatorInfo, MAX_EXTENDED_MEDIA_POLL_PER_REQUEST,
     MessageAuthorInfo, MessageReadParticipant, MessageViewsInfo, OutboxReadDateStatus,
     POLL_EXTENDED_MEDIA_PERIOD_MS, REPORT_DELIVERIES_PER_REQUEST, UnreadThingsCounts,
-    UnreadThingsKind, UnreadThingsReadResult, UnreadThingsScope, UnreadThingsSlice,
-    VIEWS_SEND_TIMEOUT_MS, unread_things_pagination_params,
+    UnreadThingsKind, UnreadThingsScope, UnreadThingsSlice, VIEWS_SEND_TIMEOUT_MS,
+    unread_things_pagination_params,
 };
+use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// Default timeout for synchronous engagement RPC invocations.
 const ENGAGEMENT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Safety cap for `messages.AffectedHistory` pagination loops
-/// (`readMentions`, `readReactions`, `readPollVotes`).
-const MAX_AFFECTED_HISTORY_LOOPS: usize = 64;
 
 /// Milliseconds on a clock that never goes back (`crl::now()`): the debounce deadlines below
 /// must not move when the wall clock is changed.
@@ -1105,40 +1104,155 @@ fn clear_local_unread_things(live: &LiveSession, scope: UnreadThingsScope, kind:
     live.bridge_state().notify_ui();
 }
 
+/// What [`clear_local_unread_things`] takes away.
+struct UnreadThings {
+    count: i32,
+    /// The messages known to be unread.
+    listed: Vec<MsgId>,
+    /// The messages that carry the mark, with whose reactions are new.
+    marked: Vec<(DataMsgId, Vec<DataPeerId>)>,
+}
+
+/// What is unread in `scope` now.
+fn local_unread_things(
+    live: &LiveSession,
+    scope: UnreadThingsScope,
+    kind: UnreadThingsKind,
+) -> UnreadThings {
+    let data_peer = to_data_peer(scope.peer_id);
+    let counts = unread_things_counts(live, scope);
+    let count = match kind {
+        UnreadThingsKind::Mentions => counts.mentions,
+        UnreadThingsKind::Reactions => counts.reactions,
+        UnreadThingsKind::PollVotes => counts.poll_votes,
+    };
+    let state = state_for_live(live);
+    live.read_session(|session| {
+        // The lock order of the updates listener: the session, then the state.
+        let mut listed: Vec<MsgId> = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let list = unread_map(&guard, kind).get(&scope);
+            list.map_or_else(Vec::new, |l| l.loaded_ids.iter().copied().collect())
+        };
+        if scope.top_msg_id.is_none()
+            && scope.saved_peer_id.is_none()
+            && let Some(history) = session.history(data_peer)
+        {
+            let known = match kind {
+                UnreadThingsKind::Mentions => Some(&history.unread_mentions),
+                UnreadThingsKind::Reactions => Some(&history.unread_reactions),
+                UnreadThingsKind::PollVotes => None,
+            };
+            for id in known.into_iter().flatten().copied().map(from_data_msg) {
+                if !listed.contains(&id) {
+                    listed.push(id);
+                }
+            }
+        }
+        let marked = listed.iter().filter_map(|&id| {
+            let id = to_data_msg(id);
+            let message = session.message(DataFullMsgId::new(data_peer, id))?;
+            let new = message.reactions.iter().flat_map(|r| &r.recent_reactors);
+            let new: Vec<_> = new.filter(|r| r.unread).map(|r| r.peer_id).collect();
+            let marked = match kind {
+                UnreadThingsKind::Mentions => message.flags.contains(MessageFlags::MEDIA_IS_UNREAD),
+                UnreadThingsKind::Reactions => message.has_unread_reaction() || !new.is_empty(),
+                UnreadThingsKind::PollVotes => false,
+            };
+            marked.then_some((id, new))
+        });
+        let marked = marked.collect();
+        UnreadThings {
+            count,
+            listed,
+            marked,
+        }
+    })
+}
+
+/// Makes what `was` unread in `scope` unread again.
+fn restore_unread_things(
+    live: &LiveSession,
+    scope: UnreadThingsScope,
+    kind: UnreadThingsKind,
+    was: &UnreadThings,
+) {
+    let data_peer = to_data_peer(scope.peer_id);
+    // What came since is unread too.
+    let new = local_unread_things(live, scope, kind);
+    let count = was.count + new.count;
+    let listed = [&was.listed[..], &new.listed].concat();
+    {
+        let state = state_for_live(live);
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = unread_map_mut(&mut guard, kind).entry(scope).or_default();
+        entry.loaded_ids.extend(was.listed.iter().copied());
+        entry.count = Some(count);
+    }
+    live.write_session(|session| {
+        for (id, new) in &was.marked {
+            let Some(message) = session.message_mut(DataFullMsgId::new(data_peer, *id)) else {
+                continue;
+            };
+            match kind {
+                UnreadThingsKind::Mentions => message.flags.insert(MessageFlags::MEDIA_IS_UNREAD),
+                UnreadThingsKind::Reactions => {
+                    message.flags.insert(MessageFlags::HAS_UNREAD_REACTION);
+                    let recent = message.reactions.iter_mut();
+                    for reactor in recent.flat_map(|r| &mut r.recent_reactors) {
+                        reactor.unread |= new.contains(&reactor.peer_id);
+                    }
+                }
+                UnreadThingsKind::PollVotes => {}
+            }
+        }
+        sync_unread_count_to_session(session, data_peer, scope, kind, count, &listed);
+    });
+}
+
+/// Marks everything of `kind` in `scope` as read at once; `request` tells the server.
+fn read_unread_things<R>(
+    live: &LiveSession,
+    scope: UnreadThingsScope,
+    kind: UnreadThingsKind,
+    request: R,
+) where
+    R: RemoteCall<Return = tl_enums::messages::AffectedHistory> + Send + Sync + 'static,
+{
+    let peer = to_data_peer(scope.peer_id);
+    let _click = live.chat_actions.click();
+    let was = local_unread_things(live, scope, kind);
+    let change = Change::new(
+        Lane::Chat(peer),
+        ChatAction::ReadAll,
+        move |live| clear_local_unread_things(live, scope, kind),
+        move |live| restore_unread_things(live, scope, kind, &was),
+        move |live| async move { live.ask_in_parts(peer, request, MOST_PARTS).await },
+    );
+    live.act(change.of(Thing::ReadThings(scope, kind)).in_parts());
+}
+
 /// Marks all unread mentions read via `messages.readMentions`, looping while
 /// `messages.AffectedHistory.offset > 0` (`menu/menu_send.cpp:983-997`).
 pub(crate) fn read_unread_mentions(
     live: &LiveSession,
     peer_id: PeerId,
     top_msg_id: Option<MsgId>,
-) -> Result<UnreadThingsReadResult, String> {
+) -> Result<(), String> {
     let Some(peer) = live.input_peer(peer_id) else {
         return Err("Peer not found in session for messages.readMentions.".to_owned());
     };
-    let mut result = UnreadThingsReadResult::default();
-    for _ in 0..MAX_AFFECTED_HISTORY_LOOPS {
-        let tl_enums::messages::AffectedHistory::AffectedHistory(aff) = invoke_rpc(
-            live,
-            tl_fns::messages::ReadMentions {
-                peer: peer.clone(),
-                top_msg_id: top_msg_id.map(|m| m.0),
-            },
-        )?;
-        let _ = live.apply_affected_history(Some(peer_id), aff.pts, aff.pts_count);
-        result.pages += 1;
-        result.last_pts = aff.pts;
-        result.total_pts_count += aff.pts_count;
-        if aff.offset <= 0 {
-            break;
-        }
-    }
     let scope = UnreadThingsScope {
         peer_id,
         top_msg_id,
         saved_peer_id: None,
     };
-    clear_local_unread_things(live, scope, UnreadThingsKind::Mentions);
-    Ok(result)
+    let request = tl_fns::messages::ReadMentions {
+        peer,
+        top_msg_id: top_msg_id.map(|m| m.0),
+    };
+    read_unread_things(live, scope, UnreadThingsKind::Mentions, request);
+    Ok(())
 }
 
 /// Marks all unread reactions read via `messages.readReactions`, looping while
@@ -1148,7 +1262,7 @@ pub(crate) fn read_unread_reactions(
     peer_id: PeerId,
     top_msg_id: Option<MsgId>,
     saved_peer_id: Option<PeerId>,
-) -> Result<UnreadThingsReadResult, String> {
+) -> Result<(), String> {
     let Some(peer) = live.input_peer(peer_id) else {
         return Err("Peer not found in session for messages.readReactions.".to_owned());
     };
@@ -1159,31 +1273,18 @@ pub(crate) fn read_unread_reactions(
         ),
         None => None,
     };
-    let mut result = UnreadThingsReadResult::default();
-    for _ in 0..MAX_AFFECTED_HISTORY_LOOPS {
-        let tl_enums::messages::AffectedHistory::AffectedHistory(aff) = invoke_rpc(
-            live,
-            tl_fns::messages::ReadReactions {
-                peer: peer.clone(),
-                top_msg_id: top_msg_id.map(|m| m.0),
-                saved_peer_id: saved_peer.clone(),
-            },
-        )?;
-        let _ = live.apply_affected_history(Some(peer_id), aff.pts, aff.pts_count);
-        result.pages += 1;
-        result.last_pts = aff.pts;
-        result.total_pts_count += aff.pts_count;
-        if aff.offset <= 0 {
-            break;
-        }
-    }
     let scope = UnreadThingsScope {
         peer_id,
         top_msg_id,
         saved_peer_id,
     };
-    clear_local_unread_things(live, scope, UnreadThingsKind::Reactions);
-    Ok(result)
+    let request = tl_fns::messages::ReadReactions {
+        peer,
+        top_msg_id: top_msg_id.map(|m| m.0),
+        saved_peer_id: saved_peer,
+    };
+    read_unread_things(live, scope, UnreadThingsKind::Reactions, request);
+    Ok(())
 }
 
 /// Marks unread reactions on currently visible `msg_ids` in `peer_id` as read like tdesktop
@@ -1397,34 +1498,21 @@ pub(crate) fn read_unread_poll_votes(
     live: &LiveSession,
     peer_id: PeerId,
     top_msg_id: Option<MsgId>,
-) -> Result<UnreadThingsReadResult, String> {
+) -> Result<(), String> {
     let Some(peer) = live.input_peer(peer_id) else {
         return Err("Peer not found in session for messages.readPollVotes.".to_owned());
     };
-    let mut result = UnreadThingsReadResult::default();
-    for _ in 0..MAX_AFFECTED_HISTORY_LOOPS {
-        let tl_enums::messages::AffectedHistory::AffectedHistory(aff) = invoke_rpc(
-            live,
-            tl_fns::messages::ReadPollVotes {
-                peer: peer.clone(),
-                top_msg_id: top_msg_id.map(|m| m.0),
-            },
-        )?;
-        let _ = live.apply_affected_history(Some(peer_id), aff.pts, aff.pts_count);
-        result.pages += 1;
-        result.last_pts = aff.pts;
-        result.total_pts_count += aff.pts_count;
-        if aff.offset <= 0 {
-            break;
-        }
-    }
     let scope = UnreadThingsScope {
         peer_id,
         top_msg_id,
         saved_peer_id: None,
     };
-    clear_local_unread_things(live, scope, UnreadThingsKind::PollVotes);
-    Ok(result)
+    let request = tl_fns::messages::ReadPollVotes {
+        peer,
+        top_msg_id: top_msg_id.map(|m| m.0),
+    };
+    read_unread_things(live, scope, UnreadThingsKind::PollVotes, request);
+    Ok(())
 }
 
 // =============================================================================

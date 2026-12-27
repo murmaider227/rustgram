@@ -147,7 +147,7 @@ impl CreateGroupBoxState {
                 Ok(id)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = tg_app_core::user_error::visible_toast_text(err.clone());
                 Err(err)
             }
         }
@@ -473,7 +473,7 @@ impl CreateChannelBoxState {
                 Ok(id)
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = tg_app_core::user_error::visible_toast_text(err.clone());
                 Err(err)
             }
         }

@@ -27,6 +27,7 @@ use tg_tl::{
 use tokio::sync::broadcast;
 
 use crate::LiveSession;
+use crate::window_waits::in_background;
 
 #[derive(Clone)]
 struct CapturedRpc {
@@ -645,8 +646,8 @@ fn live_flag_omission_and_prolong_options_conformance() {
             },
         ),
     );
-    let _ = live
-        .send_callback_query(&CallbackQueryRequest {
+    let _ = in_background(|| {
+        live.send_callback_query(&CallbackQueryRequest {
             peer_id: bot_peer,
             msg_id: BotMsgId(10),
             is_game: true,
@@ -654,7 +655,8 @@ fn live_flag_omission_and_prolong_options_conformance() {
             requires_password: false,
             ephemeral_id: None,
         })
-        .unwrap();
+    })
+    .unwrap();
 
     // 2. Ephemeral callback with empty data omits f_data
     rpc.enqueue_ok(
@@ -670,8 +672,8 @@ fn live_flag_omission_and_prolong_options_conformance() {
             },
         ),
     );
-    let _ = live
-        .send_callback_query(&CallbackQueryRequest {
+    let _ = in_background(|| {
+        live.send_callback_query(&CallbackQueryRequest {
             peer_id: bot_peer,
             msg_id: BotMsgId(11),
             is_game: false,
@@ -679,15 +681,16 @@ fn live_flag_omission_and_prolong_options_conformance() {
             requires_password: false,
             ephemeral_id: Some(77),
         })
-        .unwrap();
+    })
+    .unwrap();
 
     // 3. AcceptUrlAuth with Some("") match_code omits f_match_code
     rpc.enqueue_ok(
         tl_fns::messages::AcceptUrlAuth::CONSTRUCTOR_ID,
         &tl_enums::UrlAuthResult::Default,
     );
-    let _ = live
-        .accept_url_auth(&AcceptUrlAuthParams {
+    let _ = in_background(|| {
+        live.accept_url_auth(&AcceptUrlAuthParams {
             source: UrlAuthSource::Url {
                 url: "https://fixture.invalid/login".to_owned(),
             },
@@ -695,7 +698,8 @@ fn live_flag_omission_and_prolong_options_conformance() {
             share_phone_number: false,
             match_code: Some(String::new()),
         })
-        .unwrap();
+    })
+    .unwrap();
 
     // 4. RequestSimpleWebView(SwitchWebView) omits start_param; ProlongWebView propagates silent
     rpc.enqueue_ok(

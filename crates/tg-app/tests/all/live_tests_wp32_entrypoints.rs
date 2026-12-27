@@ -1128,7 +1128,7 @@ fn kittest_oauth_deeplink_request_accept_and_decline_rpc() {
         }),
     );
 
-    ctrl.open_link("tg://oauth?token=fake_oauth_tok_1");
+    crate::send_wait::open_link(&mut ctrl, "tg://oauth?token=fake_oauth_tok_1");
     assert_eq!(
         fake.invoked_count(tl_fns::messages::RequestUrlAuth::CONSTRUCTOR_ID),
         1
@@ -1143,6 +1143,7 @@ fn kittest_oauth_deeplink_request_accept_and_decline_rpc() {
 
     harness.get_by_label("Log In").click();
     step_n(&mut harness, 3);
+    crate::send_wait::link_answered(harness.state_mut());
 
     assert_eq!(
         fake.invoked_count(tl_fns::messages::AcceptUrlAuth::CONSTRUCTOR_ID),
@@ -1177,9 +1178,8 @@ fn kittest_oauth_deeplink_request_accept_and_decline_rpc() {
     );
     fake.enqueue_ok(tl_fns::messages::DeclineUrlAuth::CONSTRUCTOR_ID, &true);
 
-    harness
-        .state_mut()
-        .open_link("https://t.me/oauth?startapp=fake_oauth_tok_2");
+    let link = "https://t.me/oauth?startapp=fake_oauth_tok_2";
+    crate::send_wait::open_link(harness.state_mut(), link);
     step_n(&mut harness, 3);
     assert!(matches!(
         harness.state().box_host().top_kind(),
@@ -1189,6 +1189,11 @@ fn kittest_oauth_deeplink_request_accept_and_decline_rpc() {
     harness.get_by_label(&tg_lang::tr::lng_cancel()).click();
     step_n(&mut harness, 3);
 
+    // It goes out in the background: nothing depends on the answer.
+    crate::send_wait::wait_for("messages.declineUrlAuth", || {
+        let count = fake.invoked_count(tl_fns::messages::DeclineUrlAuth::CONSTRUCTOR_ID);
+        (count > 0).then_some(())
+    });
     assert_eq!(
         fake.invoked_count(tl_fns::messages::DeclineUrlAuth::CONSTRUCTOR_ID),
         1

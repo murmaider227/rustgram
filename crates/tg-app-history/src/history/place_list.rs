@@ -395,7 +395,12 @@ impl HistoryWidget {
             open.list.look_again();
             return;
         }
-        let page = backend.load_slice_around(peer_id, msg_id, 0, 0);
+        // It is loaded: nothing is asked for here. What is not comes with the next update.
+        let super::backend::Loadable::Ready(page) =
+            backend.try_load_slice_around(peer_id, msg_id, 0, 0)
+        else {
+            return;
+        };
         if let Some(updated) = page.messages.into_iter().find(|m| m.id == msg_id) {
             self.inner.update_message_in_place(updated);
         }
@@ -624,8 +629,13 @@ impl HistoryWidget {
                 }
             }
             TopBarEvent::DeleteSelected => {
-                self.delete_box =
-                    Some(self.delete_box_for(ids, info, false, unix_now(backend, now_secs)));
+                self.delete_box = Some(self.delete_box_for(
+                    ids,
+                    info,
+                    false,
+                    unix_now(backend, now_secs),
+                    backend,
+                ));
             }
             TopBarEvent::CancelSelection => self.list_mut().clear_selection(),
             _ => {}

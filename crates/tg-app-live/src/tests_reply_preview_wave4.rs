@@ -412,7 +412,7 @@ fn tl_photo(id: i64) -> tl_enums::Photo {
     })
 }
 
-fn tl_photo_media(id: i64) -> tl_enums::MessageMedia {
+pub(super) fn tl_photo_media(id: i64) -> tl_enums::MessageMedia {
     tl_enums::MessageMedia::Photo(tl_types::MessageMediaPhoto {
         spoiler: false,
         live_photo: false,

@@ -36,6 +36,71 @@ pub struct BotPeerCandidate {
     pub criteria: RequestPeerCandidate,
 }
 
+/// What a button of a bot asks for.
+#[derive(Debug, Clone)]
+pub enum BotRequest {
+    /// [`BotsBackend::send_callback_query`].
+    Callback(CallbackQueryRequest),
+    /// [`BotsBackend::try_callback_without_password`].
+    CallbackWithoutPassword(CallbackQueryRequest),
+    /// [`BotsBackend::send_callback_query_with_password`].
+    CallbackWithPassword(CallbackQueryRequest, String),
+    /// [`BotsBackend::request_url_auth`].
+    UrlAuth(UrlAuthSource),
+    /// [`BotsBackend::accept_url_auth`].
+    AcceptUrlAuth(AcceptUrlAuthParams),
+    /// [`BotsBackend::share_phone`].
+    SharePhone(PeerId, Option<MsgId>),
+    /// [`BotsBackend::share_game_score`].
+    ShareScore(FullMsgId, PeerId),
+}
+
+/// The answer to a [`BotRequest`].
+#[derive(Debug, Clone)]
+pub enum BotAnswer {
+    /// To a pressed button.
+    Callback(Result<CallbackAnswerInput, String>),
+    /// To a login, asked for or accepted.
+    UrlAuth(Result<UrlAuthResultInput, String>),
+    /// The phone number was sent.
+    PhoneShared(Result<(), String>),
+    /// The game was sent, with what to tell.
+    ScoreShared(Result<String, String>),
+}
+
+/// How a [`BotRequest`] begins.
+#[derive(Debug, Clone)]
+pub enum BotAsk {
+    /// The answer is here already.
+    Answered(Box<BotAnswer>),
+    /// The answer comes later, under this number ([`BotsBackend::take_bot_answer`]).
+    Waiting(u64),
+}
+
+/// Asks `backend` and waits for the answer.
+pub fn ask_bot_and_wait<B: BotsBackend + ?Sized>(
+    backend: &mut B,
+    request: &BotRequest,
+) -> BotAnswer {
+    match request {
+        BotRequest::Callback(request) => BotAnswer::Callback(backend.send_callback_query(request)),
+        BotRequest::CallbackWithoutPassword(request) => {
+            BotAnswer::Callback(backend.try_callback_without_password(request))
+        }
+        BotRequest::CallbackWithPassword(request, password) => {
+            BotAnswer::Callback(backend.send_callback_query_with_password(request, password))
+        }
+        BotRequest::UrlAuth(source) => BotAnswer::UrlAuth(backend.request_url_auth(source)),
+        BotRequest::AcceptUrlAuth(params) => BotAnswer::UrlAuth(backend.accept_url_auth(params)),
+        BotRequest::SharePhone(peer, message) => {
+            BotAnswer::PhoneShared(backend.share_phone(*peer, *message).map(|_| ()))
+        }
+        BotRequest::ShareScore(message, peer) => {
+            BotAnswer::ScoreShared(backend.share_game_score(*message, *peer))
+        }
+    }
+}
+
 impl BotPeerCandidate {
     /// Returns a 1-2 character avatar monogram for painting peer circles.
     #[must_use]
@@ -195,6 +260,17 @@ pub trait BotsBackend: Send {
 
     /// Lists candidate peers eligible for `RequestPeer` and `ShareGameScore` choosers.
     fn candidate_peers(&self) -> Vec<BotPeerCandidate>;
+
+    /// Starts `request`. The window goes on while the server or the bot thinks.
+    fn ask_bot(&mut self, request: BotRequest) -> BotAsk {
+        BotAsk::Answered(Box::new(ask_bot_and_wait(self, &request)))
+    }
+
+    /// The answer to a request of [`Self::ask_bot`], once it is there.
+    fn take_bot_answer(&mut self, number: u64) -> Option<BotAnswer> {
+        let _ = number;
+        None
+    }
 
     /// Executes `messages.getBotCallbackAnswer` (or `ephemeral.getCallbackAnswer`).
     ///

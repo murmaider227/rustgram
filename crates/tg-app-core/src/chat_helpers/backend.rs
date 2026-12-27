@@ -411,6 +411,13 @@ pub trait ChatHelpersBackend {
 
     // --- Remote sticker/emoji search, catalogs, attached stickers & reactions extras (WP-67) ---
 
+    /// Whether the server is still asked for stickers or GIFs with `query`: the searches show what
+    /// is known until then.
+    fn is_searching(&self, query: &str) -> bool {
+        let _ = query;
+        false
+    }
+
     /// Searches remote stickers or custom emoji via `messages.searchStickers` with hash caching
     /// and document pool hydration (`stickers_list_widget.cpp:754-766`, `emoji_list_widget.cpp:941-955`).
     fn search_stickers_remote(

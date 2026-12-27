@@ -55,6 +55,7 @@ impl LiveSession {
     /// `ApiWrap::isQuitPrevent` does, and writes the ones it did not take.
     pub fn finish_drafts(&mut self) {
         let live = self.clone();
+        let started = Instant::now();
         let idle = || live.sends_in_flight() == 0 && !live.submits.are_waiting();
         if !wait_until(idle, QUIT_WAIT) {
             self.submits.turns.close();
@@ -65,6 +66,8 @@ impl LiveSession {
             .unwrap_or(1);
             wait_until(|| live.sends_in_flight() <= under_way, REFUSE_WAIT);
         }
+        // A vote or a mute clicked just before: nothing of it is kept for the next start.
+        self.wait_chat_actions(QUIT_WAIT.saturating_sub(started.elapsed()));
         let mut note = UnsentNote::default();
         self.unsent_messages_to_drafts();
         self.unsent_sections_to_drafts(&mut note);

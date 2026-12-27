@@ -172,6 +172,8 @@ struct PaymentsLiveState {
     passport_bot_name: String,
     passport_bot_username: String,
     cached_stars_balance: Option<i64>,
+    /// Stars of payments without an answer: they are off the shown balance already.
+    stars_on_their_way: i64,
     cached_ton_nanos: Option<i64>,
     random_seq: u64,
 }
@@ -220,8 +222,23 @@ fn credits_amount_to_nanos(amount: CreditsAmount) -> i64 {
 /// Records the signed-in account's latest Telegram Stars balance into the shared payments cache.
 pub(crate) fn record_self_stars_balance(live: &LiveSession, amount: CreditsAmount) {
     with_payments_state(live, |st| {
-        st.cached_stars_balance = Some(amount.whole().max(0));
+        st.cached_stars_balance = Some((amount.whole() - st.stars_on_their_way).max(0));
     });
+}
+
+/// Asks how many Stars the account has now.
+async fn ask_own_stars(live: LiveSession) {
+    let status = build_get_stars_status(tl_enums::InputPeer::Self_, false);
+    let asked = live.runtime().rpc().invoke(&status);
+    match with_rpc_timeout(crate::session::LIVE_RPC_TIMEOUT, asked).await {
+        Ok(status) => {
+            let own = live.runtime().session().read().await.self_peer_id();
+            let balance = stars_status_from_tl(&status, own, now_unix_i32()).balance;
+            record_self_stars_balance(&live, balance);
+            live.bridge_state().notify_ui();
+        }
+        Err(error) => debug!(%error, "payments.getStarsStatus failed"),
+    }
 }
 
 /// Records the signed-in account's latest TON balance into the shared payments cache.
@@ -229,6 +246,11 @@ pub(crate) fn record_self_ton_balance(live: &LiveSession, amount: CreditsAmount)
     with_payments_state(live, |st| {
         st.cached_ton_nanos = Some(credits_amount_to_nanos(amount));
     });
+}
+
+#[cfg(test)]
+pub(crate) fn set_boosts_channel(live: &LiveSession, channel: PeerId) {
+    with_payments_state(live, |st| st.boosts_channel_peer = Some(channel));
 }
 
 /// Returns the cached self profile Stars/TON balance if the payments layer has already loaded it.
@@ -343,7 +365,8 @@ fn parse_input_invoice(
             .next()
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| format!("Invalid invoice message ID in '{invoice_id}'"))?;
-        let peer = read_session(live, |s| input_peer_for(s, DataPeerId(peer_raw)));
+        let (home, MsgId(msg_raw)) = live.home(PeerId(peer_raw), MsgId(msg_raw));
+        let peer = read_session(live, |s| input_peer_for(s, to_data_peer(home)));
         if matches!(peer, tl_enums::InputPeer::Empty) {
             return Err("Invoice peer not found in session.".to_owned());
         }
@@ -583,6 +606,7 @@ impl LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Result<PaymentForm, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         let input_peer = read_session(self, |s| input_peer_for(s, to_data_peer(peer_id)));
         if matches!(input_peer, tl_enums::InputPeer::Empty) {
             return Err("Receipt peer not found in session.".to_owned());
@@ -780,6 +804,7 @@ impl PaymentsBackend for LiveSession {
     }
 
     fn set_paid_media_target(&mut self, peer_id: PeerId, msg_id: MsgId) {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         with_payments_state(self, |st| st.paid_media_target = Some((peer_id, msg_id)));
     }
 
@@ -1356,9 +1381,14 @@ impl PaymentsBackend for LiveSession {
         stars: i32,
         anonymous: bool,
     ) -> Result<CreditsAmount, String> {
-        let target_peer = with_payments_state(self, |st| st.boosts_channel_peer)
-            .map(|p| read_session(self, |s| input_peer_for(s, to_data_peer(p))))
-            .filter(|ip| !matches!(ip, tl_enums::InputPeer::Empty))
+        let (channel, target_peer) = with_payments_state(self, |st| st.boosts_channel_peer)
+            .map(|p| {
+                (
+                    p,
+                    read_session(self, |s| input_peer_for(s, to_data_peer(p))),
+                )
+            })
+            .filter(|(_, peer)| !matches!(peer, tl_enums::InputPeer::Empty))
             // Every channel has a post with this id: the Stars go to no guessed one.
             .ok_or_else(|| "The channel of the post is not known.".to_owned())?;
         let random_id = with_payments_state(self, PaymentsLiveState::next_random_id);
@@ -1367,26 +1397,40 @@ impl PaymentsBackend for LiveSession {
         } else {
             Some(tl_enums::PaidReactionPrivacy::Default)
         };
-        let updates = invoke_rpc(
-            self,
-            tl_fns::messages::SendPaidReaction {
-                peer: target_peer,
-                msg_id: post_id,
-                count: stars,
-                random_id,
-                private: privacy,
+        let request = tl_fns::messages::SendPaidReaction {
+            peer: target_peer,
+            msg_id: post_id,
+            count: stars,
+            random_id,
+            private: privacy,
+        };
+        // The price goes off the shown balance at once; the server's number follows.
+        let spend = |live: &Self, stars: i64| {
+            with_payments_state(live, |st| {
+                st.stars_on_their_way += stars;
+                st.cached_stars_balance = st.cached_stars_balance.map(|b| (b - stars).max(0));
+                st.cached_stars_balance.unwrap_or(0)
+            })
+        };
+        let left = spend(self, i64::from(stars));
+        let id = tg_data::FullMsgId::new(to_data_peer(channel), tg_data::MsgId(post_id.into()));
+        self.react_with_stars(
+            id,
+            stars,
+            move |live| {
+                spend(live, -i64::from(stars));
             },
-        )?;
-        let _ = self.apply_updates_to_session(&updates);
-        let self_pid = read_session(self, Session::self_peer_id);
-        let status = invoke_rpc(
-            self,
-            build_get_stars_status(tl_enums::InputPeer::Self_, false),
-        )?;
-        let balance = stars_status_from_tl(&status, self_pid, now_unix_i32()).balance;
-        record_self_stars_balance(self, balance);
-        self.bridge_state().notify_ui();
-        Ok(balance)
+            move |live| async move {
+                let answer = crate::chat_actions::ask_updates(live.clone(), request).await?;
+                with_payments_state(&live, |st| st.stars_on_their_way -= i64::from(stars));
+                // The Stars are sent. A slow or missing balance must not make this look like a
+                // failure, or the person pays again.
+                let handle = live.runtime().tokio_handle().clone();
+                handle.spawn(ask_own_stars(live));
+                Ok(answer)
+            },
+        );
+        Ok(CreditsAmount::stars(left))
     }
 
     fn load_star_gifts(&self) -> Result<StarGiftsBundle, String> {

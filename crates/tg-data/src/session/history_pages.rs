@@ -106,6 +106,21 @@ impl Session {
         }
     }
 
+    /// The oldest `limit` messages, when the start of the history is loaded (empty otherwise).
+    #[must_use]
+    pub fn history_page_first(&self, peer_id: PeerId, limit: usize) -> HistoryPage<'_> {
+        let slices = self.history_slices(peer_id);
+        let Some(slice) = slices.first().filter(|s| s.range.from == MsgId::ZERO) else {
+            return HistoryPage::default();
+        };
+        let (messages, exhausted) = self.take_page(peer_id, &mut slice.messages.iter(), limit);
+        HistoryPage {
+            messages,
+            reaches_top: true,
+            reaches_bottom: exhausted && slice.range.till == SERVER_MAX_MSG_ID,
+        }
+    }
+
     /// The newest `limit` messages of the newest range.
     #[must_use]
     pub fn history_page_newest(&self, peer_id: PeerId, limit: usize) -> HistoryPage<'_> {

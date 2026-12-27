@@ -651,6 +651,13 @@ impl ComposeAiBackend for LiveSession {
         to_lang: &str,
         tone: Option<&str>,
     ) -> Result<TextWithEntities, String> {
+        let (peer_id, msg_id) = match (peer_id, msg_id) {
+            (Some(peer), Some(msg)) => {
+                let (home, id) = self.home(peer, msg);
+                (Some(home), Some(id))
+            }
+            other => other,
+        };
         let tl_peer = peer_id.and_then(|pid| resolve_input_peer(self, pid));
         let (peer, id, raw_text) = match (tl_peer, msg_id) {
             (Some(p), Some(mid)) => (Some(p), Some(vec![mid.0]), None),
@@ -1085,6 +1092,7 @@ impl SelfDestructBackend for LiveSession {
     }
 
     fn mark_ttl_media_viewed(&mut self, peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::ttl_media::opened(self, peer_id, msg_id);
         Ok(())
     }
@@ -1273,6 +1281,7 @@ impl LiveSession {
                 .collect(),
             total_voters: 0,
             explanation: quiz_explanation(&request),
+            sending: Vec::new(),
         };
         let mut stored_extras = extras.clone();
         stored_extras.option_bytes = (0..request.options.len()).map(|i| vec![i as u8]).collect();
@@ -1389,6 +1398,7 @@ impl LiveSession {
                     }],
                     total_voters: 0,
                     explanation: None,
+                    sending: Vec::new(),
                 },
             )),
             service: None,

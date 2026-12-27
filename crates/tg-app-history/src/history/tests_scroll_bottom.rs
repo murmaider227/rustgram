@@ -118,6 +118,7 @@ fn make_tall_prefix_messages(peer: PeerId) -> Vec<HistoryMessage> {
                     },
                 ],
                 total_voters: 9,
+                sending: Vec::new(),
             })),
             service: None,
             reply: None,

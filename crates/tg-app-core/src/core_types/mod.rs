@@ -1,6 +1,7 @@
 //! Shared pure types, constants, and traits staged for extraction into `tg-app-core`.
 
 pub mod country_bounds;
+pub mod drawing_thread;
 pub mod dto;
 pub mod emoji_interaction;
 pub mod emoji_sets;

@@ -2610,7 +2610,11 @@ impl PlaylistProvider for LivePlaylistProvider {
             let messages = if context.peer_id.to_fake().is_some() {
                 crate::convert::stored_messages_ordered(&guard, context.peer_id)
             } else {
-                history_messages_ordered(&guard, context.peer_id)
+                // One list over both parts of a group that was a basic one (`Instance::setHistory`).
+                crate::old_part::parts_of(&guard, context.peer_id)
+                    .into_iter()
+                    .flat_map(|part| history_messages_ordered(&guard, part))
+                    .collect()
             };
             for msg in messages {
                 let Some(MessageMedia::Document(doc)) = msg.media() else {
@@ -2635,7 +2639,7 @@ impl PlaylistProvider for LivePlaylistProvider {
                 let duration_ms = (doc.duration.unwrap_or(0.0) * 1000.0).max(0.0) as i64;
                 let audio_id = AudioMsgId::new(
                     doc.id,
-                    FullMsgId::new(context.peer_id, msg.id),
+                    FullMsgId::new(msg.peer_id, msg.id),
                     media_kind,
                     duration_ms,
                     0,
@@ -2652,10 +2656,17 @@ impl PlaylistProvider for LivePlaylistProvider {
     fn mark_media_read(&self, _document_id: DocumentId, context_id: FullMsgId) {
         // Port of `ApiWrap::markContentsRead(not_null<HistoryItem*>)` (`apiwrap.cpp:1510-1527`)
         // and `HistoryItem::markContentsRead(true)` (`history/history_item.cpp:1995-2013`).
+        let session = Arc::clone(&self.session);
+        let context_id = if context_id.msg.is_server() {
+            context_id
+        } else {
+            block_on_runtime(&self.handle, async {
+                crate::old_part::home_in(&*session.read().await, context_id)
+            })
+        };
         if !context_id.msg.is_server() {
             return;
         }
-        let session = Arc::clone(&self.session);
         let runtime = self.runtime.as_ref().map(Arc::clone);
         let bridge_state = self.bridge_state.as_ref().map(Arc::clone);
 

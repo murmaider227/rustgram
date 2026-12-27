@@ -85,9 +85,6 @@ const PEER_SEARCH_DEFAULT_LIMIT: i32 = 10;
 /// Maximum 32-bit `offset_id` accepted by `messages.search` (`0x3FFFFFFF`).
 const MAX_OFFSET_ID: i64 = 0x3FFF_FFFF;
 
-/// Safety bound for iterative `messages.unpinAllMessages` batches.
-const MAX_UNPIN_BATCHES: usize = 64;
-
 /// Safety bound for multi-step option-based `messages.report` traversal.
 const MAX_REPORT_STEPS: usize = 8;
 
@@ -1957,53 +1954,7 @@ impl LiveSession {
         topic_root_id: Option<MsgId>,
         saved_peer_id: Option<PeerId>,
     ) -> Result<(), String> {
-        let Some(peer) = input_peer(self, peer_id) else {
-            return Err("Peer not found.".to_owned());
-        };
-        let saved_input = saved_peer_id.and_then(|pid| input_peer(self, pid));
-
-        for _ in 0..MAX_UNPIN_BATCHES {
-            let req = tl_fns::messages::UnpinAllMessages {
-                peer: peer.clone(),
-                top_msg_id: topic_root_id.map(|m| m.0),
-                saved_peer_id: saved_input.clone(),
-            };
-            let tl_enums::messages::AffectedHistory::AffectedHistory(affected) =
-                invoke_rpc(self, req)?;
-            // `ApiWrap::applyAffectedHistory` (`apiwrap.cpp:2338-2348`): feed each page's
-            // `(pts, pts_count)` into SessionActor's single updates handler.
-            let _ = self.apply_affected_history(Some(peer_id), affected.pts, affected.pts_count);
-            if affected.offset <= 0 {
-                break;
-            }
-        }
-
-        let data_peer = to_data_peer(peer_id);
-        let target_topic = topic_root_id.map(to_data_msg);
-        write_session(self, |session| {
-            let ids_to_unpin: Vec<DataFullMsgId> = stored_messages_ordered(session, data_peer)
-                .into_iter()
-                .filter(|m| m.flags.contains(MessageFlags::PINNED))
-                .filter(|m| match target_topic {
-                    None => true,
-                    Some(topic_id) => {
-                        m.id == topic_id
-                            || m.reply_to
-                                .as_ref()
-                                .and_then(|r| r.top_msg_id)
-                                .is_some_and(|t| t == topic_id)
-                    }
-                })
-                .map(|m| m.full_id())
-                .collect();
-            for fid in ids_to_unpin {
-                let _ = session.set_message_pinned(fid, false);
-            }
-        });
-
-        self.invalidate_pinned_cache(peer_id);
-        self.bridge_state().notify_ui();
-        Ok(())
+        self.unpin_all(peer_id, topic_root_id, saved_peer_id)
     }
 
     // -------------------------------------------------------------------------
@@ -3401,6 +3352,24 @@ pub(super) fn shared_media(
     })
 }
 
+/// Whether [`shared_media`] gave everything `peer_id` has for `tab` and `query`.
+pub(super) fn shared_media_complete(
+    live: &LiveSession,
+    peer_id: PeerId,
+    tab: SharedMediaTab,
+    query: &str,
+) -> bool {
+    let key = InChatCacheKey {
+        peer_id,
+        query: query.trim().to_owned(),
+        filter: SharedMediaFilter::from_tab(tab),
+        selected_tag: None,
+    };
+    with_state(live, |st| {
+        st.in_chat_search.get(&key).is_none_or(|e| e.exhausted)
+    })
+}
+
 /// Hook for [`tg_app_core::history::backend::HistoryBackend::pinned_messages`].
 pub(super) fn pinned_messages(live: &LiveSession, peer_id: PeerId) -> Vec<PinnedMessageSummary> {
     let messages = pinned_full_messages(live, peer_id, None);
@@ -3427,6 +3396,50 @@ pub(super) fn pinned_messages(live: &LiveSession, peer_id: PeerId) -> Vec<Pinned
             })
             .collect()
     })
+}
+
+/// The pinned messages known here, without asking the server.
+pub(crate) fn pinned_now(live: &LiveSession, peer_id: PeerId) -> Vec<PinnedMessageSummary> {
+    if pinned_loaded(live, to_data_peer(peer_id)) {
+        pinned_messages(live, peer_id)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Asks for the loaded lists of pinned messages of a chat again, in the background.
+pub(crate) fn reload_pinned(live: &LiveSession, peer_id: PeerId) {
+    let topics: Vec<_> = with_state(live, |st| {
+        let known = st.pinned.keys().filter(|(peer, _)| *peer == peer_id);
+        known.map(|(_, topic)| *topic).collect()
+    });
+    for topic in topics {
+        if load_pinned_into_cache(live, peer_id, topic).is_none() {
+            // Whoever shows the list next asks again.
+            with_state(live, |st| st.pinned.remove(&(peer_id, topic)));
+        }
+    }
+    live.bridge_state().notify_ui();
+}
+
+/// Puts a message that was just pinned into the loaded lists of its chat, newest first. One that
+/// was unpinned leaves them with its flag.
+pub(crate) fn show_pinned(live: &LiveSession, peer_id: PeerId, msg_id: MsgId, pinned: bool) {
+    if !pinned {
+        return;
+    }
+    let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+    let topic = read_session(live, |s| s.message(id)?.reply_to.as_ref()?.top_msg_id);
+    let topic = topic.map(from_data_msg);
+    with_state(live, |st| {
+        for ((peer, of_topic), list) in &mut st.pinned {
+            let here = of_topic.is_none() || *of_topic == topic || *of_topic == Some(msg_id);
+            if *peer == peer_id && here && list.rpc_ok && !list.msg_ids.contains(&msg_id) {
+                let at = list.msg_ids.partition_point(|id| id.0 > msg_id.0);
+                list.msg_ids.insert(at, msg_id);
+            }
+        }
+    });
 }
 
 /// Whether the first pinned-messages page of `peer`'s main chat is cached.

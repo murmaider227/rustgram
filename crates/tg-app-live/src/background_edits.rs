@@ -5,7 +5,7 @@
 //! (`HistoryWidget::saveEditMessage`, `_saveEditMsgRequestId`). An edited Article shows at once and
 //! gets its old content back when the server refuses (`ArticleSession::restoreEditedItem`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tg_data::{FullMsgId as DataFullMsgId, MessageContent};
@@ -81,6 +81,9 @@ struct Edits {
     last_number: u64,
 }
 
+/// A chat and a message in it.
+type ShownId = (PeerId, MsgId);
+
 /// Edits under way and answers the view has not seen yet.
 #[derive(Clone, Default)]
 pub(crate) struct Submits {
@@ -93,6 +96,8 @@ pub(crate) struct Submits {
     scheduled_in_work: Arc<Mutex<HashSet<(PeerId, MsgId)>>>,
     /// Scheduled messages the server was asked to delete.
     scheduled_deleted: Arc<Mutex<HashSet<(PeerId, MsgId)>>>,
+    /// Edited messages of the basic group a supergroup was -> what the view calls them.
+    shown_as: Arc<Mutex<HashMap<ShownId, ShownId>>>,
 }
 
 fn lock_edits(edits: &Mutex<Edits>) -> MutexGuard<'_, Edits> {
@@ -240,6 +245,27 @@ impl Submits {
 }
 
 impl LiveSession {
+    /// The answer to an edit of `home` names it `shown`, as the view did when it asked.
+    pub(crate) fn answer_as(&self, home: ShownId, shown: ShownId) {
+        if home != shown {
+            let shown_as = self.submits.shown_as.lock();
+            let mut shown_as = shown_as.unwrap_or_else(PoisonError::into_inner);
+            shown_as.insert(home, shown);
+        }
+    }
+
+    /// `finished` with the ids the view asked with ([`Self::answer_as`]).
+    fn named_as_shown(&self, mut finished: FinishedSubmit) -> FinishedSubmit {
+        let shown_as = self.submits.shown_as.lock();
+        let shown_as = shown_as.unwrap_or_else(PoisonError::into_inner);
+        if let Some(&(peer_id, msg_id)) = shown_as.get(&(finished.peer_id, finished.msg_id)) {
+            let message = finished.message.take();
+            finished.message = message.map(|m| Box::new(self.as_asked(peer_id, msg_id, *m)));
+            (finished.peer_id, finished.msg_id) = (peer_id, msg_id);
+        }
+        finished
+    }
+
     pub(crate) fn edit_text_request(
         &self,
         peer_id: PeerId,
@@ -439,7 +465,8 @@ impl LiveSession {
         finished.sort_by_key(|(turn, _)| *turn);
         let ready = finished.partition_point(|(turn, _)| *turn <= ended);
         *waiting = finished.split_off(ready);
-        finished.into_iter().map(|(_, submit)| submit).collect()
+        let finished = finished.into_iter().map(|(_, submit)| submit);
+        finished.map(|submit| self.named_as_shown(submit)).collect()
     }
 
     /// Puts what the server answered to edits into the session and the lists.

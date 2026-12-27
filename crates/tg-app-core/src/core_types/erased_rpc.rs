@@ -4,7 +4,7 @@
 //! Used by `LiveSession` and `SessionRuntime` so all live backend code compiles and
 //! monomorphizes once instead of once per concrete `RpcClient` / test fake.
 
-use std::any::Any;
+use std::any::{Any, type_name};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,6 +12,8 @@ use std::sync::Arc;
 use tg_api::rpc::{DcId, InvocationError, RpcClient};
 use tg_tl::{Deserializable, RawObject, RemoteCall, Serializable, enums as tl_enums};
 use tokio::sync::broadcast;
+
+use super::drawing_thread::waits_for;
 
 struct SerializedRawCall {
     bytes: Vec<u8>,
@@ -143,6 +145,7 @@ impl RpcClient for ErasedRpcClient {
     type Error = InvocationError;
 
     async fn invoke<R: RemoteCall + Send + Sync>(&self, req: &R) -> Result<R::Return, Self::Error> {
+        waits_for(type_name::<R>());
         let raw = self.0.invoke_raw(None, req.to_bytes()).await?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
     }
@@ -152,6 +155,7 @@ impl RpcClient for ErasedRpcClient {
         dc_id: DcId,
         req: &R,
     ) -> Result<R::Return, Self::Error> {
+        waits_for(type_name::<R>());
         let raw = self.0.invoke_raw(Some(dc_id), req.to_bytes()).await?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
     }
@@ -160,6 +164,7 @@ impl RpcClient for ErasedRpcClient {
         &self,
         req: &R,
     ) -> Result<R::Return, Self::Error> {
+        waits_for(type_name::<R>());
         let raw = self.0.invoke_raw_handle_flood(None, req.to_bytes()).await?;
         R::Return::from_bytes(&raw).map_err(|e| InvocationError::Deserialize(e.to_string()))
     }
@@ -169,6 +174,7 @@ impl RpcClient for ErasedRpcClient {
         dc_id: DcId,
         req: &R,
     ) -> Result<R::Return, Self::Error> {
+        waits_for(type_name::<R>());
         let raw = self
             .0
             .invoke_raw_handle_flood(Some(dc_id), req.to_bytes())

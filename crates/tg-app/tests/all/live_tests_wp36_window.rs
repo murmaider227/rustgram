@@ -662,6 +662,11 @@ fn wp36_live_window_self_forwards_tagger() {
     harness.get_by_label("🔥").click();
     harness.step();
     harness.step();
+    // The tag is there at once; the request goes out in the background.
+    crate::send_wait::wait_for("messages.sendReaction", || {
+        let sent = fake.invoked_count(tl_fns::messages::SendReaction::CONSTRUCTOR_ID);
+        (sent > 0).then_some(())
+    });
     assert_eq!(
         fake.invoked_count(tl_fns::messages::SendReaction::CONSTRUCTOR_ID),
         1,

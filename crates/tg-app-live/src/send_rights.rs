@@ -157,9 +157,16 @@ mod tests {
                 g.restrictions.until = until;
             })
         };
-        // 2033-03-01 09:05 UTC.
+        // The note has the local time of the reader.
+        let end = ScheduleDateTime {
+            year: 2033,
+            month: 3,
+            day: 1,
+            hour: 9,
+            minute: 5,
+        };
         assert_eq!(
-            mine(1_993_280_700).files,
+            mine(i32::try_from(end.to_unix_local()).expect("before 2038")).files,
             Some(tr::lng_restricted_send_files_until("01.03.2033", "09:05"))
         );
         assert_eq!(mine(0).files, Some(tr::lng_restricted_send_files()));

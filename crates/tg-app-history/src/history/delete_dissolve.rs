@@ -135,7 +135,7 @@ impl HistoryWidget {
                     self.list()
                         .messages()
                         .iter()
-                        .any(|m| m.id == **id && m.id.0 > 0 && !m.is_service())
+                        .any(|m| m.id == **id && m.id.is_regular() && !m.is_service())
                 })
                 .filter_map(|id| {
                     let rect = self.list().last_painted_bubble_rect(*id)?;

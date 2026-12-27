@@ -601,6 +601,7 @@ pub fn message_media_from_tl(media: &tl_enums::MessageMedia) -> MessageMedia {
                 close_period: poll.close_period,
                 close_date: poll.close_date,
                 results,
+                sending: Vec::new(),
                 attached_media: p
                     .attached_media
                     .as_deref()

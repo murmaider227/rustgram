@@ -231,6 +231,7 @@ fn clear_history_and_delete_dialog_paginate_affected_history_and_apply_channel_u
         &affected_history(105, 3, 0),
     );
     DialogsBackend::clear_history(&mut live, user_pid);
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(
         rpc.count_ctor(tl_fns::messages::DeleteHistory::CONSTRUCTOR_ID),
         2
@@ -248,6 +249,7 @@ fn clear_history_and_delete_dialog_paginate_affected_history_and_apply_channel_u
         &affected_history(108, 2, 0),
     );
     DialogsBackend::delete_dialog(&mut live, user_pid);
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(
         rpc.count_ctor(tl_fns::messages::DeleteHistory::CONSTRUCTOR_ID),
         4
@@ -260,6 +262,7 @@ fn clear_history_and_delete_dialog_paginate_affected_history_and_apply_channel_u
         &channel_delete_updates(ch_id.to_tl(), 62, 2),
     );
     DialogsBackend::clear_history(&mut live, ch_pid);
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(live.updates_channel_pts(ch_id), Some(62));
 
     // 4. Channel `delete_dialog` (`channels.leaveChannel`) feeds returned `Updates` into SessionActor.
@@ -268,5 +271,6 @@ fn clear_history_and_delete_dialog_paginate_affected_history_and_apply_channel_u
         &channel_delete_updates(ch_id.to_tl(), 64, 2),
     );
     DialogsBackend::delete_dialog(&mut live, ch_pid);
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(live.updates_channel_pts(ch_id), Some(64));
 }

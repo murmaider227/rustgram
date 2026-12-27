@@ -68,6 +68,12 @@ fn in_place(place: SendPlace, request: SendMessageExtended) -> SendMessageExtend
     }
 }
 
+/// `messages` without those of the older part, which come first: the keys that edit and answer
+/// stay in the chat itself (`HistoryWidget::replyToPreviousMessage`, `History::lastEditableMessage`).
+pub(super) fn without_old_part(messages: &[HistoryMessage]) -> &[HistoryMessage] {
+    &messages[messages.partition_point(|m| m.id.is_old_part())..]
+}
+
 impl HistoryWidget {
     /// The place the field on screen belongs to.
     #[must_use]
@@ -850,7 +856,8 @@ impl HistoryWidget {
                     if place.scheduled => {}
                 ComposeEvent::EditLastOutgoing => {
                     if let Some(target) =
-                        find_last_editable_outgoing(self.list().messages()).cloned()
+                        find_last_editable_outgoing(without_old_part(self.list().messages()))
+                            .cloned()
                     {
                         self.compose.start_edit_rich(
                             target.id,
@@ -864,9 +871,11 @@ impl HistoryWidget {
                         crate::history::compose::ComposeMode::Reply { msg_id, .. } => Some(msg_id),
                         _ => None,
                     };
-                    if let Some(next_target) =
-                        step_reply_target(self.list().messages(), current_reply, delta)
-                    {
+                    if let Some(next_target) = step_reply_target(
+                        without_old_part(self.list().messages()),
+                        current_reply,
+                        delta,
+                    ) {
                         match next_target.cloned() {
                             Some(target) => {
                                 self.compose.start_reply(

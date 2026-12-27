@@ -44,6 +44,22 @@ pub fn wait_sent(backend: &mut dyn HistoryBackend, peer: PeerId, local: MsgId) -
     }
 }
 
+/// Opens a link and waits until the server has told where it leads.
+pub fn open_link(window: &mut tg_app::window::controller::WindowController, url: &str) {
+    window.open_link(url);
+    link_answered(window);
+}
+
+/// Waits until the server has told where the link that was opened leads.
+pub fn link_answered(window: &mut tg_app::window::controller::WindowController) {
+    assert!(window.wait_link_answers(Duration::from_secs(10)));
+}
+
+/// Waits until the server has answered every vote, reaction, pin and the like.
+pub fn wait_actions(live: &tg_app::live::LiveSession) {
+    assert!(live.wait_chat_actions(Duration::from_secs(10)));
+}
+
 /// Polls `next` until it has something.
 pub fn wait_for<T>(what: &str, mut next: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(10);

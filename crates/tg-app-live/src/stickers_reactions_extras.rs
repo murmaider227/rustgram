@@ -42,6 +42,7 @@ use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tracing::debug;
 
 use crate::bridge::LiveBridgeState;
+use crate::chat_actions::{Answer, Change, Lane, Thing};
 use crate::convert::{from_data_peer, to_data_msg, to_data_peer};
 use crate::media::block_on_runtime;
 use crate::session::LiveSession;
@@ -51,6 +52,7 @@ use tg_app_core::chat_helpers::backend::{
     OLD_FEATURED_LOAD_LIMIT, OldFeaturedStickersPage, PaidReactionPrivacy, SearchStickerSetsResult,
     SearchStickersPage, SearchStickersRequest,
 };
+use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 // =============================================================================
@@ -482,7 +484,8 @@ fn resolve_input_stickered_media(
             ))
         }
         AttachedStickersMedia::Message { peer_id, msg_id } => {
-            let full_id = DataFullMsgId::new(to_data_peer(*peer_id), to_data_msg(*msg_id));
+            let (home, id) = live.home(*peer_id, *msg_id);
+            let full_id = DataFullMsgId::new(to_data_peer(home), to_data_msg(id));
             read_session(live, |session| {
                 let msg = session.message(full_id).ok_or_else(|| {
                     format!("Message {msg_id:?} in {peer_id:?} is not loaded in session.")
@@ -524,6 +527,69 @@ fn resolve_input_stickered_media(
 // =============================================================================
 
 impl LiveSession {
+    /// The page found before for `req`, and whether the server is to be asked.
+    pub(crate) fn known_remote_stickers(
+        &self,
+        req: &SearchStickersRequest,
+    ) -> (SearchStickersPage, bool) {
+        let (query, emoticon) = (req.query.trim(), req.emoticon.trim());
+        if query.is_empty() && emoticon.is_empty() {
+            return (SearchStickersPage::default(), false);
+        }
+        let key = SearchStickersCacheKey {
+            emojis: req.emojis,
+            query: query.to_lowercase(),
+            emoticon: emoticon.to_owned(),
+            lang_codes: req.lang_codes.clone(),
+            offset: req.offset.max(0),
+            limit: if req.limit > 0 {
+                req.limit
+            } else {
+                CLOUD_SEARCH_PAGE_LIMIT
+            },
+        };
+        let state = state_for_live(self);
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = g.search_stickers.get(&key) else {
+            return (SearchStickersPage::default(), true);
+        };
+        let page = SearchStickersPage {
+            stickers: entry.stickers.clone(),
+            next_offset: entry.next_offset,
+            hash: entry.hash,
+            not_modified: false,
+        };
+        let stale = StickersSyncManager::update_needed(entry.received_ms, now_ms_u64(self));
+        (page, stale)
+    }
+
+    /// The sets of custom emoji found before, and whether the server is to be asked.
+    pub(crate) fn known_emoji_sets(
+        &self,
+        query: &str,
+        exclude_featured: bool,
+    ) -> (SearchStickerSetsResult, bool) {
+        let query = query.trim();
+        if query.is_empty() {
+            return (SearchStickerSetsResult::default(), false);
+        }
+        let state = state_for_live(self);
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = g
+            .search_emoji_sets
+            .get(&(query.to_lowercase(), exclude_featured))
+        else {
+            return (SearchStickerSetsResult::default(), true);
+        };
+        let found = SearchStickerSetsResult {
+            set_ids: entry.set_ids.clone(),
+            hash: entry.hash,
+            not_modified: false,
+        };
+        let stale = StickersSyncManager::update_needed(entry.received_ms, now_ms_u64(self));
+        (found, stale)
+    }
+
     /// `messages.searchStickers` — remote sticker / custom-emoji search with hash caching,
     /// `NotModified` handling, and document pool hydration
     /// (`chat_helpers/stickers_list_widget.cpp:754-776`, `emoji_list_widget.cpp:941-1023`).
@@ -1274,23 +1340,38 @@ impl LiveSession {
         msg_id: MsgId,
         privacy: PaidReactionPrivacy,
     ) -> Result<bool, String> {
-        let peer = resolve_input_peer(self, peer_id)?;
-        let msg_id_i32 = msg_id_to_i32(msg_id);
-        let tl_privacy = paid_reaction_privacy_to_tl(self, privacy)?;
-        let ok = self.ch_invoke_rpc(tl_fns::messages::TogglePaidReactionPrivacy {
-            peer,
-            msg_id: msg_id_i32,
-            r#private: tl_privacy,
-        })?;
-        if ok {
-            let state = state_for_live(self);
+        let request = tl_fns::messages::TogglePaidReactionPrivacy {
+            peer: resolve_input_peer(self, peer_id)?,
+            msg_id: msg_id_to_i32(msg_id),
+            r#private: paid_reaction_privacy_to_tl(self, privacy)?,
+        };
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        let show = move |live: &Self, privacy: Option<PaidReactionPrivacy>| {
+            let state = state_for_live(live);
             let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-            g.message_paid_reaction_privacy
-                .insert((peer_id, msg_id), privacy);
-            drop(g);
-            self.bridge_state().notify_ui();
-        }
-        Ok(ok)
+            let known = &mut g.message_paid_reaction_privacy;
+            match privacy {
+                Some(privacy) => known.insert((peer_id, msg_id), privacy),
+                None => known.remove(&(peer_id, msg_id)),
+            };
+        };
+        let _click = self.chat_actions.click();
+        let before = self.cached_message_paid_reaction_privacy(peer_id, msg_id);
+        let change = Change::new(
+            Lane::Chat(id.peer),
+            ChatAction::PaidPrivacy,
+            move |live| show(live, Some(privacy)),
+            move |live| show(live, before),
+            move |live| async move {
+                match live.runtime().rpc().invoke(&request).await {
+                    Ok(true) => Ok(Answer::Done),
+                    Ok(false) => Err("The server did not change it.".to_owned()),
+                    Err(error) => Err(error.to_string()),
+                }
+            },
+        );
+        self.act(change.of(Thing::PaidPrivacy(id)));
+        Ok(true)
     }
 
     /// `messages.reportReaction` — reports a participant's reaction on a message

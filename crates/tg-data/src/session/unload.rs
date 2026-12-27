@@ -12,6 +12,7 @@ use rustc_hash::FxHashSet;
 use super::{Session, UNLOAD_KEEP_TAIL};
 use crate::changes::HistoryUpdateFlags;
 use crate::id::{FullMsgId, MsgId, PeerId};
+use crate::peer::Peer;
 
 impl Session {
     /// Message budget across all chats (`None` = unbounded).
@@ -47,7 +48,13 @@ impl Session {
     /// Whether a chat view shows `peer_id`'s history ([`Self::set_history_open`]).
     #[must_use]
     pub fn is_history_open(&self, peer_id: PeerId) -> bool {
-        self.open_histories.contains(&peer_id)
+        if self.open_histories.contains(&peer_id) {
+            return true;
+        }
+        // The view of a supergroup shows the messages of the basic group it came from too.
+        let chat = self.peers.get(&peer_id).and_then(Peer::as_chat);
+        chat.and_then(|chat| chat.migrated_to)
+            .is_some_and(|to| self.open_histories.contains(&PeerId::from_channel(to)))
     }
 
     /// Number of stored messages across all chats.
@@ -87,7 +94,7 @@ impl Session {
             .filter(|(peer, history)| {
                 Some(**peer) != current
                     && Some(**peer) != latest
-                    && !self.open_histories.contains(*peer)
+                    && !self.is_history_open(**peer)
                     && history
                         .loaded_ranges
                         .slices()
@@ -123,7 +130,7 @@ impl Session {
     /// Like [`Self::unload_history_messages`], keeping the newest `keep_tail` (at least one)
     /// loaded messages.
     fn unload_history_down_to(&mut self, peer_id: PeerId, keep_tail: usize) -> usize {
-        if self.open_histories.contains(&peer_id) {
+        if self.is_history_open(peer_id) {
             return 0;
         }
         let Some(history) = self.histories.get(&peer_id) else {

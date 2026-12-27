@@ -33,8 +33,8 @@ use crate::core_types::dto::todo::{
 
 use crate::history::file_sending::{FileSendRights, OutgoingContent};
 pub use crate::history::pending_sends::{
-    BackgroundFailure, EditDraft, EditStart, FinishedSubmit, ForwardDraft, LocalField, RefusedSend,
-    SendAction, SendPlace, SubmitKind,
+    BackgroundFailure, ChatAction, EditDraft, EditStart, FinishedSubmit, ForwardDraft, LocalField,
+    RefusedSend, SendAction, SendPlace, SubmitKind,
 };
 use crate::history::places::{HeldRange, PageAt};
 use crate::history::sections_model::{
@@ -541,6 +541,8 @@ pub struct PollAttachment {
     pub total_voters: u32,
     /// Optional quiz explanation shown after voting.
     pub explanation: Option<String>,
+    /// The answers of a vote that is on its way to the server.
+    pub sending: Vec<usize>,
 }
 
 /// HTML5 bot game attachment (`HistoryView::Game`, `history/view/media/history_view_game.cpp`).
@@ -1387,6 +1389,15 @@ pub enum Loadable<T> {
 }
 
 impl<T> Loadable<T> {
+    /// The same state with the data changed by `f`.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Loadable<U> {
+        match self {
+            Self::Ready(value) => Loadable::Ready(f(value)),
+            Self::Loading => Loadable::Loading,
+            Self::Failed => Loadable::Failed,
+        }
+    }
+
     /// The data, if it is known.
     pub fn ready(self) -> Option<T> {
         match self {
@@ -1438,6 +1449,9 @@ pub enum HistoryLiveUpdate {
         /// Updated inbox read watermark (`inboxReadTillId`).
         inbox_read_till: MsgId,
     },
+    /// The supergroup turned out to come from a basic group (`PeerUpdate::Flag::Migration`): there
+    /// are older messages above the first one, load them like any older page.
+    OlderMessagesFound,
     /// The underlying live change stream lagged or overflowed; reload the open slice.
     ReloadRequired,
     /// A local message (`MsgId::is_local`) was sent: `message` (with its server id) takes its
@@ -2444,7 +2458,7 @@ pub trait HistoryBackend: Send {
             .collect();
         ids.sort_by_key(|id| std::cmp::Reverse(id.0));
         let total = ids.len();
-        let start = if offset_id.0 > 0 {
+        let start = if offset_id.is_regular() {
             ids.iter()
                 .position(|id| id.0 < offset_id.0)
                 .unwrap_or(total)
@@ -3610,6 +3624,15 @@ pub trait HistoryBackend: Send {
             },
             effect_allowed: is_user,
             ..SendMenuDetails::default()
+        }
+    }
+
+    /// The chat message `msg_id` of the view of `peer_id` is in and its id there: a message of the
+    /// older part of a supergroup is in the basic group it came from ([`MsgId::to_old_part`]).
+    fn message_home(&self, peer_id: PeerId, msg_id: MsgId) -> (PeerId, MsgId) {
+        match (msg_id.old_part_id(), self.migrated_from(peer_id)) {
+            (Some(id), Some(from)) => (from, id),
+            _ => (peer_id, msg_id),
         }
     }
 

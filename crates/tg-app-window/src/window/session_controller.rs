@@ -406,8 +406,9 @@ impl SessionController {
     pub(crate) fn replace_peer(&mut self, old: PeerId, new: PeerId) {
         if self.active_peer == old {
             self.active_peer = new;
-            if self.active_msg_id.0 > 0 {
-                self.active_msg_id = MsgId::SHOW_AT_UNREAD;
+            if self.active_msg_id.0 > 0 && self.active_msg_id != MsgId::SHOW_AT_END {
+                let old_part = self.active_msg_id.to_old_part();
+                self.active_msg_id = old_part.unwrap_or(MsgId::SHOW_AT_UNREAD);
             }
         }
         let behind = self

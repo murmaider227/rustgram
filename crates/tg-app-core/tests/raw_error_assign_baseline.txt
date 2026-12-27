@@ -17,7 +17,6 @@ tg-app-info/src/boxes/calendar.rs 2
 tg-app-info/src/boxes/chat_import.rs 2
 tg-app-info/src/boxes/community.rs 13
 tg-app-info/src/boxes/compose_ai.rs 7
-tg-app-info/src/boxes/create_peer.rs 2
 tg-app-info/src/boxes/edit_peer.rs 1
 tg-app-info/src/boxes/edit_peer_extras.rs 5
 tg-app-info/src/boxes/emoji_userpic.rs 3

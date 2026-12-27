@@ -329,8 +329,8 @@ pub fn before_delete_conversation<B>(
     B: DialogsBackend + InfoBackend + ?Sized,
 {
     if block_bot && !InfoBackend::peer_profile(backend, peer_id).is_some_and(|p| p.is_blocked) {
-        // `blockedPeers().block`: the chat goes whether or not the block did.
-        if let Err(err) = InfoBackend::toggle_block_user(backend, peer_id) {
+        // `blockedPeers().block`: the chat goes whether or not the block did, and nobody waits.
+        if let Err(err) = backend.report_spam_and_block(peer_id, false, false) {
             tracing::warn!("the bot was not blocked: {err}");
         }
     }

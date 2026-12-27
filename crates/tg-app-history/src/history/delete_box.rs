@@ -54,6 +54,9 @@ pub enum DeleteChat {
     Supergroup,
     /// A broadcast channel: deleting is always for everyone.
     Channel,
+    /// Messages of a supergroup and of the basic group it was: no checkbox and no hint, as
+    /// `checkFromSinglePeer` finds none.
+    BothParts,
 }
 
 impl DeleteChat {
@@ -81,6 +84,22 @@ impl DeleteChat {
                 can_delete_messages,
             },
             PeerKind::Group => Self::Supergroup,
+        }
+    }
+
+    /// The chat `msg_ids` of this supergroup's view are really in. `old_rights` says whether we
+    /// may delete the messages of others in the basic group it was.
+    #[must_use]
+    pub fn of_messages(self, msg_ids: &[MsgId], old_rights: impl FnOnce() -> Option<bool>) -> Self {
+        let old = msg_ids.iter().filter(|id| id.is_old_part()).count();
+        if old == 0 {
+            self
+        } else if old < msg_ids.len() {
+            Self::BothParts
+        } else {
+            Self::BasicGroup {
+                can_delete_messages: old_rights().unwrap_or(false),
+            }
         }
     }
 }
@@ -132,7 +151,10 @@ pub fn can_delete_for_everyone(
         return false;
     }
     match chat {
-        DeleteChat::SavedMessages | DeleteChat::Supergroup | DeleteChat::Channel => false,
+        DeleteChat::SavedMessages
+        | DeleteChat::Supergroup
+        | DeleteChat::Channel
+        | DeleteChat::BothParts => false,
         DeleteChat::User { is_bot: true, .. } => false,
         DeleteChat::User { .. } => item.outgoing || limits.private_inbox,
         DeleteChat::BasicGroup {
@@ -232,7 +254,7 @@ pub fn delete_box_texts(
             append(tg_lang::tr::lng_delete_for_me_hint(count));
             None
         }
-        (None, DeleteChat::SavedMessages | DeleteChat::Channel) => None,
+        (None, DeleteChat::SavedMessages | DeleteChat::Channel | DeleteChat::BothParts) => None,
     };
     DeleteBoxTexts { text, checkbox }
 }
@@ -543,6 +565,29 @@ mod tests {
     fn texts(chat: &DeleteChat, items: &[DeleteItem], limits: RevokeLimits) -> DeleteBoxTexts {
         let ids: Vec<MsgId> = (1..=items.len() as i32).map(MsgId).collect();
         DeleteConfirmBoxState::new(ids, chat, Some(items), NOW, limits).texts
+    }
+
+    /// `checkFromSinglePeer`: only messages of one chat get its checkbox or its hint.
+    #[test]
+    fn messages_of_a_supergroup_and_of_the_group_it_was_are_two_chats() {
+        let old = |id| MsgId(id).to_old_part().unwrap();
+        let of = |ids: &[MsgId]| DeleteChat::Supergroup.of_messages(ids, || Some(true));
+        assert_eq!(of(&[MsgId(2), MsgId(3)]), DeleteChat::Supergroup);
+        let rights = DeleteChat::BasicGroup {
+            can_delete_messages: true,
+        };
+        assert_eq!(of(&[old(2), old(3)]), rights);
+        assert_eq!(of(&[old(2), MsgId(2)]), DeleteChat::BothParts);
+
+        let items = [item(true), item(true)];
+        let t = texts(&DeleteChat::BothParts, &items, RevokeLimits::default());
+        assert_eq!(t.checkbox, None);
+        assert!(!t.text.contains("\n\n"), "{}", t.text);
+        let t = texts(&rights, &[item(false)], RevokeLimits::default());
+        assert!(
+            t.checkbox.is_some(),
+            "an admin may still delete for everyone"
+        );
     }
 
     #[test]

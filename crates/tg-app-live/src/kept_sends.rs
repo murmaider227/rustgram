@@ -344,6 +344,14 @@ impl LiveSession {
     pub(crate) fn take_forward_draft_live(&self, peer: PeerId) -> Option<ForwardDraft> {
         let draft = self.kept_sends.lock().bars.get(&peer).cloned()?;
         self.save_forward_draft_live(peer, None);
+        let from = draft.from_peer;
+        if draft.msg_ids.iter().any(|id| id.is_old_part()) && self.old_group(from).is_none() {
+            // Since the start nobody asked where this group came from.
+            let live = self.clone();
+            self.runtime().tokio_handle().spawn_blocking(move || {
+                crate::profile_info_extras::load_full_peer(&live, from);
+            });
+        }
         Some(draft)
     }
 

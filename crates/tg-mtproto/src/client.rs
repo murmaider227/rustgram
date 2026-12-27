@@ -892,7 +892,15 @@ impl Client {
                     } else {
                         (server_retry_secs * 2).min(64)
                     };
-                    warn!(code = rpc_err.code, name = %rpc_err.name, wait, "retrying 5xx RPC error");
+                    // Only the kind of request (its constructor), never what is in it.
+                    let request = body.first_chunk().map_or(0, |id| u32::from_le_bytes(*id));
+                    warn!(
+                        code = rpc_err.code,
+                        name = %rpc_err.name,
+                        request = format_args!("{request:#010x}"),
+                        wait,
+                        "retrying 5xx RPC error"
+                    );
                     tokio::time::sleep(Duration::from_secs(wait) + Duration::from_millis(10)).await;
                     continue;
                 }

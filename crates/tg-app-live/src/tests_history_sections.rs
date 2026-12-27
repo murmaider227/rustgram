@@ -583,6 +583,7 @@ fn forum_topics_crud_pin_reorder_delete_and_replies() {
     );
     live.reorder_pinned_forum_topics(forum_peer, &[MsgId(201), MsgId(1)], true)
         .expect("reorder_pinned_forum_topics");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     let reorder_req: tl_fns::messages::ReorderPinnedForumTopics = rpc.last_request();
     assert!(reorder_req.force);
     assert_eq!(reorder_req.order, vec![201, 1]);

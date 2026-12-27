@@ -1995,6 +1995,18 @@ fn paint_sticker(
     None
 }
 
+/// A turning arc in the circle of an answer.
+fn paint_vote_on_its_way(ui: &Ui, center: Pos2, color: Color32) {
+    let turn = (ui.input(|i| i.time) % 1.2 / 1.2) as f32 * std::f32::consts::TAU;
+    let points: Vec<Pos2> = (0..=16)
+        .map(|i| center + 8.0 * Vec2::angled(turn + i as f32 / 16.0 * std::f32::consts::PI))
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(2.0, color)));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+}
+
 fn paint_poll(
     ui: &mut Ui,
     msg_id: MsgId,
@@ -2099,6 +2111,10 @@ fn paint_poll(
         } else {
             ui.painter()
                 .circle_stroke(left_center, 8.0, Stroke::new(1.5, sub_fg));
+            // `Poll::paintRadio` with `_sendingAnimation`: the vote is on its way.
+            if poll.sending.contains(&idx) {
+                paint_vote_on_its_way(ui, left_center, accent);
+            }
         }
 
         // Option text
@@ -2124,7 +2140,9 @@ fn paint_poll(
                 .rect_filled(bar_fill, CornerRadius::same(2), accent);
         }
 
-        if resp.clicked() && !poll.closed {
+        // The first answer to a quiz counts (`Poll::sendMultiOptions`, `sendingVotes`).
+        let answered = poll.is_quiz && !poll.sending.is_empty();
+        if resp.clicked() && !poll.closed && !answered {
             voted_option = Some(idx);
         }
 

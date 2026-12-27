@@ -3,6 +3,8 @@
 
 use tg_lang::tr;
 
+use crate::history::pending_sends::{BackgroundFailure, ChatAction};
+
 use super::{ApiFailure, UserFacingError, error_type_toast, send_message, silent};
 
 fn toast(text: String) -> UserFacingError {
@@ -20,10 +22,7 @@ pub fn group_setting(raw: &str) -> UserFacingError {
     if failure.is("CHANNELS_TOO_MUCH") {
         return super::channels_limit_box();
     }
-    let unanswered = ["request ", "transport error", "deserialize error"]
-        .iter()
-        .any(|start| raw.starts_with(start));
-    toast(if failure.rpc().is_some() || unanswered {
+    toast(if failure.rpc().is_some() || super::got_no_answer(raw) {
         super::refused_text("group setting", raw)
     } else {
         raw.to_owned()
@@ -201,4 +200,81 @@ pub fn suggested_birthday(raw: &str) -> UserFacingError {
 #[must_use]
 pub fn factcheck(raw: &str) -> UserFacingError {
     error_type_toast("messages.editFactCheck", raw)
+}
+
+/// An everyday action the server refused or did not answer. tdesktop mostly shows nothing there;
+/// here the change is already on screen and goes back, so the person is told.
+#[must_use]
+pub fn chat_action(action: &ChatAction, raw: &str) -> UserFacingError {
+    let failure = ApiFailure::parse("chat action", raw);
+    let what = match action {
+        ChatAction::Vote => "Your vote was not counted.".to_owned(),
+        ChatAction::RetractVote => "Your vote was not taken back.".to_owned(),
+        ChatAction::StopPoll => "The poll was not closed.".to_owned(),
+        ChatAction::Reaction => "The reaction was not changed.".to_owned(),
+        ChatAction::PaidReaction => "The Stars were not sent.".to_owned(),
+        ChatAction::PaidPrivacy => "Who sees your Stars was not changed.".to_owned(),
+        ChatAction::Pin => "The message was not pinned.".to_owned(),
+        ChatAction::Unpin => "The message was not unpinned.".to_owned(),
+        ChatAction::UnpinAll => "The messages were not unpinned.".to_owned(),
+        ChatAction::Tick => "The checklist was not changed.".to_owned(),
+        ChatAction::AddTasks(tasks) => {
+            let tasks = tasks.join("”, “");
+            format!("The checklist did not get “{tasks}”.")
+        }
+        ChatAction::EditChecklist => "The checklist was not saved.".to_owned(),
+        ChatAction::Mute => "The notifications of the chat were not changed.".to_owned(),
+        ChatAction::Sound => "The sound of the chat was not changed.".to_owned(),
+        ChatAction::Archive => "The chat was not moved.".to_owned(),
+        ChatAction::PinChat => "The pinned chats were not changed.".to_owned(),
+        ChatAction::Folder => "The folder was not changed.".to_owned(),
+        ChatAction::PinTopic => "The pinned topics were not changed.".to_owned(),
+        ChatAction::OrderPins => "The order was not changed.".to_owned(),
+        ChatAction::MarkUnread(true) => "The chat was not marked as unread.".to_owned(),
+        ChatAction::MarkUnread(false) | ChatAction::ReadAll => {
+            "The chat was not marked as read.".to_owned()
+        }
+        ChatAction::ClearHistory => "The messages were not deleted; they are back.".to_owned(),
+        ChatAction::DeleteChat => "The chat was not deleted; it is back in the list.".to_owned(),
+        ChatAction::Block(true) => "The user was not blocked.".to_owned(),
+        ChatAction::Block(false) => "The user was not unblocked.".to_owned(),
+        ChatAction::ReportSpam => "The report was not sent.".to_owned(),
+        ChatAction::StartBot => "The bot is unblocked, but it was not started.".to_owned(),
+    };
+    // Words of our own: the error of the server never gets here.
+    let reason = match failure.error_type() {
+        _ if failure.is_flood() => tr::lng_flood_error(),
+        Some("REACTIONS_TOO_MANY") => "The message has too many different reactions.".to_owned(),
+        Some("REACTION_INVALID") => "This reaction is not allowed here.".to_owned(),
+        Some("MESSAGE_POLL_CLOSED") => "The poll is closed.".to_owned(),
+        Some("REVOTE_NOT_ALLOWED") => "You have voted already.".to_owned(),
+        Some("PIN_RESTRICTED" | "CHAT_ADMIN_REQUIRED" | "CHAT_WRITE_FORBIDDEN") => {
+            "You don't have the right to do that.".to_owned()
+        }
+        Some("PINNED_DIALOGS_TOO_MUCH" | "PINNED_TOO_MUCH") => {
+            "Too many chats are pinned already.".to_owned()
+        }
+        Some("BALANCE_TOO_LOW") => "You don't have enough Stars.".to_owned(),
+        Some(_) => "The server refused it.".to_owned(),
+        // Nobody knows whether the server took the Stars.
+        None if *action == ChatAction::PaidReaction => {
+            "The server did not answer: look at the message before you try again.".to_owned()
+        }
+        None => "The server did not answer.".to_owned(),
+    };
+    toast(format!("{what} {reason}"))
+}
+
+/// Something done in the background failed.
+#[must_use]
+pub fn background_failure(failure: &BackgroundFailure) -> UserFacingError {
+    match failure {
+        BackgroundFailure::Send { error } => super::unsent_message(error),
+        BackgroundFailure::Delete {
+            scheduled,
+            count,
+            error,
+        } => super::delete_messages(error, *count, *scheduled),
+        BackgroundFailure::Action { action, error } => chat_action(action, error),
+    }
 }

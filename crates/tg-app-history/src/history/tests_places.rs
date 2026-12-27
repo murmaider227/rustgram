@@ -1466,7 +1466,7 @@ fn a_box_of_one_chat_does_nothing_in_the_next() {
     widget.open_create_todo_box();
     let mine = store.load_slice_around(chat(), MsgId(2000), 1, 0).messages;
     let chosen = vec![MsgId(2000)];
-    widget.delete_box = Some(widget.delete_box_for(chosen, &info, false, 1_795_300_000));
+    widget.delete_box = Some(widget.delete_box_for(chosen, &info, false, 1_795_300_000, store));
     assert!(!mine.is_empty());
 
     harness.state_mut().peer = next;

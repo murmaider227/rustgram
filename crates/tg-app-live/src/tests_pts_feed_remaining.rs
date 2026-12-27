@@ -51,6 +51,12 @@ impl FakeRpcClient {
             .expect("lock responses")
             .push_back((expected_ctor, Ok(resp.to_bytes())));
     }
+
+    /// Whether every queued answer to `ctor` was taken.
+    fn nothing_left(&self, ctor: u32) -> bool {
+        let queue = self.responses.lock().expect("lock responses");
+        queue.iter().all(|(c, _)| *c != ctor)
+    }
 }
 
 impl RpcClient for FakeRpcClient {
@@ -172,6 +178,7 @@ fn unpin_all_and_read_unread_things_feed_affected_history_pts_into_session_runti
     );
     live.unpin_all_messages_in_thread(user_pid, None, None)
         .expect("unpin_all_messages_in_thread user");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(live.updates_common_pts(), 105);
 
     // 2. `messages.unpinAllMessages` on channel peer advances channel pts (50 -> 52).
@@ -181,6 +188,7 @@ fn unpin_all_and_read_unread_things_feed_affected_history_pts_into_session_runti
     );
     live.unpin_all_messages_in_thread(ch_pid, None, None)
         .expect("unpin_all_messages_in_thread channel");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(live.updates_channel_pts(ch_id), Some(52));
 
     // 3. `messages.readMentions` (2 pages: common 105 -> 106 -> 108).
@@ -192,10 +200,12 @@ fn unpin_all_and_read_unread_things_feed_affected_history_pts_into_session_runti
         tl_fns::messages::ReadMentions::CONSTRUCTOR_ID,
         &affected_history(108, 2, 0),
     );
-    let r = live
+    let _ = live
         .read_unread_mentions(user_pid, None)
         .expect("readMentions");
-    assert_eq!(r.pages, 2);
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
+    // Both pages were taken: nothing is left in the queue of answers.
+    assert!(rpc.nothing_left(tl_fns::messages::ReadMentions::CONSTRUCTOR_ID));
     assert_eq!(live.updates_common_pts(), 108);
 
     // 4. `messages.readReactions` on channel peer (channel 52 -> 55).
@@ -205,6 +215,7 @@ fn unpin_all_and_read_unread_things_feed_affected_history_pts_into_session_runti
     );
     live.read_unread_reactions(ch_pid, None, None)
         .expect("readReactions");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(live.updates_channel_pts(ch_id), Some(55));
 
     // 5. `messages.readPollVotes` on channel peer (channel 55 -> 57).
@@ -214,6 +225,7 @@ fn unpin_all_and_read_unread_things_feed_affected_history_pts_into_session_runti
     );
     live.read_unread_poll_votes(ch_pid, None)
         .expect("readPollVotes");
+    assert!(live.wait_chat_actions(std::time::Duration::from_secs(10)));
     assert_eq!(live.updates_channel_pts(ch_id), Some(57));
 }
 

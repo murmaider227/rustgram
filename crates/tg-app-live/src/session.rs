@@ -35,7 +35,7 @@ use crate::bridge::{LiveBridgeState, LiveRuntimeBridge};
 use crate::convert::{
     all_chats_dialog_folder, all_chats_folder_unread, app_unread_badge_state,
     chat_filter_to_dialog_folder, chat_filter_to_settings_folder, dialog_entry_from_session,
-    dialog_item_from_session, draft_from_history, from_data_msg, from_data_peer,
+    dialog_item_from_session, displays_nothing, draft_from_history, from_data_msg, from_data_peer,
     history_messages_ordered, history_typing_to_send_progress, known_peer_ids,
     message_to_audio_track_metadata, message_to_history_message_with_stickers,
     message_to_stand_in_item, message_to_viewer_media_items, now_unix_i32, peer_dialog_kind,
@@ -44,6 +44,7 @@ use crate::convert::{
     privacy_key_to_tl, privacy_rule_to_tl, privacy_rules_from_tl, self_profile_from_session,
     to_data_msg, to_data_peer, ui_text_to_tl_entities, unix_to_local_datetime,
 };
+use crate::link_answers::LinkAnswer;
 use crate::media::{
     LiveAudioDataSource, LivePlaylistProvider, ResolvedMediaLocation, TelegramMediaInvoker,
     TelegramRangeLoader, block_on_runtime, download_file_bytes, message_media_to_location,
@@ -53,6 +54,7 @@ use crate::media_cache::{
     LiveMediaCache, document_cache_key, document_thumb_cache_key, photo_cache_key,
 };
 use crate::parallel_rpc::{joined, spawn_rpc};
+use tg_app_core::core_types::drawing_thread::waits_for;
 use tg_app_core::core_types::dto::inline_media::InlineMediaDescriptor;
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::core_types::erased_rpc::ErasedRpcClient;
@@ -67,8 +69,8 @@ use tg_app_core::history::backend::{
     SavedReactionTagItem, SendMessageExtended, SendMessageRequest, ThreadDraft, TypingAction,
 };
 use tg_app_core::history::pending_sends::{
-    BackgroundFailure, EditDraft, EditStart, FinishedSubmit, ForwardDraft, LocalField, RefusedSend,
-    SendAction, SendPlace,
+    BackgroundFailure, ChatAction, EditDraft, EditStart, FinishedSubmit, ForwardDraft, LocalField,
+    RefusedSend, SendAction, SendPlace,
 };
 use tg_app_core::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, CreatePollRequest, ForumTopic, ForwardOptions,
@@ -87,6 +89,7 @@ use tg_app_core::media::backend::{
 use tg_app_core::media::transfers::{FileTarget, FinishedTransfer, Started, Transfer};
 use tg_app_core::notifications::backend::{IncomingNotifyEvent, NotifyBackend, NotifyPeerInfo};
 use tg_app_core::notifications::settings::{NotifySettingsStore, UnreadBadgeState};
+use tg_app_core::session_api::LinkQuestion;
 use tg_app_core::settings::backend::{
     ActiveSession, AutoDownloadSettings, Birthday as SettingsBirthday,
     ChatFolder as SettingsChatFolder, CloudPasswordError, CloudPasswordResetOutcome,
@@ -106,7 +109,7 @@ use tg_app_core::stand_in::types::{
 pub(crate) const LIVE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Main dialog folder constant (`0`).
-const MAIN_FOLDER_ID: FolderId = 0;
+pub(crate) const MAIN_FOLDER_ID: FolderId = 0;
 
 pub use tg_app_core::core_types::session_ids::PendingChatOpen;
 
@@ -130,7 +133,9 @@ pub(super) struct LiveSessionCache {
     pub(crate) dialogs_preload: crate::dialogs_loading::DialogsPreload,
     /// Requests started together for opened chats ([`crate::open_chat_prefetch`]).
     pub(super) open_chat: crate::open_chat_prefetch::OpenChatRequests,
-    history_loaded_peers: HashSet<DataPeerId>,
+    pub(crate) history_loaded_peers: HashSet<DataPeerId>,
+    /// Basic groups whose messages the server refused to give.
+    pub(crate) refused_groups: HashSet<DataPeerId>,
     /// Background history requests started by `try_load_slice_*`, by peer, direction and anchor.
     history_requests: HashMap<HistoryRequestKey, HistoryRequestState>,
     /// Chats with a background `messages.getMessagesReactions` poll running.
@@ -200,6 +205,7 @@ impl LiveSessionCache {
             dialogs_preload: crate::dialogs_loading::DialogsPreload::default(),
             open_chat: crate::open_chat_prefetch::OpenChatRequests::default(),
             history_loaded_peers: HashSet::new(),
+            refused_groups: HashSet::new(),
             history_requests: HashMap::new(),
             reaction_polls: HashSet::new(),
             filters_loaded: false,
@@ -387,6 +393,12 @@ pub struct LiveSession {
     pub(crate) view_reports: crate::view_reports::ViewReports,
     /// Failures of background work the view has not shown yet.
     pub(crate) background_failures: crate::background_deletes::BackgroundFailures,
+    /// Votes, reactions, pins and the like the server has not answered.
+    pub(crate) chat_actions: crate::chat_actions::ChatActions,
+    /// Answers to buttons of bots the views have not taken.
+    pub(crate) bot_answers: crate::bot_answers::BotAnswers,
+    /// What the server said about links that are being opened.
+    pub(crate) link_answers: crate::link_answers::LinkAnswers,
     /// Unsent text on disk.
     pub(crate) local_drafts: crate::local_drafts::LocalDrafts,
     /// Unsent Articles the server does not have yet.
@@ -433,6 +445,9 @@ impl Clone for LiveSession {
             submits: self.submits.clone(),
             view_reports: self.view_reports.clone(),
             background_failures: self.background_failures.clone(),
+            chat_actions: self.chat_actions.clone(),
+            bot_answers: self.bot_answers.clone(),
+            link_answers: self.link_answers.clone(),
             local_drafts: self.local_drafts.clone(),
             article_saves: self.article_saves.clone(),
             local_fields: self.local_fields.clone(),
@@ -484,6 +499,9 @@ impl LiveSession {
             submits: crate::background_edits::Submits::default(),
             view_reports: crate::view_reports::ViewReports::default(),
             background_failures: crate::background_deletes::BackgroundFailures::default(),
+            chat_actions: crate::chat_actions::ChatActions::default(),
+            bot_answers: crate::bot_answers::BotAnswers::default(),
+            link_answers: crate::link_answers::LinkAnswers::default(),
             local_drafts: crate::local_drafts::LocalDrafts::default(),
             article_saves: crate::article_saves::ArticleSaves::default(),
             local_fields: crate::local_fields::LocalFields::default(),
@@ -495,6 +513,8 @@ impl LiveSession {
             upload_watch: None,
             session_id,
         };
+        #[cfg(test)]
+        crate::window_waits::watch_this_thread();
         live.refresh_cached_views();
         crate::history_sections::attach_history_sections_listener(&live);
         crate::chat_l233::attach_chat_l233_listener(&live);
@@ -635,87 +655,6 @@ impl LiveSession {
         self.clone()
     }
 
-    /// Changes the pinned chats of a folder with `messages.updateDialogFilter`.
-    fn edit_folder_pins(
-        &self,
-        filter_id: FilterId,
-        edit: impl FnOnce(&mut Vec<tg_data::PeerId>) + Send,
-    ) -> bool {
-        let Some((filter, mut tl_filter, all_known)) = self.read_session(|s| {
-            let mut filter = s.filters().get(filter_id.0)?.clone();
-            edit(&mut filter.pinned);
-            let tl_filter = data_filter_to_tl(&filter, s);
-            let mut chats = filter
-                .always
-                .iter()
-                .chain(&filter.never)
-                .chain(&filter.pinned);
-            let all_known = chats.all(|&peer| s.peer(peer).is_some());
-            Some((filter, tl_filter, all_known))
-        }) else {
-            return false;
-        };
-        // Chats that are not loaded yet have no access hash here, and the request replaces the
-        // whole folder: take their addresses from the folder of the server.
-        if !all_known && !self.fill_folder_peers(filter.id, &mut tl_filter) {
-            return false;
-        }
-        let req = tl_fns::messages::UpdateDialogFilter {
-            id: filter.id,
-            filter: Some(tl_filter),
-        };
-        if let Err(error) = self.invoke_rpc(req) {
-            warn!(%error, "messages.updateDialogFilter failed");
-            return false;
-        }
-        self.write_session(|s| s.set_filter(filter));
-        self.bridge.state().notify_ui();
-        true
-    }
-
-    /// Replaces the chats of `folder` with those of the server's copy of it, as far as it has them.
-    fn fill_folder_peers(&self, filter_id: i32, folder: &mut tl_enums::DialogFilter) -> bool {
-        let answer = match self.invoke_rpc(tl_fns::messages::GetDialogFilters {}) {
-            Ok(tl_enums::messages::DialogFilters::DialogFilters(answer)) => answer,
-            Err(error) => {
-                warn!(%error, "messages.getDialogFilters failed");
-                return false;
-            }
-        };
-        let lists = |folder: &tl_enums::DialogFilter| match folder {
-            tl_enums::DialogFilter::DialogFilter(f) if f.id == filter_id => {
-                [&f.pinned_peers[..], &f.include_peers, &f.exclude_peers].concat()
-            }
-            tl_enums::DialogFilter::Chatlist(f) if f.id == filter_id => {
-                [&f.pinned_peers[..], &f.include_peers].concat()
-            }
-            _ => Vec::new(),
-        };
-        let on_server: Vec<tl_enums::InputPeer> = answer.filters.iter().flat_map(lists).collect();
-        let address = crate::chatlists::tl_input_peer_to_data_peer;
-        let fill = |peers: &mut Vec<tl_enums::InputPeer>| {
-            for peer in peers {
-                let id = address(peer);
-                if let Some(known) = on_server.iter().find(|p| id.is_some() && address(p) == id) {
-                    *peer = known.clone();
-                }
-            }
-        };
-        match folder {
-            tl_enums::DialogFilter::DialogFilter(f) => {
-                fill(&mut f.pinned_peers);
-                fill(&mut f.include_peers);
-                fill(&mut f.exclude_peers);
-            }
-            tl_enums::DialogFilter::Chatlist(f) => {
-                fill(&mut f.pinned_peers);
-                fill(&mut f.include_peers);
-            }
-            tl_enums::DialogFilter::Default => {}
-        }
-        true
-    }
-
     /// Returns the underlying [`SessionRuntime`].
     #[must_use]
     pub fn runtime(&self) -> &Arc<SessionRuntime<ErasedRpcClient>> {
@@ -750,6 +689,23 @@ impl LiveSession {
             {
                 on_error(err);
             }
+        });
+    }
+
+    /// Like [`Self::queue_background_rpc`], with `on_result` getting the answer or the error.
+    pub(crate) fn queue_background_rpc_result<R>(
+        &self,
+        req: R,
+        on_result: impl FnOnce(Result<R::Return, String>) + Send + 'static,
+    ) where
+        R: tg_tl::RemoteCall + Send + Sync + 'static,
+        R::Return: Send + 'static,
+    {
+        let rpc = self.runtime.rpc().clone();
+        self.ui_rpc.push(async move {
+            on_result(
+                with_rpc_timeout(LIVE_RPC_TIMEOUT, async move { rpc.invoke(&req).await }).await,
+            );
         });
     }
 
@@ -1168,6 +1124,18 @@ impl LiveSession {
         direction: LoadDirection,
     ) -> Option<(DataPeerId, DataMsgId, LoadDirection)> {
         let data_peer = to_data_peer(peer_id);
+        if matches!(direction, LoadDirection::After) && around_id == MsgId(0) {
+            // From the very first message on: below the last one of the older part.
+            let first = self.read_session(|s| {
+                let slices = s.history(data_peer)?.loaded_ranges.slices();
+                slices.first().map(|slice| slice.range.from)
+            });
+            return (first != Some(DataMsgId(0))).then_some((
+                data_peer,
+                DataMsgId(0),
+                LoadDirection::After,
+            ));
+        }
         let already_loaded_initial = self
             .cache
             .lock()
@@ -1267,7 +1235,12 @@ impl LiveSession {
         Some((data_peer, data_around, effective_direction))
     }
 
-    fn ensure_history_loaded(&self, peer_id: PeerId, around_id: MsgId, direction: LoadDirection) {
+    pub(crate) fn ensure_history_loaded(
+        &self,
+        peer_id: PeerId,
+        around_id: MsgId,
+        direction: LoadDirection,
+    ) {
         let Some((data_peer, data_around, effective_direction)) =
             self.history_request(peer_id, around_id, direction)
         else {
@@ -1290,7 +1263,7 @@ impl LiveSession {
     /// built now, `false` while its page is requested in the background. The finished request
     /// moves the chat's version and wakes the UI; the next call then answers from what loaded
     /// (also after a failure, like the blocking read did).
-    fn history_ready_or_request(
+    pub(crate) fn history_ready_or_request(
         &self,
         peer_id: PeerId,
         around_id: MsgId,
@@ -1334,11 +1307,14 @@ impl LiveSession {
         let cache = Arc::clone(&self.cache);
         let bridge = Arc::clone(self.bridge.state());
         self.runtime.tokio_handle().spawn(async move {
-            let res = with_rpc_timeout(
-                LIVE_RPC_TIMEOUT,
-                rt.open_history(data_peer, data_around, effective_direction),
-            )
-            .await;
+            let mut refused = false;
+            let page = async {
+                let page = rt.open_history(data_peer, data_around, effective_direction);
+                let page = page.await;
+                refused = page.as_ref().is_err_and(crate::old_part::is_refusal);
+                page
+            };
+            let res = with_rpc_timeout(LIVE_RPC_TIMEOUT, page).await;
             let state = match res {
                 Ok(_) => HistoryRequestState::Done,
                 Err(err) => {
@@ -1348,6 +1324,9 @@ impl LiveSession {
             };
             if let Ok(mut c) = cache.lock() {
                 c.history_requests.insert(key, state);
+                if refused && data_peer.to_chat().is_some() {
+                    c.refused_groups.insert(data_peer);
+                }
             }
             bridge.notify_chat_changed(data_peer);
         });
@@ -1539,53 +1518,6 @@ impl LiveSession {
         media.is_some()
     }
 
-    fn toggle_peer_mute_rpc(&self, peer_id: PeerId) -> bool {
-        let data_peer = to_data_peer(peer_id);
-        let now = now_unix_i32();
-        let currently_muted = self.read_session(|s| {
-            s.peer(data_peer)
-                .is_some_and(|p| p.common().notify.is_muted(now))
-                || s.history(data_peer).is_some_and(|h| h.muted)
-        });
-        let new_muted = !currently_muted;
-        let mute_until = if new_muted { i32::MAX } else { 0 };
-
-        if let Some(input_peer) = self.input_peer(peer_id) {
-            let req = tl_fns::account::UpdateNotifySettings {
-                peer: tl_enums::InputNotifyPeer::InputNotifyPeer(tl_types::InputNotifyPeer {
-                    peer: input_peer,
-                }),
-                settings: tl_enums::InputPeerNotifySettings::InputPeerNotifySettings(
-                    tl_types::InputPeerNotifySettings {
-                        show_previews: None,
-                        silent: None,
-                        mute_until: Some(mute_until),
-                        sound: None,
-                        stories_muted: None,
-                        stories_hide_sender: None,
-                        stories_sound: None,
-                    },
-                ),
-            };
-            if let Err(err) = self.invoke_rpc(req) {
-                warn!(peer = peer_id.0, error = %err, "account.updateNotifySettings failed");
-                return currently_muted;
-            }
-        }
-
-        self.write_session(|s| {
-            if let Some(peer) = s.peer_mut(data_peer) {
-                peer.common_mut().notify.mute_until = Some(mute_until);
-            }
-            s.set_history_muted(data_peer, new_muted);
-        });
-        if let Ok(mut c) = self.cache.lock() {
-            c.notify_settings_version = c.notify_settings_version.wrapping_add(1);
-        }
-        self.bridge.state().notify_ui();
-        new_muted
-    }
-
     fn toggle_peer_block_rpc(&self, peer_id: PeerId) -> Result<bool, String> {
         let data_peer = to_data_peer(peer_id);
         let was_blocked = self.read_session(|s| {
@@ -1731,6 +1663,7 @@ impl LiveSession {
         req: tl_fns::messages::EditMessage,
     ) -> Result<Option<tl_enums::Updates>, String> {
         let rt = Arc::clone(&self.runtime);
+        waits_for(std::any::type_name::<tl_fns::messages::EditMessage>());
         block_on_runtime(self.runtime.tokio_handle(), async move {
             with_rpc_timeout(LIVE_RPC_TIMEOUT, rt.edit_message(req)).await
         })
@@ -1841,17 +1774,42 @@ pub(crate) fn updates_contain_edit_for(updates: &tl_enums::Updates, msg_id: Data
     }
 }
 
-fn updates_contain_pin_for(updates: &tl_enums::Updates, msg_id: i32) -> bool {
-    let matches_pin = |upd: &tl_enums::Update| match upd {
-        tl_enums::Update::PinnedMessages(u) => u.messages.contains(&msg_id),
-        tl_enums::Update::PinnedChannelMessages(u) => u.messages.contains(&msg_id),
-        _ => false,
+/// Replaces the chats of `folder` with those of the server's copy of it, as far as it has them.
+pub(crate) fn fill_folder_peers(
+    filter_id: i32,
+    folder: &mut tl_enums::DialogFilter,
+    there: &[tl_enums::DialogFilter],
+) {
+    let lists = |folder: &tl_enums::DialogFilter| match folder {
+        tl_enums::DialogFilter::DialogFilter(f) if f.id == filter_id => {
+            [&f.pinned_peers[..], &f.include_peers, &f.exclude_peers].concat()
+        }
+        tl_enums::DialogFilter::Chatlist(f) if f.id == filter_id => {
+            [&f.pinned_peers[..], &f.include_peers].concat()
+        }
+        _ => Vec::new(),
     };
-    match updates {
-        tl_enums::Updates::Updates(u) => u.updates.iter().any(matches_pin),
-        tl_enums::Updates::Combined(u) => u.updates.iter().any(matches_pin),
-        tl_enums::Updates::UpdateShort(s) => matches_pin(&s.update),
-        _ => false,
+    let on_server: Vec<tl_enums::InputPeer> = there.iter().flat_map(lists).collect();
+    let address = crate::chatlists::tl_input_peer_to_data_peer;
+    let fill = |peers: &mut Vec<tl_enums::InputPeer>| {
+        for peer in peers {
+            let id = address(peer);
+            if let Some(known) = on_server.iter().find(|p| id.is_some() && address(p) == id) {
+                *peer = known.clone();
+            }
+        }
+    };
+    match folder {
+        tl_enums::DialogFilter::DialogFilter(f) => {
+            fill(&mut f.pinned_peers);
+            fill(&mut f.include_peers);
+            fill(&mut f.exclude_peers);
+        }
+        tl_enums::DialogFilter::Chatlist(f) => {
+            fill(&mut f.pinned_peers);
+            fill(&mut f.include_peers);
+        }
+        tl_enums::DialogFilter::Default => {}
     }
 }
 
@@ -2127,7 +2085,7 @@ impl Backend for LiveSession {
     }
 
     fn toggle_mute(&mut self, peer_id: PeerId) -> bool {
-        self.toggle_peer_mute_rpc(peer_id)
+        self.toggle_muted(peer_id)
     }
 
     fn connection_status(&self) -> ConnectionStatus {
@@ -2305,43 +2263,19 @@ impl DialogsBackend for LiveSession {
     }
 
     fn add_peer_to_folder(&mut self, peer_id: PeerId, filter_id: FilterId) {
-        let data_peer = to_data_peer(peer_id);
-        let updated = self.read_session(|s| {
-            let mut f = s.filters().get(filter_id.0)?.clone();
-            f.always.insert(data_peer);
-            f.never.remove(&data_peer);
-            Some((f.clone(), data_filter_to_tl(&f, s)))
+        let peer = to_data_peer(peer_id);
+        self.edit_folder(filter_id, ChatAction::Folder, |folder| {
+            folder.always.insert(peer);
+            folder.never.remove(&peer);
         });
-        if let Some((filter, tl_filter)) = updated {
-            let req = tl_fns::messages::UpdateDialogFilter {
-                id: filter.id,
-                filter: Some(tl_filter),
-            };
-            if self.invoke_rpc(req).is_ok() {
-                self.write_session(|s| s.set_filter(filter));
-                self.bridge.state().notify_ui();
-            }
-        }
     }
 
     fn remove_peer_from_folder(&mut self, peer_id: PeerId, filter_id: FilterId) {
-        let data_peer = to_data_peer(peer_id);
-        let updated = self.read_session(|s| {
-            let mut f = s.filters().get(filter_id.0)?.clone();
-            f.always.remove(&data_peer);
-            f.never.insert(data_peer);
-            Some((f.clone(), data_filter_to_tl(&f, s)))
+        let peer = to_data_peer(peer_id);
+        self.edit_folder(filter_id, ChatAction::Folder, |folder| {
+            folder.always.remove(&peer);
+            folder.never.insert(peer);
         });
-        if let Some((filter, tl_filter)) = updated {
-            let req = tl_fns::messages::UpdateDialogFilter {
-                id: filter.id,
-                filter: Some(tl_filter),
-            };
-            if self.invoke_rpc(req).is_ok() {
-                self.write_session(|s| s.set_filter(filter));
-                self.bridge.state().notify_ui();
-            }
-        }
     }
 
     fn mark_folder_read(&mut self, filter_id: FilterId) {
@@ -2432,39 +2366,7 @@ impl DialogsBackend for LiveSession {
     }
 
     fn toggle_archive(&mut self, peer_id: PeerId) -> bool {
-        let data_peer = to_data_peer(peer_id);
-        let currently_archived = self.read_session(|s| {
-            s.history(data_peer)
-                .is_some_and(tg_data::History::is_archived)
-        });
-        let target_folder = if currently_archived {
-            MAIN_FOLDER_ID
-        } else {
-            ARCHIVE_FOLDER_ID
-        };
-        let Some(input_peer) = self.input_peer(peer_id) else {
-            return currently_archived;
-        };
-        let req = tl_fns::folders::EditPeerFolders {
-            folder_peers: vec![tl_enums::InputFolderPeer::InputFolderPeer(
-                tl_types::InputFolderPeer {
-                    peer: input_peer,
-                    folder_id: target_folder,
-                },
-            )],
-        };
-        if let Err(err) = self.invoke_rpc(req) {
-            warn!(peer = peer_id.0, error = %err, "folders.editPeerFolders failed");
-            return currently_archived;
-        }
-        self.write_session(|s| {
-            s.set_history_folder(
-                data_peer,
-                (target_folder != MAIN_FOLDER_ID).then_some(target_folder),
-            );
-        });
-        self.bridge.state().notify_ui();
-        !currently_archived
+        self.toggle_archived(peer_id)
     }
 
     fn mark_archive_read(&mut self) {
@@ -2485,53 +2387,29 @@ impl DialogsBackend for LiveSession {
     }
 
     fn toggle_pin(&mut self, peer_id: PeerId, list: DialogListQuery) -> bool {
-        let data_peer = to_data_peer(peer_id);
-        let key = DialogKey::History(data_peer);
-        let (filter_id, currently_pinned) = self.read_session(|s| match list {
-            DialogListQuery::Archive => (0, s.archive().chats_list.pinned().order().contains(&key)),
+        let fid = match list {
+            DialogListQuery::Archive => return self.toggle_chat_pin(peer_id, true),
             DialogListQuery::Filter(fid) if fid == FilterId::ALL => {
-                (0, s.main_list().pinned().order().contains(&key))
+                return self.toggle_chat_pin(peer_id, false);
             }
-            DialogListQuery::Filter(fid) => (
-                fid.0,
-                s.filters()
-                    .chats_list(fid.0)
-                    .is_some_and(|l| l.pinned().order().contains(&key)),
-            ),
-        });
-        let new_pinned = !currently_pinned;
-        if filter_id != 0 {
-            // `Data::ChatFilters`: the pins of a folder are part of the folder itself.
-            let updated = self.edit_folder_pins(FilterId(filter_id), |pinned| {
-                pinned.retain(|&p| p != data_peer);
-                if new_pinned {
-                    pinned.insert(0, data_peer);
-                }
-            });
-            return if updated {
-                new_pinned
-            } else {
-                currently_pinned
-            };
-        }
-        let Some(input_peer) = self.input_peer(peer_id) else {
-            return currently_pinned;
+            DialogListQuery::Filter(fid) => fid,
         };
-        let req = tl_fns::messages::ToggleDialogPin {
-            pinned: new_pinned,
-            peer: tl_enums::InputDialogPeer::InputDialogPeer(tl_types::InputDialogPeer {
-                peer: input_peer,
-            }),
+        // `Data::ChatFilters`: the pins of a folder are part of the folder itself.
+        let peer = to_data_peer(peer_id);
+        let is_pinned = |live: &Self| {
+            live.read_session(|s| {
+                let folder = s.filters().get(fid.0);
+                folder.is_some_and(|f| f.pinned.contains(&peer))
+            })
         };
-        if let Err(err) = self.invoke_rpc(req) {
-            warn!(peer = peer_id.0, error = %err, "messages.toggleDialogPin failed");
-            return currently_pinned;
-        }
-        self.write_session(|s| {
-            s.set_pinned(key, filter_id, new_pinned);
+        let pinned = !is_pinned(self);
+        self.edit_folder_pins(fid, |pins| {
+            pins.retain(|&p| p != peer);
+            if pinned {
+                pins.insert(0, peer);
+            }
         });
-        self.bridge.state().notify_ui();
-        new_pinned
+        is_pinned(self)
     }
 
     fn reorder_pinned(
@@ -2566,63 +2444,11 @@ impl DialogsBackend for LiveSession {
             });
         }
         let archived = matches!(list, DialogListQuery::Archive);
-        let folder_id = if archived {
-            ARCHIVE_FOLDER_ID
-        } else {
-            MAIN_FOLDER_ID
-        };
-        let Some((new_order, tl_order)) = self.read_session(|s| {
-            let mut order: Vec<DialogKey> = if archived {
-                s.archive().chats_list.pinned().order().to_vec()
-            } else {
-                s.main_list().pinned().order().to_vec()
-            };
-            if from_index >= order.len() || to_index >= order.len() {
-                return None;
-            }
-            let item = order.remove(from_index);
-            order.insert(to_index, item);
-            let tl_peers: Vec<tl_enums::InputDialogPeer> = order
-                .iter()
-                .filter_map(|k| match *k {
-                    DialogKey::History(pid) => {
-                        let ip = input_peer_for(s, pid);
-                        if matches!(ip, tl_enums::InputPeer::Empty) {
-                            None
-                        } else {
-                            Some(tl_enums::InputDialogPeer::InputDialogPeer(
-                                tl_types::InputDialogPeer { peer: ip },
-                            ))
-                        }
-                    }
-                    DialogKey::Folder(fid) => Some(tl_enums::InputDialogPeer::Folder(
-                        tl_types::InputDialogPeerFolder { folder_id: fid },
-                    )),
-                    DialogKey::ForumTopic { .. } | DialogKey::SavedSublist { .. } => None,
-                })
-                .collect();
-            Some((order, tl_peers))
-        }) else {
-            return false;
-        };
-
-        let req = tl_fns::messages::ReorderPinnedDialogs {
-            force: true,
-            folder_id,
-            order: tl_order,
-        };
-        if self.invoke_rpc(req).is_err() {
-            return false;
-        }
-        self.write_session(|s| {
-            s.apply_pinned_list(0, archived, new_order);
-        });
-        self.bridge.state().notify_ui();
-        true
+        self.order_chat_pins(archived, from_index, to_index)
     }
 
     fn toggle_mute_dialog(&mut self, peer_id: PeerId) -> bool {
-        self.toggle_peer_mute_rpc(peer_id)
+        self.toggle_muted(peer_id)
     }
 
     fn mark_dialog_read(&mut self, peer_id: PeerId) {
@@ -2635,21 +2461,8 @@ impl DialogsBackend for LiveSession {
                 h.is_some_and(|h| h.unread_mark),
             )
         });
-        if had_unread_mark && let Some(input_peer) = self.input_peer(peer_id) {
-            // `Histories::changeDialogUnreadMark`: sent without waiting, no fail handler.
-            self.queue_background_rpc(
-                tl_fns::messages::MarkDialogUnread {
-                    unread: false,
-                    parent_peer: None,
-                    peer: tl_enums::InputDialogPeer::InputDialogPeer(tl_types::InputDialogPeer {
-                        peer: input_peer,
-                    }),
-                },
-                |error| debug!(%error, "messages.markDialogUnread failed"),
-            );
-            self.write_session(|s| {
-                s.set_history_unread_mark(data_peer, false);
-            });
+        if had_unread_mark {
+            self.set_unread_mark(peer_id, false);
         }
         if max_id.0 > 0 {
             HistoryBackend::mark_history_read(self, peer_id, from_data_msg(max_id));
@@ -2657,141 +2470,18 @@ impl DialogsBackend for LiveSession {
     }
 
     fn mark_dialog_unread(&mut self, peer_id: PeerId) {
-        let Some(input_peer) = self.input_peer(peer_id) else {
-            return;
-        };
-        let req = tl_fns::messages::MarkDialogUnread {
-            unread: true,
-            parent_peer: None,
-            peer: tl_enums::InputDialogPeer::InputDialogPeer(tl_types::InputDialogPeer {
-                peer: input_peer,
-            }),
-        };
-        if self.invoke_rpc(req).is_ok() {
-            let data_peer = to_data_peer(peer_id);
-            self.write_session(|s| {
-                s.set_history_unread_mark(data_peer, true);
-            });
-            self.bridge.state().notify_ui();
-        }
+        self.set_unread_mark(peer_id, true);
     }
 
     fn clear_history(&mut self, peer_id: PeerId) {
-        let data_peer = to_data_peer(peer_id);
-        let max_id = self.read_session(|s| {
-            s.history(data_peer)
-                .and_then(|h| h.top_message_id.or_else(|| h.loaded_ranges.max_id()))
-                .map(|m| m.0 as i32)
-                .unwrap_or(0)
-        });
-        let ok = if let Some(ch) = self.input_channel(peer_id) {
-            match self.invoke_rpc(tl_fns::channels::DeleteHistory {
-                for_everyone: false,
-                channel: ch,
-                max_id,
-            }) {
-                Ok(updates) => {
-                    let _ = self.apply_updates_to_session(&updates);
-                    true
-                }
-                Err(_) => false,
-            }
-        } else if let Some(input_peer) = self.input_peer(peer_id) {
-            let mut succeeded = false;
-            for _ in 0..tg_api::DELETE_HISTORY_RETRY_LIMIT {
-                match self.invoke_rpc(tl_fns::messages::DeleteHistory {
-                    just_clear: true,
-                    revoke: false,
-                    peer: input_peer.clone(),
-                    max_id,
-                    min_date: None,
-                    max_date: None,
-                }) {
-                    Ok(tl_enums::messages::AffectedHistory::AffectedHistory(aff)) => {
-                        let _ = self.apply_affected_history(Some(peer_id), aff.pts, aff.pts_count);
-                        succeeded = true;
-                        if aff.offset <= 0 {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        succeeded = false;
-                        break;
-                    }
-                }
-            }
-            succeeded
-        } else {
-            false
-        };
-        if ok {
-            let ids: Vec<DataMsgId> = self.read_session(|s| {
-                history_messages_ordered(s, data_peer)
-                    .into_iter()
-                    .map(|m| m.id)
-                    .collect()
-            });
-            self.write_session(|s| {
-                s.delete_messages(data_peer, &ids);
-                s.set_history_unread_count(data_peer, 0);
-                s.set_history_unread_mark(data_peer, false);
-            });
-            self.bridge.state().notify_ui();
+        if let Err(error) = self.clear_chat(peer_id, false) {
+            debug!(%error, "the chat was not cleared");
         }
     }
 
     fn delete_dialog(&mut self, peer_id: PeerId) {
-        let data_peer = to_data_peer(peer_id);
-        let max_id = self.read_session(|s| {
-            s.history(data_peer)
-                .and_then(|h| h.top_message_id.or_else(|| h.loaded_ranges.max_id()))
-                .map(|m| m.0 as i32)
-                .unwrap_or(0)
-        });
-        let ok = if let Some(ch) = self.input_channel(peer_id) {
-            match self.invoke_rpc(tl_fns::channels::LeaveChannel { channel: ch }) {
-                Ok(updates) => {
-                    let _ = self.apply_updates_to_session(&updates);
-                    true
-                }
-                Err(_) => false,
-            }
-        } else if let Some(input_peer) = self.input_peer(peer_id) {
-            let mut succeeded = false;
-            for _ in 0..tg_api::DELETE_HISTORY_RETRY_LIMIT {
-                match self.invoke_rpc(tl_fns::messages::DeleteHistory {
-                    just_clear: false,
-                    revoke: false,
-                    peer: input_peer.clone(),
-                    max_id,
-                    min_date: None,
-                    max_date: None,
-                }) {
-                    Ok(tl_enums::messages::AffectedHistory::AffectedHistory(aff)) => {
-                        let _ = self.apply_affected_history(Some(peer_id), aff.pts, aff.pts_count);
-                        succeeded = true;
-                        if aff.offset <= 0 {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        succeeded = false;
-                        break;
-                    }
-                }
-            }
-            succeeded
-        } else {
-            false
-        };
-        if ok {
-            self.write_session(|s| {
-                if let Some(h) = s.history_mut(data_peer) {
-                    h.in_chat_list = false;
-                }
-                s.sync_dialog_lists(data_peer);
-            });
-            self.bridge.state().notify_ui();
+        if let Err(error) = self.delete_whole_chat(peer_id, false) {
+            debug!(%error, "the chat was not deleted");
         }
     }
 
@@ -3007,7 +2697,7 @@ impl DialogsBackend for LiveSession {
     }
 
     fn delete_chat(&mut self, peer_id: PeerId, revoke: bool) -> Result<(), String> {
-        crate::dialogs_delete::delete_conversation(self, peer_id, revoke)
+        self.delete_whole_chat(peer_id, revoke)
     }
 
     fn clear_history_for(&mut self, peer_id: PeerId, revoke: bool) -> Result<(), String> {
@@ -3044,7 +2734,7 @@ impl DialogsBackend for LiveSession {
 // ============================================================================
 
 impl LiveSession {
-    fn slice_around_now(
+    pub(crate) fn slice_around_now(
         &self,
         peer_id: PeerId,
         around_id: MsgId,
@@ -3061,7 +2751,7 @@ impl LiveSession {
 
     /// [`Self::slice_around_now`] for a list beside the main view of the chat, which still has to
     /// hear of what changed ([`HistoryBackend::drain_history_updates`]).
-    fn slice_for_another_view(
+    pub(crate) fn slice_for_another_view(
         &self,
         peer_id: PeerId,
         around_id: MsgId,
@@ -3102,7 +2792,12 @@ impl LiveSession {
         slice
     }
 
-    fn slice_before_now(&self, peer_id: PeerId, before_id: MsgId, limit: usize) -> HistorySlice {
+    pub(crate) fn slice_before_now(
+        &self,
+        peer_id: PeerId,
+        before_id: MsgId,
+        limit: usize,
+    ) -> HistorySlice {
         let data_peer = to_data_peer(peer_id);
         let media_cache = self.media_cache.clone();
         let mut slice = self.read_session(|s| {
@@ -3117,6 +2812,7 @@ impl LiveSession {
             let msgs: Vec<HistoryMessage> = page
                 .messages
                 .iter()
+                .filter(|m| !displays_nothing(m))
                 .map(|m| message_to_history_message_with_stickers(s, m, &resolve))
                 .collect();
             HistorySlice {
@@ -3140,7 +2836,12 @@ impl LiveSession {
         slice
     }
 
-    fn slice_after_now(&self, peer_id: PeerId, after_id: MsgId, limit: usize) -> HistorySlice {
+    pub(crate) fn slice_after_now(
+        &self,
+        peer_id: PeerId,
+        after_id: MsgId,
+        limit: usize,
+    ) -> HistorySlice {
         let data_peer = to_data_peer(peer_id);
         let media_cache = self.media_cache.clone();
         let mut slice = self.read_session(|s| {
@@ -3150,10 +2851,15 @@ impl LiveSession {
             let target = to_data_msg(after_id);
             let resolve = |doc: &tg_data::DocumentData| media_cache.cached_lottie_json_for_doc(doc);
             // Inside the loaded range of `target` only: it stops at a gap (TGB-3176).
-            let page = s.history_page_after(data_peer, target, limit);
+            let page = if after_id == MsgId(0) {
+                s.history_page_first(data_peer, limit)
+            } else {
+                s.history_page_after(data_peer, target, limit)
+            };
             let msgs: Vec<HistoryMessage> = page
                 .messages
                 .iter()
+                .filter(|m| !displays_nothing(m))
                 .map(|m| message_to_history_message_with_stickers(s, m, &resolve))
                 .collect();
             let mut slice = HistorySlice {
@@ -3366,7 +3072,9 @@ impl HistoryBackend for LiveSession {
         offset_id: MsgId,
         limit: i32,
     ) -> Result<tg_app_core::history::backend::ChatSearchPage, String> {
-        crate::chat_search::chat_search_page(self, peer_id, query, from, offset_id, limit)
+        self.search_both_parts(peer_id, offset_id, |peer_id, offset_id| {
+            crate::chat_search::chat_search_page(self, peer_id, query, from, offset_id, limit)
+        })
     }
 
     fn self_peer(&self) -> (PeerId, String) {
@@ -3418,9 +3126,21 @@ impl HistoryBackend for LiveSession {
         limit_before: usize,
         limit_after: usize,
     ) -> HistorySlice {
+        if let Some((from, id)) = self.around_in_old_part(peer_id, around_id) {
+            let slice = self.load_slice_around(from, id, limit_before, limit_after);
+            return self.old_page_around(peer_id, slice);
+        }
         self.ensure_history_loaded(peer_id, around_id, LoadDirection::Around);
         let mut slice = self.slice_around_now(peer_id, around_id, limit_before, limit_after);
         self.poll_visible_slice_reactions(peer_id, &mut slice.messages);
+        let limit = limit_before.saturating_add(limit_after);
+        if !self.join_old_part(peer_id, &mut slice, limit)
+            && let Some(from) = self.old_part(peer_id)
+        {
+            self.wait_for_history(from, MsgId::SHOW_AT_END, LoadDirection::Around);
+            slice.loaded_at_top = true;
+            self.join_old_part(peer_id, &mut slice, limit);
+        }
         slice
     }
 
@@ -3431,9 +3151,17 @@ impl HistoryBackend for LiveSession {
         limit_before: usize,
         limit_after: usize,
     ) -> Loadable<HistorySlice> {
-        if self.history_ready_or_request(peer_id, around_id, LoadDirection::Around) {
-            let slice = self.slice_around_now(peer_id, around_id, limit_before, limit_after);
-            self.poll_slice_reactions_in_background(peer_id, &slice.messages);
+        if let Some((from, id)) = self.around_in_old_part(peer_id, around_id) {
+            let page = self.try_load_slice_around(from, id, limit_before, limit_after);
+            return page.map(|slice| self.old_page_around(peer_id, slice));
+        }
+        if !self.history_ready_or_request(peer_id, around_id, LoadDirection::Around) {
+            return Loadable::Loading;
+        }
+        let mut slice = self.slice_around_now(peer_id, around_id, limit_before, limit_after);
+        self.poll_slice_reactions_in_background(peer_id, &slice.messages);
+        let limit = limit_before.saturating_add(limit_after);
+        if self.join_old_part(peer_id, &mut slice, limit) {
             Loadable::Ready(slice)
         } else {
             Loadable::Loading
@@ -3441,9 +3169,21 @@ impl HistoryBackend for LiveSession {
     }
 
     fn load_slice_before(&self, peer_id: PeerId, before_id: MsgId, limit: usize) -> HistorySlice {
+        if before_id.is_old_part() {
+            let (home, id) = self.home(peer_id, before_id);
+            self.wait_for_history(home, id, LoadDirection::Before);
+            let page = self.old_page_before(peer_id, before_id, limit);
+            return page.and_then(Loadable::ready).unwrap_or_default();
+        }
         self.ensure_history_loaded(peer_id, before_id, LoadDirection::Before);
         let mut slice = self.slice_before_now(peer_id, before_id, limit);
         self.poll_visible_slice_reactions(peer_id, &mut slice.messages);
+        if slice.loaded_at_top
+            && let Some(from) = self.old_part(peer_id)
+        {
+            self.wait_for_history(from, MsgId::SHOW_AT_END, LoadDirection::Around);
+            self.join_old_part(peer_id, &mut slice, limit);
+        }
         slice
     }
 
@@ -3453,9 +3193,15 @@ impl HistoryBackend for LiveSession {
         before_id: MsgId,
         limit: usize,
     ) -> Loadable<HistorySlice> {
-        if self.history_ready_or_request(peer_id, before_id, LoadDirection::Before) {
-            let slice = self.slice_before_now(peer_id, before_id, limit);
-            self.poll_slice_reactions_in_background(peer_id, &slice.messages);
+        if let Some(page) = self.old_page_before(peer_id, before_id, limit) {
+            return page;
+        }
+        if !self.history_ready_or_request(peer_id, before_id, LoadDirection::Before) {
+            return Loadable::Loading;
+        }
+        let mut slice = self.slice_before_now(peer_id, before_id, limit);
+        self.poll_slice_reactions_in_background(peer_id, &slice.messages);
+        if self.join_old_part(peer_id, &mut slice, limit) {
             Loadable::Ready(slice)
         } else {
             Loadable::Loading
@@ -3463,6 +3209,13 @@ impl HistoryBackend for LiveSession {
     }
 
     fn load_slice_after(&self, peer_id: PeerId, after_id: MsgId, limit: usize) -> HistorySlice {
+        if after_id.is_old_part() {
+            let (home, id) = self.home(peer_id, after_id);
+            self.wait_for_history(home, id, LoadDirection::After);
+            self.wait_for_history(peer_id, MsgId(0), LoadDirection::After);
+            let page = self.old_page_after(peer_id, after_id, limit);
+            return page.and_then(Loadable::ready).unwrap_or_default();
+        }
         self.ensure_history_loaded(peer_id, after_id, LoadDirection::After);
         let mut slice = self.slice_after_now(peer_id, after_id, limit);
         self.poll_visible_slice_reactions(peer_id, &mut slice.messages);
@@ -3475,6 +3228,9 @@ impl HistoryBackend for LiveSession {
         after_id: MsgId,
         limit: usize,
     ) -> Loadable<HistorySlice> {
+        if let Some(page) = self.old_page_after(peer_id, after_id, limit) {
+            return page;
+        }
         if self.history_ready_or_request(peer_id, after_id, LoadDirection::After) {
             let slice = self.slice_after_now(peer_id, after_id, limit);
             self.poll_slice_reactions_in_background(peer_id, &slice.messages);
@@ -3502,11 +3258,19 @@ impl HistoryBackend for LiveSession {
                 );
             };
             let peer_id = place.thread.peer_id();
-            if !self.history_ready_or_request(peer_id, id, LoadDirection::Around) {
+            let old = self.around_in_old_part(peer_id, id);
+            let (home, id) = old.unwrap_or((peer_id, id));
+            if !self.history_ready_or_request(home, id, LoadDirection::Around) {
                 return Loadable::Loading;
             }
-            let slice = self.slice_for_another_view(peer_id, id, before, after);
-            self.poll_slice_reactions_in_background(peer_id, &slice.messages);
+            let mut slice = self.slice_for_another_view(home, id, before, after);
+            self.poll_slice_reactions_in_background(home, &slice.messages);
+            if old.is_some() {
+                return Loadable::Ready(self.old_page_around(peer_id, slice));
+            }
+            if !self.join_old_part(peer_id, &mut slice, before.saturating_add(after)) {
+                return Loadable::Loading;
+            }
             return Loadable::Ready(slice);
         }
         let page = self.place_page_live(place, at, before, after);
@@ -3522,10 +3286,20 @@ impl HistoryBackend for LiveSession {
         if place.is_chat() {
             let newest = held.last.unwrap_or(MsgId::SHOW_AT_END);
             let before = held.count + tg_app_core::history::places::ROOM_FOR_NEW;
-            let now = self.slice_for_another_view(place.thread.peer_id(), newest, before, 0);
+            let peer_id = place.thread.peer_id();
+            let now = if newest.is_old_part() {
+                let (home, id) = self.home(peer_id, newest);
+                let slice = self.slice_for_another_view(home, id, before, 0);
+                self.old_page_around(peer_id, slice)
+            } else {
+                let mut now = self.slice_for_another_view(peer_id, newest, before, 0);
+                self.join_old_part(peer_id, &mut now, before);
+                now
+            };
             // The end of the chat is not loaded any more: the list keeps what it has, if that is
             // in the part that is loaded, and asks for what comes after it.
-            let from = now.messages.iter().find(|m| m.id.0 > 0).map(|m| m.id);
+            let from = now.messages.iter().find(|m| m.id.is_regular());
+            let from = from.map(|m| m.id);
             let apart = !now.loaded_at_top && from.is_none_or(|from| from.0 > held.first.0);
             if held.last.is_none() && !now.loaded_at_bottom && apart {
                 return None;
@@ -3544,9 +3318,10 @@ impl HistoryBackend for LiveSession {
     fn mark_place_read(&mut self, place: SendPlace, max_id: MsgId) {
         if place.is_chat() {
             let peer_id = place.thread.peer_id();
+            let (home, id) = self.home(peer_id, max_id);
             let read = self.read_session(|s| {
-                let history = s.history(to_data_peer(peer_id));
-                history.is_some_and(|h| h.inbox_read_till_id() >= to_data_msg(max_id))
+                let history = s.history(to_data_peer(home));
+                history.is_some_and(|h| h.inbox_read_till_id() >= to_data_msg(id))
             });
             if !read {
                 self.mark_history_read(peer_id, max_id);
@@ -3568,6 +3343,8 @@ impl HistoryBackend for LiveSession {
         crate::ttl_media::expire_due(self);
         let resolutions = self.sends.take_resolved();
         let mut out = self.drain_history_delta(peer_id);
+        out.extend(self.drain_old_part(peer_id));
+        self.unread_of_both(peer_id, &mut out);
         if !resolutions.is_empty() {
             out.extend(self.send_resolution_updates(peer_id, &resolutions));
         }
@@ -3637,6 +3414,11 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         text: TextWithEntities,
     ) -> Result<HistoryMessage, String> {
+        if msg_id.is_old_part() {
+            let (home, id) = self.home(peer_id, msg_id);
+            let message = self.edit_message(home, id, text)?;
+            return Ok(self.as_asked(peer_id, msg_id, message));
+        }
         let req = self.edit_text_request(peer_id, msg_id, &text)?;
         let updates = self.edit_message_via_runtime(req)?;
         self.show_edited_text(peer_id, msg_id, &text, updates.as_ref())
@@ -3649,7 +3431,9 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         text: TextWithEntities,
     ) -> Result<EditStart, String> {
-        self.queue_text_edit(peer_id, msg_id, text)
+        let (home, id) = self.home(peer_id, msg_id);
+        self.answer_as((home, id), (peer_id, msg_id));
+        self.queue_text_edit(home, id, text)
             .map(|()| EditStart::Saving)
     }
 
@@ -3798,6 +3582,12 @@ impl HistoryBackend for LiveSession {
         input: tl_types::InputRichMessage,
         page: tg_iv::rich_page::RichPage,
     ) -> Result<HistoryMessage, String> {
+        if msg_id.is_old_part() {
+            let (home, id) = self.home(peer_id, msg_id);
+            self.answer_as((home, id), (peer_id, msg_id));
+            let message = self.edit_rich_message(home, id, input, page)?;
+            return Ok(self.as_asked(peer_id, msg_id, message));
+        }
         crate::rich_message::edit_rich_message_live(self, peer_id, msg_id, input, page)
     }
 
@@ -3807,7 +3597,9 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         request: tg_app_core::core_types::dto::edit_caption::EditMediaCaptionRequest,
     ) -> Result<EditStart, String> {
-        self.edit_message_media_live(peer_id, msg_id, request)
+        let (home, id) = self.home(peer_id, msg_id);
+        self.answer_as((home, id), (peer_id, msg_id));
+        self.edit_message_media_live(home, id, request)
             .map(|()| EditStart::Saving)
     }
 
@@ -3873,7 +3665,9 @@ impl HistoryBackend for LiveSession {
         year: i32,
         month: u32,
     ) -> Result<Vec<tg_app_core::core_types::dto::calendar::CalendarDayInfo>, String> {
-        crate::search_and_info::search_results_calendar(self, peer_id, year, month)
+        let days =
+            |peer_id| crate::search_and_info::search_results_calendar(self, peer_id, year, month);
+        Ok(self.days_of_both_parts(peer_id, days(peer_id)?, days))
     }
 
     fn delete_item_of(
@@ -3881,6 +3675,7 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Option<tg_app_core::history::backend::DeleteItem> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
         self.read_session(|s| {
             let msg = s.message(id)?;
@@ -3899,6 +3694,12 @@ impl HistoryBackend for LiveSession {
         revoke_for_all: bool,
     ) -> Result<(), String> {
         if msg_ids.is_empty() {
+            return Ok(());
+        }
+        if msg_ids.iter().any(|id| id.is_old_part()) {
+            for (home, ids) in self.homes(peer_id, msg_ids) {
+                HistoryBackend::delete_messages(self, home, &ids, revoke_for_all)?;
+            }
             return Ok(());
         }
         let (local_ids, data_ids): (Vec<DataMsgId>, Vec<DataMsgId>) = msg_ids
@@ -3937,6 +3738,22 @@ impl HistoryBackend for LiveSession {
     }
 
     fn mark_history_read(&mut self, peer_id: PeerId, max_id: MsgId) {
+        if max_id.is_old_part() {
+            let (home, id) = self.home(peer_id, max_id);
+            if home != peer_id {
+                self.mark_history_read(home, id);
+            }
+            return;
+        }
+        // Whoever reads on in the supergroup is past everything above it (`Menu::MarkAsRead` reads
+        // both, `History::migrateSibling`).
+        let unread_before = self.read_session(|s| {
+            let from = s.migrated_from(to_data_peer(peer_id))?;
+            (s.history(from)?.unread_count > Some(0)).then_some(from)
+        });
+        if let Some(from) = unread_before {
+            self.mark_history_read(from_data_peer(from), MsgId::SHOW_AT_END);
+        }
         let data_peer = to_data_peer(peer_id);
         let data_max = if max_id == MsgId::SHOW_AT_END || max_id.0 <= 0 {
             self.read_session(|s| {
@@ -4003,6 +3820,7 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         emoji: &str,
     ) -> Result<Vec<ReactionCounter>, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.toggle_reaction_live(peer_id, msg_id, emoji)
     }
 
@@ -4012,33 +3830,24 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         unpin: bool,
     ) -> Result<Vec<PinnedMessageSummary>, String> {
-        let Some(input_peer) = self.input_peer(peer_id) else {
-            return Err("Peer not found.".to_owned());
-        };
-        let req = tl_fns::messages::UpdatePinnedMessage {
-            silent: false,
-            unpin,
-            pm_oneside: false,
-            peer: input_peer,
-            id: msg_id.0,
-        };
-        let updates = self.invoke_rpc(req)?;
-        let _ = self.apply_updates_to_session(&updates);
-
-        if !updates_contain_pin_for(&updates, msg_id.0) {
-            let data_peer = to_data_peer(peer_id);
-            let data_msg = to_data_msg(msg_id);
-            self.write_session(|s| {
-                let _ = s.set_message_pinned(DataFullMsgId::new(data_peer, data_msg), !unpin);
-            });
-        }
-        self.invalidate_pinned_cache(peer_id);
-        self.bridge.state().notify_ui();
-        Ok(self.pinned_messages(peer_id))
+        self.pin_or_unpin(peer_id, msg_id, !unpin)?;
+        Ok(crate::search_and_info::pinned_now(self, peer_id))
     }
 
     fn pinned_messages(&self, peer_id: PeerId) -> Vec<PinnedMessageSummary> {
-        crate::search_and_info::pinned_messages(self, peer_id)
+        // Newest first, so those of the older part follow (`Data::PinnedTracker` with a migrated
+        // peer).
+        let mut pinned = crate::search_and_info::pinned_messages(self, peer_id);
+        if let Some(from) = self.old_part(peer_id) {
+            crate::open_chat_prefetch::start(self, to_data_peer(from));
+            for mut older in crate::search_and_info::pinned_messages(self, from) {
+                if let Some(id) = older.msg_id.to_old_part() {
+                    older.msg_id = id;
+                    pinned.push(older);
+                }
+            }
+        }
+        pinned
     }
 
     fn pinned_full_messages(
@@ -4046,7 +3855,15 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         topic_root_id: Option<MsgId>,
     ) -> Vec<HistoryMessage> {
-        crate::search_and_info::pinned_full_messages(self, peer_id, topic_root_id)
+        let mut pinned = crate::search_and_info::pinned_full_messages(self, peer_id, topic_root_id);
+        if topic_root_id.is_none()
+            && let Some(from) = self.old_part(peer_id)
+        {
+            crate::open_chat_prefetch::start(self, to_data_peer(from));
+            let older = crate::search_and_info::pinned_full_messages(self, from, None);
+            pinned.extend(crate::old_part::into_view(peer_id, older));
+        }
+        pinned
     }
 
     fn unpin_all_messages(
@@ -4064,7 +3881,10 @@ impl HistoryBackend for LiveSession {
         reason: tg_app_core::history::sections_model::MessageReportReason,
         comment: &str,
     ) -> Result<(), String> {
-        crate::search_and_info::report_messages(self, peer_id, msg_ids, reason, comment)
+        for (home, ids) in self.homes(peer_id, msg_ids) {
+            crate::search_and_info::report_messages(self, home, &ids, reason, comment)?;
+        }
+        Ok(())
     }
 
     fn vote_poll(
@@ -4073,31 +3893,8 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         option_indices: &[usize],
     ) -> Result<(), String> {
-        let Some(input_peer) = self.input_peer(peer_id) else {
-            return Err("Peer not found.".to_owned());
-        };
-        let data_peer = to_data_peer(peer_id);
-        let data_msg = to_data_msg(msg_id);
-        let option_bytes: Vec<Vec<u8>> = self.read_session(|s| {
-            let Some(msg) = s.message(DataFullMsgId::new(data_peer, data_msg)) else {
-                return Vec::new();
-            };
-            let Some(MessageMedia::Poll(poll)) = msg.media() else {
-                return Vec::new();
-            };
-            option_indices
-                .iter()
-                .filter_map(|&idx| poll.answers.get(idx).map(|a| a.option.clone()))
-                .collect()
-        });
-        let req = tl_fns::messages::SendVote {
-            peer: input_peer,
-            msg_id: msg_id.0,
-            options: option_bytes,
-        };
-        let updates = self.invoke_rpc(req)?;
-        let _ = self.apply_updates_to_session(&updates);
-        Ok(())
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
+        self.vote_in_poll(peer_id, msg_id, option_indices)
     }
 
     fn save_draft(&mut self, peer_id: PeerId, draft: Option<DraftMessage>) {
@@ -4154,7 +3951,7 @@ impl HistoryBackend for LiveSession {
     }
 
     fn toggle_mute(&mut self, peer_id: PeerId) -> bool {
-        self.toggle_peer_mute_rpc(peer_id)
+        self.toggle_muted(peer_id)
     }
 
     fn as_bots_backend(&self) -> Option<&dyn tg_app_core::bots::backend::BotsBackend> {
@@ -4202,6 +3999,11 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         request: tg_app_core::history::sections_model::AddPollOptionRequest,
     ) -> Result<HistoryMessage, String> {
+        if msg_id.is_old_part() {
+            let (home, id) = self.home(peer_id, msg_id);
+            let message = self.add_poll_option(home, id, request)?;
+            return Ok(self.as_asked(peer_id, msg_id, message));
+        }
         self.add_poll_option_live(peer_id, msg_id, request)
     }
 
@@ -4211,10 +4013,12 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         option_bytes: &[u8],
     ) -> Result<(), String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.delete_poll_option_live(peer_id, msg_id, option_bytes)
     }
 
     fn mark_ttl_media_viewed(&mut self, peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         tg_app_core::core_types::dto::self_destruct::SelfDestructBackend::mark_ttl_media_viewed(
             self, peer_id, msg_id,
         )
@@ -4228,6 +4032,7 @@ impl HistoryBackend for LiveSession {
     }
 
     fn expire_ttl_media(&mut self, peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::ttl_media::closed(self, peer_id, msg_id);
         Ok(())
     }
@@ -4304,6 +4109,7 @@ impl HistoryBackend for LiveSession {
         emoticon: &str,
         bunch: &tg_app_core::core_types::dto::emoji_interactions::EmojiInteractionsBunch,
     ) -> Result<(), String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::chat_l233::send_emoji_interaction_live(self, peer_id, msg_id, emoticon, bunch)
     }
 
@@ -4351,6 +4157,7 @@ impl HistoryBackend for LiveSession {
     }
 
     fn is_no_forwards_request_acted(&self, peer_id: PeerId, msg_id: MsgId) -> bool {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::chat_l233::is_no_forwards_request_acted_live(self, peer_id, msg_id)
     }
 
@@ -4369,6 +4176,7 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         saved: bool,
     ) -> Result<bool, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::toggling_media::toggle_saved_gif_from_message(self, peer_id, msg_id, saved)
     }
 
@@ -4378,6 +4186,7 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         faved: bool,
     ) -> Result<bool, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::toggling_media::toggle_faved_sticker_from_message(self, peer_id, msg_id, faved)
     }
 
@@ -4387,6 +4196,7 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         saved: bool,
     ) -> Result<bool, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::toggling_media::toggle_recent_sticker_from_message(self, peer_id, msg_id, saved)
     }
 
@@ -4396,6 +4206,7 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         saved: bool,
     ) -> Result<bool, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::toggling_media::toggle_saved_ringtone_from_message(self, peer_id, msg_id, saved)
     }
 
@@ -4404,6 +4215,7 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Option<tg_app_core::history::backend::MessageSummaryEntry> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.message_summary_live(peer_id, msg_id)
     }
 
@@ -4413,6 +4225,7 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         to_lang: Option<&str>,
     ) -> Result<tg_app_core::history::backend::MessageSummaryEntry, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.toggle_message_summary_live(peer_id, msg_id, to_lang)
     }
 
@@ -4705,6 +4518,7 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         target_lang: &str,
     ) -> Result<String, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.translate_message_live(peer_id, msg_id, target_lang)
     }
 
@@ -4714,10 +4528,18 @@ impl HistoryBackend for LiveSession {
         msg_ids: &[MsgId],
         target_lang: &str,
     ) -> Result<Vec<(MsgId, String)>, String> {
-        self.translate_messages_batch_live(peer_id, msg_ids, target_lang)
+        let mut out = Vec::with_capacity(msg_ids.len());
+        for (home, ids) in self.homes(peer_id, msg_ids) {
+            for (id, text) in self.translate_messages_batch_live(home, &ids, target_lang)? {
+                let ids = Self::ids_in_view(peer_id, home, vec![id]);
+                out.extend(ids.into_iter().map(|id| (id, text.clone())));
+            }
+        }
+        Ok(out)
     }
 
     fn clear_message_translation(&mut self, peer_id: PeerId, msg_id: MsgId) {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.clear_message_translation_live(peer_id, msg_id);
     }
 
@@ -4773,6 +4595,7 @@ impl HistoryBackend for LiveSession {
         offset: Option<&str>,
         limit: usize,
     ) -> Result<MessageReactionsPage, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.message_reactions_list_live(peer_id, msg_id, reaction_filter, offset, limit)
     }
 
@@ -4809,14 +4632,17 @@ impl HistoryBackend for LiveSession {
         offset: Option<&str>,
         limit: usize,
     ) -> Result<PollVotesPage, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.poll_votes_live(peer_id, msg_id, option_index, offset, limit)
     }
 
     fn retract_poll_vote(&mut self, peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
-        self.retract_poll_vote_live(peer_id, msg_id)
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
+        self.retract_vote(peer_id, msg_id)
     }
 
     fn stop_poll(&mut self, peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.stop_poll_live(peer_id, msg_id)
     }
 
@@ -4825,6 +4651,7 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Result<Option<tg_app_core::history::backend::PollAttachment>, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.reload_poll_results_live(peer_id, msg_id)
     }
 
@@ -4834,6 +4661,7 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         dark: bool,
     ) -> Result<tg_stats::StatisticalGraph, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.poll_stats_live(peer_id, msg_id, dark)
     }
 
@@ -4849,6 +4677,7 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> tg_app_core::info::backend::SharedMediaThumb {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::reply_targets::reply_preview_thumb(self, peer_id, msg_id)
     }
 
@@ -4857,6 +4686,7 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Option<tg_app_core::history::backend::PhotoReader> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         let full_id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
         let location = self.read_session(|session| {
             let shown = session.message(full_id)?.media()?.shown();
@@ -4873,6 +4703,7 @@ impl HistoryBackend for LiveSession {
     }
 
     fn start_media_download(&self, peer_id: PeerId, msg_id: MsgId) {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::media_download::start(self, peer_id, msg_id);
     }
 
@@ -4881,10 +4712,12 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Option<Arc<dyn tg_video::RangeLoader>> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::media_download::stream(self, peer_id, msg_id)
     }
 
     fn cancel_media_download(&self, peer_id: PeerId, msg_id: MsgId) {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::media_download::cancel(self, peer_id, msg_id);
     }
 
@@ -4918,6 +4751,7 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Option<InlineMediaDescriptor> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         let data_peer = to_data_peer(peer_id);
         let data_msg = to_data_msg(msg_id);
         let settings = self
@@ -4960,6 +4794,7 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Option<tg_app_core::history::backend::TranscribeUiEntry> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.transcribe_entry_ui(peer_id, msg_id)
     }
 
@@ -4977,6 +4812,7 @@ impl HistoryBackend for LiveSession {
         duration_secs: u32,
         is_round_video: bool,
     ) -> tg_app_core::history::backend::TranscribeToggleOutcome {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.toggle_transcribe_audio_live(peer_id, msg_id, duration_secs, is_round_video)
     }
 
@@ -4986,6 +4822,7 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         good: bool,
     ) -> Result<(), String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         self.rate_transcribed_audio_live(peer_id, msg_id, good)
     }
 
@@ -5031,6 +4868,7 @@ impl HistoryBackend for LiveSession {
         data: &[u8],
         with_wallet: bool,
     ) -> Result<tg_tgw::WidgetRequestOutcome, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::widgets::widget_query_live(self, peer_id, msg_id, data, with_wallet)
     }
 
@@ -5040,6 +4878,7 @@ impl HistoryBackend for LiveSession {
         msg_id: MsgId,
         hash: i64,
     ) -> Result<tg_tgw::PublicDataPollResult, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::widgets::widget_poll_public_data_live(self, peer_id, msg_id, hash)
     }
 
@@ -5050,6 +4889,7 @@ impl HistoryBackend for LiveSession {
         public_data: Option<&str>,
         chat_data: Option<&str>,
     ) -> Result<(), String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::widgets::widget_edit_message_data_live(self, peer_id, msg_id, public_data, chat_data)
     }
     fn business_bot_bar(
@@ -5072,7 +4912,9 @@ impl HistoryBackend for LiveSession {
     // -----------------------------------------------------------------------
 
     fn schedule_message_views_increment(&mut self, peer_id: PeerId, msg_ids: &[MsgId]) {
-        crate::engagement::schedule_message_views_increment(self, peer_id, msg_ids);
+        // Only posts of channels count views, and no old group was a channel.
+        let ids = own_ids(msg_ids);
+        crate::engagement::schedule_message_views_increment(self, peer_id, &ids);
     }
 
     fn flush_message_views(
@@ -5093,7 +4935,7 @@ impl HistoryBackend for LiveSession {
         msg_ids: &[MsgId],
         increment: bool,
     ) -> Result<Vec<tg_app_core::history::backend::MessageViewsInfo>, String> {
-        crate::engagement::get_messages_views(self, peer_id, msg_ids, increment)
+        crate::engagement::get_messages_views(self, peer_id, &own_ids(msg_ids), increment)
     }
 
     fn poll_extended_media(
@@ -5102,7 +4944,7 @@ impl HistoryBackend for LiveSession {
         msg_ids: &[MsgId],
         force: bool,
     ) -> Result<Vec<tg_app_core::history::backend::ExtendedMediaRefreshEntry>, String> {
-        crate::engagement::poll_extended_media(self, peer_id, msg_ids, force)
+        crate::engagement::poll_extended_media(self, peer_id, &own_ids(msg_ids), force)
     }
 
     fn flush_extended_media_polls(
@@ -5117,11 +4959,18 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_ids: &[MsgId],
     ) -> Result<Vec<MsgId>, String> {
-        self.poll_visible_messages_reactions_live(peer_id, msg_ids)
+        let mut out = Vec::new();
+        for (home, ids) in self.homes(peer_id, msg_ids) {
+            let polled = self.poll_visible_messages_reactions_live(home, &ids)?;
+            out.extend(Self::ids_in_view(peer_id, home, polled));
+        }
+        Ok(out)
     }
 
     fn poll_painted_reactions(&self, peer_id: PeerId, msg_ids: &[MsgId]) {
-        self.poll_reactions_in_background(peer_id, msg_ids.to_vec(), true);
+        for (home, ids) in self.homes(peer_id, msg_ids) {
+            self.poll_reactions_in_background(home, ids, true);
+        }
     }
 
     fn load_unread_things_page(
@@ -5145,6 +4994,7 @@ impl HistoryBackend for LiveSession {
         top_msg_id: Option<MsgId>,
     ) -> Result<tg_app_core::history::backend::UnreadThingsReadResult, String> {
         crate::engagement::read_unread_mentions(self, peer_id, top_msg_id)
+            .map(|()| Default::default())
     }
 
     fn read_unread_reactions(
@@ -5154,6 +5004,7 @@ impl HistoryBackend for LiveSession {
         saved_peer_id: Option<PeerId>,
     ) -> Result<tg_app_core::history::backend::UnreadThingsReadResult, String> {
         crate::engagement::read_unread_reactions(self, peer_id, top_msg_id, saved_peer_id)
+            .map(|()| Default::default())
     }
 
     fn mark_visible_reactions_read(
@@ -5161,7 +5012,12 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_ids: &[MsgId],
     ) -> Result<Vec<MsgId>, String> {
-        crate::engagement::mark_visible_reactions_read(self, peer_id, msg_ids)
+        let mut out = Vec::new();
+        for (home, ids) in self.homes(peer_id, msg_ids) {
+            let read = crate::engagement::mark_visible_reactions_read(self, home, &ids)?;
+            out.extend(Self::ids_in_view(peer_id, home, read));
+        }
+        Ok(out)
     }
 
     fn read_unread_poll_votes(
@@ -5170,6 +5026,7 @@ impl HistoryBackend for LiveSession {
         top_msg_id: Option<MsgId>,
     ) -> Result<tg_app_core::history::backend::UnreadThingsReadResult, String> {
         crate::engagement::read_unread_poll_votes(self, peer_id, top_msg_id)
+            .map(|()| Default::default())
     }
 
     fn get_message_read_participants(
@@ -5177,6 +5034,7 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Result<Vec<tg_app_core::history::backend::MessageReadParticipant>, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::engagement::get_message_read_participants(self, peer_id, msg_id)
     }
 
@@ -5185,6 +5043,7 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Result<tg_app_core::history::backend::OutboxReadDateStatus, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::engagement::get_outbox_read_date(self, peer_id, msg_id)
     }
 
@@ -5203,7 +5062,11 @@ impl HistoryBackend for LiveSession {
         msg_ids: &[MsgId],
         push: bool,
     ) -> Result<usize, String> {
-        crate::engagement::report_messages_delivery(self, peer_id, msg_ids, push)
+        let mut reported = 0;
+        for (home, ids) in self.homes(peer_id, msg_ids) {
+            reported += crate::engagement::report_messages_delivery(self, home, &ids, push)?;
+        }
+        Ok(reported)
     }
 
     fn ephemeral_delete_message(
@@ -5232,6 +5095,7 @@ impl HistoryBackend for LiveSession {
         grouped: bool,
         thread: bool,
     ) -> Result<tg_app_core::history::backend::ExportedMessageLinkInfo, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::engagement::export_message_link(self, peer_id, msg_id, grouped, thread)
     }
 
@@ -5240,6 +5104,7 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Result<tg_app_core::history::backend::MessageAuthorInfo, String> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::engagement::get_message_author(self, peer_id, msg_id)
     }
 
@@ -5264,6 +5129,10 @@ impl HistoryBackend for LiveSession {
             };
             send_menu_details_for_peer(target.as_ref(), false)
         })
+    }
+
+    fn message_home(&self, peer_id: PeerId, msg_id: MsgId) -> (PeerId, MsgId) {
+        self.home(peer_id, msg_id)
     }
 
     fn migrated_from(&self, peer_id: PeerId) -> Option<PeerId> {
@@ -5303,6 +5172,15 @@ impl HistoryBackend for LiveSession {
     ) -> Result<(), String> {
         crate::contacts_extras::block_from_replies(self, request)
     }
+}
+
+/// `msg_ids` without the messages of the group's older part.
+fn own_ids(msg_ids: &[MsgId]) -> Vec<MsgId> {
+    msg_ids
+        .iter()
+        .copied()
+        .filter(|id| !id.is_old_part())
+        .collect()
 }
 
 /// The "Unread messages" bar position: the first loaded incoming message after the inbox read
@@ -5350,6 +5228,7 @@ fn build_history_slice(
     let slice_msgs: Vec<HistoryMessage> = page
         .messages
         .iter()
+        .filter(|m| !displays_nothing(m))
         .map(|m| message_to_history_message_with_stickers(session, m, &resolve))
         .collect();
 
@@ -5382,7 +5261,11 @@ impl InfoBackend for LiveSession {
         let data_peer = to_data_peer(peer_id);
         let now = now_unix_i32();
         let mut profile = self.read_session(|s| peer_to_info_profile(s, data_peer, now))?;
-        if let Some(counts) = self.server_media_counts(peer_id) {
+        if let Some(mut counts) = self.server_media_counts(peer_id) {
+            let older = self.old_part(peer_id);
+            if let Some(older) = older.and_then(|from| self.server_media_counts(from)) {
+                counts.add(&older);
+            }
             profile.media_counts = tg_app_core::info::backend::SharedMediaCounts {
                 common_groups: profile.media_counts.common_groups,
                 ..counts
@@ -5462,7 +5345,19 @@ impl InfoBackend for LiveSession {
         tab: SharedMediaTab,
         query: &str,
     ) -> Vec<InfoMediaItem> {
-        crate::search_and_info::shared_media(self, peer_id, tab, query)
+        let mut items = crate::search_and_info::shared_media(self, peer_id, tab, query);
+        // Newest first: the old group goes on where the supergroup has no more.
+        if crate::search_and_info::shared_media_complete(self, peer_id, tab, query)
+            && let Some(from) = self.old_part(peer_id)
+        {
+            for mut older in crate::search_and_info::shared_media(self, from, tab, query) {
+                if let Some(id) = MsgId(older.id()).to_old_part() {
+                    older.set_id(id.0);
+                    items.push(older);
+                }
+            }
+        }
+        items
     }
 
     fn shared_media_thumb(
@@ -5470,8 +5365,9 @@ impl InfoBackend for LiveSession {
         peer_id: PeerId,
         msg_id: i32,
     ) -> tg_app_core::info::backend::SharedMediaThumb {
+        let (peer_id, msg_id) = self.home(peer_id, MsgId(msg_id));
         let data_peer = to_data_peer(peer_id);
-        let data_msg = DataMsgId(i64::from(msg_id));
+        let data_msg = to_data_msg(msg_id);
         let Some(msg) =
             self.read_session(|s| s.message(DataFullMsgId::new(data_peer, data_msg)).cloned())
         else {
@@ -5495,7 +5391,7 @@ impl InfoBackend for LiveSession {
     }
 
     fn toggle_notifications(&mut self, peer_id: PeerId) -> bool {
-        self.toggle_peer_mute_rpc(peer_id)
+        self.toggle_muted(peer_id)
     }
 
     fn toggle_block_user(&mut self, peer_id: PeerId) -> Result<bool, String> {
@@ -5955,6 +5851,9 @@ impl InfoBackend for LiveSession {
 
     fn want_media_counts(&self, peer_id: PeerId) {
         self.want_media_counts_live(peer_id);
+        if let Some(from) = self.old_part(peer_id) {
+            self.want_media_counts_live(from);
+        }
     }
 
     fn peer_saved_music(
@@ -7665,12 +7564,13 @@ impl MediaBackend for LiveSession {
         if !photos.is_empty() {
             return photos;
         }
-        let data_peer = DataPeerId(peer_id);
         self.read_session(|s| {
+            let parts = crate::old_part::parts_of(s, DataPeerId(peer_id));
             // Self-destructing media is never a neighbour (`MediaPhoto::sharedMediaTypes`): it
             // opens alone and counts as viewed then.
-            history_messages_ordered(s, data_peer)
-                .into_iter()
+            parts
+                .iter()
+                .flat_map(|part| history_messages_ordered(s, *part))
                 .filter(|m| m.ttl_media_seconds().is_none())
                 .flat_map(|m| message_to_viewer_media_items(s, m))
                 .collect()
@@ -7917,6 +7817,7 @@ impl NotifyBackend for LiveSession {
         msg_id: MsgId,
         draft: Option<String>,
     ) {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         if let Ok(mut c) = self.cache.lock() {
             c.pending_chat_opens.push_back(PendingChatOpen {
                 peer_id,
@@ -8002,6 +7903,7 @@ impl tg_app_core::session_api::AppSession for LiveSession {
         msg_id: MsgId,
         album_index: Option<usize>,
     ) -> Option<MediaItemId> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
         self.read_session(|s| {
             let items = message_to_viewer_media_items(s, s.message(id)?);
@@ -8012,9 +7914,10 @@ impl tg_app_core::session_api::AppSession for LiveSession {
     }
 
     fn resolve_audio_msg_id(&self, peer_id: PeerId, msg_id: MsgId) -> Option<AudioMsgId> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
         let item = MediaBackend::siblings_in_chat(self, peer_id.0, MediaItemId(0))
             .into_iter()
-            .find(|it| it.msg_id == msg_id.0)?;
+            .find(|it| it.peer_id == peer_id.0 && it.msg_id == msg_id.0)?;
         let candidate = AudioMsgId::new(
             tg_audio::DocumentId(item.id.0),
             tg_audio::FullMsgId::new(
@@ -8223,15 +8126,31 @@ impl tg_app_core::session_api::AppSession for LiveSession {
         true
     }
 
+    fn link_needs_time(&mut self, question: &LinkQuestion) -> bool {
+        self.ask_about_link(question)
+    }
+
     fn resolve_username_remote(
         &mut self,
         username: &str,
         referer: Option<&str>,
     ) -> Result<PeerId, String> {
+        if let Some(LinkAnswer::Peer(answer)) = self.link_answers.take(&LinkQuestion::Username(
+            username.to_owned(),
+            referer.map(str::to_owned),
+        )) {
+            return answer;
+        }
         self.deep_link_resolve_username(username, referer)
     }
 
     fn resolve_phone_remote(&mut self, phone: &str) -> Result<PeerId, String> {
+        if let Some(LinkAnswer::Peer(answer)) = self
+            .link_answers
+            .take(&LinkQuestion::Phone(phone.to_owned()))
+        {
+            return answer;
+        }
         self.deep_link_resolve_phone(phone)
     }
 
@@ -8243,10 +8162,21 @@ impl tg_app_core::session_api::AppSession for LiveSession {
         &mut self,
         hash: &str,
     ) -> Result<tg_app_core::session_api::ChatInvitePreview, String> {
+        if let Some(LinkAnswer::Invite(answer)) = self
+            .link_answers
+            .take(&LinkQuestion::Invite(hash.to_owned()))
+        {
+            return answer;
+        }
         self.deep_link_check_chat_invite(hash)
     }
 
     fn import_chat_invite(&mut self, hash: &str) -> Result<PeerId, String> {
+        if let Some(LinkAnswer::Peer(answer)) =
+            self.link_answers.take(&LinkQuestion::Join(hash.to_owned()))
+        {
+            return answer;
+        }
         self.deep_link_import_chat_invite(hash)
     }
 
@@ -8329,6 +8259,12 @@ impl tg_app_core::session_api::AppSession for LiveSession {
     }
 
     fn resolve_business_chat_link(&mut self, slug: &str) -> Result<(PeerId, String), String> {
+        if let Some(LinkAnswer::BusinessChat(answer)) = self
+            .link_answers
+            .take(&LinkQuestion::BusinessChat(slug.to_owned()))
+        {
+            return answer;
+        }
         self.deep_link_resolve_business_chat_link(slug)
     }
 
@@ -8436,7 +8372,7 @@ impl LiveSession {
         crate::custom_emoji_loader::request_for_messages(self, batch);
     }
 
-    fn drain_history_delta(&mut self, peer_id: PeerId) -> Vec<HistoryLiveUpdate> {
+    pub(crate) fn drain_history_delta(&mut self, peer_id: PeerId) -> Vec<HistoryLiveUpdate> {
         let data_peer = to_data_peer(peer_id);
         let Some(delta) = self.bridge.state().take_history_delta(data_peer) else {
             return Vec::new();
@@ -8453,6 +8389,7 @@ impl LiveSession {
                 .iter()
                 .filter_map(|&mid| {
                     s.message(DataFullMsgId::new(data_peer, mid))
+                        .filter(|m| !displays_nothing(m))
                         .map(|m| message_to_history_message_with_stickers(s, m, &resolve))
                 })
                 .collect();
@@ -8461,6 +8398,7 @@ impl LiveSession {
                 .iter()
                 .filter_map(|&mid| {
                     s.message(DataFullMsgId::new(data_peer, mid))
+                        .filter(|m| !displays_nothing(m))
                         .map(|m| message_to_history_message_with_stickers(s, m, &resolve))
                 })
                 .collect();
@@ -8491,6 +8429,9 @@ impl LiveSession {
         }
 
         let mut out = Vec::new();
+        if delta.older_found {
+            out.push(HistoryLiveUpdate::OlderMessagesFound);
+        }
         if !delta.deleted.is_empty() {
             let ids: Vec<MsgId> = delta.deleted.into_iter().map(from_data_msg).collect();
             out.push(HistoryLiveUpdate::MessagesDeleted(ids));

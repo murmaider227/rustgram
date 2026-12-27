@@ -185,7 +185,8 @@ pub fn parse_history_result(
         // to `(0, 0)` would keep `from == 0` and falsely mark `SparseIdsList::loaded_at_top()`
         // even on a partial `messagesSlice` (`data_search_controller.cpp:211-291`).
         if let (Some(min_id), Some(max_id)) = (min_msg_id, max_msg_id) {
-            let from = if is_complete_variant {
+            // "After 0" asks for the first messages: nothing lies before them.
+            let from = if is_complete_variant || matches!(direction, LoadDirection::After) {
                 MsgId::ZERO
             } else {
                 min_id

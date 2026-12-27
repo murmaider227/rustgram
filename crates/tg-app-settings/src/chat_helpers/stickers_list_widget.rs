@@ -511,6 +511,10 @@ pub struct StickersListWidget {
     remote_search_next_offset: Option<i32>,
     remote_emoji_sets: Vec<StickerSetId>,
     remote_search_error: Option<String>,
+    /// The server has not answered the search yet.
+    remote_search_waits: bool,
+    /// Neither has it for the next page.
+    remote_page_waits: bool,
     // Older featured sticker packs pagination (`messages.getOldFeaturedStickers`)
     old_featured_set_ids: Vec<StickerSetId>,
     old_featured_next_offset: i32,
@@ -663,13 +667,19 @@ impl StickersListWidget {
             return;
         }
         if self.last_remote_query == trimmed {
-            return;
+            if self.remote_page_waits && !backend.is_searching(trimmed) {
+                self.load_more_remote_search(backend);
+            }
+            if !self.remote_search_waits || backend.is_searching(trimmed) {
+                return;
+            }
         }
         self.last_remote_query = trimmed.to_owned();
         self.remote_search_stickers.clear();
         self.remote_search_next_offset = None;
         self.remote_emoji_sets.clear();
         self.remote_search_error = None;
+        self.remote_page_waits = false;
 
         let req = SearchStickersRequest {
             emojis: false,
@@ -698,6 +708,8 @@ impl StickersListWidget {
                 }
             }
         }
+        self.remote_search_waits =
+            self.remote_search_error.is_none() && backend.is_searching(trimmed);
     }
 
     /// Fetches the next page of remote sticker search results via `messages.searchStickers`.
@@ -718,7 +730,10 @@ impl StickersListWidget {
             offset,
             limit: CLOUD_SEARCH_PAGE_LIMIT,
         };
+        self.remote_page_waits = false;
         match backend.search_stickers_remote(&req) {
+            // The page comes later: this is asked again then.
+            Ok(_) if backend.is_searching(trimmed) => self.remote_page_waits = true,
             Ok(page) => {
                 for id in page.stickers {
                     if !self.remote_search_stickers.contains(&id) {
@@ -967,7 +982,11 @@ impl StickersListWidget {
                                         });
                                     }
 
-                                    if hits.is_empty() && emoji_pack_sections.is_empty() {
+                                    let nothing = hits.is_empty() && emoji_pack_sections.is_empty();
+                                    if nothing && backend.is_searching(&query_trimmed) {
+                                        ui.add_space(28.0);
+                                        ui.vertical_centered(|ui| ui.spinner());
+                                    } else if nothing {
                                         ui.add_space(28.0);
                                         ui.vertical_centered(|ui| {
                                             ui.label(

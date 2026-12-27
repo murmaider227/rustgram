@@ -130,6 +130,7 @@ fn a_pin_inside_a_folder_changes_the_folder_not_the_main_list() {
     let live = env.workspace.live_session_mut();
     let folder = DialogListQuery::Filter(FilterId(2));
     assert!(DialogsBackend::toggle_pin(live, alice, folder));
+    crate::send_wait::wait_actions(live);
     let count = |id| env.fake.invoked_count(id);
     assert_eq!(
         count(tl_fns::messages::UpdateDialogFilter::CONSTRUCTOR_ID),

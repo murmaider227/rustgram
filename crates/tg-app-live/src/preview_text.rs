@@ -339,7 +339,7 @@ pub fn message_preview_text(session: &Session, msg: &Message) -> String {
 pub fn message_media_preview(msg: &Message) -> Option<DialogMediaPreview> {
     match &msg.content {
         MessageContent::Empty => None,
-        MessageContent::Service(action) if matches!(**action, ServiceAction::HistoryClear) => None,
+        MessageContent::Service(_) if crate::convert::displays_nothing(msg) => None,
         MessageContent::Service(_) => Some(DialogMediaPreview {
             kind: DialogMediaPreviewKind::Service,
             stripped_thumb: None,
@@ -700,7 +700,9 @@ pub fn known_service_text(
             ..
         } => call_text(msg, *video, reason.as_ref(), *duration),
         // `PrepareEmptyText<MTPDmessageActionHistoryClear>` (`history_item.cpp`).
-        ServiceAction::HistoryClear => String::new(),
+        ServiceAction::HistoryClear
+        | ServiceAction::ChatMigrateTo { .. }
+        | ServiceAction::ChannelMigrateFrom { .. } => String::new(),
         _ => return None,
     };
     Some(text)
