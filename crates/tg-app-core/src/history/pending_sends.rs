@@ -4,7 +4,7 @@
 use tg_text::TextWithEntities;
 
 use crate::core_types::dto::monoforum::SuggestOptions;
-use crate::history::backend::HistoryMessage;
+use crate::history::backend::{HistoryMessage, SendMessageExtended};
 use crate::history::sections_model::{ForwardOptions, ReplyQuote, ThreadKey};
 use crate::stand_in::types::{MsgId, PeerId};
 
@@ -28,6 +28,37 @@ impl SendPlace {
         }
     }
 
+    /// The topic, comments or person; `None` for the chat itself and all its scheduled messages.
+    #[must_use]
+    pub const fn thread_key(&self) -> Option<ThreadKey> {
+        match self.thread {
+            ThreadKey::Main(_) => None,
+            thread => Some(thread),
+        }
+    }
+
+    /// The field whose text stays on this device, when the server has no draft for this place.
+    #[must_use]
+    pub fn local_field(&self, own_peer: PeerId) -> Option<LocalField> {
+        match self.thread {
+            thread if self.scheduled => Some(LocalField::Scheduled {
+                peer_id: thread.peer_id(),
+                topic_root_id: match thread {
+                    ThreadKey::Topic { topic_root_id, .. } => Some(topic_root_id),
+                    _ => None,
+                },
+            }),
+            ThreadKey::SavedSublist {
+                peer_id,
+                sublist_peer_id,
+            } if peer_id == own_peer => Some(LocalField::SavedNotes {
+                peer_id,
+                sublist_peer_id,
+            }),
+            _ => None,
+        }
+    }
+
     /// The scheduled messages of a chat, or of one of its topics.
     #[must_use]
     pub const fn scheduled(peer_id: PeerId, topic_root_id: Option<MsgId>) -> Self {
@@ -42,6 +73,78 @@ impl SendPlace {
             thread,
             scheduled: true,
         }
+    }
+}
+
+/// Where something goes out from a field, and what goes with it (`Api::SendAction`): a sticker, a
+/// poll, a forward and whatever else is not the typed text itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendAction {
+    /// The place the field belongs to.
+    pub place: SendPlace,
+    /// The message it answers.
+    pub reply_to: Option<MsgId>,
+    /// The quoted part of that message.
+    pub reply_quote: Option<ReplyQuote>,
+    /// Without sound.
+    pub silent: bool,
+    /// When it goes out; always set for the list of scheduled messages.
+    pub schedule_date: Option<i32>,
+    /// Whom it is sent as.
+    pub send_as: Option<PeerId>,
+    /// The offer of a suggested post.
+    pub suggest: Option<SuggestOptions>,
+}
+
+impl SendAction {
+    /// Sends into `place` with nothing else to it.
+    #[must_use]
+    pub const fn to(place: SendPlace) -> Self {
+        Self {
+            place,
+            reply_to: None,
+            reply_quote: None,
+            silent: false,
+            schedule_date: None,
+            send_as: None,
+            suggest: None,
+        }
+    }
+
+    /// The chat of the place.
+    #[must_use]
+    pub const fn peer_id(&self) -> PeerId {
+        self.place.thread.peer_id()
+    }
+
+    /// The topic, comments or person it goes to; `None` for the chat itself.
+    #[must_use]
+    pub const fn thread_key(&self) -> Option<ThreadKey> {
+        self.place.thread_key()
+    }
+
+    /// `request` with everything this says.
+    #[must_use]
+    pub fn fill(&self, request: SendMessageExtended) -> SendMessageExtended {
+        SendMessageExtended {
+            thread_key: self.thread_key(),
+            reply_to: self.reply_to,
+            reply_quote: self.reply_quote.clone(),
+            silent: self.silent,
+            schedule_date: self.schedule_date,
+            send_as: self.send_as,
+            suggest: self.suggest.clone(),
+            ..request
+        }
+    }
+
+    /// A message with `text` that is not the text of the field.
+    #[must_use]
+    pub fn text_request(&self, text: impl Into<String>) -> SendMessageExtended {
+        self.fill(SendMessageExtended {
+            text: TextWithEntities::simple(text.into()),
+            ..SendMessageExtended::default()
+        })
     }
 }
 

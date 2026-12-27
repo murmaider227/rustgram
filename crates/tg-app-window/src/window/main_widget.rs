@@ -10,7 +10,6 @@ use egui::{
 use tg_audio::AudioMsgId;
 use tg_core::settings::{AutoplaySettings, CoreSettings, PowerSavingFlags};
 use tg_emoji::EmojiTextureCache;
-use tg_text::TextWithEntities;
 use tg_theme::{Color as ThemeColor, EmbeddedType};
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::icons::paint_style_icon;
@@ -23,15 +22,16 @@ use crate::window::adaptive::{
 };
 use crate::window::connecting_widget::{ConnectionIndicator, ConnectionWidgetAction};
 use crate::window::section::{SectionMemento, SectionShow, SettingsPage};
-use crate::window::session_controller::SessionController;
+use crate::window::session_controller::{SessionController, ShownState};
 use tg_app_core::session_api::AppSession;
 use tg_app_core::stand_in::backend::Backend;
 use tg_app_core::stand_in::strings::Strings;
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
-use tg_app_history::history::backend::{HistoryBackend, SendMessageRequest};
+use tg_app_history::history::backend::HistoryBackend;
 use tg_app_history::history::compose::ComposeMode;
 use tg_app_history::history::inline_media::default_hardware_audio_enabled;
+use tg_app_history::history::recording::ViewPlace;
 use tg_app_history::history::sections_ui::HistorySectionKind;
 use tg_app_history::history::{HistoryAction, HistoryWidget};
 use tg_app_info::dialogs::{DialogsPanel, DialogsPanelAction, DialogsShortcut};
@@ -40,9 +40,7 @@ use tg_app_info::statistics::{StatisticsScreen, StatisticsScreenHost};
 use tg_app_media::media::style::MEDIA_PLAYER_HEIGHT;
 use tg_app_media::media::{AudioPlayerBar, AudioPlayerBarEvent, MediaBackend};
 use tg_app_media::stories::{AppStoriesHost, StoriesSearchSlot};
-use tg_app_settings::chat_helpers::{
-    AutocompleteAction, ChatHelpersEvent, FieldAutocompleteView, TabbedPanel,
-};
+use tg_app_settings::chat_helpers::{ChatHelpersEvent, FieldAutocompleteView, TabbedPanel};
 use tg_app_settings::settings::advanced::AdvancedSubPanel;
 use tg_app_settings::settings::backend::SettingsBackend;
 use tg_app_settings::settings::main_page::{set_settings_search_open, settings_search_open};
@@ -52,6 +50,10 @@ use tg_app_settings::themes::chat_background::{BackgroundConfig, ChatBackground}
 /// High-level actions forwarded from [`MainWidget`] to [`crate::window::controller::WindowController`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainWidgetAction {
+    /// "Set Wallpaper" of a chat's menu: its theme and wallpaper (`toggleChooseChatTheme`).
+    ChooseChatTheme(PeerId),
+    /// The gear of the emoji and sticker panel: the settings of the sets.
+    OpenStickerSetsSettings,
     /// "Save As..." of the message menu: ask for a place and save the file there.
     SaveFileAs {
         /// Chat of the message.
@@ -312,6 +314,8 @@ pub struct MainWidget {
     empty_background_dark: Option<bool>,
     /// The system dark-mode value the window read this frame, handed to Chat settings.
     pub(super) system_dark_mode: Option<bool>,
+    /// The palette of the window when it is not a built-in theme (the controller sets it).
+    pub(super) custom_palette: Option<Box<tg_theme::Palette>>,
     /// Whether this frame renders Settings as a centered layer instead of a main section.
     settings_as_layer: bool,
     /// Whether the Settings layer's top-bar menu (`Settings::Main::fillTopBarMenu`) is open.
@@ -322,8 +326,18 @@ pub struct MainWidget {
     tabbed_docked: bool,
     /// The emoji panel was opened from the send files box.
     panel_for_files: bool,
+    /// Where something is being recorded: what was on screen then.
+    recorded_at: Option<(ShownState, ViewPlace)>,
+    /// Where the person wants to go once the recording may be thrown away.
+    leaving: Option<(ShownState, ViewPlace)>,
+    /// The person said that a recording stays.
+    kept_recording: bool,
+    /// The place the panel was last open for.
+    panel_place: Option<tg_app_core::history::backend::SendPlace>,
     /// Screen rect of the docked tabbed selector column in the last frame.
     docked_tabbed_rect: Option<Rect>,
+    /// What the lists of separate chat windows asked for since the last frame.
+    window_actions: Vec<HistoryAction>,
     /// Forward requested from the message menu, turned into [`MainWidgetAction::OpenForwardBox`].
     pending_forward: Option<(PeerId, Vec<MsgId>)>,
 }
@@ -376,14 +390,25 @@ impl MainWidget {
             empty_background: ChatBackground::new(),
             empty_background_dark: None,
             system_dark_mode: None,
+            custom_palette: None,
             settings_as_layer: false,
             settings_layer_menu_open: false,
             info_as_layer: false,
             tabbed_docked: false,
             panel_for_files: false,
+            recorded_at: None,
+            leaving: None,
+            kept_recording: false,
+            panel_place: None,
             docked_tabbed_rect: None,
             pending_forward: None,
+            window_actions: Vec::new(),
         }
+    }
+
+    /// Takes over what the list of a separate chat window asked for; the next frame does it.
+    pub fn queue_window_actions(&mut self, asked: Vec<HistoryAction>) {
+        self.window_actions.extend(asked);
     }
 
     /// Requests the "Forward to..." box for `msg_ids` of `from_peer`; the next frame emits
@@ -427,7 +452,7 @@ impl MainWidget {
     /// Returns a reference to the single unified [`AudioPlayerBar`] shared across the history
     /// view and media sections.
     #[must_use]
-    pub const fn audio_player_bar(&self) -> &AudioPlayerBar {
+    pub fn audio_player_bar(&self) -> &AudioPlayerBar {
         self.history.media_runtime().audio_player_bar()
     }
 
@@ -532,6 +557,15 @@ impl MainWidget {
         };
 
         let effective = ctrl.core_settings.clone();
+        let working_dir = &ctrl.global_config.working_dir;
+        if !working_dir.as_os_str().is_empty() {
+            let dictionaries =
+                tg_app_settings::settings::dictionaries::dictionaries_root(working_dir);
+            if self.history.dictionaries_dir != dictionaries {
+                self.history.dictionaries_dir = dictionaries;
+                self.last_applied_core_settings = None;
+            }
+        }
         if self.last_applied_core_settings.as_ref() != Some(&effective) {
             self.history.apply_core_settings(&effective);
             self.autocomplete.apply_core_settings(&effective);
@@ -698,17 +732,18 @@ impl MainWidget {
     /// deep links), preserving the prefill across `HistoryWidget`'s next-frame draft restore
     /// when `HistoryWidget` has not switched to `peer_id` yet.
     pub fn prefill_compose(&mut self, peer_id: PeerId, text: String) {
-        let compose = self.history.compose_mut();
+        let shown = self.history.active_peer();
+        self.pending_compose_prefill = (shown != peer_id).then(|| (peer_id, text.clone()));
+        if shown != peer_id && !shown.is_zero() {
+            // The field on screen is still that of the chat before.
+            return;
+        }
+        let compose = self.history.chat_compose_mut();
         compose.text = text.clone();
         compose
             .rich_edit
-            .set_text_with_entities(tg_text::TextWithEntities::simple(text.clone()));
+            .set_text_with_entities(tg_text::TextWithEntities::simple(text));
         compose.focus_requested = true;
-        if self.history.active_peer() != peer_id {
-            self.pending_compose_prefill = Some((peer_id, text));
-        } else {
-            self.pending_compose_prefill = None;
-        }
     }
 
     /// Starts playing an audio/voice track in the single shared top [`AudioPlayerBar`].
@@ -771,6 +806,8 @@ impl MainWidget {
             self.chat_on_screen = PeerId::ZERO;
         }
         self.history.close_section();
+        // Nothing can be sent there any more.
+        self.history.compose_mut().stop_recording();
         self.last_jumped_msg = None;
         session.show_peer_history(
             self.chat_on_screen,
@@ -809,6 +846,9 @@ impl MainWidget {
             return true;
         }
         if self.history.close_chat_search() {
+            return true;
+        }
+        if self.history.escape_in_place() {
             return true;
         }
         if let Some(sec) = self.history.active_section() {
@@ -923,6 +963,15 @@ impl MainWidget {
     ) -> Vec<MainWidgetAction> {
         let mut actions = Vec::new();
         self.last_theme = (embedded_theme, accent_color);
+        let player = self.audio_player_bar().player();
+        let song = player.current(tg_audio::AudioType::Song).document_id.0 as i64;
+        let plays = player
+            .get_state(tg_audio::AudioType::Song)
+            .state
+            .show_pause_icon();
+        let song = Some(song).filter(|id| *id != 0 && plays);
+        self.main_info.playing_music_doc_id = song;
+        self.third_info.playing_music_doc_id = song;
         let full_rect = ui.max_rect();
         let window_w = full_rect.width().round() as i32;
 
@@ -945,6 +994,7 @@ impl MainWidget {
         }
         self.info_as_layer =
             crate::window::info_layer::info_shown_as_layer(session, full_rect.width());
+        self.guard_recording(session);
 
         let show_vertical_sidebar = layout.filters_width > 0;
         let body_left = full_rect.left() + layout.filters_width as f32;
@@ -1046,6 +1096,7 @@ impl MainWidget {
                     stories,
                     &mut actions,
                 );
+                self.guard_recording(session);
 
                 self.render_main_column(
                     ui,
@@ -1073,11 +1124,9 @@ impl MainWidget {
                     );
                 }
                 if dock_w > 0.0 {
-                    let peer_id = session.active_peer();
                     self.render_docked_tabbed_panel(
                         ui,
                         dock_rect,
-                        peer_id,
                         session_backend,
                         palette,
                         &mut actions,
@@ -1189,6 +1238,10 @@ impl MainWidget {
             );
         }
 
+        let now_secs = ui.ctx().input(|i| i.time);
+        for act in std::mem::take(&mut self.window_actions) {
+            self.apply_history_action(act, session, session_backend, now_secs, &mut actions);
+        }
         if let Some((from_peer, msg_ids)) = self.pending_forward.take() {
             actions.push(MainWidgetAction::OpenForwardBox { from_peer, msg_ids });
         }
@@ -1196,8 +1249,83 @@ impl MainWidget {
         if session.columns_mut().take_dirty() {
             actions.push(MainWidgetAction::PersistSettings);
         }
+        self.guard_recording(session);
 
         actions
+    }
+
+    /// Whether the chat is on screen, also behind a layer.
+    fn is_chat_shown(&self, session: &SessionController) -> bool {
+        !session.active_peer().is_zero()
+            && match session.main_section() {
+                None | Some(SectionMemento::PeerHistory { .. }) => true,
+                Some(SectionMemento::Settings { .. }) => self.settings_as_layer,
+                Some(SectionMemento::PeerInfo { .. }) => self.info_as_layer,
+                Some(_) => false,
+            }
+    }
+
+    /// Asks whether the recording on screen can go; `false` when there is none.
+    pub(crate) fn ask_to_discard(&mut self, session: &SessionController) -> bool {
+        self.is_chat_shown(session) && self.history.ask_to_discard()
+    }
+
+    /// Whatever leads away from a recording, a click, a key or a notification, waits for the answer
+    /// whether the recording can be thrown away (`MainWidget::preventsCloseSection`).
+    fn guard_recording(&mut self, session: &mut SessionController) {
+        if !self.history.has_recording() {
+            self.recorded_at = None;
+            return;
+        }
+        let (shown, view) = (session.shown(), self.history.view_place());
+        let chat_shown = self.is_chat_shown(session);
+        let here = |(there, of): &(ShownState, ViewPlace)| {
+            there.chat().0 == shown.chat().0 && of.has_same_field(&view)
+        };
+        if chat_shown && self.recorded_at.as_ref().is_none_or(here) {
+            self.recorded_at = Some((shown, view));
+            return;
+        }
+        let Some((there, of)) = self.recorded_at.take() else {
+            self.history.pause_recording();
+            return;
+        };
+        self.leaving = Some((shown, self.history.take_view_place()));
+        let (peer_id, msg_id) = there.chat();
+        self.last_jumped_msg = (msg_id.0 > 0).then_some((peer_id, msg_id));
+        session.show_again(there);
+        self.history.go_to_view_place(of);
+        self.history.ask_to_discard();
+        // The next frame knows the place again.
+        self.recorded_at = Some((session.shown(), self.history.view_place()));
+    }
+
+    /// Asks whether a recording can go, and goes where the person was going.
+    fn ask_about_recording(
+        &mut self,
+        ui: &mut Ui,
+        session: &mut SessionController,
+        session_backend: &mut dyn AppSession,
+        palette: &Palette,
+    ) {
+        let Some(gone) = self.history.show_discard_box(ui, palette, session_backend) else {
+            return;
+        };
+        ui.ctx().request_repaint();
+        let leaving = self.leaving.take();
+        if !gone {
+            self.kept_recording = true;
+        } else if let Some((shown, view)) = leaving {
+            self.recorded_at = None;
+            self.last_jumped_msg = None;
+            session.show_again(shown);
+            self.history.go_to_view_place(view);
+        }
+    }
+
+    /// Whether the person said since the last call that a recording stays.
+    pub(crate) fn take_kept_recording(&mut self) -> bool {
+        std::mem::take(&mut self.kept_recording)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1601,7 +1729,8 @@ impl MainWidget {
 
         ctrl.host_top_bar = self.settings_as_layer;
         ctrl.core_settings.chat_filters_horizontal = !session.filters_enabled();
-        ctrl.live_theme.update(embedded_theme, accent_color);
+        ctrl.live_theme
+            .follow(embedded_theme, accent_color, self.custom_palette.as_deref());
         ctrl.chat.system_dark_mode = self.system_dark_mode;
         ctrl.privacy.top_peers_enabled =
             tg_app_info::dialogs::backend::DialogsBackend::top_peers_enabled(session_backend);
@@ -1621,11 +1750,15 @@ impl MainWidget {
 
         let before_kind = ctrl.live_theme.kind;
         let before_accent = ctrl.live_theme.accent;
+        let before_file = ctrl.live_theme.is_file_theme;
         let before_lang = ctrl.language.active_lang_code.clone();
 
         let emitted = ctrl.show(ui, session_backend.connection_status(), session.layout());
 
-        if ctrl.live_theme.kind != before_kind || ctrl.live_theme.accent != before_accent {
+        if ctrl.live_theme.kind != before_kind
+            || ctrl.live_theme.accent != before_accent
+            || ctrl.live_theme.is_file_theme != before_file
+        {
             actions.push(MainWidgetAction::ApplyTheme {
                 kind: ctrl.live_theme.kind,
                 accent: ctrl.live_theme.accent,
@@ -1805,7 +1938,7 @@ impl MainWidget {
                 tg_app_core::chat_helpers::backend::ChatHelpersBackend::is_premium(session_backend),
             );
         }
-        let mode_before = self.history.compose_mut().mode.clone();
+        let mode_before = self.history.chat_compose_mut().mode.clone();
         let emitted = self.history.show_with_backend(
             ui,
             peer_id,
@@ -1825,13 +1958,15 @@ impl MainWidget {
             self.last_jumped_msg = Some((peer_id, target_msg));
         }
 
-        if self
-            .pending_compose_prefill
-            .as_ref()
-            .is_some_and(|(target_peer, _)| *target_peer == peer_id)
+        // A section of the chat can be shown before the chat itself: then the field is not its own yet.
+        if self.history.active_peer() == peer_id
+            && self
+                .pending_compose_prefill
+                .as_ref()
+                .is_some_and(|(target_peer, _)| *target_peer == peer_id)
             && let Some((_, text)) = self.pending_compose_prefill.take()
         {
-            let compose = self.history.compose_mut();
+            let compose = self.history.chat_compose_mut();
             compose.text = text.clone();
             compose
                 .rich_edit
@@ -1841,190 +1976,7 @@ impl MainWidget {
 
         let now_secs = ui.ctx().input(|i| i.time);
         if let Some(act) = emitted {
-            match act {
-                HistoryAction::Back => {
-                    self.tabbed_panel.hide_fast();
-                    session.show_back_from_stack(SectionShow::forward());
-                }
-                HistoryAction::TogglePeerInfo(pid) => {
-                    session.toggle_peer_info(pid);
-                }
-                HistoryAction::ShowPeerInfo(pid) => {
-                    session.show_peer_info_layer(pid);
-                }
-                HistoryAction::SendMessage { peer_id, .. } => {
-                    Backend::mark_read(session_backend, peer_id);
-                }
-                HistoryAction::OpenStickerSet(set) => {
-                    actions.push(MainWidgetAction::OpenStickerSet(set));
-                }
-                HistoryAction::OpenMedia {
-                    peer_id,
-                    msg_id,
-                    album_index,
-                } => {
-                    actions.push(MainWidgetAction::OpenHistoryMedia {
-                        peer_id,
-                        msg_id,
-                        album_index,
-                    });
-                }
-                HistoryAction::OpenLink(url) => {
-                    actions.push(MainWidgetAction::OpenLink(url));
-                }
-                HistoryAction::SaveFileAs {
-                    peer_id,
-                    msg_id,
-                    file_name,
-                } => actions.push(MainWidgetAction::SaveFileAs {
-                    peer_id,
-                    msg_id,
-                    file_name,
-                }),
-                HistoryAction::OpenFile {
-                    peer_id,
-                    msg_id,
-                    file_name,
-                } => actions.push(MainWidgetAction::OpenFile {
-                    peer_id,
-                    msg_id,
-                    file_name,
-                }),
-                HistoryAction::OpenHiddenLink { url, force_confirm } => {
-                    actions.push(MainWidgetAction::OpenHiddenLink { url, force_confirm });
-                }
-                HistoryAction::OpenInvoice { invoice_id, .. } => {
-                    actions.push(MainWidgetAction::OpenPayments {
-                        screen: tg_app_info::payments::PaymentsScreen::Checkout,
-                        slug: Some(invoice_id),
-                    });
-                }
-                HistoryAction::UnlockPaidMedia {
-                    peer_id,
-                    msg_id,
-                    stars_amount,
-                    title,
-                } => {
-                    actions.push(MainWidgetAction::OpenPayments {
-                        screen: tg_app_info::payments::PaymentsScreen::Stars,
-                        slug: Some(format!(
-                            "paid_media:{}:{}:{}:{}",
-                            peer_id.0, msg_id.0, stars_amount, title
-                        )),
-                    });
-                }
-                HistoryAction::OpenMiniApp {
-                    bot_id,
-                    url,
-                    start_param,
-                    confirm_open,
-                } => {
-                    actions.push(MainWidgetAction::OpenMiniApp {
-                        bot_id,
-                        url,
-                        start_param,
-                        confirm_open,
-                    });
-                }
-                HistoryAction::SwitchInlineChooseChat {
-                    bot_id,
-                    bot_username,
-                    query,
-                    peer_types,
-                } => {
-                    actions.push(MainWidgetAction::SwitchInlineChooseChat {
-                        bot_id,
-                        bot_username,
-                        query,
-                        peer_types,
-                    });
-                }
-                HistoryAction::SwitchInlineToPeer {
-                    target_peer,
-                    bot_id,
-                    bot_username,
-                    query,
-                } => {
-                    actions.push(MainWidgetAction::SwitchInlineToPeer {
-                        target_peer,
-                        bot_id,
-                        bot_username,
-                        query,
-                    });
-                }
-                HistoryAction::ToggleEmojiPanel(_) => {
-                    self.tabbed_panel.toggle_animated(now_secs);
-                }
-                HistoryAction::OpenStory { peer_id, story_id } => {
-                    actions.push(MainWidgetAction::OpenStory { peer_id, story_id });
-                }
-                HistoryAction::OpenGiveawayInfo {
-                    peer_id,
-                    msg_id,
-                    channel_id,
-                    launch_msg_id,
-                } => {
-                    actions.push(MainWidgetAction::OpenGiveawayInfo {
-                        peer_id,
-                        msg_id,
-                        channel_id,
-                        launch_msg_id,
-                    });
-                }
-                HistoryAction::OpenVideoStream {
-                    peer_id,
-                    msg_id,
-                    call_id,
-                    access_hash,
-                    rtmp_stream,
-                    title,
-                } => {
-                    actions.push(MainWidgetAction::OpenVideoStream {
-                        peer_id,
-                        msg_id,
-                        call_id,
-                        access_hash,
-                        rtmp_stream,
-                        title,
-                    });
-                }
-                HistoryAction::OpenModerateMessages {
-                    peer_id,
-                    peer_title,
-                    message_ids,
-                    participants,
-                } => {
-                    actions.push(MainWidgetAction::OpenModerateMessages {
-                        peer_id,
-                        peer_title,
-                        message_ids,
-                        participants,
-                    });
-                }
-                HistoryAction::OpenMusicAttach(pid) => {
-                    actions.push(MainWidgetAction::OpenMusicAttach(pid));
-                }
-                HistoryAction::OpenNextUnreadChannel(next_peer_id) => {
-                    session.show_peer_history(
-                        next_peer_id,
-                        SectionShow::clear_stack(),
-                        MsgId::SHOW_AT_UNREAD,
-                    );
-                }
-                HistoryAction::OpenPeerProfile(uid) => {
-                    session.show_peer_info(uid, SectionShow::forward());
-                }
-                HistoryAction::Toast(msg) => actions.push(MainWidgetAction::Toast(msg)),
-                HistoryAction::PeerMenu { peer_id, command } => {
-                    crate::window::peer_menu_actions::run_peer_menu_command(
-                        peer_id,
-                        command,
-                        session,
-                        session_backend,
-                        actions,
-                    );
-                }
-            }
+            self.apply_history_action(act, session, session_backend, now_secs, actions);
         }
         for error in self.history.take_user_errors() {
             actions.push(MainWidgetAction::UserError(error));
@@ -2033,115 +1985,41 @@ impl MainWidget {
         // Wire chat_helpers FieldAutocompleteView & TabbedPanel directly to the compose bar.
         let compose_rect = self.history.last_compose_rect();
         if compose_rect.is_positive() {
-            self.render_chat_helpers(
-                ui.ctx(),
-                compose_rect,
-                peer_id,
-                session_backend,
-                palette,
-                actions,
-            );
+            self.render_chat_helpers(ui.ctx(), compose_rect, session_backend, palette, actions);
         }
+        self.ask_about_recording(ui, session, session_backend, palette);
     }
 
     fn render_chat_helpers(
         &mut self,
         ctx: &egui::Context,
         compose_rect: Rect,
-        peer_id: PeerId,
         session_backend: &mut dyn AppSession,
         palette: &Palette,
         actions: &mut Vec<MainWidgetAction>,
     ) {
         let now_secs = ctx.input(|i| i.time);
-        let now_ms_u64 = (now_secs.max(0.0) * 1000.0) as u64;
+        // A panel that was opened for another place is not for this one.
+        let place = self.history.field_place();
+        if self
+            .panel_place
+            .replace(place)
+            .is_some_and(|of| of != place)
+            && !self.tabbed_docked
+        {
+            self.tabbed_panel.hide_fast();
+        }
 
         // 1. Field autocomplete (`@mention`, `#hashtag`, `/command`, `:emoji`, single-emoji stickers).
-        // When Business `/` quick-reply autocomplete is active in a private chat, defer to it
-        // rather than colliding with bot-command autocomplete.
-        let text_snap = self.history.compose_mut().text.clone();
-        let cursor_byte = text_snap.len();
-        if self.history.compose_mut().is_quick_reply_popup_visible() {
-            self.autocomplete.dismiss();
-        } else {
-            self.autocomplete
-                .update_from_input(&text_snap, cursor_byte, false, session_backend);
-        }
-        let ac_action = if self.history.compose_mut().is_quick_reply_popup_visible() {
-            None
-        } else {
-            self.autocomplete
-                .handle_keyboard(ctx, &text_snap, cursor_byte, session_backend)
-                .or_else(|| {
-                    self.autocomplete.show(
-                        ctx,
-                        compose_rect,
-                        &text_snap,
-                        cursor_byte,
-                        session_backend,
-                        &mut self.emoji_cache,
-                        palette,
-                    )
-                })
-        };
-        if let Some(act) = ac_action {
-            match act {
-                AutocompleteAction::ReplaceText(ins) => {
-                    self.history.compose_mut().text = ins.text;
-                    self.history
-                        .compose_mut()
-                        .draft_scheduler
-                        .mark_edited(now_ms_u64);
-                    self.history.compose_mut().focus_requested = true;
-                }
-                AutocompleteAction::SendBotCommand { command, .. } => {
-                    let req = SendMessageRequest {
-                        text: TextWithEntities::simple(command),
-                        reply_to: None,
-                        silent: false,
-                    };
-                    if HistoryBackend::send_message(session_backend, peer_id, req).is_ok() {
-                        self.history.compose_mut().text.clear();
-                        self.history.reload_active_peer(session_backend);
-                    }
-                }
-                AutocompleteAction::SendSticker(doc_id) => {
-                    let (reply_to, silent) = {
-                        let c = self.history.compose_mut();
-                        let reply = match &c.mode {
-                            tg_app_history::history::compose::ComposeMode::Reply {
-                                msg_id, ..
-                            } => Some(*msg_id),
-                            _ => None,
-                        };
-                        (reply, c.silent_mode)
-                    };
-                    match session_backend.send_sticker(peer_id, doc_id, reply_to, silent) {
-                        Ok(_) => {
-                            self.history.compose_mut().text.clear();
-                            if reply_to.is_some() {
-                                self.history.compose_mut().mode =
-                                    tg_app_history::history::compose::ComposeMode::Normal;
-                            }
-                            self.history.reload_active_peer(session_backend);
-                        }
-                        Err(err) => {
-                            if let Some(text) =
-                                tg_app_core::user_error::send_message(&err, send_target(peer_id))
-                                    .into_text()
-                            {
-                                actions.push(MainWidgetAction::Toast(text));
-                            }
-                        }
-                    }
-                }
-                AutocompleteAction::PremiumRequired(_) => {
-                    actions.push(MainWidgetAction::Toast(
-                        "Telegram Premium is required for this sticker".to_owned(),
-                    ));
-                }
-            }
-        }
+        let note = super::field_helpers::show_autocomplete(
+            ctx,
+            &mut self.history,
+            &mut self.autocomplete,
+            &mut self.emoji_cache,
+            palette,
+            session_backend,
+        );
+        actions.extend(note.map(MainWidgetAction::Toast));
 
         // The emoji button of the send files box (`SendFilesBox::setupEmojiPanel`).
         let files_button = self.history.files_emoji_button();
@@ -2165,10 +2043,7 @@ impl MainWidget {
             .set_emoji_only(self.panel_for_files);
         self.history
             .set_files_emoji_panel_open(self.panel_for_files && self.tabbed_panel.is_open());
-        // `updateEmojiPanelGeometry`: the right end is three buttons from its left one.
-        let anchor = files_button.map_or(compose_rect, |button| {
-            Rect::from_min_size(button.min, Vec2::new(3.0 * button.width(), button.height()))
-        });
+        let anchor = super::field_helpers::panel_anchor(compose_rect, files_button);
 
         // 2. Floating Emoji / Stickers / GIFs tabbed panel anchored above compose bar (the docked
         //    third-column mode renders in `render_docked_tabbed_panel`).
@@ -2191,121 +2066,33 @@ impl MainWidget {
                     Id::unique("tg_tabbed_panel_area"),
                 ));
             }
-            self.handle_tabbed_panel_events(
-                panel_events,
-                peer_id,
-                session_backend,
-                now_secs,
-                actions,
-            );
+            self.handle_tabbed_panel_events(panel_events, session_backend, now_secs, actions);
         }
     }
 
     fn handle_tabbed_panel_events(
         &mut self,
         panel_events: Vec<ChatHelpersEvent>,
-        peer_id: PeerId,
         session_backend: &mut dyn AppSession,
         now_secs: f64,
         actions: &mut Vec<MainWidgetAction>,
     ) {
-        let now_ms_u64 = (now_secs.max(0.0) * 1000.0) as u64;
-        let docked = self.tabbed_docked;
-        {
-            for ev in panel_events {
-                match ev {
-                    ChatHelpersEvent::EmojiChosen { emoji } => {
-                        self.history.insert_emoji_from_panel(&emoji, now_ms_u64);
-                    }
-                    ChatHelpersEvent::StickerChosen { document_id, .. } => {
-                        let (reply_to, silent) = {
-                            let c = self.history.compose_mut();
-                            let reply = match &c.mode {
-                                tg_app_history::history::compose::ComposeMode::Reply {
-                                    msg_id,
-                                    ..
-                                } => Some(*msg_id),
-                                _ => None,
-                            };
-                            (reply, c.silent_mode)
-                        };
-                        match session_backend.send_sticker(peer_id, document_id, reply_to, silent) {
-                            Ok(_) => {
-                                if reply_to.is_some() {
-                                    self.history.compose_mut().mode =
-                                        tg_app_history::history::compose::ComposeMode::Normal;
-                                }
-                                self.history.reload_active_peer(session_backend);
-                                if !docked {
-                                    self.tabbed_panel.hide_animated(now_secs);
-                                }
-                            }
-                            Err(err) => {
-                                if let Some(text) = tg_app_core::user_error::send_message(
-                                    &err,
-                                    send_target(peer_id),
-                                )
-                                .into_text()
-                                {
-                                    actions.push(MainWidgetAction::Toast(text));
-                                }
-                            }
-                        }
-                    }
-                    ChatHelpersEvent::GifChosen { gif_id, title } => {
-                        let (reply_to, silent) = {
-                            let c = self.history.compose_mut();
-                            let reply = match &c.mode {
-                                tg_app_history::history::compose::ComposeMode::Reply {
-                                    msg_id,
-                                    ..
-                                } => Some(*msg_id),
-                                _ => None,
-                            };
-                            (reply, c.silent_mode)
-                        };
-                        match session_backend.send_gif(peer_id, gif_id, &title, reply_to, silent) {
-                            Ok(_) => {
-                                if reply_to.is_some() {
-                                    self.history.compose_mut().mode =
-                                        tg_app_history::history::compose::ComposeMode::Normal;
-                                }
-                                self.history.reload_active_peer(session_backend);
-                                if !docked {
-                                    self.tabbed_panel.hide_animated(now_secs);
-                                }
-                            }
-                            Err(err) => {
-                                if let Some(text) = tg_app_core::user_error::send_message(
-                                    &err,
-                                    send_target(peer_id),
-                                )
-                                .into_text()
-                                {
-                                    actions.push(MainWidgetAction::Toast(text));
-                                }
-                            }
-                        }
-                    }
-                    ChatHelpersEvent::PremiumRequired { reason, .. } => {
-                        actions.push(MainWidgetAction::Toast(reason));
-                    }
-                    ChatHelpersEvent::StickerSetInstalled(_) => {
-                        actions.push(MainWidgetAction::Toast("Sticker pack installed".to_owned()));
-                    }
-                    ChatHelpersEvent::StickerSetRemoved(_) => {
-                        actions.push(MainWidgetAction::Toast("Sticker pack removed".to_owned()));
-                    }
-                    ChatHelpersEvent::RecentStickersCleared => {
-                        actions.push(MainWidgetAction::Toast(
-                            "Recent stickers cleared".to_owned(),
-                        ));
-                    }
-                    ChatHelpersEvent::CloseRequested => {
-                        self.tabbed_panel.hide_animated(now_secs);
-                    }
-                }
+        if self.tabbed_panel.take_sticker_settings_requested() {
+            if !self.tabbed_docked {
+                self.tabbed_panel.hide_animated(now_secs);
             }
+            actions.push(MainWidgetAction::OpenStickerSetsSettings);
+        }
+        for event in panel_events {
+            let note = super::field_helpers::panel_event(
+                event,
+                &mut self.history,
+                &mut self.tabbed_panel,
+                self.tabbed_docked,
+                session_backend,
+                now_secs,
+            );
+            actions.extend(note.map(MainWidgetAction::Toast));
         }
     }
 
@@ -2354,7 +2141,6 @@ impl MainWidget {
         &mut self,
         ui: &mut Ui,
         rect: Rect,
-        peer_id: PeerId,
         session_backend: &mut dyn AppSession,
         palette: &Palette,
         actions: &mut Vec<MainWidgetAction>,
@@ -2373,7 +2159,210 @@ impl MainWidget {
                 |ev| events.push(ev),
             );
         });
-        self.handle_tabbed_panel_events(events, peer_id, session_backend, now_secs, actions);
+        self.handle_tabbed_panel_events(events, session_backend, now_secs, actions);
+    }
+
+    /// Does what a chat view asked for: in the main window or in a separate one.
+    fn apply_history_action(
+        &mut self,
+        act: HistoryAction,
+        session: &mut SessionController,
+        session_backend: &mut dyn AppSession,
+        now_secs: f64,
+        actions: &mut Vec<MainWidgetAction>,
+    ) {
+        match act {
+            HistoryAction::Back => {
+                self.tabbed_panel.hide_fast();
+                session.show_back_from_stack(SectionShow::forward());
+            }
+            HistoryAction::TogglePeerInfo(pid) => {
+                session.toggle_peer_info(pid);
+            }
+            HistoryAction::ShowPeerInfo(pid) => {
+                session.show_peer_info_layer(pid);
+            }
+            HistoryAction::SendMessage { peer_id, .. } => {
+                Backend::mark_read(session_backend, peer_id);
+            }
+            HistoryAction::ForwardMessages { from_peer, msg_ids } => {
+                self.request_forward_box(from_peer, msg_ids);
+            }
+            HistoryAction::OpenSection(section) => {
+                let peer_id = section.peer_id();
+                session.show_peer_history(peer_id, SectionShow::forward(), MsgId::SHOW_AT_END);
+                self.history.open_section(section);
+            }
+            HistoryAction::OpenStickerSet(set) => {
+                actions.push(MainWidgetAction::OpenStickerSet(set));
+            }
+            HistoryAction::OpenMedia {
+                peer_id,
+                msg_id,
+                album_index,
+            } => {
+                actions.push(MainWidgetAction::OpenHistoryMedia {
+                    peer_id,
+                    msg_id,
+                    album_index,
+                });
+            }
+            HistoryAction::OpenLink(url) => {
+                actions.push(MainWidgetAction::OpenLink(url));
+            }
+            HistoryAction::SaveFileAs {
+                peer_id,
+                msg_id,
+                file_name,
+            } => actions.push(MainWidgetAction::SaveFileAs {
+                peer_id,
+                msg_id,
+                file_name,
+            }),
+            HistoryAction::OpenFile {
+                peer_id,
+                msg_id,
+                file_name,
+            } => actions.push(MainWidgetAction::OpenFile {
+                peer_id,
+                msg_id,
+                file_name,
+            }),
+            HistoryAction::OpenHiddenLink { url, force_confirm } => {
+                actions.push(MainWidgetAction::OpenHiddenLink { url, force_confirm });
+            }
+            HistoryAction::OpenInvoice { invoice_id, .. } => {
+                actions.push(MainWidgetAction::OpenPayments {
+                    screen: tg_app_info::payments::PaymentsScreen::Checkout,
+                    slug: Some(invoice_id),
+                });
+            }
+            HistoryAction::UnlockPaidMedia {
+                peer_id,
+                msg_id,
+                stars_amount,
+                title,
+            } => {
+                actions.push(MainWidgetAction::OpenPayments {
+                    screen: tg_app_info::payments::PaymentsScreen::Stars,
+                    slug: Some(format!(
+                        "paid_media:{}:{}:{}:{}",
+                        peer_id.0, msg_id.0, stars_amount, title
+                    )),
+                });
+            }
+            HistoryAction::OpenMiniApp {
+                bot_id,
+                url,
+                start_param,
+                confirm_open,
+            } => {
+                actions.push(MainWidgetAction::OpenMiniApp {
+                    bot_id,
+                    url,
+                    start_param,
+                    confirm_open,
+                });
+            }
+            HistoryAction::SwitchInlineChooseChat {
+                bot_id,
+                bot_username,
+                query,
+                peer_types,
+            } => {
+                actions.push(MainWidgetAction::SwitchInlineChooseChat {
+                    bot_id,
+                    bot_username,
+                    query,
+                    peer_types,
+                });
+            }
+            HistoryAction::SwitchInlineToPeer {
+                target_peer,
+                bot_id,
+                bot_username,
+                query,
+            } => {
+                actions.push(MainWidgetAction::SwitchInlineToPeer {
+                    target_peer,
+                    bot_id,
+                    bot_username,
+                    query,
+                });
+            }
+            HistoryAction::ToggleEmojiPanel(_) => {
+                self.tabbed_panel.toggle_animated(now_secs);
+            }
+            HistoryAction::OpenStory { peer_id, story_id } => {
+                actions.push(MainWidgetAction::OpenStory { peer_id, story_id });
+            }
+            HistoryAction::OpenGiveawayInfo {
+                peer_id,
+                msg_id,
+                channel_id,
+                launch_msg_id,
+            } => {
+                actions.push(MainWidgetAction::OpenGiveawayInfo {
+                    peer_id,
+                    msg_id,
+                    channel_id,
+                    launch_msg_id,
+                });
+            }
+            HistoryAction::OpenVideoStream {
+                peer_id,
+                msg_id,
+                call_id,
+                access_hash,
+                rtmp_stream,
+                title,
+            } => {
+                actions.push(MainWidgetAction::OpenVideoStream {
+                    peer_id,
+                    msg_id,
+                    call_id,
+                    access_hash,
+                    rtmp_stream,
+                    title,
+                });
+            }
+            HistoryAction::OpenModerateMessages {
+                peer_id,
+                peer_title,
+                message_ids,
+                participants,
+            } => {
+                actions.push(MainWidgetAction::OpenModerateMessages {
+                    peer_id,
+                    peer_title,
+                    message_ids,
+                    participants,
+                });
+            }
+            HistoryAction::OpenMusicAttach(pid) => {
+                actions.push(MainWidgetAction::OpenMusicAttach(pid));
+            }
+            HistoryAction::OpenNextUnreadChannel(next_peer_id) => {
+                session.show_peer_history(
+                    next_peer_id,
+                    SectionShow::clear_stack(),
+                    MsgId::SHOW_AT_UNREAD,
+                );
+            }
+            HistoryAction::OpenPeerProfile(uid) => {
+                session.show_peer_info(uid, SectionShow::forward());
+            }
+            HistoryAction::Toast(msg) => actions.push(MainWidgetAction::Toast(msg)),
+            HistoryAction::PeerMenu { peer_id, command } => {
+                crate::window::peer_menu_actions::run_peer_menu_command(
+                    peer_id,
+                    command,
+                    session,
+                    session_backend,
+                    actions,
+                );
+            }
+        }
     }
 
     /// Turns a Forward chosen in the message menu / selection bar this frame (which
@@ -2383,7 +2372,7 @@ impl MainWidget {
         if matches!(mode_before, ComposeMode::Forward { .. }) {
             return;
         }
-        let compose = self.history.compose_mut();
+        let compose = self.history.chat_compose_mut();
         let started = match &compose.mode {
             ComposeMode::Forward {
                 from_peer, msg_ids, ..
@@ -2914,17 +2903,6 @@ pub fn bot_earn_affiliate_action(
     MainWidgetAction::OpenPayments {
         screen: tg_app_info::payments::PaymentsScreen::Affiliate,
         slug,
-    }
-}
-
-/// The chat kind for the send-failure texts (`ApiWrap::sendMessageFail`).
-fn send_target(peer_id: PeerId) -> tg_app_core::user_error::SendTarget {
-    use tg_app_core::stand_in::types::PeerKind;
-    use tg_app_core::user_error::SendTarget;
-    match peer_id.kind() {
-        PeerKind::User => SendTarget::User,
-        PeerKind::Group => SendTarget::Group,
-        PeerKind::Channel => SendTarget::Channel,
     }
 }
 

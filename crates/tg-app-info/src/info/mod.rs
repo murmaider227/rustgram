@@ -585,6 +585,12 @@ impl InfoBackend for SinglePeerFallback {
     ) -> Result<Vec<SavedMusicTrack>, String> {
         self.inner.peer_saved_music(peer_id, offset, limit)
     }
+    fn saved_music_tracks(&self, peer_id: PeerId) -> Vec<SavedMusicTrack> {
+        self.inner.saved_music_tracks(peer_id)
+    }
+    fn want_media_counts(&self, peer_id: PeerId) {
+        self.inner.want_media_counts(peer_id);
+    }
     fn save_profile_music(&mut self, track: &SavedMusicTrack, unsave: bool) -> Result<(), String> {
         self.inner.save_profile_music(track, unsave)
     }

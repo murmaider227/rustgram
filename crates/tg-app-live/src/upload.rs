@@ -51,7 +51,7 @@ use tg_app_core::history::backend::{
     OutgoingVideo, PhotoAttachment, SendMessageExtended, VideoAttachment,
 };
 use tg_app_core::history::file_sending::OutgoingContent;
-use tg_app_core::history::pending_sends::SubmitKind;
+use tg_app_core::history::pending_sends::{SendAction, SubmitKind};
 use tg_app_core::history::sections_model::{
     ContactAttachment, ForwardOptions, LocationAttachment, ReplyQuote, ThreadKey,
 };
@@ -367,6 +367,24 @@ pub struct SendMediaOptions {
     pub clear_draft: bool,
     /// Topic, comments or direct messages it goes to; `None` for the chat itself.
     pub thread: Option<ThreadKey>,
+    /// Offer of a suggested post.
+    pub suggest: Option<tg_app_core::core_types::dto::monoforum::SuggestOptions>,
+}
+
+impl SendMediaOptions {
+    /// What `action` says about a message that is not typed text.
+    pub(crate) fn of(action: &SendAction) -> Self {
+        Self {
+            reply_to: action.reply_to,
+            reply_quote: action.reply_quote.as_ref().map(|q| q.text.clone()),
+            silent: action.silent,
+            schedule_date: action.schedule_date,
+            send_as: action.send_as,
+            thread: action.thread_key(),
+            suggest: action.suggest.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 /// One element of a multi-media album sent via `messages.uploadMedia` + `messages.sendMultiMedia`.
@@ -2220,23 +2238,13 @@ impl LiveSession {
         &self,
         peer_id: PeerId,
         options: &SendMediaOptions,
-    ) -> (PeerId, Option<tl_enums::InputReplyTo>) {
+    ) -> Result<(PeerId, Option<tl_enums::InputReplyTo>), String> {
+        self.check_place(options.thread)?;
         let quote = options.reply_quote.clone();
-        match options.thread {
+        Ok(match options.thread {
             None | Some(ThreadKey::Main(_)) => {
                 let reply = options.reply_to.map(|id| make_input_reply_to(id, quote));
                 (peer_id, reply)
-            }
-            Some(ThreadKey::SavedSublist {
-                peer_id: chat,
-                sublist_peer_id,
-            }) if to_data_peer(chat) != read_session_sync(self, Session::self_peer_id) => {
-                let reply = resolve_input_peer_sync(self, sublist_peer_id).map(|person| {
-                    tl_enums::InputReplyTo::MonoForum(tl_types::InputReplyToMonoForum {
-                        monoforum_peer_id: person,
-                    })
-                });
-                (chat, reply)
             }
             thread => {
                 let quote = quote.map(|text| ReplyQuote {
@@ -2246,7 +2254,7 @@ impl LiveSession {
                 });
                 self.resolve_thread_send_target(peer_id, thread, options.reply_to, quote.as_ref())
             }
-        }
+        })
     }
 
     /// Sends media the server needs no upload for.
@@ -2258,7 +2266,7 @@ impl LiveSession {
         update_stickersets_order: bool,
         options: SendMediaOptions,
     ) -> Result<HistoryMessage, String> {
-        let (target, reply) = self.media_destination(peer_id, &options);
+        let (target, reply) = self.media_destination(peer_id, &options)?;
         self.queue_media(MediaSend {
             kind: SubmitKind::Media,
             target,
@@ -2489,7 +2497,7 @@ impl LiveSession {
         options: &SendMediaOptions,
         cancel: CancelToken,
     ) -> Result<PreparedMediaSend, String> {
-        let (target, reply_to) = self.media_destination(peer_id, options);
+        let (target, reply_to) = self.media_destination(peer_id, options)?;
         let input_peer = resolve_input_peer_sync(self, target)
             .ok_or_else(|| "Peer not found in session.".to_owned())?;
         let send_as = options
@@ -2542,6 +2550,10 @@ impl LiveSession {
         let effect = options.effect_id.map(|id| id as i64);
         let invert_media = options.invert_media;
         let clear_draft = options.clear_draft;
+        let suggested_post = options
+            .suggest
+            .as_ref()
+            .map(crate::layer233_extras::suggest_options_to_tl);
         let request_cancel = cancel.clone();
 
         let request = Box::pin(async move {
@@ -2574,7 +2586,7 @@ impl LiveSession {
                 quick_reply_shortcut: None,
                 effect,
                 allow_paid_stars: None,
-                suggested_post: None,
+                suggested_post,
             };
             let refs: Vec<&UploadedFileResult> = prepared.uploaded_files.iter().collect();
             let updates = invoke_with_upload_retry(&rpc, &req, &refs, cfg, &cancel).await?;
@@ -2955,6 +2967,7 @@ pub(super) fn send_history_media_extended(
         invert_media: request.caption_above,
         clear_draft: request.clear_draft,
         thread: request.thread_key,
+        suggest: request.suggest,
     };
     let files = FilesOnDisk {
         contents: &request.contents,
@@ -3458,15 +3471,38 @@ pub(super) fn copy_media_item_to_clipboard(
     let bytes = live.load_bytes(item_ref.id)?;
     let rotation = item.map_or(0, |m| m.rotation_degrees);
     let (width, height, rgba) = decode_image_for_clipboard(&bytes, rotation)?;
+    put_on_clipboard(live, width, height, &rgba)
+}
 
+/// Copies the picture the media viewer shows, if the message lets its media out.
+pub(super) fn copy_picture_to_clipboard(
+    live: &LiveSession,
+    item_ref: MediaRef,
+    picture: &image::RgbaImage,
+) -> anyhow::Result<()> {
+    if live
+        .get_item(item_ref)
+        .is_some_and(|item| !item.allows_save)
+    {
+        return Err(anyhow!("Saving or copying this media is restricted."));
+    }
+    put_on_clipboard(live, picture.width(), picture.height(), picture.as_raw())
+}
+
+fn put_on_clipboard(
+    live: &LiveSession,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> anyhow::Result<()> {
     let override_sink = upload_state_for(live)
         .lock()
         .ok()
         .and_then(|g| g.clipboard_sink_override.clone());
     if let Some(sink) = override_sink {
-        return sink(width, height, &rgba);
+        return sink(width, height, rgba);
     }
-    copy_rgba_to_clipboard(width, height, &rgba)
+    copy_rgba_to_clipboard(width, height, rgba)
 }
 
 /// Forwards the message of `item_ref` from the media overlay via `messages.forwardMessages`, in the

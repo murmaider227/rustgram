@@ -1316,9 +1316,16 @@ fn live_cloud_themes_and_chat_themes_rpcs_work_through_themes_studio() {
     studio
         .apply_chat_theme_live(h.bob_peer.0, Some("🌊"))
         .expect("set chat theme");
+    let look = h.live.themes_backend().chat_look(h.bob_peer.0);
+    assert_eq!(
+        look.theme_token, "🌊",
+        "shown without waiting for the update"
+    );
     studio
         .apply_chat_theme_live(h.bob_peer.0, None)
         .expect("clear chat theme");
+    let look = h.live.themes_backend().chat_look(h.bob_peer.0);
+    assert_eq!(look.theme_token, "");
 
     let ctors = h.fake.recorded_ctors();
     for expected in [

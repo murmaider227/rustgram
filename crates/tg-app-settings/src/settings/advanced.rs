@@ -1295,27 +1295,35 @@ pub fn render_advanced_section(
             )
         }
     } else {
-        strings::SPELLCHECKER_UNAVAILABLE.to_owned()
+        String::new()
+    };
+    let title = if spell_supported {
+        tr::lng_settings_system_spellchecker()
+    } else {
+        tr::lng_settings_custom_spellchecker()
     };
     settings_toggle_row(
         ui,
-        strings::USE_SYSTEM_SPELLCHECKER,
-        Some(&spell_sub),
+        &title,
+        Some(spell_sub.as_str()).filter(|text| !text.is_empty()),
         None,
         &mut core.spellchecker_enabled,
-        spell_supported,
+        true,
         colors,
     );
-    let auto_dict_lbl = tr::lng_settings_auto_download_dictionaries();
-    settings_toggle_row(
-        ui,
-        &auto_dict_lbl,
-        None,
-        None,
-        &mut core.auto_download_dictionaries,
-        core.spellchecker_enabled,
-        colors,
-    );
+    // Nothing downloads dictionaries by itself yet: a signed-in account does not see the switch.
+    if !backend.is_signed_in_account() {
+        let auto_dict_lbl = tr::lng_settings_auto_download_dictionaries();
+        settings_toggle_row(
+            ui,
+            &auto_dict_lbl,
+            None,
+            None,
+            &mut core.auto_download_dictionaries,
+            core.spellchecker_enabled,
+            colors,
+        );
+    }
 
     let manage_dicts_lbl = tr::lng_settings_manage_dictionaries();
     let dicts_badge = if core.dictionaries_enabled.is_empty() {
@@ -1323,17 +1331,20 @@ pub fn render_advanced_section(
     } else {
         Some(core.dictionaries_enabled.len().to_string())
     };
-    if settings_row(
-        ui,
-        &manage_dicts_lbl,
-        Some("Hunspell & system spellcheck dictionaries"),
-        dicts_badge.as_deref(),
-        None,
-        false,
-        true,
-        colors,
-    )
-    .clicked()
+    // `BuildSpellcheckerSection`: the system's checker has dictionaries of its own.
+    if !spell_supported
+        && core.spellchecker_enabled
+        && settings_row(
+            ui,
+            &manage_dicts_lbl,
+            None,
+            dicts_badge.as_deref(),
+            None,
+            false,
+            true,
+            colors,
+        )
+        .clicked()
     {
         if !global.working_dir.as_os_str().is_empty() {
             state.dictionaries.dictionaries_dir = dictionaries_root(&global.working_dir);

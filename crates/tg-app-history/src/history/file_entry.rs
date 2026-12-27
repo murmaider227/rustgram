@@ -141,6 +141,42 @@ pub struct FilePlace {
 }
 
 impl FilePlace {
+    /// The place a field belongs to.
+    #[must_use]
+    pub const fn of(place: tg_app_core::history::backend::SendPlace) -> Self {
+        Self {
+            peer_id: place.thread.peer_id(),
+            thread: place.thread_key(),
+            scheduled: place.scheduled,
+        }
+    }
+
+    /// The place as a field has it.
+    #[must_use]
+    pub fn send_place(self) -> tg_app_core::history::backend::SendPlace {
+        tg_app_core::history::backend::SendPlace {
+            thread: self.thread.unwrap_or(ThreadKey::Main(self.peer_id)),
+            scheduled: self.scheduled,
+        }
+    }
+
+    /// The chat the messages of this place are in: the discussion group for comments.
+    #[must_use]
+    pub fn messages_in(self, backend: &dyn super::backend::HistoryBackend) -> PeerId {
+        backend
+            .place_peer(self.send_place())
+            .unwrap_or(self.peer_id)
+    }
+
+    /// Comments, notes and direct messages go out at once (`ChatWidget::sendMenuDetails`).
+    #[must_use]
+    pub const fn never_later(self) -> bool {
+        matches!(
+            self.thread,
+            Some(ThreadKey::Replies { .. } | ThreadKey::SavedSublist { .. })
+        )
+    }
+
     /// The chat itself.
     #[must_use]
     pub const fn chat(peer_id: PeerId) -> Self {
@@ -311,6 +347,15 @@ impl FileEntry {
         self.track_drag(ctx, frame);
         self.track_paste(ctx, frame);
         self.go_on(ctx, frame.is_premium);
+    }
+
+    /// A picture that was drawn here, as PNG, comes in like one from the clipboard.
+    pub fn add_picture(&mut self, place: FilePlace, png: Arc<Vec<u8>>) {
+        let arrived = Arrived {
+            picture: Some(png),
+            ..Arrived::default()
+        };
+        self.coming.push((place, Coming::Ready(Box::new(arrived))));
     }
 
     /// What came in for `place`.

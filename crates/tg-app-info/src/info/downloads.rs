@@ -29,6 +29,10 @@ pub enum DownloadsAction {
         /// Whether to delete the local file if completed.
         delete_file: bool,
     },
+    /// Open a finished file (`DocumentOpenClickHandler`).
+    Open(u64),
+    /// Show a finished file in the file manager.
+    ShowInFolder(u64),
     /// Jump to the source chat message for a downloaded file.
     OpenSourceChat(PeerId),
     /// Clear all completed downloads from the list.
@@ -287,6 +291,7 @@ fn download_row(
         Pos2::new(text_x, rect.min.y + 4.0),
         Pos2::new(content_right.max(text_x + 40.0), rect.max.y - 4.0),
     );
+    let finished = matches!(entry.status, DownloadStatus::Completed);
     let open_resp = ui.interact(
         info_rect,
         ui.make_persistent_id(("dl_row_open", entry.id)),
@@ -297,8 +302,27 @@ fn download_row(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if open_resp.clicked() && action.is_none() {
-        action = Some(DownloadsAction::OpenSourceChat(entry.peer_id));
+        action = Some(if finished {
+            DownloadsAction::Open(entry.id)
+        } else {
+            DownloadsAction::OpenSourceChat(entry.peer_id)
+        });
     }
+    // `ListController::showContextMenu` of the downloads.
+    open_resp.context_menu(|ui| {
+        if finished
+            && ui
+                .button(tg_lang::tr::lng_context_show_in_folder())
+                .clicked()
+        {
+            action = Some(DownloadsAction::ShowInFolder(entry.id));
+            ui.close();
+        }
+        if ui.button(tg_lang::tr::lng_context_to_msg()).clicked() {
+            action = Some(DownloadsAction::OpenSourceChat(entry.peer_id));
+            ui.close();
+        }
+    });
 
     let clip = ui.painter().with_clip_rect(info_rect);
     clip.text(

@@ -181,6 +181,7 @@ fn hidden_phone_backend() -> crate::info::SinglePeerFallback {
     profile.muted = false;
     profile.media_counts = crate::info::SharedMediaCounts {
         photos_videos: 1,
+        videos: 0,
         files: 1,
         ..crate::info::SharedMediaCounts::default()
     };

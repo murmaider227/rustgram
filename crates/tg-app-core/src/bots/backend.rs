@@ -271,6 +271,23 @@ pub trait BotsBackend: Send {
         result: &InlineResult,
     ) -> Result<BotChatMessage, String>;
 
+    /// [`Self::send_inline_result`] into a place (`ApiWrap::sendInlineResult` with an action).
+    ///
+    /// # Errors
+    /// Returns a human-readable error string on failure.
+    fn send_inline_result_to(
+        &mut self,
+        bot_id: UserId,
+        result: &InlineResult,
+        action: &crate::history::backend::SendAction,
+    ) -> Result<(), String> {
+        if !action.place.is_chat() || action.schedule_date.is_some() {
+            return Err("Inline results can't be sent there.".to_owned());
+        }
+        let peer_id = PeerId(action.peer_id().0);
+        self.send_inline_result(bot_id, peer_id, result).map(|_| ())
+    }
+
     /// Sends a slash command or reply keyboard button message.
     ///
     /// # Errors

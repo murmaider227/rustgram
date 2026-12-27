@@ -34,11 +34,13 @@ use tg_webview::{
 };
 
 use crate::webview::backend::{
-    AppWebViewEvent, BotInfo, ClipboardAccess, ExternalOpener, WebViewBackend, WebViewLaunchInfo,
+    AppWebViewEvent, BotInfo, ClipboardAccess, ExternalOpener, WebDownloadStep, WebViewBackend,
+    WebViewLaunchInfo,
 };
 use crate::webview::bot_dialogs::{
     BotDownloadsManager, BotLocalStorage, DownloadFilePrompt, PreparedMessagePrompt,
-    render_download_file_confirm_body, render_prepared_message_confirm_body,
+    RequestChatPrompt, render_chat_choice, render_download_file_confirm_body,
+    render_prepared_message_confirm_body,
 };
 use crate::webview::platform_win::{
     client_size_for_hwnd, find_thread_window_by_title, win32_raw_handle,
@@ -95,7 +97,12 @@ const BOX_CONFIRM_PHONE: &str = "mini_app_confirm_phone";
 const BOX_CONFIRM_LOCATION: &str = "mini_app_confirm_location";
 const BOX_SCAN_QR_UNSUPPORTED: &str = "mini_app_scan_qr_unsupported";
 const BOX_CONFIRM_DOWNLOAD_FILE: &str = "mini_app_confirm_download_file";
+const BOX_CHOOSE_CHAT: &str = "mini_app_choose_chat";
+const BOX_EMOJI_STATUS: &str = "mini_app_emoji_status";
 const BOX_CONFIRM_PREPARED_MESSAGE: &str = "mini_app_confirm_prepared_message";
+
+/// A download whose window is closed: the name of its file and its steps.
+pub(super) type LeftDownload = (String, mpsc::Receiver<WebDownloadStep>);
 
 /// Events delivered asynchronously from WebView2 COM callbacks to [`MiniAppWindow`].
 #[derive(Debug, Clone)]
@@ -138,6 +145,12 @@ pub enum ActiveMiniAppModal {
     ConfirmDownloadFile(DownloadFilePrompt),
     /// Confirmation for `web_app_send_prepared_message` (`inline_bot_confirm_prepared.cpp`).
     ConfirmPreparedMessage(PreparedMessagePrompt),
+    /// The choice of a chat for `web_app_request_chat` (`ShowChoosePeerBox`).
+    ChooseChat(RequestChatPrompt),
+    /// `web_app_set_emoji_status` (`ConfirmEmojiStatusBox`): the status and its seconds.
+    ConfirmEmojiStatus(u64, i32),
+    /// `web_app_request_emoji_status_access` (`ConfirmEmojiStatusAccessBox`).
+    ConfirmEmojiStatusAccess,
     /// Informational notice for `web_app_open_scan_qr_popup`.
     ScanQrUnsupported(PopupArgs),
     /// Missing WebView2 runtime or crash error box.
@@ -153,7 +166,11 @@ pub struct MiniAppWindow {
     device_storage: HashMap<String, String>,
     bot_storage: BotLocalStorage,
     bot_storage_dir: Option<PathBuf>,
+    /// The folder of Settings for downloaded files.
+    save_dir: Option<PathBuf>,
     bot_downloads: BotDownloadsManager,
+    /// Downloads that run, by their number in `bot_downloads`.
+    running_downloads: Vec<(u32, mpsc::Receiver<WebDownloadStep>)>,
     emitted_host_events: Vec<HostEvent>,
     webview: Option<WebView>,
     attached_hwnd: Option<isize>,
@@ -240,7 +257,9 @@ impl MiniAppWindow {
             device_storage: HashMap::new(),
             bot_storage: BotLocalStorage::new(),
             bot_storage_dir: None,
+            save_dir: None,
             bot_downloads: BotDownloadsManager::new(),
+            running_downloads: Vec::new(),
             emitted_host_events: Vec::new(),
             webview: None,
             attached_hwnd: None,
@@ -358,9 +377,19 @@ impl MiniAppWindow {
         self.bot_storage_dir.is_none()
     }
 
-    /// Returns the per-account downloads directory for Mini App `web_app_request_file_download`.
+    /// Files of the page are saved where all downloads are: the folder of the account is hidden and
+    /// goes with a log out.
+    pub fn set_save_dir(&mut self, dir: Option<PathBuf>) {
+        self.save_dir = dir;
+    }
+
+    /// The folder for the files of `web_app_request_file_download`: the one of Settings, or one of
+    /// the account while there is none.
     #[must_use]
     pub fn downloads_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.save_dir {
+            return dir.clone();
+        }
         self.bot_storage_dir
             .as_deref()
             .unwrap_or(&self.user_data_root)
@@ -745,11 +774,30 @@ impl MiniAppWindow {
                     }
                     self.post_host_event(&HostEvent::DeviceStorageCleared { req_id });
                 }
+                // `botDownloadFile`: one question at a time, and the server says whether the
+                // address belongs to the bot.
+                MiniAppAction::DownloadFile(params)
+                    if self.asks_for_download()
+                        || !matches!(
+                            backend.check_download_file_params(
+                                self.bot.id,
+                                &params.file_name,
+                                &params.url,
+                            ),
+                            Ok(true)
+                        ) =>
+                {
+                    self.post_host_event(&HostEvent::FileDownloadRequested {
+                        status: FileDownloadStatus::Cancelled,
+                    });
+                }
                 MiniAppAction::DownloadFile(params) => {
                     self.enqueue_modal(ActiveMiniAppModal::ConfirmDownloadFile(
                         DownloadFilePrompt {
                             bot_name: self.bot.title.clone(),
-                            file_name: params.file_name,
+                            // What is asked about is what is saved: a name can hide its ending
+                            // behind marks of the writing direction (`FileNameFromUserString`).
+                            file_name: sanitize_bot_download_filename(&params.file_name),
                             url: params.url,
                         },
                     ));
@@ -826,11 +874,33 @@ impl MiniAppWindow {
                         url: uri.to_owned(),
                     });
                 }
-                MiniAppAction::ShareToStory(_)
-                | MiniAppAction::RequestChat(_)
-                | MiniAppAction::SetEmojiStatus { .. }
-                | MiniAppAction::RequestEmojiStatusAccess
-                | MiniAppAction::VerifyAge(_) => {}
+                MiniAppAction::RequestChat(params) => {
+                    self.ask_for_chat(params.req_id, backend);
+                }
+                MiniAppAction::SetEmojiStatus {
+                    custom_emoji_id,
+                    duration_secs,
+                } => {
+                    self.enqueue_modal(ActiveMiniAppModal::ConfirmEmojiStatus(
+                        custom_emoji_id,
+                        duration_secs,
+                    ));
+                }
+                MiniAppAction::RequestEmojiStatusAccess
+                    if backend.may_set_emoji_status(self.bot.id) =>
+                {
+                    self.answer_emoji_status_access(true);
+                }
+                MiniAppAction::RequestEmojiStatusAccess => {
+                    self.enqueue_modal(ActiveMiniAppModal::ConfirmEmojiStatusAccess);
+                }
+                // The page gets no answer in Telegram Desktop either; the person does.
+                MiniAppAction::ShareToStory(_) => {
+                    self.show_toast(tr::lng_bot_share_story_failed());
+                }
+                // Only a page that was opened to check the age is listened to
+                // (`WebViewSourceAgeVerification`), and none is opened for that here.
+                MiniAppAction::VerifyAge(_) => {}
             }
         }
         events
@@ -1003,18 +1073,26 @@ impl MiniAppWindow {
             ActiveMiniAppModal::ConfirmDownloadFile(prompt) => {
                 if action_id == "download" {
                     let downloads_dir = self.downloads_dir();
-                    match resolve_safe_bot_download_path(&downloads_dir, &prompt.file_name) {
+                    // A download that has not begun to write has no file yet.
+                    let running = self.bot_downloads.list(self.bot.id).iter();
+                    let running = running.filter(|entry| entry.loading);
+                    let taken: Vec<_> = running.map(|entry| PathBuf::from(&entry.path)).collect();
+                    match free_bot_download_path(&downloads_dir, &prompt.file_name, &taken) {
                         Ok(dest) => {
                             let safe_display = dest
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("download")
                                 .to_owned();
-                            let _ = self.bot_downloads.start(
+                            let id = self.bot_downloads.start(
                                 self.bot.id,
                                 prompt.url.clone(),
                                 dest.display().to_string(),
                             );
+                            match backend.start_web_download(&prompt.url, &dest) {
+                                Some(steps) => self.running_downloads.push((id, steps)),
+                                None => self.bot_downloads.fail(self.bot.id, id, false),
+                            }
                             self.post_host_event(&HostEvent::FileDownloadRequested {
                                 status: FileDownloadStatus::Downloading,
                             });
@@ -1084,6 +1162,49 @@ impl MiniAppWindow {
                 }
                 Vec::new()
             }
+            ActiveMiniAppModal::ChooseChat(prompt) => {
+                let Some(peer) = prompt.chosen.filter(|_| action_id == "choose") else {
+                    if action_id == "choose" {
+                        // The box waits for a choice.
+                        self.pending_modals
+                            .insert(0, ActiveMiniAppModal::ChooseChat(prompt));
+                    } else {
+                        self.answer_chat_request(prompt.req_id, Err("USER_DECLINED".to_owned()));
+                    }
+                    return Vec::new();
+                };
+                let sent = backend.send_requested_chat(
+                    self.bot.id,
+                    &prompt.req_id,
+                    prompt.button_id,
+                    peer,
+                );
+                self.answer_chat_request(prompt.req_id, sent.map_err(|err| error_code(&err)));
+                Vec::new()
+            }
+            ActiveMiniAppModal::ConfirmEmojiStatus(document_id, duration_secs) => {
+                let set = if action_id == "set" {
+                    backend
+                        .set_suggested_emoji_status(document_id, duration_secs)
+                        .map_err(|err| error_code(&err))
+                } else {
+                    Err("USER_DECLINED".to_owned())
+                };
+                self.post_host_event(&match set {
+                    Ok(()) => HostEvent::EmojiStatusSet,
+                    Err(error) => HostEvent::EmojiStatusFailed { error },
+                });
+                Vec::new()
+            }
+            ActiveMiniAppModal::ConfirmEmojiStatusAccess => {
+                let allowed = action_id == "allow"
+                    && matches!(
+                        backend.toggle_user_emoji_status_permission(self.bot.id, true),
+                        Ok(true)
+                    );
+                self.answer_emoji_status_access(allowed);
+                Vec::new()
+            }
             ActiveMiniAppModal::ScanQrUnsupported(_) => Vec::new(),
             ActiveMiniAppModal::RuntimeError(err) => {
                 if action_id == ACTION_DOWNLOAD_WEBVIEW2
@@ -1118,6 +1239,118 @@ impl MiniAppWindow {
             vec![AppWebViewEvent::OpenExternalUrl {
                 url: params.url.clone(),
             }]
+        }
+    }
+
+    /// `botRequestChat`: the server says what kind of chat the bot asks for.
+    fn ask_for_chat(&mut self, req_id: String, backend: &mut dyn WebViewBackend) {
+        use tg_bots::protocol::RequestedWebViewButton as Button;
+        match backend.get_requested_web_view_button(self.bot.id, &req_id) {
+            Ok(Button::RequestPeer { button_id, query }) => {
+                let candidates = backend.requested_chats(&query);
+                self.enqueue_modal(ActiveMiniAppModal::ChooseChat(RequestChatPrompt {
+                    req_id,
+                    button_id,
+                    candidates,
+                    chosen: None,
+                    adds_bot: query.is_bot_participant,
+                }));
+            }
+            // A bot of a bot cannot be made here yet.
+            Ok(_) => self.answer_chat_request(req_id, Err("UNSUPPORTED_BUTTON_TYPE".to_owned())),
+            Err(err) => self.answer_chat_request(req_id, Err(error_code(&err))),
+        }
+    }
+
+    fn answer_chat_request(&mut self, req_id: String, sent: Result<(), String>) {
+        self.post_host_event(&match sent {
+            Ok(()) => HostEvent::RequestedChatSent { req_id },
+            Err(error) => HostEvent::RequestedChatFailed { req_id, error },
+        });
+    }
+
+    fn answer_emoji_status_access(&mut self, allowed: bool) {
+        self.post_host_event(&HostEvent::EmojiStatusAccessRequested {
+            status: if allowed {
+                AccessRequestStatus::Allowed
+            } else {
+                AccessRequestStatus::Cancelled
+            },
+        });
+    }
+
+    fn asks_for_download(&self) -> bool {
+        let asked = self.pending_modals.iter().chain(&self.active_modal);
+        asked
+            .into_iter()
+            .any(|modal| matches!(modal, ActiveMiniAppModal::ConfirmDownloadFile(_)))
+    }
+
+    /// The downloads that still run, each with the name of its file: they go on without the window
+    /// (`InlineBots::Downloads` belongs to the session).
+    pub(super) fn take_running_downloads(&mut self) -> Vec<LeftDownload> {
+        let list = self.bot_downloads.list(self.bot.id);
+        let name = |id: u32| {
+            let entry = list.iter().find(|entry| entry.id == id)?;
+            let name = Path::new(&entry.path).file_name()?;
+            Some(name.to_string_lossy().into_owned())
+        };
+        let running = std::mem::take(&mut self.running_downloads).into_iter();
+        running
+            .map(|(id, steps)| (name(id).unwrap_or_default(), steps))
+            .collect()
+    }
+
+    /// Takes the downloads further. Returns whether some still run.
+    pub fn poll_downloads(&mut self) -> bool {
+        let bot = self.bot.id;
+        let mut notes = Vec::new();
+        let list = &mut self.bot_downloads;
+        self.running_downloads.retain(|(id, steps)| {
+            loop {
+                let step = match steps.try_recv() {
+                    Ok(step) => step,
+                    Err(mpsc::TryRecvError::Empty) => return true,
+                    Err(mpsc::TryRecvError::Disconnected) => WebDownloadStep::Failed,
+                };
+                let size = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+                match step {
+                    WebDownloadStep::Progress { ready, total } if total > ready => {
+                        list.update_progress(bot, *id, size(total), size(ready));
+                    }
+                    WebDownloadStep::Progress { .. } => {}
+                    WebDownloadStep::Done { total } => {
+                        list.complete(bot, *id, size(total));
+                        let path = list.list(bot).iter().find(|entry| entry.id == *id);
+                        let name = path.and_then(|entry| {
+                            let name = std::path::Path::new(&entry.path).file_name()?;
+                            Some(name.to_string_lossy().into_owned())
+                        });
+                        notes.push(format!("{} is downloaded.", name.unwrap_or_default()));
+                        return false;
+                    }
+                    WebDownloadStep::Failed => {
+                        list.fail(bot, *id, false);
+                        notes.push(tr::lng_bot_download_failed("").trim().to_owned());
+                        return false;
+                    }
+                }
+            }
+        });
+        for note in notes {
+            self.show_toast(note);
+        }
+        !self.running_downloads.is_empty()
+    }
+
+    /// Chooses a chat in an open or waiting box of `web_app_request_chat`.
+    pub fn set_requested_chat(&mut self, peer: tg_app_core::stand_in::types::PeerId) {
+        let boxes = self.active_modal.iter_mut().chain(&mut self.pending_modals);
+        for modal in boxes {
+            if let ActiveMiniAppModal::ChooseChat(prompt) = modal {
+                prompt.chosen = Some(peer);
+                return;
+            }
         }
     }
 
@@ -1284,6 +1517,9 @@ impl MiniAppWindow {
         if !self.poll_pending_location() && self.location_pending.is_some() {
             ctx.request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL);
         }
+        if self.poll_downloads() {
+            ctx.request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL);
+        }
         let title = self.window_title();
         let viewport_id = ViewportId::from_hash_of(MINI_APP_VIEWPORT_ID_STR);
         let builder = ViewportBuilder::default()
@@ -1426,6 +1662,7 @@ impl MiniAppWindow {
         let bot_in_main_menu = self.bot.in_main_menu;
         let mut inline_download_clicked = false;
         let mut chosen_recipient = None;
+        let mut chosen_chat = None;
         let layer_event = self.layer_stack.show(
             &ctx,
             ctx.viewport_rect(),
@@ -1434,6 +1671,22 @@ impl MiniAppWindow {
             |_box_id, ui| match &active_snapshot {
                 Some(ActiveMiniAppModal::ConfirmPreparedMessage(prompt)) => {
                     chosen_recipient = render_prepared_message_confirm_body(ui, palette, prompt);
+                }
+                Some(ActiveMiniAppModal::ChooseChat(prompt)) => {
+                    let none = "You have no chat that fits.";
+                    chosen_chat =
+                        render_chat_choice(ui, palette, &prompt.candidates, prompt.chosen, none);
+                    // `RequestedPeerAddText`: the server adds the bot with the answer.
+                    let mut chosen = prompt.candidates.iter();
+                    if prompt.adds_bot
+                        && let Some((_, chat)) =
+                            chosen.find(|(peer, _)| Some(*peer) == prompt.chosen)
+                    {
+                        ui.add_space(8.0);
+                        let text = tr::lng_request_peer_confirm_add_maybe(&bot_title, chat);
+                        let color = colors.color("boxTextFg");
+                        ui.label(RichText::new(text).size(14.0).color(color));
+                    }
                 }
                 Some(modal) => {
                     inline_download_clicked = render_mini_app_modal_body(
@@ -1449,6 +1702,9 @@ impl MiniAppWindow {
         );
         if let Some((peer, title)) = chosen_recipient {
             self.set_prepared_message_recipient(peer, title);
+        }
+        if let Some((peer, _)) = chosen_chat {
+            self.set_requested_chat(peer);
         }
         if inline_download_clicked
             && let Some(ActiveMiniAppModal::RuntimeError(err)) = &self.active_modal
@@ -1834,6 +2090,7 @@ impl MiniAppWindow {
             }
             ActiveMiniAppModal::ConfirmDownloadFile(_) => {
                 let box_modal = BoxModal::new(BOX_CONFIRM_DOWNLOAD_FILE, "Download File")
+                    .fit_content()
                     .width(360.0)
                     .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
                     .add_button(BoxButton::default_btn("download", "Download"));
@@ -1842,9 +2099,40 @@ impl MiniAppWindow {
             ActiveMiniAppModal::ConfirmPreparedMessage(_) => {
                 let box_modal =
                     BoxModal::new(BOX_CONFIRM_PREPARED_MESSAGE, "Share Prepared Message")
+                        .fit_content()
                         .width(380.0)
                         .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
                         .add_button(BoxButton::default_btn("send", "Send"));
+                self.layer_stack.push(ctx, box_modal, &style);
+            }
+            ActiveMiniAppModal::ChooseChat(_) => {
+                let box_modal = BoxModal::new(BOX_CHOOSE_CHAT, self.bot.title.clone())
+                    .fit_content()
+                    .width(360.0)
+                    .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
+                    .add_button(BoxButton::default_btn("choose", tr::lng_box_ok()));
+                self.layer_stack.push(ctx, box_modal, &style);
+            }
+            ActiveMiniAppModal::ConfirmEmojiStatus(..) => {
+                let box_modal = BoxModal::new(BOX_EMOJI_STATUS, tr::lng_bot_emoji_status_title())
+                    .fit_content()
+                    .width(340.0)
+                    .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
+                    .add_button(BoxButton::default_btn(
+                        "set",
+                        tr::lng_bot_emoji_status_confirm(),
+                    ));
+                self.layer_stack.push(ctx, box_modal, &style);
+            }
+            ActiveMiniAppModal::ConfirmEmojiStatusAccess => {
+                let box_modal = BoxModal::new(BOX_EMOJI_STATUS, self.bot.title.clone())
+                    .fit_content()
+                    .width(340.0)
+                    .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
+                    .add_button(BoxButton::default_btn(
+                        "allow",
+                        tr::lng_bot_emoji_status_access_allow(),
+                    ));
                 self.layer_stack.push(ctx, box_modal, &style);
             }
             ActiveMiniAppModal::ScanQrUnsupported(args) => {
@@ -2145,6 +2433,15 @@ pub fn resolve_safe_bot_download_path(
     downloads_dir: &Path,
     raw_file_name: &str,
 ) -> Result<PathBuf, String> {
+    free_bot_download_path(downloads_dir, raw_file_name, &[])
+}
+
+fn free_bot_download_path(
+    downloads_dir: &Path,
+    raw_file_name: &str,
+    taken: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let is_free = |path: &PathBuf| !path.exists() && !taken.contains(path);
     let safe_name = sanitize_bot_download_filename(raw_file_name);
     let mut comps = Path::new(&safe_name).components();
     match (comps.next(), comps.next()) {
@@ -2160,7 +2457,7 @@ pub fn resolve_safe_bot_download_path(
     if candidate.parent() != Some(downloads_dir) {
         return Err("resolved download path escaped downloads directory".to_owned());
     }
-    if !candidate.exists() {
+    if is_free(&candidate) {
         return Ok(candidate);
     }
 
@@ -2174,7 +2471,7 @@ pub fn resolve_safe_bot_download_path(
             None => format!("{stem} ({idx})"),
         };
         let next = downloads_dir.join(&numbered);
-        if next.parent() == Some(downloads_dir) && !next.exists() {
+        if next.parent() == Some(downloads_dir) && is_free(&next) {
             return Ok(next);
         }
     }
@@ -2212,6 +2509,15 @@ fn popup_button_to_box_button(btn: &PopupButton) -> BoxButton {
         id: btn.id.clone(),
         label,
         kind,
+    }
+}
+
+/// The error a page is told (`MTP::Error::type`).
+fn error_code(err: &tg_app_core::webview::backend::WebViewBackendError) -> String {
+    if err.code.is_empty() {
+        "UNKNOWN_ERROR".to_owned()
+    } else {
+        err.code.clone()
     }
 }
 
@@ -2292,10 +2598,22 @@ fn render_mini_app_modal_body(
             );
             false
         }
+        ActiveMiniAppModal::ConfirmEmojiStatus(..) => {
+            let text = tr::lng_bot_emoji_status_text(bot_title);
+            ui.label(RichText::new(text).size(14.0).color(text_fg));
+            false
+        }
+        ActiveMiniAppModal::ConfirmEmojiStatusAccess => {
+            // The text marks two words as bold.
+            let text = tr::lng_bot_emoji_status_access_text(bot_title, bot_title).replace("**", "");
+            ui.label(RichText::new(text).size(14.0).color(text_fg));
+            false
+        }
         ActiveMiniAppModal::ConfirmDownloadFile(prompt) => {
             render_download_file_confirm_body(ui, palette, prompt);
             false
         }
+        ActiveMiniAppModal::ChooseChat(_) => false,
         ActiveMiniAppModal::ConfirmPreparedMessage(prompt) => {
             let _ = render_prepared_message_confirm_body(ui, palette, prompt);
             false

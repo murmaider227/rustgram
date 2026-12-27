@@ -543,6 +543,21 @@ impl BotDownloadsManager {
     }
 }
 
+/// The choice of a chat a Mini App asks for (`web_app_request_chat`).
+#[derive(Debug, Clone)]
+pub struct RequestChatPrompt {
+    /// The request of the page, in its answer again.
+    pub req_id: String,
+    /// The button of the server.
+    pub button_id: i32,
+    /// The chats that fit.
+    pub candidates: Vec<(PeerId, String)>,
+    /// The chosen one.
+    pub chosen: Option<PeerId>,
+    /// The bot becomes a member of the chosen group (`RequestPeerQuery::isBotParticipant`).
+    pub adds_bot: bool,
+}
+
 /// Request arguments for the Mini App `web_app_request_file_download` confirmation box
 /// (`InlineBots::DownloadBoxArgs` in `inline_bot_downloads.cpp:381-427`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -692,32 +707,37 @@ pub fn render_prepared_message_confirm_body(
             .color(sub),
         );
     }
-    render_prepared_recipient_list(ui, palette, prompt)
+    let chosen = prompt.recipient.as_ref().map(|(peer, _)| *peer);
+    render_chat_choice(ui, palette, &prompt.candidates, chosen, NO_RECIPIENTS)
 }
 
-fn render_prepared_recipient_list(
+const NO_RECIPIENTS: &str = "No chats can receive this message.";
+
+/// A list of chats to choose one from. Returns the one that was clicked.
+pub fn render_chat_choice(
     ui: &mut Ui,
     palette: &TgPalette,
-    prompt: &PreparedMessagePrompt,
+    candidates: &[(PeerId, String)],
+    selected: Option<PeerId>,
+    none: &str,
 ) -> Option<(PeerId, String)> {
     let fg = color_to_egui(palette.window_fg);
     let sub = color_to_egui(palette.window_sub_text_fg);
     ui.add_space(8.0);
-    if prompt.candidates.is_empty() {
+    if candidates.is_empty() {
         ui.label(
-            egui::RichText::new("No chats can receive this message.")
+            egui::RichText::new(none)
                 .font(font_id_from_style(st::normal_font))
                 .color(sub),
         );
         return None;
     }
-    let selected = prompt.recipient.as_ref().map(|(peer, _)| *peer);
     let mut clicked = None;
     egui::ScrollArea::vertical()
         .id_salt("tg_prepared_message_recipients")
         .max_height(180.0)
         .show(ui, |ui| {
-            for (peer, title) in &prompt.candidates {
+            for (peer, title) in candidates {
                 let text = egui::RichText::new(title)
                     .font(font_id_from_style(st::normal_font))
                     .color(fg);

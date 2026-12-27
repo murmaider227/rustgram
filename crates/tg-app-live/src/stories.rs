@@ -91,10 +91,26 @@ struct PendingStoryUpload {
     cancel: CancelToken,
 }
 
+/// `kBlocklistPerPage`.
+const BLOCKLIST_PER_PAGE: i32 = 100;
+/// Before the list is asked for again after a failure.
+const BLOCKLIST_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How far the list of people our stories are hidden from is read.
+enum Blocklist {
+    Unknown,
+    Loading,
+    Failed(std::time::Instant),
+    Loaded,
+}
+
 /// Per-session mutable stories state kept synchronized across all clones of [`LiveSession`].
 struct LiveStoriesState {
     account_premium_override: Option<bool>,
     blocked_viewers: HashSet<DataPeerId>,
+    blocklist: Blocklist,
+    /// Counts the changes made here: an answer from before one of them is out of date.
+    blocklist_edits: u64,
     close_friends: HashSet<DataPeerId>,
     story_media: HashMap<FullStoryId, StoryMedia>,
     media_loads: HashMap<FullStoryId, StoryMediaLoad>,
@@ -113,6 +129,8 @@ impl LiveStoriesState {
         Self {
             account_premium_override: None,
             blocked_viewers: HashSet::new(),
+            blocklist: Blocklist::Unknown,
+            blocklist_edits: 0,
             close_friends: HashSet::new(),
             story_media: HashMap::new(),
             media_loads: HashMap::new(),
@@ -380,6 +398,7 @@ impl LiveSession {
             .ok_or_else(|| format!("Unknown story peer {}", request.peer_id.raw()))?;
         let peer_name = self.peer_profile(request.peer_id).short_name;
 
+        self.read_session_stories(|s| knows_all_excluded(s, &request.privacy))?;
         let (entities, privacy_rules, media_areas) = self.read_session_stories(|s| {
             let entities = ui_text_to_tl_entities(&request.caption, s);
             let rules = story_privacy_to_tl(s, &request.privacy);
@@ -696,6 +715,9 @@ impl LiveSession {
             .ok_or_else(|| format!("Unknown story peer {}", request.peer_id.raw()))?;
         let peer_name = self.peer_profile(request.peer_id).short_name;
 
+        if let Some(privacy) = &request.privacy {
+            self.read_session_stories(|s| knows_all_excluded(s, privacy))?;
+        }
         let (caption_and_entities, privacy_rules, media_areas) = self.read_session_stories(|s| {
             // In TL Layer 233 `stories.editStory`, `caption` and `entities` share `flags.1`,
             // so both must be `Some` together when editing caption, or both `None` when not.
@@ -1010,6 +1032,40 @@ impl LiveSession {
         block_on_runtime(self.runtime().tokio_handle(), async move {
             with_rpc_timeout(STORIES_RPC_TIMEOUT, async move { rpc.invoke(&req).await }).await
         })
+    }
+
+    /// Everyone our stories are hidden from (`Stories::requestBlocklist`), page after page.
+    async fn load_stories_blocklist(&self) -> Result<HashSet<DataPeerId>, String> {
+        let rpc = self.runtime().rpc().clone();
+        let mut list = HashSet::new();
+        let mut offset = 0;
+        loop {
+            let request = tl_fns::contacts::GetBlocked {
+                my_stories_from: true,
+                offset,
+                limit: BLOCKLIST_PER_PAGE,
+            };
+            let rpc = rpc.clone();
+            let page = async move { rpc.invoke(&request).await };
+            let page = with_rpc_timeout(STORIES_RPC_TIMEOUT, page).await?;
+            let (blocked, users, chats, count) = match page {
+                tl_enums::contacts::Blocked::Blocked(b) => (b.blocked, b.users, b.chats, 0),
+                tl_enums::contacts::Blocked::Slice(b) => (b.blocked, b.users, b.chats, b.count),
+            };
+            {
+                let session = self.runtime().session();
+                let mut session = session.write().await;
+                apply_tl_users_and_chats(&mut session, &users, &chats);
+            }
+            offset = offset.saturating_add(i32::try_from(blocked.len()).unwrap_or(i32::MAX));
+            list.extend(blocked.iter().map(|peer| {
+                let tl_enums::PeerBlocked::PeerBlocked(peer) = peer;
+                tg_api::convert::peer_id_from_tl(&peer.peer_id)
+            }));
+            if blocked.is_empty() || offset >= count {
+                return Ok(list);
+            }
+        }
     }
 
     fn resolve_story_input_peer(&self, peer_id: DataPeerId) -> Option<tl_enums::InputPeer> {
@@ -1899,6 +1955,7 @@ impl StoriesBackend for LiveSession {
             } else {
                 guard.blocked_viewers.remove(&peer_id);
             }
+            guard.blocklist_edits += 1;
         }
     }
 
@@ -1907,6 +1964,48 @@ impl StoriesBackend for LiveSession {
             .lock()
             .map(|g| g.blocked_viewers.contains(&peer_id))
             .unwrap_or(false)
+    }
+
+    fn stories_blocklist(&self) -> Option<Vec<DataPeerId>> {
+        let state = stories_state_for(self);
+        let mut guard = state.lock().ok()?;
+        match guard.blocklist {
+            Blocklist::Loaded => {
+                let mut list: Vec<DataPeerId> = guard.blocked_viewers.iter().copied().collect();
+                list.sort_by_key(|peer| peer.raw());
+                return Some(list);
+            }
+            Blocklist::Loading => return None,
+            Blocklist::Failed(at) if at.elapsed() < BLOCKLIST_RETRY => return None,
+            Blocklist::Failed(_) | Blocklist::Unknown => guard.blocklist = Blocklist::Loading,
+        }
+        let edits = guard.blocklist_edits;
+        drop(guard);
+        let live = self.clone();
+        drop(self.runtime().tokio_handle().spawn(async move {
+            let list = live.load_stories_blocklist().await;
+            if let Ok(mut guard) = stories_state_for(&live).lock() {
+                // A list saved meanwhile is newer.
+                if matches!(guard.blocklist, Blocklist::Loading) {
+                    match list {
+                        // Someone was hidden or shown meanwhile: it is asked again.
+                        Ok(_) if guard.blocklist_edits != edits => {
+                            guard.blocklist = Blocklist::Unknown;
+                        }
+                        Ok(list) => {
+                            guard.blocked_viewers = list;
+                            guard.blocklist = Blocklist::Loaded;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "contacts.getBlocked my_stories_from failed");
+                            guard.blocklist = Blocklist::Failed(std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+            live.bridge_state().notify_ui();
+        }));
+        None
     }
 
     fn pending_uploads(&self) -> Vec<StoryUploadStatus> {
@@ -2000,7 +2099,21 @@ impl StoriesBackend for LiveSession {
     }
 
     fn save_stories_blocklist(&mut self, peers: &[DataPeerId]) -> Result<bool, String> {
-        crate::contacts_extras::set_blocked_peers(self, peers, true)
+        let saved = crate::contacts_extras::set_blocked_peers(self, peers, true);
+        if !matches!(saved, Ok(true)) {
+            // Nobody knows which list counts now (`saveBlocklist` reloads it).
+            self.forget_stories_blocklist();
+        }
+        saved
+    }
+
+    fn forget_stories_blocklist(&mut self) {
+        if let Ok(mut guard) = stories_state_for(self).lock() {
+            if !matches!(guard.blocklist, Blocklist::Loading) {
+                guard.blocklist = Blocklist::Unknown;
+            }
+            guard.blocklist_edits += 1;
+        }
     }
 }
 
@@ -2016,7 +2129,19 @@ pub(crate) fn blocked_viewers_count(live: &LiveSession) -> usize {
 pub(crate) fn sync_blocked_viewers(live: &LiveSession, peers: &[DataPeerId]) {
     if let Ok(mut guard) = stories_state_for(live).lock() {
         guard.blocked_viewers = peers.iter().copied().collect();
+        guard.blocklist = Blocklist::Loaded;
+        guard.blocklist_edits += 1;
     }
+}
+
+/// A story must not go out while someone it is hidden from is not known here, for example from a
+/// draft of an earlier run: the server would leave them out of the rule and show it to them.
+fn knows_all_excluded(session: &Session, privacy: &StoryPrivacyInput) -> Result<(), String> {
+    let known = |peer: &DataPeerId| peer.to_user().is_none() || session.peer(*peer).is_some();
+    if privacy.disallow_peers.iter().all(known) {
+        return Ok(());
+    }
+    Err("Someone this story is hidden from is not loaded. Check who can see it.".to_owned())
 }
 
 /// Converts [`StoryPrivacyInput`] into outgoing TL `InputPrivacyRule`s, matching

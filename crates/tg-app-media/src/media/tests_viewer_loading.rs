@@ -1,0 +1,439 @@
+//! The viewer never waits for a file: reading happens on other threads. Also the album strip,
+//! the links of a caption and "Copy Frame".
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
+
+use egui::{Pos2, Rect, Vec2};
+use egui_kittest::Harness;
+use image::{Rgba, RgbaImage};
+use tg_audio::{AudioDataSource, AudioMsgId, PlaylistProvider};
+use tg_text::{EntityInText, EntityType, TextWithEntities};
+use tg_video::{MemoryRangeLoader, RangeLoader};
+
+use super::{MediaOverlayWidget, OverlayEvent};
+use crate::media::backend::{
+    AudioTrackMetadata, MediaBackend, MediaItem, MediaItemId, MediaItemKind, MediaRef,
+};
+use crate::media::mock::{MockMediaBackend, generate_test_mp4};
+
+const SIZE: Vec2 = Vec2::new(1000.0, 700.0);
+
+fn png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    let [r, g, b] = color;
+    RgbaImage::from_pixel(width, height, Rgba([r, g, b, 255]))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("png");
+    out.into_inner()
+}
+
+fn item(id: u64, kind: MediaItemKind) -> MediaItem {
+    MediaItem {
+        id: MediaItemId(id),
+        peer_id: 7,
+        msg_id: id as i32,
+        kind,
+        width: 80,
+        height: 40,
+        duration_ms: 0,
+        file_size: 88,
+        file_name: String::new(),
+        mime_type: String::new(),
+        sender_name: "Testname".to_owned(),
+        date_text: String::new(),
+        caption: TextWithEntities::default(),
+        rotation_degrees: 0,
+        has_alpha: false,
+        allows_forward: true,
+        allows_delete: true,
+        allows_save: true,
+        local_path: None,
+        attached_stickers_media: None,
+        grouped_id: Some(1),
+    }
+}
+
+/// A slow disk: files come only while the gate is open.
+struct Disk {
+    items: Mutex<Vec<MediaItem>>,
+    video: Vec<u8>,
+    open: AtomicBool,
+    /// Small pictures do not come.
+    broken: AtomicBool,
+    /// Threads that read a file.
+    readers: Mutex<Vec<ThreadId>>,
+    copied: Mutex<Vec<RgbaImage>>,
+    inner: MockMediaBackend,
+}
+
+impl Disk {
+    fn read(&self) {
+        let me = std::thread::current().id();
+        self.readers.lock().expect("readers").push(me);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.open.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// The backend of a window: hands out itself for other threads.
+#[derive(Clone)]
+struct Window(Arc<Disk>);
+
+impl Window {
+    fn new(items: Vec<MediaItem>, video: Vec<u8>) -> Self {
+        Self(Arc::new(Disk {
+            items: Mutex::new(items),
+            video,
+            open: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
+            readers: Mutex::default(),
+            copied: Mutex::default(),
+            inner: MockMediaBackend::new(),
+        }))
+    }
+}
+
+impl MediaBackend for Window {
+    fn shared(&self) -> Option<Arc<dyn MediaBackend>> {
+        Some(Arc::new(self.clone()))
+    }
+    fn get_item(&self, MediaRef { id, .. }: MediaRef) -> Option<MediaItem> {
+        let items = self.0.items.lock().expect("items");
+        items.iter().find(|i| i.id == id).cloned()
+    }
+    fn siblings_in_chat(&self, _: i64, _: MediaItemId) -> Vec<MediaItem> {
+        self.0.items.lock().expect("items").clone()
+    }
+    fn load_bytes(&self, id: MediaItemId) -> anyhow::Result<Vec<u8>> {
+        self.0.read();
+        Ok(png(80, 40, [id.0 as u8, 0, 0]))
+    }
+    fn load_thumb(&self, id: MediaItemId) -> anyhow::Result<Vec<u8>> {
+        self.0.read();
+        anyhow::ensure!(!self.0.broken.load(Ordering::Acquire), "no connection");
+        Ok(png(20, 10, [id.0 as u8, 0, 0]))
+    }
+    fn open_range_loader(&self, _: MediaItemId) -> anyhow::Result<Arc<dyn RangeLoader>> {
+        self.0.read();
+        Ok(Arc::new(MemoryRangeLoader::new(self.0.video.clone())?))
+    }
+    fn save_to_disk(&self, _: MediaRef, destination: &Path) -> anyhow::Result<PathBuf> {
+        Ok(destination.to_path_buf())
+    }
+    fn copy_item(&self, _: MediaRef) -> anyhow::Result<()> {
+        anyhow::bail!("the whole file is not what is copied")
+    }
+    fn copy_picture(&self, _: MediaRef, picture: &RgbaImage) -> anyhow::Result<()> {
+        self.0.copied.lock().expect("copied").push(picture.clone());
+        Ok(())
+    }
+    fn forward_item(&self, _: MediaRef) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn show_in_chat(&self, _: i64, _: i32) {}
+    fn open_in_external_app(&self, _: MediaRef) -> anyhow::Result<PathBuf> {
+        anyhow::bail!("not here")
+    }
+    fn audio_track_metadata(&self, _: AudioMsgId) -> Option<AudioTrackMetadata> {
+        None
+    }
+    fn audio_data_source(&self) -> Arc<dyn AudioDataSource> {
+        self.0.inner.audio_data_source()
+    }
+    fn playlist_provider(&self) -> Arc<dyn PlaylistProvider> {
+        self.0.inner.playlist_provider()
+    }
+}
+
+struct Viewer {
+    overlay: MediaOverlayWidget,
+    events: Vec<OverlayEvent>,
+    now_ms: i64,
+}
+
+fn viewer(window: &Window, first: u64) -> Harness<'static, Viewer> {
+    let mut overlay = MediaOverlayWidget::new();
+    overlay
+        .open_item(window, 7, MediaItemId(first), 0)
+        .expect("open");
+    let window = window.clone();
+    let state = Viewer {
+        overlay,
+        events: Vec::new(),
+        now_ms: 0,
+    };
+    Harness::builder().with_size(SIZE).build_ui_state(
+        move |ui, viewer: &mut Viewer| {
+            viewer.now_ms += 16;
+            let ctx = ui.ctx().clone();
+            let rect = Rect::from_min_size(Pos2::ZERO, SIZE);
+            let events = viewer.overlay.show(&ctx, rect, &window, viewer.now_ms);
+            viewer.events.extend(events);
+        },
+        state,
+    )
+}
+
+fn step_until(harness: &mut Harness<'_, Viewer>, what: &str, done: impl Fn(&Viewer) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done(harness.state()) {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(2));
+        harness.step();
+    }
+}
+
+#[test]
+fn opening_and_turning_pages_reads_nothing_on_the_window_s_thread() {
+    let window = Window::new(
+        (1..=3).map(|id| item(id, MediaItemKind::Photo)).collect(),
+        vec![],
+    );
+    let mut harness = viewer(&window, 1);
+    for _ in 0..5 {
+        harness.step();
+    }
+    assert!(
+        harness.state().overlay.is_loading(),
+        "the window is drawn meanwhile"
+    );
+    // On to the next photo before the first one came.
+    assert!(harness.state_mut().overlay.navigate(&window, 1, 100));
+    window.0.open.store(true, Ordering::Release);
+    step_until(&mut harness, "the photo", |v| !v.overlay.is_loading());
+    let current = harness.state().overlay.gallery().current().map(|i| i.id);
+    assert_eq!(current, Some(MediaItemId(2)));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::C);
+    harness.event(egui::Event::Copy);
+    harness.step();
+    let copied = Arc::clone(&window.0);
+    step_until(&mut harness, "the copy", move |_| {
+        !copied.copied.lock().expect("copied").is_empty()
+    });
+    let shown = window.0.copied.lock().expect("copied")[0].clone();
+    assert_eq!(shown.dimensions(), (80, 40));
+    assert_eq!(
+        shown.get_pixel(0, 0).0[0],
+        2,
+        "the second photo is shown and copied"
+    );
+
+    let me = std::thread::current().id();
+    let readers = window.0.readers.lock().expect("readers");
+    assert!(!readers.is_empty() && readers.iter().all(|reader| *reader != me));
+}
+
+#[test]
+fn the_strip_of_an_album_shows_every_picture() {
+    let items = vec![
+        item(1, MediaItemKind::Photo),
+        item(2, MediaItemKind::Photo),
+        item(3, MediaItemKind::Video),
+    ];
+    let window = Window::new(items, vec![]);
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    step_until(&mut harness, "all pictures", |v| {
+        (1..=3).all(|id| v.overlay.group_thumbs.has_thumb(MediaItemId(id)))
+    });
+}
+
+#[test]
+fn copy_frame_copies_the_frame_that_is_shown() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("clip.mp4");
+    generate_test_mp4(&path, 160, 90, 1, false).expect("mp4");
+    let window = Window::new(
+        vec![item(1, MediaItemKind::Video)],
+        std::fs::read(&path).expect("mp4"),
+    );
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    step_until(&mut harness, "the video", |v| !v.overlay.is_loading());
+    harness.state_mut().overlay.zoom_state_mut().rotate_cw();
+    harness.step();
+    harness.event(egui::Event::Copy);
+    harness.step();
+    let copied = Arc::clone(&window.0);
+    step_until(&mut harness, "the copy", move |_| {
+        !copied.copied.lock().expect("copied").is_empty()
+    });
+    let frame = window.0.copied.lock().expect("copied")[0].clone();
+    assert_eq!(frame.dimensions(), (90, 160), "turned as it is shown");
+}
+
+#[test]
+fn links_of_a_caption_can_be_clicked() {
+    let text = "site.org and here #tag plain";
+    let entity = |kind, needle: &str, data: &str| {
+        let at = text.find(needle).expect("needle") as i32;
+        EntityInText::with_data(kind, at, needle.len() as i32, data)
+    };
+    let mut photo = item(1, MediaItemKind::Photo);
+    photo.caption = TextWithEntities {
+        text: text.to_owned(),
+        entities: vec![
+            entity(EntityType::Url, "site.org", ""),
+            entity(EntityType::CustomUrl, "here", "https://hidden.org/"),
+            entity(EntityType::Hashtag, "#tag", ""),
+        ],
+    };
+    let window = Window::new(vec![photo], vec![]);
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    step_until(&mut harness, "the photo", |v| !v.overlay.is_loading());
+    let click = |harness: &mut Harness<'_, Viewer>, character: usize| {
+        let pos = harness
+            .state()
+            .overlay
+            .caption_position(character)
+            .expect("the caption is shown");
+        harness.state_mut().events.clear();
+        for pressed in [None, Some(true), Some(false)] {
+            harness.event(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                harness.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            harness.step();
+        }
+        harness.state().events.iter().find_map(|event| match event {
+            OverlayEvent::OpenLink { target, hidden } => Some((target.clone(), *hidden)),
+            _ => None,
+        })
+    };
+    let at = |needle: &str| text.find(needle).expect("needle") + 1;
+    let link = |target: &str, hidden| Some((target.to_owned(), hidden));
+    assert_eq!(
+        click(&mut harness, at("site")),
+        link("https://site.org", false)
+    );
+    assert_eq!(
+        click(&mut harness, at("here")),
+        link("https://hidden.org/", true)
+    );
+    assert_eq!(
+        click(&mut harness, at("#tag")),
+        link("tg-entity:hashtag/#tag", false)
+    );
+    assert_eq!(click(&mut harness, at("plain")), None);
+}
+
+/// The sound was turned off while the video was still loading.
+#[test]
+fn a_video_starts_with_the_volume_and_speed_of_now() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("clip.mp4");
+    generate_test_mp4(&path, 160, 90, 1, false).expect("mp4");
+    let video = std::fs::read(&path).expect("mp4");
+    let window = Window::new(vec![item(1, MediaItemKind::Video)], video);
+    let mut harness = viewer(&window, 1);
+    harness.step();
+    let screen = Rect::from_min_size(Pos2::ZERO, SIZE);
+    let shown = item(1, MediaItemKind::Video);
+    let overlay = &mut harness.state_mut().overlay;
+    assert!(overlay.is_loading());
+    for action in [
+        super::PlaybackControlsAction::VolumeChanged(0.0),
+        super::PlaybackControlsAction::SpeedChanged(2.0),
+    ] {
+        overlay.handle_playback_action(action, screen, &shown, 100, &mut Vec::new());
+    }
+    window.0.open.store(true, Ordering::Release);
+    step_until(&mut harness, "the video", |v| !v.overlay.is_loading());
+    let super::ActiveContent::Video { player, .. } = &harness.state().overlay.content else {
+        panic!("{:?}", harness.state().overlay.error_message());
+    };
+    assert_eq!(player.volume(), 0.0, "it plays aloud");
+    assert_eq!(player.speed(), 2.0);
+}
+
+/// The small pictures go with the viewer, and one that did not come is asked for the next time.
+#[test]
+fn a_closed_viewer_keeps_no_pictures_of_the_album() {
+    let items = (1..=3).map(|id| item(id, MediaItemKind::Photo)).collect();
+    let window = Window::new(items, vec![]);
+    window.0.open.store(true, Ordering::Release);
+    window.0.broken.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    let all = |v: &Viewer| (1..=3).all(|id| v.overlay.group_thumbs.has_thumb(MediaItemId(id)));
+    for _ in 0..50 {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!all(harness.state()));
+    window.0.broken.store(false, Ordering::Release);
+    harness.state_mut().overlay.close();
+    let overlay = &mut harness.state_mut().overlay;
+    overlay
+        .open_item(&window, 7, MediaItemId(1), 5_000)
+        .expect("open");
+    step_until(&mut harness, "all pictures after a failure", all);
+    harness.state_mut().overlay.close();
+    let kept = (1..=3)
+        .filter(|id| {
+            let strip = &harness.state().overlay.group_thumbs;
+            strip.has_thumb(MediaItemId(*id))
+        })
+        .count();
+    assert_eq!(kept, 0, "textures of a closed viewer");
+}
+
+/// `OverlayWidget` closes when the message it shows is deleted, and its list follows the chat.
+#[test]
+fn the_viewer_follows_messages_that_come_and_go() {
+    let items = (1..=3).map(|id| item(id, MediaItemKind::Photo)).collect();
+    let window = Window::new(items, vec![]);
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    step_until(&mut harness, "the photo", |v| !v.overlay.is_loading());
+    let shown = |v: &Viewer| v.overlay.gallery().current().map(|i| i.id.0);
+    // The neighbour is deleted, and a new photo comes.
+    {
+        let mut items = window.0.items.lock().expect("items");
+        items.retain(|i| i.id.0 != 2);
+        items.push(item(4, MediaItemKind::Photo));
+    }
+    assert!(harness.state_mut().overlay.navigate(&window, 1, 1_000));
+    assert_eq!(shown(harness.state()), Some(3), "not the deleted one");
+    assert!(harness.state_mut().overlay.navigate(&window, 1, 1_100));
+    assert_eq!(shown(harness.state()), Some(4), "the new one");
+    step_until(&mut harness, "the photo", |v| !v.overlay.is_loading());
+    assert!(harness.state().overlay.is_open());
+    window.0.items.lock().expect("items").pop();
+    harness.step();
+    harness.step();
+    assert!(!harness.state().overlay.is_open(), "its message is deleted");
+}
+
+/// The words under a spoiler cannot be read, however they are formatted.
+#[test]
+fn a_covered_spoiler_shows_no_letters() {
+    let caption = TextWithEntities {
+        text: "plain bold link".to_owned(),
+        entities: vec![
+            EntityInText::new(EntityType::Spoiler, 0, 15),
+            EntityInText::new(EntityType::Bold, 6, 4),
+            EntityInText::with_data(EntityType::CustomUrl, 11, 4, "https://hidden.org/"),
+        ],
+    };
+    let mut revealed = std::collections::HashSet::new();
+    let job = super::build_caption_layout_job(&caption, 500.0, &revealed);
+    for section in &job.sections {
+        assert_eq!(section.format.color.a(), 0, "{:?}", section.byte_range);
+        assert_eq!(section.format.underline.color.a(), 0);
+    }
+    revealed.insert(0);
+    let job = super::build_caption_layout_job(&caption, 500.0, &revealed);
+    assert!(job.sections.iter().all(|s| s.format.color.a() == 255));
+}

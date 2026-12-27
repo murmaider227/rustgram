@@ -42,12 +42,17 @@
 pub use tg_app_core::themes::backend;
 pub mod background_picker;
 pub mod chat_background;
+pub mod chat_look;
 pub mod chat_theme_picker;
 pub mod color_editor;
 pub mod editor;
+mod link;
+pub mod loaded;
 pub mod night_schedule;
 pub mod preview;
 pub mod share_theme_picker;
+#[cfg(test)]
+mod tests_look;
 #[cfg(test)]
 mod tests_wp62;
 
@@ -89,6 +94,7 @@ pub use editor::{
     ActiveColorEdit, EditorBlockKind, EditorRow, SaveCloudThemeBoxState, ThemeEditorOutput,
     ThemeEditorState, split_search_words,
 };
+pub use loaded::{LoadedTheme, embedded_background, embedded_type_of};
 pub use night_schedule::{
     NightModeScheduler, NightScheduleEvent, NightScheduleMode, format_minutes_hhmm,
 };
@@ -150,13 +156,16 @@ impl ThemesTab {
 /// setting, and tdesktop has no time schedule.
 #[derive(Debug, Clone)]
 pub enum StudioThemeChange {
-    /// The editor changed the palette: the window shows it at once.
+    /// The palette was edited: apply it at once.
     Live(Box<Palette>),
-    /// A theme file or cloud theme to test with tdesktop's "Keep this theme?" warning.
-    Test(Box<Palette>),
-    /// A built-in theme picked in the previews (`SetupDefaultThemes` apply).
+    /// A theme from a file or the cloud: apply it and ask "Keep this theme?".
+    Test(Box<LoadedTheme>),
+    /// A theme that needs no question: the person's own theme that was just published, or the
+    /// colors of a chat theme.
+    Keep(Box<LoadedTheme>),
+    /// A built-in theme.
     Embedded(EmbeddedType),
-    /// The Night Mode button (`ToggleNightModeWithConfirmation`).
+    /// The night-mode switch.
     ToggleNight,
 }
 
@@ -213,7 +222,12 @@ pub struct ThemesStudio {
     started_at: Instant,
     /// `egui::Visuals` of the studio's palette, rebuilt when its generation changes.
     panel_visuals: Option<(u64, egui::Visuals)>,
+    /// The file of the previewed cloud wallpaper that was asked for last, and its way here.
+    preview_picture: Option<(i64, Option<PictureLoading>)>,
 }
+
+/// A wallpaper with its picture, on its way from another thread.
+type PictureLoading = std::sync::mpsc::Receiver<Result<BackgroundConfig, String>>;
 
 /// The chat the offline demo applies wallpapers and chat themes to.
 const DEMO_PEER: (i64, &str) = (1001, "Eva Summer");
@@ -263,6 +277,51 @@ impl ThemesStudio {
             toast: None,
             started_at: Instant::now(),
             panel_visuals: None,
+            preview_picture: None,
+        }
+    }
+
+    /// Loads the picture of the previewed cloud wallpaper on a thread
+    /// (`BackgroundPreviewBox::checkLoadedDocument`). Until it is there nothing can be applied.
+    fn load_preview_picture(&mut self, ctx: &Context) {
+        let preview = &self.bg_picker.preview;
+        let missing = preview.missing_picture().cloned();
+        self.bg_picker.preview.waits_for_picture = missing.is_some();
+        let Some((record, backend)) = missing.zip(self.backend.clone()) else {
+            self.preview_picture = None;
+            return;
+        };
+        let document = record.document.as_ref().map_or(0, |doc| doc.id);
+        if self.preview_picture.as_ref().map(|(id, _)| *id) != Some(document) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread_ctx = ctx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("tg-wallpaper".to_owned())
+                .spawn(move || {
+                    let _ = tx.send(link::load_wallpaper(backend.as_ref(), &record));
+                    thread_ctx.request_repaint();
+                });
+            self.preview_picture = Some((document, spawned.is_ok().then_some(rx)));
+        }
+        let Some((_, loading)) = &mut self.preview_picture else {
+            return;
+        };
+        match loading.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+            Some(Ok(Ok(loaded))) => {
+                self.bg_picker.set_picture(document, &loaded);
+                self.bg_picker.preview.waits_for_picture = false;
+                self.preview_picture = None;
+            }
+            Some(Ok(Err(err))) => {
+                *loading = None;
+                let text = tg_app_core::user_error::theme_sync("upload.getFile", &err).into_text();
+                let now_ms = self.elapsed_ms();
+                if let Some(text) = text {
+                    self.show_toast(text, now_ms);
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => *loading = None,
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
         }
     }
 
@@ -330,6 +389,11 @@ impl ThemesStudio {
     #[must_use]
     pub fn has_backend(&self) -> bool {
         self.backend.is_some()
+    }
+
+    /// Hands a theme to the window on its next frame.
+    pub fn set_app_theme(&mut self, change: StudioThemeChange) {
+        self.app_theme = Some(change);
     }
 
     /// Updates the target chat for single-chat backgrounds (`messages.setChatWallPaper`),
@@ -487,12 +551,24 @@ impl ThemesStudio {
             slug: (!record.theme.slug.is_empty()).then(|| record.theme.slug.clone()),
             base_theme: None,
         })?;
-        if let Some(ref doc) = record.document {
-            let bytes = backend.download_theme_bytes(doc)?;
-            self.editor
-                .import_from_bytes(&bytes, &mut self.theme_manager, &mut self.chat_background)
-                .map_err(|e| e.to_string())?;
-        }
+        let loaded = match link::load_cloud_theme(backend.as_ref(), record, is_dark) {
+            Ok(loaded) => loaded,
+            Err(link::LinkError::NoDesktop) => return Err(tg_lang::tr::lng_theme_no_desktop()),
+            Err(link::LinkError::Invalid) => return Err(tg_lang::tr::lng_theme_preview_invalid()),
+            Err(link::LinkError::Request(err)) => return Err(err),
+        };
+        self.editor
+            .import_from_bytes(
+                &loaded.saved.object.content,
+                &mut self.theme_manager,
+                &mut self.chat_background,
+            )
+            .map_err(|e| e.to_string())?;
+        self.app_theme = Some(if record.document.is_some() {
+            StudioThemeChange::Test(Box::new(loaded))
+        } else {
+            StudioThemeChange::Keep(Box::new(loaded))
+        });
         self.editor.set_cloud(record.theme.clone());
         self.preview_cache.invalidate("custom_live");
         Ok(())
@@ -885,10 +961,11 @@ impl ThemesStudio {
                     }
                     // A theme loaded from a file is tested with "Keep this theme?" first; other
                     // editor changes reach the window in `take_app_theme_change`.
-                    if ed_out.imported {
-                        self.app_theme = Some(StudioThemeChange::Test(Box::new(
-                            self.theme_manager.palette().clone(),
-                        )));
+                    if let Some(theme) = ed_out.imported {
+                        self.app_theme = Some(StudioThemeChange::Test(theme));
+                    } else if let Some(theme) = self.editor.take_imported() {
+                        // `KeepFromEditor`: published, so it is the theme from now on.
+                        self.app_theme = Some(StudioThemeChange::Keep(theme));
                     }
                     if let Some(saved) = ed_out.saved_cloud_theme {
                         if let Some(slot) = self
@@ -1340,9 +1417,6 @@ impl ThemesStudio {
             if let Some(rec) = install_candidate {
                 match self.install_cloud_theme(&rec) {
                     Ok(()) => {
-                        self.app_theme = Some(StudioThemeChange::Test(Box::new(
-                            self.theme_manager.palette().clone(),
-                        )));
                         toast = Some(format!("Installed cloud theme '{}'", rec.theme.title));
                     }
                     Err(err) => {
@@ -1365,11 +1439,7 @@ impl ThemesStudio {
                     }
                 }
             } else if let Some(rec) = edit_candidate {
-                if self.install_cloud_theme(&rec).is_ok() {
-                    self.app_theme = Some(StudioThemeChange::Test(Box::new(
-                        self.theme_manager.palette().clone(),
-                    )));
-                }
+                let _ = self.install_cloud_theme(&rec);
                 self.editor
                     .open_cloud_save_dialog(&self.theme_manager, rec.theme.id);
                 self.active_tab = ThemesTab::Editor;
@@ -1391,27 +1461,92 @@ pub struct AppThemesHost {
     open: bool,
     studio: ThemesStudio,
     /// Generation of the studio's wallpaper last copied to [`active_chat_background`].
-    pushed_background_generation: u64,
+    pushed_wallpaper: u64,
     /// The window theme generation the studio last showed (`None`: not yet synced).
     window_theme_generation: Option<u64>,
     bound_session_key: Option<usize>,
     last_deep_link_theme_slug: Option<String>,
     last_deep_link_background: Option<String>,
+    /// The shared wallpaper the studio has seen last.
+    seen_shared_wallpaper: u64,
+    link_box: Option<link::ThemeLinkBox>,
 }
 
 impl AppThemesHost {
+    /// The chats and the studio show the same wallpaper: hands on what was chosen in the studio
+    /// and takes over what was chosen elsewhere (Chat settings, a theme, the saved one).
+    fn sync_wallpapers(&mut self, ctx: &Context) {
+        let shared = active_chat_background(ctx);
+        let Ok(mut shared) = shared.lock() else {
+            return;
+        };
+        let changes = self.studio.chat_background.global_changes();
+        if self.pushed_wallpaper != changes {
+            self.pushed_wallpaper = changes;
+            shared.set_global(self.studio.chat_background.chosen().clone());
+        } else if self.seen_shared_wallpaper != shared.global_changes() {
+            let studio = &mut self.studio.chat_background;
+            if let Some(theme) = shared.theme_background() {
+                studio.set_theme_background(Some(theme.clone()));
+            }
+            studio.restore_global(shared.chosen().clone());
+            self.pushed_wallpaper = studio.global_changes();
+        }
+        self.seen_shared_wallpaper = shared.global_changes();
+    }
+
+    fn show_link_box(&mut self, ctx: &Context) {
+        let Some(mut link_box) = self.link_box.take() else {
+            return;
+        };
+        let palette = self.studio.theme_manager.palette().clone();
+        match link_box.show(ctx, &palette) {
+            None => self.link_box = Some(link_box),
+            Some(link::LinkAction::Close) => {}
+            Some(link::LinkAction::Apply(theme)) => {
+                let link::LinkTheme { record, loaded, .. } = *theme;
+                if let Some(backend) = self.studio.backend.clone() {
+                    let dark = self.studio.theme_manager.is_dark();
+                    link::report_installed(backend, &record, dark);
+                }
+                self.studio.app_theme = Some(if record.document.is_some() {
+                    StudioThemeChange::Test(loaded)
+                } else {
+                    StudioThemeChange::Keep(loaded)
+                });
+            }
+        }
+    }
+
+    /// The theme backend of the running account and what tells accounts apart.
+    pub(super) fn backend_and_account(ctx: &Context) -> Option<(Arc<dyn ThemesBackend>, usize)> {
+        let host = Self::get_or_init(ctx);
+        let guard = host.lock().ok()?;
+        let backend = guard.studio.backend.clone()?;
+        Some((backend, guard.bound_session_key.unwrap_or_default()))
+    }
+
+    /// Whether the box of a theme link is open.
+    #[must_use]
+    pub fn is_theme_link_open(ctx: &Context) -> bool {
+        let host = Self::get_or_init(ctx);
+        host.lock().is_ok_and(|guard| guard.link_box.is_some())
+    }
+
     fn get_or_init(ctx: &Context) -> Arc<Mutex<Self>> {
         ctx.data_mut(|d| {
             d.get_temp_mut_or_insert_with(Id::unique("tg_app_themes_host"), || {
                 let studio = ThemesStudio::new();
                 Arc::new(Mutex::new(Self {
                     open: false,
-                    pushed_background_generation: studio.chat_background.generation(),
+                    pushed_wallpaper: studio.chat_background.global_changes(),
                     window_theme_generation: None,
                     studio,
                     bound_session_key: None,
                     last_deep_link_theme_slug: None,
                     last_deep_link_background: None,
+                    seen_shared_wallpaper: 0,
+                    link_box: None,
                 }))
             })
             .clone()
@@ -1473,9 +1608,17 @@ impl AppThemesHost {
     #[must_use]
     pub fn take_app_theme_change(ctx: &Context) -> Option<StudioThemeChange> {
         let host = Self::get_or_init(ctx);
-        host.lock()
-            .ok()
-            .and_then(|mut guard| guard.studio.take_app_theme_change())
+        host.lock().ok().and_then(|mut guard| {
+            let change = guard.studio.take_app_theme_change();
+            if matches!(
+                change,
+                Some(StudioThemeChange::Test(_) | StudioThemeChange::Keep(_))
+            ) {
+                // The window shows the background of the theme, and only while it is kept.
+                guard.pushed_wallpaper = guard.studio.chat_background.global_changes();
+            }
+            change
+        })
     }
 
     /// Keeps the studio on the window's theme: when the window's theme `generation` moved
@@ -1565,18 +1708,9 @@ impl AppThemesHost {
         let host = Self::get_or_init(ctx);
         if let Ok(mut guard) = host.lock() {
             guard.last_deep_link_theme_slug = Some(slug.to_owned());
-            guard.studio.active_tab = ThemesTab::Previews;
-            guard.open = true;
-            guard.studio.night_scheduler.set_editing_theme(false);
-            if guard.studio.has_backend() && !guard.studio.cloud_loaded {
-                let _ = guard.studio.refresh_cloud_catalogs();
-            }
-            let display = title.filter(|t| !t.trim().is_empty()).unwrap_or(slug);
-            let now_ms = guard.studio.elapsed_ms();
-            guard.studio.show_toast(
-                format!("Cloud theme: {display} (t.me/addtheme/{slug})"),
-                now_ms,
-            );
+            let dark = guard.studio.theme_manager.is_dark();
+            let backend = guard.studio.backend.clone();
+            guard.link_box = Some(link::ThemeLinkBox::open(ctx, backend, slug, title, dark));
         }
     }
 
@@ -1639,9 +1773,11 @@ impl AppThemesHost {
                         wp = wp.with_pattern_intensity(inten.clamp(-100, 100));
                     }
                     let cfg = BackgroundConfig {
+                        tiled: wp.is_pattern(),
                         wallpaper: wp,
                         motion: motion || first.motion,
-                        ..BackgroundConfig::default()
+                        // Its own picture comes later.
+                        ..BackgroundConfig::of_theme()
                     };
                     guard
                         .studio
@@ -1785,17 +1921,13 @@ impl AppThemesHost {
         // A wallpaper chosen in the studio becomes the app's wallpaper. Only a change made in
         // the studio is copied, and never its dark-mode flag, which belongs to the studio's
         // preview theme; the window sets the shared flag from the app's theme.
-        let studio_gen = guard.studio.chat_background.generation();
-        if guard.pushed_background_generation != studio_gen {
-            guard.pushed_background_generation = studio_gen;
-            if let Ok(mut shared_bg) = active_chat_background(ctx).lock() {
-                shared_bg.set_global(guard.studio.chat_background.global_config().clone());
-            }
-        }
+        guard.sync_wallpapers(ctx);
+        guard.show_link_box(ctx);
 
         if !guard.open {
             return;
         }
+        guard.studio.load_preview_picture(ctx);
 
         let screen_rect = ctx.content_rect();
         let max_w = (screen_rect.width() - 16.0).max(260.0);
@@ -1845,17 +1977,13 @@ impl AppThemesHost {
     }
 }
 
-/// Parses hex color or gradient tokens (`1a2b3c`, `112233-445566`, `112233~445566~778899`)
+/// Parses opaque hex color or gradient tokens (`1a2b3c`, `112233-445566`, `112233~445566~778899`)
 /// from a `tg://bg` / `t.me/bg/...` deep link into `tg_theme::Color` entries.
 fn parse_bg_link_colors(spec: &str) -> Vec<tg_theme::Color> {
     spec.split(['-', '~', ','])
         .filter_map(|part| {
             let trimmed = part.trim().trim_start_matches('#');
-            if trimmed.len() == 6 || trimmed.len() == 8 {
-                tg_theme::Color::from_hex(trimmed)
-            } else {
-                None
-            }
+            tg_theme::color_from_rgb6(trimmed)
         })
         .take(4)
         .collect()

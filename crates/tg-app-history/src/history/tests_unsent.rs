@@ -11,7 +11,7 @@ use super::unsent::SubmittedArticle;
 use tg_app_core::core_types::dto::monoforum::{SuggestOptions, SuggestedPrice};
 use tg_app_core::history::backend::{
     BackgroundFailure, FinishedSubmit, ForwardDraft, HistoryBackend, HistoryLiveUpdate,
-    RefusedSend, SubmitKind, ThreadDraft,
+    RefusedSend, SendPlace, SubmitKind, ThreadDraft,
 };
 use tg_app_core::history::sections_model::{ForwardOptions, ThreadKey};
 use tg_app_core::stand_in::strings::EnglishStrings;
@@ -208,14 +208,14 @@ fn a_refused_topic_message_waits_for_an_empty_field() {
     frame(&mut widget, &mut backend, &ctx, forum, Vec::new());
     backend.refused.push(refused("sorry"));
 
-    widget.forum_topic_history.compose_text = "the next thought".to_owned();
-    widget.give_back_to_section(section, &mut backend, 1.0);
-    assert_eq!(widget.forum_topic_history.compose_text, "the next thought");
+    widget.compose.text = "the next thought".to_owned();
+    widget.give_back_to_field(section.send_place().expect("a place"), &mut backend, 1.0);
+    assert_eq!(widget.compose.text, "the next thought");
     assert_eq!(backend.refused.len(), 1);
 
-    widget.forum_topic_history.compose_text.clear();
-    widget.give_back_to_section(section, &mut backend, 2.0);
-    assert_eq!(widget.forum_topic_history.compose_text, "sorry");
+    widget.compose.text.clear();
+    widget.give_back_to_field(section.send_place().expect("a place"), &mut backend, 2.0);
+    assert_eq!(widget.compose.text, "sorry");
     assert!(backend.refused.is_empty());
     let draft = backend.load_thread_draft(ThreadKey::Topic {
         peer_id: forum,
@@ -238,13 +238,14 @@ fn refused_new_terms_open_their_box_again() {
         change_of: Some(MsgId(55)),
         ..refused("")
     });
-    widget.give_back_to_direct_messages(
-        PeerId::from_channel(3099),
-        true,
-        1_795_340_000,
-        &mut backend,
-        1.0,
-    );
+    let channel = PeerId::from_channel(3099);
+    widget.monoforum_active = Some((channel, "Channel".to_owned(), true));
+    let place = SendPlace::thread(ThreadKey::SavedSublist {
+        peer_id: channel,
+        sublist_peer_id: PeerId::from_user(1001),
+    });
+    widget.change_place(Some(place), &mut backend);
+    widget.give_back_to_field(place, &mut backend, 1.0);
     let open = widget
         .monoforum_section
         .suggest_box
@@ -297,16 +298,16 @@ fn a_topic_left_before_the_refusal_shows_the_text_again() {
 
     // Another topic does not touch it.
     show(&mut widget, &mut backend, topic_section(forum, two));
-    assert_eq!(widget.forum_topic_history.compose_text, "");
+    assert_eq!(widget.compose.text, "");
     assert_eq!(
         thread_text(&backend, thread).as_deref(),
         Some("refused text")
     );
     show(&mut widget, &mut backend, topic_section(forum, one));
-    assert_eq!(widget.forum_topic_history.compose_text, "refused text");
+    assert_eq!(widget.compose.text, "refused text");
 
     // Typed and not stored yet when the topic closes.
-    widget.forum_topic_history.compose_text = "changed".to_owned();
+    widget.compose.text = "changed".to_owned();
     show(&mut widget, &mut backend, list);
     assert_eq!(thread_text(&backend, thread).as_deref(), Some("changed"));
 }
@@ -342,7 +343,7 @@ fn comments_left_before_the_refusal_show_the_text_again() {
     );
     widget.active_section = Some(section);
     frame(&mut widget, &mut backend, &ctx, channel, Vec::new());
-    assert_eq!(widget.replies_section.compose_text, "refused text");
+    assert_eq!(widget.compose.text, "refused text");
 }
 
 /// Writes a new Article into the editor and closes it or sends it.
@@ -512,15 +513,15 @@ fn a_refused_scheduled_text_stays_with_its_chat() {
     };
     backend.refused.push(refused("only for one"));
     show(&mut widget, &mut backend, one);
-    assert_eq!(widget.scheduled_section.compose_text, "only for one");
+    assert_eq!(widget.compose.text, "only for one");
     assert!(backend.refused.is_empty());
     show(&mut widget, &mut backend, two);
-    assert_eq!(widget.scheduled_section.compose_text, "");
-    widget.scheduled_section.compose_text = "for two".to_owned();
+    assert_eq!(widget.compose.text, "");
+    widget.compose.text = "for two".to_owned();
     show(&mut widget, &mut backend, one);
-    assert_eq!(widget.scheduled_section.compose_text, "only for one");
+    assert_eq!(widget.compose.text, "only for one");
     show(&mut widget, &mut backend, two);
-    assert_eq!(widget.scheduled_section.compose_text, "for two");
+    assert_eq!(widget.compose.text, "for two");
 }
 
 #[test]
@@ -539,17 +540,11 @@ fn notes_in_saved_messages_stay_with_their_chat() {
     };
     backend.refused.push(refused("a note about one"));
     show(&mut widget, &mut backend, sublist(1001));
-    assert_eq!(
-        widget.saved_sublists.sublist_compose_text,
-        "a note about one"
-    );
+    assert_eq!(widget.compose.text, "a note about one");
     show(&mut widget, &mut backend, sublist(1002));
-    assert_eq!(widget.saved_sublists.sublist_compose_text, "");
+    assert_eq!(widget.compose.text, "");
     show(&mut widget, &mut backend, sublist(1001));
-    assert_eq!(
-        widget.saved_sublists.sublist_compose_text,
-        "a note about one"
-    );
+    assert_eq!(widget.compose.text, "a note about one");
 }
 
 #[test]
@@ -669,7 +664,7 @@ fn a_refused_poll_opens_its_box_again() {
     let request = poll.build_request().expect("a poll");
     let sent = backend.send_poll(peer, None, request).expect("pending");
     let content = super::submitted::SubmittedContent::Poll(Box::new(poll));
-    assert!(widget.remember_submitted(peer, std::slice::from_ref(&sent), content));
+    assert!(widget.remember_submitted(SendPlace::chat(peer), std::slice::from_ref(&sent), content));
     widget.inner.append_message(sent, info.summary.kind);
 
     let refused = answered(peer, local(0), SubmitKind::Poll, true);

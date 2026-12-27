@@ -978,7 +978,8 @@ fn paint_message_element_internal(
         }
         let media_rounding = if layout.has_bubble {
             let mut r = layout.message_rounding;
-            if layout.header_heights.total() > 0 {
+            let caption_above = !msg.text.is_empty() && super::inner::caption_is_above(msg);
+            if layout.header_heights.total() > 0 || caption_above {
                 r.top_left = BubbleCornerRounding::None;
                 r.top_right = BubbleCornerRounding::None;
             }

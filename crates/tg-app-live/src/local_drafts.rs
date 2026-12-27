@@ -32,7 +32,7 @@ use crate::convert::{
 };
 use crate::kept_sends::KeptSends;
 use crate::session::LiveSession;
-use tg_app_core::history::pending_sends::EditDraft;
+use tg_app_core::history::pending_sends::{EditDraft, SendPlace};
 use tg_app_core::stand_in::types::PeerId;
 
 /// Least time between two writes: some fields save on every key press.
@@ -42,6 +42,14 @@ pub(crate) const QUIT_WAIT: Duration = Duration::from_millis(1500);
 
 /// The slot of an unfinished edit (`Data::DraftKey::LocalEdit`).
 const EDIT_KEY: DraftKey = DraftKey::local_edit(DataMsgId::ZERO, DataPeerId::ZERO);
+
+/// Whether `key` is the slot of an unfinished edit, of a chat or of a place in it.
+fn is_edit(key: DraftKey) -> bool {
+    let value = key.serialize();
+    let place = value & ((1_i64 << 60) - 1);
+    let edits = tg_data::SERVER_MAX_MSG_ID.0;
+    value > 0 && (edits - 1..2 * edits).contains(&place)
+}
 
 /// The slot of an unsent Article: the one draft of the chat the server keeps.
 const ARTICLE_KEY: DraftKey = DraftKey::cloud(DataMsgId::ZERO, DataPeerId::ZERO);
@@ -241,7 +249,38 @@ impl LiveSession {
 
     /// Keeps the unfinished edit of a chat in the session and on disk; the server never sees it.
     pub(crate) fn save_edit_draft_live(&self, peer_id: PeerId, draft: Option<EditDraft>) {
-        let peer = to_data_peer(peer_id);
+        self.save_edit_in(to_data_peer(peer_id), EDIT_KEY, draft);
+    }
+
+    pub(crate) fn load_edit_draft_live(&self, peer_id: PeerId) -> Option<EditDraft> {
+        self.load_edit_from(to_data_peer(peer_id), EDIT_KEY)
+    }
+
+    /// The slot of the unfinished edit of a place. Direct messages of a channel or a group have
+    /// none, and scheduled messages cannot be edited.
+    fn edit_slot(&self, place: SendPlace) -> Option<(DataPeerId, DraftKey)> {
+        if place.scheduled {
+            return None;
+        }
+        let (peer, top, person) = self.draft_target(place.thread);
+        let top = top.map_or(DataMsgId::ZERO, to_data_msg);
+        let person = person.map_or(DataPeerId::ZERO, to_data_peer);
+        let key = DraftKey::local_edit(top, person);
+        (key != DraftKey::NONE).then(|| (to_data_peer(peer), key))
+    }
+
+    pub(crate) fn save_place_edit_live(&self, place: SendPlace, draft: Option<EditDraft>) {
+        if let Some((peer, key)) = self.edit_slot(place) {
+            self.save_edit_in(peer, key, draft);
+        }
+    }
+
+    pub(crate) fn load_place_edit_live(&self, place: SendPlace) -> Option<EditDraft> {
+        let (peer, key) = self.edit_slot(place)?;
+        self.load_edit_from(peer, key)
+    }
+
+    fn save_edit_in(&self, peer: DataPeerId, key: DraftKey, draft: Option<EditDraft>) {
         let drafts = self.local_drafts.clone();
         self.write_session(|session| match draft {
             Some(draft) => {
@@ -254,20 +293,20 @@ impl LiveSession {
                     }),
                     ..Draft::default()
                 };
-                drop(drafts.set(session, peer, EDIT_KEY, Some(&draft)));
-                session.set_draft(peer, EDIT_KEY, draft);
+                drop(drafts.set(session, peer, key, Some(&draft)));
+                session.set_draft(peer, key, draft);
             }
             None => {
-                if session.clear_draft(peer, EDIT_KEY).is_some() {
-                    drop(drafts.set(session, peer, EDIT_KEY, None));
+                if session.clear_draft(peer, key).is_some() {
+                    drop(drafts.set(session, peer, key, None));
                 }
             }
         });
     }
 
-    pub(crate) fn load_edit_draft_live(&self, peer_id: PeerId) -> Option<EditDraft> {
+    fn load_edit_from(&self, peer: DataPeerId, key: DraftKey) -> Option<EditDraft> {
         self.read_session(|session| {
-            let draft = session.history(to_data_peer(peer_id))?.draft(EDIT_KEY)?;
+            let draft = session.history(peer)?.draft(key)?;
             Some(EditDraft {
                 msg_id: from_data_msg(draft.reply.as_ref()?.reply_to_msg_id?),
                 text: data_text_to_ui_text(&draft.text),
@@ -353,7 +392,7 @@ impl DraftFiles {
                 let taken = session
                     .history(peer)
                     .is_some_and(|h| h.draft(key).is_some());
-                let field = key.is_local() || key == EDIT_KEY || key == DraftKey::scheduled();
+                let field = key.is_local() || is_edit(key) || key == DraftKey::scheduled();
                 if field && !taken {
                     session.set_draft(peer, key, from_stored(session, draft));
                     restored = true;

@@ -461,8 +461,9 @@ fn spoiler_click_to_reveal_and_lottie_per_size_cache() {
 
 #[test]
 fn video_gif_round_video_and_thumbnail_generation_via_tg_video() {
-    let temp_dir = std::env::temp_dir().join("rustgram_hist_media_unit_test");
-    let mp4_path = temp_dir.join("sample_inline.mp4");
+    // Two runs of the tests at once would share a fixed name.
+    let temp_dir = tempfile::tempdir().expect("dir");
+    let mp4_path = temp_dir.path().join("sample_inline.mp4");
     if generate_test_mp4(&mp4_path, 192, 192, 2, false).is_err() {
         // Skip only if ffmpeg binary is genuinely absent on a foreign host.
         return;
@@ -516,8 +517,6 @@ fn video_gif_round_video_and_thumbnail_generation_via_tg_video() {
         thumb.is_some(),
         "tg-video thumbnail generation must succeed"
     );
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 // ---------------------------------------------------------------------------

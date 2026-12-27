@@ -301,3 +301,134 @@ fn e2e_suggest_changes_sends_the_same_post_with_the_new_terms() {
     assert!(texts.len() >= 2, "the changed post must be sent at once");
     assert_eq!(texts.first(), texts.last(), "it is the same post");
 }
+
+/// Clicks at `pos` with `button`, as a person does.
+fn click_at(
+    harness: &mut egui_kittest::Harness<'_, StandaloneHistoryState>,
+    pos: egui::Pos2,
+    button: egui::PointerButton,
+) {
+    harness.event(egui::Event::PointerMoved(pos));
+    harness.step();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+    }
+    step_settle(harness);
+}
+
+#[test]
+fn e2e_direct_messages_are_answered_reacted_to_and_deleted_in_their_list() {
+    let mut harness = build_history_harness(session_peers::CHANNEL_DEV_LOG);
+    harness.state_mut().widget.open_monoforum_section(
+        session_peers::CHANNEL_DEV_LOG,
+        "Rustgram Dev Log",
+        true,
+    );
+    step_settle(&mut harness);
+    harness.get_by_label("Mira Vance").click();
+    step_settle(&mut harness);
+    let of_mira = |h: &egui_kittest::Harness<'_, StandaloneHistoryState>| {
+        h.state()
+            .session
+            .monoforum_sublist_messages(session_peers::CHANNEL_DEV_LOG, session_peers::USER_MIRA)
+    };
+    let shown: Vec<MsgId> = harness
+        .state()
+        .widget
+        .list()
+        .messages()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let stored: Vec<MsgId> = of_mira(&harness).iter().map(|m| m.id).collect();
+    assert_eq!(shown, stored);
+    let menu = |h: &mut egui_kittest::Harness<'_, StandaloneHistoryState>| {
+        let bubble = h.state().widget.list().last_painted_bubble_rect(MsgId(480));
+        let pos = bubble.expect("on screen").left_top() + egui::vec2(30.0, 24.0);
+        click_at(h, pos, egui::PointerButton::Secondary);
+    };
+
+    menu(&mut harness);
+    let emoji = harness.state().session.reaction_strip_emojis(None)[0].clone();
+    harness.get_by_label(&emoji).click();
+    step_settle(&mut harness);
+    let post = of_mira(&harness).into_iter().find(|m| m.id == MsgId(480));
+    assert!(post.expect("there").reactions.iter().any(|r| r.chosen));
+
+    menu(&mut harness);
+    harness.get_by_label("Reply").click();
+    step_settle(&mut harness);
+    let open = harness.state().widget.open_place().expect("a place");
+    assert_eq!(open.inner().messages().len(), stored.len());
+    assert_eq!(
+        harness.state_mut().widget.compose_mut().reply_target().0,
+        Some(MsgId(480))
+    );
+
+    menu(&mut harness);
+    harness.get_by_label("Delete").click();
+    step_settle(&mut harness);
+    harness
+        .get_all_by_label("Delete")
+        .last()
+        .expect("the button")
+        .click();
+    step_settle(&mut harness);
+    assert!(of_mira(&harness).iter().all(|m| m.id != MsgId(480)));
+    assert!(
+        harness.query_by_label("Approve").is_none(),
+        "its offer goes too"
+    );
+}
+
+/// A picture of direct messages for `PLACES_SNAP_DIR`; without it the test only paints them.
+#[test]
+fn e2e_direct_messages_snapshot() {
+    let dir = std::env::var_os("PLACES_SNAP_DIR").map(std::path::PathBuf::from);
+    let mut widget = HistoryWidget::new();
+    widget.open_monoforum_section(session_peers::CHANNEL_DEV_LOG, "Rustgram Dev Log", true);
+    let mut builder = egui_kittest::Harness::builder()
+        .with_size(Vec2::new(720.0, 620.0))
+        .with_step_dt(0.05)
+        .allow_missing_glyphs()
+        .with_accessibility_check(false);
+    if dir.is_some() {
+        builder = builder.renderer(tg_test_support::serialized_wgpu_renderer());
+    }
+    let mut harness = builder
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
+        .build_ui_state(
+            |ui, (widget, session): &mut (HistoryWidget, MockSession)| {
+                let _ = widget.show_with_backend(
+                    ui,
+                    session_peers::CHANNEL_DEV_LOG,
+                    session,
+                    false,
+                    false,
+                    false,
+                    &Palette::day(),
+                    &EnglishStrings,
+                );
+            },
+            (widget, MockSession::new(true)),
+        );
+    for _ in 0..4 {
+        harness.step();
+    }
+    harness.get_by_label("Mira Vance").click();
+    for _ in 0..12 {
+        harness.step();
+    }
+    assert!(!harness.state().0.list().messages().is_empty());
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(&dir).expect("create snap dir");
+        let picture = harness.render().expect("render");
+        picture.save(dir.join("direct_day.png")).expect("save");
+    }
+}

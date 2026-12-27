@@ -39,7 +39,45 @@ pub struct SessionController {
     filters_enabled: bool,
 }
 
+/// What is on screen, and what is behind it on the way back.
+#[derive(Debug, Clone)]
+pub(crate) struct ShownState {
+    active_peer: PeerId,
+    active_msg_id: MsgId,
+    main_section: Option<SectionMemento>,
+    third_section: Option<SectionMemento>,
+    stack: Vec<StackItem>,
+}
+
+impl ShownState {
+    /// The chat and the message it was opened at.
+    pub(crate) const fn chat(&self) -> (PeerId, MsgId) {
+        (self.active_peer, self.active_msg_id)
+    }
+}
+
 impl SessionController {
+    /// What is on screen now, for [`Self::show_again`].
+    pub(crate) fn shown(&self) -> ShownState {
+        ShownState {
+            active_peer: self.active_peer,
+            active_msg_id: self.active_msg_id,
+            main_section: self.main_section.clone(),
+            third_section: self.third_section.clone(),
+            stack: self.stack.clone(),
+        }
+    }
+
+    /// Shows what was kept with [`Self::shown`].
+    pub(crate) fn show_again(&mut self, shown: ShownState) {
+        self.active_peer = shown.active_peer;
+        self.active_msg_id = shown.active_msg_id;
+        self.main_section = shown.main_section;
+        self.third_section = shown.third_section;
+        self.stack = shown.stack;
+        self.slide_animation = None;
+    }
+
     /// Creates a new `SessionController` initialized from saved column settings.
     #[must_use]
     pub fn new(saved_columns: SavedWindowColumns, filters_enabled: bool) -> Self {

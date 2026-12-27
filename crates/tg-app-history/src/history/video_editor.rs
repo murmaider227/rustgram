@@ -24,6 +24,7 @@ use tg_editor::{
 };
 use tg_ui::tg_style::st;
 
+use crate::history::attach_files::name_of;
 use crate::history::media::format_file_size;
 use crate::history::theme::HistoryColors;
 
@@ -125,6 +126,9 @@ pub struct VideoEditorModalState {
     cover_tex_ms: i64,
     /// Seed for procedural preview rendering when editing synthetic sample videos.
     preview_seed: u8,
+    /// No file is behind it. Only then there are the tools whose work is not written into a video:
+    /// more clips, a soundtrack, text and shapes. Telegram Desktop has them for stories.
+    sample: bool,
     /// Optional status/error message from FFmpeg export, draft I/O, or timeline ops.
     pub status_message: Option<String>,
 }
@@ -166,6 +170,7 @@ impl VideoEditorModalState {
         let initial_mods = initial.unwrap_or_default();
         let data = VideoEditorData::default();
         let path_ref = Path::new(&name);
+        let sample = !path_ref.is_absolute() && !path_ref.is_file();
 
         let model = if path_ref.is_file()
             && tg_editor::video::is_ffmpeg_available()
@@ -240,6 +245,7 @@ impl VideoEditorModalState {
             cover_tex: None,
             cover_tex_ms: -1,
             preview_seed: seed,
+            sample,
             status_message: None,
         }
     }
@@ -550,6 +556,9 @@ impl VideoEditorModalState {
             return;
         }
 
+        if !self.sample {
+            return;
+        }
         // Procedural thumbnail strip fallback for sample/offline videos.
         let count = 8usize;
         let tw = 48usize;
@@ -584,6 +593,10 @@ impl VideoEditorModalState {
                 color,
                 TextureOptions::LINEAR,
             ));
+            return;
+        }
+        if !self.sample {
+            self.cover_tex = None;
             return;
         }
         let dur = self.model.timeline.duration_ms().max(1) as f32;
@@ -754,10 +767,13 @@ impl VideoEditorModalState {
                 |ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(format!("Video Editor — {}", self.file_name))
-                                .strong()
-                                .size(15.0)
-                                .color(colors.bold_fg),
+                            egui::RichText::new(format!(
+                                "Video Editor — {}",
+                                name_of(&self.file_name)
+                            ))
+                            .strong()
+                            .size(15.0)
+                            .color(colors.bold_fg),
                         )
                         .truncate(),
                     );
@@ -831,9 +847,10 @@ impl VideoEditorModalState {
         ui.add_space(6.0);
 
         // 2b. Multi-Clip Sequence Timeline (`tg-editor::video::MultiClipTimeline` + `MultiClipSegmentPlayer`)
-        self.paint_multi_clip_timeline(ui, colors);
-
-        ui.add_space(6.0);
+        if self.sample {
+            self.paint_multi_clip_timeline(ui, colors);
+            ui.add_space(6.0);
+        }
 
         // 3. Quality / Resolution choice (`video_quality_slider.cpp`)
         if self.model.data.allow_quality {
@@ -957,6 +974,50 @@ impl VideoEditorModalState {
         ui.add_space(6.0);
 
         // 6. Audio Track Timeline (`audio_track_timeline.cpp`) & Scene Overlays (`scene_items.rs`)
+        if self.sample {
+            self.paint_sample_tools(ui, colors);
+        }
+
+        if let Some(ref msg) = self.status_message {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(msg)
+                    .size(11.5)
+                    .color(colors.attention_fg),
+            );
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let apply_btn_w = 96.0;
+                let (r, resp) =
+                    ui.allocate_exact_size(Vec2::new(apply_btn_w, 30.0), Sense::click());
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Apply Edit"));
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                ui.painter()
+                    .rect_filled(r, CornerRadius::same(6), colors.accent);
+                ui.painter().text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    "Apply Edit",
+                    FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+                if resp.clicked() {
+                    *outcome = Some(Some(self.finalize_outcome()));
+                }
+                ui.add_space(8.0);
+                if ui.button("Cancel").clicked() {
+                    *outcome = Some(None);
+                }
+            });
+        });
+    }
+
+    fn paint_sample_tools(&mut self, ui: &mut Ui, colors: &HistoryColors) {
         self.paint_audio_track_timeline(ui, colors);
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -1023,44 +1084,6 @@ impl VideoEditorModalState {
             }
         });
         self.paint_overlay_visibility_controls(ui, colors);
-
-        if let Some(ref msg) = self.status_message {
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(msg)
-                    .size(11.5)
-                    .color(colors.attention_fg),
-            );
-        }
-
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let apply_btn_w = 96.0;
-                let (r, resp) =
-                    ui.allocate_exact_size(Vec2::new(apply_btn_w, 30.0), Sense::click());
-                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Apply Edit"));
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                ui.painter()
-                    .rect_filled(r, CornerRadius::same(6), colors.accent);
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    "Apply Edit",
-                    FontId::proportional(13.0),
-                    Color32::WHITE,
-                );
-                if resp.clicked() {
-                    *outcome = Some(Some(self.finalize_outcome()));
-                }
-                ui.add_space(8.0);
-                if ui.button("Cancel").clicked() {
-                    *outcome = Some(None);
-                }
-            });
-        });
     }
 
     fn paint_volume_controls(&mut self, ui: &mut Ui, colors: &HistoryColors) {

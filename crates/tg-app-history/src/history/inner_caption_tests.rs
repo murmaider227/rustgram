@@ -208,3 +208,106 @@ fn the_menu_of_a_view_once_voice_message_does_not_offer_to_keep_it() {
     }
     assert!(ids.iter().any(|id| id == "delete"), "{ids:?}");
 }
+
+/// Every kind of media that has a caption.
+fn media_kinds() -> Vec<(&'static str, HistoryMedia)> {
+    use crate::history::backend::{AlbumItem, DocumentAttachment, VideoAttachment};
+    let rgb = ([0x50, 0x80, 0xB0], [0x20, 0x40, 0x60]);
+    let tile = |id| AlbumItem {
+        msg_id: MsgId(id),
+        width: 600,
+        height: 400,
+        stripped_thumb: None,
+        fallback_rgb: rgb,
+        video_duration_secs: None,
+        label: format!("tile {id}"),
+    };
+    let photo = message("", Some((600, 400))).media.expect("photo");
+    vec![
+        ("photo", photo),
+        ("album", HistoryMedia::Album(vec![tile(501), tile(502)])),
+        (
+            "video",
+            HistoryMedia::Video(VideoAttachment {
+                width: 640,
+                height: 360,
+                duration_secs: 5,
+                size_bytes: 10_000,
+                is_gif: false,
+                stripped_thumb: None,
+                fallback_rgb: rgb,
+                file_name: "clip.mp4".to_owned(),
+            }),
+        ),
+        (
+            "file",
+            HistoryMedia::Document(DocumentAttachment {
+                file_name: "plan.pdf".to_owned(),
+                size_bytes: 10_000,
+                mime_type: "application/pdf".to_owned(),
+                thumb_rgb: None,
+            }),
+        ),
+    ]
+}
+
+/// `invert_media`: the caption is above the photo, and the photo ends the bubble with the time on it.
+#[test]
+fn a_caption_goes_above_the_media_when_the_message_says_so() {
+    with_ui(|ui| {
+        for (kind, media) in media_kinds() {
+            let mut msg = message(CAPTION, None);
+            msg.media = Some(media);
+            let below = layout_of(ui, &msg);
+            assert!(below.media_rect.bottom() <= below.text_rect.y, "{kind}");
+            msg.extra.caption_above = true;
+            let above = layout_of(ui, &msg);
+            assert!(above.text_rect.bottom() <= above.media_rect.y, "{kind}");
+            let bubble = above.geometry;
+            assert!(above.text_rect.y > bubble.y, "{kind}: room above the text");
+            assert_eq!(above.media_rect.bottom(), bubble.bottom(), "{kind}");
+            let info = above.bottom_info_rect;
+            let on_media = info.y >= above.media_rect.y && info.bottom() <= bubble.bottom();
+            assert!(on_media, "{kind}: the time is on the media");
+            let (painted_h, _, _) = painted_rows(ui, &msg, above.text_rect.width as f32);
+            assert!(painted_h <= above.text_rect.height as f32 + 0.5, "{kind}");
+            // Without a text there is nothing to put above.
+            msg.text = TextWithEntities::default();
+            let bare = layout_of(ui, &msg);
+            msg.extra.caption_above = false;
+            assert_eq!(bare, layout_of(ui, &msg), "{kind}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "writes a picture; run with CAPTION_SHOTS set"]
+fn caption_above_picture() {
+    let Some(dir) = std::env::var_os("CAPTION_SHOTS") else {
+        return;
+    };
+    let mut messages = Vec::new();
+    for (index, (_, media)) in media_kinds().into_iter().enumerate() {
+        for above in [false, true] {
+            let mut msg = message("A caption of this one", None);
+            msg.id = MsgId(500 + 2 * index as i32 + i32::from(above));
+            msg.outgoing = index % 2 == 1;
+            msg.media = Some(media.clone());
+            msg.extra.caption_above = above;
+            messages.push(msg);
+        }
+    }
+    let peer = messages[0].peer_id;
+    let mut harness = crate::history::tests_photo_snap::build_photo_harness(
+        peer,
+        messages,
+        Vec::new(),
+        egui::Vec2::new(720.0, 2_300.0),
+        true,
+    );
+    for _ in 0..5 {
+        harness.step();
+    }
+    let path = std::path::Path::new(&dir).join("caption_above.png");
+    harness.render().expect("render").save(path).expect("save");
+}

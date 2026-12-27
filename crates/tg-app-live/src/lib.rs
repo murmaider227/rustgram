@@ -32,6 +32,7 @@ pub mod dialogs_actions;
 mod dialogs_delete;
 mod dialogs_loading;
 pub mod dice_pack;
+mod emoji_memory;
 pub mod emoji_pack;
 pub mod engagement;
 mod exit_drafts;
@@ -73,6 +74,8 @@ pub mod read_metrics;
 pub mod reply_preview;
 pub mod reply_targets;
 pub mod rich_message;
+mod saved_downloads;
+mod saved_music;
 pub mod search_and_info;
 mod section_sends;
 mod send_rights;
@@ -104,6 +107,7 @@ pub mod userpic_images;
 pub mod video_userpic;
 mod view_reports;
 pub mod wallet;
+mod web_download;
 pub mod web_page_view;
 pub mod web_proxy_carrier;
 pub mod web_thumb;
@@ -178,6 +182,8 @@ mod tests_payments_passport;
 mod tests_peer_management;
 #[cfg(test)]
 mod tests_peer_menu_caps;
+#[cfg(test)]
+mod tests_place_pages;
 #[cfg(test)]
 mod tests_preview_spoilers;
 #[cfg(test)]

@@ -32,7 +32,8 @@ pub use messages::{
 pub use peers::{
     admin_rights_from_tl, admin_rights_to_tl, apply_tl_chat, apply_tl_chat_full, apply_tl_user,
     apply_tl_user_full, apply_tl_users_and_chats, banned_rights_from_tl, banned_rights_to_tl,
-    dialog_key_from_tl, emoji_status_from_tl, input_channel_for, input_dialog_peer_for,
-    input_peer_for, input_peer_to_input_channel, input_user_for, peer_id_from_input_peer,
-    peer_id_from_tl, peer_notify_settings_from_tl, peer_to_tl, user_status_from_tl,
+    chat_wallpaper_from_tl, dialog_key_from_tl, emoji_status_from_tl, input_channel_for,
+    input_dialog_peer_for, input_peer_for, input_peer_to_input_channel, input_user_for,
+    peer_id_from_input_peer, peer_id_from_tl, peer_notify_settings_from_tl, peer_to_tl,
+    user_status_from_tl,
 };

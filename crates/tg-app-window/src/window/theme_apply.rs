@@ -2,7 +2,7 @@
 //! toggle, and following the system dark mode.
 //!
 //! Port of `settings/sections/settings_chat.cpp` (`SetupDefaultThemes`, its `apply` lambda),
-//! `window/themes/window_theme.cpp` (`ToggleNightMode`, `ToggleNightModeWithConfirmation`,
+//! `window/themes/window_theme.cpp` (`KeepApplied`, `reapplyWithNightMode`, `ToggleNightMode`, `ToggleNightModeWithConfirmation`,
 //! `ChatBackground::nightModeChangeAllowed`), `core/application.cpp` (`checkSystemDarkMode`)
 //! and the night toggle of `window/window_main_menu.cpp`.
 //!
@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 use tg_theme::{Color as ThemeColor, EmbeddedType, ToggleDecision};
 
 use tg_app_core::stand_in::settings::ShellSettings;
+use tg_app_core::themes::store::ThemeStore;
+use tg_app_settings::themes::{
+    BackgroundConfig, ChatBackground, LoadedTheme, embedded_background, embedded_type_of,
+};
+use tg_theme::SavedTheme;
 
 use super::WindowController;
 use crate::window::layer_stack::ModalBox;
@@ -61,16 +66,53 @@ enum PendingNightSwitch {
     },
 }
 
-/// Follow-system state of one window.
+/// Which wallpaper the chats get together with a theme.
+#[derive(Debug, Clone)]
+enum WallpaperChoice {
+    /// The chosen one stays.
+    Stay,
+    /// The background of the theme (`setTestingTheme`, `setTestingDefaultTheme`).
+    OfTheme,
+    /// The one saved for the mode, else the background of the theme (`readBackground`).
+    Saved,
+    /// Exactly this one.
+    This(Box<BackgroundConfig>),
+}
+
+/// The background a theme brings along, on its way to the chats.
+#[derive(Debug, Clone)]
+struct BackgroundChange {
+    of_theme: Option<BackgroundConfig>,
+    choice: WallpaperChoice,
+}
+
+/// The look before a theme went on trial ("Keep this theme?", TGB-2984).
 #[derive(Debug)]
+struct Trial {
+    palette: tg_theme::Palette,
+    file_theme: Option<Box<SavedTheme>>,
+    /// The background of that theme and the chosen wallpaper.
+    background: Option<(Option<BackgroundConfig>, BackgroundConfig)>,
+    /// What to save when the theme is kept.
+    kept: Option<Box<SavedTheme>>,
+}
+
+/// Theme state of one window that is not in its `ThemeManager`.
 pub(super) struct ThemeFollow {
-    /// The theme before a Theme Studio theme went on trial ("Keep this theme?", TGB-2984).
-    trial_previous: Option<Box<tg_theme::Palette>>,
+    trial: Option<Box<Trial>>,
+    /// `tdata`, where the theme and the wallpaper are saved. `None` in the demo and in tests.
+    store: Option<ThemeStore>,
+    /// The applied theme when it is a file or cloud theme.
+    file_theme: Option<Box<SavedTheme>>,
+    /// The chats still have to be told.
+    background_change: Option<BackgroundChange>,
     source: SystemDarkSource,
     /// Last value read from the platform.
     platform_dark: Option<bool>,
     platform_read_at: Option<Instant>,
     pending: Option<PendingNightSwitch>,
+    /// The chats were told the background of the theme once.
+    background_known: bool,
     /// Theme generation a repaint was last requested for.
     repaint_generation: u64,
 }
@@ -78,7 +120,11 @@ pub(super) struct ThemeFollow {
 impl ThemeFollow {
     pub(super) const fn new() -> Self {
         Self {
-            trial_previous: None,
+            trial: None,
+            store: None,
+            file_theme: None,
+            background_change: None,
+            background_known: false,
             source: SystemDarkSource::Auto,
             platform_dark: None,
             platform_read_at: None,
@@ -118,8 +164,12 @@ impl WindowController {
                 self.theme_manager.set_palette(*palette);
                 AppThemesHost::note_window_theme(ctx, self.theme_manager.generation());
             }
-            Some(StudioThemeChange::Test(palette)) => {
-                self.start_theme_trial(*palette);
+            Some(StudioThemeChange::Test(theme)) => {
+                self.start_file_theme_trial(*theme);
+                AppThemesHost::note_window_theme(ctx, self.theme_manager.generation());
+            }
+            Some(StudioThemeChange::Keep(theme)) => {
+                self.keep_file_theme(*theme);
                 AppThemesHost::note_window_theme(ctx, self.theme_manager.generation());
             }
             Some(StudioThemeChange::Embedded(kind)) => self.choose_embedded_theme(kind, None),
@@ -137,8 +187,13 @@ impl WindowController {
     /// file, then `WarningWidget`). A trial started during another one keeps the first
     /// theme to revert to.
     pub(super) fn start_theme_trial(&mut self, palette: tg_theme::Palette) {
-        if self.theme_follow.trial_previous.is_none() {
-            self.theme_follow.trial_previous = Some(Box::new(self.theme_manager.palette().clone()));
+        if self.theme_follow.trial.is_none() {
+            self.theme_follow.trial = Some(Box::new(Trial {
+                palette: self.theme_manager.palette().clone(),
+                file_theme: self.theme_follow.file_theme.clone(),
+                background: None,
+                kept: None,
+            }));
         }
         self.theme_manager.set_palette(palette);
         self.layer_stack.show_box(ModalBox::KeepTheme {
@@ -148,10 +203,232 @@ impl WindowController {
 
     /// "Keep changes" (`KeepApplied`) or "Revert" (`Revert`) for a theme on trial.
     pub(super) fn finish_theme_trial(&mut self, keep: bool) {
-        if let Some(previous) = self.theme_follow.trial_previous.take()
-            && !keep
+        let Some(trial) = self.theme_follow.trial.take() else {
+            return;
+        };
+        if keep {
+            if let Some(kept) = trial.kept {
+                self.save_theme(&kept);
+                self.theme_follow.file_theme = Some(kept);
+            }
+            return;
+        }
+        let (kind, accent) = (
+            self.theme_manager.embedded_type(),
+            self.theme_manager.accent(),
+        );
+        let built_in = tg_theme::prepare_embedded_palette(kind, accent);
+        if built_in.is_ok_and(|palette| palette == trial.palette) {
+            self.theme_manager.set_embedded(kind, accent);
+        } else {
+            self.theme_manager.set_palette(trial.palette);
+        }
+        self.theme_follow.file_theme = trial.file_theme;
+        self.theme_follow.background_change =
+            trial.background.map(|(of_theme, chosen)| BackgroundChange {
+                of_theme,
+                choice: WallpaperChoice::This(Box::new(chosen)),
+            });
+    }
+
+    /// Tries a theme file that was opened from a chat; `false`: it is not a theme.
+    pub(super) fn try_theme_file(&mut self, bytes: &[u8], file_name: &str) -> bool {
+        match LoadedTheme::from_file(bytes, file_name, tg_theme::CloudTheme::default()) {
+            Ok(theme) => {
+                self.start_file_theme_trial(theme);
+                true
+            }
+            Err(err) => {
+                tracing::warn!(%err, "the theme file does not load");
+                false
+            }
+        }
+    }
+
+    /// `Window::Theme::Apply` of a theme file with "Keep this theme?".
+    fn start_file_theme_trial(&mut self, theme: LoadedTheme) {
+        self.start_theme_trial(theme.palette);
+        self.theme_follow.background_change = Some(BackgroundChange {
+            choice: if theme.background.is_some() {
+                WallpaperChoice::OfTheme
+            } else {
+                WallpaperChoice::Stay
+            },
+            of_theme: theme.background,
+        });
+        if let Some(trial) = &mut self.theme_follow.trial {
+            trial.kept = Some(Box::new(theme.saved));
+        }
+    }
+
+    /// Applies a theme and saves it at once (`Apply` + `KeepApplied`).
+    fn keep_file_theme(&mut self, theme: LoadedTheme) {
+        self.theme_follow.trial = None;
+        self.theme_manager.set_palette(theme.palette);
+        self.save_theme(&theme.saved);
+        self.theme_follow.file_theme = Some(Box::new(theme.saved));
+        self.theme_follow.background_change = Some(BackgroundChange {
+            choice: match (theme.wallpaper, &theme.background) {
+                (Some(wallpaper), _) => WallpaperChoice::This(Box::new(wallpaper)),
+                (None, Some(_)) => WallpaperChoice::OfTheme,
+                (None, None) => WallpaperChoice::Stay,
+            },
+            of_theme: theme.background,
+        });
+    }
+
+    /// Writes the theme of the present mode (`Local::writeTheme`).
+    fn save_theme(&mut self, theme: &SavedTheme) {
+        let night = self.theme_manager.night_mode_state().is_night_mode();
+        if embedded_type_of(theme).is_none() {
+            // The screens before the account is open know the built-in themes only: they take
+            // the one of the same mode.
+            let near = self.theme_manager.saved_embedded(night);
+            self.settings.record_theme(near.kind, near.accent);
+            self.mark_settings_dirty();
+        }
+        if let Some(store) = &self.theme_follow.store {
+            store.write_theme(night, theme);
+            store.set_night_mode(night);
+        }
+    }
+
+    /// Applies a built-in theme with its own background and saves both.
+    pub fn apply_theme(&mut self, kind: EmbeddedType, accent: Option<ThemeColor>) {
+        self.theme_manager.set_embedded(kind, accent);
+        self.settings.record_theme(kind, accent);
+        self.mark_settings_dirty();
+        self.theme_follow.trial = None;
+        self.theme_follow.file_theme = None;
+        self.theme_follow.background_change = Some(BackgroundChange {
+            of_theme: embedded_background(kind, accent),
+            choice: WallpaperChoice::OfTheme,
+        });
+        if self.theme_follow.store.is_some() {
+            self.save_theme(&LoadedTheme::embedded(kind, accent).saved);
+        }
+    }
+
+    /// Connects the window to `tdata` and shows the theme and the wallpaper that are saved
+    /// there. A profile that has none keeps the theme of the window.
+    pub fn set_theme_store(&mut self, store: ThemeStore) {
+        let saved = store.has_saved_look();
+        let (kind, accent) = (
+            self.theme_manager.embedded_type(),
+            self.theme_manager.accent(),
+        );
+        self.theme_follow.store = Some(store);
+        if saved {
+            self.load_saved_look(WallpaperChoice::Saved);
+        } else if (kind, accent) != (EmbeddedType::Default, None) {
+            self.save_theme(&LoadedTheme::embedded(kind, accent).saved);
+        }
+    }
+
+    /// Whether [`Self::set_theme_store`] was called.
+    #[must_use]
+    pub const fn has_theme_store(&self) -> bool {
+        self.theme_follow.store.is_some()
+    }
+
+    fn load_saved_look(&mut self, wallpaper: WallpaperChoice) {
+        let Some(store) = self.theme_follow.store.clone() else {
+            return;
+        };
+        let night = store.night_mode();
+        self.show_saved_theme(&store, night, wallpaper);
+    }
+
+    /// Shows the theme saved for the mode (`InitialLoadTheme`, `reapplyWithNightMode`).
+    fn show_saved_theme(&mut self, store: &ThemeStore, night: bool, wallpaper: WallpaperChoice) {
+        let saved = store.read_theme(night);
+        let missing = saved.is_none();
+        self.theme_follow.trial = None;
+        self.theme_follow.file_theme = None;
+        let embedded = match &saved {
+            None => Some(if night {
+                EmbeddedType::Night
+            } else {
+                EmbeddedType::Default
+            }),
+            Some(saved) => embedded_type_of(saved),
+        };
+        let of_theme = if let Some(kind) = embedded {
+            let accent = store.accent(kind);
+            self.theme_manager.set_embedded(kind, accent);
+            embedded_background(kind, accent)
+        } else if let Some(theme) = saved.and_then(|saved| LoadedTheme::from_saved(saved, night)) {
+            self.theme_manager.set_palette(theme.palette);
+            self.theme_follow.file_theme = Some(Box::new(theme.saved));
+            theme.background
+        } else {
+            let near = self.theme_manager.saved_embedded(night);
+            self.theme_manager.set_embedded(near.kind, near.accent);
+            embedded_background(near.kind, near.accent)
+        };
+        self.theme_manager
+            .night_mode_state_mut()
+            .set_night_mode(night);
+        if night && missing {
+            // `reapplyWithNightMode`: the first switch to night writes the default night theme.
+            self.save_theme(&LoadedTheme::embedded(EmbeddedType::Night, None).saved);
+        }
+        self.theme_follow.background_change = Some(BackgroundChange {
+            of_theme,
+            choice: wallpaper,
+        });
+    }
+
+    /// Hands the background of a new theme to the chats and saves a wallpaper that was chosen.
+    fn sync_wallpaper(&mut self, background: &mut ChatBackground) {
+        let night = self.theme_manager.night_mode_state().is_night_mode();
+        let follow = &mut self.theme_follow;
+        if !std::mem::replace(&mut follow.background_known, true)
+            && follow.background_change.is_none()
+            && background.theme_background().is_none()
         {
-            self.theme_manager.set_palette(*previous);
+            let theme = &self.theme_manager;
+            background
+                .set_theme_background(embedded_background(theme.embedded_type(), theme.accent()));
+        }
+        if let Some(change) = follow.background_change.take() {
+            if let Some(trial) = &mut follow.trial
+                && trial.background.is_none()
+            {
+                trial.background = Some((
+                    background.theme_background().cloned(),
+                    background.chosen().clone(),
+                ));
+            }
+            background.set_theme_background(change.of_theme);
+            match change.choice {
+                WallpaperChoice::Stay => {}
+                WallpaperChoice::OfTheme => background.set_global(BackgroundConfig::of_theme()),
+                WallpaperChoice::This(config) => background.set_global(*config),
+                WallpaperChoice::Saved => {
+                    let saved = follow.store.as_ref().map(|store| {
+                        store.read_background(night).map_or_else(
+                            BackgroundConfig::of_theme,
+                            |saved| {
+                                let tile = store.tile(night);
+                                BackgroundConfig::from_saved(saved.paper, saved.image, tile)
+                            },
+                        )
+                    });
+                    if let Some(saved) = saved {
+                        background.restore_global(saved);
+                    }
+                }
+            }
+        }
+        // While a theme is on trial nothing is saved: "Revert" takes its wallpaper back too.
+        if follow.trial.is_none()
+            && let Some(chosen) = background.take_unsaved_global()
+            && let Some(store) = &follow.store
+        {
+            let image = chosen.image_to_save();
+            store.set_tile(night, background.global_config().tiled && image.is_some());
+            store.write_background(night, &chosen.paper_to_save(), image.as_ref());
         }
     }
 
@@ -183,6 +460,15 @@ impl WindowController {
         let theirs = from.restored_theme_manager();
         self.settings.day_theme.clone_from(&from.day_theme);
         self.settings.night_theme.clone_from(&from.night_theme);
+        if self.theme_follow.store.is_some() {
+            self.settings.theme_mode = from.theme_mode;
+            self.settings
+                .embedded_theme
+                .clone_from(&from.embedded_theme);
+            self.settings.accent_rgb = from.accent_rgb;
+            self.load_saved_look(WallpaperChoice::Stay);
+            return;
+        }
         for night in [false, true] {
             self.theme_manager.remember(theirs.saved_embedded(night));
         }
@@ -232,10 +518,11 @@ impl WindowController {
     /// flag: the chat history is not painted while Settings covers it or no chat is open, and
     /// the wallpaper thumbnail in Chat settings must still follow the theme (TGB-2962).
     /// tdesktop's `ChatBackground` learns the theme through its own `ApplyingTheme` update.
-    pub(super) fn sync_chat_background_dark_mode(&self, ctx: &egui::Context) {
+    pub(super) fn sync_chat_background(&mut self, ctx: &egui::Context) {
         let dark = self.theme_manager.is_dark();
         if let Ok(mut background) = tg_app_settings::themes::active_chat_background(ctx).lock() {
             background.set_dark_mode(dark);
+            self.sync_wallpaper(&mut background);
         }
     }
 
@@ -246,6 +533,8 @@ impl WindowController {
         let generation = self.theme_manager.generation();
         if self.theme_follow.repaint_generation != generation {
             self.theme_follow.repaint_generation = generation;
+            self.main_widget.custom_palette =
+                self.theme_manager.custom_palette().cloned().map(Box::new);
             ctx.request_repaint();
         }
     }
@@ -253,7 +542,26 @@ impl WindowController {
     /// Switches to the theme saved for day or night mode and persists it
     /// (`Window::Theme::ToggleNightMode` + `KeepApplied`).
     pub(super) fn set_night_mode_and_keep(&mut self, night: bool) {
-        self.theme_manager.set_night_mode(night);
+        if self.theme_manager.night_mode_state().is_night_mode() == night
+            && self.theme_manager.is_dark() == night
+        {
+            return;
+        }
+        if let Some(store) = self.theme_follow.store.clone() {
+            self.show_saved_theme(&store, night, WallpaperChoice::Saved);
+            store.set_night_mode(night);
+        } else {
+            self.theme_manager.set_night_mode(night);
+            self.theme_follow.trial = None;
+            self.theme_follow.file_theme = None;
+            self.theme_follow.background_change = Some(BackgroundChange {
+                of_theme: embedded_background(
+                    self.theme_manager.embedded_type(),
+                    self.theme_manager.accent(),
+                ),
+                choice: WallpaperChoice::Stay,
+            });
+        }
         self.settings.record_theme(
             self.theme_manager.embedded_type(),
             self.theme_manager.accent(),

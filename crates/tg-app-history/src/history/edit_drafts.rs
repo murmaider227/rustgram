@@ -2,7 +2,7 @@
 //! a restart, and opens again with the chat (`HistoryWidget::saveFieldToHistoryLocalDraft`,
 //! `applyDraft`, `Data::DraftKey::LocalEdit`).
 
-use tg_app_core::history::backend::{EditDraft, HistoryBackend};
+use tg_app_core::history::backend::{EditDraft, HistoryBackend, SendPlace};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 use super::HistoryWidget;
@@ -21,9 +21,12 @@ pub(super) struct EditDrafts {
     seen: Option<EditDraft>,
     timer: DraftSaveScheduler,
     next_check_ms: u64,
-    /// Texts the server was asked to save (`Data::Draft::saveRequestId`).
-    saving: Vec<(PeerId, EditDraft)>,
 }
+
+/// Texts the server was asked to save (`Data::Draft::saveRequestId`): the place whose field they
+/// are from, the chat of the message, and the edit.
+#[derive(Default)]
+pub(super) struct SavingEdits(Vec<(SendPlace, PeerId, EditDraft)>);
 
 impl EditDrafts {
     /// Another chat was opened: its edit is looked for at once.
@@ -34,11 +37,35 @@ impl EditDrafts {
         self.next_check_ms = 0;
     }
 
-    /// The edit in the field went to the server.
-    pub(super) fn saving(&mut self, peer_id: PeerId, compose: &ComposeControls) {
-        if let Some(edit) = compose.edit_draft() {
-            self.saving.push((peer_id, edit));
+    /// Stores the edit in the field, or that there is none any more.
+    pub(super) fn save_now(
+        &mut self,
+        place: SendPlace,
+        compose: &ComposeControls,
+        backend: &mut dyn HistoryBackend,
+    ) {
+        let current = compose.edit_draft();
+        if !place.thread.peer_id().is_zero() && current != self.stored {
+            backend.save_place_edit(place, current.clone());
+            self.stored = current;
         }
+        self.timer.reset();
+    }
+}
+
+impl SavingEdits {
+    /// The edit in the field of `place` went to the server.
+    pub(super) fn saving(&mut self, place: SendPlace, peer_id: PeerId, compose: &ComposeControls) {
+        if let Some(edit) = compose.edit_draft() {
+            self.0.push((place, peer_id, edit));
+        }
+    }
+
+    /// Whether the server was asked to save this very text.
+    fn is_saving(&self, place: SendPlace, edit: &EditDraft) -> bool {
+        self.0
+            .iter()
+            .any(|(of, _, sent)| *of == place && sent == edit)
     }
 
     /// The server answered the oldest edit of this message that waits. Returns whether a later one
@@ -51,37 +78,18 @@ impl EditDrafts {
         saved: bool,
         backend: &mut dyn HistoryBackend,
     ) -> bool {
-        let Some(index) = self
-            .saving
-            .iter()
-            .position(|(peer, edit)| (*peer, edit.msg_id) == (peer_id, msg_id))
-        else {
+        let of_message = |(_, peer, edit): &(SendPlace, PeerId, EditDraft)| {
+            (*peer, edit.msg_id) == (peer_id, msg_id)
+        };
+        let Some(index) = self.0.iter().position(of_message) else {
             return false;
         };
-        let (_, submitted) = self.saving.remove(index);
-        let edited_again = self
-            .saving
-            .iter()
-            .any(|(peer, edit)| (*peer, edit.msg_id) == (peer_id, msg_id));
-        if saved && !edited_again && backend.load_edit_draft(peer_id).as_ref() == Some(&submitted) {
-            backend.save_edit_draft(peer_id, None);
+        let (place, _, submitted) = self.0.remove(index);
+        let edited_again = self.0.iter().any(of_message);
+        if saved && !edited_again && backend.load_place_edit(place).as_ref() == Some(&submitted) {
+            backend.save_place_edit(place, None);
         }
         edited_again
-    }
-
-    /// Stores the edit in the field, or that there is none any more.
-    pub(super) fn save_now(
-        &mut self,
-        peer_id: PeerId,
-        compose: &ComposeControls,
-        backend: &mut dyn HistoryBackend,
-    ) {
-        let current = compose.edit_draft();
-        if !peer_id.is_zero() && current != self.stored {
-            backend.save_edit_draft(peer_id, current.clone());
-            self.stored = current;
-        }
-        self.timer.reset();
     }
 }
 
@@ -89,19 +97,19 @@ impl HistoryWidget {
     /// Keeps the stored edit of the open chat and its field in step. Call every frame.
     pub(super) fn sync_open_edit(
         &mut self,
-        peer_id: PeerId,
+        place: SendPlace,
         backend: &mut dyn HistoryBackend,
         ctx: &egui::Context,
         now_ms: u64,
     ) {
         let current = self.compose.edit_draft();
         if current.is_none() && self.edits.stored.is_none() {
-            self.resume_stored_edit(peer_id, backend, now_ms);
+            self.resume_stored_edit(place, backend, now_ms);
             return;
         }
         if current.is_none() {
             // Saved or cancelled: it must not come back.
-            self.edits.save_now(peer_id, &self.compose, backend);
+            self.edits.save_now(place, &self.compose, backend);
             self.edits.seen = None;
             return;
         }
@@ -110,31 +118,27 @@ impl HistoryWidget {
             self.edits.timer.mark_edited(now_ms);
         }
         if self.edits.timer.poll(now_ms) != DraftSaveDue::None {
-            self.edits.save_now(peer_id, &self.compose, backend);
+            self.edits.save_now(place, &self.compose, backend);
         } else if self.edits.timer.is_dirty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(SAVE_DRAFT_TIMEOUT_MS));
         }
     }
 
-    fn resume_stored_edit(&mut self, peer_id: PeerId, backend: &dyn HistoryBackend, now_ms: u64) {
+    fn resume_stored_edit(&mut self, place: SendPlace, backend: &dyn HistoryBackend, now_ms: u64) {
         let busy = matches!(self.compose.mode, ComposeMode::Forward { .. })
             || self.compose.recording_voice
-            || self.compose.voice_recorder.is_active();
+            || self.compose.is_recording();
         if busy || now_ms < self.edits.next_check_ms {
             return;
         }
         self.edits.next_check_ms = now_ms + CHECK_INTERVAL_MS;
-        let Some(edit) = backend.load_edit_draft(peer_id) else {
+        let Some(edit) = backend.load_place_edit(place) else {
             return;
         };
         let preview = self
             .find_loaded_message(edit.msg_id)
             .map_or_else(|| edit.text.text.clone(), |m| m.preview_snippet());
-        let saving = self
-            .edits
-            .saving
-            .iter()
-            .any(|(peer, submitted)| *peer == peer_id && *submitted == edit);
+        let saving = self.saving_edits.is_saving(place, &edit);
         self.edits.stored = Some(edit.clone());
         self.edits.seen = Some(edit.clone());
         self.compose.resume_edit(edit, preview, saving);
@@ -167,7 +171,7 @@ mod tests {
         widget
             .compose
             .start_edit(MsgId(7), "half an edit".to_owned(), "old".to_owned());
-        widget.sync_open_edit(first(), backend, &ctx, 0);
+        widget.sync_open_edit(SendPlace::chat(first()), backend, &ctx, 0);
         (widget, ctx)
     }
 
@@ -182,13 +186,13 @@ mod tests {
         let mut widget = HistoryWidget::new();
         widget.active_peer = first();
         widget.compose.text = "typed before".to_owned();
-        widget.sync_open_edit(first(), &mut backend, &ctx, 0);
+        widget.sync_open_edit(SendPlace::chat(first()), &mut backend, &ctx, 0);
         assert_eq!(widget.compose.edit_draft(), Some(edit("half an edit")));
         widget.compose.cancel_mode();
         assert_eq!(widget.compose.text, "typed before");
-        widget.sync_open_edit(first(), &mut backend, &ctx, 10);
+        widget.sync_open_edit(SendPlace::chat(first()), &mut backend, &ctx, 10);
         assert_eq!(backend.load_edit_draft(first()), None, "it was cancelled");
-        widget.sync_open_edit(first(), &mut backend, &ctx, 10_000);
+        widget.sync_open_edit(SendPlace::chat(first()), &mut backend, &ctx, 10_000);
         assert_eq!(widget.compose.edit_draft(), None);
     }
 
@@ -197,7 +201,7 @@ mod tests {
         let mut backend = MockHistoryStore::new();
         let (mut widget, ctx) = editing(&mut backend);
         assert_eq!(backend.load_edit_draft(first()), None);
-        widget.sync_open_edit(first(), &mut backend, &ctx, 5_000);
+        widget.sync_open_edit(SendPlace::chat(first()), &mut backend, &ctx, 5_000);
         assert_eq!(backend.load_edit_draft(first()), Some(edit("half an edit")));
     }
 
@@ -205,18 +209,24 @@ mod tests {
     fn an_edit_saved_after_its_chat_was_left_is_forgotten() {
         let mut backend = MockHistoryStore::new();
         let (mut widget, _ctx) = editing(&mut backend);
-        widget.edits.saving(first(), &widget.compose);
+        widget
+            .saving_edits
+            .saving(SendPlace::chat(first()), first(), &widget.compose);
         widget.save_open_draft(&mut backend);
         widget.active_peer = PeerId::from_user(1002);
-        widget.edits.answered(first(), MsgId(7), true, &mut backend);
+        widget
+            .saving_edits
+            .answered(first(), MsgId(7), true, &mut backend);
         assert_eq!(backend.load_edit_draft(first()), None);
 
         // A refused one stays for the next visit.
         let (mut widget, _ctx) = editing(&mut backend);
-        widget.edits.saving(first(), &widget.compose);
+        widget
+            .saving_edits
+            .saving(SendPlace::chat(first()), first(), &widget.compose);
         widget.save_open_draft(&mut backend);
         widget
-            .edits
+            .saving_edits
             .answered(first(), MsgId(7), false, &mut backend);
         assert_eq!(backend.load_edit_draft(first()), Some(edit("half an edit")));
     }

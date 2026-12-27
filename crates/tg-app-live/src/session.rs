@@ -38,7 +38,7 @@ use crate::convert::{
     dialog_item_from_session, draft_from_history, from_data_msg, from_data_peer,
     history_messages_ordered, history_typing_to_send_progress, known_peer_ids,
     message_to_audio_track_metadata, message_to_history_message_with_stickers,
-    message_to_stand_in_item, message_to_viewer_media_item, now_unix_i32, peer_dialog_kind,
+    message_to_stand_in_item, message_to_viewer_media_items, now_unix_i32, peer_dialog_kind,
     peer_display_title, peer_status_text, peer_to_auth_user, peer_to_history_peer_info,
     peer_to_info_profile, peer_to_notify_info, peer_to_peer_summary, peer_to_settings_ref,
     privacy_key_to_tl, privacy_rule_to_tl, privacy_rules_from_tl, self_profile_from_session,
@@ -68,7 +68,7 @@ use tg_app_core::history::backend::{
 };
 use tg_app_core::history::pending_sends::{
     BackgroundFailure, EditDraft, EditStart, FinishedSubmit, ForwardDraft, LocalField, RefusedSend,
-    SendPlace,
+    SendAction, SendPlace,
 };
 use tg_app_core::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, CreatePollRequest, ForumTopic, ForwardOptions,
@@ -112,6 +112,8 @@ pub use tg_app_core::core_types::session_ids::PendingChatOpen;
 
 /// Shared mutable cache synchronized between all clones of [`LiveSession`].
 pub(super) struct LiveSessionCache {
+    /// How many views show the messages of a chat.
+    open_histories: HashMap<PeerId, usize>,
     pub(super) proxy_enabled: bool,
     pub(super) archive_collapsed: bool,
     pub(super) phone_hidden: bool,
@@ -186,6 +188,7 @@ impl LiveSessionCache {
 
     fn new() -> Self {
         Self {
+            open_histories: HashMap::new(),
             proxy_enabled: false,
             archive_collapsed: false,
             phone_hidden: false,
@@ -298,7 +301,11 @@ const fn direction_code(direction: LoadDirection) -> u8 {
 pub(super) struct LiveChatHelpersView {
     pub(super) recent_emoji: Arc<Mutex<RecentEmojiStore>>,
     pub(super) emoji_keywords: Arc<Mutex<EmojiKeywords>>,
+    /// What the panel of this handle shows; [`Self::shared_variants`] is the truth.
     pub(super) emoji_variants: EmojiVariants,
+    pub(super) shared_variants: Arc<Mutex<EmojiVariants>>,
+    /// Recent emoji or skin tones changed and are not in the settings yet.
+    pub(super) emoji_memory_changed: Arc<std::sync::atomic::AtomicBool>,
     pub(super) recent_hashtags: RecentHashtags,
     pub(super) autocomplete_users: Vec<UserInfo>,
     pub(super) autocomplete_last_authors: Vec<ChatUserId>,
@@ -315,6 +322,8 @@ impl LiveChatHelpersView {
             recent_emoji: Arc::new(Mutex::new(RecentEmojiStore::new())),
             emoji_keywords: Arc::new(Mutex::new(keywords)),
             emoji_variants: EmojiVariants::default(),
+            shared_variants: Arc::default(),
+            emoji_memory_changed: Arc::default(),
             recent_hashtags: RecentHashtags::new(),
             autocomplete_users: Vec::new(),
             autocomplete_last_authors: Vec::new(),
@@ -392,6 +401,7 @@ pub struct LiveSession {
     pub(crate) profile_photos: crate::profile_photos::ProfilePhotos,
     /// Files saved, opened or uploaded in the background.
     pub(crate) transfers: crate::transfers::Transfers,
+    pub(crate) profile_reads: crate::saved_music::ProfileReads,
     /// The upload this handle works for (only in the thread of a transfer).
     pub(crate) upload_watch: Option<crate::transfers::Watch>,
     /// Account id stamped on this session's notifications (`session->uniqueId()`).
@@ -430,6 +440,7 @@ impl Clone for LiveSession {
             ui_reads: self.ui_reads.clone(),
             profile_photos: self.profile_photos.clone(),
             transfers: self.transfers.clone(),
+            profile_reads: self.profile_reads.clone(),
             upload_watch: self.upload_watch.clone(),
             session_id: self.session_id,
         }
@@ -480,6 +491,7 @@ impl LiveSession {
             ui_reads: crate::ui_reads::UiReadCache::default(),
             profile_photos: crate::profile_photos::ProfilePhotos::default(),
             transfers: crate::transfers::Transfers::default(),
+            profile_reads: crate::saved_music::ProfileReads::default(),
             upload_watch: None,
             session_id,
         };
@@ -1412,15 +1424,11 @@ impl LiveSession {
             messages.sort_by_key(|full_id| !full_id.msg.is_server());
             messages.into_iter().find_map(|full_id| {
                 let msg = session.message(full_id)?;
-                let media = msg.media()?;
-                let matches = match media {
+                let media = msg.media()?.shown().into_iter().find(|media| match media {
                     MessageMedia::Photo(p) => p.id.0 == id.0,
                     MessageMedia::Document(d) => d.id.0 == id.0,
                     _ => false,
-                };
-                if !matches {
-                    return None;
-                }
+                })?;
                 message_media_to_location(media).map(|loc| (full_id.peer, msg.id, loc))
             })
         });
@@ -1428,6 +1436,82 @@ impl LiveSession {
             self.profile_photo_location(id)
                 .map(|(owner, loc)| (owner, DataMsgId(0), loc))
         })
+    }
+
+    /// Reads a whole file from the cache or the server. Waits for it.
+    fn read_file(
+        &self,
+        peer_id: DataPeerId,
+        msg_id: DataMsgId,
+        resolved: ResolvedMediaLocation,
+    ) -> anyhow::Result<Vec<u8>> {
+        let (cache_key, tag) = blob_key(&resolved);
+        if let Some(ref key) = cache_key
+            && let Some(cached) = self.media_cache.get_blob(key)
+            && is_whole(&resolved, &cached)
+        {
+            return Ok(cached);
+        }
+        // An expired `file_reference` is fetched again from the message: view-once media is
+        // often opened long after it came.
+        let origin = tg_media::transfer::FileOrigin {
+            peer_id: Some(peer_id.0),
+            msg_id: (msg_id.0 != 0).then_some(msg_id.0 as i32),
+            sticker_set_id: None,
+        };
+        let rpc = self.runtime.rpc().clone();
+        let session = Arc::clone(self.runtime.session());
+        let location = resolved.location.clone();
+        let bytes = block_on_runtime(self.runtime.tokio_handle(), async move {
+            crate::media::download_file_bytes_with_refresh_async(
+                &rpc,
+                &session,
+                origin,
+                resolved.dc_id,
+                location,
+                (resolved.size > 0).then_some(resolved.size),
+                |_, _| {},
+            )
+            .await
+        })?;
+        if !is_whole(&resolved, &bytes) {
+            return Err(anyhow!(
+                "the download broke off after {} of {} bytes",
+                bytes.len(),
+                resolved.size
+            ));
+        }
+        if let Some(ref key) = cache_key {
+            let _ = self.media_cache.put_blob(key, tag, &bytes);
+        }
+        Ok(bytes)
+    }
+
+    /// A small picture of a photo or video of a message or a profile: the one of the chat's
+    /// media grid, from the cache or the server.
+    fn load_media_thumb(&self, id: MediaItemId) -> anyhow::Result<Vec<u8>> {
+        self.keep_ttl_item_off_disk(id);
+        let (peer_id, msg_id, resolved) = self
+            .read_session(|session| {
+                session
+                    .messages_with_media(id.0)
+                    .into_iter()
+                    .find_map(|full_id| {
+                        let shown = session.message(full_id)?.media()?.shown();
+                        let location = shown.into_iter().find_map(|media| match media {
+                            MessageMedia::Photo(photo) if photo.id.0 == id.0 => {
+                                crate::media::photo_thumb_location(photo)
+                            }
+                            MessageMedia::Document(doc) if doc.id.0 == id.0 => {
+                                crate::media::document_thumb_location(doc)
+                            }
+                            _ => None,
+                        })?;
+                        Some((full_id.peer, full_id.msg, location))
+                    })
+            })
+            .ok_or_else(|| anyhow!("media item {} has no small picture", id.0))?;
+        self.read_file(peer_id, msg_id, resolved)
     }
 
     /// Media with a self-destruct timer leaves the program in no way.
@@ -2967,10 +3051,24 @@ impl LiveSession {
         limit_before: usize,
         limit_after: usize,
     ) -> HistorySlice {
-        let data_peer = to_data_peer(peer_id);
         // Clear pending deltas right before snapshotting `Session` so events already reflected
         // in the returned slice are not replayed, while events arriving afterward stay queued.
-        self.bridge.state().clear_history_delta(data_peer);
+        self.bridge
+            .state()
+            .clear_history_delta(to_data_peer(peer_id));
+        self.slice_for_another_view(peer_id, around_id, limit_before, limit_after)
+    }
+
+    /// [`Self::slice_around_now`] for a list beside the main view of the chat, which still has to
+    /// hear of what changed ([`HistoryBackend::drain_history_updates`]).
+    fn slice_for_another_view(
+        &self,
+        peer_id: PeerId,
+        around_id: MsgId,
+        limit_before: usize,
+        limit_after: usize,
+    ) -> HistorySlice {
+        let data_peer = to_data_peer(peer_id);
         let media_cache = self.media_cache.clone();
         let mut slice = self.read_session(|s| {
             // The window comes from one loaded range and is at an end only when it holds that
@@ -3089,6 +3187,49 @@ impl LiveSession {
     /// runs on a worker thread (one per chat at a time) and the refreshed messages reach the
     /// open history as edits, like tdesktop's periodic `Data::Reactions` poll. The slice shows the
     /// reactions it was loaded with until then.
+    /// Several views can show the messages of one chat (the chat, a topic, another window): they
+    /// may be unloaded once the last of them is gone.
+    pub(crate) fn count_open_history(&self, peer_id: PeerId, open: bool) {
+        let shown = {
+            let Ok(mut cache) = self.cache.lock() else {
+                return;
+            };
+            let count = cache.open_histories.entry(peer_id).or_default();
+            *count = if open {
+                *count + 1
+            } else {
+                count.saturating_sub(1)
+            };
+            let shown = *count > 0;
+            if !shown {
+                cache.open_histories.remove(&peer_id);
+            }
+            shown
+        };
+        // Off the UI thread: the write lock may be held by the session actor (TGB-2938).
+        let session = Arc::clone(self.runtime.session());
+        let data_peer = to_data_peer(peer_id);
+        self.runtime.tokio_handle().spawn(async move {
+            session.write().await.set_history_open(data_peer, shown);
+        });
+    }
+
+    /// Replaces each message with what the session has for it now; one it does not hold stays as it
+    /// was kept.
+    pub(crate) fn refresh_from_session(&self, peer: DataPeerId, messages: &mut [HistoryMessage]) {
+        let media_cache = self.media_cache.clone();
+        self.read_session(|s| {
+            let resolve = |doc: &tg_data::DocumentData| media_cache.cached_lottie_json_for_doc(doc);
+            for shown in messages.iter_mut().filter(|m| m.id.0 > 0) {
+                if let Some(now) = s.message(DataFullMsgId::new(peer, to_data_msg(shown.id))) {
+                    let effect_id = shown.extra.effect_id;
+                    *shown = message_to_history_message_with_stickers(s, now, &resolve);
+                    shown.extra.effect_id = shown.extra.effect_id.or(effect_id);
+                }
+            }
+        });
+    }
+
     fn poll_slice_reactions_in_background(&self, peer_id: PeerId, messages: &[HistoryMessage]) {
         let ids: Vec<MsgId> = messages
             .iter()
@@ -3209,6 +3350,8 @@ impl LiveSession {
         });
     }
 }
+
+use tg_app_core::history::places::{HeldRange, PageAt};
 
 impl HistoryBackend for LiveSession {
     fn chat_version(&self, peer: PeerId) -> u64 {
@@ -3341,13 +3484,84 @@ impl HistoryBackend for LiveSession {
         }
     }
 
+    fn place_peer(&self, place: SendPlace) -> Option<PeerId> {
+        self.place_peer_live(place)
+    }
+
+    fn place_page(
+        &self,
+        place: SendPlace,
+        at: PageAt,
+        before: usize,
+        after: usize,
+    ) -> Loadable<HistorySlice> {
+        if place.is_chat() {
+            let PageAt::Around(id) = at else {
+                return tg_app_core::history::places::default_place_page(
+                    self, place, at, before, after,
+                );
+            };
+            let peer_id = place.thread.peer_id();
+            if !self.history_ready_or_request(peer_id, id, LoadDirection::Around) {
+                return Loadable::Loading;
+            }
+            let slice = self.slice_for_another_view(peer_id, id, before, after);
+            self.poll_slice_reactions_in_background(peer_id, &slice.messages);
+            return Loadable::Ready(slice);
+        }
+        let page = self.place_page_live(place, at, before, after);
+        if let (Loadable::Ready(page), Some(peer), false) =
+            (&page, self.place_peer_live(place), place.scheduled)
+        {
+            self.poll_slice_reactions_in_background(peer, &page.messages);
+        }
+        page
+    }
+
+    fn place_now(&self, place: SendPlace, held: HeldRange) -> Option<HistorySlice> {
+        if place.is_chat() {
+            let newest = held.last.unwrap_or(MsgId::SHOW_AT_END);
+            let before = held.count + tg_app_core::history::places::ROOM_FOR_NEW;
+            let now = self.slice_for_another_view(place.thread.peer_id(), newest, before, 0);
+            // The end of the chat is not loaded any more: the list keeps what it has, if that is
+            // in the part that is loaded, and asks for what comes after it.
+            let from = now.messages.iter().find(|m| m.id.0 > 0).map(|m| m.id);
+            let apart = !now.loaded_at_top && from.is_none_or(|from| from.0 > held.first.0);
+            if held.last.is_none() && !now.loaded_at_bottom && apart {
+                return None;
+            }
+            let part = tg_app_core::history::places::held_of(&now.messages, held);
+            return Some(HistorySlice {
+                messages: part.messages,
+                loaded_at_top: part.loaded_at_top && now.loaded_at_top,
+                loaded_at_bottom: part.loaded_at_bottom && now.loaded_at_bottom,
+                ..now
+            });
+        }
+        self.place_now_live(place, held)
+    }
+
+    fn mark_place_read(&mut self, place: SendPlace, max_id: MsgId) {
+        if place.is_chat() {
+            let peer_id = place.thread.peer_id();
+            let read = self.read_session(|s| {
+                let history = s.history(to_data_peer(peer_id));
+                history.is_some_and(|h| h.inbox_read_till_id() >= to_data_msg(max_id))
+            });
+            if !read {
+                self.mark_history_read(peer_id, max_id);
+            }
+        } else {
+            self.mark_place_read_live(place, max_id);
+        }
+    }
+
+    fn set_place_open(&self, place: SendPlace, open: bool) {
+        self.set_place_open_live(place, open);
+    }
+
     fn set_history_open(&self, peer_id: PeerId, open: bool) {
-        // Off the UI thread: the write lock may be held by the session actor (TGB-2938).
-        let session = Arc::clone(self.runtime.session());
-        let data_peer = to_data_peer(peer_id);
-        self.runtime.tokio_handle().spawn(async move {
-            session.write().await.set_history_open(data_peer, open);
-        });
+        self.count_open_history(peer_id, open);
     }
 
     fn drain_history_updates(&mut self, peer_id: PeerId) -> Vec<HistoryLiveUpdate> {
@@ -3464,12 +3678,20 @@ impl HistoryBackend for LiveSession {
         self.draft_may_be_sent_live(thread)
     }
 
-    fn save_local_field(&mut self, field: LocalField, text: &str) {
-        self.save_local_field_live(field, text);
+    fn save_local_field(&mut self, field: LocalField, draft: Option<RichThreadDraft>) {
+        self.save_local_field_live(field, draft);
     }
 
-    fn load_local_field(&self, field: LocalField) -> String {
+    fn load_local_field(&self, field: LocalField) -> Option<RichThreadDraft> {
         self.load_local_field_live(field)
+    }
+
+    fn save_place_edit(&mut self, place: SendPlace, draft: Option<EditDraft>) {
+        self.save_place_edit_live(place, draft);
+    }
+
+    fn load_place_edit(&self, place: SendPlace) -> Option<EditDraft> {
+        self.load_place_edit_live(place)
     }
 
     fn refused_sends(&mut self, open: Option<SendPlace>) -> Vec<RefusedSend> {
@@ -3541,6 +3763,14 @@ impl HistoryBackend for LiveSession {
         tracks: &[tg_app_core::info::backend::SavedMusicTrack],
     ) -> Result<Vec<HistoryMessage>, String> {
         crate::music_send::send_saved_music_live(self, peer_id, tracks)
+    }
+
+    fn send_saved_music_to(
+        &mut self,
+        tracks: &[tg_app_core::info::backend::SavedMusicTrack],
+        action: &SendAction,
+    ) -> Result<Vec<HistoryMessage>, String> {
+        crate::music_send::send_saved_music_as(self, tracks, action)
     }
 
     fn compose_rich_message_with_ai(
@@ -3702,6 +3932,7 @@ impl HistoryBackend for LiveSession {
             msg_ids,
             to_peer,
             crate::history_sections::LiveForwardOptions::default(),
+            None,
         )
     }
 
@@ -3746,29 +3977,24 @@ impl HistoryBackend for LiveSession {
         self.bridge.state().notify_ui();
     }
 
-    fn send_typing(&mut self, peer_id: PeerId, action: TypingAction) {
-        // `Api::SendProgressManager` sends `messages.setTyping` without anyone waiting for it;
-        // the queue keeps a cancel behind the typing it cancels.
-        let data_peer = to_data_peer(peer_id);
-        if let Some(kind) = history_typing_to_send_progress(action) {
-            let rt = Arc::clone(&self.runtime);
-            self.ui_rpc.push(async move {
-                let _ =
-                    with_rpc_timeout(LIVE_RPC_TIMEOUT, rt.send_typing(data_peer, None, kind, 0))
-                        .await;
-            });
-        } else if let Some(input_peer) = self.input_peer(peer_id) {
-            let rpc = self.runtime.rpc().clone();
-            let req = tl_fns::messages::SetTyping {
-                peer: input_peer,
-                top_msg_id: None,
-                action: tl_enums::SendMessageAction::SendMessageCancelAction,
-            };
-            self.ui_rpc.push(async move {
-                let _ =
-                    with_rpc_timeout(LIVE_RPC_TIMEOUT, async move { rpc.invoke(&req).await }).await;
-            });
+    fn send_typing_in(&mut self, place: SendPlace, action: TypingAction) {
+        if place.scheduled
+            || matches!(place.thread, ThreadKey::SavedSublist { .. })
+            || self.check_place(Some(place.thread)).is_err()
+        {
+            return;
         }
+        let (peer_id, reply) =
+            self.resolve_thread_send_target(place.thread.peer_id(), Some(place.thread), None, None);
+        let top_msg_id = match reply {
+            Some(tl_enums::InputReplyTo::Message(message)) => message.top_msg_id.map(MsgId),
+            _ => None,
+        };
+        self.send_typing_with(peer_id, top_msg_id, action);
+    }
+
+    fn send_typing(&mut self, peer_id: PeerId, action: TypingAction) {
+        self.send_typing_with(peer_id, None, action);
     }
 
     fn toggle_reaction(
@@ -4221,6 +4447,47 @@ impl HistoryBackend for LiveSession {
         self.forward_messages_with_options_live(from_peer, msg_ids, to_peer, options)
     }
 
+    fn forward_messages_to(
+        &mut self,
+        from_peer: PeerId,
+        msg_ids: &[MsgId],
+        options: ForwardOptions,
+        action: &SendAction,
+    ) -> Result<Vec<HistoryMessage>, String> {
+        self.forward_messages_into(from_peer, msg_ids, options, action)
+    }
+
+    fn send_sticker_to(
+        &mut self,
+        document_id: tg_chat::DocumentId,
+        action: &SendAction,
+    ) -> Result<HistoryMessage, String> {
+        let options = crate::upload::SendMediaOptions::of(action);
+        self.send_sticker_with(action.peer_id(), document_id, options)
+    }
+
+    fn send_gif_to(
+        &mut self,
+        document_id: tg_chat::DocumentId,
+        _title: &str,
+        action: &SendAction,
+    ) -> Result<HistoryMessage, String> {
+        let options = crate::upload::SendMediaOptions::of(action);
+        self.send_gif_with(action.peer_id(), document_id, options)
+    }
+
+    fn send_poll_to(
+        &mut self,
+        request: CreatePollRequest,
+        extras: Option<tg_app_core::history::sections_model::PollMessageExtras>,
+        action: &SendAction,
+    ) -> Result<HistoryMessage, String> {
+        match extras {
+            Some(extras) => self.send_poll_with_extras_as(action, request, extras),
+            None => self.send_poll_as(action, request, Default::default()),
+        }
+    }
+
     fn scheduled_messages(
         &self,
         peer_id: PeerId,
@@ -4585,6 +4852,26 @@ impl HistoryBackend for LiveSession {
         crate::reply_targets::reply_preview_thumb(self, peer_id, msg_id)
     }
 
+    fn photo_reader(
+        &self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+    ) -> Option<tg_app_core::history::backend::PhotoReader> {
+        let full_id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        let location = self.read_session(|session| {
+            let shown = session.message(full_id)?.media()?.shown();
+            match shown.first()? {
+                MessageMedia::Photo(photo) => Some(crate::media::photo_to_location(photo)),
+                _ => None,
+            }
+        })?;
+        let live = self.clone();
+        Some(Box::new(move || {
+            live.read_file(full_id.peer, full_id.msg, location)
+                .map_err(|err| err.to_string())
+        }))
+    }
+
     fn start_media_download(&self, peer_id: PeerId, msg_id: MsgId) {
         crate::media_download::start(self, peer_id, msg_id);
     }
@@ -4599,6 +4886,31 @@ impl HistoryBackend for LiveSession {
 
     fn cancel_media_download(&self, peer_id: PeerId, msg_id: MsgId) {
         crate::media_download::cancel(self, peer_id, msg_id);
+    }
+
+    fn place_media_descriptor(
+        &self,
+        place: SendPlace,
+        msg_id: MsgId,
+    ) -> Option<InlineMediaDescriptor> {
+        let peer_id = self.place_peer_live(place)?;
+        if !place.scheduled {
+            return self.inline_media_descriptor(peer_id, msg_id);
+        }
+        // Found among the scheduled messages, never by its number in the chat.
+        let message = self.read_session(|s| {
+            s.scheduled_messages()
+                .lookup_remote(to_data_peer(peer_id), to_data_msg(msg_id))
+                .cloned()
+        })?;
+        self.media_cache.inline_media_descriptor_refreshing(
+            &message,
+            true,
+            None,
+            self.runtime.rpc(),
+            self.runtime.tokio_handle(),
+            self.bridge.state(),
+        )
     }
 
     fn inline_media_descriptor(
@@ -5042,6 +5354,12 @@ impl InfoBackend for LiveSession {
         let data_peer = to_data_peer(peer_id);
         let now = now_unix_i32();
         let mut profile = self.read_session(|s| peer_to_info_profile(s, data_peer, now))?;
+        if let Some(counts) = self.server_media_counts(peer_id) {
+            profile.media_counts = tg_app_core::info::backend::SharedMediaCounts {
+                common_groups: profile.media_counts.common_groups,
+                ..counts
+            };
+        }
         if (profile.kind.is_group() || profile.kind.is_channel())
             && let Some((call_id, access_hash, can_manage)) = self.known_group_call_for(peer_id)
         {
@@ -5598,6 +5916,17 @@ impl InfoBackend for LiveSession {
         unsave: bool,
     ) -> Result<(), String> {
         crate::profile_extras::toggle_peer_gift_saved(self, peer_id, msg_id, saved_id, unsave)
+    }
+
+    fn saved_music_tracks(
+        &self,
+        peer_id: PeerId,
+    ) -> Vec<tg_app_core::info::backend::SavedMusicTrack> {
+        self.saved_music_live(peer_id)
+    }
+
+    fn want_media_counts(&self, peer_id: PeerId) {
+        self.want_media_counts_live(peer_id);
     }
 
     fn peer_saved_music(
@@ -7261,13 +7590,38 @@ fn message_of(item: MediaRef) -> DataFullMsgId {
 }
 
 impl MediaBackend for LiveSession {
+    fn shared(&self) -> Option<Arc<dyn MediaBackend>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn video_ads(
+        &self,
+        peer_id: i64,
+        msg_id: i32,
+    ) -> Vec<tg_app_core::core_types::dto::sponsored::SponsoredMessageItem> {
+        use tg_app_core::history::backend::Layer233ExtrasBackend;
+        self.clone()
+            .get_sponsored_messages(PeerId(peer_id), Some(MsgId(msg_id)))
+            .unwrap_or_default()
+    }
+
+    fn load_thumb(&self, id: MediaItemId) -> anyhow::Result<Vec<u8>> {
+        self.load_media_thumb(id)
+    }
+
+    fn copy_picture(&self, item: MediaRef, picture: &image::RgbaImage) -> anyhow::Result<()> {
+        self.refuse_timed_media(item)?;
+        crate::upload::copy_picture_to_clipboard(self, item, picture)
+    }
+
     fn get_item(&self, item: MediaRef) -> Option<ViewerMediaItem> {
         if item.msg_id == 0 {
             return self.profile_photo_item(item);
         }
         self.read_session(|s| {
-            message_to_viewer_media_item(s, s.message(message_of(item))?)
-                .filter(|found| found.id == item.id)
+            message_to_viewer_media_items(s, s.message(message_of(item))?)
+                .into_iter()
+                .find(|found| found.id == item.id)
         })
     }
 
@@ -7283,7 +7637,7 @@ impl MediaBackend for LiveSession {
             history_messages_ordered(s, data_peer)
                 .into_iter()
                 .filter(|m| m.ttl_media_seconds().is_none())
-                .filter_map(|m| message_to_viewer_media_item(s, m))
+                .flat_map(|m| message_to_viewer_media_items(s, m))
                 .collect()
         })
     }
@@ -7300,46 +7654,11 @@ impl MediaBackend for LiveSession {
         let (peer_id, msg_id, resolved) = self
             .resolve_media_by_id(id)
             .ok_or_else(|| anyhow!("media item {} is not loaded in session", id.0))?;
-        let (cache_key, tag) = blob_key(&resolved);
-        if let Some(ref key) = cache_key
-            && let Some(cached) = self.media_cache.get_blob(key)
-            && is_whole(&resolved, &cached)
-        {
-            return Ok(cached);
-        }
-        // An expired `file_reference` is fetched again from the message: view-once media is
-        // often opened long after it came.
-        let origin = tg_media::transfer::FileOrigin {
-            peer_id: Some(peer_id.0),
-            msg_id: (msg_id.0 != 0).then_some(msg_id.0 as i32),
-            sticker_set_id: None,
-        };
-        let rpc = self.runtime.rpc().clone();
-        let session = Arc::clone(self.runtime.session());
-        let location = resolved.location.clone();
-        let bytes = block_on_runtime(self.runtime.tokio_handle(), async move {
-            crate::media::download_file_bytes_with_refresh_async(
-                &rpc,
-                &session,
-                origin,
-                resolved.dc_id,
-                location,
-                (resolved.size > 0).then_some(resolved.size),
-                |_, _| {},
-            )
-            .await
-        })?;
-        if !is_whole(&resolved, &bytes) {
-            return Err(anyhow!(
-                "the download broke off after {} of {} bytes",
-                bytes.len(),
-                resolved.size
-            ));
-        }
-        if let Some(ref key) = cache_key {
-            let _ = self.media_cache.put_blob(key, tag, &bytes);
-        }
-        Ok(bytes)
+        self.read_file(peer_id, msg_id, resolved)
+    }
+
+    fn open_downloaded_file(&self, path: &Path) -> anyhow::Result<()> {
+        crate::media::launch_external_file_confirmed(path)
     }
 
     fn open_range_loader(&self, id: MediaItemId) -> anyhow::Result<Arc<dyn RangeLoader>> {
@@ -7646,10 +7965,15 @@ impl tg_app_core::session_api::AppSession for LiveSession {
         &self,
         peer_id: PeerId,
         msg_id: MsgId,
-        _album_index: Option<usize>,
+        album_index: Option<usize>,
     ) -> Option<MediaItemId> {
         let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
-        self.read_session(|s| message_to_viewer_media_item(s, s.message(id)?).map(|it| it.id))
+        self.read_session(|s| {
+            let items = message_to_viewer_media_items(s, s.message(id)?);
+            // Only a paid post has several items in one message.
+            let part = if items.len() > 1 { album_index } else { None };
+            items.get(part.unwrap_or(0)).map(|item| item.id)
+        })
     }
 
     fn resolve_audio_msg_id(&self, peer_id: PeerId, msg_id: MsgId) -> Option<AudioMsgId> {
@@ -7671,6 +7995,10 @@ impl tg_app_core::session_api::AppSession for LiveSession {
         } else {
             None
         }
+    }
+
+    fn resolve_saved_music(&self, peer_id: PeerId, document_id: i64) -> Option<AudioMsgId> {
+        self.saved_music_audio(peer_id, document_id)
     }
 
     fn set_pending_mini_app_url(&mut self, bot_id: PeerId, url: Option<String>) {
@@ -8060,7 +8388,7 @@ impl LiveSession {
 
     /// Adds the caches a live-arrived message shows with (translations, rich messages, widgets,
     /// dice, reply targets).
-    fn decorate_live_messages(&mut self, peer_id: PeerId, batch: &mut [HistoryMessage]) {
+    pub(crate) fn decorate_live_messages(&self, peer_id: PeerId, batch: &mut [HistoryMessage]) {
         // A local media message holds only its caption in the session: the view puts this
         // message in place of the pending bubble, so it carries the media being sent
         // (TGB-3168).
@@ -8148,6 +8476,35 @@ impl LiveSession {
             });
         }
         out
+    }
+}
+
+impl LiveSession {
+    fn send_typing_with(&self, peer_id: PeerId, top_msg_id: Option<MsgId>, action: TypingAction) {
+        // `Api::SendProgressManager` sends `messages.setTyping` without anyone waiting for it;
+        // the queue keeps a cancel behind the typing it cancels.
+        let data_peer = to_data_peer(peer_id);
+        if let Some(kind) = history_typing_to_send_progress(action) {
+            let rt = Arc::clone(&self.runtime);
+            self.ui_rpc.push(async move {
+                let _ = with_rpc_timeout(
+                    LIVE_RPC_TIMEOUT,
+                    rt.send_typing(data_peer, top_msg_id.map(to_data_msg), kind, 0),
+                )
+                .await;
+            });
+        } else if let Some(input_peer) = self.input_peer(peer_id) {
+            let rpc = self.runtime.rpc().clone();
+            let req = tl_fns::messages::SetTyping {
+                peer: input_peer,
+                top_msg_id: top_msg_id.map(|id| id.0),
+                action: tl_enums::SendMessageAction::SendMessageCancelAction,
+            };
+            self.ui_rpc.push(async move {
+                let _ =
+                    with_rpc_timeout(LIVE_RPC_TIMEOUT, async move { rpc.invoke(&req).await }).await;
+            });
+        }
     }
 }
 

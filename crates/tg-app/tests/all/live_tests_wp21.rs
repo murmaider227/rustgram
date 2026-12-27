@@ -1067,17 +1067,18 @@ fn sticker_set_box_deep_links_render_grid_and_install_remove_and_themes_bg_route
         } if slug_or_color == "112233-445566"
     ));
 
-    // Dispatching into AppThemesHost opens the matching tabs and records the slugs.
+    // A theme link opens the box of that theme, a wallpaper link the gallery.
     let theme_ctx = egui::Context::default();
     assert!(dispatch_themes_deep_link_overlay(&theme_ctx, &overlays[0]));
-    assert!(AppThemesHost::is_open(&theme_ctx));
-    assert_eq!(AppThemesHost::active_tab(&theme_ctx), ThemesTab::Previews);
+    assert!(AppThemesHost::is_theme_link_open(&theme_ctx));
+    assert!(!AppThemesHost::is_open(&theme_ctx));
     assert_eq!(
         AppThemesHost::last_deep_link_theme_slug(&theme_ctx).as_deref(),
         Some("NordDark")
     );
 
     assert!(dispatch_themes_deep_link_overlay(&theme_ctx, &overlays[2]));
+    assert!(AppThemesHost::is_open(&theme_ctx));
     assert_eq!(
         AppThemesHost::active_tab(&theme_ctx),
         ThemesTab::Backgrounds

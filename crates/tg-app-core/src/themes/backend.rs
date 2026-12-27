@@ -7,7 +7,9 @@
 //! - `Telegram/SourceFiles/boxes/background_box.cpp`
 //! - `Telegram/SourceFiles/boxes/background_preview_box.cpp`
 
-use tg_theme::{CloudTheme, Color, WallPaper};
+use std::collections::BTreeMap;
+
+use tg_theme::{CloudTheme, CloudThemeType, Color, WallPaper};
 
 /// Reference to a cloud Telegram `Document` attached to a theme or wallpaper.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,6 +74,8 @@ pub struct CloudThemeRecord {
     pub for_chat: bool,
     /// Optional `.tdesktop-theme` document reference attached to this cloud theme.
     pub document: Option<CloudDocumentRef>,
+    /// The wallpapers named in `theme.settings`, with their files.
+    pub papers: BTreeMap<CloudThemeType, CloudWallPaperRecord>,
 }
 
 /// Response from `account.getThemes` or `account.getChatThemes`.
@@ -148,6 +152,15 @@ pub enum ChatThemeChoice {
     Emoticon(String),
     /// Apply a unique collectible gift chat theme (`inputChatThemeUniqueGift`).
     UniqueGift(String),
+}
+
+/// The look of one chat (`PeerData::themeToken`, `PeerData::wallPaper`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatLook {
+    /// Emoji of the chat theme or the name of a gift theme; empty: no theme.
+    pub theme_token: String,
+    /// The wallpaper of the chat; it wins over the one of the theme.
+    pub wallpaper: Option<CloudWallPaperRecord>,
 }
 
 /// Cloud wallpaper record carrying `tg_theme::WallPaper` plus TL-only fields
@@ -384,6 +397,17 @@ pub enum ShareThemeChoice {
 pub trait ThemesBackend: Send + Sync {
     /// Lists cloud themes (`account.getThemes` with `format = "tdesktop"`).
     fn get_themes(&self, hash: i64) -> Result<CloudThemesResult, String>;
+
+    /// The theme and the wallpaper the server has for one chat, as far as the chat is loaded.
+    fn chat_look(&self, _peer_id: i64) -> ChatLook {
+        ChatLook::default()
+    }
+
+    /// Finds a theme by the name in its link (`account.getTheme`). `THEME_FORMAT_INVALID`: it has
+    /// no version for the desktop.
+    fn get_theme_by_slug(&self, _slug: &str) -> Result<CloudThemeRecord, String> {
+        Err("Theme links are not supported by this backend.".to_owned())
+    }
 
     /// Lists available per-chat emoji themes (`account.getChatThemes`).
     fn get_chat_themes(&self, hash: i64) -> Result<CloudThemesResult, String>;

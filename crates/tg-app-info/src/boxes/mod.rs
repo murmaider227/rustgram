@@ -537,6 +537,8 @@ pub enum BoxEvent {
     LaunchExternalFileConfirmed {
         /// Target media item.
         item: tg_app_core::media::backend::MediaRef,
+        /// The file on the disk to launch instead.
+        path: Option<std::path::PathBuf>,
         /// Optional extension to add to `no_warning_extensions` when the user checked "Remember".
         remember_extension: Option<String>,
         /// `true` if the user opted out of future IP-reveal warnings.
@@ -1907,6 +1909,7 @@ impl BoxHost {
             BoxKind::LaunchFileConfirm(s) if action_id == "launch" => {
                 events.push(BoxEvent::LaunchExternalFileConfirmed {
                     item: s.item,
+                    path: s.path.clone(),
                     remember_extension: s.remembered_extension().map(ToOwned::to_owned),
                     disable_ip_reveal_warning: s.should_disable_ip_reveal_warning(),
                 });

@@ -28,9 +28,9 @@ use tg_api::convert::{
 };
 use tg_api::rpc::InvocationError;
 use tg_data::{
-    ChannelFlags, ChannelId, ChatFlags, ExtendedMedia, FullMsgId as DataFullMsgId, MessageContent,
-    MessageFlags, MessageMedia, MessageUpdateFlags, MsgId as DataMsgId, Peer, PeerId as DataPeerId,
-    Session, UserId as DataUserId,
+    ChannelFlags, ChannelId, ChatFlags, ExtendedMedia, FullMsgId as DataFullMsgId, MessageFlags,
+    MessageUpdateFlags, MsgId as DataMsgId, Peer, PeerId as DataPeerId, Session,
+    UserId as DataUserId,
 };
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 use tokio::sync::{RwLock, broadcast};
@@ -299,26 +299,10 @@ fn apply_extended_media_update(
         .filter(|m| matches!(m, ExtendedMedia::Media(_)))
         .count();
 
-    if let Some(msg) = session.message_mut(full_id) {
-        let mut applied = false;
-        if let MessageContent::Regular { media, .. } = &mut msg.content {
-            match media {
-                MessageMedia::PaidMedia(paid) => {
-                    paid.extended_media = converted;
-                    applied = true;
-                }
-                MessageMedia::Invoice(inv) => {
-                    inv.extended_media = converted.into_iter().next().map(Box::new);
-                    applied = true;
-                }
-                _ => {}
-            }
-        }
-        if applied {
-            session
-                .changes()
-                .message_updated(full_id, MessageUpdateFlags::EDITED);
-        }
+    if session.set_extended_media(full_id, converted) {
+        session
+            .changes()
+            .message_updated(full_id, MessageUpdateFlags::EDITED);
     }
 
     ExtendedMediaRefreshEntry {
@@ -1561,25 +1545,35 @@ pub(crate) fn read_discussion(
     )?;
 
     if ok {
-        let data_peer = to_data_peer(peer_id);
-        let data_top = to_data_msg(top_msg_id);
-        let data_read_max = to_data_msg(read_max_id);
-        live.write_session(|session| {
-            let unread_override = session
-                .forum(data_peer)
-                .and_then(|f| f.topic(data_top))
-                .and_then(|t| {
-                    (t.last_known_server_msg_id.0 == 0
-                        || data_read_max >= t.last_known_server_msg_id)
-                        .then_some(0)
-                });
-            let _ =
-                session.mark_topic_inbox_read(data_peer, data_top, data_read_max, unread_override);
-        });
-        live.mark_discussion_thread_read_local(peer_id, top_msg_id, read_max_id);
-        live.bridge_state().notify_ui();
+        discussion_read_locally(live, peer_id, top_msg_id, read_max_id);
     }
     Ok(ok)
+}
+
+/// A topic or comments were seen up to `read_max_id`: what the program shows of it.
+pub(crate) fn discussion_read_locally(
+    live: &LiveSession,
+    peer_id: PeerId,
+    top_msg_id: MsgId,
+    read_max_id: MsgId,
+) {
+    let data_peer = to_data_peer(peer_id);
+    let data_top = to_data_msg(top_msg_id);
+    let data_read_max = to_data_msg(read_max_id);
+    let left = live.unread_in_topic_after(peer_id, top_msg_id, read_max_id);
+    live.write_session(|session| {
+        let unread_override = session
+            .forum(data_peer)
+            .and_then(|f| f.topic(data_top))
+            .and_then(|t| {
+                (t.last_known_server_msg_id.0 == 0 || data_read_max >= t.last_known_server_msg_id)
+                    .then_some(0)
+            })
+            .or(left);
+        let _ = session.mark_topic_inbox_read(data_peer, data_top, data_read_max, unread_override);
+    });
+    live.mark_discussion_thread_read_local(peer_id, top_msg_id, read_max_id, left);
+    live.bridge_state().notify_ui();
 }
 
 // =============================================================================

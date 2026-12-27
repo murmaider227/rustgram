@@ -615,6 +615,9 @@ pub struct MessageInput {
     pub media: Option<MediaInput>,
     /// True if media is placed above caption text (`_invertMedia`).
     pub invert_media: bool,
+    /// True if the text is a caption above the media (`invert_media` of the message): the media
+    /// ends the bubble then.
+    pub caption_above: bool,
 
     /// Bottom info bar (date/time, edited, views, ticks, effect).
     pub bottom_info: BottomInfoInput,
@@ -915,6 +918,11 @@ pub fn layout_message(
         || input.reply.is_some()
         || input.summary_header.is_some();
 
+    // `Message::updateMediaInBubbleState`: a text above is like a header to the media.
+    let caption_above = input.caption_above && has_visible_text;
+    let text_below = has_visible_text && !caption_above;
+    let something_above = has_header || caption_above;
+
     let bottom_info_opt = BottomInfoLayout::compute(&input.bottom_info, i32::MAX, fonts);
     let min_w_media = min_width_for_media(
         input.hides_bottom_info,
@@ -926,7 +934,7 @@ pub fn layout_message(
     let probe_media = input
         .media
         .as_ref()
-        .map(|m| m.layout(MSG_MAX_WIDTH, has_header, has_visible_text, fonts));
+        .map(|m| m.layout(MSG_MAX_WIDTH, something_above, text_below, fonts));
 
     // `Message::drawBubble`: unwrapped media (stickers, round videos) never get a bubble for a
     // header alone (`UnwrappedMedia::needsBubble`, `Gif::needsBubble` for video messages);
@@ -1145,7 +1153,7 @@ pub fn layout_message(
     let final_media = input
         .media
         .as_ref()
-        .map(|m| m.layout(content_width, has_header, has_visible_text, fonts));
+        .map(|m| m.layout(content_width, something_above, text_below, fonts));
 
     if let Some(ref ml) = final_media {
         if ml.current_size.width < content_width {
@@ -1242,7 +1250,7 @@ pub fn layout_message(
         };
 
         if let Some(ref ml) = final_media {
-            if input.invert_media {
+            if input.invert_media && !caption_above {
                 if !media_on_top {
                     y += MEDIA_IN_BUBBLE_SKIP;
                 }

@@ -390,3 +390,17 @@ fn b6_bot_download_filename_sanitized_contained_and_non_overwriting() {
         dl_dir.join("escape.lnk.download")
     );
 }
+
+/// The files of a page go into the folder of Settings, in the open window and in the next one.
+#[test]
+fn files_of_a_page_are_saved_into_the_folder_of_settings() {
+    let mut host = crate::webview::AppWebViewHost::new();
+    let saved_to = |host: &crate::webview::AppWebViewHost| {
+        host.mini_app().expect("the window").downloads_dir()
+    };
+    host.set_save_directory("first".into());
+    host.open_sample_mini_app();
+    assert_eq!(saved_to(&host), std::path::Path::new("first"));
+    host.set_save_directory("second".into());
+    assert_eq!(saved_to(&host), std::path::Path::new("second"));
+}

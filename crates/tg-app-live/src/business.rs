@@ -584,6 +584,18 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// The shortcuts of the server whose messages are all loaded.
+fn complete_quick_replies(session: &Session) -> Vec<QuickReplyShortcut> {
+    let counts = session.shortcut_messages().shortcuts();
+    collect_shortcuts_from_session(session)
+        .into_values()
+        .filter(|sc| {
+            let count = counts.get(&sc.id).map_or(0, |known| known.count.max(1));
+            sc.id > 0 && sc.messages.len() >= count as usize
+        })
+        .collect()
+}
+
 fn collect_shortcuts_from_session(
     session: &Session,
 ) -> BTreeMap<BusinessShortcutId, QuickReplyShortcut> {
@@ -684,6 +696,10 @@ impl LiveSession {
             }
             st.shortcuts = map.clone();
         });
+        // What was just loaded is the last answer of `cached_quick_replies`: without it, a busy
+        // session right after the load would show no quick replies at all.
+        let loaded = read_session(self, complete_quick_replies);
+        with_business_state(self, |st| st.own_quick_replies = loaded);
         Ok(map)
     }
 
@@ -693,16 +709,12 @@ impl LiveSession {
     pub fn cached_quick_replies(&self) -> Vec<QuickReplyShortcut> {
         // From the session, where the updates of the other devices go. While it is busy the last
         // answer stays; a reply that is not loaded completely is not offered.
-        let own = self.runtime().session().try_read().ok().map(|session| {
-            let counts = session.shortcut_messages().shortcuts();
-            collect_shortcuts_from_session(&session)
-                .into_values()
-                .filter(|sc| {
-                    let count = counts.get(&sc.id).map_or(0, |known| known.count.max(1));
-                    sc.id > 0 && sc.messages.len() >= count as usize
-                })
-                .collect::<Vec<_>>()
-        });
+        let own = self
+            .runtime()
+            .session()
+            .try_read()
+            .ok()
+            .map(|session| complete_quick_replies(&session));
         let (ready, load) = with_business_state(self, |st| {
             if let Some(own) = own {
                 st.own_quick_replies = own;

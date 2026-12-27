@@ -1449,6 +1449,16 @@ fn quick_replies_follow_changes_made_on_another_device() {
         replies.iter().map(|r| r.messages[0].text.clone()).collect()
     };
     assert_eq!(shown(&live), ["It costs 10"]);
+    // While the session is busy the last answer stays, so a change shows a moment later at the latest.
+    let comes_to_show = |expected: &[&str]| {
+        for _ in 0..500 {
+            if shown(&live) == expected {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(shown(&live), expected);
+    };
 
     // `updateQuickReplyMessage`, then `updateDeleteQuickReply`.
     let edited = tg_api::convert::message_from_tl(&message("It costs 20"), DataUserId(100));
@@ -1456,7 +1466,7 @@ fn quick_replies_follow_changes_made_on_another_device() {
         let store = s.shortcut_messages_mut();
         store.upsert_server_message(7, edited.expect("message"));
     });
-    assert_eq!(shown(&live), ["It costs 20"]);
+    comes_to_show(&["It costs 20"]);
     live.write_session(|s| s.shortcut_messages_mut().apply_delete_quick_reply(7));
-    assert!(shown(&live).is_empty());
+    comes_to_show(&[]);
 }

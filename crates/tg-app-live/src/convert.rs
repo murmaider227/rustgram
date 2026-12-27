@@ -1571,6 +1571,7 @@ pub fn message_to_history_message_with_resolvers(
         msg.is_outgoing()
     };
     let extra = MessageExtra {
+        caption_above: msg.flags.contains(MessageFlags::INVERT_MEDIA),
         thread_id: msg
             .reply_to
             .as_ref()
@@ -3017,7 +3018,10 @@ fn compute_shared_media_counts(
                     MessageMedia::Photo(_) => counts.photos_videos += 1,
                     MessageMedia::WebPage(_) => counts.links += 1,
                     MessageMedia::Document(doc) => match doc.kind {
-                        DocumentKind::Video => counts.photos_videos += 1,
+                        DocumentKind::Video => {
+                            counts.photos_videos += 1;
+                            counts.videos += 1;
+                        }
                         DocumentKind::Voice | DocumentKind::RoundVideo => counts.voice += 1,
                         DocumentKind::Audio => counts.music += 1,
                         DocumentKind::Gif => counts.gifs += 1,
@@ -3177,6 +3181,17 @@ pub fn message_to_viewer_media_item(session: &Session, msg: &Message) -> Option<
     message_to_viewer_media_item_at(session, msg, now_unix_i32())
 }
 
+/// Everything of a message the viewer can show: one item, or those of a paid post.
+#[must_use]
+pub fn message_to_viewer_media_items(session: &Session, msg: &Message) -> Vec<ViewerMediaItem> {
+    let now = now_unix_i32();
+    let shown = msg.media().map(MessageMedia::shown).unwrap_or_default();
+    shown
+        .into_iter()
+        .filter_map(|media| viewer_media_item(session, msg, media, now))
+        .collect()
+}
+
 /// Converts a `tg_data::Message` with photo/document media into a viewer [`ViewerMediaItem`],
 /// formatting `date_text` relative to `now_ts` in local time (`Ui::FormatDateTime`).
 #[must_use]
@@ -3185,7 +3200,17 @@ pub fn message_to_viewer_media_item_at(
     msg: &Message,
     now_ts: i32,
 ) -> Option<ViewerMediaItem> {
-    let MessageContent::Regular { text, media } = &msg.content else {
+    let shown = msg.media()?.shown();
+    viewer_media_item(session, msg, shown.first()?, now_ts)
+}
+
+fn viewer_media_item(
+    session: &Session,
+    msg: &Message,
+    media: &MessageMedia,
+    now_ts: i32,
+) -> Option<ViewerMediaItem> {
+    let MessageContent::Regular { text, .. } = &msg.content else {
         return None;
     };
     if session.ttl_media_expired(msg, now_ts) {
@@ -3194,8 +3219,18 @@ pub fn message_to_viewer_media_item_at(
     let sender_name = viewer_sender_name(session, msg);
     let date_text = format_date_time_at(msg.date, now_ts);
     let caption = data_text_to_ui_text(text);
-    let allows_save =
-        !msg.flags.contains(MessageFlags::NO_FORWARDS) && msg.ttl_media_seconds().is_none();
+    // `HistoryItem::forbidsForward`: the message says it, or its chat.
+    let allows_forward = !msg.flags.contains(MessageFlags::NO_FORWARDS)
+        && msg.ttl_media_seconds().is_none()
+        && session
+            .peer(msg.peer_id)
+            .is_none_or(tg_data::Peer::allows_forwarding);
+    // `HistoryItem::forbidsSaving`: nor is saved what was paid for.
+    let paid = matches!(
+        msg.media(),
+        Some(MessageMedia::PaidMedia(_) | MessageMedia::Invoice(_))
+    );
+    let allows_save = allows_forward && !paid;
     let grouped_id = msg.grouped_id.filter(|&id| id != 0).map(|id| id as i64);
 
     match media {
@@ -3220,7 +3255,7 @@ pub fn message_to_viewer_media_item_at(
                 caption,
                 rotation_degrees: 0,
                 has_alpha: false,
-                allows_forward: allows_save,
+                allows_forward,
                 allows_delete: msg.is_outgoing(),
                 allows_save,
                 local_path: None,
@@ -3266,7 +3301,7 @@ pub fn message_to_viewer_media_item_at(
                 rotation_degrees: 0,
                 has_alpha: d.mime_type.eq_ignore_ascii_case("image/png")
                     || d.mime_type.eq_ignore_ascii_case("image/webp"),
-                allows_forward: allows_save,
+                allows_forward,
                 allows_delete: msg.is_outgoing(),
                 allows_save,
                 local_path: None,
@@ -3294,7 +3329,7 @@ pub fn message_to_viewer_media_item_at(
             caption,
             rotation_degrees: 0,
             has_alpha: false,
-            allows_forward: allows_save,
+            allows_forward,
             allows_delete: msg.is_outgoing(),
             allows_save: false,
             local_path: None,

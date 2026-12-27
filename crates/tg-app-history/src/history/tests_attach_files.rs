@@ -46,7 +46,7 @@ fn path_of(dir: &Path, name: &str) -> String {
     dir.join(name).to_string_lossy().into_owned()
 }
 
-fn clip(dir: &Path, name: &str, size: (u32, u32), length_ms: u32, sound: bool) {
+pub(super) fn clip(dir: &Path, name: &str, size: (u32, u32), length_ms: u32, sound: bool) {
     tg_video::generate_test_clip(&dir.join(name), size.0, size.1, 10, length_ms, sound)
         .expect("test clip");
 }

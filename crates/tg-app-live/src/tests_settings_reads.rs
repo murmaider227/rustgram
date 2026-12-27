@@ -145,3 +145,163 @@ fn blocking_someone_while_the_list_loads_reloads_it() {
         "the stale first answer is dropped and the list is asked again"
     );
 }
+
+/// 100 people and then 20 in the answers about who does not see our stories.
+#[test]
+fn the_list_stories_are_hidden_from_is_the_one_of_the_server() {
+    use tg_app_core::stories::backend::StoriesBackend;
+    use tg_tl::Deserializable;
+
+    let (rpc, mut live) = slow_server();
+    rpc.set_handler(move |ctor, body| {
+        if ctor == tl_fns::contacts::SetBlocked::CONSTRUCTOR_ID {
+            return Some(true.to_bytes());
+        }
+        if ctor != tl_fns::contacts::GetBlocked::CONSTRUCTOR_ID {
+            return None;
+        }
+        std::thread::sleep(ROUND_TRIP);
+        let request = tl_fns::contacts::GetBlocked::from_bytes(body).expect("request");
+        assert!(request.my_stories_from);
+        let first = i64::from(request.offset);
+        let ids = first..(first + i64::from(request.limit)).min(120);
+        let blocked = ids.map(|id| {
+            tl_enums::PeerBlocked::PeerBlocked(tl_types::PeerBlocked {
+                peer_id: tl_enums::Peer::User(tl_types::PeerUser { user_id: 1000 + id }),
+                date: 1,
+            })
+        });
+        let answer = tl_types::contacts::BlockedSlice {
+            count: 120,
+            blocked: blocked.collect(),
+            chats: Vec::new(),
+            users: Vec::new(),
+        };
+        Some(tl_enums::contacts::Blocked::Slice(answer).to_bytes())
+    });
+
+    let started = Instant::now();
+    assert_eq!(live.stories_blocklist(), None, "not known yet");
+    assert!(started.elapsed() < ROUND_TRIP / 2, "the UI waited");
+    let list = loop {
+        if let Some(list) = live.stories_blocklist() {
+            break list;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let ids: Vec<u64> = list
+        .iter()
+        .map(|peer| peer.to_user().expect("user").0)
+        .collect();
+    assert_eq!(ids, (1000..1120).collect::<Vec<_>>());
+    assert_eq!(rpc.calls::<tl_fns::contacts::GetBlocked>().len(), 2);
+
+    // The limit covers the whole old list, or the server would keep the rest of it.
+    live.save_stories_blocklist(&[]).expect("saved");
+    let saved = rpc.calls::<tl_fns::contacts::SetBlocked>();
+    assert_eq!(saved[0].limit, 120);
+    assert_eq!(live.stories_blocklist(), Some(Vec::new()));
+
+    // Without an answer nothing is known, not "nobody".
+    let (rpc, live) = slow_server();
+    rpc.set_handler(|_, _| None);
+    assert_eq!(live.stories_blocklist(), None);
+    std::thread::sleep(ROUND_TRIP);
+    assert_eq!(rpc.calls::<tl_fns::contacts::GetBlocked>().len(), 1);
+    assert_eq!(live.stories_blocklist(), None);
+}
+
+/// Hiding someone while the list still loads is newer than the answer: the list is asked again,
+/// and the person stays in it.
+#[test]
+fn someone_hidden_while_the_hidden_list_loads_stays_hidden() {
+    use tg_app_core::stories::backend::StoriesBackend;
+    use tg_tl::Deserializable;
+
+    let hidden = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (rpc, mut live) = slow_server();
+    let on_server = std::sync::Arc::clone(&hidden);
+    rpc.set_handler(move |ctor, body| {
+        use std::sync::atomic::Ordering::SeqCst;
+        if ctor == tl_fns::contacts::Block::CONSTRUCTOR_ID {
+            let request = tl_fns::contacts::Block::from_bytes(body).expect("request");
+            assert!(request.my_stories_from);
+            on_server.store(true, SeqCst);
+            return Some(true.to_bytes());
+        }
+        if ctor != tl_fns::contacts::GetBlocked::CONSTRUCTOR_ID {
+            return None;
+        }
+        let known = on_server.load(SeqCst);
+        std::thread::sleep(ROUND_TRIP);
+        let blocked = known.then_some(tl_enums::PeerBlocked::PeerBlocked(tl_types::PeerBlocked {
+            peer_id: tl_enums::Peer::User(tl_types::PeerUser { user_id: PEER_ID }),
+            date: 1,
+        }));
+        let answer = tl_types::contacts::Blocked {
+            blocked: blocked.into_iter().collect(),
+            chats: Vec::new(),
+            users: Vec::new(),
+        };
+        Some(tl_enums::contacts::Blocked::Blocked(answer).to_bytes())
+    });
+    assert_eq!(live.stories_blocklist(), None);
+    while rpc.calls::<tl_fns::contacts::GetBlocked>().is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(ROUND_TRIP / 4);
+    let person = DataPeerId::from_user(DataUserId(PEER_ID as u64));
+    live.set_viewer_stories_blocked(person, true);
+    assert!(hidden.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(wait_for_blocklist(&live), [person]);
+    assert!(live.is_viewer_stories_blocked(person));
+}
+
+fn wait_for_blocklist(live: &LiveSession) -> Vec<DataPeerId> {
+    use tg_app_core::stories::backend::StoriesBackend;
+    let started = Instant::now();
+    loop {
+        if let Some(list) = live.stories_blocklist() {
+            return list;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Everyone hidden on the server, as the answer to `contacts.getBlocked`.
+fn hidden_people(ids: &[i64]) -> Vec<u8> {
+    let blocked = ids.iter().map(|&user_id| {
+        tl_enums::PeerBlocked::PeerBlocked(tl_types::PeerBlocked {
+            peer_id: tl_enums::Peer::User(tl_types::PeerUser { user_id }),
+            date: 1,
+        })
+    });
+    let answer = tl_types::contacts::Blocked {
+        blocked: blocked.collect(),
+        chats: Vec::new(),
+        users: Vec::new(),
+    };
+    tl_enums::contacts::Blocked::Blocked(answer).to_bytes()
+}
+
+/// After a refused save the list is the one of the server, asked again (`Stories::saveBlocklist`).
+#[test]
+fn a_hidden_list_that_was_not_saved_is_read_again() {
+    use tg_app_core::stories::backend::StoriesBackend;
+
+    let (rpc, mut live) = slow_server();
+    rpc.set_handler(|ctor, _| match ctor {
+        c if c == tl_fns::contacts::GetBlocked::CONSTRUCTOR_ID => Some(hidden_people(&[7])),
+        c if c == tl_fns::contacts::SetBlocked::CONSTRUCTOR_ID => Some(false.to_bytes()),
+        _ => None,
+    });
+    let seven = DataPeerId::from_user(DataUserId(7));
+    assert_eq!(wait_for_blocklist(&live), [seven]);
+    let person = DataPeerId::from_user(DataUserId(PEER_ID as u64));
+    assert_eq!(live.save_stories_blocklist(&[seven, person]), Ok(false));
+    assert_eq!(live.stories_blocklist(), None, "it may be half saved");
+    assert_eq!(wait_for_blocklist(&live), [seven]);
+    assert_eq!(rpc.calls::<tl_fns::contacts::GetBlocked>().len(), 2);
+}

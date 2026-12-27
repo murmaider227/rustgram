@@ -658,10 +658,13 @@ fn local_fields_are_kept_by_chat_over_a_restart() {
     let channel = PeerId(DataPeerId::from_channel(tg_data::ChannelId(700)).0);
     {
         let (rpc, mut live) = profile.start(true);
-        live.save_local_field(scheduled, "tomorrow");
-        live.save_local_field(notes(peer()), "about them");
-        live.save_local_field(notes(channel), "about the channel");
-        assert_eq!(live.load_local_field(notes(channel)), "about the channel");
+        live.save_local_field(scheduled, field("tomorrow"));
+        live.save_local_field(notes(peer()), field("about them"));
+        live.save_local_field(notes(channel), field("about the channel"));
+        assert_eq!(
+            live.load_local_field(notes(channel)),
+            field("about the channel")
+        );
         assert_eq!(live.load_rich_draft(chat()), None);
         assert!(
             rpc.calls::<tl_fns::messages::SaveDraft>().is_empty(),
@@ -670,12 +673,20 @@ fn local_fields_are_kept_by_chat_over_a_restart() {
         live.finish_drafts();
     }
     let (_rpc, mut live) = profile.start(false);
-    assert_eq!(live.load_local_field(scheduled), "tomorrow");
-    assert_eq!(live.load_local_field(notes(peer())), "about them");
+    assert_eq!(live.load_local_field(scheduled), field("tomorrow"));
+    assert_eq!(live.load_local_field(notes(peer())), field("about them"));
     // The drafts file has no place for this one: it is the draft of Saved Messages.
-    assert_eq!(live.load_local_field(notes(channel)), "");
-    live.save_local_field(scheduled, "");
-    assert_eq!(live.load_local_field(scheduled), "");
+    assert_eq!(live.load_local_field(notes(channel)), field(""));
+    live.save_local_field(scheduled, field(""));
+    assert_eq!(live.load_local_field(scheduled), field(""));
+}
+
+/// What a field with `text` keeps.
+fn field(text: &str) -> Option<RichThreadDraft> {
+    (!text.is_empty()).then(|| RichThreadDraft {
+        text: TextWithEntities::simple(text),
+        ..RichThreadDraft::default()
+    })
 }
 
 /// Nothing that sends, forwards or edits gets an answer until the returned handle is dropped.
@@ -925,4 +936,84 @@ fn a_caption_that_was_being_saved_at_exit_is_in_the_note() {
     let (_rpc, mut live) = profile.start(true);
     let note = live.take_unsent_note().expect("a note");
     assert!(note.contains("New caption “a long caption” in"), "{note}");
+}
+
+#[test]
+fn the_field_of_every_place_is_back_after_a_restart_as_it_was() {
+    use tg_app_core::history::backend::SendPlace;
+    let profile = Profile::new();
+    let own = PeerId(DataPeerId::from_user(DataUserId(SELF_ID as u64)).0);
+    let group = PeerId(DataPeerId::from_channel(tg_data::ChannelId(700)).0);
+    let written = |text: &str, reply_to| RichThreadDraft {
+        text: TextWithEntities {
+            text: text.to_owned(),
+            entities: vec![EntityInText::new(EntityType::Bold, 0, 4)],
+        },
+        reply_to,
+        ..RichThreadDraft::default()
+    };
+    let offer = SuggestOptions {
+        price: Some(SuggestedPrice::stars(250)),
+        schedule_date: None,
+    };
+    let places = [
+        (
+            SendPlace::thread(topic()),
+            written("in the topic", Some(MsgId(41))),
+        ),
+        (
+            SendPlace::thread(ThreadKey::SavedSublist {
+                peer_id: own,
+                sublist_peer_id: peer(),
+            }),
+            written("a note", Some(MsgId(42))),
+        ),
+        (
+            SendPlace::scheduled(peer(), None),
+            written("for tomorrow", None),
+        ),
+        (
+            SendPlace::thread(ThreadKey::SavedSublist {
+                peer_id: group,
+                sublist_peer_id: peer(),
+            }),
+            RichThreadDraft {
+                suggest: Some(offer),
+                ..written("an offer", None)
+            },
+        ),
+        (SendPlace::chat(peer()), written("in the chat", None)),
+    ];
+    let edit = |n: i32| EditDraft {
+        msg_id: MsgId(n),
+        text: TextWithEntities::simple(format!("edit {n}")),
+    };
+    {
+        let (_rpc, mut live) = profile.start(false);
+        for (n, (place, draft)) in places.iter().enumerate() {
+            live.save_place_draft(*place, Some(draft.clone()));
+            live.save_place_edit(*place, Some(edit(n as i32 + 60)));
+        }
+        assert!(live.flush_drafts(LIMIT));
+    }
+    let (_rpc, mut live) = profile.start(false);
+    for (n, (place, draft)) in places.iter().enumerate() {
+        assert_eq!(
+            live.load_place_draft(*place).as_ref(),
+            Some(draft),
+            "{place:?}"
+        );
+        // Scheduled messages are not edited here.
+        let kept = (!place.scheduled).then(|| edit(n as i32 + 60));
+        assert_eq!(live.load_place_edit(*place), kept, "{place:?}");
+    }
+    let (topic, _) = &places[0];
+    live.forget_place_draft(*topic);
+    live.save_place_edit(*topic, None);
+    assert_eq!(live.load_place_draft(*topic), None);
+    assert_eq!(live.load_place_edit(*topic), None);
+    assert!(
+        live.load_place_draft(places[4].0).is_some(),
+        "the others stay"
+    );
 }

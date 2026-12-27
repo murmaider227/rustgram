@@ -21,8 +21,11 @@ use tg_data::{
 use tg_session::LaneRequest;
 use tg_tl::{enums as tl_enums, functions as tl_fns};
 
+use tg_app_core::core_types::dto::monoforum::SuggestOptions;
 use tg_app_core::history::backend::{HistoryMedia, HistoryMessage};
-use tg_app_core::history::pending_sends::{FinishedSubmit, ForwardDraft, SendPlace, SubmitKind};
+use tg_app_core::history::pending_sends::{
+    FinishedSubmit, ForwardDraft, SendAction, SendPlace, SubmitKind,
+};
 use tg_app_core::history::sections_model::{ForwardOptions, ThreadKey};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
@@ -81,6 +84,15 @@ pub(crate) struct SectionRequest {
     /// Random id of each message.
     pub random_ids: Vec<i64>,
     pub schedule_date: Option<i32>,
+    /// Offer of a suggested post.
+    pub suggest: Option<SuggestOptions>,
+}
+
+/// The place forwards go to, when it is not named by a topic alone.
+pub(crate) struct ForwardInto {
+    pub place: SendPlace,
+    /// The person, in the direct messages of a channel.
+    pub person: Option<tl_enums::InputReplyTo>,
 }
 
 /// The list outside the chat itself that shows a message sent with these options.
@@ -92,6 +104,11 @@ pub(crate) fn section_place(
     let thread = thread.unwrap_or(ThreadKey::Main(peer_id));
     let scheduled = schedule_date.is_some();
     (scheduled || !matches!(thread, ThreadKey::Main(_))).then_some(SendPlace { thread, scheduled })
+}
+
+/// [`section_place`] of what goes out as `action` says.
+pub(crate) fn action_place(action: &SendAction) -> Option<SendPlace> {
+    section_place(action.peer_id(), action.thread_key(), action.schedule_date)
 }
 
 /// A message on its way into the chat itself.
@@ -128,6 +145,10 @@ impl LiveSession {
         chunk.text.clone_from(&options.caption.text);
         chunk.entities.clone_from(&entities);
         let random_id = chunk.random_id;
+        let suggested_post = options
+            .suggest
+            .as_ref()
+            .map(crate::layer233_extras::suggest_options_to_tl);
         let request = move |media| {
             LaneRequest::Media(Box::new(tl_fns::messages::SendMedia {
                 silent: options.silent,
@@ -150,7 +171,7 @@ impl LiveSession {
                 quick_reply_shortcut: None,
                 effect: options.effect_id.map(|id| id as i64),
                 allow_paid_stars: None,
-                suggested_post: None,
+                suggested_post,
             }))
         };
         let send_options = SendOptions {
@@ -205,6 +226,7 @@ impl LiveSession {
                 messages: vec![pending],
                 random_ids: vec![random_id],
                 schedule_date: options.schedule_date,
+                suggest: options.suggest,
             },
             answer,
         );
@@ -269,6 +291,7 @@ impl LiveSession {
         msg_ids: &[MsgId],
         to_peer: PeerId,
         options: LiveForwardOptions,
+        into: Option<ForwardInto>,
     ) -> Result<Vec<HistoryMessage>, String> {
         if msg_ids.is_empty() {
             return Ok(Vec::new());
@@ -306,7 +329,7 @@ impl LiveSession {
             random_id: random_ids.clone(),
             to_peer: to_input,
             top_msg_id: options.top_msg_id.map(|m| m.0),
-            reply_to: None,
+            reply_to: into.as_ref().and_then(|into| into.person.clone()),
             schedule_date: options.schedule_date,
             schedule_repeat_period: None,
             send_as: options.send_as.and_then(|p| self.input_peer(p)),
@@ -337,7 +360,10 @@ impl LiveSession {
             topic_root_id,
         });
         let kind = SubmitKind::Forward;
-        let place = section_place(to_peer, thread, options.schedule_date);
+        let place = match into {
+            Some(into) => Some(into.place).filter(|place| !place.is_chat()),
+            None => section_place(to_peer, thread, options.schedule_date),
+        };
         if let Some(place) = place {
             let (random_ids, messages): (Vec<i64>, Vec<HistoryMessage>) = self.read_session(|s| {
                 copies(s)
@@ -359,6 +385,7 @@ impl LiveSession {
                         messages,
                         random_ids,
                         schedule_date: options.schedule_date,
+                        suggest: None,
                     },
                     async move { (turn, answer.await.map_err(|e| send_error_text(&e))) },
                 ));

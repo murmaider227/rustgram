@@ -1349,6 +1349,13 @@ impl LiveMediaCache {
                     })
                 }
             }
+            // The tiles of an album ask by the message, and would all get the first picture: they
+            // keep the small pictures they have.
+            MessageMedia::PaidMedia(paid)
+                if paid.extended_media.len() > 1 && !media.shown().is_empty() =>
+            {
+                Some(InlineMediaDescriptor::default())
+            }
             MessageMedia::PaidMedia(paid) => {
                 for item in &paid.extended_media {
                     if let ExtendedMedia::Media(inner) = item {

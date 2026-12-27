@@ -66,7 +66,7 @@ impl HistoryWidget {
 
     /// `Bot::WrapCommandInChat(peer, command, context)`: in a group, a command from a bot's
     /// message gets `@bot` unless it already names one.
-    fn command_in_chat(
+    pub(super) fn command_in_chat(
         &self,
         msg_id: MsgId,
         command: &str,
@@ -108,7 +108,7 @@ impl HistoryWidget {
         };
         match backend.send_message(peer_id, request) {
             Ok(sent) => {
-                self.inner.append_message(sent, peer_info.summary.kind);
+                self.show_sent(sent, peer_info.summary.kind);
                 Some(HistoryAction::SendMessage { peer_id, text })
             }
             Err(error) => {

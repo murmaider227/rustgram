@@ -12,6 +12,8 @@ use tg_audio::{AudioDataSource, AudioMsgId, PlaylistProvider};
 use tg_text::TextWithEntities;
 use tg_video::RangeLoader;
 
+use crate::core_types::dto::sponsored::SponsoredMessageItem;
+
 use super::transfers::{FileTarget, FinishedTransfer, Transfer, TransferError, TransferKind};
 
 /// Unique identifier for a viewable media item (photo, video, GIF, round video, or document).
@@ -176,6 +178,23 @@ pub struct AudioTrackMetadata {
 /// Implemented by [`crate::media::mock::MockMediaBackend`] for standalone previews and tests,
 /// and later wired to `tg-api` + `tg-storage` during integration.
 pub trait MediaBackend: Send + Sync {
+    /// A handle that reads files on another thread. A backend that needs the disk or the network
+    /// has one; without it the caller reads right away.
+    fn shared(&self) -> Option<Arc<dyn MediaBackend>> {
+        None
+    }
+
+    /// The ads that belong to a video of a channel (`messages.getSponsoredMessages`). Asks the
+    /// server and waits.
+    fn video_ads(&self, _peer_id: i64, _msg_id: i32) -> Vec<SponsoredMessageItem> {
+        Vec::new()
+    }
+
+    /// A small picture of a photo or video, for the album strip of the viewer.
+    fn load_thumb(&self, id: MediaItemId) -> anyhow::Result<Vec<u8>> {
+        self.load_bytes(id)
+    }
+
     /// Looks up the media of one message.
     fn get_item(&self, item: MediaRef) -> Option<MediaItem>;
 
@@ -192,6 +211,12 @@ pub trait MediaBackend: Send + Sync {
     /// Loads the complete raw file bytes for `item_id` (photos, small GIFs, save-as). The bytes are
     /// the same whichever message has the file.
     fn load_bytes(&self, id: MediaItemId) -> anyhow::Result<Vec<u8>>;
+
+    /// Opens a file that was downloaded before in the program the system has for it. The person
+    /// was asked already when it can be a program.
+    fn open_downloaded_file(&self, _path: &Path) -> anyhow::Result<()> {
+        anyhow::bail!("this backend opens no files")
+    }
 
     /// Opens a [`RangeLoader`] for progressive video streaming via `tg-video::StreamingPlayer`.
     fn open_range_loader(&self, id: MediaItemId) -> anyhow::Result<Arc<dyn RangeLoader>>;
@@ -234,6 +259,11 @@ pub trait MediaBackend: Send + Sync {
 
     /// Hook triggered when the user chooses "Copy" / "Copy Frame" on `id`.
     fn copy_item(&self, item: MediaRef) -> anyhow::Result<()>;
+
+    /// Copies the picture the viewer shows: the photo, or the present frame of a video.
+    fn copy_picture(&self, item: MediaRef, _picture: &image::RgbaImage) -> anyhow::Result<()> {
+        self.copy_item(item)
+    }
 
     /// Hook triggered when the user chooses "Forward" on `id`.
     fn forward_item(&self, item: MediaRef) -> anyhow::Result<()>;

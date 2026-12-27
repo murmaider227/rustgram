@@ -29,6 +29,7 @@ use crate::themes::backend::{
 };
 use crate::themes::chat_background::ChatBackground;
 use crate::themes::color_editor::{ColorEditorMode, ColorEditorState, draw_checkerboard};
+use crate::themes::loaded::LoadedTheme;
 
 /// Which list section a palette row belongs to (`EditorBlock::Type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +188,7 @@ pub struct ThemeEditorOutput {
     pub palette_changed: bool,
     /// The palette came from a theme file ("Load file"): the app tests it with "Keep this
     /// theme?" before keeping it (TGB-2984).
-    pub imported: bool,
+    pub imported: Option<Box<LoadedTheme>>,
     /// User clicked "Save Cloud Theme" while connected to a live [`crate::themes::ThemesBackend`]
     /// without a backend reference passed directly to [`ThemeEditorState::show_with_backend`].
     pub save_cloud_requested: bool,
@@ -231,6 +232,8 @@ pub struct ThemeEditorState {
     pub cloud_save: SaveCloudThemeBoxState,
     /// History stack of previous `palette_content` buffers for Undo.
     undo_stack: Vec<Vec<u8>>,
+    /// The theme file that was loaded or published last, until the studio takes it.
+    imported: Option<Box<LoadedTheme>>,
 }
 
 impl ThemeEditorState {
@@ -269,6 +272,7 @@ impl ThemeEditorState {
             io_bar_open: false,
             cloud_save: SaveCloudThemeBoxState::default(),
             undo_stack: Vec::new(),
+            imported: None,
         };
         state.rebuild_rows();
         state
@@ -776,7 +780,18 @@ impl ThemeEditorState {
         chat_bg: &mut ChatBackground,
     ) -> Result<bool, ThemeError> {
         let bytes = std::fs::read(path)?;
-        self.import_from_bytes(&bytes, theme_manager, chat_bg)
+        let has_background = self.import_from_bytes(&bytes, theme_manager, chat_bg)?;
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let cloud = tg_theme::read_cloud_from_text(&self.palette_content);
+        self.imported = LoadedTheme::from_file(&bytes, &path.to_string_lossy(), cloud)
+            .ok()
+            .map(Box::new);
+        Ok(has_background)
+    }
+
+    /// The theme file that was loaded or published last, once.
+    pub fn take_imported(&mut self) -> Option<Box<LoadedTheme>> {
+        self.imported.take()
     }
 
     /// Imports a `.tdesktop-theme` or `.tdesktop-palette` from raw bytes (`Editor::importTheme`).
@@ -900,6 +915,7 @@ impl ThemeEditorState {
     ) -> Result<CloudThemeRecord, String> {
         let (title, slug, zip_bytes) = self.build_cloud_theme_package(theme_manager, chat_bg)?;
         let file_name = format!("{slug}.tdesktop-theme");
+        let package = zip_bytes.clone();
 
         let saved_res = if self.cloud.id != 0 && self.cloud.access_hash != 0 {
             backend.update_theme(&CloudThemeUpdateRequest {
@@ -926,6 +942,10 @@ impl ThemeEditorState {
         match saved_res {
             Ok(saved) => {
                 self.cloud = saved.theme.clone();
+                let path = tg_theme::cached_theme_path(saved.theme.document_id);
+                self.imported = LoadedTheme::from_file(&package, &path, saved.theme.clone())
+                    .ok()
+                    .map(Box::new);
                 self.cloud_save.status_message = Some(format!(
                     "Saved cloud theme '{}' (t.me/addtheme/{})",
                     saved.theme.title, saved.theme.slug
@@ -1114,7 +1134,7 @@ impl ThemeEditorState {
                                     match self.import_from_file(&p, theme_manager, chat_bg) {
                                         Ok(has_bg) => {
                                             out.palette_changed = true;
-                                            out.imported = true;
+                                            out.imported = self.imported.take();
                                             out.toast = Some(if has_bg {
                                                 "Imported theme palette + background".to_owned()
                                             } else {

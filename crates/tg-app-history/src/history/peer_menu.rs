@@ -393,8 +393,7 @@ pub fn history_peer_menu_rows(caps: &PeerMenuCaps, ctx: PeerMenuContext) -> Vec<
 
 /// Whether Rustgram has the box or section a row opens. Rows without one are left out rather
 /// than shown dead: "Create topic" (`NewForumTopicBox`), "View as topics", "Post story",
-/// "Story drafts", "Stories archive", "Change wallpaper" (`toggleChooseChatTheme`) and
-/// "Translate".
+/// "Story drafts", "Stories archive" and "Translate".
 #[must_use]
 pub const fn peer_menu_command_available(command: PeerMenuCommand) -> bool {
     !matches!(
@@ -404,7 +403,6 @@ pub const fn peer_menu_command_available(command: PeerMenuCommand) -> bool {
             | PeerMenuCommand::PostStory
             | PeerMenuCommand::StoryDrafts
             | PeerMenuCommand::StoryArchive
-            | PeerMenuCommand::ChangeWallpaper
             | PeerMenuCommand::Translate
     )
 }

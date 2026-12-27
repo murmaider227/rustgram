@@ -350,13 +350,16 @@ struct MockSessionState {
     first_unread: HashMap<PeerId, Option<MsgId>>,
     drafts: HashMap<PeerId, DraftMessage>,
     thread_drafts: HashMap<ThreadKey, ThreadDraft>,
-    edit_drafts: HashMap<PeerId, EditDraft>,
+    edit_drafts: HashMap<tg_app_core::history::backend::SendPlace, EditDraft>,
     /// Messages that wait for the forward bar of a chat.
     forward_drafts: HashMap<PeerId, tg_app_core::history::backend::ForwardDraft>,
     /// What was not sent before the last exit.
     unsent_note: Option<String>,
     article_drafts: HashMap<PeerId, RichMessagePayload>,
-    local_fields: HashMap<tg_app_core::history::backend::LocalField, String>,
+    local_fields: HashMap<
+        tg_app_core::history::backend::LocalField,
+        tg_app_core::core_types::dto::rich_compose::RichThreadDraft,
+    >,
     forum_topics: HashMap<PeerId, Vec<ForumTopic>>,
     topic_messages: HashMap<(PeerId, MsgId), Vec<HistoryMessage>>,
     replies: HashMap<(PeerId, MsgId), Vec<HistoryMessage>>,
@@ -438,6 +441,58 @@ struct MockSessionState {
     hidden_promo_peers: Vec<PeerId>,
     blocked_from_replies:
         Vec<tg_app_core::core_types::dto::contacts_extras::BlockFromRepliesRequest>,
+}
+
+impl MockSessionState {
+    /// The topics, comments and direct messages of `peer_id`.
+    fn places_mut(&mut self, peer_id: PeerId) -> impl Iterator<Item = &mut Vec<HistoryMessage>> {
+        let topics = self.topic_messages.iter_mut().map(|(key, l)| (key.0, l));
+        let comments = self.replies.iter_mut().map(|(key, l)| (key.0, l));
+        let direct = self
+            .layer233
+            .monoforum_messages
+            .iter_mut()
+            .map(|(key, l)| (key.0, l));
+        topics
+            .chain(comments)
+            .chain(direct)
+            .filter(move |(owner, _)| *owner == peer_id)
+            .map(|(_, list)| list)
+    }
+
+    /// Changes message `msg_id` of `peer_id` in every place that shows it.
+    fn change_message(
+        &mut self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+        change: impl FnOnce(&mut HistoryMessage),
+    ) -> Option<HistoryMessage> {
+        let mut found = self
+            .histories
+            .get(&peer_id)
+            .into_iter()
+            .flatten()
+            .find(|m| m.id == msg_id)
+            .cloned()
+            .or_else(|| {
+                self.places_mut(peer_id)
+                    .flat_map(|list| list.iter())
+                    .find(|m| m.id == msg_id)
+                    .cloned()
+            })?;
+        change(&mut found);
+        if let Some(list) = self.histories.get_mut(&peer_id)
+            && let Some(shown) = list.iter_mut().find(|m| m.id == msg_id)
+        {
+            shown.clone_from(&found);
+        }
+        for list in self.places_mut(peer_id) {
+            if let Some(shown) = list.iter_mut().find(|m| m.id == msg_id) {
+                shown.clone_from(&found);
+            }
+        }
+        Some(found)
+    }
 }
 
 /// In-memory Layer-233 extras state owned by [`MockSessionState`].
@@ -3688,15 +3743,11 @@ impl HistoryBackend for SharedSessionHandle {
             .state
             .lock()
             .map_err(|_| "Session state lock poisoned".to_owned())?;
-        let Some(list) = st.histories.get_mut(&peer_id) else {
-            return Err("Chat history not found.".to_owned());
-        };
-        let Some(msg) = list.iter_mut().find(|m| m.id == msg_id) else {
-            return Err("Message not found.".to_owned());
-        };
-        msg.text = text;
-        msg.edited = true;
-        Ok(msg.clone())
+        st.change_message(peer_id, msg_id, |msg| {
+            msg.text = text;
+            msg.edited = true;
+        })
+        .ok_or_else(|| "Message not found.".to_owned())
     }
 
     fn send_rich_message(
@@ -3775,6 +3826,9 @@ impl HistoryBackend for SharedSessionHandle {
             .lock()
             .map_err(|_| "Session state lock poisoned".to_owned())?;
         if let Some(list) = st.histories.get_mut(&peer_id) {
+            list.retain(|m| !msg_ids.contains(&m.id));
+        }
+        for list in st.places_mut(peer_id) {
             list.retain(|m| !msg_ids.contains(&m.id));
         }
         if let Some(pins) = st.pinned_messages.get_mut(&peer_id) {
@@ -3867,31 +3921,29 @@ impl HistoryBackend for SharedSessionHandle {
             .state
             .lock()
             .map_err(|_| "Session state lock poisoned".to_owned())?;
-        let Some(list) = st.histories.get_mut(&peer_id) else {
-            return Err("Chat not found.".to_owned());
-        };
-        let Some(msg) = list.iter_mut().find(|m| m.id == msg_id) else {
-            return Err("Message not found.".to_owned());
-        };
-        if let Some(pos) = msg.reactions.iter().position(|r| r.emoji == emoji) {
-            if msg.reactions[pos].chosen {
-                msg.reactions[pos].chosen = false;
-                msg.reactions[pos].count = msg.reactions[pos].count.saturating_sub(1);
-                if msg.reactions[pos].count == 0 {
-                    msg.reactions.remove(pos);
+        let changed = st.change_message(peer_id, msg_id, |msg| {
+            if let Some(pos) = msg.reactions.iter().position(|r| r.emoji == emoji) {
+                if msg.reactions[pos].chosen {
+                    msg.reactions[pos].chosen = false;
+                    msg.reactions[pos].count = msg.reactions[pos].count.saturating_sub(1);
+                    if msg.reactions[pos].count == 0 {
+                        msg.reactions.remove(pos);
+                    }
+                } else {
+                    msg.reactions[pos].chosen = true;
+                    msg.reactions[pos].count += 1;
                 }
             } else {
-                msg.reactions[pos].chosen = true;
-                msg.reactions[pos].count += 1;
+                msg.reactions.push(ReactionCounter {
+                    emoji: emoji.to_owned(),
+                    count: 1,
+                    chosen: true,
+                });
             }
-        } else {
-            msg.reactions.push(ReactionCounter {
-                emoji: emoji.to_owned(),
-                count: 1,
-                chosen: true,
-            });
-        }
-        Ok(msg.reactions.clone())
+        });
+        changed
+            .map(|msg| msg.reactions)
+            .ok_or_else(|| "Message not found.".to_owned())
     }
 
     fn pin_message(
@@ -3904,11 +3956,7 @@ impl HistoryBackend for SharedSessionHandle {
             .state
             .lock()
             .map_err(|_| "Session state lock poisoned".to_owned())?;
-        if let Some(list) = st.histories.get_mut(&peer_id)
-            && let Some(msg) = list.iter_mut().find(|m| m.id == msg_id)
-        {
-            msg.is_pinned = !unpin;
-        }
+        let _ = st.change_message(peer_id, msg_id, |msg| msg.is_pinned = !unpin);
         let pins = st.pinned_messages.entry(peer_id).or_default();
         pins.retain(|&id| id != msg_id);
         if !unpin {
@@ -4151,6 +4199,14 @@ impl HistoryBackend for SharedSessionHandle {
         if request.text.text.trim().is_empty() && request.media.is_none() {
             return Err("Cannot send an empty message.".to_owned());
         }
+        if let Some(ThreadKey::SavedSublist {
+            peer_id,
+            sublist_peer_id,
+        }) = request.thread_key
+            && peer_id != session_peers::SELF
+        {
+            return self.send_direct_message(peer_id, sublist_peer_id, request);
+        }
         let mut st = self
             .state
             .lock()
@@ -4235,6 +4291,7 @@ impl HistoryBackend for SharedSessionHandle {
             is_sending: false,
             is_pinned: false,
             extra: MessageExtra {
+                caption_above: false,
                 thread_id: match thread_key {
                     Some(ThreadKey::Topic { topic_root_id, .. }) => Some(topic_root_id),
                     Some(ThreadKey::Replies { root_msg_id, .. }) => Some(root_msg_id),
@@ -4518,31 +4575,54 @@ impl HistoryBackend for SharedSessionHandle {
             .unwrap_or_default()
     }
 
-    fn save_edit_draft(&mut self, peer_id: PeerId, draft: Option<EditDraft>) {
+    fn save_place_edit(
+        &mut self,
+        place: tg_app_core::history::backend::SendPlace,
+        draft: Option<EditDraft>,
+    ) {
         if let Ok(mut st) = self.state.lock() {
             match draft {
-                Some(draft) => st.edit_drafts.insert(peer_id, draft),
-                None => st.edit_drafts.remove(&peer_id),
+                Some(draft) => st.edit_drafts.insert(place, draft),
+                None => st.edit_drafts.remove(&place),
             };
         }
     }
 
-    fn save_local_field(&mut self, field: tg_app_core::history::backend::LocalField, text: &str) {
+    fn load_place_edit(
+        &self,
+        place: tg_app_core::history::backend::SendPlace,
+    ) -> Option<EditDraft> {
+        self.state.lock().ok()?.edit_drafts.get(&place).cloned()
+    }
+
+    fn save_edit_draft(&mut self, peer_id: PeerId, draft: Option<EditDraft>) {
+        self.save_place_edit(
+            tg_app_core::history::backend::SendPlace::chat(peer_id),
+            draft,
+        );
+    }
+
+    fn save_local_field(
+        &mut self,
+        field: tg_app_core::history::backend::LocalField,
+        draft: Option<tg_app_core::core_types::dto::rich_compose::RichThreadDraft>,
+    ) {
         if let Ok(mut st) = self.state.lock() {
-            if text.trim().is_empty() {
-                st.local_fields.remove(&field);
-            } else {
-                st.local_fields.insert(field, text.to_owned());
-            }
+            match draft {
+                Some(draft) => st.local_fields.insert(field, draft),
+                None => st.local_fields.remove(&field),
+            };
         }
     }
 
-    fn load_local_field(&self, field: tg_app_core::history::backend::LocalField) -> String {
+    fn load_local_field(
+        &self,
+        field: tg_app_core::history::backend::LocalField,
+    ) -> Option<tg_app_core::core_types::dto::rich_compose::RichThreadDraft> {
         self.state
             .lock()
             .ok()
             .and_then(|st| st.local_fields.get(&field).cloned())
-            .unwrap_or_default()
     }
 
     fn save_forward_draft(
@@ -4576,7 +4656,7 @@ impl HistoryBackend for SharedSessionHandle {
     }
 
     fn load_edit_draft(&self, peer_id: PeerId) -> Option<EditDraft> {
-        self.state.lock().ok()?.edit_drafts.get(&peer_id).cloned()
+        self.load_place_edit(tg_app_core::history::backend::SendPlace::chat(peer_id))
     }
 
     fn save_article_draft(
@@ -5431,13 +5511,35 @@ impl HistoryBackend for MockSession {
     fn save_thread_draft(&mut self, thread: ThreadKey, draft: Option<ThreadDraft>) {
         self.handle.save_thread_draft(thread, draft);
     }
+    fn save_place_edit(
+        &mut self,
+        place: tg_app_core::history::backend::SendPlace,
+        draft: Option<EditDraft>,
+    ) {
+        self.handle.save_place_edit(place, draft);
+    }
+
+    fn load_place_edit(
+        &self,
+        place: tg_app_core::history::backend::SendPlace,
+    ) -> Option<EditDraft> {
+        self.handle.load_place_edit(place)
+    }
+
     fn save_edit_draft(&mut self, peer_id: PeerId, draft: Option<EditDraft>) {
         self.handle.save_edit_draft(peer_id, draft);
     }
-    fn save_local_field(&mut self, field: tg_app_core::history::backend::LocalField, text: &str) {
-        self.handle.save_local_field(field, text);
+    fn save_local_field(
+        &mut self,
+        field: tg_app_core::history::backend::LocalField,
+        draft: Option<tg_app_core::core_types::dto::rich_compose::RichThreadDraft>,
+    ) {
+        self.handle.save_local_field(field, draft);
     }
-    fn load_local_field(&self, field: tg_app_core::history::backend::LocalField) -> String {
+    fn load_local_field(
+        &self,
+        field: tg_app_core::history::backend::LocalField,
+    ) -> Option<tg_app_core::core_types::dto::rich_compose::RichThreadDraft> {
         self.handle.load_local_field(field)
     }
     fn save_forward_draft(
@@ -5907,6 +6009,28 @@ impl tg_app_history::history::backend::Layer233ExtrasBackend for SharedSessionHa
         Ok(msg)
     }
 
+    fn create_todo_list_to(
+        &mut self,
+        request: tg_app_history::history::todo::CreateTodoListRequest,
+        action: &tg_app_core::history::backend::SendAction,
+    ) -> Result<HistoryMessage, String> {
+        let peer_id = action.peer_id();
+        if action.place.is_chat() {
+            return self.create_todo_list(peer_id, request);
+        }
+        let list = self.create_todo_list(peer_id, request)?;
+        if let Ok(mut st) = self.state.lock()
+            && let Some(chat) = st.histories.get_mut(&peer_id)
+        {
+            chat.retain(|m| m.id != list.id);
+        }
+        let request = SendMessageExtended {
+            media: list.media,
+            ..SendMessageExtended::default()
+        };
+        self.send_message_extended(peer_id, action.fill(request))
+    }
+
     fn edit_todo_list(
         &mut self,
         peer_id: PeerId,
@@ -6171,7 +6295,7 @@ impl tg_app_history::history::backend::Layer233ExtrasBackend for SharedSessionHa
     }
 
     fn monoforum_sublist_messages(
-        &mut self,
+        &self,
         monoforum_peer_id: PeerId,
         sublist_peer_id: PeerId,
     ) -> Vec<HistoryMessage> {
@@ -6211,57 +6335,12 @@ impl tg_app_history::history::backend::Layer233ExtrasBackend for SharedSessionHa
         text: TextWithEntities,
         suggest: Option<tg_app_history::history::monoforum::SuggestOptions>,
     ) -> Result<HistoryMessage, String> {
-        let mut st = self.state.lock().map_err(|_| "lock poisoned".to_owned())?;
-        let msg_id = MsgId(st.next_msg_id);
-        st.next_msg_id += 1;
-        let msg = HistoryMessage {
-            extra: MessageExtra::default(),
-            id: msg_id,
-            peer_id: monoforum_peer_id,
-            from_id: session_peers::SELF,
-            sender_name: st.user.name.clone(),
-            date_unix: BASE_UNIX_TODAY + 12_500,
-            outgoing: true,
-            is_post: false,
-            text: text.clone(),
-            media: None,
-            service: None,
-            reply: None,
-            forward: None,
-            reactions: Vec::new(),
-            views: None,
-            edited: false,
-            is_read: true,
-            is_sending: false,
-            is_pinned: false,
+        let request = SendMessageExtended {
+            text,
+            suggest,
+            ..SendMessageExtended::default()
         };
-        st.layer233
-            .monoforum_messages
-            .entry((monoforum_peer_id, sublist_peer_id))
-            .or_default()
-            .push(msg.clone());
-        if let Some(opts) = suggest {
-            st.layer233.suggested_posts.insert(
-                (monoforum_peer_id, msg_id),
-                tg_app_history::history::monoforum::SuggestedPostData {
-                    price: opts.price,
-                    schedule_date: opts.schedule_date,
-                    accepted: false,
-                    rejected: false,
-                    paid_stars: false,
-                    paid_ton: false,
-                },
-            );
-        }
-        if let Some(list) = st.layer233.monoforum_sublists.get_mut(&monoforum_peer_id)
-            && let Some(sub) = list
-                .iter_mut()
-                .find(|s| s.sublist_peer_id == sublist_peer_id)
-        {
-            sub.top_message_id = msg_id;
-            sub.last_preview = text.text;
-        }
-        Ok(msg)
+        self.send_direct_message(monoforum_peer_id, sublist_peer_id, request)
     }
 
     fn suggest_post_changes(
@@ -6333,6 +6412,13 @@ impl tg_app_history::history::backend::Layer233ExtrasBackend for MockSession {
         request: tg_app_history::history::todo::CreateTodoListRequest,
     ) -> Result<HistoryMessage, String> {
         self.handle.create_todo_list(peer_id, request)
+    }
+    fn create_todo_list_to(
+        &mut self,
+        request: tg_app_history::history::todo::CreateTodoListRequest,
+        action: &tg_app_core::history::backend::SendAction,
+    ) -> Result<HistoryMessage, String> {
+        self.handle.create_todo_list_to(request, action)
     }
     fn edit_todo_list(
         &mut self,
@@ -6424,7 +6510,7 @@ impl tg_app_history::history::backend::Layer233ExtrasBackend for MockSession {
         self.handle.monoforum_sublists(monoforum_peer_id)
     }
     fn monoforum_sublist_messages(
-        &mut self,
+        &self,
         monoforum_peer_id: PeerId,
         sublist_peer_id: PeerId,
     ) -> Vec<HistoryMessage> {
@@ -12141,6 +12227,12 @@ impl StoriesBackend for MockSession {
     fn is_viewer_stories_blocked(&self, peer_id: tg_data::PeerId) -> bool {
         self.stories.is_viewer_stories_blocked(peer_id)
     }
+    fn stories_blocklist(&self) -> Option<Vec<tg_data::PeerId>> {
+        self.stories.stories_blocklist()
+    }
+    fn forget_stories_blocklist(&mut self) {
+        self.stories.forget_stories_blocklist();
+    }
     fn pending_uploads(&self) -> Vec<tg_stories::StoryUploadStatus> {
         self.stories.pending_uploads()
     }
@@ -15107,5 +15199,66 @@ mod tests {
         let opens = handle.take_pending_chat_opens();
         assert_eq!(opens.len(), 1);
         assert_eq!(opens[0].peer_id, session_peers::USER_MIRA);
+    }
+}
+
+impl SharedSessionHandle {
+    fn send_direct_message(
+        &self,
+        monoforum_peer_id: PeerId,
+        sublist_peer_id: PeerId,
+        request: SendMessageExtended,
+    ) -> Result<HistoryMessage, String> {
+        let mut st = self.state.lock().map_err(|_| "lock poisoned".to_owned())?;
+        let msg_id = MsgId(st.next_msg_id);
+        st.next_msg_id += 1;
+        let msg = HistoryMessage {
+            extra: MessageExtra::default(),
+            id: msg_id,
+            peer_id: monoforum_peer_id,
+            from_id: session_peers::SELF,
+            sender_name: st.user.name.clone(),
+            date_unix: BASE_UNIX_TODAY + 12_500,
+            outgoing: true,
+            is_post: false,
+            text: request.text.clone(),
+            media: request.media.clone(),
+            service: None,
+            reply: None,
+            forward: None,
+            reactions: Vec::new(),
+            views: None,
+            edited: false,
+            is_read: true,
+            is_sending: false,
+            is_pinned: false,
+        };
+        st.layer233
+            .monoforum_messages
+            .entry((monoforum_peer_id, sublist_peer_id))
+            .or_default()
+            .push(msg.clone());
+        if let Some(opts) = request.suggest {
+            st.layer233.suggested_posts.insert(
+                (monoforum_peer_id, msg_id),
+                tg_app_history::history::monoforum::SuggestedPostData {
+                    price: opts.price,
+                    schedule_date: opts.schedule_date,
+                    accepted: false,
+                    rejected: false,
+                    paid_stars: false,
+                    paid_ton: false,
+                },
+            );
+        }
+        if let Some(list) = st.layer233.monoforum_sublists.get_mut(&monoforum_peer_id)
+            && let Some(sub) = list
+                .iter_mut()
+                .find(|s| s.sublist_peer_id == sublist_peer_id)
+        {
+            sub.top_message_id = msg_id;
+            sub.last_preview = request.text.text;
+        }
+        Ok(msg)
     }
 }

@@ -5,7 +5,7 @@
 //! Port origin: `HistoryWidget::confirmSendingFiles`, `showSendingFilesError`, `sendingFilesConfirmed`
 //! (`history/history_widget.cpp`) and the same methods of `ScheduledWidget`, `ChatWidget`.
 
-use egui::{Pos2, Ui, Vec2};
+use egui::Ui;
 use tg_app_core::history::sections_model::{ReplyQuote, SlowModeState};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_chat::media_prepare::PreparedList;
@@ -115,7 +115,11 @@ pub fn refusal(
     if place.scheduled {
         return None;
     }
-    let slow = backend.slow_mode_state(place.peer_id);
+    // The slow mode is that of the chat the messages are in: the discussion group for comments.
+    let Some(messages_in) = backend.place_peer(place.send_place()) else {
+        return Some(super::field_events::STILL_LOADING.to_owned());
+    };
+    let slow = backend.slow_mode_state(messages_in);
     match slow.remaining_secs(now_unix) {
         0 if slow.seconds > 0 && !list.can_be_sent_in_slowmode() => {
             Some(tr::lng_slowmode_no_many())
@@ -188,7 +192,8 @@ impl FileDesk {
         ctx: &egui::Context,
     ) -> Option<String> {
         self.text_on_cancel.push_str(&arrived.text_on_cancel);
-        let slowmode = !place.scheduled && backend.slow_mode_state(place.peer_id).seconds > 0;
+        let messages_in = place.messages_in(backend);
+        let slowmode = !place.scheduled && backend.slow_mode_state(messages_in).seconds > 0;
         let note = refused_note(&arrived.files.refused, is_premium);
         if arrived.files.files.is_empty() && arrived.picture.is_none() {
             return note;
@@ -278,6 +283,7 @@ impl FileDesk {
         }
         let files = sendbox.as_mut()?;
         files.asks_time = view.place.scheduled;
+        files.never_later = view.place.never_later();
         // `canSetTtl`: a timer is for one person.
         files.timer_allowed = view.can_when_online && !view.place.scheduled;
         match files.show(ui, colors)? {
@@ -380,8 +386,9 @@ impl FileDesk {
         }
         if count > 0 {
             done.took_text = std::mem::take(&mut self.took_text);
-            if !place.scheduled && backend.slow_mode_state(place.peer_id).seconds > 0 {
-                backend.record_slow_mode_send(place.peer_id, now_unix);
+            let messages_in = place.messages_in(&*backend);
+            if !place.scheduled && backend.slow_mode_state(messages_in).seconds > 0 {
+                backend.record_slow_mode_send(messages_in, now_unix);
             }
         }
         if done.refused.is_none() {
@@ -404,59 +411,5 @@ fn gone_note(names: &[String]) -> String {
             names.len(),
             names.join(", ")
         ),
-    }
-}
-
-/// The attach button in the field of a section; the chat itself has its own.
-#[derive(Debug, Clone, Default)]
-pub struct AttachButton {
-    /// Files can come in.
-    pub shown: bool,
-    /// Pressed: files as photos, as files, or as the box says.
-    pub pressed: Option<Option<bool>>,
-}
-
-impl AttachButton {
-    /// How much narrower the field is.
-    #[must_use]
-    pub const fn width(&self) -> f32 {
-        if self.shown { 36.0 } else { 0.0 }
-    }
-
-    /// Paints the button, with "Photo or Video" and "File" on the right click.
-    pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) {
-        if !self.shown {
-            return;
-        }
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), egui::Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Attach"));
-        let color = if response.hovered() || response.has_focus() {
-            colors.accent
-        } else {
-            colors.sub_text_fg
-        };
-        tg_app_core::ui_icons::paint_style_tinted(
-            ui.painter(),
-            egui::Rect::from_center_size(
-                Pos2::new(rect.center().x, rect.center().y),
-                Vec2::splat(32.0),
-            ),
-            tg_ui::tg_style::st::history_attach.icon,
-            color,
-        );
-        if response.clicked() {
-            self.pressed = Some(None);
-        }
-        response.context_menu(|ui| {
-            for (label, as_photos) in [
-                (tr::lng_attach_photo_or_video(), true),
-                (tr::lng_attach_file(), false),
-            ] {
-                if ui.button(label).clicked() {
-                    self.pressed = Some(Some(as_photos));
-                    ui.close();
-                }
-            }
-        });
     }
 }

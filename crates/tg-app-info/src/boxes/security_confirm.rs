@@ -245,6 +245,8 @@ pub enum LaunchWarningKind {
 pub struct LaunchFileConfirmBoxState {
     /// Target media item to launch if confirmed.
     pub item: MediaRef,
+    /// The file on the disk to launch instead, if it is there already.
+    pub path: Option<std::path::PathBuf>,
     /// Sanitized file name displayed as the modal title.
     pub file_name: String,
     /// Specific launch warning category driving copy, button emphasis, and remember-checkbox rules.
@@ -261,6 +263,7 @@ impl LaunchFileConfirmBoxState {
     pub fn new(item: MediaRef, file_name: impl Into<String>, kind: LaunchWarningKind) -> Self {
         Self {
             item,
+            path: None,
             file_name: file_name.into(),
             kind,
             dont_ask_again: false,

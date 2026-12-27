@@ -887,7 +887,12 @@ impl LiveSession {
         block_on_runtime(self.runtime().tokio_handle(), async move {
             with_rpc_timeout(WEBVIEW_RPC_TIMEOUT, async move { rpc.invoke(&req).await }).await
         })
-        .map_err(|msg| WebViewBackendError::new("RPC_ERROR", msg))
+        .map_err(|msg: String| {
+            // A page is told the type of the error (`MTP::Error::type`).
+            let failure = tg_app_core::user_error::ApiFailure::parse("mini app", &msg);
+            let code = failure.error_type().unwrap_or("UNKNOWN_ERROR").to_owned();
+            WebViewBackendError::new(code, msg)
+        })
     }
 
     fn wv_input_user(&self, bot_id: u64) -> Result<tl_enums::InputUser, WebViewBackendError> {
@@ -2105,5 +2110,61 @@ impl WebViewBackend for LiveSession {
             }
         }
         Ok(ok)
+    }
+
+    fn may_set_emoji_status(&self, bot_id: u64) -> bool {
+        let state = webview_state_for_session(self.runtime().session());
+        state
+            .lock()
+            .is_ok_and(|guard| guard.emoji_status_permissions.get(&bot_id) == Some(&true))
+    }
+
+    fn set_suggested_emoji_status(
+        &mut self,
+        document_id: u64,
+        duration_secs: i32,
+    ) -> Result<(), WebViewBackendError> {
+        let until = (duration_secs > 0).then(|| now_unix_i32().saturating_add(duration_secs));
+        let status = tl_types::EmojiStatus {
+            document_id: document_id as i64,
+            until,
+        };
+        self.wv_invoke_rpc(tl_fns::account::UpdateEmojiStatus {
+            emoji_status: tl_enums::EmojiStatus::EmojiStatus(status),
+        })?;
+        self.bridge_state().notify_ui();
+        Ok(())
+    }
+
+    fn requested_chats(&self, query: &tg_bots::markup::RequestPeerQuery) -> Vec<(PeerId, String)> {
+        let candidates = tg_app_core::bots::backend::BotsBackend::candidate_peers(self);
+        candidates
+            .into_iter()
+            .filter(|peer| !peer.is_self && query.matches_candidate(&peer.criteria))
+            .map(|peer| {
+                (
+                    tg_app_core::history::backend::from_bot_peer(peer.peer_id),
+                    peer.title,
+                )
+            })
+            .collect()
+    }
+
+    fn send_requested_chat(
+        &mut self,
+        bot_id: u64,
+        webapp_req_id: &str,
+        button_id: i32,
+        peer_id: PeerId,
+    ) -> Result<(), WebViewBackendError> {
+        self.send_requested_web_view_peers(bot_id, webapp_req_id, button_id, &[peer_id])
+    }
+
+    fn start_web_download(
+        &mut self,
+        url: &str,
+        path: &std::path::Path,
+    ) -> Option<std::sync::mpsc::Receiver<tg_app_core::webview::backend::WebDownloadStep>> {
+        Some(crate::web_download::start(url.to_owned(), path.to_owned()))
     }
 }

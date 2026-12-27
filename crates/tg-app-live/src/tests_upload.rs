@@ -1791,6 +1791,49 @@ fn story_upload_sends_photo_and_video_with_all_fields_and_tracks_pending_uploads
     h.shutdown();
 }
 
+/// A draft of an earlier run may hide the story from someone who is not loaded: it is not sent, for
+/// that person would see it.
+#[test]
+fn a_story_is_not_sent_while_someone_it_is_hidden_from_is_unknown() {
+    let h = UploadTestHarness::start();
+    let mut live = h.live.clone();
+    let bob = DataPeerId::from_user(DataUserId::from_tl(h.bob_uid));
+    let unknown = DataPeerId::from_user(DataUserId(987_654));
+    h.fake.set_dynamic_handler(Arc::new(|ctor, _| {
+        (ctor == tl_fns::upload::SaveFilePart::CONSTRUCTOR_ID).then(|| Ok(true.to_bytes()))
+    }));
+    for mode in [StoryPrivacy::Public, StoryPrivacy::Contacts] {
+        let request = SendStoryRequest {
+            peer_id: DataPeerId::from_user(DataUserId::from_tl(h.self_uid)),
+            media: StoryUploadMedia::Photo {
+                bytes: synth_bytes(4096, 0x05),
+                file_name: "draft.jpg".to_owned(),
+            },
+            caption: TextWithEntities::default(),
+            privacy: StoryPrivacyInput {
+                privacy: mode,
+                allow_peers: Vec::new(),
+                disallow_peers: vec![bob, unknown],
+            },
+            period: None,
+            pinned: false,
+            noforwards: false,
+            albums: Vec::new(),
+            locations: Vec::new(),
+            suggested_reactions: Vec::new(),
+            channel_posts: Vec::new(),
+            url_areas: Vec::new(),
+            weather_areas: Vec::new(),
+        };
+        let _ = live.send_story(None, request, NOW_SECS);
+        let sent = tl_fns::stories::SendStory::CONSTRUCTOR_ID;
+        assert!(h.fake.recorded_calls_of(sent).is_empty(), "{mode:?}");
+        let left = StoriesBackend::pending_uploads(&live);
+        assert!(left.is_empty(), "nothing was begun");
+    }
+    h.shutdown();
+}
+
 // =============================================================================
 // TGB-3015: a recorded voice message carries its own OGG bytes to the upload
 // =============================================================================

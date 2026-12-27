@@ -115,10 +115,66 @@ pub fn parse_manifest_location(text: &str) -> Option<(String, i32)> {
     Some((channel.to_owned(), post_id))
 }
 
-/// Maps a tdesktop dictionary language ID (`QLocale::Language` or LWC `lang * 1000 + country`)
-/// to its canonical `ll_CC` filename stem (`LocaleFromLangId(langId).name()`).
+/// The numbers the manifest and the settings of Telegram Desktop have for languages
+/// (`kManifestIdScheme`): `QLocale::Language` of Qt 6, and `language * 1000 + country` for the
+/// countries of English and Portuguese that are not the usual one.
+const LOCALES: [(i32, &str); 40] = [
+    (9, "sq_AL"),
+    (14, "ar_EG"),
+    (17, "hy_AM"),
+    (35, "be_BY"),
+    (45, "bg_BG"),
+    (48, "ca_ES"),
+    (66, "hr_HR"),
+    (67, "cs_CZ"),
+    (68, "da_DK"),
+    (72, "nl_NL"),
+    (75, "en_US"),
+    (75_015, "en_AU"),
+    (75_041, "en_CA"),
+    (75_246, "en_GB"),
+    (78, "et_EE"),
+    (85, "fr_FR"),
+    (94, "de_DE"),
+    (96, "el_GR"),
+    (103, "he_IL"),
+    (105, "hi_IN"),
+    (107, "hu_HU"),
+    (112, "id_ID"),
+    (119, "it_IT"),
+    (142, "ko_KR"),
+    (155, "lv_LV"),
+    (160, "lt_LT"),
+    (209, "nb_NO"),
+    (228, "fa_IR"),
+    (230, "pl_PL"),
+    (231, "pt_BR"),
+    (231_188, "pt_PT"),
+    (235, "ro_RO"),
+    (239, "ru_RU"),
+    (252, "sr_RS"),
+    (262, "sk_SK"),
+    (263, "sl_SI"),
+    (270, "es_ES"),
+    (275, "sv_SE"),
+    (298, "tr_TR"),
+    (303, "uk_UA"),
+];
+
+/// Maps a tdesktop dictionary language ID to its canonical `ll_CC` folder name
+/// (`LocaleFromLangId(langId).name()`).
 #[must_use]
 pub fn locale_code_for_lang_id(lang_id: i32) -> String {
+    let known = LOCALES.iter().find(|(id, _)| *id == lang_id);
+    known.map_or_else(
+        || own_locale_code(lang_id),
+        |(_, locale)| (*locale).to_owned(),
+    )
+}
+
+/// The names for the numbers of [`lang_id_from_bcp47`]. Some of them mean another language in
+/// [`LOCALES`].
+fn own_locale_code(lang_id: i32) -> String {
     match lang_id {
         31 => "en_US".to_owned(),
         31_224 => "en_GB".to_owned(),
@@ -219,8 +275,10 @@ pub fn parse_dictionaries_manifest(bytes: &[u8]) -> Result<Vec<DictionaryEntry>,
         let locale_code = obj
             .get("locale")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().to_owned())
+            .map(str::trim)
+            // It becomes the name of a folder.
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .map(str::to_owned)
             .unwrap_or_else(|| locale_code_for_lang_id(id));
         out.push(DictionaryEntry {
             id,
@@ -350,24 +408,36 @@ pub fn unpack_dictionary_zip(
     unpack_dictionary_zip_verified(zip_bytes, root, lang_id, locale_code, None).map(|(dir, _)| dir)
 }
 
-/// Returns `true` if both `<stem>.dic` and `<stem>.aff` exist and are non-empty on disk
+/// The name the `.dic` and `.aff` files in `folder` have: that of the archive, which is not always
+/// the name of the folder.
+fn stem_in(folder: &Path) -> Option<String> {
+    let has_text =
+        |path: PathBuf| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let files = std::fs::read_dir(folder).ok()?;
+    let mut stems: Vec<_> = files
+        .filter_map(|file| {
+            Some(
+                file.ok()?
+                    .file_name()
+                    .to_str()?
+                    .strip_suffix(".dic")?
+                    .to_owned(),
+            )
+        })
+        .filter(|stem| {
+            let part = |ext| folder.join(format!("{stem}.{ext}"));
+            DICT_EXTENSIONS.iter().all(|ext| has_text(part(ext)))
+        })
+        .collect();
+    stems.sort();
+    stems.into_iter().next()
+}
+
+/// Returns `true` if a `.dic` and its `.aff` exist and are non-empty on disk
 /// (`DictionaryDownloaded` in `spellchecker_common.cpp:630`).
 #[must_use]
 pub fn is_dictionary_downloaded(root: &Path, lang_id: i32, locale_code: Option<&str>) -> bool {
-    if lang_id == 0 {
-        return true;
-    }
-    let stem = locale_code
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| locale_code_for_lang_id(lang_id));
-    let folder = root.join(&stem);
-    DICT_EXTENSIONS.iter().all(|ext| {
-        let p = folder.join(format!("{stem}.{ext}"));
-        std::fs::metadata(&p)
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false)
-    })
+    lang_id == 0 || stem_in(&dict_dir_for_lang(root, lang_id, locale_code)).is_some()
 }
 
 /// Safely removes a downloaded dictionary folder after validating it contains only `.dic`/`.aff`
@@ -463,36 +533,69 @@ pub fn write_dictionaries_rev(root: &Path) -> std::io::Result<()> {
 // Pure-Rust Hunspell `.dic` + `.aff` loader & checker
 // ============================================================================
 
-#[derive(Debug, Clone)]
-struct AffixRule {
-    strip: String,
-    add: String,
-    condition: String,
-}
-
-impl AffixRule {
-    fn matches_suffix(&self, word: &str) -> bool {
-        if self.condition == "." || self.condition.is_empty() {
-            return true;
-        }
-        word.ends_with(&self.condition)
-    }
-
-    fn matches_prefix(&self, word: &str) -> bool {
-        if self.condition == "." || self.condition.is_empty() {
-            return true;
-        }
-        word.starts_with(&self.condition)
-    }
-}
-
-/// Loaded Hunspell dictionary parsed from `<stem>.dic` and `<stem>.aff`.
-#[derive(Debug, Clone)]
+/// Loaded Hunspell dictionary (`<stem>.dic` and `<stem>.aff`), read by all of Hunspell's rules.
+#[derive(Clone)]
 pub struct HunspellDictionary {
     /// Locale stem (e.g. `"en_US"`).
     pub locale_code: String,
-    words: HashSet<String>,
-    words_lower: HashSet<String>,
+    inner: spellbook::Dictionary,
+    scripts: HashSet<Script>,
+}
+
+impl std::fmt::Debug for HunspellDictionary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HunspellDictionary")
+            .field("locale_code", &self.locale_code)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Writing systems, as far as they tell which dictionary a word is for (`WordScript`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Script {
+    Latin,
+    Greek,
+    Cyrillic,
+    Armenian,
+    Hebrew,
+    Arabic,
+    Other(u32),
+}
+
+/// The script of the first letter of `word`.
+fn script_of(word: &str) -> Option<Script> {
+    let letter = word.chars().find(|c| c.is_alphabetic())?;
+    Some(match u32::from(letter) {
+        0..=0x24F | 0x1E00..=0x1EFF => Script::Latin,
+        0x370..=0x3FF | 0x1F00..=0x1FFF => Script::Greek,
+        0x400..=0x52F => Script::Cyrillic,
+        0x530..=0x58F => Script::Armenian,
+        0x590..=0x5FF => Script::Hebrew,
+        0x600..=0x77F => Script::Arabic,
+        other => Script::Other(other >> 8),
+    })
+}
+
+/// The text of a dictionary file in the encoding its `SET` line names (ISO 8859-1 without one).
+fn decode(bytes: &[u8], encoding: &'static encoding_rs::Encoding) -> String {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    encoding.decode_without_bom_handling(bytes).0.into_owned()
+}
+
+fn encoding_of(aff: &[u8]) -> &'static encoding_rs::Encoding {
+    let named = aff.split(|&b| b == b'\n').find_map(|line| {
+        let line = std::str::from_utf8(line)
+            .ok()?
+            .trim_start_matches('\u{feff}');
+        Some(line.strip_prefix("SET ")?.trim().to_lowercase())
+    });
+    let Some(name) = named else {
+        return encoding_rs::WINDOWS_1252;
+    };
+    let name = name
+        .replace("iso8859", "iso-8859")
+        .replace("microsoft-cp", "windows-");
+    encoding_rs::Encoding::for_label(name.as_bytes()).unwrap_or(encoding_rs::UTF_8)
 }
 
 impl HunspellDictionary {
@@ -507,188 +610,58 @@ impl HunspellDictionary {
         Self::parse(stem, &dic_bytes, &aff_bytes)
     }
 
-    /// Parses raw `.dic` and `.aff` bytes into an in-memory Hunspell dictionary.
+    /// Parses the contents of a `.dic` and an `.aff` file.
     pub fn parse(
         locale_code: impl Into<String>,
         dic_bytes: &[u8],
         aff_bytes: &[u8],
     ) -> Result<Self, String> {
-        let dic_text = String::from_utf8_lossy(dic_bytes);
-        let aff_text = String::from_utf8_lossy(aff_bytes);
-
-        let mut suffixes: HashMap<char, Vec<AffixRule>> = HashMap::new();
-        let mut prefixes: HashMap<char, Vec<AffixRule>> = HashMap::new();
-
-        for line in aff_text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() >= 5 && (parts[0] == "SFX" || parts[0] == "PFX") {
-                let Some(flag) = parts[1].chars().next() else {
-                    continue;
-                };
-                // Skip header lines like `SFX S Y 1`
-                if parts[2] == "Y" || parts[2] == "N" {
-                    continue;
-                }
-                let strip = if parts[2] == "0" {
-                    String::new()
-                } else {
-                    parts[2].to_owned()
-                };
-                let add = if parts[3] == "0" {
-                    String::new()
-                } else {
-                    parts[3].split('/').next().unwrap_or(parts[3]).to_owned()
-                };
-                let condition = parts[4].to_owned();
-                let rule = AffixRule {
-                    strip,
-                    add,
-                    condition,
-                };
-                if parts[0] == "SFX" {
-                    suffixes.entry(flag).or_default().push(rule);
-                } else {
-                    prefixes.entry(flag).or_default().push(rule);
-                }
-            }
-        }
-
-        let mut words = HashSet::new();
-        let mut words_lower = HashSet::new();
-        let mut lines = dic_text.lines();
-        // First line in Hunspell `.dic` is the approximate word count.
-        if let Some(first) = lines.next() {
-            let trimmed = first.trim();
-            if trimmed.parse::<usize>().is_err() && !trimmed.is_empty() {
-                Self::insert_dic_entry(trimmed, &prefixes, &suffixes, &mut words, &mut words_lower);
-            }
-        }
-        for line in lines {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            Self::insert_dic_entry(trimmed, &prefixes, &suffixes, &mut words, &mut words_lower);
-        }
-
-        if words.is_empty() {
-            return Err("Hunspell .dic file contained no words.".to_owned());
-        }
-
+        let encoding = encoding_of(aff_bytes);
+        let (dic, aff) = (decode(dic_bytes, encoding), decode(aff_bytes, encoding));
+        // The words between tell the script as well as all of them.
+        let scripts = dic.lines().step_by(1 + dic.lines().count() / 500);
+        let scripts = scripts.filter_map(script_of).collect();
+        let inner = spellbook::Dictionary::new(&aff, &dic).map_err(|err| err.to_string())?;
         Ok(Self {
             locale_code: locale_code.into(),
-            words,
-            words_lower,
+            inner,
+            scripts,
         })
-    }
-
-    fn insert_dic_entry(
-        entry: &str,
-        prefixes: &HashMap<char, Vec<AffixRule>>,
-        suffixes: &HashMap<char, Vec<AffixRule>>,
-        words: &mut HashSet<String>,
-        words_lower: &mut HashSet<String>,
-    ) {
-        let token = entry.split_whitespace().next().unwrap_or(entry);
-        let (root, flags) = match token.split_once('/') {
-            Some((w, f)) => (w, f),
-            None => (token, ""),
-        };
-        if root.is_empty() {
-            return;
-        }
-        words.insert(root.to_owned());
-        words_lower.insert(root.to_lowercase());
-
-        for flag in flags.chars() {
-            if let Some(rules) = suffixes.get(&flag) {
-                for rule in rules {
-                    if rule.matches_suffix(root)
-                        && let Some(base) = root.strip_suffix(&rule.strip)
-                    {
-                        let derived = format!("{base}{}", rule.add);
-                        words_lower.insert(derived.to_lowercase());
-                        words.insert(derived);
-                    }
-                }
-            }
-            if let Some(rules) = prefixes.get(&flag) {
-                for rule in rules {
-                    if rule.matches_prefix(root)
-                        && let Some(base) = root.strip_prefix(&rule.strip)
-                    {
-                        let derived = format!("{}{base}", rule.add);
-                        words_lower.insert(derived.to_lowercase());
-                        words.insert(derived);
-                    }
-                }
-            }
-        }
     }
 
     /// Returns `true` if `word` is accepted by this Hunspell dictionary.
     #[must_use]
     pub fn check_word(&self, word: &str) -> bool {
-        let trimmed = word.trim();
-        if trimmed.is_empty() {
-            return true;
-        }
-        self.words.contains(trimmed) || self.words_lower.contains(&trimmed.to_lowercase())
+        let word = word.trim();
+        word.is_empty() || self.inner.check(word)
     }
 
-    /// Returns up to `max_suggestions` candidate corrections ordered by edit distance.
+    /// Whether the words of this dictionary are written like `word`.
+    fn is_for(&self, word: &str) -> bool {
+        script_of(word).is_some_and(|script| self.scripts.contains(&script))
+    }
+
+    /// Returns up to `max_suggestions` corrections, the best first.
     #[must_use]
     pub fn suggestions(&self, word: &str, max_suggestions: usize) -> Vec<String> {
-        let needle = word.trim().to_lowercase();
-        if needle.is_empty() || max_suggestions == 0 {
-            return Vec::new();
-        }
-        let mut scored: Vec<(usize, &String)> = self
-            .words
-            .iter()
-            .filter_map(|cand| {
-                let c_low = cand.to_lowercase();
-                let len_diff = needle.chars().count().abs_diff(c_low.chars().count());
-                if len_diff > 2 {
-                    return None;
-                }
-                let dist = edit_distance(&needle, &c_low);
-                (dist > 0 && dist <= 2).then_some((dist, cand))
-            })
-            .collect();
-        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-        scored
-            .into_iter()
-            .take(max_suggestions)
-            .map(|(_, s)| s.clone())
-            .collect()
-    }
-
-    /// Number of expanded word forms stored in this dictionary.
-    #[must_use]
-    pub fn word_count(&self) -> usize {
-        self.words.len()
+        let mut found = Vec::new();
+        self.inner.suggest(word.trim(), &mut found);
+        found.truncate(max_suggestions);
+        found
     }
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr = vec![0usize; b.len() + 1];
-    for (i, &ca) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b.len()]
+/// The person's own words next to the dictionaries (`CustomDictionaryPath`), one in a line.
+const CUSTOM_WORDS_FILE: &str = "custom";
+
+/// Adds `word` to the person's own words (`CustomDictionary::writeToFile`).
+pub fn save_custom_word(root: &Path, word: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(root)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join(CUSTOM_WORDS_FILE))?;
+    writeln!(file, "{word}")
 }
 
 /// Multi-dictionary Hunspell engine running alongside WinRT `ISpellChecker`.
@@ -709,11 +682,24 @@ impl HunspellEngine {
     /// Reloads all enabled Hunspell dictionaries that exist under `root`.
     pub fn load_enabled(&mut self, root: &Path, enabled_ids: &[i32]) -> usize {
         self.dictionaries.clear();
+        if let Ok(own) = std::fs::read_to_string(root.join(CUSTOM_WORDS_FILE)) {
+            let own = own.lines().filter(|word| !word.is_empty());
+            self.custom_words.extend(own.map(str::to_lowercase));
+        }
         for &lang_id in enabled_ids {
-            let stem = locale_code_for_lang_id(lang_id);
-            let dir = root.join(&stem);
-            if let Ok(dict) = HunspellDictionary::load_from_dir(&dir, &stem) {
-                self.dictionaries.insert(lang_id, dict);
+            let folders = [locale_code_for_lang_id(lang_id), own_locale_code(lang_id)];
+            let Some((dir, stem)) = folders.iter().find_map(|name| {
+                let dir = root.join(name);
+                let stem = stem_in(&dir)?;
+                Some((dir, stem))
+            }) else {
+                continue;
+            };
+            match HunspellDictionary::load_from_dir(&dir, &stem) {
+                Ok(dict) => {
+                    self.dictionaries.insert(lang_id, dict);
+                }
+                Err(err) => tracing::warn!(%err, "a dictionary cannot be used"),
             }
         }
         self.dictionaries.len()
@@ -741,17 +727,51 @@ impl HunspellEngine {
         if low.is_empty() || self.custom_words.contains(&low) || self.ignored_words.contains(&low) {
             return true;
         }
+        // A word in letters no dictionary has is not checked (`IsWordSkippable`).
+        let mut fitting = self
+            .dictionaries
+            .values()
+            .filter(|d| d.is_for(word))
+            .peekable();
+        fitting.peek().is_none() || fitting.any(|d| d.check_word(word))
+    }
+
+    /// The words of `text` that are misspelled, as byte ranges (`CheckSpellingText`).
+    #[must_use]
+    pub fn check_text(&self, text: &str) -> Vec<std::ops::Range<usize>> {
         if self.dictionaries.is_empty() {
-            return true;
+            return Vec::new();
         }
-        self.dictionaries.values().any(|d| d.check_word(word))
+        let inside =
+            |c: char| c.is_alphanumeric() || matches!(c, '\'' | '\u{2019}' | '-' | '\u{301}');
+        let mut wrong = Vec::new();
+        for token in text.split(char::is_whitespace) {
+            let plain = token.trim_start_matches(|c: char| !c.is_alphanumeric());
+            let link = token.contains("://")
+                || token.contains('@')
+                || plain.contains('.') && !plain.ends_with('.');
+            if link || token.starts_with(['#', '/', '$']) {
+                continue;
+            }
+            for word in token.split(|c| !inside(c)) {
+                let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+                if word.is_empty() || word.chars().any(char::is_numeric) {
+                    continue;
+                }
+                if !self.check_word(&word.replace('\u{2019}', "'")) {
+                    let start = word.as_ptr() as usize - text.as_ptr() as usize;
+                    wrong.push(start..start + word.len());
+                }
+            }
+        }
+        wrong
     }
 
     /// Collects replacement suggestions across all loaded Hunspell dictionaries.
     #[must_use]
     pub fn suggestions(&self, word: &str, max_suggestions: usize) -> Vec<String> {
         let mut out = Vec::new();
-        for dict in self.dictionaries.values() {
+        for dict in self.dictionaries.values().filter(|d| d.is_for(word)) {
             for cand in dict.suggestions(word, max_suggestions) {
                 if !out.contains(&cand) {
                     out.push(cand);

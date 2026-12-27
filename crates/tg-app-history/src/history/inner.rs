@@ -55,6 +55,7 @@ use crate::history::text_bridge::{
     entities_to_rich_text, estimate_text_metrics, message_text_style,
 };
 use crate::history::theme::HistoryColors;
+use tg_app_core::history::places::PageAt;
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{FullMsgId, MsgId, PeerId, PeerKind};
 
@@ -72,13 +73,16 @@ pub enum CachedItemLayout {
 #[derive(Debug)]
 struct CachedItem {
     layout: CachedItemLayout,
+    /// Room under the bubble for the card of an offer (`inner_place.rs`).
+    footer: i32,
     paint: MessagePaintCache,
 }
 
 impl CachedItem {
-    fn new(layout: CachedItemLayout) -> Self {
+    fn new(layout: CachedItemLayout, footer: i32) -> Self {
         Self {
             layout,
+            footer,
             paint: MessagePaintCache::default(),
         }
     }
@@ -418,6 +422,12 @@ pub enum InnerEvent {
         /// True if animated video avatar.
         is_video: bool,
     },
+    /// "Send Now" of a scheduled message.
+    SendScheduledNow(MsgId),
+    /// "Reschedule" of a scheduled message.
+    Reschedule(MsgId),
+    /// A button of the offer under a suggested post (`history_view_suggest_decision.cpp`).
+    Offer(crate::history::monoforum::SuggestCardAction),
     /// Sender clicked `"View Photo"` on an outgoing Userpic Suggestion service card.
     ViewSuggestedUserpic(MsgId),
 }
@@ -436,6 +446,12 @@ struct PendingOpen {
 pub struct HistoryInnerWidget {
     /// Currently loaded peer id.
     peer_id: PeerId,
+    /// The place this list belongs to; `None` in the main chat view (`inner_place.rs`).
+    owner: Option<place::Owner>,
+    /// Offers of suggested posts, shown under their messages.
+    offers: HashMap<MsgId, tg_app_core::core_types::dto::monoforum::SuggestedPostData>,
+    /// The person runs the channel the offers are for.
+    offers_to_us: bool,
     /// Ordered loaded messages synchronized 1:1 with `list.items()`.
     messages: Vec<HistoryMessage>,
     /// Pure-logic history list model (`tg-history::HistoryList`).
@@ -465,6 +481,8 @@ pub struct HistoryInnerWidget {
     /// The first page of the chat is still loading (`HistoryWidget::_firstLoadRequest`): the
     /// list stays empty and the anchor waits for the page.
     pending_open: Option<PendingOpen>,
+    /// The page being loaded is for a jump to this message.
+    jump_when_loaded: Option<MsgId>,
     /// Pending message id to center and highlight once laid out.
     pending_jump_msg: Option<MsgId>,
     /// `ShowAtUnreadMsgId`: the next paint scrolls the "Unread messages" bar to the top of the
@@ -588,6 +606,9 @@ impl HistoryInnerWidget {
     pub fn new() -> Self {
         Self {
             peer_id: PeerId::ZERO,
+            owner: None,
+            offers: HashMap::new(),
+            offers_to_us: false,
             messages: Vec::new(),
             list: HistoryList::new(),
             highlighter: ElementHighlighter::new(),
@@ -601,6 +622,7 @@ impl HistoryInnerWidget {
             drag_scroll_clock: None,
             pending_scroll_to_bottom: true,
             pending_open: None,
+            jump_when_loaded: None,
             pending_jump_msg: None,
             pending_scroll_to_unread_bar: false,
             last_viewport_h: 600.0,
@@ -1263,6 +1285,17 @@ impl HistoryInnerWidget {
         now_ms: i64,
     ) {
         let loaded = self.index_of(msg_id).is_some();
+        if !loaded && self.owner.is_some() {
+            // The highlight waits for the page.
+            self.jump_when_loaded = Some(msg_id);
+            self.pending_open = Some(PendingOpen {
+                around_id: msg_id,
+                peer_kind,
+                switching: false,
+            });
+            self.poll_pending_open(backend);
+            return;
+        }
         if !loaded {
             let slice = backend.load_slice_around(self.peer_id, msg_id, 40, 40);
             self.register_media_descriptors(self.peer_id, &slice.messages, backend);
@@ -1353,7 +1386,12 @@ impl HistoryInnerWidget {
     fn apply_media_downloads(&mut self, ctx: &egui::Context, backend: &dyn HistoryBackend) {
         use crate::history::inline_media::MediaDownloadAction;
         self.media_runtime.guard_unloaded_voice();
-        for (id, action) in self.media_runtime.take_download_actions() {
+        let asked = self.media_runtime.take_download_actions();
+        if self.is_scheduled() {
+            // The number names another message of the chat.
+            return;
+        }
+        for (id, action) in asked {
             match action {
                 MediaDownloadAction::Start => backend.start_media_download(self.peer_id, id),
                 MediaDownloadAction::Cancel => backend.cancel_media_download(self.peer_id, id),
@@ -1362,7 +1400,7 @@ impl HistoryInnerWidget {
                     self.media_runtime.provide_voice_stream(id, loader);
                 }
             }
-            if let Some(desc) = backend.inline_media_descriptor(self.peer_id, id) {
+            if let Some(desc) = self.media_of(self.peer_id, id, backend) {
                 match desc.photo_load {
                     Some(state) => self.media_runtime.set_photo_load_state(id, state),
                     None => self.media_runtime.register_descriptor(id, desc),
@@ -1373,7 +1411,7 @@ impl HistoryInnerWidget {
         // TGB-3115: a streamed message whose file the backend kept after a full play.
         let (rechecks, more) = self.media_runtime.take_stream_rechecks();
         for id in rechecks {
-            if let Some(desc) = backend.inline_media_descriptor(self.peer_id, id)
+            if let Some(desc) = self.media_of(self.peer_id, id, backend)
                 && desc.audio_bytes.is_some()
             {
                 self.media_runtime.register_descriptor(id, desc);
@@ -1385,7 +1423,7 @@ impl HistoryInnerWidget {
         }
         if let Some(id) = self.media_runtime.pending_voice_msg() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
-            if let Some(desc) = backend.inline_media_descriptor(self.peer_id, id)
+            if let Some(desc) = self.media_of(self.peer_id, id, backend)
                 && desc.audio_bytes.is_some()
             {
                 self.media_runtime.register_descriptor(id, desc);
@@ -1440,15 +1478,15 @@ impl HistoryInnerWidget {
                     )
                 };
             let had_thumb = self.media_runtime.descriptor(id).is_some_and(thumb_ready);
-            if let Some(desc) = backend.inline_media_descriptor(self.peer_id, id)
+            if let Some(desc) = self.media_of(self.peer_id, id, backend)
                 && (desc.video_data.is_some() || (!had_thumb && thumb_ready(&desc)))
             {
                 self.media_runtime.register_descriptor(id, desc);
             }
         }
         for id in loading {
-            if let Some(state) = backend
-                .inline_media_descriptor(self.peer_id, id)
+            if let Some(state) = self
+                .media_of(self.peer_id, id, backend)
                 .and_then(|d| d.photo_load)
             {
                 self.media_runtime.set_photo_load_state(id, state);
@@ -1476,8 +1514,16 @@ impl HistoryInnerWidget {
         backend: &dyn HistoryBackend,
         peer_kind: PeerKind,
     ) {
-        let switching = self.peer_id != peer_id;
-        match backend.try_load_slice_around(peer_id, around_id, OPEN_PAGE_BEFORE, OPEN_PAGE_AFTER) {
+        // A place whose first page failed still has to be opened.
+        let switching =
+            self.peer_id != peer_id || (self.owner.is_some() && self.first_page_missing());
+        match self.page(
+            peer_id,
+            PageAt::Around(around_id),
+            OPEN_PAGE_BEFORE,
+            OPEN_PAGE_AFTER,
+            backend,
+        ) {
             Loadable::Ready(slice) => {
                 self.pending_open = None;
                 self.finish_load_peer(peer_id, around_id, slice, backend, peer_kind, switching);
@@ -1520,11 +1566,12 @@ impl HistoryInnerWidget {
             self.pending_open = None;
             return;
         }
-        match backend.try_load_slice_around(
+        match self.page(
             self.peer_id,
-            pending.around_id,
+            PageAt::Around(pending.around_id),
             OPEN_PAGE_BEFORE,
             OPEN_PAGE_AFTER,
+            backend,
         ) {
             Loadable::Ready(slice) => {
                 self.pending_open = None;
@@ -1537,7 +1584,10 @@ impl HistoryInnerWidget {
                     pending.switching,
                 );
             }
-            Loadable::Failed => self.pending_open = None,
+            Loadable::Failed => {
+                self.pending_open = None;
+                self.jump_when_loaded = None;
+            }
             Loadable::Loading => {}
         }
     }
@@ -1569,6 +1619,11 @@ impl HistoryInnerWidget {
             switching,
         );
         self.media_backlog = later;
+        if let Some(msg_id) = self.jump_when_loaded.take()
+            && self.index_of(msg_id).is_some()
+        {
+            self.jump_to_message(msg_id, backend, peer_kind, self.last_now_ms);
+        }
     }
 
     /// Asks `backend` for the inline media of `msg_id` (which also starts its automatic
@@ -1579,7 +1634,7 @@ impl HistoryInnerWidget {
         msg_id: MsgId,
         backend: &dyn HistoryBackend,
     ) {
-        if let Some(desc) = backend.inline_media_descriptor(peer_id, msg_id) {
+        if let Some(desc) = self.media_of(peer_id, msg_id, backend) {
             self.media_runtime.register_descriptor(msg_id, desc);
             self.media_watch.dirty = true;
         }
@@ -1597,7 +1652,7 @@ impl HistoryInnerWidget {
             _ => return,
         };
         for id in tile_ids {
-            if let Some(desc) = backend.inline_media_descriptor(peer_id, id) {
+            if let Some(desc) = self.media_of(peer_id, id, backend) {
                 self.media_runtime.register_descriptor(id, desc);
                 self.media_watch.dirty = true;
             }
@@ -2256,8 +2311,8 @@ impl HistoryInnerWidget {
         };
         // While the page is requested the list stays as it is; the preload check asks again on
         // a later frame (the backend wakes the UI when the page lands).
-        let Some(older) = backend
-            .try_load_slice_before(self.peer_id, first.id, 40)
+        let Some(older) = self
+            .page(self.peer_id, PageAt::Before(first.id), 40, 0, backend)
             .ready()
         else {
             return;
@@ -2272,8 +2327,8 @@ impl HistoryInnerWidget {
         let Some(last) = self.messages.last() else {
             return;
         };
-        let Some(newer) = backend
-            .try_load_slice_after(self.peer_id, last.id, 40)
+        let Some(newer) = self
+            .page(self.peer_id, PageAt::After(last.id), 0, 40, backend)
             .ready()
         else {
             return;
@@ -2423,7 +2478,7 @@ impl HistoryInnerWidget {
                 self.list.items_mut()[v.index].height = new_h;
                 heights_changed = true;
             }
-            self.layout_cache.insert(msg.id, CachedItem::new(cached));
+            self.layout_cache.insert(msg.id, CachedItem::new(cached, 0));
             laid_out += 1;
         }
         if heights_changed {
@@ -2479,7 +2534,8 @@ impl HistoryInnerWidget {
         bot_verified: bool,
         backend: &mut dyn HistoryBackend,
     ) -> Vec<InnerEvent> {
-        let wallpaper_colors = colors_for_default_wallpaper(colors);
+        let mut wallpaper_colors = colors_for_default_wallpaper(colors);
+        adjust_service_bg(ui.ctx(), peer.summary.id, &mut wallpaper_colors);
         let colors = &wallpaper_colors;
         let mut events = Vec::new();
         let fonts = FontMetrics::default();
@@ -2586,7 +2642,7 @@ impl HistoryInnerWidget {
                     self.sync_summary_state_for(v.index, backend);
                     if !self.layout_cache.contains_key(&msg_id) {
                         let fc_extra_h = self.factcheck_extra_height(msg_id, backend);
-                        let summary_entry = backend.message_summary(self.peer_id, msg_id);
+                        let summary_entry = self.summary_of(msg_id, &*backend);
                         if self.ensure_item_laid_out(
                             ui,
                             v.index,
@@ -2622,7 +2678,7 @@ impl HistoryInnerWidget {
         {
             // Ensure target item is laid out so centering is exact.
             let fc_extra_h = self.factcheck_extra_height(target_id, backend);
-            let summary_entry = backend.message_summary(self.peer_id, target_id);
+            let summary_entry = self.summary_of(target_id, &*backend);
             if self.ensure_item_laid_out(
                 ui,
                 idx,
@@ -2662,7 +2718,7 @@ impl HistoryInnerWidget {
                 while i < self.messages.len() && filled < viewport_h.ceil() as i32 {
                     let id = self.messages[i].id;
                     let fc_extra_h = self.factcheck_extra_height(id, backend);
-                    let summary_entry = backend.message_summary(self.peer_id, id);
+                    let summary_entry = self.summary_of(id, &*backend);
                     changed |= self.ensure_item_laid_out(
                         ui,
                         i,
@@ -2697,7 +2753,7 @@ impl HistoryInnerWidget {
             pinning_to_bottom = true;
         }
 
-        let scroll_salt = ("tg_history_inner_scroll", self.peer_id.0);
+        let scroll_salt = ("tg_history_inner_scroll", self.id_salt());
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(scroll_salt)
             .auto_shrink([false, false]);
@@ -2711,6 +2767,7 @@ impl HistoryInnerWidget {
         let mut jump_to_msg: Option<MsgId> = None;
         let search_q = search_filter.trim().to_lowercase();
         let show_selection_checks = self.list.selection.has_selected_items();
+        let scheduled = self.is_scheduled();
         let show_sender_in_chat = matches!(peer.summary.kind, PeerKind::Group);
         // The own name comes from the backend: it is read again when the chat's version (or the
         // peer shown) changes, not on every frame. The kept value is moved out of `self` for
@@ -2799,7 +2856,7 @@ impl HistoryInnerWidget {
                         let msg_id = self.messages[v.index].id;
                         if !self.layout_cache.contains_key(&msg_id) {
                             let fc_extra_h = self.factcheck_extra_height(msg_id, backend);
-                            let summary_entry = backend.message_summary(self.peer_id, msg_id);
+                            let summary_entry = self.summary_of(msg_id, &*backend);
                             let changed = self.ensure_item_laid_out(
                                 ui,
                                 v.index,
@@ -3037,7 +3094,11 @@ impl HistoryInnerWidget {
                     // Date separator badge above item if `attach_state.display_date`.
                     let mut top_decor_y = row_origin.y;
                     if item.attach_state.display_date {
-                        let date_label = format_date_separator(msg.date_unix);
+                        let date_label = if scheduled {
+                            place::scheduled_date_label(msg)
+                        } else {
+                            format_date_separator(msg.date_unix)
+                        };
                         let date_w = ui
                             .painter()
                             .layout_no_wrap(
@@ -3096,6 +3157,7 @@ impl HistoryInnerWidget {
                     if let Some(CachedItem {
                         layout: cached_layout,
                         paint: paint_cache,
+                        ..
                     }) = cached
                     {
                         match cached_layout {
@@ -3248,7 +3310,11 @@ impl HistoryInnerWidget {
                                     show_sender_in_chat,
                                     item.attach_state.attached_to_previous,
                                 );
-                                let summary_entry = backend.message_summary(self.peer_id, msg.id);
+                                let summary_entry = if scheduled {
+                                    None
+                                } else {
+                                    backend.message_summary(self.peer_id, msg.id)
+                                };
                                 let paused_chat_effects =
                                     !self.media_runtime.policy.allows_chat_effects();
                                 let paint_events = paint_message_element_full(
@@ -3602,7 +3668,9 @@ impl HistoryInnerWidget {
                                 }
 
                                 // Fact-check bubble footer (`data/components/factchecks.cpp`)
-                                if let Some(ex) = backend.as_layer233_extras()
+                                if let Some(ex) = backend
+                                        .as_layer233_extras()
+                                        .filter(|_| !scheduled)
                                     && let Some(fc) = ex.cached_factcheck(self.peer_id, msg.id)
                                 {
                                     let expanded = self.expanded_factchecks.contains(&msg.id);
@@ -3671,6 +3739,20 @@ impl HistoryInnerWidget {
                                 }
                             }
                         }
+                    }
+
+                    if let Some(offer) = self.offers.get(&msg.id)
+                        && let Some(action) = place::paint_offer(
+                            ui,
+                            msg,
+                            offer,
+                            self.offers_to_us,
+                            row_rect,
+                            self.last_painted_bubble_rects.get(&msg.id).copied(),
+                            colors,
+                        )
+                    {
+                        events.push(InnerEvent::Offer(action));
                     }
 
                     // Multi-select checkbox on the left edge of each message row.
@@ -3797,7 +3879,7 @@ impl HistoryInnerWidget {
                 self.media_runtime.finish_frame(now_ms);
                 if let Some(ref mut tracker) = self.read_metrics {
                     let finalized = tracker.end_batch();
-                    if !finalized.is_empty() {
+                    if !finalized.is_empty() && !self.is_scheduled() {
                         backend.report_read_metrics(self.peer_id, finalized);
                     }
                 }
@@ -3892,14 +3974,15 @@ impl HistoryInnerWidget {
 
         // `HistoryInner::paintEvent` -> `Reactions::poll(item, now)`: the shown messages'
         // reactions are refreshed every `kPollEach` (the backend skips those not due).
-        if !self.painted_msg_ids.is_empty() {
+        if !self.painted_msg_ids.is_empty() && !self.is_scheduled() {
             backend.poll_painted_reactions(self.peer_id, &self.painted_msg_ids);
         }
 
         // `HistoryInner::paintEvent` marks shown messages with unread reactions as read
         // (`readContents`), which clears the floating "♥ N" button and the chat-row badge.
         // Only while the window is active (`markingAsViewed`), and only when the set changed.
-        if self.painted_msg_ids != self.reactions_read_for && window_focused {
+        if self.painted_msg_ids != self.reactions_read_for && window_focused && !self.is_scheduled()
+        {
             self.reactions_read_for.clone_from(&self.painted_msg_ids);
             if !self.painted_msg_ids.is_empty()
                 && let Err(err) =
@@ -3918,12 +4001,15 @@ impl HistoryInnerWidget {
         // `history_inner_widget.cpp:1489-1557`): a visible outgoing message must not mark an
         // off-screen incoming one read.
         if window_focused
-            && (self.unread_count > 0 || peer.unread_count > 0)
+            && (self.unread_count > 0 || peer.unread_count > 0 || self.owner.is_some())
             && let Some(max_id) = self.read_till_shown
             && max_id > self.last_inbox_read_sent
         {
             self.last_inbox_read_sent = max_id;
-            backend.mark_history_read(self.peer_id, max_id);
+            match self.owner {
+                Some(owner) => backend.mark_place_read(owner.place, max_id),
+                None => backend.mark_history_read(self.peer_id, max_id),
+            }
             if self.list.loaded_at_bottom && !self.scrolled_up {
                 self.unread_count = 0;
             }
@@ -3956,7 +4042,7 @@ impl HistoryInnerWidget {
             let menu_msg = self
                 .index_of(mid)
                 .and_then(|index| self.messages.get(index));
-            self.context_menu_engagement = menu_msg.map(|m| {
+            self.context_menu_engagement = menu_msg.filter(|_| !scheduled).map(|m| {
                 crate::history::read_receipts::ContextMenuEngagementInfo::resolve(
                     peer,
                     m,
@@ -3976,8 +4062,12 @@ impl HistoryInnerWidget {
         {
             let has_quote_sel = self.selected_quote_for_msg(target_id).is_some();
             let ref_now_unix = now_unix_secs.max(i64::from(target_msg.date_unix) + 60);
-            let mut items = build_context_menu_items(&target_msg, peer, has_quote_sel);
-            if self.translate_button {
+            let mut items = if scheduled {
+                place::scheduled_menu_items(&target_msg, peer)
+            } else {
+                build_context_menu_items(&target_msg, peer, has_quote_sel)
+            };
+            if self.translate_button && !scheduled {
                 add_translate_item(&mut items, &target_msg);
             }
             copy_selection::apply_upon_selected(&mut items, self.upon_selected(target_id));
@@ -3998,7 +4088,11 @@ impl HistoryInnerWidget {
             let strip: Vec<String> = backend
                 .reaction_strip_emojis(Some(self.peer_id))
                 .into_iter()
-                .take(CONTEXT_STRIP_MAX_REACTIONS)
+                .take(if scheduled {
+                    0
+                } else {
+                    CONTEXT_STRIP_MAX_REACTIONS
+                })
                 .collect();
             if let Some(triggered) = self.show_message_menu(ui.ctx(), &items, &strip, &menu_style) {
                 if let Some(emoji) = triggered.strip_prefix(CONTEXT_STRIP_REACTION_PREFIX) {
@@ -4057,6 +4151,8 @@ impl HistoryInnerWidget {
                     "poll_voters" => events.push(InnerEvent::OpenPollVoters(target_id)),
                     "retract_vote" => events.push(InnerEvent::RetractPollVote(target_id)),
                     "stop_poll" => events.push(InnerEvent::StopPoll(target_id)),
+                    "send_now" => events.push(InnerEvent::SendScheduledNow(target_id)),
+                    "reschedule" => events.push(InnerEvent::Reschedule(target_id)),
                     "reply" => events.push(InnerEvent::Reply(target_id)),
                     "draw_to_reply" => events.push(InnerEvent::DrawToReply(target_id)),
                     "reply_quote" => {
@@ -4182,7 +4278,7 @@ impl HistoryInnerWidget {
                 0
             };
             if let Some(cached) = self.layout_cache.get(&msg.id) {
-                item.height = cached_layout_height(&cached.layout);
+                item.height = cached_layout_height(&cached.layout) + cached.footer;
                 continue;
             }
             // Re-estimate height so date badges and unread bars are accounted for before first paint.
@@ -4240,12 +4336,14 @@ impl HistoryInnerWidget {
             expanded_quotes,
             self.large_emoji,
         );
-        let new_h = cached_layout_height(&cached);
+        let footer = self.footer_height(msg.id);
+        let new_h = cached_layout_height(&cached) + footer;
         let changed = self.list.items()[index].height != new_h;
         if changed {
             self.list.items_mut()[index].height = new_h;
         }
-        self.layout_cache.insert(msg.id, CachedItem::new(cached));
+        self.layout_cache
+            .insert(msg.id, CachedItem::new(cached, footer));
         changed
     }
 
@@ -4256,8 +4354,8 @@ impl HistoryInnerWidget {
         {
             return;
         }
-        let fp = backend
-            .message_summary(self.peer_id, msg.id)
+        let fp = self
+            .summary_of(msg.id, backend)
             .map(|e| (e.shown, e.loading, e.text.text.len()));
         if self.summary_fingerprints.get(&msg.id).copied() != fp {
             match fp {
@@ -4273,6 +4371,9 @@ impl HistoryInnerWidget {
     }
 
     fn sync_voice_transcription_for(&mut self, index: usize, backend: &dyn HistoryBackend) {
+        if self.is_scheduled() {
+            return;
+        }
         let msg = &self.messages[index];
         if matches!(
             msg.media,
@@ -4313,6 +4414,7 @@ impl HistoryInnerWidget {
     fn factcheck_extra_height(&self, msg_id: MsgId, backend: &dyn HistoryBackend) -> i32 {
         backend
             .as_layer233_extras()
+            .filter(|_| !self.is_scheduled())
             .and_then(|ex| ex.cached_factcheck(self.peer_id, msg_id))
             .map_or(0, |fc| {
                 crate::history::factcheck::factcheck_reserved_height(
@@ -4510,6 +4612,21 @@ fn unwrapped_bottom_info_width(info_width: i32) -> i32 {
         + 2 * tg_history::consts::MSG_DATE_IMG_PADDING.x
 }
 
+/// Whether the text of `msg` is drawn above its photo, video or file.
+pub(super) fn caption_is_above(msg: &HistoryMessage) -> bool {
+    msg.extra.caption_above
+        && matches!(
+            msg.media,
+            Some(
+                HistoryMedia::Photo(_)
+                    | HistoryMedia::Album(_)
+                    | HistoryMedia::Video(_)
+                    | HistoryMedia::Document(_)
+                    | HistoryMedia::Voice(_)
+            )
+        )
+}
+
 fn build_media_input(
     msg: &HistoryMessage,
     has_header: bool,
@@ -4521,6 +4638,8 @@ fn build_media_input(
 ) -> Option<MediaInput> {
     let media = msg.media.as_ref()?;
     let caption_w = media_textual_max_width(has_text, text_max_width);
+    let above = has_text && caption_is_above(msg);
+    let (has_header, text_below) = (has_header || above, has_text && !above);
     Some(match media {
         HistoryMedia::Photo(p) => MediaInput::Photo(PhotoInput {
             dimensions: Size::new(p.width, p.height),
@@ -4538,8 +4657,8 @@ fn build_media_input(
                 .map(|it| Size::new(it.width, it.height))
                 .collect(),
             is_bubble_top: !has_header,
-            is_bubble_bottom: !has_text,
-            last_item_has_text: has_text,
+            is_bubble_bottom: !text_below,
+            last_item_has_text: text_below,
             column_extra_bottom_info: false,
             hosted_instant_view: false,
         }),
@@ -4570,7 +4689,7 @@ fn build_media_input(
                     DocumentKind::File
                 },
                 is_bubble_top: !has_header,
-                is_bubble_bottom: !has_text,
+                is_bubble_bottom: !text_below,
                 name_width: (d.file_name.chars().count() as i32) * 8,
                 max_status_width: status_w.max(60),
                 status_width: status_w.max(60),
@@ -4587,7 +4706,7 @@ fn build_media_input(
             MediaInput::Document(DocumentInput {
                 kind: DocumentKind::Voice,
                 is_bubble_top: !has_header,
-                is_bubble_bottom: !has_text,
+                is_bubble_bottom: !text_below,
                 name_width: 0,
                 max_status_width: status_w,
                 status_width: status_w,
@@ -5097,7 +5216,7 @@ fn compute_item_layout_egui_with_quotes(
     // Extra vertical space so bottom-right timestamp never overlaps the final text line or preview card.
     // tdesktop appends a skip block for the date to the last text line (`Ui::Text::String`
     // `updateSkipBlock`): the time drops to its own line only when that line is full.
-    let needs_date_line_room = has_body_text && msg.reactions.is_empty();
+    let needs_date_line_room = has_body_text && msg.reactions.is_empty() && !caption_is_above(msg);
     let time_fits_last_line = || {
         if ends_with_quote(active_text) {
             return false;
@@ -5173,6 +5292,7 @@ fn compute_item_layout_egui_with_quotes(
         text_wrapped_height: adjusted_text_h,
         text_real_width: text_real_w,
         media,
+        caption_above: caption_is_above(msg),
         invert_media: matches!(
             msg.media,
             Some(
@@ -5445,6 +5565,7 @@ fn compute_item_layout_headless(
         text_wrapped_height: th,
         text_real_width: tw.min(max_text_wrap),
         media,
+        caption_above: caption_is_above(msg),
         invert_media: matches!(
             msg.media,
             Some(
@@ -5865,7 +5986,7 @@ impl HistoryInnerWidget {
         } else {
             geo.menu.union(geo.strip)
         };
-        let base_id = Id::unique(("tg_hist_msg_menu", self.peer_id.0));
+        let base_id = Id::unique(("tg_hist_msg_menu", self.id_salt()));
         let assets = &mut self.assets;
         let area = egui::Area::new(base_id.with("area"))
             .order(egui::Order::Foreground)
@@ -6059,9 +6180,6 @@ fn paint_side_comments_button(
     resp.clicked()
 }
 
-/// Builds the message context menu in Telegram Desktop 7.4.6 order
-/// (`HistoryInner::showContextMenu`): Reply, Edit, Pin, Copy Text, Copy Link, media actions,
-/// Forward, Delete, Report, Select. Reactions are chosen from the strip above the menu.
 /// "Translate" after "Copy Text" (`HistoryView::AddTranslateAction`), with Settings > "Show Translate
 /// button".
 fn add_translate_item(items: &mut Vec<MenuItem>, msg: &HistoryMessage) {
@@ -6076,6 +6194,9 @@ fn add_translate_item(items: &mut Vec<MenuItem>, msg: &HistoryMessage) {
     }
 }
 
+/// Builds the message context menu in Telegram Desktop 7.4.6 order
+/// (`HistoryInner::showContextMenu`): Reply, Edit, Pin, Copy Text, Copy Link, media actions,
+/// Forward, Delete, Report, Select. Reactions are chosen from the strip above the menu.
 fn build_context_menu_items(
     msg: &HistoryMessage,
     peer: &HistoryPeerInfo,
@@ -6363,6 +6484,21 @@ pub fn colors_for_default_wallpaper(colors: &HistoryColors) -> HistoryColors {
     out
 }
 
+/// Gives the service bubbles the tone of a wallpaper that was chosen
+/// (`ChatBackground::adjustPaletteUsingColor`).
+fn adjust_service_bg(ctx: &egui::Context, peer_id: PeerId, colors: &mut HistoryColors) {
+    let background = tg_app_settings::themes::active_chat_background(ctx);
+    let tone = background
+        .lock()
+        .ok()
+        .and_then(|mut background| background.service_tone(Some(peer_id.0)));
+    if let Some(tone) = tone {
+        let base = tg_ui::theme::egui_color_to_theme(colors.service_bg);
+        let adjusted = tg_theme::theme_adjusted_color(base, tone);
+        colors.service_bg = tg_ui::theme::theme_color_to_egui(adjusted);
+    }
+}
+
 impl HistoryInnerWidget {
     /// Paints the active chat background (`tg_app_settings::themes::active_chat_background`):
     /// the Classic pattern wallpaper by default in Day, flat `#0E1621` in Night.
@@ -6387,9 +6523,14 @@ pub fn format_date_separator(unix_secs: i32) -> String {
 /// Message bottom-info time in the local time zone (`HistoryView::BottomInfo`, `"H:mm"`).
 #[must_use]
 pub fn message_time_text(msg: &HistoryMessage) -> String {
-    tg_history::datetime::format_time_short(LocalDateTime::from_unix_local(i64::from(
+    let time = tg_history::datetime::format_time_short(LocalDateTime::from_unix_local(i64::from(
         msg.date_unix,
-    )))
+    )));
+    // `BottomInfo::Data::Flag::Silent`: a scheduled message that will come without sound.
+    if msg.extra.silent && msg.extra.scheduled_date.is_some() {
+        return format!("Silent {time}");
+    }
+    time
 }
 
 fn format_civil_date(date: CivilDate) -> String {
@@ -6424,6 +6565,9 @@ fn bubble_content_max_width(viewport_w: i32, has_from_photo: bool) -> i32 {
 
 #[path = "inner_drag_select.rs"]
 mod drag_select;
+
+#[path = "inner_place.rs"]
+mod place;
 
 #[cfg(test)]
 #[path = "inner_factcheck_tests.rs"]

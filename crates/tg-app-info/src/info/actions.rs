@@ -377,12 +377,18 @@ impl ProfileActionsView {
         action: &mut Option<ProfileAction>,
     ) -> bool {
         let counts = &peer.media_counts;
-        let rows: [MediaCountRow; 6] = [
+        let rows: [MediaCountRow; 7] = [
             (
                 SharedMediaTab::PhotosVideos,
-                counts.photos_videos,
+                counts.photos_videos.saturating_sub(counts.videos),
                 st::info_icon_media_photo,
                 tr::lng_profile_photos,
+            ),
+            (
+                SharedMediaTab::PhotosVideos,
+                counts.videos,
+                st::info_icon_media_video,
+                tr::lng_profile_videos,
             ),
             (
                 SharedMediaTab::Files,

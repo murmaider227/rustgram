@@ -802,6 +802,28 @@ pub enum MessageMedia {
     Unsupported,
 }
 
+impl MessageMedia {
+    /// The photos and files a message shows: the media itself, or what is unlocked of a paid post
+    /// or an invoice (`Data::Invoice::extendedMedia`).
+    pub fn shown(&self) -> Vec<&Self> {
+        let parts: &[ExtendedMedia] = match self {
+            Self::PaidMedia(paid) => &paid.extended_media,
+            Self::Invoice(invoice) => invoice
+                .extended_media
+                .as_deref()
+                .map_or(&[], std::slice::from_ref),
+            _ => return vec![self],
+        };
+        parts
+            .iter()
+            .filter_map(|item| match item {
+                ExtendedMedia::Media(media) => Some(media.as_ref()),
+                ExtendedMedia::Preview { .. } => None,
+            })
+            .collect()
+    }
+}
+
 /// Reason a phone call ended (`PhoneCallDiscardReason`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum PhoneCallDiscardReason {

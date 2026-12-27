@@ -255,6 +255,11 @@ pub trait AppSession:
         None
     }
 
+    /// Resolves a playable [`AudioMsgId`] for a track of the saved music of a profile.
+    fn resolve_saved_music(&self, _peer_id: PeerId, _document_id: i64) -> Option<AudioMsgId> {
+        None
+    }
+
     /// Returns a sample playable voice note [`AudioMsgId`] (used as fallback in demo mode).
     fn sample_voice_id(&self) -> Option<AudioMsgId> {
         None

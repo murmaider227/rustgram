@@ -13,16 +13,11 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, ScrollArea, Sense, Stroke,
     TextEdit, Ui, Vec2,
 };
-use tg_text::TextWithEntities;
 
-use crate::history::attach_desk::AttachButton;
-use crate::history::backend::{HistoryBackend, HistoryMessage, Layer233ExtrasBackend};
-use crate::history::compose::{DraftSaveDue, DraftSaveScheduler, SAVE_DRAFT_TIMEOUT_MS};
-use crate::history::file_places::section_field_id;
+use crate::history::backend::{HistoryBackend, Layer233ExtrasBackend};
+use crate::history::place_list::{PlaceList, PlaceLook};
 use crate::history::theme::HistoryColors;
-use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::pending_sends::RefusedSend;
-use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 pub use tg_app_core::core_types::dto::monoforum::*;
@@ -653,140 +648,54 @@ pub struct MonoforumSectionWidget {
     pub active_sublist: Option<PeerId>,
     /// Search query filtering the monoforum sublists inbox.
     pub search_query: String,
-    /// Compose text input inside an open monoforum sublist.
-    pub compose_text: String,
-    /// Brings files in.
-    pub attach: AttachButton,
-    /// Active suggested-post offer attached to the outgoing compose message.
-    pub pending_suggest: Option<SuggestOptions>,
     /// Open price/time modal for configuring a suggested post.
     pub suggest_box: Option<SuggestOptionsBoxState>,
     /// Open decline-reason modal for rejecting a suggested post.
     pub decline_box: Option<DeclineSuggestBoxState>,
-    /// The person the field, the offer and the boxes above belong to.
-    field_of: Option<ThreadKey>,
-    /// What is stored as the draft of `field_of`.
-    stored: Option<RichThreadDraft>,
-    /// The field at the last frame.
-    seen: Option<RichThreadDraft>,
-    save_timer: DraftSaveScheduler,
-    /// The field of `field_of` went out this frame.
-    sent: bool,
+    /// The person the boxes above belong to.
+    boxes_of: Option<PeerId>,
 }
 
 impl MonoforumSectionWidget {
-    fn field_draft(&self) -> Option<RichThreadDraft> {
-        (!self.compose_text.trim().is_empty() || self.pending_suggest.is_some()).then(|| {
-            RichThreadDraft {
-                text: TextWithEntities::simple(self.compose_text.clone()),
-                suggest: self.pending_suggest.clone(),
-                ..RichThreadDraft::default()
-            }
-        })
-    }
-
-    /// Text and offer are drafts of one person (`DraftKey::Local` with a monoforum peer): this
-    /// stores those of the person left and loads those of the person opened. Call before
-    /// [`Self::show`].
-    pub fn sync_field_owner(
-        &mut self,
-        monoforum_peer_id: PeerId,
-        backend: &mut dyn HistoryBackend,
-    ) {
-        let open = self
-            .active_sublist
-            .map(|sublist_peer_id| ThreadKey::SavedSublist {
-                peer_id: monoforum_peer_id,
-                sublist_peer_id,
-            });
-        if self.field_of == open {
-            return;
+    /// The boxes are about one person: with another one they close.
+    pub(crate) fn sync_boxes_owner(&mut self) {
+        if self.boxes_of != self.active_sublist {
+            self.boxes_of = self.active_sublist;
+            self.suggest_box = None;
+            self.decline_box = None;
         }
-        self.save_field(backend);
-        let draft = open
-            .and_then(|key| backend.load_rich_draft(key))
-            .unwrap_or_default();
-        self.field_of = open;
-        self.compose_text = draft.text.text;
-        self.pending_suggest = draft.suggest;
-        self.suggest_box = None;
-        self.decline_box = None;
-        self.stored = self.field_draft();
-        self.seen.clone_from(&self.stored);
-        self.save_timer.reset();
     }
 
-    /// The text of the field went out as the caption of files.
-    pub(crate) fn field_sent(&mut self) {
-        self.compose_text.clear();
-        self.sent = true;
+    /// Opens the box with price and time of the post in the field.
+    pub(crate) fn open_suggest_box(
+        &mut self,
+        offer: &SuggestOptions,
+        is_admin: bool,
+        now_unix: i32,
+    ) {
+        self.suggest_box = Some(SuggestOptionsBoxState::new(
+            SuggestMode::New,
+            is_admin,
+            offer,
+            now_unix,
+        ));
     }
 
-    /// Takes a refused message, or refused new terms of a post, back; `false` when something else
-    /// is typed or open.
-    pub(crate) fn take_back(
+    /// Takes refused new terms of a post back; `false` when the box is open already.
+    pub(crate) fn take_back_terms(
         &mut self,
         refused: &RefusedSend,
         is_admin: bool,
         now_unix: i32,
     ) -> bool {
-        let free = match (refused.change_of, &refused.suggest) {
-            (Some(_), _) => self.suggest_box.is_none(),
-            (None, _) => self.compose_text.trim().is_empty() && self.pending_suggest.is_none(),
-        };
-        if !free {
-            return false;
+        let free = self.suggest_box.is_none();
+        if free && let (Some(post), Some(terms)) = (refused.change_of, &refused.suggest) {
+            self.suggest_box = Some(SuggestOptionsBoxState {
+                change_of: Some(post),
+                ..SuggestOptionsBoxState::new(SuggestMode::Change, is_admin, terms, now_unix)
+            });
         }
-        match (refused.change_of, &refused.suggest) {
-            (Some(post), Some(terms)) => {
-                self.suggest_box = Some(SuggestOptionsBoxState {
-                    change_of: Some(post),
-                    ..SuggestOptionsBoxState::new(SuggestMode::Change, is_admin, terms, now_unix)
-                });
-            }
-            _ => {
-                self.compose_text.clone_from(&refused.text.text);
-                self.pending_suggest.clone_from(&refused.suggest);
-            }
-        }
-        true
-    }
-
-    /// Stores the field if it changed since the last time.
-    pub fn save_field(&mut self, backend: &mut dyn HistoryBackend) {
-        let current = self.field_draft();
-        if let Some(key) = self.field_of
-            && current != self.stored
-        {
-            backend.save_rich_draft(key, current.clone());
-            self.stored = current;
-        }
-    }
-
-    /// Stores the field a moment after the typing stops, like the field of a chat. Call after
-    /// [`Self::show`]; returns when to look again.
-    pub fn save_field_when_due(
-        &mut self,
-        backend: &mut dyn HistoryBackend,
-        now_ms: u64,
-    ) -> Option<std::time::Duration> {
-        if std::mem::take(&mut self.sent)
-            && let Some(key) = self.field_of
-        {
-            backend.forget_sent_draft(key);
-            self.stored = None;
-        }
-        let current = self.field_draft();
-        if current != self.seen {
-            self.seen = current;
-            self.save_timer.mark_edited(now_ms);
-        }
-        if self.save_timer.poll(now_ms) != DraftSaveDue::None {
-            self.save_field(backend);
-        }
-        self.save_timer
-            .is_dirty()
-            .then(|| std::time::Duration::from_millis(SAVE_DRAFT_TIMEOUT_MS))
+        free
     }
 
     /// Renders the Channel Direct Messages (monoforum) section inside `rect`.
@@ -799,10 +708,14 @@ impl MonoforumSectionWidget {
         channel_title: &str,
         is_admin: bool,
         now_unix: i32,
-        colors: &HistoryColors,
-        backend: &mut dyn Layer233ExtrasBackend,
+        list: Option<&mut PlaceList>,
+        look: &PlaceLook<'_>,
+        (offer, field_height): (&mut Option<SuggestOptions>, f32),
+        backend: &mut dyn HistoryBackend,
     ) -> Option<MonoforumSectionAction> {
+        let colors = look.colors;
         let mut action = None;
+        self.sync_boxes_owner();
 
         // Top bar (54px)
         let top_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 54.0));
@@ -816,7 +729,10 @@ impl MonoforumSectionWidget {
             Stroke::new(1.0, colors.divider),
         );
 
-        let sublists = backend.monoforum_sublists(monoforum_peer_id);
+        let sublists = backend
+            .as_layer233_extras_mut()
+            .map(|extras| extras.monoforum_sublists(monoforum_peer_id))
+            .unwrap_or_default();
         let active_sublist_info = self
             .active_sublist
             .and_then(|sid| sublists.iter().find(|s| s.sublist_peer_id == sid).cloned());
@@ -851,14 +767,15 @@ impl MonoforumSectionWidget {
         ui.painter()
             .rect_filled(body_rect, CornerRadius::ZERO, colors.canvas_bg);
 
-        if let Some(sublist_peer_id) = self.active_sublist {
+        // The person was chosen this frame: the list comes with the next one.
+        if self.active_sublist.is_some() && list.is_none() {
+            ui.ctx().request_repaint();
+        }
+        if let (Some(_), Some(list)) = (self.active_sublist, list) {
+            list.inner_mut().set_offers_to_us(is_admin);
             // Sublist thread view
-            let suggest_bar_h = if self.pending_suggest.is_some() {
-                44.0
-            } else {
-                0.0
-            };
-            let compose_h = 54.0;
+            let suggest_bar_h = if offer.is_some() { 44.0 } else { 0.0 };
+            let compose_h = field_height;
             let list_rect = Rect::from_min_max(
                 body_rect.min,
                 Pos2::new(
@@ -867,124 +784,16 @@ impl MonoforumSectionWidget {
                 ),
             );
 
-            let messages: Vec<HistoryMessage> =
-                backend.monoforum_sublist_messages(monoforum_peer_id, sublist_peer_id);
-            let mut approve_msg: Option<MsgId> = None;
-            let mut decline_msg: Option<MsgId> = None;
-            let mut change_msg: Option<(MsgId, SuggestedPostData)> = None;
-
-            ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-                ScrollArea::vertical()
-                    .id_salt(("tg_monoforum_msgs", monoforum_peer_id.0, sublist_peer_id.0))
-                    .show(ui, |ui| {
-                        ui.add_space(8.0);
-                        if messages.is_empty() {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    egui::RichText::new("No direct messages in this thread yet.")
-                                        .color(colors.sub_text_fg),
-                                );
-                            });
-                        }
-                        for msg in &messages {
-                            ui.horizontal(|ui| {
-                                ui.add_space(12.0);
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(&msg.sender_name)
-                                                .strong()
-                                                .size(12.5)
-                                                .color(colors.active_text_fg),
-                                        );
-                                        crate::history::bubble_info::sending_clock(
-                                            ui,
-                                            msg,
-                                            colors.sub_text_fg,
-                                        );
-                                    });
-                                    if !msg.text.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(&msg.text.text)
-                                                .size(13.5)
-                                                .color(colors.text_fg),
-                                        );
-                                    }
-                                    if let Some(ref svc) = msg.service {
-                                        ui.label(
-                                            egui::RichText::new(svc.display_text(&msg.sender_name))
-                                                .italics()
-                                                .size(12.0)
-                                                .color(colors.sub_text_fg),
-                                        );
-                                    }
-                                    if let Some(sp) =
-                                        backend.suggested_post_for(monoforum_peer_id, msg.id)
-                                    {
-                                        let card_w = (list_rect.width() - 40.0).clamp(220.0, 360.0);
-                                        let (card_rect, _) = ui.allocate_exact_size(
-                                            Vec2::new(card_w, SUGGEST_CARD_HEIGHT),
-                                            Sense::hover(),
-                                        );
-                                        if let Some(ev) = paint_suggested_post_card(
-                                            ui, msg.id, &sp, is_admin, card_rect, colors,
-                                        )
-                                        .filter(|_| !msg.is_sending)
-                                        {
-                                            match ev {
-                                                SuggestCardAction::Accept(id) => {
-                                                    approve_msg = Some(id);
-                                                }
-                                                SuggestCardAction::Decline(id) => {
-                                                    decline_msg = Some(id);
-                                                }
-                                                SuggestCardAction::SuggestChanges(id) => {
-                                                    change_msg = Some((id, sp));
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                            });
-                            ui.add_space(8.0);
-                        }
-                    });
-            });
-
-            if let Some(mid) = approve_msg {
-                match backend.toggle_suggested_post_approval(
-                    monoforum_peer_id,
-                    mid,
-                    SuggestApprovalDecision::Approve {
-                        schedule_date: None,
-                    },
-                ) {
-                    Ok(()) => {
-                        action = Some(MonoforumSectionAction::Toast(
-                            "Suggested post approved.".to_owned(),
-                        ));
-                    }
-                    Err(err) => {
-                        action = Some(MonoforumSectionAction::Toast(err));
-                    }
-                }
-            }
-            if let Some(mid) = decline_msg {
-                self.decline_box = Some(DeclineSuggestBoxState::new(mid));
-            }
-            if let Some((mid, sp)) = change_msg {
-                let opts = SuggestOptions {
-                    price: sp.price,
-                    schedule_date: sp.schedule_date,
-                };
-                self.suggest_box = Some(SuggestOptionsBoxState {
-                    change_of: Some(mid),
-                    ..SuggestOptionsBoxState::new(SuggestMode::Change, is_admin, &opts, now_unix)
-                });
-            }
+            list.show(
+                ui,
+                list_rect,
+                "No direct messages in this thread yet.",
+                look,
+                backend,
+            );
 
             // Optional SuggestOptionsBar above compose
-            if let Some(ref opts) = self.pending_suggest.clone() {
+            if let Some(ref opts) = offer.clone() {
                 let bar_rect = Rect::from_min_size(
                     Pos2::new(body_rect.left(), list_rect.bottom()),
                     Vec2::new(body_rect.width(), suggest_bar_h),
@@ -1002,7 +811,7 @@ impl MonoforumSectionWidget {
                             ));
                         }
                         SuggestOptionsBarAction::Clear => {
-                            self.pending_suggest = None;
+                            *offer = None;
                         }
                     }
                 }
@@ -1013,58 +822,8 @@ impl MonoforumSectionWidget {
                 Pos2::new(body_rect.left(), body_rect.bottom() - compose_h),
                 Vec2::new(body_rect.width(), compose_h),
             );
-            ui.painter()
-                .rect_filled(compose_rect, CornerRadius::ZERO, colors.bar_bg);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(compose_rect), |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(10.0);
-                    if ui.button("Suggest Post").clicked() {
-                        let initial = self.pending_suggest.clone().unwrap_or_default();
-                        self.suggest_box = Some(SuggestOptionsBoxState::new(
-                            SuggestMode::New,
-                            is_admin,
-                            &initial,
-                            now_unix,
-                        ));
-                    }
-                    self.attach.show(ui, colors);
-                    ui.add(
-                        TextEdit::singleline(&mut self.compose_text)
-                            .id(section_field_id(
-                                Some(ThreadKey::SavedSublist {
-                                    peer_id: monoforum_peer_id,
-                                    sublist_peer_id,
-                                }),
-                                false,
-                            ))
-                            .hint_text("Write a direct message or suggested post...")
-                            .desired_width(
-                                (compose_rect.width() - 210.0 - self.attach.width()).max(100.0),
-                            ),
-                    );
-                    if ui.button("Send").clicked() {
-                        let trimmed = self.compose_text.trim().to_owned();
-                        if !trimmed.is_empty() {
-                            match backend.send_monoforum_message(
-                                monoforum_peer_id,
-                                sublist_peer_id,
-                                TextWithEntities::simple(trimmed),
-                                self.pending_suggest.clone(),
-                            ) {
-                                Ok(_) => {
-                                    self.compose_text.clear();
-                                    self.pending_suggest = None;
-                                    self.sent = true;
-                                }
-                                Err(err) => {
-                                    action = Some(MonoforumSectionAction::Toast(err));
-                                }
-                            }
-                        }
-                    }
-                });
-            });
-        } else {
+            list.place_field(compose_rect, "Write a direct message or suggested post...");
+        } else if self.active_sublist.is_none() {
             // Sublists inbox view
             ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
                 ui.add_space(8.0);
@@ -1181,14 +940,8 @@ impl MonoforumSectionWidget {
                             }
 
                             if resp.clicked() {
+                                // Read once it is seen in the list.
                                 self.active_sublist = Some(sub.sublist_peer_id);
-                                if sub.top_message_id.0 > 0 {
-                                    let _ = backend.mark_monoforum_sublist_read(
-                                        monoforum_peer_id,
-                                        sub.sublist_peer_id,
-                                        sub.top_message_id,
-                                    );
-                                }
                             }
                         }
                     });
@@ -1196,6 +949,9 @@ impl MonoforumSectionWidget {
         }
 
         // Modals
+        let Some(backend) = backend.as_layer233_extras_mut() else {
+            return action;
+        };
         if let Some(sublist_peer_id) = self.active_sublist
             && let Some(ref mut box_state) = self.suggest_box
             && let Some(ev) = box_state.show(ui, colors)
@@ -1213,7 +969,7 @@ impl MonoforumSectionWidget {
                         Err(err) => action = Some(MonoforumSectionAction::Toast(err)),
                     },
                     None => {
-                        self.pending_suggest = Some(opts);
+                        *offer = Some(opts);
                         self.suggest_box = None;
                     }
                 },
@@ -1252,11 +1008,60 @@ impl MonoforumSectionWidget {
 
         action
     }
+
+    /// A button of the offer under a message; returns what to tell the person.
+    pub(crate) fn offer_pressed(
+        &mut self,
+        pressed: SuggestCardAction,
+        monoforum_peer_id: PeerId,
+        is_admin: bool,
+        now_unix: i32,
+        backend: &mut dyn Layer233ExtrasBackend,
+    ) -> Option<String> {
+        match pressed {
+            SuggestCardAction::Accept(id) => {
+                let decision = SuggestApprovalDecision::Approve {
+                    schedule_date: None,
+                };
+                let approved =
+                    backend.toggle_suggested_post_approval(monoforum_peer_id, id, decision);
+                return Some(
+                    approved.map_or_else(|error| error, |()| "Suggested post approved.".to_owned()),
+                );
+            }
+            SuggestCardAction::Decline(id) => {
+                self.decline_box = Some(DeclineSuggestBoxState::new(id));
+            }
+            SuggestCardAction::SuggestChanges(id) => {
+                let post = backend.suggested_post_for(monoforum_peer_id, id)?;
+                let terms = SuggestOptions {
+                    price: post.price,
+                    schedule_date: post.schedule_date,
+                };
+                self.suggest_box = Some(SuggestOptionsBoxState {
+                    change_of: Some(id),
+                    ..SuggestOptionsBoxState::new(SuggestMode::Change, is_admin, &terms, now_unix)
+                });
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::HistoryWidget;
+    use crate::history::mock::MockHistoryStore;
+    use tg_app_core::history::backend::{HistoryBackend as _, SendPlace};
+    use tg_app_core::history::sections_model::ThreadKey;
+
+    fn direct(peer_id: PeerId, sublist_peer_id: PeerId) -> SendPlace {
+        SendPlace::thread(ThreadKey::SavedSublist {
+            peer_id,
+            sublist_peer_id,
+        })
+    }
 
     #[test]
     fn commission_and_ton_parsing_match_tdesktop() {
@@ -1290,66 +1095,94 @@ mod tests {
         let channel = PeerId::from_channel(3099);
         let (mira, sam) = (PeerId::from_user(1001), PeerId::from_user(1002));
         let mut backend = crate::history::mock::MockHistoryStore::new();
-        let mut section = MonoforumSectionWidget::default();
+        let mut widget = HistoryWidget::new();
+        widget.monoforum_active = Some((channel, "Channel".to_owned(), true));
         let offer = SuggestOptions {
             price: Some(SuggestedPrice::stars(250)),
             schedule_date: None,
         };
-        let mut open = |section: &mut MonoforumSectionWidget, who: Option<PeerId>| {
-            section.active_sublist = who;
-            section.sync_field_owner(channel, &mut backend);
+        let mut open = |widget: &mut HistoryWidget, who: Option<PeerId>| {
+            widget.monoforum_section.active_sublist = who;
+            widget.monoforum_section.sync_boxes_owner();
+            widget.change_place(who.map(|who| direct(channel, who)), &mut backend);
         };
 
-        open(&mut section, Some(mira));
-        section.compose_text = "for Mira".to_owned();
-        section.pending_suggest = Some(offer.clone());
-        section.suggest_box = Some(SuggestOptionsBoxState::new(
+        open(&mut widget, Some(mira));
+        widget.compose.text = "for Mira".to_owned();
+        widget.compose.suggest = Some(offer.clone());
+        widget.monoforum_section.suggest_box = Some(SuggestOptionsBoxState::new(
             SuggestMode::New,
             true,
             &offer,
             0,
         ));
 
-        open(&mut section, None);
-        open(&mut section, Some(sam));
-        assert_eq!(section.compose_text, "");
-        assert_eq!(section.pending_suggest, None);
-        assert!(section.suggest_box.is_none());
-        section.compose_text = "for Sam".to_owned();
+        open(&mut widget, None);
+        open(&mut widget, Some(sam));
+        assert_eq!(widget.compose.text, "");
+        assert_eq!(widget.compose.suggest, None);
+        assert!(widget.monoforum_section.suggest_box.is_none());
+        widget.compose.text = "for Sam".to_owned();
 
         // Straight to the other person, without the list between.
-        open(&mut section, Some(mira));
-        assert_eq!(section.compose_text, "for Mira");
-        assert_eq!(section.pending_suggest, Some(offer));
-        open(&mut section, Some(sam));
-        assert_eq!(section.compose_text, "for Sam");
-        assert_eq!(section.pending_suggest, None);
+        open(&mut widget, Some(mira));
+        assert_eq!(widget.compose.text, "for Mira");
+        assert_eq!(widget.compose.suggest, Some(offer));
+        open(&mut widget, Some(sam));
+        assert_eq!(widget.compose.text, "for Sam");
+        assert_eq!(widget.compose.suggest, None);
     }
 
     #[test]
     fn an_offer_without_text_is_saved_and_a_sent_one_is_gone() {
         let channel = PeerId::from_channel(3099);
         let mira = PeerId::from_user(1001);
-        let key = ThreadKey::SavedSublist {
-            peer_id: channel,
-            sublist_peer_id: mira,
-        };
+        let place = direct(channel, mira);
+        let key = place.thread;
         let mut backend = crate::history::mock::MockHistoryStore::new();
-        let mut section = MonoforumSectionWidget {
-            active_sublist: Some(mira),
-            ..MonoforumSectionWidget::default()
+        let mut info = backend
+            .peer_info(crate::history::mock_ext::DEMO_CHANNEL_PEER_ID)
+            .expect("a channel");
+        info.summary.id = channel;
+        info.summary.can_send = true;
+        backend.register_peer(info);
+        let mut widget = HistoryWidget::new();
+        widget.monoforum_active = Some((channel, "Channel".to_owned(), true));
+        widget.change_place(Some(place), &mut backend);
+        widget.compose.suggest = Some(SuggestOptions::default());
+        let ctx = egui::Context::default();
+        let frame = |widget: &mut HistoryWidget, backend: &mut MockHistoryStore, at: f64| {
+            let input = egui::RawInput {
+                time: Some(at),
+                ..egui::RawInput::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let palette = tg_app_core::stand_in::theme::Palette::day();
+                let colors = HistoryColors::from_palette(&palette);
+                let look = PlaceLook {
+                    colors: &colors,
+                    palette: &palette,
+                    wide: false,
+                };
+                let rect = ui.max_rect();
+                widget.begin_field(ui.ctx(), backend, at);
+                if let Some(open) = &mut widget.open_place {
+                    open.place_field(rect, "");
+                }
+                widget.show_place_field(ui, None, &look, backend, at);
+            });
+            out.textures_delta.clear();
         };
-        section.sync_field_owner(channel, &mut backend);
-        section.pending_suggest = Some(SuggestOptions::default());
-        assert!(section.save_field_when_due(&mut backend, 0).is_some());
+        frame(&mut widget, &mut backend, 1.0);
         assert!(backend.load_rich_draft(key).is_none(), "not on every frame");
-        let _ = section.save_field_when_due(&mut backend, SAVE_DRAFT_TIMEOUT_MS);
+        frame(&mut widget, &mut backend, 2.5);
         let saved = backend.load_rich_draft(key).expect("the offer");
         assert_eq!(saved.suggest, Some(SuggestOptions::default()));
 
-        section.pending_suggest = None;
-        section.sent = true;
-        let _ = section.save_field_when_due(&mut backend, SAVE_DRAFT_TIMEOUT_MS + 1);
+        widget.compose.text = "The post".to_owned();
+        widget.compose.pending_shortcut = Some(crate::history::compose::ComposeShortcut::Send);
+        frame(&mut widget, &mut backend, 2.6);
+        assert_eq!(widget.compose.suggest, None);
         assert!(backend.load_rich_draft(key).is_none());
     }
 

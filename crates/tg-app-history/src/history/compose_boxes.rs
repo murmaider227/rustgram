@@ -515,6 +515,20 @@ impl ScheduleBoxState {
             if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                 action = Some(ScheduleBoxAction::Cancelled);
             }
+            // `ScheduleBox`: Enter is its button, but for a number that is being typed.
+            let free = ui.memory(|m| m.focused()).is_none();
+            let enter =
+                |i: &mut egui::InputState| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            if free
+                && action.is_none()
+                && ui.ctx().input_mut(enter)
+                && let Ok(target) = self.confirm_timestamp()
+            {
+                action = Some(ScheduleBoxAction::Confirmed {
+                    mode: self.mode,
+                    target,
+                });
+            }
         }
         action
     }
@@ -2461,6 +2475,8 @@ pub struct PhotoEditorModalState {
     pub weather_celsius: f64,
     /// Optional draw-to-reply metadata when annotating an incoming photo to reply.
     pub draw_to_reply: Option<DrawToReplyRequest>,
+    /// Sample data has the tools of stories, too: a place, the weather, a reaction and a link.
+    sample: bool,
     /// In-progress stroke while dragging.
     active_stroke: Option<Vec<StrokePoint>>,
     /// Cached preview texture.
@@ -2519,6 +2535,7 @@ impl PhotoEditorModalState {
             location_draft: "Central Plaza".to_owned(),
             weather_celsius: 22.0,
             draw_to_reply: None,
+            sample: true,
             active_stroke: None,
             preview_tex: None,
             dirty: true,
@@ -2553,6 +2570,7 @@ impl PhotoEditorModalState {
             location_draft: "Central Plaza".to_owned(),
             weather_celsius: 22.0,
             draw_to_reply: None,
+            sample: false,
             active_stroke: None,
             preview_tex: None,
             dirty: true,
@@ -2588,6 +2606,7 @@ impl PhotoEditorModalState {
             location_draft: "Central Plaza".to_owned(),
             weather_celsius: 22.0,
             draw_to_reply: Some(request),
+            sample: false,
             active_stroke: None,
             preview_tex: None,
             dirty: true,
@@ -2767,6 +2786,41 @@ impl PhotoEditorModalState {
             .map_err(|e| e.to_string())
     }
 
+    /// The edited picture as PNG: the send files box makes the photo from it
+    /// (`Storage::PrepareMediaFromImage`).
+    pub fn export_edited_png(&self) -> Result<Vec<u8>, String> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        self.render_edited_image()
+            .write_to(&mut png, image::ImageFormat::Png)
+            .map_err(|err| err.to_string())?;
+        Ok(png.into_inner())
+    }
+
+    /// The point of the picture that is shown at (`x`, `y`), both `0.0..=1.0` of the shown
+    /// picture, which may be cropped, turned and flipped.
+    fn source_point(&self, x: f32, y: f32) -> StrokePoint {
+        let (mut x, y) = (f64::from(x.clamp(0.0, 1.0)), f64::from(y.clamp(0.0, 1.0)));
+        if self.mods.flipped {
+            x = 1.0 - x;
+        }
+        let (x, y) = match tg_editor::normalize_angle_90(self.mods.angle).rem_euclid(360) {
+            90 => (y, 1.0 - x),
+            180 => (1.0 - x, 1.0 - y),
+            270 => (1.0 - y, x),
+            _ => (x, y),
+        };
+        let whole = tg_editor::Rect::new(0, 0, self.width as i32, self.height as i32);
+        let shown = self
+            .mods
+            .crop
+            .filter(|crop| crop.is_valid())
+            .unwrap_or(whole);
+        StrokePoint::new(
+            f64::from(shown.x) + x * f64::from(shown.width),
+            f64::from(shown.y) + y * f64::from(shown.height),
+        )
+    }
+
     /// Captures the photo editor's crop/enhance parameters and paint scene into a versioned
     /// [`tg_editor::SceneDraft`].
     #[must_use]
@@ -2809,10 +2863,14 @@ impl PhotoEditorModalState {
         }
 
         show_modal_shell(ui, "tg_photo_editor_modal", 430.0, colors, |ui| {
-            let header_title = if self.draw_to_reply.is_some() {
-                format!("Draw to Reply — {}", self.file_name)
+            let title = if self.draw_to_reply.is_some() {
+                "Draw to Reply"
             } else {
-                format!("Photo Editor — {}", self.file_name)
+                "Photo Editor"
+            };
+            let header_title = match name_of(&self.file_name) {
+                "" => title.to_owned(),
+                name => format!("{title} — {name}"),
             };
             ui.label(
                 egui::RichText::new(header_title)
@@ -2843,19 +2901,17 @@ impl PhotoEditorModalState {
 
                 // Drag to paint freehand `tg-editor` brush strokes
                 if let Some(ptr) = resp.interact_pointer_pos() {
-                    let nx = ((ptr.x - draw_rect.left()) / draw_rect.width().max(1.0))
-                        .clamp(0.0, 1.0)
-                        * self.width as f32;
-                    let ny = ((ptr.y - draw_rect.top()) / draw_rect.height().max(1.0))
-                        .clamp(0.0, 1.0)
-                        * self.height as f32;
+                    let at = ptr - draw_rect.min;
+                    let point = self.source_point(
+                        at.x / draw_rect.width().max(1.0),
+                        at.y / draw_rect.height().max(1.0),
+                    );
                     if resp.drag_started() {
-                        self.active_stroke =
-                            Some(vec![StrokePoint::new(f64::from(nx), f64::from(ny))]);
+                        self.active_stroke = Some(vec![point]);
                     } else if resp.dragged()
                         && let Some(ref mut pts) = self.active_stroke
                     {
-                        pts.push(StrokePoint::new(f64::from(nx), f64::from(ny)));
+                        pts.push(point);
                     }
                 }
                 if resp.drag_stopped()
@@ -3001,6 +3057,10 @@ impl PhotoEditorModalState {
                         self.selected_shape = sh;
                     }
                 }
+                if !self.sample {
+                    // `StickersPanelController`: these are for stories only.
+                    return;
+                }
                 if ui.small_button("+ Location").clicked() {
                     let lbl = self.location_draft.clone();
                     self.add_location_overlay(&lbl, 47.3769, 8.5417);
@@ -3022,13 +3082,14 @@ impl PhotoEditorModalState {
             );
             let active_layers = self.paint_scene.active_items_by_z().len();
             if active_layers > 0 || !story_areas.is_empty() {
+                let mut layers = format!("Layers: {active_layers}");
+                if self.sample {
+                    layers += &format!(" · Story areas: {}", story_areas.total_count());
+                }
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Layers: {active_layers} · Story areas: {}",
-                        story_areas.total_count()
-                    ))
-                    .size(11.0)
-                    .color(colors.sub_text_fg),
+                    egui::RichText::new(layers)
+                        .size(11.0)
+                        .color(colors.sub_text_fg),
                 );
             }
 
@@ -3058,11 +3119,15 @@ impl PhotoEditorModalState {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if paint_primary_button(ui, "Apply Edit", colors)
-                        // Files are made smaller when they are sent, if high quality is not chosen.
-                        && let Ok(jpeg) = self.export_edited_jpeg(self.draw_to_reply.is_none())
-                    {
-                        outcome = Some(Some(jpeg));
+                    if paint_primary_button(ui, "Apply Edit", colors) {
+                        let result = if self.draw_to_reply.is_some() {
+                            self.export_edited_png()
+                        } else {
+                            // Files are made smaller when they are sent, if high quality is not
+                            // chosen.
+                            self.export_edited_jpeg(true)
+                        };
+                        outcome = result.ok().map(Some);
                     }
                     ui.add_space(8.0);
                     if ui.button("Cancel").clicked() {
@@ -3100,6 +3165,8 @@ pub struct AttachFilesBoxState {
     pub timer_allowed: bool,
     /// The time is asked for after "Send" (the scheduled messages).
     pub asks_time: bool,
+    /// Nothing can be sent later here (comments, notes, direct messages).
+    pub never_later: bool,
     /// The window has an emoji panel for the caption.
     pub has_emoji_panel: bool,
     /// Self-destruct / view-once media TTL preset (`Off`, `ViewOnce`, `5s..=60s`).
@@ -3171,6 +3238,7 @@ impl AttachFilesBoxState {
             caption_above: false,
             timer_allowed: true,
             asks_time: false,
+            never_later: false,
             has_emoji_panel: false,
             ttl_preset: MediaTtlPreset::Off,
             caption: String::new(),
@@ -3269,6 +3337,7 @@ impl AttachFilesBoxState {
             caption_above: false,
             timer_allowed: true,
             asks_time: false,
+            never_later: false,
             has_emoji_panel: false,
             ttl_preset: MediaTtlPreset::Off,
             caption: caption.to_owned(),
@@ -3934,6 +4003,30 @@ impl BlockFromRepliesBoxState {
 // ---------------------------------------------------------------------------
 // Shared modal shell helpers
 // ---------------------------------------------------------------------------
+
+/// A question with a button that does it and one that does not (`Ui::MakeConfirmBox`).
+pub(super) fn show_question(
+    ui: &mut Ui,
+    text: &str,
+    (confirm, cancel): (&str, &str),
+    colors: &HistoryColors,
+) -> Option<bool> {
+    let mut answer = None;
+    show_modal_shell(ui, "tg_question_modal", 320.0, colors, |ui| {
+        ui.label(egui::RichText::new(text).size(14.0).color(colors.text_fg));
+        ui.add_space(14.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let confirm = egui::RichText::new(confirm).color(colors.attention_fg);
+            if ui.button(confirm).clicked() {
+                answer = Some(true);
+            }
+            if ui.button(cancel).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
+}
 
 fn show_modal_shell(
     ui: &mut Ui,

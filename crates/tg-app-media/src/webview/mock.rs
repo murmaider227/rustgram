@@ -131,6 +131,15 @@ impl MockWebViewBackend {
 }
 
 impl WebViewBackend for MockWebViewBackend {
+    fn check_download_file_params(
+        &mut self,
+        _bot_id: u64,
+        _file_name: &str,
+        url: &str,
+    ) -> Result<bool, WebViewBackendError> {
+        Ok(url.starts_with("https://"))
+    }
+
     fn fetch_iv_page(
         &self,
         url: &str,

@@ -26,22 +26,17 @@ use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::buttons::{IconKind, paint_icon};
 
 use crate::history::HISTORY_TOP_BAR_HEIGHT;
-use crate::history::attach_desk::AttachButton;
-use crate::history::backend::{HistoryBackend, HistoryMessage, SendMessageExtended, ThreadDraft};
-use crate::history::bubble::format_compact_views;
+use crate::history::backend::{HistoryBackend, HistoryMessage};
 use crate::history::compose_boxes::{ScheduleBoxAction, ScheduleBoxMode, ScheduleBoxState};
-use crate::history::file_places::section_field_id;
+use crate::history::place_list::{PlaceList, PlaceLook};
 use crate::history::sections_model::{
     ADMIN_LOG_FILTER_CATEGORIES, AdminLogEntry, AdminLogFilter, AdminLogFilterFlags,
     FORUM_TOPIC_ICON_COLORS, ForumTopic, ForumTopicIconEntry, ScheduleDateTime,
-    SubsectionTabsAppearance, SubsectionTabsMode, ThreadKey, extract_non_emoji_letter,
-    format_schedule_badge, pack_subsection_tabs_state, rgb_from_hex, unpack_subsection_tabs_state,
+    SubsectionTabsAppearance, SubsectionTabsMode, extract_non_emoji_letter,
+    pack_subsection_tabs_state, rgb_from_hex, unpack_subsection_tabs_state,
 };
-use crate::history::text_bridge::parse_compose_markdown;
 use crate::history::theme::HistoryColors;
-use tg_app_core::history::pending_sends::{LocalField, RefusedSend};
-use tg_app_core::history::sections_model::text_with_entities_to_markdown;
-use tg_app_core::stand_in::types::{MsgId, PeerId};
+use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind, PeerSummary};
 
 /// Reference "now" timestamp used by section schedule dialogs when no live wall clock is injected.
 pub const DEFAULT_SECTION_NOW_UNIX: i32 = 1_795_341_600; // 2026-11-22 10:00:00 UTC
@@ -145,6 +140,13 @@ pub enum HistorySectionAction {
     },
     /// Show a status toast notification.
     Toast(String),
+    /// A message was not sent, or not changed: say why.
+    Refused {
+        /// The chat it was for; `None` when a message was to be changed.
+        sent_to: Option<PeerId>,
+        /// The error of the request.
+        error: String,
+    },
 }
 
 /// The note after a request: `success`, or why it was refused.
@@ -159,102 +161,53 @@ fn told(site: &str, done: Result<(), String>, success: &str) -> HistorySectionAc
 // 1. Scheduled Messages Section (`history_view_scheduled_section.cpp`)
 // ---------------------------------------------------------------------------
 
-/// Stateful Scheduled Messages section with Send Now, Reschedule, and Delete controls.
+/// The Scheduled Messages section: its messages, with "Reschedule" in their menu.
 #[derive(Debug, Default)]
 pub struct ScheduledSectionWidget {
-    /// Draft text for scheduling a new message right from this section.
-    pub compose_text: String,
-    /// Active schedule/reschedule modal box.
+    /// The box that asks for a new time of a message.
     pub schedule_box: Option<ScheduleBoxState>,
-    /// Brings files in.
-    pub attach: AttachButton,
-    field: OwnedField,
+    /// The chat that box is for.
+    box_of: Option<(PeerId, Option<MsgId>)>,
 }
 
-/// Whose text a field shared by many chats holds, and what is kept of it on this device.
-#[derive(Debug, Default)]
-struct OwnedField {
-    owner: Option<LocalField>,
-    kept: String,
-}
-
-impl OwnedField {
-    /// Changes the field over to `owner`: the text of the one before stays with that one.
-    /// Returns whether the owner changed.
-    fn belong_to(
-        &mut self,
-        owner: LocalField,
-        text: &mut String,
-        backend: &mut dyn HistoryBackend,
-    ) -> bool {
-        if self.owner == Some(owner) {
-            return false;
-        }
-        self.keep(text, backend);
-        *text = backend.load_local_field(owner);
-        self.owner = Some(owner);
-        self.kept.clone_from(text);
-        true
-    }
-
-    /// Keeps the text when it changed.
-    fn keep(&mut self, text: &str, backend: &mut dyn HistoryBackend) {
-        if let Some(owner) = self.owner
-            && self.kept != text
-        {
-            backend.save_local_field(owner, text);
-            text.clone_into(&mut self.kept);
-        }
-    }
-}
-
-/// Puts a refused text back into an empty section field, which holds markdown.
-fn take_back_into(field: &mut String, text: &tg_text::TextWithEntities) -> bool {
-    let free = field.trim().is_empty();
-    if free {
-        *field = text_with_entities_to_markdown(text);
-    }
-    free
-}
+/// Height of the field at a width.
+pub type FieldHeight<'a> = &'a dyn Fn(f32) -> f32;
 
 impl ScheduledSectionWidget {
-    /// Takes a refused text back; `false` when something else is typed.
-    pub(crate) fn take_back(
+    /// Asks for a new time for `message` (`HistoryView::ShowReschedule`).
+    pub(crate) fn reschedule(
         &mut self,
-        owner: LocalField,
-        text: &tg_text::TextWithEntities,
-        backend: &mut dyn HistoryBackend,
-    ) -> bool {
-        self.belong_to(owner, backend);
-        let taken = self.schedule_box.is_none() && take_back_into(&mut self.compose_text, text);
-        self.field.keep(&self.compose_text, backend);
-        taken
-    }
-
-    fn belong_to(&mut self, owner: LocalField, backend: &mut dyn HistoryBackend) {
-        if self.field.belong_to(owner, &mut self.compose_text, backend) {
-            self.schedule_box = None;
-        }
+        message: &HistoryMessage,
+        peer: &PeerSummary,
+        backend: &dyn HistoryBackend,
+    ) {
+        self.schedule_box = Some(ScheduleBoxState::for_reschedule(
+            message.id,
+            message.extra.scheduled_date.unwrap_or(message.date_unix),
+            section_now_unix(backend),
+            peer.kind == PeerKind::User && !peer.is_saved_messages,
+            peer.title.clone(),
+        ));
     }
 
     /// Renders the Scheduled Messages section inside `rect`.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
-        peer_id: PeerId,
-        topic_root_id: Option<MsgId>,
+        (peer_id, topic_root_id): (PeerId, Option<MsgId>),
+        list: &mut PlaceList,
         backend: &mut dyn HistoryBackend,
-        colors: &HistoryColors,
+        look: &PlaceLook<'_>,
+        field_height: FieldHeight<'_>,
     ) -> Option<HistorySectionAction> {
+        let colors = look.colors;
         let mut action = None;
-        self.belong_to(
-            LocalField::Scheduled {
-                peer_id,
-                topic_root_id,
-            },
-            backend,
-        );
+        if self.box_of != Some((peer_id, topic_root_id)) {
+            self.box_of = Some((peer_id, topic_root_id));
+            self.schedule_box = None;
+        }
         let peer_info = backend.peer_info(peer_id);
         let is_saved = peer_info
             .as_ref()
@@ -262,12 +215,6 @@ impl ScheduledSectionWidget {
         let peer_title = peer_info
             .as_ref()
             .map_or_else(|| "Chat".to_owned(), |p| p.summary.title.clone());
-        let can_when_online = peer_info.as_ref().is_some_and(|p| {
-            matches!(p.summary.kind, tg_app_core::stand_in::types::PeerKind::User)
-                && !p.summary.is_saved_messages
-        });
-
-        let messages = backend.scheduled_messages(peer_id, topic_root_id);
 
         // Top bar
         let top_rect =
@@ -277,13 +224,17 @@ impl ScheduledSectionWidget {
         } else {
             "Scheduled Messages"
         };
-        let subtitle = format!("{} scheduled · {}", messages.len(), peer_title);
+        let subtitle = if list.is_loading() {
+            peer_title.clone()
+        } else {
+            format!("{} scheduled · {}", list.count(), peer_title)
+        };
         if paint_section_top_bar(ui, top_rect, heading, &subtitle, None, colors) {
             action = Some(HistorySectionAction::Back);
         }
 
         // Bottom compose bar for scheduling a new message directly
-        let compose_h = 52.0;
+        let compose_h = field_height(rect.width());
         let compose_rect = Rect::from_min_size(
             Pos2::new(rect.left(), rect.bottom() - compose_h),
             Vec2::new(rect.width(), compose_h),
@@ -293,255 +244,44 @@ impl ScheduledSectionWidget {
             Pos2::new(rect.right(), compose_rect.top()),
         );
 
-        ui.painter()
-            .rect_filled(list_rect, CornerRadius::ZERO, colors.canvas_bg);
-
-        if messages.is_empty() {
-            paint_empty_section_pill(
-                ui.painter(),
-                list_rect,
-                "No scheduled messages yet.\nCompose below to schedule one.",
-                colors,
-            );
-        } else {
-            let mut send_now_id = None;
-            let mut reschedule_item = None;
-            let mut delete_id = None;
-
-            ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-                ScrollArea::vertical()
-                    .id_salt(("tg_sched_list", peer_id.0))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(12.0);
-                        for msg in &messages {
-                            let sched_ts = msg.extra.scheduled_date.unwrap_or(msg.date_unix);
-                            let badge = format_schedule_badge(sched_ts);
-
-                            ui.horizontal(|ui| {
-                                ui.add_space(18.0);
-                                egui::Frame::NONE
-                                    .fill(colors.msg_out_bg)
-                                    .stroke(Stroke::new(1.0, colors.divider))
-                                    .corner_radius(CornerRadius::same(12))
-                                    .inner_margin(egui::Margin::symmetric(14, 10))
-                                    .show(ui, |ui| {
-                                        ui.vertical(|ui| {
-                                            ui.set_max_width((list_rect.width() - 56.0).min(540.0));
-                                            ui.set_min_width((list_rect.width() - 56.0).min(360.0));
-                                            ui.horizontal(|ui| {
-                                                crate::history::bubble_info::sending_clock(
-                                                    ui,
-                                                    msg,
-                                                    colors.active_text_fg,
-                                                );
-                                                tg_app_core::ui_icons::inline_icon_label(
-                                                    ui,
-                                                    13.0,
-                                                    |p, c, s| {
-                                                        tg_app_core::ui_icons::paint_style_tinted(
-                                                            p,
-                                                            Rect::from_center_size(
-                                                                c,
-                                                                Vec2::splat(s),
-                                                            ),
-                                                            tg_ui::tg_style::st::menu_icon_schedule,
-                                                            colors.active_text_fg,
-                                                        );
-                                                    },
-                                                    egui::RichText::new(&badge)
-                                                        .strong()
-                                                        .size(11.5)
-                                                        .color(colors.active_text_fg),
-                                                );
-                                                if msg.extra.silent {
-                                                    tg_app_core::ui_icons::inline_icon_label(
-                                                        ui,
-                                                        13.0,
-                                                        |p, c, s| {
-                                                            tg_app_core::ui_icons::paint_style_tinted(
-                                                                p,
-                                                                Rect::from_center_size(
-                                                                    c,
-                                                                    Vec2::splat(s),
-                                                                ),
-                                                                tg_ui::tg_style::st::menu_icon_mute,
-                                                                colors.sub_text_fg,
-                                                            );
-                                                        },
-                                                        egui::RichText::new("Silent")
-                                                            .size(11.0)
-                                                            .color(colors.sub_text_fg),
-                                                    );
-                                                }
-                                            });
-                                            ui.add_space(4.0);
-                                            let body = if msg.text.is_empty() {
-                                                msg.preview_snippet()
-                                            } else {
-                                                msg.text.text.clone()
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(body)
-                                                    .size(13.5)
-                                                    .color(colors.text_fg),
-                                            );
-                                            ui.add_space(8.0);
-                                            // The server does not know it yet.
-                                            if msg.is_sending && !msg.extra.send_failed {
-                                                return;
-                                            }
-                                            ui.horizontal(|ui| {
-                                                if !msg.is_sending {
-                                                    if ui.small_button("Send Now").clicked() {
-                                                        send_now_id = Some(msg.id);
-                                                    }
-                                                    if ui.small_button("Reschedule").clicked() {
-                                                        reschedule_item = Some((msg.id, sched_ts));
-                                                    }
-                                                }
-                                                if ui
-                                                    .small_button(
-                                                        egui::RichText::new("Delete")
-                                                            .color(colors.attention_fg),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    delete_id = Some(msg.id);
-                                                }
-                                            });
-                                        });
-                                    });
-                            });
-                            ui.add_space(8.0);
-                        }
-                        ui.add_space(12.0);
-                    });
-            });
-
-            if let Some(id) = send_now_id {
-                match backend.send_scheduled_now(peer_id, id) {
-                    // Still being sent: the toast comes with the server's answer.
-                    Ok(message) if message.is_sending => {}
-                    Ok(_) => {
-                        action = Some(HistorySectionAction::Toast(
-                            "Scheduled message sent immediately".to_owned(),
-                        ));
-                    }
-                    Err(err) => action = Some(HistorySectionAction::Toast(err)),
-                }
-            }
-            if let Some((id, current_ts)) = reschedule_item {
-                self.schedule_box = Some(ScheduleBoxState::for_reschedule(
-                    id,
-                    current_ts,
-                    section_now_unix(backend),
-                    can_when_online,
-                    peer_title.clone(),
-                ));
-            }
-            if let Some(id) = delete_id {
-                let done = backend.delete_scheduled_messages(peer_id, &[id]);
-                action = Some(told(
-                    "messages.deleteScheduledMessages",
-                    done,
-                    "Scheduled message deleted",
-                ));
-            }
-        }
-
-        // Compose strip to add a new scheduled message
-        ui.painter()
-            .rect_filled(compose_rect, CornerRadius::ZERO, colors.bar_bg);
-        ui.painter().line_segment(
-            [
-                Pos2::new(compose_rect.left(), compose_rect.top()),
-                Pos2::new(compose_rect.right(), compose_rect.top()),
-            ],
-            Stroke::new(1.0, colors.divider),
+        list.show(
+            ui,
+            list_rect,
+            "No scheduled messages yet.\nCompose below to schedule one.",
+            look,
+            backend,
         );
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(compose_rect.shrink2(Vec2::new(12.0, 10.0))),
-            |ui| {
-                ui.horizontal(|ui| {
-                    self.attach.show(ui, colors);
-                    let resp = ui.add(
-                        TextEdit::singleline(&mut self.compose_text)
-                            .id(section_field_id(
-                                topic_root_id.map(|topic_root_id| ThreadKey::Topic {
-                                    peer_id,
-                                    topic_root_id,
-                                }),
-                                true,
-                            ))
-                            .desired_width(
-                                (compose_rect.width() - 124.0 - self.attach.width()).max(120.0),
-                            )
-                            .hint_text("Write a message to schedule..."),
-                    );
-                    let enter = resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
-                    if (ui.button("Schedule").clicked() || enter)
-                        && !self.compose_text.trim().is_empty()
-                    {
-                        self.schedule_box = Some(ScheduleBoxState::new(
-                            if is_saved {
-                                ScheduleBoxMode::SetReminder
-                            } else {
-                                ScheduleBoxMode::ScheduleMessage
-                            },
-                            section_now_unix(backend),
-                            can_when_online,
-                            peer_title.clone(),
-                        ));
-                    }
-                });
-            },
-        );
+
+        list.place_field(compose_rect, "Write a message to schedule...");
 
         // Schedule / Reschedule modal
         if let Some(ref mut box_state) = self.schedule_box
             && let Some(ev) = box_state.show(ui, colors, false)
         {
             match ev {
-                ScheduleBoxAction::Confirmed { mode, target } => match mode {
-                    ScheduleBoxMode::Reschedule(msg_id) => {
-                        match backend.reschedule_message(peer_id, msg_id, target) {
-                            Ok(message) if message.is_sending => {}
-                            Ok(_) => {
-                                action = Some(HistorySectionAction::Toast(
-                                    "Message rescheduled".to_owned(),
-                                ));
-                            }
-                            Err(err) => action = Some(HistorySectionAction::Toast(err)),
-                        }
+                ScheduleBoxAction::Confirmed {
+                    mode: ScheduleBoxMode::Reschedule(msg_id),
+                    target,
+                } => match backend.reschedule_message(peer_id, msg_id, target) {
+                    Ok(message) if message.is_sending => {}
+                    Ok(_) => {
+                        action = Some(HistorySectionAction::Toast(
+                            "Message rescheduled".to_owned(),
+                        ));
                     }
-                    ScheduleBoxMode::ScheduleMessage | ScheduleBoxMode::SetReminder => {
-                        let raw = self.compose_text.trim().to_owned();
-                        if !raw.is_empty() {
-                            let req = SendMessageExtended {
-                                text: parse_compose_markdown(&raw),
-                                schedule_date: Some(target.to_time_id()),
-                                thread_key: topic_root_id.map(|tid| ThreadKey::Topic {
-                                    peer_id,
-                                    topic_root_id: tid,
-                                }),
-                                ..SendMessageExtended::default()
-                            };
-                            if backend.send_message_extended(peer_id, req).is_ok() {
-                                self.compose_text.clear();
-                                action = Some(HistorySectionAction::Toast(format_schedule_badge(
-                                    target.to_time_id(),
-                                )));
-                            }
-                        }
+                    Err(err) => {
+                        action = Some(HistorySectionAction::Refused {
+                            sent_to: None,
+                            error: err,
+                        });
                     }
                 },
-                ScheduleBoxAction::Cancelled => {}
+                ScheduleBoxAction::Confirmed { .. } | ScheduleBoxAction::Cancelled => {}
             }
             self.schedule_box = None;
+            list.inner_mut().look_again();
         }
 
-        self.field.keep(&self.compose_text, backend);
         action
     }
 }
@@ -761,158 +501,41 @@ impl PinnedSectionWidget {
 // 3. Replies / Comments Thread Section (`history_view_chat_section.cpp`)
 // ---------------------------------------------------------------------------
 
-/// Discussion / comments thread of a channel post, showing the root channel post on top,
-/// comments divider, replies list, and a per-thread compose bar.
+/// The comments of a channel post: the post on top, the line between, and the comments.
 #[derive(Debug, Default)]
-pub struct RepliesSectionWidget {
-    loaded_thread: Option<(PeerId, MsgId)>,
-    /// The stored draft was not found yet: it is filed under the discussion group, which is
-    /// known only once the comments are loaded.
-    draft_wanted: bool,
-    /// The field and the comment it answers as they are stored.
-    stored: (String, Option<MsgId>),
-    /// Compose input text for this comments thread.
-    pub compose_text: String,
-    /// Optional reply target comment id inside this thread.
-    pub reply_to_comment: Option<(MsgId, String)>,
-    /// Selected Send-As peer for comments.
-    pub selected_send_as: Option<PeerId>,
-    /// Brings files in.
-    pub attach: AttachButton,
-}
+pub struct RepliesSectionWidget;
 
 impl RepliesSectionWidget {
-    /// Takes a refused comment back; `false` when something else is typed.
-    pub(crate) fn take_back(
-        &mut self,
-        thread: (PeerId, MsgId),
-        refused: &RefusedSend,
-        backend: &mut dyn HistoryBackend,
-    ) -> bool {
-        let taken = self.loaded_thread == Some(thread)
-            && !self.draft_wanted
-            && take_back_into(&mut self.compose_text, &refused.text);
-        if taken {
-            self.reply_to_comment = refused
-                .reply_to
-                .map(|id| (id, format!("Comment #{}", id.0)));
-            self.stored = self.field();
-            backend.save_thread_draft(
-                ThreadKey::Replies {
-                    peer_id: thread.0,
-                    root_msg_id: thread.1,
-                },
-                Some(ThreadDraft {
-                    text: self.compose_text.clone(),
-                    reply_to: refused.reply_to,
-                    ..ThreadDraft::default()
-                }),
-            );
-        }
-        taken
-    }
-
-    /// The reply went out with files, and the text if it was their caption.
-    pub(crate) fn field_sent(
-        &mut self,
-        thread: ThreadKey,
-        with_text: bool,
-        backend: &mut dyn HistoryBackend,
-    ) {
-        self.reply_to_comment = None;
-        if with_text {
-            self.compose_text.clear();
-        }
-        self.stored = self.field();
-        let draft = (!self.compose_text.trim().is_empty()).then(|| ThreadDraft {
-            text: self.compose_text.clone(),
-            ..ThreadDraft::default()
-        });
-        backend.save_thread_draft(thread, draft);
-    }
-
-    fn field(&self) -> (String, Option<MsgId>) {
-        let reply_to = self.reply_to_comment.as_ref().map(|(id, _)| *id);
-        (self.compose_text.clone(), reply_to)
-    }
-
-    /// The comments are not on screen any more, see [`ForumTopicHistoryWidget::leave`].
-    pub(crate) fn leave(&mut self, backend: &mut dyn HistoryBackend) {
-        let Some((peer_id, root_msg_id)) = self.loaded_thread.take() else {
-            return;
-        };
-        let field = self.field();
-        if field != self.stored {
-            let (text, reply_to) = field;
-            backend.save_thread_draft(
-                ThreadKey::Replies {
-                    peer_id,
-                    root_msg_id,
-                },
-                (!text.trim().is_empty()).then(|| ThreadDraft {
-                    text,
-                    reply_to,
-                    ..ThreadDraft::default()
-                }),
-            );
-        }
-        self.compose_text.clear();
-        self.reply_to_comment = None;
-        self.stored = Default::default();
-    }
-
-    /// Renders the Comments Thread section inside `rect`.
+    /// Renders the comments of a post inside `rect`: the post on top, then the comments.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
-        &mut self,
+        &self,
         ui: &mut Ui,
         rect: Rect,
         peer_id: PeerId,
-        root_msg_id: MsgId,
+        list: &mut PlaceList,
         backend: &mut dyn HistoryBackend,
-        colors: &HistoryColors,
+        look: &PlaceLook<'_>,
+        field_height: FieldHeight<'_>,
     ) -> Option<HistorySectionAction> {
+        let colors = look.colors;
         let mut action = None;
-        let thread_key = ThreadKey::Replies {
-            peer_id,
-            root_msg_id,
-        };
-
-        // Load per-thread draft on thread switch.
-        if self.loaded_thread != Some((peer_id, root_msg_id)) {
-            self.leave(backend);
-            self.loaded_thread = Some((peer_id, root_msg_id));
-            self.draft_wanted = true;
-        }
 
         let peer_title = backend
             .peer_info(peer_id)
             .map_or_else(|| "Channel".to_owned(), |p| p.summary.title);
-        let data = backend.replies_root_and_comments(peer_id, root_msg_id);
-        if self.draft_wanted {
-            let found = backend.load_thread_draft(thread_key);
-            self.draft_wanted = found.is_none() && data.is_none() && self.compose_text.is_empty();
-            if let Some(d) = found {
-                self.compose_text = d.text;
-                self.reply_to_comment = d.reply_to.map(|id| (id, format!("Comment #{}", id.0)));
-                self.stored = self.field();
-            }
-        }
-        let comment_count = data.as_ref().map_or(0, |(_, c)| c.len());
-
-        // Top bar
         let top_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
-        let subtitle = format!("{comment_count} comments · {peer_title}");
+        let subtitle = if list.is_loading() {
+            peer_title
+        } else {
+            format!("{} comments · {peer_title}", list.count())
+        };
         if paint_section_top_bar(ui, top_rect, "Comments", &subtitle, None, colors) {
             action = Some(HistorySectionAction::Back);
         }
 
-        let reply_bar_h = if self.reply_to_comment.is_some() {
-            30.0
-        } else {
-            0.0
-        };
-        let compose_h = 52.0 + reply_bar_h;
+        let compose_h = field_height(rect.width());
         let compose_rect = Rect::from_min_size(
             Pos2::new(rect.left(), rect.bottom() - compose_h),
             Vec2::new(rect.width(), compose_h),
@@ -921,399 +544,15 @@ impl RepliesSectionWidget {
             Pos2::new(rect.left(), top_rect.bottom()),
             Pos2::new(rect.right(), compose_rect.top()),
         );
-        ui.painter()
-            .rect_filled(list_rect, CornerRadius::ZERO, colors.canvas_bg);
-
-        let ui_colors = colors.ui_colors();
-
-        if let Some((root_post, comments)) = data {
-            let mut reply_pick = None;
-            ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-                ScrollArea::vertical()
-                    .id_salt(("tg_replies_scroll", peer_id.0, root_msg_id.0))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(12.0);
-
-                        // 1. Root channel post card pinned at top of discussion!
-                        ui.horizontal(|ui| {
-                            ui.add_space(16.0);
-                            egui::Frame::NONE
-                                .fill(colors.msg_in_bg)
-                                .stroke(Stroke::new(1.5, colors.accent))
-                                .corner_radius(CornerRadius::same(14))
-                                .inner_margin(egui::Margin::symmetric(16, 12))
-                                .show(ui, |ui| {
-                                    ui.vertical(|ui| {
-                                        let card_w = (list_rect.width() - 64.0).min(560.0);
-                                        ui.set_max_width(card_w);
-                                        ui.set_min_width(card_w.min(460.0));
-                                        ui.horizontal(|ui| {
-                                            let (av_r, _) = ui.allocate_exact_size(
-                                                Vec2::splat(32.0),
-                                                Sense::hover(),
-                                            );
-                                            EmptyUserpic::for_peer(
-                                                root_post.peer_id.bare(),
-                                                &root_post.sender_name,
-                                                &ui_colors,
-                                            )
-                                            .paint_circle_or_photo(
-                                                ui.painter(),
-                                                av_r,
-                                                root_post.peer_id.0,
-                                            );
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(&root_post.sender_name)
-                                                        .strong()
-                                                        .size(13.5)
-                                                        .color(colors.active_text_fg),
-                                                );
-                                                let views_str =
-                                                    root_post.views.map_or_else(String::new, |v| {
-                                                        format!(
-                                                            " · {} views",
-                                                            format_compact_views(v)
-                                                        )
-                                                    });
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "Channel Post · {}{}",
-                                                        root_post.formatted_time(),
-                                                        views_str
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(colors.sub_text_fg),
-                                                );
-                                            });
-                                        });
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            egui::RichText::new(&root_post.text.text)
-                                                .size(13.5)
-                                                .color(colors.text_fg),
-                                        );
-                                        if !root_post.reactions.is_empty() {
-                                            ui.add_space(8.0);
-                                            ui.horizontal_wrapped(|ui| {
-                                                for r in &root_post.reactions {
-                                                    let bg = if r.chosen {
-                                                        colors.reaction_chosen_bg
-                                                    } else {
-                                                        colors.reaction_in_bg
-                                                    };
-                                                    let fg = if r.chosen {
-                                                        colors.reaction_chosen_fg
-                                                    } else {
-                                                        colors.active_text_fg
-                                                    };
-                                                    egui::Frame::NONE
-                                                        .fill(bg)
-                                                        .corner_radius(CornerRadius::same(11))
-                                                        .inner_margin(egui::Margin::symmetric(8, 3))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{} {}",
-                                                                    r.emoji, r.count
-                                                                ))
-                                                                .size(11.5)
-                                                                .color(fg),
-                                                            );
-                                                        });
-                                                }
-                                            });
-                                        }
-                                    });
-                                });
-                        });
-
-                        ui.add_space(10.0);
-
-                        // 2. Centered Discussion / Comments separator pill
-                        let sep_label = if comments.is_empty() {
-                            "No comments yet".to_owned()
-                        } else if comments.len() == 1 {
-                            "1 Comment".to_owned()
-                        } else {
-                            format!("{} Comments", comments.len())
-                        };
-                        let (sep_row, _) = ui.allocate_exact_size(
-                            Vec2::new(list_rect.width(), 26.0),
-                            Sense::hover(),
-                        );
-                        let sep_galley = ui.painter().layout_no_wrap(
-                            sep_label,
-                            FontId::proportional(12.0),
-                            colors.service_fg,
-                        );
-                        let pill_rect = Rect::from_center_size(
-                            sep_row.center(),
-                            sep_galley.size() + Vec2::new(26.0, 10.0),
-                        );
-                        ui.painter().rect_filled(
-                            pill_rect,
-                            CornerRadius::same(12),
-                            colors.service_bg,
-                        );
-                        ui.painter().galley(
-                            Pos2::new(
-                                pill_rect.center().x - sep_galley.size().x * 0.5,
-                                pill_rect.center().y - sep_galley.size().y * 0.5,
-                            ),
-                            sep_galley,
-                            colors.service_fg,
-                        );
-
-                        ui.add_space(8.0);
-
-                        // 3. Replies list
-                        for msg in &comments {
-                            let bubble_bg = if msg.outgoing {
-                                colors.msg_out_bg
-                            } else {
-                                colors.msg_in_bg
-                            };
-                            let name_fg = crate::history::name_line::sender_name_fg(
-                                msg, colors, &ui_colors, false,
-                            );
-                            let bubble_w = (list_rect.width() - 120.0).min(450.0);
-
-                            ui.horizontal(|ui| {
-                                if msg.outgoing {
-                                    let spacer = (list_rect.width() - bubble_w - 40.0).max(48.0);
-                                    ui.add_space(spacer);
-                                } else {
-                                    ui.add_space(14.0);
-                                    let (av_r, _) =
-                                        ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                                    EmptyUserpic::for_peer(
-                                        msg.from_id.bare(),
-                                        &msg.sender_name,
-                                        &ui_colors,
-                                    )
-                                    .paint_circle_or_photo(
-                                        ui.painter(),
-                                        av_r,
-                                        msg.from_id.0,
-                                    );
-                                    ui.add_space(4.0);
-                                }
-
-                                egui::Frame::NONE
-                                    .fill(bubble_bg)
-                                    .stroke(Stroke::new(0.8, colors.divider))
-                                    .corner_radius(CornerRadius::same(13))
-                                    .inner_margin(egui::Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.vertical(|ui| {
-                                            ui.set_max_width(bubble_w);
-                                            ui.set_min_width(bubble_w.min(280.0));
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(&msg.sender_name)
-                                                        .strong()
-                                                        .size(12.5)
-                                                        .color(if msg.outgoing {
-                                                            colors.msg_out_reply_bar
-                                                        } else {
-                                                            name_fg
-                                                        }),
-                                                );
-                                                if let Some(ref sa) = msg.extra.send_as_name {
-                                                    ui.label(
-                                                        egui::RichText::new(format!("· as {sa}"))
-                                                            .size(10.5)
-                                                            .color(colors.sub_text_fg),
-                                                    );
-                                                }
-                                            });
-                                            if let Some(ref rep) = msg.reply {
-                                                ui.add_space(3.0);
-                                                egui::Frame::NONE
-                                                    .fill(colors.msg_in_reply_bg)
-                                                    .corner_radius(CornerRadius::same(4))
-                                                    .inner_margin(egui::Margin::symmetric(8, 4))
-                                                    .show(ui, |ui| {
-                                                        ui.vertical(|ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(
-                                                                    &rep.author_name,
-                                                                )
-                                                                .strong()
-                                                                .size(11.0)
-                                                                .color(colors.active_text_fg),
-                                                            );
-                                                            ui.label(
-                                                                egui::RichText::new(
-                                                                    rep.quote_text
-                                                                        .as_ref()
-                                                                        .map(|q| format!("“{q}”"))
-                                                                        .unwrap_or_else(|| {
-                                                                            rep.preview_text.clone()
-                                                                        }),
-                                                                )
-                                                                .size(11.5)
-                                                                .color(colors.sub_text_fg),
-                                                            );
-                                                        });
-                                                    });
-                                                ui.add_space(4.0);
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(&msg.text.text)
-                                                    .size(13.5)
-                                                    .color(colors.text_fg),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
-                                                for r in &msg.reactions {
-                                                    egui::Frame::NONE
-                                                        .fill(if r.chosen {
-                                                            colors.reaction_chosen_bg
-                                                        } else {
-                                                            colors.reaction_in_bg
-                                                        })
-                                                        .corner_radius(CornerRadius::same(10))
-                                                        .inner_margin(egui::Margin::symmetric(6, 2))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{} {}",
-                                                                    r.emoji, r.count
-                                                                ))
-                                                                .size(11.0)
-                                                                .color(if r.chosen {
-                                                                    colors.reaction_chosen_fg
-                                                                } else {
-                                                                    colors.active_text_fg
-                                                                }),
-                                                            );
-                                                        });
-                                                }
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(
-                                                                msg.formatted_time(),
-                                                            )
-                                                            .size(10.5)
-                                                            .color(colors.sub_text_fg),
-                                                        );
-                                                        crate::history::bubble_info::sending_clock(
-                                                            ui,
-                                                            msg,
-                                                            colors.sub_text_fg,
-                                                        );
-                                                        if !msg.is_sending
-                                                            && ui
-                                                                .small_button("Reply")
-                                                                .on_hover_text(
-                                                                    "Reply to this comment",
-                                                                )
-                                                                .clicked()
-                                                        {
-                                                            reply_pick = Some((
-                                                                msg.id,
-                                                                msg.sender_name.clone(),
-                                                            ));
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        });
-                                    });
-                            });
-                            ui.add_space(8.0);
-                        }
-                        ui.add_space(12.0);
-                    });
-            });
-            if let Some(pick) = reply_pick {
-                self.reply_to_comment = Some(pick);
-            }
-        } else {
-            paint_empty_section_pill(
-                ui.painter(),
-                list_rect,
-                "Discussion thread not found.",
-                colors,
-            );
-        }
-
-        // Thread compose bar
-        ui.painter()
-            .rect_filled(compose_rect, CornerRadius::ZERO, colors.bar_bg);
-        ui.painter().line_segment(
-            [
-                Pos2::new(compose_rect.left(), compose_rect.top()),
-                Pos2::new(compose_rect.right(), compose_rect.top()),
-            ],
-            Stroke::new(1.0, colors.divider),
+        list.show(
+            ui,
+            list_rect,
+            &tg_lang::tr::lng_replies_no_comments(),
+            look,
+            backend,
         );
 
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(compose_rect.shrink2(Vec2::new(12.0, 8.0))),
-            |ui| {
-                if let Some((_, ref author)) = self.reply_to_comment.clone() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("Replying to {author}"))
-                                .size(11.5)
-                                .color(colors.active_text_fg),
-                        );
-                        if ui.small_button("×").clicked() {
-                            self.reply_to_comment = None;
-                        }
-                    });
-                }
-                ui.horizontal(|ui| {
-                    self.attach.show(ui, colors);
-                    let prev = self.compose_text.clone();
-                    let resp = ui.add(
-                        TextEdit::singleline(&mut self.compose_text)
-                            .id(section_field_id(Some(thread_key), false))
-                            .desired_width(
-                                (compose_rect.width() - 104.0 - self.attach.width()).max(120.0),
-                            )
-                            .hint_text("Leave a comment..."),
-                    );
-                    if self.compose_text != prev {
-                        let draft = (!self.compose_text.trim().is_empty()).then(|| ThreadDraft {
-                            text: self.compose_text.clone(),
-                            reply_to: self.reply_to_comment.as_ref().map(|(id, _)| *id),
-                            reply_quote: None,
-                            no_webpage: false,
-                        });
-                        backend.save_thread_draft(thread_key, draft);
-                        self.stored = self.field();
-                    }
-                    let enter = resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
-                    if (ui.button("Send").clicked() || enter)
-                        && !self.compose_text.trim().is_empty()
-                    {
-                        let req = SendMessageExtended {
-                            text: parse_compose_markdown(self.compose_text.trim()),
-                            reply_to: self.reply_to_comment.as_ref().map(|(id, _)| *id),
-                            send_as: self.selected_send_as,
-                            thread_key: Some(thread_key),
-                            ..SendMessageExtended::default()
-                        };
-                        if backend.send_message_extended(peer_id, req).is_ok() {
-                            self.compose_text.clear();
-                            self.reply_to_comment = None;
-                            self.stored = Default::default();
-                            backend.save_thread_draft(thread_key, None);
-                        }
-                    }
-                });
-            },
-        );
-
+        list.place_field(compose_rect, "Leave a comment...");
         action
     }
 }
@@ -1940,116 +1179,42 @@ pub fn paint_forum_topic_icon(
     }
 }
 
-/// Stateful single Forum Topic history view with per-topic draft, closed-topic protection,
-/// and embedded [`SubsectionTabsWidget`] slider.
-#[derive(Default)]
+/// One forum topic: its messages, closed-topic protection, and the [`SubsectionTabsWidget`]
+/// slider.
+#[derive(Debug, Default)]
 pub struct ForumTopicHistoryWidget {
-    loaded_topic: Option<(PeerId, MsgId)>,
-    /// The field as it is stored.
-    stored_text: String,
-    /// Compose text for this forum topic.
-    pub compose_text: String,
-    /// Brings files in.
-    pub attach: AttachButton,
     /// Persistent subsection tabs slider state (`Top` / `Left` / `Bottom`).
     pub subsection_tabs: SubsectionTabsWidget,
-    emoji_cache: EmojiTextureCache,
-}
-
-impl std::fmt::Debug for ForumTopicHistoryWidget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ForumTopicHistoryWidget")
-            .field("loaded_topic", &self.loaded_topic)
-            .finish()
-    }
 }
 
 impl ForumTopicHistoryWidget {
-    /// Takes a refused message back; `false` when something else is typed.
-    pub(crate) fn take_back(
-        &mut self,
-        topic: (PeerId, MsgId),
-        text: &tg_text::TextWithEntities,
-        backend: &mut dyn HistoryBackend,
-    ) -> bool {
-        let taken =
-            self.loaded_topic == Some(topic) && take_back_into(&mut self.compose_text, text);
-        if taken {
-            self.stored_text.clone_from(&self.compose_text);
-            backend.save_thread_draft(
-                ThreadKey::Topic {
-                    peer_id: topic.0,
-                    topic_root_id: topic.1,
-                },
-                Some(ThreadDraft {
-                    text: self.compose_text.clone(),
-                    ..ThreadDraft::default()
-                }),
-            );
-        }
-        taken
-    }
-
-    /// The text of the field went out as the caption of files.
-    pub(crate) fn field_sent(&mut self, thread: ThreadKey, backend: &mut dyn HistoryBackend) {
-        self.compose_text.clear();
-        self.stored_text.clear();
-        backend.save_thread_draft(thread, None);
-    }
-
-    /// The topic is not on screen any more. The field is stored when it changed, and loaded again
-    /// when the topic comes back: a refused message may be the draft by then.
-    pub(crate) fn leave(&mut self, backend: &mut dyn HistoryBackend) {
-        let Some((peer_id, topic_root_id)) = self.loaded_topic.take() else {
-            return;
-        };
-        let text = std::mem::take(&mut self.compose_text);
-        if text != self.stored_text {
-            backend.save_thread_draft(
-                ThreadKey::Topic {
-                    peer_id,
-                    topic_root_id,
-                },
-                (!text.trim().is_empty()).then(|| ThreadDraft {
-                    text,
-                    ..ThreadDraft::default()
-                }),
-            );
-        }
-    }
-
     /// Renders one forum topic's message history and compose bar inside `rect`.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
-        peer_id: PeerId,
-        topic_root_id: MsgId,
+        (peer_id, topic_root_id): (PeerId, MsgId),
+        list: &mut PlaceList,
         backend: &mut dyn HistoryBackend,
-        colors: &HistoryColors,
+        look: &PlaceLook<'_>,
+        field_height: FieldHeight<'_>,
     ) -> Option<HistorySectionAction> {
+        let colors = look.colors;
         let mut action = None;
-        let thread_key = ThreadKey::Topic {
-            peer_id,
-            topic_root_id,
-        };
-
-        if self.loaded_topic != Some((peer_id, topic_root_id)) {
-            self.leave(backend);
-            self.loaded_topic = Some((peer_id, topic_root_id));
-            self.compose_text = backend
-                .load_thread_draft(thread_key)
-                .map(|d| d.text)
-                .unwrap_or_default();
-            self.stored_text.clone_from(&self.compose_text);
-        }
 
         let topics = backend.forum_topics(peer_id);
         let topic = topics.iter().find(|t| t.root_id == topic_root_id).cloned();
         let forum_title = backend
             .peer_info(peer_id)
             .map_or_else(|| "Forum".to_owned(), |p| p.summary.title);
-        let is_closed = topic.as_ref().is_some_and(|t| t.is_closed);
+        // Who runs the topics writes into a closed one too (`Data::CanSendAnyOf`).
+        let thread = tg_app_core::history::sections_model::ThreadKey::Topic {
+            peer_id,
+            topic_root_id,
+        };
+        let is_closed = topic.as_ref().is_some_and(|t| t.is_closed)
+            && backend.file_send_rights(peer_id, Some(thread)).read_only;
 
         let top_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
@@ -2068,7 +1233,6 @@ impl ForumTopicHistoryWidget {
             ));
         }
 
-        let compose_h = 52.0;
         let content_rect = Rect::from_min_max(
             Pos2::new(rect.left(), top_rect.bottom()),
             Pos2::new(rect.right(), rect.bottom()),
@@ -2086,6 +1250,11 @@ impl ForumTopicHistoryWidget {
             action = Some(ev);
         }
 
+        let compose_h = if is_closed {
+            52.0
+        } else {
+            field_height(inner_rect.width())
+        };
         let compose_rect = Rect::from_min_size(
             Pos2::new(inner_rect.left(), inner_rect.bottom() - compose_h),
             Vec2::new(inner_rect.width(), compose_h),
@@ -2094,30 +1263,18 @@ impl ForumTopicHistoryWidget {
             inner_rect.min,
             Pos2::new(inner_rect.right(), compose_rect.top()),
         );
-        ui.painter()
-            .rect_filled(list_rect, CornerRadius::ZERO, colors.canvas_bg);
-
-        let messages = backend.load_topic_messages(peer_id, topic_root_id);
-        paint_simple_message_feed(
+        list.show(
             ui,
             list_rect,
-            ("tg_topic_msgs", peer_id.0, topic_root_id.0),
-            &messages,
             "No messages in this topic yet.",
-            colors,
+            look,
+            backend,
         );
 
         // Compose area
-        ui.painter()
-            .rect_filled(compose_rect, CornerRadius::ZERO, colors.bar_bg);
-        ui.painter().line_segment(
-            [
-                Pos2::new(compose_rect.left(), compose_rect.top()),
-                Pos2::new(compose_rect.right(), compose_rect.top()),
-            ],
-            Stroke::new(1.0, colors.divider),
-        );
         if is_closed {
+            paint_section_compose_bar(ui, compose_rect, colors);
+            list.place_field(Rect::NOTHING, "");
             let galley = ui.painter().layout_no_wrap(
                 "This topic is closed".to_owned(),
                 FontId::proportional(13.0),
@@ -2140,51 +1297,9 @@ impl ForumTopicHistoryWidget {
                 colors.sub_text_fg,
             );
         } else {
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(compose_rect.shrink2(Vec2::new(12.0, 10.0))),
-                |ui| {
-                    ui.horizontal(|ui| {
-                        self.attach.show(ui, colors);
-                        let prev = self.compose_text.clone();
-                        let resp = ui.add(
-                            TextEdit::singleline(&mut self.compose_text)
-                                .id(section_field_id(Some(thread_key), false))
-                                .desired_width(
-                                    (compose_rect.width() - 104.0 - self.attach.width()).max(120.0),
-                                )
-                                .hint_text(format!("Message in {heading}...")),
-                        );
-                        if self.compose_text != prev {
-                            let draft =
-                                (!self.compose_text.trim().is_empty()).then(|| ThreadDraft {
-                                    text: self.compose_text.clone(),
-                                    ..ThreadDraft::default()
-                                });
-                            backend.save_thread_draft(thread_key, draft);
-                            self.stored_text.clone_from(&self.compose_text);
-                        }
-                        let enter =
-                            resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
-                        if (ui.button("Send").clicked() || enter)
-                            && !self.compose_text.trim().is_empty()
-                        {
-                            let req = SendMessageExtended {
-                                text: parse_compose_markdown(self.compose_text.trim()),
-                                thread_key: Some(thread_key),
-                                ..SendMessageExtended::default()
-                            };
-                            if backend.send_message_extended(peer_id, req).is_ok() {
-                                self.compose_text.clear();
-                                self.stored_text.clear();
-                                backend.save_thread_draft(thread_key, None);
-                            }
-                        }
-                    });
-                },
-            );
+            list.place_field(compose_rect, format!("Message in {heading}..."));
         }
 
-        let _ = &self.emoji_cache;
         action
     }
 }
@@ -2198,30 +1313,11 @@ impl ForumTopicHistoryWidget {
 pub struct SavedSublistsWidget {
     /// Filter query for sublists.
     pub search_query: String,
-    /// Compose text when inside a sublist history.
-    pub sublist_compose_text: String,
-    /// Brings files in.
-    pub attach: AttachButton,
-    field: OwnedField,
     /// Persistent subsection tabs slider for Saved Messages sublists.
     pub subsection_tabs: SubsectionTabsWidget,
 }
 
 impl SavedSublistsWidget {
-    /// Takes a refused note back; `false` when something else is typed.
-    pub(crate) fn take_back(
-        &mut self,
-        owner: LocalField,
-        text: &tg_text::TextWithEntities,
-        backend: &mut dyn HistoryBackend,
-    ) -> bool {
-        self.field
-            .belong_to(owner, &mut self.sublist_compose_text, backend);
-        let taken = take_back_into(&mut self.sublist_compose_text, text);
-        self.field.keep(&self.sublist_compose_text, backend);
-        taken
-    }
-
     /// Renders the list of Saved Messages sublists grouped by original peer.
     pub fn show_list(
         &mut self,
@@ -2349,30 +1445,24 @@ impl SavedSublistsWidget {
     }
 
     /// Renders messages inside one Saved Messages sublist.
+    #[allow(clippy::too_many_arguments)]
     pub fn show_sublist_history(
         &mut self,
         ui: &mut Ui,
         rect: Rect,
-        peer_id: PeerId,
-        sublist_peer_id: PeerId,
+        (peer_id, sublist_peer_id): (PeerId, PeerId),
+        list: &mut PlaceList,
         backend: &mut dyn HistoryBackend,
-        colors: &HistoryColors,
+        look: &PlaceLook<'_>,
+        field_height: FieldHeight<'_>,
     ) -> Option<HistorySectionAction> {
+        let colors = look.colors;
         let mut action = None;
-        self.field.belong_to(
-            LocalField::SavedNotes {
-                peer_id,
-                sublist_peer_id,
-            },
-            &mut self.sublist_compose_text,
-            backend,
-        );
         let sublists = backend.saved_sublists(peer_id);
         let title = sublists
             .iter()
             .find(|s| s.sublist_peer_id == sublist_peer_id)
             .map_or_else(|| "Saved Sublist".to_owned(), |s| s.title.clone());
-        let messages = backend.load_saved_sublist_messages(peer_id, sublist_peer_id);
 
         let top_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
@@ -2380,7 +1470,11 @@ impl SavedSublistsWidget {
             ui,
             top_rect,
             &title,
-            &format!("{} saved messages", messages.len()),
+            &if list.is_loading() {
+                String::new()
+            } else {
+                format!("{} saved messages", list.count())
+            },
             Some("Sublists"),
             colors,
         ) {
@@ -2389,7 +1483,6 @@ impl SavedSublistsWidget {
             ));
         }
 
-        let compose_h = 52.0;
         let content_rect = Rect::from_min_max(
             Pos2::new(rect.left(), top_rect.bottom()),
             Pos2::new(rect.right(), rect.bottom()),
@@ -2406,6 +1499,7 @@ impl SavedSublistsWidget {
             action = Some(ev);
         }
 
+        let compose_h = field_height(inner_rect.width());
         let compose_rect = Rect::from_min_size(
             Pos2::new(inner_rect.left(), inner_rect.bottom() - compose_h),
             Vec2::new(inner_rect.width(), compose_h),
@@ -2414,65 +1508,15 @@ impl SavedSublistsWidget {
             inner_rect.min,
             Pos2::new(inner_rect.right(), compose_rect.top()),
         );
-        ui.painter()
-            .rect_filled(list_rect, CornerRadius::ZERO, colors.canvas_bg);
-
-        paint_simple_message_feed(
+        list.show(
             ui,
             list_rect,
-            ("tg_saved_sub_msgs", peer_id.0, sublist_peer_id.0),
-            &messages,
             "No messages saved from this chat yet.",
-            colors,
+            look,
+            backend,
         );
 
-        ui.painter()
-            .rect_filled(compose_rect, CornerRadius::ZERO, colors.bar_bg);
-        ui.painter().line_segment(
-            [
-                Pos2::new(compose_rect.left(), compose_rect.top()),
-                Pos2::new(compose_rect.right(), compose_rect.top()),
-            ],
-            Stroke::new(1.0, colors.divider),
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(compose_rect.shrink2(Vec2::new(12.0, 10.0))),
-            |ui| {
-                ui.horizontal(|ui| {
-                    self.attach.show(ui, colors);
-                    let thread = ThreadKey::SavedSublist {
-                        peer_id,
-                        sublist_peer_id,
-                    };
-                    let resp = ui.add(
-                        TextEdit::singleline(&mut self.sublist_compose_text)
-                            .id(section_field_id(Some(thread), false))
-                            .desired_width(
-                                (compose_rect.width() - 104.0 - self.attach.width()).max(120.0),
-                            )
-                            .hint_text("Add a note to this saved sublist..."),
-                    );
-                    let enter = resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
-                    if (ui.button("Save").clicked() || enter)
-                        && !self.sublist_compose_text.trim().is_empty()
-                    {
-                        let req = SendMessageExtended {
-                            text: parse_compose_markdown(self.sublist_compose_text.trim()),
-                            thread_key: Some(ThreadKey::SavedSublist {
-                                peer_id,
-                                sublist_peer_id,
-                            }),
-                            ..SendMessageExtended::default()
-                        };
-                        if backend.send_message_extended(peer_id, req).is_ok() {
-                            self.sublist_compose_text.clear();
-                        }
-                    }
-                });
-            },
-        );
-
-        self.field.keep(&self.sublist_compose_text, backend);
+        list.place_field(compose_rect, "Add a note to this saved sublist...");
         action
     }
 }
@@ -2948,7 +1992,17 @@ fn paint_section_top_bar_with_actions(
     clicked
 }
 
-fn paint_empty_section_pill(
+/// The strip under the list with the field.
+fn paint_section_compose_bar(ui: &Ui, rect: Rect, colors: &HistoryColors) {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, colors.bar_bg);
+    ui.painter().line_segment(
+        [rect.left_top(), rect.right_top()],
+        Stroke::new(1.0, colors.divider),
+    );
+}
+
+pub(super) fn paint_empty_section_pill(
     painter: &egui::Painter,
     rect: Rect,
     text: &str,
@@ -2970,94 +2024,6 @@ fn paint_empty_section_pill(
         galley,
         colors.service_fg,
     );
-}
-
-fn paint_simple_message_feed(
-    ui: &mut Ui,
-    list_rect: Rect,
-    id_salt: impl std::hash::Hash + std::fmt::Debug,
-    messages: &[HistoryMessage],
-    empty_label: &str,
-    colors: &HistoryColors,
-) {
-    if messages.is_empty() {
-        paint_empty_section_pill(ui.painter(), list_rect, empty_label, colors);
-        return;
-    }
-    let ui_colors = colors.ui_colors();
-    ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-        ScrollArea::vertical()
-            .id_salt(id_salt)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(12.0);
-                for msg in messages {
-                    let bg = if msg.outgoing {
-                        colors.msg_out_bg
-                    } else {
-                        colors.msg_in_bg
-                    };
-                    ui.horizontal(|ui| {
-                        if msg.outgoing {
-                            ui.add_space((list_rect.width() - 420.0).max(48.0));
-                        } else {
-                            ui.add_space(14.0);
-                            let (av_r, _) =
-                                ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                            EmptyUserpic::for_peer(
-                                msg.from_id.bare(),
-                                &msg.sender_name,
-                                &ui_colors,
-                            )
-                            .paint_circle_or_photo(
-                                ui.painter(),
-                                av_r,
-                                msg.from_id.0,
-                            );
-                            ui.add_space(4.0);
-                        }
-                        egui::Frame::NONE
-                            .fill(bg)
-                            .stroke(Stroke::new(0.8, colors.divider))
-                            .corner_radius(CornerRadius::same(13))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_max_width((list_rect.width() - 96.0).min(420.0));
-                                    ui.label(
-                                        egui::RichText::new(&msg.sender_name)
-                                            .strong()
-                                            .size(12.5)
-                                            .color(colors.active_text_fg),
-                                    );
-                                    let body = if msg.text.is_empty() {
-                                        msg.preview_snippet()
-                                    } else {
-                                        msg.text.text.clone()
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(body).size(13.5).color(colors.text_fg),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(msg.formatted_time())
-                                                .size(10.5)
-                                                .color(colors.sub_text_fg),
-                                        );
-                                        crate::history::bubble_info::sending_clock(
-                                            ui,
-                                            msg,
-                                            colors.sub_text_fg,
-                                        );
-                                    });
-                                });
-                            });
-                    });
-                    ui.add_space(7.0);
-                }
-                ui.add_space(10.0);
-            });
-    });
 }
 
 // ---------------------------------------------------------------------------

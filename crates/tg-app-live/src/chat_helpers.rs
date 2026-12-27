@@ -2502,6 +2502,20 @@ impl LiveSession {
         reply_to: Option<tg_app_core::stand_in::types::MsgId>,
         silent: bool,
     ) -> Result<tg_app_core::history::backend::HistoryMessage, String> {
+        let options = crate::upload::SendMediaOptions {
+            reply_to,
+            silent,
+            ..Default::default()
+        };
+        self.send_sticker_with(peer_id, doc_id, options)
+    }
+
+    pub(crate) fn send_sticker_with(
+        &mut self,
+        peer_id: PeerId,
+        doc_id: ChatDocId,
+        options: crate::upload::SendMediaOptions,
+    ) -> Result<tg_app_core::history::backend::HistoryMessage, String> {
         let input_doc = match self.resolve_input_document(doc_id) {
             Some(doc) => doc,
             None => {
@@ -2513,11 +2527,6 @@ impl LiveSession {
                     )
                 })?
             }
-        };
-        let options = crate::upload::SendMediaOptions {
-            reply_to,
-            silent,
-            ..Default::default()
         };
         let shown = self.shown_sticker(doc_id);
         let msg = self.send_existing_document(peer_id, input_doc, shown, true, options)?;
@@ -2542,6 +2551,20 @@ impl LiveSession {
         reply_to: Option<tg_app_core::stand_in::types::MsgId>,
         silent: bool,
     ) -> Result<tg_app_core::history::backend::HistoryMessage, String> {
+        let options = crate::upload::SendMediaOptions {
+            reply_to,
+            silent,
+            ..Default::default()
+        };
+        self.send_gif_with(peer_id, doc_id, options)
+    }
+
+    pub(crate) fn send_gif_with(
+        &mut self,
+        peer_id: PeerId,
+        doc_id: ChatDocId,
+        options: crate::upload::SendMediaOptions,
+    ) -> Result<tg_app_core::history::backend::HistoryMessage, String> {
         let input_doc = match self.resolve_input_document(doc_id) {
             Some(doc) => doc,
             None => {
@@ -2553,11 +2576,6 @@ impl LiveSession {
                     )
                 })?
             }
-        };
-        let options = crate::upload::SendMediaOptions {
-            reply_to,
-            silent,
-            ..Default::default()
         };
         let shown = self.shown_gif(doc_id);
         self.send_existing_document(peer_id, input_doc, shown, false, options)
@@ -3296,8 +3314,29 @@ pub(super) fn user_to_chat_user_info(user: &tg_data::User, is_self: bool) -> Use
 // 6. `ChatHelpersBackend` Implementation for `LiveSession`
 // =============================================================================
 
+impl LiveSession {
+    fn emoji_memory_was_changed(&self) {
+        self.chat_helpers
+            .emoji_memory_changed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.bridge_state().notify_ui();
+    }
+
+    fn share_emoji_variants(&self) {
+        if let Ok(mut shared) = self.chat_helpers.shared_variants.lock() {
+            shared.clone_from(&self.chat_helpers.emoji_variants);
+        }
+        self.emoji_memory_was_changed();
+    }
+}
+
 impl ChatHelpersBackend for LiveSession {
     fn recent_emoji(&mut self) -> Vec<String> {
+        if let Ok(shared) = self.chat_helpers.shared_variants.lock()
+            && *shared != self.chat_helpers.emoji_variants
+        {
+            self.chat_helpers.emoji_variants = shared.clone();
+        }
         self.chat_helpers
             .recent_emoji
             .lock()
@@ -3317,12 +3356,14 @@ impl ChatHelpersBackend for LiveSession {
         if let Ok(mut r) = self.chat_helpers.recent_emoji.lock() {
             r.increment(RecentEmojiId::Unicode(emoji.to_owned()));
         }
+        self.emoji_memory_was_changed();
     }
 
     fn hide_recent_emoji(&mut self, emoji: &str) {
         if let Ok(mut r) = self.chat_helpers.recent_emoji.lock() {
             r.hide(&RecentEmojiId::Unicode(emoji.to_owned()));
         }
+        self.emoji_memory_was_changed();
     }
 
     fn emoji_variants(&self) -> &EmojiVariants {
@@ -3333,10 +3374,12 @@ impl ChatHelpersBackend for LiveSession {
         self.chat_helpers
             .emoji_variants
             .save_variant(base_emoji, tone);
+        self.share_emoji_variants();
     }
 
     fn save_all_emoji_variants(&mut self, tone: SkinTone) {
         self.chat_helpers.emoji_variants.save_all_variants(tone);
+        self.share_emoji_variants();
     }
 
     fn search_emoji(&mut self, query: &str) -> Vec<EmojiKeywordResult> {

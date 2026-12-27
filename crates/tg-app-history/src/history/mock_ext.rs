@@ -42,6 +42,12 @@ pub const DEMO_SAVED_PEER_ID: PeerId = PeerId::from_user(1000);
 pub struct MockSectionsData {
     /// Scheduled messages per peer.
     pub scheduled: HashMap<PeerId, Vec<HistoryMessage>>,
+    /// The error every request about scheduled messages gets.
+    pub refuse_scheduled: Option<String>,
+    /// The pages of places do not come.
+    pub refuse_pages: bool,
+    /// The version of the places stands still.
+    pub quiet: bool,
     /// Channel post discussion comments keyed by `(channel_peer_id, root_msg_id)`.
     pub replies: HashMap<(PeerId, MsgId), Vec<HistoryMessage>>,
     /// Forum topics per forum peer.
@@ -62,6 +68,14 @@ pub struct MockSectionsData {
     pub send_as_peers: HashMap<PeerId, Vec<SendAsPeer>>,
     /// Slow mode state per chat.
     pub slow_mode: HashMap<PeerId, SlowModeState>,
+    /// No comments have a known discussion group yet.
+    pub groups_unknown: bool,
+    /// The discussion group of a channel.
+    pub discussion_groups: HashMap<PeerId, PeerId>,
+    /// The person runs the topics: a closed one is open to them.
+    pub manages_topics: bool,
+    /// Saved "Send As" choices.
+    pub default_send_as: HashMap<PeerId, PeerId>,
     /// Recorded message reports `(peer_id, msg_ids, reason, comment)`.
     pub reports_log: Vec<(PeerId, Vec<MsgId>, MessageReportReason, String)>,
     /// Shareable contacts list.
@@ -79,6 +93,27 @@ impl Default for MockSectionsData {
 }
 
 impl MockSectionsData {
+    /// Deletes messages of `peer_id` from its topics, comments and saved chats.
+    pub fn delete_from_places(&mut self, peer_id: PeerId, msg_ids: &[MsgId]) {
+        let of_peer = |owner: PeerId| owner == peer_id;
+        let topics = self
+            .topic_messages
+            .iter_mut()
+            .map(|(key, list)| (key.0, list));
+        let comments = self.replies.iter_mut().map(|(key, list)| (key.0, list));
+        let saved = self
+            .saved_sublist_messages
+            .iter_mut()
+            .map(|(key, list)| (key.0, list));
+        for (_, list) in topics
+            .chain(comments)
+            .chain(saved)
+            .filter(|(owner, _)| of_peer(*owner))
+        {
+            list.retain(|m| !msg_ids.contains(&m.id));
+        }
+    }
+
     /// Populates realistic fictional demo datasets for every history section and compose extra.
     #[must_use]
     pub fn new() -> Self {
@@ -642,6 +677,9 @@ impl MockSectionsData {
 
         Self {
             scheduled,
+            refuse_scheduled: None,
+            refuse_pages: false,
+            quiet: false,
             replies,
             forum_topics,
             topic_messages,
@@ -652,6 +690,10 @@ impl MockSectionsData {
             thread_drafts: HashMap::new(),
             send_as_peers,
             slow_mode,
+            groups_unknown: false,
+            discussion_groups: HashMap::new(),
+            manages_topics: false,
+            default_send_as: HashMap::new(),
             reports_log: Vec::new(),
             contacts,
             venues,
@@ -898,6 +940,9 @@ impl MockSectionsData {
         msg_id: MsgId,
         target: ScheduleTarget,
     ) -> Result<HistoryMessage, String> {
+        if let Some(error) = &self.refuse_scheduled {
+            return Err(error.clone());
+        }
         let list = self
             .scheduled
             .get_mut(&peer_id)

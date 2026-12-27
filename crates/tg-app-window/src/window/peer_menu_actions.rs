@@ -65,6 +65,10 @@ pub fn run_peer_menu_command(
             session.show_peer_history(chat, SectionShow::forward(), MsgId::SHOW_AT_UNREAD);
             None
         }
+        PeerMenuCommand::ChangeWallpaper => {
+            actions.push(MainWidgetAction::ChooseChatTheme(peer_id));
+            None
+        }
         PeerMenuCommand::Unmute
         | PeerMenuCommand::MuteForever
         | PeerMenuCommand::CreateTopic
@@ -74,7 +78,6 @@ pub fn run_peer_menu_command(
         | PeerMenuCommand::StoryArchive
         | PeerMenuCommand::CreatePoll
         | PeerMenuCommand::CreateTodoList
-        | PeerMenuCommand::ChangeWallpaper
         | PeerMenuCommand::ToggleNoForwards
         | PeerMenuCommand::DirectMessages
         | PeerMenuCommand::Translate => None,

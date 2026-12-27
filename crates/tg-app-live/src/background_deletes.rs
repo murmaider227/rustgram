@@ -11,7 +11,7 @@ use tg_session::LaneRequest;
 use tg_app_core::history::pending_sends::BackgroundFailure;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
-use crate::convert::to_data_peer;
+use crate::convert::{from_data_msg, to_data_peer};
 use crate::media::block_on_runtime;
 use crate::session::LiveSession;
 
@@ -37,6 +37,9 @@ impl LiveSession {
     pub(crate) fn queue_delete(&self, peer_id: PeerId, ids: Vec<DataMsgId>, revoke: bool) {
         let peer = to_data_peer(peer_id);
         let count = ids.len();
+        // Before the session tells of it: what is hidden here can come back.
+        let shown: Vec<MsgId> = ids.iter().copied().map(from_data_msg).collect();
+        let hidden = self.hide_in_places(peer_id, &shown);
         let deleted = self.write_session(|s| {
             let deleted: Vec<_> = ids
                 .iter()
@@ -57,6 +60,7 @@ impl LiveSession {
                 return;
             };
             session.write().await.restore_messages(deleted);
+            hidden.bring_back();
             bridge.record_reload(peer);
             failures.add(BackgroundFailure::Delete {
                 scheduled: false,

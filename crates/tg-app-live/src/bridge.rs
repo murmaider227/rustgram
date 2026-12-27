@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tg_api::{DcId, InvocationError, RpcClient};
 use tg_data::{
@@ -789,6 +790,7 @@ impl LiveRuntimeBridge {
                     Ok(ev) => {
                         typing.on_change(&session_arc, &ev).await;
                         let chat = change_event_chat(&ev);
+                        tell_places(&session_arc, &state_changes, &ev).await;
                         handle_change_event(&session_arc, &state_changes, session_id, ev).await;
                         match chat {
                             Some(peer) => state_changes.notify_chat_changed(peer),
@@ -798,6 +800,7 @@ impl LiveRuntimeBridge {
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "LiveRuntimeBridge ChangeEvent receiver lagged");
                         state_changes.mark_history_deltas_lagged();
+                        crate::history_sections::messages_skipped(&session_arc, None);
                         state_changes.bump_notify_settings();
                         state_changes.notify_ui();
                     }
@@ -808,6 +811,7 @@ impl LiveRuntimeBridge {
 
         let mut events_rx = runtime.subscribe_events();
         let state_events = Arc::clone(&state);
+        let session_events = Arc::clone(runtime.session());
         let events_task = runtime.tokio_handle().spawn(async move {
             loop {
                 match events_rx.recv().await {
@@ -822,6 +826,16 @@ impl LiveRuntimeBridge {
                             }
                             SessionEvent::ForceLogout { reason } => {
                                 warn!(?reason, "account logged out by the server");
+                            }
+                            SessionEvent::ChannelTooLong { channel_id, .. } => {
+                                let peer = from_data_peer(DataPeerId::from_channel(*channel_id));
+                                crate::history_sections::messages_skipped(
+                                    &session_events,
+                                    Some(peer),
+                                );
+                            }
+                            SessionEvent::DifferenceTooLong { .. } => {
+                                crate::history_sections::messages_skipped(&session_events, None);
                             }
                             SessionEvent::StoryUpdate(_) => {
                                 if let SessionEvent::StoryUpdate(update) = ev {
@@ -865,6 +879,49 @@ impl Drop for LiveRuntimeBridge {
         self.events_task.abort();
         self.typing_task.abort();
     }
+}
+
+/// Topics, comments and direct messages follow what the session has (`history_sections.rs`).
+async fn tell_places(
+    session: &Arc<RwLock<Session>>,
+    state: &Arc<LiveBridgeState>,
+    event: &ChangeEvent,
+) {
+    use crate::history_sections::{message_added, message_deleted};
+    let &ChangeEvent::MessageUpdated { id, flags } = event else {
+        return;
+    };
+    if flags.contains(MessageUpdateFlags::DESTROYED) {
+        // Not if it is back already: the server refused to delete it.
+        // It cannot come back between the look and the deletion.
+        let held = session.read().await;
+        if held.message(id).is_none() {
+            message_deleted(session, from_data_peer(id.peer), from_data_msg(id.msg));
+        }
+    } else if flags.contains(MessageUpdateFlags::NEW_ADDED) && !message_added(session, id).await {
+        look_for_unheard(session, state, id);
+    }
+}
+
+/// How long the update of a new message may take to reach the places after the session has it.
+const HEARD_WITHIN: Duration = Duration::from_millis(400);
+
+/// Looks later whether `id` came with an update of its own.
+fn look_for_unheard(
+    session: &Arc<RwLock<Session>>,
+    state: &Arc<LiveBridgeState>,
+    id: tg_data::FullMsgId,
+) {
+    let (session, state) = (Arc::downgrade(session), Arc::downgrade(state));
+    tokio::spawn(async move {
+        tokio::time::sleep(HEARD_WITHIN).await;
+        let (peer, msg) = (from_data_peer(id.peer), from_data_msg(id.msg));
+        if let (Some(session), Some(state)) = (session.upgrade(), state.upgrade())
+            && crate::history_sections::message_unheard(&session, peer, msg)
+        {
+            state.notify_ui();
+        }
+    });
 }
 
 async fn handle_change_event(

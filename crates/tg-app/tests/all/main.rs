@@ -15,6 +15,7 @@ mod e2e_chatmenu2;
 mod e2e_communities;
 mod e2e_deep_links;
 mod e2e_dialogs;
+mod e2e_emoji_panel;
 mod e2e_fu1;
 mod e2e_fu4_glyphs;
 mod e2e_fu7b;

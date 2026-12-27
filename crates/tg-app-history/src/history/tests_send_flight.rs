@@ -234,3 +234,74 @@ fn hidden_or_empty_field_text_does_not_fly() {
         "text scrolled out of the field does not fly"
     );
 }
+
+/// The baseline of the first line and the bar of the open chat.
+fn typed_line(text: &str) -> (f32, Rect) {
+    let mut harness = open_saved_messages(false);
+    let compose = harness.state_mut().widget.compose_mut();
+    compose.text = text.to_owned();
+    compose.rich_edit.text = text.to_owned();
+    harness.run_steps(3);
+    if let Ok(image) = harness.render() {
+        save(
+            &image,
+            if text.contains('\n') {
+                "field_lines"
+            } else {
+                "field"
+            },
+        );
+    }
+    let bar = harness.state().widget.last_compose_rect();
+    let field = harness.state().widget.compose.field_text_for_tests();
+    let field = field.expect("the text of the field");
+    let glyph = &field.galley.rows[0].glyphs[0];
+    (field.pos.y + field.galley.rows[0].pos.y + glyph.pos.y, bar)
+}
+
+/// `HistoryWidget::moveFieldControls`: the field starts 9 px under the top of its row, the text 4
+/// px lower, and a line of 18 px has its baseline after 14 of them. A row of one line is 46 px.
+#[test]
+fn the_text_of_the_field_is_as_high_as_in_telegram_desktop() {
+    let (baseline, bar) = typed_line("Write");
+    assert_eq!(bar.height(), 46.0);
+    assert_eq!(baseline - bar.top(), 27.0);
+    for lines in ["a\nb", "a\nb\nc"] {
+        let (baseline, bar) = typed_line(lines);
+        let count = lines.lines().count() as f32;
+        assert_eq!(bar.height(), 26.0 + 18.0 * count, "{lines:?}");
+        assert_eq!(baseline - bar.top(), 27.0, "{lines:?}");
+    }
+}
+
+/// The hint of the empty field is on the line of the text, the bottom of its "g" 3 px under it.
+#[test]
+fn the_hint_of_the_field_is_on_the_line_of_the_text() {
+    let ink = |text: &str| {
+        let mut harness = open_saved_messages(false);
+        let compose = harness.state_mut().widget.compose_mut();
+        compose.text = text.to_owned();
+        compose.rich_edit.text = text.to_owned();
+        harness.run_steps(3);
+        let image = harness.render().expect("render");
+        save(
+            &image,
+            if text.is_empty() {
+                "hint"
+            } else {
+                "hint_as_text"
+            },
+        );
+        let bar = harness.state().widget.last_compose_rect();
+        let (left, right) = (bar.left() as u32 + 56, bar.left() as u32 + 200);
+        let background = *image.get_pixel(right + 100, bar.top() as u32 + 3);
+        let rows = bar.top() as u32 + 3..bar.bottom() as u32;
+        let inked = |y: &u32| (left..right).any(|x| *image.get_pixel(x, *y) != background);
+        let rows: Vec<u32> = rows.filter(inked).map(|y| y - bar.top() as u32).collect();
+        (rows.first().copied(), rows.last().copied())
+    };
+    let hint = tg_lang::tr::lng_message_ph();
+    let shown = ink("");
+    assert_eq!(shown.1, Some(29));
+    assert_eq!(shown, ink(&hint));
+}

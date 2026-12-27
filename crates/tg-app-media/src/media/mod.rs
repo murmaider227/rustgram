@@ -35,6 +35,7 @@ pub mod video_playback;
 pub mod video_sound;
 pub mod video_stream;
 pub mod video_volume;
+mod viewer_loading;
 pub mod zoom;
 
 pub use backend::{

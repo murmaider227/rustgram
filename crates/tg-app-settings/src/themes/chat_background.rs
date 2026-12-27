@@ -55,10 +55,11 @@ const PATTERN_ASPECT: f32 = 1440.0 / 2960.0;
 const MAX_PATTERN_RENDER_SIDE: f32 = 2048.0;
 /// Most GPU textures [`ChatBackground`] keeps (least recently used are dropped first).
 const MAX_CACHED_TEXTURES: usize = 24;
-/// Most area-sized pattern textures kept among [`MAX_CACHED_TEXTURES`] (each can be 2048 px).
+/// Most photos and area-sized pattern textures kept among [`MAX_CACHED_TEXTURES`] (each can be
+/// 2048 px and more).
 const MAX_CACHED_SIZED_TEXTURES: usize = 6;
 /// Night-mode default chat background (`night.tdesktop-theme` ships a 1x1 `#0e1621`).
-const NIGHT_DEFAULT_BACKGROUND: Color32 = Color32::from_rgb(0x0e, 0x16, 0x21);
+const NIGHT_DEFAULT_BACKGROUND: Color = Color::rgb(0x0e, 0x16, 0x21);
 
 /// tdesktop's default "Classic" pattern (`Telegram/Resources/art/background.tgv`, GPL-3.0).
 const CLASSIC_PATTERN_TGV: &[u8] = include_bytes!("assets/background.tgv");
@@ -167,6 +168,9 @@ pub struct BackgroundConfig {
     pub pattern_bytes: Option<Arc<Vec<u8>>>,
     /// Optional custom image loaded from disk or bundled inside a `.tdesktop-theme`.
     pub custom_image: Option<Arc<RgbaImage>>,
+    /// The drawn mask of a pattern (alpha is the pattern), for a wallpaper that was read from
+    /// `tdata`: Telegram Desktop stores the drawn picture there, not the vector file.
+    pub pattern_image: Option<Arc<RgbaImage>>,
     /// Whether image/pattern rendering tiles across the viewport.
     pub tiled: bool,
     /// Whether smooth complex-gradient motion animation is enabled.
@@ -181,7 +185,126 @@ impl Default for BackgroundConfig {
     }
 }
 
+/// Size of the drawn pattern that goes to `tdata`: the page of Telegram's pattern files.
+const SAVED_PATTERN_SIZE: (u32, u32) = (1440, 2960);
+
 impl BackgroundConfig {
+    /// The background of the theme, whatever theme is applied (`Data::ThemeWallPaper`).
+    #[must_use]
+    pub fn of_theme() -> Self {
+        Self {
+            wallpaper: WallPaper::theme(),
+            pattern_bytes: None,
+            pattern: PatternKind::None,
+            tiled: false,
+            ..Self::classic_meadow()
+        }
+    }
+
+    /// The picture a theme file brings along. The one-pixel pictures of the built-in themes are
+    /// plain colours.
+    #[must_use]
+    pub fn from_theme_image(image: RgbaImage, tiled: bool) -> Self {
+        let mono = tg_theme::calculate_image_mono_color(&image);
+        let mut config = match mono {
+            Some(color) => Self::solid(color),
+            None => Self::from_image(image, tiled, false),
+        };
+        config.wallpaper = WallPaper {
+            background_colors: config.wallpaper.background_colors,
+            ..WallPaper::theme()
+        };
+        config.dark_dimming = 0;
+        config
+    }
+
+    /// A wallpaper read from `tdata` (`Local::readBackground`, `ChatBackground::set`).
+    #[must_use]
+    pub fn from_saved(paper: WallPaper, image: Option<RgbaImage>, tiled: bool) -> Self {
+        if paper.is_theme() {
+            return Self::of_theme();
+        }
+        if paper.is_default_wallpaper()
+            || paper.is_legacy1_default()
+            || (image.is_none() && paper.background_colors.is_empty())
+        {
+            return Self::classic_meadow();
+        }
+        let motion = paper.background_colors.len() >= 3;
+        match image {
+            Some(mask) if paper.is_pattern() => Self {
+                wallpaper: paper,
+                pattern: PatternKind::None,
+                pattern_bytes: None,
+                custom_image: None,
+                // Not wider than 40 to 1: the mask is blown up to the height of the window.
+                pattern_image: Some(Arc::new(preprocess_background_image(&mask))),
+                tiled: true,
+                motion,
+                dark_dimming: 0,
+            },
+            Some(image) => {
+                let usual = Self::from_image(image, tiled, paper.blurred);
+                Self {
+                    dark_dimming: match paper.intensity {
+                        saved @ -100..=0 => saved.unsigned_abs() as u8,
+                        _ => usual.dark_dimming,
+                    },
+                    wallpaper: paper,
+                    ..usual
+                }
+            }
+            None => Self {
+                wallpaper: paper,
+                pattern: PatternKind::None,
+                pattern_bytes: None,
+                custom_image: None,
+                pattern_image: None,
+                tiled: false,
+                motion,
+                dark_dimming: 0,
+            },
+        }
+    }
+
+    /// The description that goes to `tdata`. Telegram Desktop has no place for the dimming of a
+    /// photo there; the strength of the pattern, which a photo does not have, takes it, below zero
+    /// to tell it from Telegram Desktop's value.
+    #[must_use]
+    pub fn paper_to_save(&self) -> WallPaper {
+        let mut paper = self.wallpaper.clone();
+        if self.custom_image.is_some() && !paper.is_pattern() && !paper.is_theme() {
+            paper.intensity = -i32::from(self.dark_dimming.min(100));
+        }
+        paper
+    }
+
+    /// The picture that goes to `tdata` with this wallpaper: the photo, or the drawn pattern.
+    #[must_use]
+    pub fn image_to_save(&self) -> Option<RgbaImage> {
+        let paper = &self.wallpaper;
+        if paper.is_theme() || paper.is_default_wallpaper() {
+            return None;
+        }
+        if let Some(image) = &self.custom_image {
+            return Some((**image).clone());
+        }
+        if !paper.is_pattern() {
+            return None;
+        }
+        if let Some(mask) = &self.pattern_image {
+            return Some((**mask).clone());
+        }
+        let (width, height) = SAVED_PATTERN_SIZE;
+        if let Some(bytes) = self.pattern_bytes.as_ref().filter(|b| !b.is_empty()) {
+            return rasterize_svg_pattern_mask(bytes, Some(SAVED_PATTERN_SIZE)).ok();
+        }
+        (self.pattern != PatternKind::None).then(|| {
+            let tile = generate_pattern_mask(self.pattern, PATTERN_MASK_SIZE * 2);
+            tile_pattern_mask(&tile, width, height, PatternTileMode::Repeat)
+        })
+    }
+
     /// Telegram's default "Classic" wallpaper: tdesktop's `background.tgv` doodle pattern over
     /// the 4-color green-yellow gradient (`Data::DefaultWallPaper`, intensity 50).
     #[must_use]
@@ -191,6 +314,7 @@ impl BackgroundConfig {
             pattern: PatternKind::Doodles,
             pattern_bytes: Some(classic_pattern_bytes()),
             custom_image: None,
+            pattern_image: None,
             tiled: true,
             motion: false,
             dark_dimming: 0,
@@ -215,6 +339,7 @@ impl BackgroundConfig {
             pattern: PatternKind::Constellation,
             pattern_bytes: None,
             custom_image: None,
+            pattern_image: None,
             tiled: true,
             motion: true,
             dark_dimming: 0,
@@ -231,6 +356,7 @@ impl BackgroundConfig {
             pattern: PatternKind::None,
             pattern_bytes: None,
             custom_image: None,
+            pattern_image: None,
             tiled: false,
             motion: false,
             dark_dimming: 0,
@@ -258,6 +384,7 @@ impl BackgroundConfig {
             pattern,
             pattern_bytes: None,
             custom_image: None,
+            pattern_image: None,
             tiled: pattern != PatternKind::None,
             motion,
             dark_dimming: 0,
@@ -282,6 +409,7 @@ impl BackgroundConfig {
             pattern: PatternKind::None,
             pattern_bytes: Some(Arc::new(svg_or_tgv_bytes)),
             custom_image: None,
+            pattern_image: None,
             tiled: true,
             motion,
             dark_dimming: 0,
@@ -301,6 +429,12 @@ impl BackgroundConfig {
 
     /// Returns `true` when this configuration carries real SVG or `.tgv` pattern bytes.
     #[must_use]
+    pub fn has_real_pattern(&self) -> bool {
+        self.pattern_image.is_some() || self.has_svg_pattern()
+    }
+
+    /// Whether a vector pattern file is attached.
+    #[must_use]
     pub fn has_svg_pattern(&self) -> bool {
         self.pattern_bytes
             .as_ref()
@@ -317,6 +451,7 @@ impl BackgroundConfig {
             pattern: PatternKind::None,
             pattern_bytes: None,
             custom_image: Some(Arc::new(processed)),
+            pattern_image: None,
             tiled,
             motion: false,
             dark_dimming: 25,
@@ -353,7 +488,12 @@ impl BackgroundConfig {
             .pattern_bytes
             .as_ref()
             .map_or(0u64, pattern_bytes_hash_cached);
+        let pattern_image_ptr = self
+            .pattern_image
+            .as_ref()
+            .map_or(0usize, |img| Arc::as_ptr(img) as usize);
         BackgroundCacheKey {
+            pattern_image_ptr,
             colors: self.wallpaper.background_colors.clone(),
             rotation: self.wallpaper.rotation,
             rotation_add,
@@ -373,6 +513,7 @@ impl BackgroundConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BackgroundCacheKey {
+    pattern_image_ptr: usize,
     colors: Vec<Color>,
     rotation: i32,
     rotation_add: i32,
@@ -402,14 +543,19 @@ impl BackgroundCacheKey {
 /// A cached GPU texture and when it was last drawn.
 struct CachedTexture {
     handle: TextureHandle,
-    /// Rendered at the chat area's size (pattern wallpapers), not the square motion size.
+    /// Large: a photo, or rendered at the chat area's size (pattern wallpapers), not the square
+    /// motion size.
     sized: bool,
     last_used: u64,
+    /// The pictures the key names by their address: while the texture is kept, no other picture
+    /// can get the same address.
+    _pictures: [Option<Arc<RgbaImage>>; 2],
 }
 
 /// A pattern wallpaper being rendered at a new area size on a worker thread.
 struct PendingRender {
     key: BackgroundCacheKey,
+    config: BackgroundConfig,
     result: mpsc::Receiver<ColorImage>,
 }
 
@@ -457,7 +603,19 @@ fn pattern_bytes_hash_cached(bytes: &Arc<Vec<u8>>) -> u64 {
 /// - Adjustable palette color derivation (`msgServiceBg`, `historyScrollBg`, etc.)
 /// - Motion animation phase stepping for 3- and 4-color Telegram freeform gradients
 pub struct ChatBackground {
+    /// The chosen wallpaper; `BackgroundConfig::of_theme` means the theme's own.
     global: BackgroundConfig,
+    /// The background the applied theme brings along. `None` before a window said which theme it
+    /// has: then the plain colour of the Night theme is used in the dark.
+    theme: Option<BackgroundConfig>,
+    classic: BackgroundConfig,
+    night: BackgroundConfig,
+    /// Grows with every change of [`Self::global`].
+    global_changes: u64,
+    /// The wallpaper was chosen by the person and is not saved yet.
+    global_unsaved: bool,
+    /// Last answer of [`Self::service_tone`] with its generation and chat.
+    service_tone: Option<(u64, Option<i64>, Option<Color>)>,
     per_peer: HashMap<i64, BackgroundConfig>,
     pattern_masks: HashMap<PatternKind, Arc<RgbaImage>>,
     svg_pattern_masks: HashMap<(u64, u32), Arc<RgbaImage>>,
@@ -486,7 +644,17 @@ impl ChatBackground {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            global: BackgroundConfig::classic_meadow(),
+            global: BackgroundConfig::of_theme(),
+            theme: None,
+            classic: BackgroundConfig::classic_meadow(),
+            night: BackgroundConfig {
+                wallpaper: WallPaper::theme()
+                    .with_background_colors(vec![NIGHT_DEFAULT_BACKGROUND]),
+                ..BackgroundConfig::solid(NIGHT_DEFAULT_BACKGROUND)
+            },
+            global_changes: 0,
+            global_unsaved: false,
+            service_tone: None,
             per_peer: HashMap::new(),
             pattern_masks: HashMap::new(),
             svg_pattern_masks: HashMap::new(),
@@ -526,13 +694,75 @@ impl ChatBackground {
 
     /// Returns the global default chat background configuration.
     #[must_use]
-    pub const fn global_config(&self) -> &BackgroundConfig {
+    pub fn global_config(&self) -> &BackgroundConfig {
+        if !self.global.wallpaper.is_theme() {
+            return &self.global;
+        }
+        match &self.theme {
+            Some(theme) => theme,
+            None if self.dark_mode => &self.night,
+            None => &self.classic,
+        }
+    }
+
+    /// The chosen wallpaper as it is saved, without looking up the theme's own.
+    #[must_use]
+    pub const fn chosen(&self) -> &BackgroundConfig {
         &self.global
+    }
+
+    /// A number that grows with every change of the wallpaper of all chats.
+    #[must_use]
+    pub const fn global_changes(&self) -> u64 {
+        self.global_changes
+    }
+
+    /// The average color of the wallpaper of the chat when it is not the one its theme was made
+    /// for: the service bubbles take their tone from it (`adjustPaletteRequired`).
+    pub fn service_tone(&mut self, peer_id: Option<i64>) -> Option<Color> {
+        if let Some((generation, peer, tone)) = self.service_tone
+            && generation == self.generation
+            && peer == peer_id
+        {
+            return tone;
+        }
+        let paper = &self.resolve_for_peer(peer_id).wallpaper;
+        let stock = paper.is_theme() || (paper.is_default_wallpaper() && !self.dark_mode);
+        let tone = (!stock).then(|| self.average_color(peer_id));
+        self.service_tone = Some((self.generation, peer_id, tone));
+        tone
+    }
+
+    /// Tells which background the applied theme brings along (`setThemeData`); `None` is the
+    /// Classic theme, whose background is the default wallpaper.
+    pub fn set_theme_background(&mut self, background: Option<BackgroundConfig>) {
+        self.theme = Some(background.unwrap_or_else(BackgroundConfig::classic_meadow));
+        self.global_changes += 1;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// The background of the applied theme, if a window told.
+    #[must_use]
+    pub const fn theme_background(&self) -> Option<&BackgroundConfig> {
+        self.theme.as_ref()
+    }
+
+    /// Shows a wallpaper that is saved already (start, night mode, revert).
+    pub fn restore_global(&mut self, config: BackgroundConfig) {
+        self.set_global(config);
+        self.global_unsaved = false;
+    }
+
+    /// The wallpaper the person chose since the last call, to be saved.
+    pub fn take_unsaved_global(&mut self) -> Option<BackgroundConfig> {
+        std::mem::take(&mut self.global_unsaved).then(|| self.global.clone())
     }
 
     /// Replaces the global background applied to all chats without a per-chat override.
     pub fn set_global(&mut self, config: BackgroundConfig) {
         self.global = config;
+        self.global_changes += 1;
+        self.global_unsaved = true;
         self.generation = self.generation.wrapping_add(1);
         self.trim_cache();
     }
@@ -564,7 +794,7 @@ impl ChatBackground {
     pub fn resolve_for_peer(&self, peer_id: Option<i64>) -> &BackgroundConfig {
         peer_id
             .and_then(|id| self.per_peer.get(&id))
-            .unwrap_or(&self.global)
+            .unwrap_or_else(|| self.global_config())
     }
 
     /// Loads an image file from disk (PNG, JPEG, WebP, GIF) and returns a preprocessed
@@ -576,6 +806,22 @@ impl ChatBackground {
 
     /// Decodes an image from raw bytes with pixel-limit validation matching `tdesktop`.
     pub fn load_config_from_bytes(bytes: &[u8]) -> Result<BackgroundConfig, ThemeError> {
+        let mut rgba = Self::decode_picture(bytes)?;
+        for px in rgba.pixels_mut() {
+            let a = u16::from(px.0[3]);
+            if a < 255 {
+                let inv = 255 - a;
+                px.0[0] = ((u16::from(px.0[0]) * a + 255 * inv + 127) / 255) as u8;
+                px.0[1] = ((u16::from(px.0[1]) * a + 255 * inv + 127) / 255) as u8;
+                px.0[2] = ((u16::from(px.0[2]) * a + 255 * inv + 127) / 255) as u8;
+                px.0[3] = 255;
+            }
+        }
+        Ok(BackgroundConfig::from_image(rgba, false, false))
+    }
+
+    /// The picture as it is in the file: the alpha of a pattern says what is drawn.
+    pub(super) fn decode_picture(bytes: &[u8]) -> Result<RgbaImage, ThemeError> {
         let trimmed = bytes
             .iter()
             .position(|b| !b.is_ascii_whitespace())
@@ -601,18 +847,7 @@ impl ChatBackground {
             .map_err(|e| ThemeError::BackgroundImage(e.to_string()))?
             .decode()
             .map_err(|e| ThemeError::BackgroundImage(e.to_string()))?;
-        let mut rgba = decoded.to_rgba8();
-        for px in rgba.pixels_mut() {
-            let a = u16::from(px.0[3]);
-            if a < 255 {
-                let inv = 255 - a;
-                px.0[0] = ((u16::from(px.0[0]) * a + 255 * inv + 127) / 255) as u8;
-                px.0[1] = ((u16::from(px.0[1]) * a + 255 * inv + 127) / 255) as u8;
-                px.0[2] = ((u16::from(px.0[2]) * a + 255 * inv + 127) / 255) as u8;
-                px.0[3] = 255;
-            }
-        }
-        Ok(BackgroundConfig::from_image(rgba, false, false))
+        Ok(decoded.to_rgba8())
     }
 
     /// Advances the complex freeform gradient animation by one 45-degree motion step
@@ -784,7 +1019,33 @@ impl ChatBackground {
             }
         }
 
-        // 2b. Procedural pattern fallback when no SVG/`.tgv` bytes are supplied
+        // 2b. The drawn pattern from `tdata`, scaled and tiled as the vector one.
+        if config.wallpaper.is_pattern()
+            && let Some(mask) = &config.pattern_image
+        {
+            let aspect = mask.width() as f32 / mask.height().max(1) as f32;
+            let tile_h = h.max(16);
+            let tile_w = ((tile_h as f32 * aspect).round() as u32).max(8);
+            let tile = image::imageops::resize(
+                &**mask,
+                tile_w,
+                tile_h,
+                image::imageops::FilterType::Triangle,
+            );
+            let tiled_mask = tile_pattern_mask(&tile, w, h, PatternTileMode::Centered);
+            let mut grad = generate_gradient(w, h, &colors, eff_rot, eff_progress);
+            if colors.len() > 1 && config.wallpaper.intensity >= 0 {
+                grad = dither_image(&grad);
+            }
+            return composite_pattern_on_gradient_opaque(
+                &grad,
+                &tiled_mask,
+                &colors,
+                config.wallpaper.intensity,
+            );
+        }
+
+        // 2c. Procedural pattern fallback when no SVG/`.tgv` bytes are supplied
         let pattern_mask = if config.wallpaper.is_pattern() && config.pattern != PatternKind::None {
             self.pattern_mask(config.pattern)
         } else {
@@ -856,7 +1117,9 @@ impl ChatBackground {
             self.texture_cache.len()
         );
         let handle = ctx.load_texture(name, color_image, options);
-        self.insert_texture(key, handle.clone(), false);
+        // A photo is as large as a pattern of the whole area.
+        let large = config.custom_image.is_some();
+        self.insert_texture(key, handle.clone(), large, config);
         handle
     }
 
@@ -889,7 +1152,7 @@ impl ChatBackground {
         }
         let rgba = self.render_image(config, width, height, 0);
         let handle = self.upload_sized(ctx, rgba_to_color_image(&rgba));
-        self.insert_texture(key, handle.clone(), true);
+        self.insert_texture(key, handle.clone(), true, config);
         (handle, true)
     }
 
@@ -924,7 +1187,13 @@ impl ChatBackground {
         self.cached_texture(&found)
     }
 
-    fn insert_texture(&mut self, key: BackgroundCacheKey, handle: TextureHandle, sized: bool) {
+    fn insert_texture(
+        &mut self,
+        key: BackgroundCacheKey,
+        handle: TextureHandle,
+        sized: bool,
+        config: &BackgroundConfig,
+    ) {
         self.use_tick += 1;
         self.texture_cache.insert(
             key,
@@ -932,6 +1201,7 @@ impl ChatBackground {
                 handle,
                 sized,
                 last_used: self.use_tick,
+                _pictures: [config.custom_image.clone(), config.pattern_image.clone()],
             },
         );
         self.trim_cache();
@@ -963,6 +1233,7 @@ impl ChatBackground {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let (width, height) = (key.width, key.height);
+        let shown = config.clone();
         let spawned = std::thread::Builder::new()
             .name("tg-chat-bg-render".to_owned())
             .spawn(move || {
@@ -972,7 +1243,11 @@ impl ChatBackground {
                 }
             });
         if spawned.is_ok() {
-            self.pending_render = Some(PendingRender { key, result: rx });
+            self.pending_render = Some(PendingRender {
+                key,
+                config: shown,
+                result: rx,
+            });
         }
     }
 
@@ -983,7 +1258,7 @@ impl ChatBackground {
                 Ok(image) => {
                     let handle = self.upload_sized(ctx, image);
                     if let Some(done) = self.pending_render.take() {
-                        self.insert_texture(done.key, handle, true);
+                        self.insert_texture(done.key, handle, true, &done.config);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -997,24 +1272,11 @@ impl ChatBackground {
         }
     }
 
-    /// Whether `config` is the stock default wallpaper (no user choice was made).
-    fn is_stock_default(config: &BackgroundConfig) -> bool {
-        config.custom_image.is_none()
-            && config.wallpaper.id == tg_theme::DEFAULT_BACKGROUND_ID
-            && config.wallpaper.background_colors
-                == WallPaper::construct_default().background_colors
-    }
-
     /// Paints a scaled-down preview of the global background (as it looks in a chat area of
     /// `area_side` x `area_side` points) into `rect` (`BackgroundRow` thumbnail).
     pub fn paint_thumbnail(&mut self, ui: &mut Ui, rect: Rect, area_side: f32) {
-        let cfg = self.global.clone();
-        if self.dark_mode && Self::is_stock_default(&cfg) {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::ZERO, NIGHT_DEFAULT_BACKGROUND);
-            return;
-        }
-        if cfg.custom_image.is_none() && cfg.wallpaper.is_pattern() && cfg.has_svg_pattern() {
+        let cfg = self.global_config().clone();
+        if cfg.custom_image.is_none() && cfg.wallpaper.is_pattern() && cfg.has_real_pattern() {
             let side = (area_side.clamp(64.0, MAX_PATTERN_RENDER_SIDE) / 16.0).ceil() as u32 * 16;
             let (tex, exact) = self.texture_for_config_sized(ui.ctx(), &cfg, side, side);
             ui.painter()
@@ -1031,13 +1293,6 @@ impl ChatBackground {
     /// and dark-mode dimming automatically.
     pub fn paint(&mut self, ui: &mut Ui, rect: Rect, peer_id: Option<i64>) {
         let cfg = self.resolve_for_peer(peer_id).clone();
-        if self.dark_mode && Self::is_stock_default(&cfg) {
-            // The built-in Night themes replace the default wallpaper with their own solid
-            // `#0e1621` background (`night.tdesktop-theme`).
-            ui.painter()
-                .rect_filled(rect, CornerRadius::ZERO, NIGHT_DEFAULT_BACKGROUND);
-            return;
-        }
         self.paint_config(ui, rect, &cfg, self.dark_mode);
     }
 
@@ -1056,7 +1311,7 @@ impl ChatBackground {
         // Fast path: solid opaque color with no pattern and no custom image.
         if config.custom_image.is_none()
             && !config.wallpaper.is_pattern()
-            && !config.has_svg_pattern()
+            && !config.has_real_pattern()
             && config.wallpaper.background_colors.len() == 1
         {
             let fill = theme_color_to_egui(config.wallpaper.background_colors[0]);
@@ -1068,7 +1323,7 @@ impl ChatBackground {
         // height), like tdesktop's `CacheBackgroundByRequest`.
         if config.custom_image.is_none()
             && config.wallpaper.is_pattern()
-            && config.has_svg_pattern()
+            && config.has_real_pattern()
             && !(config.motion && self.motion_rotation_add != 0)
         {
             let ppp = ui.ctx().pixels_per_point();

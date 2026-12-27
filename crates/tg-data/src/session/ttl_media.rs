@@ -79,7 +79,7 @@ impl Message {
 
     /// Whether the self-destructing attachment lost its file (viewed, or its time ran out).
     fn ttl_media_cleared(&self) -> bool {
-        message_media_key(self) == Some(0)
+        message_media_keys(self) == [0]
     }
 }
 

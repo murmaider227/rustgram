@@ -434,3 +434,23 @@ fn basic_group_admin_count_includes_creator() {
     let profile = peer_to_info_profile(&s, PeerId::from_chat(ChatId(61)), NOW).expect("profile");
     assert_eq!(profile.admins_count, 1);
 }
+
+#[test]
+fn a_message_says_whether_its_caption_is_above() {
+    let peer = tg_data::PeerId::from_user(tg_data::UserId(9_401));
+    let session = tg_data::Session::new(tg_data::UserId(1));
+    let text = tg_data::TextWithEntities::plain("caption");
+    let mut message =
+        tg_data::Message::new_text(peer, tg_data::MsgId(3), Some(peer), 1_760_000_000, text);
+    assert!(
+        !message_to_history_message(&session, &message)
+            .extra
+            .caption_above
+    );
+    message.flags |= tg_data::MessageFlags::INVERT_MEDIA;
+    assert!(
+        message_to_history_message(&session, &message)
+            .extra
+            .caption_above
+    );
+}

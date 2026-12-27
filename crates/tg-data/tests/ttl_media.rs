@@ -139,3 +139,50 @@ fn an_older_copy_of_the_message_does_not_bring_viewed_media_back() {
     assert!(!expired(&s, 7, NOW + 29), "its countdown goes on");
     assert!(expired(&s, 7, NOW + 30));
 }
+
+/// An answer from before the payment does not lock a paid post again: the person would be asked
+/// to pay twice (`UpdateExtendedMedia` leaves what is unlocked).
+#[test]
+fn a_paid_post_stays_open_when_an_old_preview_comes() {
+    let peer = PeerId::from_channel(ChannelId(300));
+    let id = FullMsgId::new(peer, MsgId(44));
+    let locked = || ExtendedMedia::Preview {
+        width: Some(640),
+        height: Some(480),
+        thumb: None,
+        duration: None,
+    };
+    let open = |id| {
+        let photo = PhotoData {
+            id: PhotoId(id),
+            ..PhotoData::default()
+        };
+        ExtendedMedia::Media(Box::new(MessageMedia::Photo(Box::new(photo))))
+    };
+    let mut post = Message::new_text(peer, id.msg, None, 1_800_000_000, Default::default());
+    post.content = MessageContent::Regular {
+        text: TextWithEntities::plain(""),
+        media: MessageMedia::PaidMedia(Box::new(PaidMediaData {
+            stars_amount: 50,
+            extended_media: vec![locked(), locked()],
+        })),
+    };
+    let mut s = Session::new(UserId(1));
+    s.insert_message(post);
+    assert!(s.set_extended_media(id, vec![open(81), open(82)]));
+    let shown = |s: &Session| {
+        s.message(id)
+            .expect("post")
+            .media()
+            .expect("media")
+            .shown()
+            .len()
+    };
+    assert_eq!(shown(&s), 2);
+    assert!(s.set_extended_media(id, vec![locked(), locked()]));
+    assert_eq!(shown(&s), 2, "the paid post is locked again");
+    // What the server changed in it still comes in.
+    assert!(s.set_extended_media(id, vec![open(83), locked()]));
+    assert_eq!(s.messages_with_media(83), [id]);
+    assert_eq!(s.messages_with_media(82), [id]);
+}

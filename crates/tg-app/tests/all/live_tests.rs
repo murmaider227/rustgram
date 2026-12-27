@@ -993,6 +993,68 @@ fn live_session_media_download_and_range_loader() {
     h.shutdown();
 }
 
+/// The album strip of the viewer takes the small picture of a video, not the video.
+#[test]
+fn the_strip_picture_of_a_video_is_its_thumbnail() {
+    let h = LiveTestHarness::start();
+    let data_peer = DataPeerId(h.bob_peer.0);
+    let small = b"small picture".to_vec();
+    let doc = DocumentData {
+        id: DocumentId(888_002),
+        access_hash: 999_003,
+        file_reference: vec![5],
+        dc_id: 2,
+        size: 50_000_000,
+        mime_type: "video/mp4".to_owned(),
+        thumbs: vec![tg_data::PhotoSize {
+            kind: "m".to_owned(),
+            width: 320,
+            height: 180,
+            size: small.len() as i64,
+        }],
+        ..DocumentData::default()
+    };
+    let mut message = Message::new_text(
+        data_peer,
+        DataMsgId(51),
+        Some(data_peer),
+        1_750_000_031,
+        DataText::plain(""),
+    );
+    message.content = MessageContent::Regular {
+        text: DataText::plain(""),
+        media: MessageMedia::Document(Box::new(doc)),
+    };
+    h.runtime.tokio_handle().block_on(async {
+        h.runtime.session().write().await.insert_message(message);
+    });
+    let answer = small.clone();
+    h.fake.set_dynamic_handler(Arc::new(move |ctor, raw| {
+        if ctor != tl_fns::upload::GetFile::CONSTRUCTOR_ID {
+            return None;
+        }
+        let req = tl_fns::upload::GetFile::from_bytes(raw).expect("decode upload.getFile");
+        let tl_enums::InputFileLocation::InputDocumentFileLocation(location) = req.location else {
+            panic!("a document is asked for");
+        };
+        assert_eq!(location.thumb_size, "m", "never the whole video");
+        let start = usize::try_from(req.offset).unwrap_or(0).min(answer.len());
+        let file = tl_enums::upload::File::File(tl_types::upload::File {
+            r#type: tl_enums::storage::FileType::FileJpeg,
+            mtime: 0,
+            bytes: answer[start..].to_vec(),
+        });
+        Some(Ok(file.to_bytes()))
+    }));
+    let shared = h.live.shared().expect("a handle for another thread");
+    let loaded = std::thread::spawn(move || shared.load_thumb(MediaItemId(888_002)))
+        .join()
+        .expect("thread")
+        .expect("thumbnail");
+    assert_eq!(loaded, small);
+    h.shutdown();
+}
+
 // =============================================================================
 // Test 7: LiveSession over real tg_mtproto::Client + FakeTransportFactory
 // =============================================================================
@@ -4669,5 +4731,62 @@ fn live_session_webview_backend_all_rpcs_and_instant_view() {
         );
     }
 
+    h.shutdown();
+}
+
+#[test]
+fn a_photo_to_draw_on_is_the_large_one() {
+    let h = LiveTestHarness::start();
+    let data_peer = DataPeerId(h.bob_peer.0);
+    let size = |kind: &str, width: i32, size: i64| tg_data::PhotoSize {
+        kind: kind.to_owned(),
+        width,
+        height: width / 2,
+        size,
+    };
+    let large = b"large picture".to_vec();
+    let photo = tg_data::PhotoData {
+        id: tg_data::PhotoId(777_004),
+        access_hash: 5,
+        file_reference: vec![6],
+        dc_id: 2,
+        sizes: vec![size("m", 320, 3), size("y", 1280, large.len() as i64)],
+        ..tg_data::PhotoData::default()
+    };
+    let mut message = Message::new_text(
+        data_peer,
+        DataMsgId(52),
+        Some(data_peer),
+        1_750_000_032,
+        DataText::plain(""),
+    );
+    message.content = MessageContent::Regular {
+        text: DataText::plain(""),
+        media: MessageMedia::Photo(Box::new(photo)),
+    };
+    h.runtime.tokio_handle().block_on(async {
+        h.runtime.session().write().await.insert_message(message);
+    });
+    let answer = large.clone();
+    h.fake.set_dynamic_handler(Arc::new(move |ctor, raw| {
+        if ctor != tl_fns::upload::GetFile::CONSTRUCTOR_ID {
+            return None;
+        }
+        let req = tl_fns::upload::GetFile::from_bytes(raw).expect("decode upload.getFile");
+        let tl_enums::InputFileLocation::InputPhotoFileLocation(location) = req.location else {
+            panic!("a photo is asked for");
+        };
+        assert_eq!(location.thumb_size, "y");
+        let start = usize::try_from(req.offset).unwrap_or(0).min(answer.len());
+        let file = tl_enums::upload::File::File(tl_types::upload::File {
+            r#type: tl_enums::storage::FileType::FileJpeg,
+            mtime: 0,
+            bytes: answer[start..].to_vec(),
+        });
+        Some(Ok(file.to_bytes()))
+    }));
+    assert!(h.live.photo_reader(h.bob_peer, MsgId(51)).is_none());
+    let read = h.live.photo_reader(h.bob_peer, MsgId(52)).expect("a photo");
+    assert_eq!(read(), Ok(large));
     h.shutdown();
 }

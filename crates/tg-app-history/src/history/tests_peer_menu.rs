@@ -256,10 +256,9 @@ fn user_bot_and_saved_messages() {
             tr::lng_profile_delete_conversation(),
         ]
     );
-    // Rustgram has no chat theme box yet: the row is left out, not shown dead.
     assert_eq!(
         labels(&available_peer_menu_rows(&user, ctx()))[2],
-        tr::lng_disable_sharing()
+        tr::lng_chat_theme_wallpaper()
     );
 
     let bot = PeerMenuCaps {
@@ -285,6 +284,7 @@ fn user_bot_and_saved_messages() {
         labels(&available_peer_menu_rows(&saved, ctx())),
         [
             tr::lng_polls_create(),
+            tr::lng_chat_theme_wallpaper(),
             tr::lng_profile_clear_history(),
             tr::lng_profile_delete_conversation(),
         ]

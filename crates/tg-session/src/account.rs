@@ -1714,6 +1714,24 @@ impl AccountManager {
         Ok(auth)
     }
 
+    /// The finished downloads of account slot `index` as `Data::DownloadManager` saved them
+    /// (`Account::downloadsSerialized`).
+    pub fn load_downloads(&self, index: i32) -> Result<Vec<u8>> {
+        let storage = self.domain.storage().account_storage(index);
+        let storage = storage.ok_or(SessionError::AccountNotFound(index))?;
+        Ok(storage.read_locations()?.downloads_serialized)
+    }
+
+    /// Saves them (`Account::updateDownloads`); the file locations next to them stay.
+    pub fn save_downloads(&mut self, index: i32, serialized: Vec<u8>) -> Result<()> {
+        let storage = self.domain.storage_mut().account_storage_mut(index);
+        let storage = storage.ok_or(SessionError::AccountNotFound(index))?;
+        let mut locations = storage.read_locations()?;
+        locations.downloads_serialized = serialized;
+        storage.write_locations(&locations)?;
+        Ok(())
+    }
+
     /// The drafts file of account slot `index`, for the live session to write to.
     #[must_use]
     pub fn drafts_store(&self, index: i32) -> Option<tg_storage::DraftsStore> {

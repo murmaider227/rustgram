@@ -50,10 +50,16 @@ const ADMIN_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Per-session state tracking active data export handles and live Downloads Manager entries.
 #[derive(Default)]
-struct AdminLiveState {
+pub(crate) struct AdminLiveState {
     export_handle: Option<ExportControlHandle>,
-    downloads: Vec<DownloadEntry>,
-    next_download_id: u64,
+    pub(crate) downloads: Vec<DownloadEntry>,
+    pub(crate) next_download_id: u64,
+    /// What the rows of `downloads` load, to save them.
+    pub(crate) download_sources: HashMap<u64, crate::saved_downloads::DownloadSource>,
+    /// The finished downloads changed and are not saved yet.
+    pub(crate) downloads_changed: bool,
+    /// The saved ones are still looked at: nothing may be written over them.
+    pub(crate) downloads_loading: bool,
 }
 
 struct AdminStateEntry {
@@ -66,7 +72,10 @@ fn admin_state_registry() -> &'static Mutex<HashMap<usize, AdminStateEntry>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn with_admin_state<R>(live: &LiveSession, f: impl FnOnce(&mut AdminLiveState) -> R) -> R
+pub(crate) fn with_admin_state<R>(
+    live: &LiveSession,
+    f: impl FnOnce(&mut AdminLiveState) -> R,
+) -> R
 where
 {
     let key = Arc::as_ptr(live.bridge_state()) as usize;
@@ -2114,13 +2123,17 @@ pub(crate) fn get_channel_recommendations(
 /// Lists tracked downloads in `LiveSession`'s Downloads Manager filtered by `query`.
 pub(crate) fn downloads_list(live: &LiveSession, query: &str) -> Vec<DownloadEntry> {
     let q = query.trim().to_lowercase();
-    let mut downloads: Vec<DownloadEntry> = with_admin_state(live, |st| {
-        st.downloads
-            .iter()
-            .filter(|d| d.matches_query(&q))
-            .cloned()
-            .collect()
-    });
+    let mut downloads = with_admin_state(live, |st| st.downloads.clone());
+    for entry in &mut downloads {
+        // Of the saved ones the chat may not be there yet.
+        if entry.peer_title.is_empty()
+            && let Some(peer) =
+                tg_app_core::info::backend::InfoBackend::peer_profile(live, entry.peer_id)
+        {
+            entry.peer_title = peer.title;
+        }
+    }
+    downloads.retain(|d| d.matches_query(&q));
     for entry in &mut downloads {
         if let Some((received_bytes, total_bytes)) = live.transfers.download_progress(entry.id) {
             entry.status = DownloadStatus::Downloading {
@@ -2198,6 +2211,7 @@ pub(crate) fn cancel_or_delete_download(
             .position(|d| d.id == download_id)
             .ok_or_else(|| "Download not found.".to_owned())?;
         let removed = st.downloads.remove(idx);
+        st.downloads_changed = true;
         Ok::<Option<String>, String>(removed.local_path)
     })?;
     if delete_file && let Some(path) = removed_path {
@@ -2213,6 +2227,7 @@ pub(crate) fn clear_completed_downloads(live: &mut LiveSession) -> Result<usize,
         let before = st.downloads.len();
         st.downloads
             .retain(|d| !matches!(d.status, DownloadStatus::Completed));
+        st.downloads_changed = true;
         before - st.downloads.len()
     });
     live.bridge_state().notify_ui();
@@ -2221,7 +2236,10 @@ pub(crate) fn clear_completed_downloads(live: &mut LiveSession) -> Result<usize,
 
 /// Deletes all download entries from `LiveSession`'s Downloads Manager.
 pub(crate) fn delete_all_downloads(live: &mut LiveSession) -> Result<usize, String> {
-    let removed = with_admin_state(live, |st| std::mem::take(&mut st.downloads));
+    let removed = with_admin_state(live, |st| {
+        st.downloads_changed = true;
+        std::mem::take(&mut st.downloads)
+    });
     for entry in &removed {
         live.transfers.forget_download(entry.id);
     }
@@ -2259,6 +2277,7 @@ impl LiveSession {
     ) {
         with_admin_state(self, |st| {
             if let Some(entry) = st.downloads.iter_mut().find(|d| d.id == download_id) {
+                st.downloads_changed |= matches!(status, DownloadStatus::Completed);
                 entry.status = status;
                 if let Some(p) = local_path {
                     entry.local_path = Some(p);

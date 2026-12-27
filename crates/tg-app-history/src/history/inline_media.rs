@@ -829,6 +829,17 @@ impl HistoryMediaRuntime {
         }
     }
 
+    /// Gives the player and what it plays to the list that comes on screen: the sound goes on when
+    /// the person looks at another place.
+    pub(crate) fn hand_audio_to(&mut self, next: &mut Self) {
+        std::mem::swap(&mut self.audio_backend, &mut next.audio_backend);
+        std::mem::swap(&mut self.audio_player_bar, &mut next.audio_player_bar);
+        std::mem::swap(
+            &mut self.hardware_audio_enabled,
+            &mut next.hardware_audio_enabled,
+        );
+    }
+
     /// Returns `true` if the shared [`AudioPlayerBar`] is configured for real `cpal` output.
     #[must_use]
     pub const fn hardware_audio_enabled(&self) -> bool {

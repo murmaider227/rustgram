@@ -222,8 +222,11 @@ pub fn send_rich_message_live(
         text: summary,
         ..chunk.clone()
     };
+    // Who the messages of this chat are sent as; the editor has no choice of its own.
+    let send_as = live.default_send_as_peer_live(peer_id);
     let options = SendOptions {
         silent,
+        send_as: send_as.and_then(|peer| live.input_peer(peer)),
         // The Article was written in its own window: text in the field stays a draft. Only the
         // draft of the Article itself goes.
         clear_draft: is_draft && live.has_article_draft(ThreadKey::Main(peer_id)),
@@ -234,6 +237,7 @@ pub fn send_rich_message_live(
     };
     let extras = QueuedSendExtras {
         reply_to_msg_id: reply_to.map(to_data_msg),
+        send_as: send_as.map(to_data_peer),
         article: true,
         ..QueuedSendExtras::default()
     };

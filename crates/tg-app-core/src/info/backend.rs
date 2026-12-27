@@ -323,6 +323,8 @@ impl SharedMediaTab {
 pub struct SharedMediaCounts {
     /// Photos & videos count.
     pub photos_videos: u32,
+    /// How many of them are videos.
+    pub videos: u32,
     /// Shared files count.
     pub files: u32,
     /// Shared links count.
@@ -1451,6 +1453,15 @@ pub trait InfoBackend: Send {
     fn similar_channels(&self, _peer_id: PeerId) -> Result<SimilarChannelsResult, String> {
         Ok(SimilarChannelsResult::default())
     }
+
+    /// The saved music of a profile as far as it is loaded; asked for in every frame it is shown.
+    fn saved_music_tracks(&self, peer_id: PeerId) -> Vec<SavedMusicTrack> {
+        self.peer_saved_music(peer_id, 0, 50).unwrap_or_default()
+    }
+
+    /// The profile of `peer_id` is shown: the numbers of its shared media are asked from the
+    /// server, and [`Self::peer_profile`] has them once they are there.
+    fn want_media_counts(&self, _peer_id: PeerId) {}
 
     /// Lists entries in the Downloads Manager filtered by `query`.
     fn downloads_list(&self, _query: &str) -> Vec<DownloadEntry> {

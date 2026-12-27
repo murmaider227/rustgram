@@ -376,6 +376,7 @@ impl LiveActiveWorkspace {
             &mut self.webview_host,
             &mut self.controller,
         );
+        self.stories_host.keep_drafts_in(working_dir);
     }
 
     /// Returns a shared reference to the underlying [`LiveSession`].
@@ -1241,6 +1242,7 @@ fn configure_account_workspace_from_tdata(
         ws.live_session().attach_webview_tdata_dir(tdata_dir, None);
         ws.apply_profile_data_paths(&global_config.working_dir);
     }
+    ws.live_session().load_emoji_memory(core_settings);
     ws.live_session()
         .set_platform_translation_live(core_settings.use_platform_translation);
     apply_call_devices(ws, core_settings);
@@ -1310,6 +1312,7 @@ impl LiveActivePhase {
             && let Some(ws) = host.active_workspace_mut()
         {
             ws.controller_mut().install_restore_windows(&dir);
+            crate::live::themes::ensure_theme_store(ws.controller_mut(), &manager);
         }
         let slots = host.slot_indices();
         let (core, global, stored_sessions) = with_manager(&manager, |mgr| {
@@ -1364,6 +1367,9 @@ impl LiveActivePhase {
     fn show_frame(&mut self, ctx: &egui::Context, ui: &mut Ui) -> MultiAccountFrameAction {
         let was_locked = self.app_locked;
         let slot_before = self.host.active_slot();
+        if let Some(ws) = self.host.active_workspace_mut() {
+            crate::live::themes::ensure_theme_store(ws.controller_mut(), &self.manager);
+        }
         let action = self.host.show(ctx, ui);
         let action =
             refuse_account_switch_while_locked(&mut self.host, was_locked, slot_before, action);
@@ -1402,6 +1408,15 @@ impl LiveActivePhase {
         }
 
         save_tray_toggle(&mut self.host);
+        with_manager(&self.manager, |mgr| self.host.save_downloads(mgr));
+
+        // Recent emoji and skin tones belong to the program (`Core::Settings`).
+        if let Some(ws) = self.host.active_workspace_mut() {
+            let live = ws.live_session().clone();
+            if let Some(settings) = ws.controller_mut().main_widget_mut().settings_mut() {
+                live.store_emoji_memory(&mut settings.core_settings);
+            }
+        }
 
         // 3. Persist modified CoreSettings, GlobalConfig, and per-account StoredSessionSettings.
         let active_slot = self.host.active_slot();
@@ -1478,6 +1493,7 @@ impl LiveActivePhase {
                         continue;
                     }
                     if let Some(entry) = self.host.account_mut(slot) {
+                        entry.workspace.live_session().load_emoji_memory(&core);
                         let main = entry.workspace.controller_mut().main_widget_mut();
                         if let Some(settings_ctrl) = main.settings_mut() {
                             settings_ctrl.core_settings = core.clone();
@@ -2692,6 +2708,7 @@ impl LiveAppHost {
         );
         with_manager(&intro_phase.manager, |mgr| {
             host.attach_drafts(intro_phase.active_index, mgr);
+            host.load_downloads(intro_phase.active_index, mgr);
         });
         if let Some(ctx) = self.egui_ctx.as_ref() {
             with_manager(&intro_phase.manager, |mgr| {
@@ -3153,6 +3170,7 @@ fn build_phase_after_unlock_with(
                 true,
             );
             host.attach_drafts(slot, &manager);
+            host.load_downloads(slot, &manager);
             if let Some(ctx) = egui_ctx.as_ref() {
                 crate::live::wallet::install_live_wallet_for_account(ctx, slot, &host, &manager);
             }
@@ -3345,3 +3363,7 @@ fn render_passcode_unlock_screen(
             });
         });
 }
+
+#[cfg(test)]
+#[path = "tests_restart.rs"]
+mod tests_restart;

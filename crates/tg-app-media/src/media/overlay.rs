@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
@@ -18,13 +19,10 @@ use tg_app_core::media::transfers::{FileTarget, FinishedTransfer, TransferError,
 use tg_text::{EntityType, TextWithEntities, utf16_range_to_utf8};
 use tg_ui::fonts::{ensure_tdesktop_fonts, font_id_from_style};
 use tg_ui::tg_style::st;
-use tg_video::{
-    FfmpegStreamDecoder, FramePopOutcome, OutputPixelFormat, PlaybackMode, PlaybackOptions,
-    PlayerStage, SliceConfig, StreamingPlayer,
-};
+use tg_video::{FramePopOutcome, PlayerStage};
 
 use crate::media::video_playback::{
-    ViewerPlayer, drop_unplayed_audio, frame_color_image, next_step_delay, viewer_decoder,
+    ViewerPlayer, drop_unplayed_audio, frame_color_image, next_step_delay,
 };
 use crate::media::video_sound::VideoSoundOutput;
 
@@ -49,7 +47,10 @@ use crate::media::style::{
 };
 use crate::media::video_stream::{
     PlaybackSponsoredEvent, PlaybackSponsoredOverlay, SponsoredForVideo, ThemeFilePreview,
-    ThemePreviewAction, VideoStreamAction, VideoStreamDescriptor, VideoStreamViewer, is_theme_file,
+    ThemePreviewAction, VideoStreamAction, VideoStreamDescriptor, VideoStreamViewer,
+};
+use crate::media::viewer_loading::{
+    LoadedContent, ThumbLoader, VideoStart, read_content, start_reading, transformed,
 };
 use crate::media::zoom::ZoomState;
 use tg_platform::ocr::{OcrResult, recognize_rgba8};
@@ -247,6 +248,9 @@ pub fn filter_gallery_siblings(items: Vec<MediaItem>, target_id: MediaItemId) ->
         .collect()
 }
 
+/// How often a frame looks for what another thread has read.
+const LOADING_REPAINT: std::time::Duration = std::time::Duration::from_millis(16);
+
 /// Opacity of the viewer's over-controls (header, arrows, caption, thumbnails, bottom bar):
 /// tdesktop's `_controlsOpacity`, shown on activity and hidden `mediaviewWaitHide` ms later over
 /// `mediaviewHideDuration` (`OverlayWidget::activateControls` / `hideControls`).
@@ -346,6 +350,13 @@ pub enum OverlayEvent {
     },
     /// User switched the active video into Picture-in-Picture mode.
     EnterPip(Box<PipWindow>),
+    /// A link in the caption was clicked.
+    OpenLink {
+        /// The address, or a `tg_ui::entity_link` target (hashtag, command, name).
+        target: String,
+        /// The text does not show the address: ask before opening it.
+        hidden: bool,
+    },
     /// Event emitted by the live RTMP/HLS video stream viewer (`media_view_video_stream`).
     VideoStream(VideoStreamAction),
     /// Event emitted by the video-viewer sponsored message overlay (`media_view_playback_sponsored`).
@@ -372,6 +383,8 @@ pub enum OverlayEvent {
 /// Active decoded content state held by [`MediaOverlayWidget`].
 enum ActiveContent {
     None,
+    /// The file is read and decoded on another thread.
+    Loading(mpsc::Receiver<LoadedContent>),
     Photo {
         base_image: DynamicImage,
         texture: Option<TextureHandle>,
@@ -417,6 +430,14 @@ pub struct MediaOverlayWidget {
     speed: f64,
     ocr: OcrOverlayState,
     group_thumbs: GroupThumbsStrip,
+    /// Where the caption was drawn last.
+    #[cfg(test)]
+    caption_drawn: Option<(Rect, Arc<egui::Galley>)>,
+    thumb_loader: ThumbLoader,
+    /// The message on show was found in its chat when it was opened.
+    message_known: bool,
+    /// A picture is on its way to the clipboard.
+    copying: Option<mpsc::Receiver<Result<MediaItemId, String>>>,
     screenshot_protection: ScreenshotProtectionManager,
     protection_reason: Option<ReasonId>,
     playback_sponsored: PlaybackSponsoredOverlay,
@@ -491,6 +512,11 @@ impl MediaOverlayWidget {
             speed: 1.0,
             ocr: OcrOverlayState::default(),
             group_thumbs: GroupThumbsStrip::new(),
+            #[cfg(test)]
+            caption_drawn: None,
+            thumb_loader: ThumbLoader::default(),
+            message_known: false,
+            copying: None,
             screenshot_protection: ScreenshotProtectionManager::new(),
             protection_reason: None,
             playback_sponsored: PlaybackSponsoredOverlay::new(),
@@ -771,11 +797,18 @@ impl MediaOverlayWidget {
         }
     }
 
+    /// The small pictures go with the viewer; those that did not come are asked for again.
+    fn forget_album_pictures(&mut self) {
+        self.group_thumbs = GroupThumbsStrip::new();
+        self.thumb_loader = ThumbLoader::default();
+    }
+
     /// Closes the overlay and releases active streaming/photo buffers.
     pub fn close(&mut self) {
         self.finish_disappearing();
         self.open = false;
         self.content = ActiveContent::None;
+        self.forget_album_pictures();
         self.more_menu_open = false;
         self.controls.speed_menu_open = false;
         self.ocr.reset();
@@ -817,6 +850,7 @@ impl MediaOverlayWidget {
             attached_stickers_media: None,
         };
         self.gallery = GalleryNavigator::new(vec![item], MediaItemId(descriptor.call_id as u64));
+        self.message_known = false;
         self.open = true;
         self.more_menu_open = false;
         self.ocr.reset();
@@ -863,6 +897,7 @@ impl MediaOverlayWidget {
         };
         self.finish_disappearing();
         self.gallery = GalleryNavigator::new(vec![item], item_id);
+        self.message_known = false;
         self.open = true;
         self.more_menu_open = false;
         self.ocr.reset();
@@ -1026,9 +1061,45 @@ impl MediaOverlayWidget {
         }
     }
 
+    /// Takes over what came to the chat and what was deleted since (`refreshMediaViewer`).
+    fn follow_chat(&mut self, backend: &dyn MediaBackend) {
+        let Some(shown) = self
+            .gallery
+            .current()
+            .filter(|item| item.msg_id != 0 && self.disappearing.is_none())
+            .map(MediaItem::media_ref)
+        else {
+            return;
+        };
+        let items = backend.siblings_in_chat(shown.peer_id, shown.id);
+        let items = filter_gallery_siblings(items, shown.id);
+        if items.iter().any(|item| item.media_ref() == shown) {
+            self.gallery = GalleryNavigator::new(items, shown.id);
+            self.gallery.focus_message(shown.msg_id);
+        }
+    }
+
+    /// Whether the message on show was there when it was opened and is not any more.
+    fn is_message_deleted(&self, backend: &dyn MediaBackend) -> bool {
+        let shown = self.gallery.current().map(MediaItem::media_ref);
+        self.message_known && shown.is_some_and(|item| backend.get_item(item).is_none())
+    }
+
     /// Navigates gallery by `delta` (`-1` previous, `+1` next) and reloads the active media.
     pub fn navigate(&mut self, backend: &dyn MediaBackend, delta: i32, world_now_ms: i64) -> bool {
-        if !self.gallery.move_by(delta) {
+        let target = usize::try_from(self.gallery.current_index() as i64 + i64::from(delta))
+            .ok()
+            .and_then(|index| self.gallery.items().get(index))
+            .map(MediaItem::media_ref);
+        self.follow_chat(backend);
+        // A click in the album strip means this picture, wherever it is now.
+        let items = self.gallery.items();
+        let far = target.filter(|_| delta.abs() > 1);
+        let moved = match items.iter().position(|item| Some(item.media_ref()) == far) {
+            Some(index) => self.gallery.jump_to(index),
+            None => self.gallery.move_by(delta.signum()),
+        };
+        if !moved {
             return false;
         }
         let _ = self.load_current_item(backend, world_now_ms, 0, false);
@@ -1091,6 +1162,11 @@ impl MediaOverlayWidget {
             return Ok(());
         };
 
+        // Self-destructing media ends in its own way, and a message that is being sent gets
+        // another id.
+        self.message_known = item.msg_id > 0
+            && self.disappearing.is_none()
+            && backend.get_item(item.media_ref()).is_some();
         let bottom_skip = self.bottom_controls_skip(&item);
         self.zoom.set_content(
             f64::from(item.width.max(1)),
@@ -1105,124 +1181,6 @@ impl MediaOverlayWidget {
         );
 
         match item.kind {
-            MediaItemKind::Photo => match backend.load_bytes(item.id) {
-                Ok(bytes) => match tg_media::image::read_image(tg_media::image::ReadArgs {
-                    content: bytes,
-                    ..tg_media::image::ReadArgs::default()
-                }) {
-                    Ok(read) => {
-                        let img = DynamicImage::ImageRgba8(read.image);
-                        let w = f64::from(img.width().max(1));
-                        let h = f64::from(img.height().max(1));
-                        self.zoom.set_content(w, h, item.rotation_degrees);
-                        self.zoom.resize_viewport(
-                            f64::from(self.last_viewport_size.x),
-                            f64::from(self.last_viewport_size.y),
-                            MIN_USED_TOP,
-                            bottom_skip,
-                        );
-                        self.content = ActiveContent::Photo {
-                            base_image: img,
-                            texture: None,
-                            rendered_rotation: -1,
-                            rendered_flip_h: false,
-                            rendered_flip_v: false,
-                            has_alpha: item.has_alpha,
-                        };
-                    }
-                    Err(err) => {
-                        self.content =
-                            ActiveContent::Error(format!("Failed to decode photo: {err}"));
-                    }
-                },
-                Err(err) => {
-                    self.content = ActiveContent::Error(format!("Failed to load photo: {err}"));
-                }
-            },
-            MediaItemKind::Video | MediaItemKind::Gif | MediaItemKind::RoundVideo => {
-                match backend.open_range_loader(item.id) {
-                    Ok(loader) => {
-                        let opts = PlaybackOptions {
-                            mode: if item.kind == MediaItemKind::Gif {
-                                PlaybackMode::Video
-                            } else {
-                                PlaybackMode::Both
-                            },
-                            position_ms: start_pos_ms.max(0),
-                            speed: self.speed,
-                            volume: self.volume,
-                            loop_playback: item.kind.loops_by_default(),
-                            output_format: OutputPixelFormat::Rgba,
-                            apply_rotation: true,
-                            ..PlaybackOptions::default()
-                        };
-                        match FfmpegStreamDecoder::from_range_loader(
-                            loader,
-                            None,
-                            SliceConfig::default(),
-                            opts.clone(),
-                        )
-                        .and_then(viewer_decoder)
-                        .and_then(|dec| StreamingPlayer::new(dec, opts))
-                        {
-                            Ok(mut player) => {
-                                if let Some(output) = &self.video_sound
-                                    && player.wants_audio_output()
-                                {
-                                    player.attach_audio(output.player_audio());
-                                }
-                                if let Some(vinfo) = &player.info().video {
-                                    self.zoom.set_content(
-                                        f64::from(vinfo.size.width.max(1)),
-                                        f64::from(vinfo.size.height.max(1)),
-                                        item.rotation_degrees,
-                                    );
-                                    self.zoom.resize_viewport(
-                                        f64::from(self.last_viewport_size.x),
-                                        f64::from(self.last_viewport_size.y),
-                                        MIN_USED_TOP,
-                                        bottom_skip,
-                                    );
-                                }
-                                if start_paused {
-                                    player.pause(world_now_ms);
-                                } else {
-                                    player.start(world_now_ms);
-                                }
-                                let _ = player.step_video(world_now_ms);
-
-                                let dur = player.total_duration_ms().max(item.duration_ms);
-                                self.controls.set_volume(self.volume);
-                                self.controls.set_speed(self.speed);
-                                self.controls.in_fullscreen = false;
-                                self.controls.opacity = 1.0;
-                                self.controls.note_activity(world_now_ms);
-                                self.controls.update_playback(
-                                    !start_paused,
-                                    start_pos_ms.max(0),
-                                    dur,
-                                    1.0,
-                                );
-                                self.content = ActiveContent::Video {
-                                    player: Box::new(player),
-                                    texture: None,
-                                    rendered_rotation: self.zoom.rotation,
-                                    rendered_flip_h: self.zoom.flip_h,
-                                    rendered_flip_v: self.zoom.flip_v,
-                                };
-                            }
-                            Err(err) => {
-                                self.content = ActiveContent::Error(format!(
-                                    "Video playback unavailable: {err}"
-                                ));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        self.content = ActiveContent::Error(format!("Failed to open video: {err}"));
-                    }
-                }
-            }
             MediaItemKind::VideoStream => {
                 let descriptor = VideoStreamDescriptor {
                     call_id: item.id.0 as i64,
@@ -1245,47 +1203,143 @@ impl MediaOverlayWidget {
                     self.volume,
                 )));
             }
-            MediaItemKind::Theme => match backend.load_bytes(item.id) {
-                Ok(bytes) => match ThemeFilePreview::from_bytes(item.id, &item.file_name, bytes) {
-                    Ok(preview) => {
-                        self.content = ActiveContent::ThemePreview(Box::new(preview));
+            _ => {
+                let start = VideoStart {
+                    position_ms: start_pos_ms,
+                    paused: start_paused,
+                    volume: self.volume,
+                    speed: self.speed,
+                };
+                let reading = backend
+                    .shared()
+                    .and_then(|shared| start_reading(shared, item.clone(), start));
+                match reading {
+                    Some(reading) => self.content = ActiveContent::Loading(reading),
+                    None => {
+                        let loaded = read_content(backend, &item, start);
+                        self.show_loaded(&item, loaded, world_now_ms);
                     }
-                    Err(err) => {
-                        self.content = ActiveContent::Error(err);
-                    }
-                },
-                Err(err) => {
-                    self.content =
-                        ActiveContent::Error(format!("Failed to load theme file: {err}"));
-                }
-            },
-            MediaItemKind::Document => {
-                if is_theme_file(&item.file_name, &item.mime_type) {
-                    match backend.load_bytes(item.id) {
-                        Ok(bytes) => {
-                            match ThemeFilePreview::from_bytes(item.id, &item.file_name, bytes) {
-                                Ok(preview) => {
-                                    self.content = ActiveContent::ThemePreview(Box::new(preview));
-                                }
-                                Err(err) => {
-                                    self.content = ActiveContent::Error(err);
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            self.content =
-                                ActiveContent::Error(format!("Failed to load theme file: {err}"));
-                        }
-                    }
-                } else {
-                    self.content = ActiveContent::Error(format!(
-                        "Document preview: {} ({} bytes)",
-                        item.file_name, item.file_size
-                    ));
                 }
             }
         }
         Ok(())
+    }
+
+    /// Fits the content of `item` with this size into the window.
+    fn fit_content(&mut self, item: &MediaItem, width: u32, height: u32) {
+        let bottom_skip = self.bottom_controls_skip(item);
+        self.zoom.set_content(
+            f64::from(width.max(1)),
+            f64::from(height.max(1)),
+            item.rotation_degrees,
+        );
+        self.zoom.resize_viewport(
+            f64::from(self.last_viewport_size.x),
+            f64::from(self.last_viewport_size.y),
+            MIN_USED_TOP,
+            bottom_skip,
+        );
+    }
+
+    /// Shows content that was read.
+    fn show_loaded(&mut self, item: &MediaItem, loaded: LoadedContent, world_now_ms: i64) {
+        self.content = match loaded {
+            LoadedContent::Photo(img) => {
+                self.fit_content(item, img.width(), img.height());
+                ActiveContent::Photo {
+                    base_image: img,
+                    texture: None,
+                    rendered_rotation: -1,
+                    rendered_flip_h: false,
+                    rendered_flip_v: false,
+                    has_alpha: item.has_alpha,
+                }
+            }
+            LoadedContent::Video(mut player, start) => {
+                if let Some(output) = &self.video_sound
+                    && player.wants_audio_output()
+                {
+                    player.attach_audio(output.player_audio());
+                }
+                if let Some(size) = player.info().video.as_ref().map(|video| video.size) {
+                    self.fit_content(item, size.width, size.height);
+                }
+                // They may have been changed while the video was read.
+                let _ = player.set_volume(self.volume);
+                let _ = player.set_speed(self.speed, world_now_ms);
+                if start.paused {
+                    player.pause(world_now_ms);
+                } else {
+                    player.start(world_now_ms);
+                }
+                let _ = player.step_video(world_now_ms);
+                let dur = player.total_duration_ms().max(item.duration_ms);
+                self.controls.set_volume(self.volume);
+                self.controls.set_speed(self.speed);
+                self.controls.in_fullscreen = false;
+                self.controls.opacity = 1.0;
+                self.controls.note_activity(world_now_ms);
+                self.controls
+                    .update_playback(!start.paused, start.position_ms.max(0), dur, 1.0);
+                ActiveContent::Video {
+                    player,
+                    texture: None,
+                    rendered_rotation: self.zoom.rotation,
+                    rendered_flip_h: self.zoom.flip_h,
+                    rendered_flip_v: self.zoom.flip_v,
+                }
+            }
+            LoadedContent::Theme(preview) => ActiveContent::ThemePreview(preview),
+            LoadedContent::Failed(text) => ActiveContent::Error(text),
+        };
+    }
+
+    /// Takes what other threads finished: the content, album pictures and a copy.
+    fn take_loaded(&mut self, ctx: &egui::Context, world_now_ms: i64) {
+        let read = match &self.content {
+            ActiveContent::Loading(reading) => match reading.try_recv() {
+                Ok(loaded) => Some(loaded),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(LoadedContent::Failed("Failed to load the file".to_owned()))
+                }
+            },
+            _ => None,
+        };
+        if let Some(loaded) = read
+            && let Some(item) = self.gallery.current().cloned()
+        {
+            self.show_loaded(&item, loaded, world_now_ms);
+        }
+        for (id, picture) in self.thumb_loader.take_ready() {
+            self.group_thumbs.remember(ctx, id, &picture);
+        }
+        if let Some(copying) = &self.copying
+            && let Ok(copied) = copying.try_recv()
+        {
+            self.copying = None;
+            self.copied(copied, world_now_ms);
+        }
+        if matches!(self.content, ActiveContent::Loading(_))
+            || self.thumb_loader.is_loading()
+            || self.copying.is_some()
+        {
+            ctx.request_repaint_after(LOADING_REPAINT);
+        }
+    }
+
+    /// The middle of a character of the caption on the screen.
+    #[cfg(test)]
+    fn caption_position(&self, character: usize) -> Option<Pos2> {
+        let (rect, galley) = self.caption_drawn.as_ref()?;
+        let at = galley.pos_from_cursor(egui::text::CCursor::new(character));
+        Some(rect.min + at.center().to_vec2() + Vec2::new(2.0, 0.0))
+    }
+
+    /// Whether the file is still being read.
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        matches!(self.content, ActiveContent::Loading(_))
     }
 
     fn show_toast(&mut self, text: impl Into<String>, now_ms: i64) {
@@ -1328,6 +1382,14 @@ impl MediaOverlayWidget {
             );
         }
 
+        // `OverlayWidget::setSession`: `itemRemoved` of the shown message closes the viewer.
+        if self.is_message_deleted(backend) {
+            self.close();
+            events.push(OverlayEvent::Closed);
+            return events;
+        }
+
+        self.take_loaded(ctx, world_now_ms);
         // Advance video streaming & upload frame texture.
         self.update_active_texture(ctx, world_now_ms);
         self.step_disappearing(ctx, world_now_ms);
@@ -1725,6 +1787,12 @@ impl MediaOverlayWidget {
                 // ── Album thumbnails (`media_view_group_thumbs`) at the very bottom, between the
                 // footer texts and the buttons: only the current message's album. ──
                 if let (Some(album), Some(top)) = (album, thumbs_top) {
+                    let missing = self.gallery.items()[album.clone()]
+                        .iter()
+                        .map(|item| item.id)
+                        .filter(|id| !self.group_thumbs.has_thumb(*id))
+                        .collect();
+                    self.thumb_loader.request(backend, missing);
                     let strip_rect = Rect::from_min_size(
                         Pos2::new(viewport_rect.center().x - centered_w * 0.5, top),
                         Vec2::new(centered_w, GroupThumbsStrip::height()),
@@ -1758,6 +1826,8 @@ impl MediaOverlayWidget {
                         ui.multiply_opacity(chrome_opacity);
                         self.paint_caption(
                             ui,
+                            &mut events,
+                            world_now_ms,
                             viewport_rect,
                             &item.caption,
                             caption_bottom,
@@ -1935,6 +2005,7 @@ impl MediaOverlayWidget {
                 }
             }
             ActiveContent::None
+            | ActiveContent::Loading(_)
             | ActiveContent::VideoStream(_)
             | ActiveContent::ThemePreview(_)
             | ActiveContent::Error(_) => {}
@@ -2205,6 +2276,7 @@ impl MediaOverlayWidget {
                     );
                     let pip = PipWindow::new(item.clone(), *player, screen, self.volume);
                     self.open = false;
+                    self.forget_album_pictures();
                     events.push(OverlayEvent::EnterPip(Box::new(pip)));
                 } else {
                     self.content = prev;
@@ -2371,9 +2443,12 @@ impl MediaOverlayWidget {
 
     /// Caption pill above the album strip / video controller / screen bottom
     /// (`OverlayWidget::refreshCaptionGeometry`, `paintCaptionContent`).
+    #[allow(clippy::too_many_arguments)]
     fn paint_caption(
         &mut self,
         ui: &mut Ui,
+        events: &mut Vec<OverlayEvent>,
+        world_now_ms: i64,
         viewport_rect: Rect,
         caption: &TextWithEntities,
         caption_bottom: f32,
@@ -2409,7 +2484,48 @@ impl MediaOverlayWidget {
         );
         painter
             .with_clip_rect(text_rect)
-            .galley(text_rect.min, galley, caption_fg);
+            .galley(text_rect.min, Arc::clone(&galley), caption_fg);
+
+        #[cfg(test)]
+        {
+            self.caption_drawn = Some((text_rect, Arc::clone(&galley)));
+        }
+
+        let link_at = |pos: Pos2| {
+            let cursor = galley.cursor_from_pos(pos - text_rect.min);
+            // The cursor goes to the nearest end of the line: right of it there is no link.
+            let row = galley.rows.iter().find(|row| {
+                let rect = row.rect().translate(text_rect.min.to_vec2());
+                rect.contains(pos)
+            });
+            row.and_then(|_| caption_link_at(caption, &self.revealed_spoilers, cursor.index.into()))
+                .filter(|_| text_rect.contains(pos))
+        };
+        let hovered = ui
+            .input(|i| i.pointer.hover_pos())
+            .and_then(|pos| link_at(pos).map(|link| (pos, link)));
+        if let Some((pos, link)) = hovered {
+            let resp = ui.interact(
+                Rect::from_center_size(pos, Vec2::splat(2.0)),
+                Id::unique("mv_caption_link"),
+                Sense::click(),
+            );
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                match link.kind {
+                    EntityType::MediaTimestamp => {
+                        if let Some(position_ms) = timestamp_ms(&link.target) {
+                            self.seek_video(position_ms, world_now_ms);
+                        }
+                    }
+                    kind => events.push(OverlayEvent::OpenLink {
+                        target: link.target,
+                        hidden: kind == EntityType::CustomUrl,
+                    }),
+                }
+                return;
+            }
+        }
 
         // Clicking caption reveals any spoiler entities.
         let has_spoiler = caption
@@ -2869,9 +2985,70 @@ impl MediaOverlayWidget {
         world_now_ms: i64,
         events: &mut Vec<OverlayEvent>,
     ) {
-        if item.allows_save && backend.copy_item(item.media_ref()).is_ok() {
-            self.show_toast(strings::COPIED_TO_CLIPBOARD, world_now_ms);
-            events.push(OverlayEvent::Copied(item.id));
+        if !item.allows_save || self.copying.is_some() {
+            return;
+        }
+        let picture = match &self.content {
+            ActiveContent::Photo { base_image, .. } => {
+                Some(transformed(base_image, item.rotation_degrees))
+            }
+            // `transformedShownContent`: the frame as it is shown, turned and mirrored.
+            ActiveContent::Video { player, .. } => player
+                .current_video_frame_shared()
+                .and_then(|frame| {
+                    let zoom = &self.zoom;
+                    frame_color_image(&frame, zoom.rotation, zoom.flip_h, zoom.flip_v)
+                })
+                .and_then(|frame| {
+                    let [width, height] = frame.size;
+                    let pixels = frame
+                        .pixels
+                        .iter()
+                        .flat_map(|pixel| pixel.to_srgba_unmultiplied())
+                        .collect();
+                    image::RgbaImage::from_raw(width as u32, height as u32, pixels)
+                }),
+            _ => None,
+        };
+        let Some(picture) = picture else {
+            return;
+        };
+        let (item_ref, id) = (item.media_ref(), item.id);
+        let copy = move |backend: &dyn MediaBackend| {
+            backend
+                .copy_picture(item_ref, &picture)
+                .map(|()| id)
+                .map_err(|err| format!("{err:#}"))
+        };
+        let Some(shared) = backend.shared() else {
+            let copied = copy(backend);
+            if copied.is_ok() {
+                events.push(OverlayEvent::Copied(id));
+            }
+            self.copied(copied, world_now_ms);
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("tg-viewer-copy".to_owned())
+            .spawn(move || {
+                let _ = tx.send(copy(shared.as_ref()));
+            });
+        if spawned.is_ok() {
+            self.copying = Some(rx);
+        }
+    }
+
+    /// Tells how the copying ended.
+    fn copied(&mut self, copied: Result<MediaItemId, String>, world_now_ms: i64) {
+        match copied {
+            Ok(_) => self.show_toast(strings::COPIED_TO_CLIPBOARD, world_now_ms),
+            Err(err) => {
+                tracing::warn!(%err, "could not copy the picture");
+                if let Some(text) = tg_app_core::user_error::open_media(&err).into_text() {
+                    self.show_toast(text, world_now_ms);
+                }
+            }
         }
     }
 
@@ -3053,6 +3230,88 @@ impl MediaOverlayWidget {
 /// Applies clockwise rotation (`0/90/180/270`) and optional horizontal/vertical flip to a `DynamicImage`.
 pub use tg_app_core::core_types::misc::transform_dynamic_image;
 
+/// A link in a caption.
+struct CaptionLink {
+    kind: EntityType,
+    target: String,
+}
+
+/// The link at a character of the caption.
+fn caption_link_at(
+    caption: &TextWithEntities,
+    revealed_spoilers: &HashSet<usize>,
+    character: usize,
+) -> Option<CaptionLink> {
+    let at = caption
+        .text
+        .char_indices()
+        .nth(character)
+        .map_or(caption.text.len(), |(at, _)| at);
+    let text = tg_ui::text::RichText::from_text_with_entities(caption);
+    let link = text.spans.iter().find(|span| {
+        span.start <= at
+            && at < span.end
+            && matches!(span.kind, tg_ui::text::TextEntityKind::Link(_))
+    })?;
+    let tg_ui::text::TextEntityKind::Link(target) = &link.kind else {
+        return None;
+    };
+    let range_of = |entity: &tg_text::EntityInText| {
+        utf16_range_to_utf8(
+            &caption.text,
+            usize::try_from(entity.offset()).ok()?,
+            usize::try_from(entity.length()).ok()?,
+        )
+    };
+    // The first click on a spoiler shows what is under it.
+    let covered = caption.entities.iter().enumerate().any(|(index, entity)| {
+        entity.entity_type() == EntityType::Spoiler
+            && !revealed_spoilers.contains(&index)
+            && range_of(entity).is_some_and(|range| range.contains(&at))
+    });
+    if covered {
+        return None;
+    }
+    let kind = caption.entities.iter().find_map(|entity| {
+        let range = range_of(entity)?;
+        let same = range.start == link.start && range.end == link.end;
+        (same && is_caption_link(entity.entity_type())).then(|| entity.entity_type())
+    })?;
+    let target = match kind {
+        EntityType::Url if !target.contains("://") => format!("https://{target}"),
+        EntityType::Mention => {
+            format!("tg://resolve?domain={}", target.trim_start_matches('@'))
+        }
+        _ => target.clone(),
+    };
+    Some(CaptionLink { kind, target })
+}
+
+const fn is_caption_link(kind: EntityType) -> bool {
+    matches!(
+        kind,
+        EntityType::Url
+            | EntityType::CustomUrl
+            | EntityType::Mention
+            | EntityType::MentionName
+            | EntityType::Hashtag
+            | EntityType::Cashtag
+            | EntityType::BotCommand
+            | EntityType::Email
+            | EntityType::Phone
+            | EntityType::MediaTimestamp
+    )
+}
+
+/// `"1:02:03"` in milliseconds.
+fn timestamp_ms(text: &str) -> Option<i64> {
+    text.split(':')
+        .try_fold(0_i64, |sum, part| {
+            Some(sum.checked_mul(60)? + part.trim().parse::<i64>().ok()?)
+        })
+        .and_then(|seconds| seconds.checked_mul(1_000))
+}
+
 /// Builds a rich-styled `egui::text::LayoutJob` for a `tg_text::TextWithEntities` caption.
 #[must_use]
 pub fn build_caption_layout_job(
@@ -3117,7 +3376,8 @@ pub fn build_caption_layout_job(
                     | EntityType::Cashtag
                     | EntityType::BotCommand
                     | EntityType::Email
-                    | EntityType::Phone => is_link = true,
+                    | EntityType::Phone
+                    | EntityType::MediaTimestamp => is_link = true,
                     EntityType::Spoiler if !revealed_spoilers.contains(&ent_idx) => {
                         hidden_spoiler = true;
                     }
@@ -3127,7 +3387,7 @@ pub fn build_caption_layout_job(
         }
 
         let color = if hidden_spoiler {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 60)
+            Color32::TRANSPARENT
         } else if is_link {
             MEDIAVIEW_TEXT_LINK_FG
         } else {
@@ -3163,7 +3423,7 @@ pub fn build_caption_layout_job(
             },
             ..TextFormat::default()
         };
-        if is_bold {
+        if is_bold && !hidden_spoiler {
             fmt.color = if is_link {
                 MEDIAVIEW_TEXT_LINK_FG
             } else {
@@ -3309,3 +3569,8 @@ mod tests_uip4_e;
 #[path = "tests_saved_volume.rs"]
 #[cfg(test)]
 mod tests_saved_volume;
+
+#[cfg(test)]
+#[path = "tests_viewer_loading.rs"]
+#[cfg(test)]
+mod tests_viewer_loading;

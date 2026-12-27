@@ -20,7 +20,7 @@ use tg_platform::smtc::SmtcCommand;
 use tg_theme::{Color as ThemeColor, EmbeddedType};
 use tg_ui::stand_in::Colors;
 
-use crate::window::chat_preview::{ChatPreviewData, ChatPreviewMessage};
+use crate::window::chat_preview::ChatPreviewData;
 use crate::window::controller::{RootScreen, WindowController};
 use crate::window::layer_stack::ModalBox;
 use crate::window::main_widget::{MainWidget, MainWidgetAction};
@@ -227,8 +227,9 @@ fn writable_chat_shown(controller: &WindowController) -> bool {
     let peer = session.active_peer();
     session.main_section().is_none()
         && !peer.is_zero()
-        && HistoryBackend::peer_info(controller.session_backend(), peer)
-            .is_some_and(|info| info.summary.can_send)
+        && (controller.main_widget().history().is_field_shown()
+            || HistoryBackend::peer_info(controller.session_backend(), peer)
+                .is_some_and(|info| info.summary.can_send))
 }
 
 /// Hands `shortcut` to the message field, which runs it when it is drawn this frame. Returns
@@ -248,6 +249,30 @@ fn compose_shortcut(controller: &mut WindowController, shortcut: ComposeShortcut
     }
     compose.pending_shortcut = Some(shortcut);
     true
+}
+
+/// The shortcuts of the message field that were pressed in separate chat windows.
+pub(crate) fn run_window_shortcuts(controller: &mut WindowController, ctx: &egui::Context) {
+    for (peer_id, chord) in controller.shell_extras_mut().saved_windows.take_pressed() {
+        let commands = controller.active_shortcut_manager().commands_for(&chord);
+        let shortcut = commands.into_iter().find_map(|command| match command {
+            ShortcutCommand::JustSendMessage => Some(ComposeShortcut::Send),
+            ShortcutCommand::SendSilentMessage => Some(ComposeShortcut::SendSilent),
+            ShortcutCommand::ScheduleMessage => Some(ComposeShortcut::Schedule),
+            ShortcutCommand::ToggleWebPagePreview => Some(ComposeShortcut::ToggleLinkPreview),
+            ShortcutCommand::RecordVoice => Some(ComposeShortcut::RecordVoice),
+            ShortcutCommand::RecordRound => Some(ComposeShortcut::RecordRound),
+            _ => None,
+        });
+        let windows = &mut controller.shell_extras_mut().saved_windows;
+        if let Some(shortcut) = shortcut
+            && let Some(view) = windows.field_of(peer_id)
+        {
+            // It runs where the field is drawn.
+            view.compose_mut().pending_shortcut = Some(shortcut);
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// Executes a single workspace [`ShortcutCommand`] against `controller`, returning `true` if handled.
@@ -526,12 +551,6 @@ pub fn execute_workspace_command(
                     color_index: tg_ui::userpic::decide_color_index(d.peer.id.bare()),
                     unread_count: d.unread_count,
                     muted: d.peer.muted,
-                    messages: vec![ChatPreviewMessage {
-                        sender: d.last_sender.clone().unwrap_or_default(),
-                        text: d.last_message.clone(),
-                        time_text: String::new(),
-                        outgoing: false,
-                    }],
                 };
                 controller
                     .shell_extras_mut()

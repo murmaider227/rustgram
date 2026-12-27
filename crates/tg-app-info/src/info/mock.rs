@@ -170,6 +170,7 @@ impl MockBackend {
             has_mini_app: false,
             media_counts: SharedMediaCounts {
                 photos_videos: 4,
+                videos: 0,
                 files: 2,
                 links: 3,
                 voice: 1,
@@ -233,6 +234,7 @@ impl MockBackend {
             has_mini_app: false,
             media_counts: SharedMediaCounts {
                 photos_videos: 6,
+                videos: 0,
                 files: 4,
                 links: 4,
                 voice: 3,
@@ -359,6 +361,7 @@ impl MockBackend {
                 has_mini_app: false,
                 media_counts: SharedMediaCounts {
                     photos_videos: 2,
+                    videos: 0,
                     files: 1,
                     links: 1,
                     voice: 1,
@@ -412,6 +415,7 @@ impl MockBackend {
             has_mini_app: true,
             media_counts: SharedMediaCounts {
                 photos_videos: 2,
+                videos: 0,
                 files: 3,
                 links: 2,
                 voice: 0,
@@ -585,6 +589,7 @@ impl MockBackend {
             has_mini_app: false,
             media_counts: SharedMediaCounts {
                 photos_videos: 6,
+                videos: 0,
                 files: 4,
                 links: 4,
                 voice: 3,
@@ -669,6 +674,7 @@ impl MockBackend {
             has_mini_app: false,
             media_counts: SharedMediaCounts {
                 photos_videos: 4,
+                videos: 0,
                 files: 2,
                 links: 2,
                 voice: 0,
@@ -722,6 +728,7 @@ impl MockBackend {
             has_mini_app: false,
             media_counts: SharedMediaCounts {
                 photos_videos: 6,
+                videos: 0,
                 files: 3,
                 links: 3,
                 voice: 1,
@@ -804,6 +811,7 @@ impl MockBackend {
             has_mini_app: false,
             media_counts: SharedMediaCounts {
                 photos_videos: 3,
+                videos: 0,
                 files: 1,
                 links: 4,
                 voice: 0,

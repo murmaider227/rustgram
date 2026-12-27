@@ -28,7 +28,7 @@ use tg_data::Session;
 use tg_text::TextWithEntities;
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 
-use crate::background_sends::{MediaSend, MediaSource, section_place};
+use crate::background_sends::{MediaSend, MediaSource, action_place};
 use crate::bridge::LiveBridgeState;
 use crate::convert::{now_unix_i32, peer_display_title, to_data_peer, ui_text_to_tl_entities};
 use crate::media::{block_on_runtime, with_rpc_timeout};
@@ -50,7 +50,7 @@ use tg_app_core::core_types::dto::sticker_creator::{
 use tg_app_core::history::backend::{
     HistoryMedia, HistoryMessage, MessageExtra, PollAttachment, PollOption,
 };
-use tg_app_core::history::pending_sends::SubmitKind;
+use tg_app_core::history::pending_sends::{SendAction, SendPlace, SubmitKind};
 use tg_app_core::history::sections_model::{
     AddPollOptionRequest, CreatePollRequest, POLL_MAX_OPTIONS_EXTENDED, POLL_OPTION_LIMIT,
     PollMessageExtras, PollOptionAttachment, ThreadKey, validate_create_poll,
@@ -1237,25 +1237,23 @@ impl LiveSession {
         request: CreatePollRequest,
         extras: PollMessageExtras,
     ) -> Result<HistoryMessage, String> {
+        let action = SendAction::to(SendPlace::thread(
+            thread_key.unwrap_or(ThreadKey::Main(peer_id)),
+        ));
+        self.send_poll_with_extras_as(&action, request, extras)
+    }
+
+    /// [`Self::send_poll_with_extras_live`] with everything `action` says.
+    pub(crate) fn send_poll_with_extras_as(
+        &mut self,
+        action: &SendAction,
+        request: CreatePollRequest,
+        extras: PollMessageExtras,
+    ) -> Result<HistoryMessage, String> {
+        let action = &crate::history_sections::with_poll_terms(action, &request);
         validate_create_poll(&request, POLL_MAX_OPTIONS_EXTENDED).map_err(|e| e.message())?;
         let poll_id = with_wp28_state(self, Wp28LiveState::next_random_id);
-        let reply = match thread_key {
-            Some(ThreadKey::Topic { topic_root_id, .. }) => Some(tl_enums::InputReplyTo::Message(
-                tl_types::InputReplyToMessage {
-                    reply_to_msg_id: topic_root_id.0,
-                    top_msg_id: Some(topic_root_id.0),
-                    reply_to_peer_id: None,
-                    quote_text: None,
-                    quote_entities: None,
-                    quote_offset: None,
-                    quote_rich: None,
-                    monoforum_peer_id: None,
-                    todo_item_id: None,
-                    poll_option: None,
-                },
-            )),
-            _ => None,
-        };
+        let (target, reply) = self.send_destination(action)?;
         let shown = PollAttachment {
             question: request.question.trim().to_owned(),
             is_quiz: request.is_quiz,
@@ -1278,12 +1276,8 @@ impl LiveSession {
         };
         let mut stored_extras = extras.clone();
         stored_extras.option_bytes = (0..request.options.len()).map(|i| vec![i as u8]).collect();
-        let options = SendMediaOptions {
-            silent: request.silent,
-            schedule_date: request.schedule_date,
-            ..SendMediaOptions::default()
-        };
-        let place = section_place(peer_id, thread_key, request.schedule_date);
+        let options = SendMediaOptions::of(action);
+        let place = action_place(action);
         let has_files = extras
             .option_attachments
             .iter()
@@ -1300,7 +1294,7 @@ impl LiveSession {
         };
         let mut pending = self.queue_media(MediaSend {
             kind: SubmitKind::Poll,
-            target: peer_id,
+            target,
             place,
             reply,
             media,
@@ -1310,9 +1304,9 @@ impl LiveSession {
         })?;
         with_wp28_state(self, |st| {
             // The answer may be here already: then the id in the chat is the server's.
-            let id = st.sent_polls.remove(&(peer_id, pending.id));
+            let id = st.sent_polls.remove(&(target, pending.id));
             st.poll_extras_cache
-                .insert((peer_id, id.unwrap_or(pending.id)), stored_extras.clone());
+                .insert((target, id.unwrap_or(pending.id)), stored_extras.clone());
         });
         pending.extra.poll_extras = Some(stored_extras);
         Ok(pending)

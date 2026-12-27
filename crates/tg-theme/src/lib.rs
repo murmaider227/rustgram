@@ -5,6 +5,7 @@
 //! `lib_ui/ui/style/` (palette & colorizer), `data/data_wall_paper.cpp`,
 //! `ui/chat/chat_theme.cpp`, and `lib_ui/ui/image/image_prepare.cpp` (gradients & blur).
 
+pub mod chat_theme;
 pub mod color;
 pub mod colorizer;
 pub mod crc32;
@@ -16,6 +17,9 @@ pub mod svg_pattern;
 pub mod theme_file;
 pub mod wallpaper;
 
+pub use chat_theme::{
+    bubble_gradient, chat_theme_palette, chat_theme_variant, theme_from_chat_theme,
+};
 pub use color::{
     Color, Hsl, Hsv, Oklab, chroma, count_contrast, count_perceived_brightness, ensure_contrast,
     from_lch, good_for_contrast, hue, is_light_background, theme_adjusted_color, to_lab,

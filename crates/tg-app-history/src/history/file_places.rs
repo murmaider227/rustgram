@@ -2,11 +2,12 @@
 //! a saved sublist and the direct messages of a channel.
 
 use egui::{Id, Rect, Ui};
+use tg_app_core::history::backend::SendPlace;
 use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{PeerId, PeerKind};
 
 use super::HistoryWidget;
-use crate::history::attach_desk::{AttachButton, DeskAction, DeskView, SendTerms};
+use crate::history::attach_desk::{DeskAction, DeskView, SendTerms};
 use crate::history::backend::HistoryBackend;
 use crate::history::compose::ComposeMode;
 use crate::history::file_entry::{EntryFrame, FilePlace, FileSources};
@@ -18,7 +19,10 @@ pub(crate) fn section_field_id(thread: Option<ThreadKey>, scheduled: bool) -> Id
     Id::unique(("tg_section_field", thread, scheduled))
 }
 
-fn field_id(place: FilePlace) -> Id {
+fn field_id(place: FilePlace, in_place: Option<SendPlace>) -> Id {
+    if let Some(place) = in_place {
+        return section_field_id(Some(place.thread), place.scheduled);
+    }
     match place.thread {
         None if !place.scheduled => Id::unique(("tg_compose_input", place.peer_id.0)),
         thread => section_field_id(thread, place.scheduled),
@@ -32,24 +36,12 @@ impl HistoryWidget {
         self.desk.entry.set_sources(sources);
         let connected = self.desk.entry.is_connected();
         self.compose.takes_files = connected;
-        for button in self.section_buttons() {
-            button.shown = connected;
-        }
+        self.chat_compose_mut().takes_files = connected;
     }
 
     /// Something else is open over the chat: files that are dropped or pasted are not for it.
     pub const fn set_files_blocked(&mut self, blocked: bool) {
         self.files_blocked = blocked;
-    }
-
-    fn section_buttons(&mut self) -> [&mut AttachButton; 5] {
-        [
-            &mut self.scheduled_section.attach,
-            &mut self.replies_section.attach,
-            &mut self.forum_topic_history.attach,
-            &mut self.saved_sublists.attach,
-            &mut self.monoforum_section.attach,
-        ]
     }
 
     /// The place of an open section.
@@ -173,12 +165,12 @@ impl HistoryWidget {
         };
         while let Some(arrived) = self.desk.entry.take(place) {
             // Text with a picture of it (a table cell): where no picture fits, the text was meant.
-            if !arrived.text_on_cancel.is_empty() && self.why_not_here(place).is_some() {
-                self.add_to_field(place, &arrived.text_on_cancel, now_secs);
+            if !arrived.text_on_cancel.is_empty() && self.why_not_here().is_some() {
+                self.add_to_field(&arrived.text_on_cancel, now_secs);
                 continue;
             }
-            let note = self.why_not_here(place).or_else(|| {
-                let text = self.field_of(place);
+            let note = self.why_not_here().or_else(|| {
+                let text = self.field_as_markdown();
                 let now = files_now(backend, now_secs);
                 let note = self.desk.open(
                     place,
@@ -201,10 +193,16 @@ impl HistoryWidget {
         }
     }
 
-    fn entry_frame(&self, ui: &Ui, rect: Rect, place: Option<FilePlace>) -> EntryFrame {
-        let covered = self.files_blocked
+    /// Something is open that files are not for.
+    pub(super) fn files_are_covered(&self) -> bool {
+        self.files_blocked
             || self.inner.is_host_overlay_open()
             || self.poll_box.is_some()
+            || self.todo_box.is_some()
+            || self.discard_box.is_some()
+            || self.cancel_edit_box
+            || self.monoforum_section.suggest_box.is_some()
+            || self.scheduled_section.schedule_box.is_some()
             || self.location_box.is_some()
             || self.contact_box.is_some()
             || self.schedule_box.is_some()
@@ -213,9 +211,14 @@ impl HistoryWidget {
             || self.rich_editor.is_some()
             || self.compose_ai_box.is_some()
             || self.sticker_creator_box.is_some()
-            || self.search_open;
+            || self.search_open
+    }
+
+    fn entry_frame(&self, ui: &Ui, rect: Rect, place: Option<FilePlace>) -> EntryFrame {
+        let covered = self.files_are_covered();
         let focused = ui.memory(|m| m.focused());
-        let in_field = place.is_some_and(|place| focused == Some(field_id(place)));
+        let in_field =
+            place.is_some_and(|place| focused == Some(field_id(place, self.compose.place)));
         let in_caption = self.attach_box.as_ref().is_some_and(|b| b.caption_focused);
         EntryFrame {
             place: place.filter(|_| !covered),
@@ -228,14 +231,11 @@ impl HistoryWidget {
     }
 
     /// Why files do not fit what the field is doing now.
-    fn why_not_here(&self, place: FilePlace) -> Option<String> {
-        if place == FilePlace::chat(place.peer_id)
-            && matches!(self.compose.mode, ComposeMode::Edit { .. })
-        {
+    pub(super) fn why_not_here(&self) -> Option<String> {
+        if matches!(self.compose.mode, ComposeMode::Edit { .. }) {
             return Some(tg_lang::tr::lng_edit_caption_attach());
         }
-        let direct = self.direct_place(place.peer_id) == Some(place);
-        (direct && self.monoforum_section.pending_suggest.is_some()).then(|| {
+        self.compose.suggest.is_some().then(|| {
             "Files can't be part of a suggested post here. Remove the offer to send files."
                 .to_owned()
         })
@@ -251,12 +251,13 @@ impl HistoryWidget {
         now_secs: f64,
     ) {
         if !self.desk.entry.is_connected() {
-            self.open_attach_box(backend.slow_mode_state(place.peer_id).seconds > 0);
+            let messages_in = place.messages_in(backend);
+            self.open_attach_box(backend.slow_mode_state(messages_in).seconds > 0);
             return;
         }
         let now = files_now(backend, now_secs);
         let note = self
-            .why_not_here(place)
+            .why_not_here()
             .or_else(|| self.desk.choose(place, as_photos, backend, now, ctx));
         if let Some(note) = note {
             self.show_toast(note, now_secs);
@@ -272,27 +273,21 @@ impl HistoryWidget {
         backend: &mut dyn HistoryBackend,
         now_secs: f64,
     ) {
-        let pressed = self
-            .section_buttons()
-            .into_iter()
-            .find_map(|button| button.pressed.take());
         let Some(place) = place else {
             return;
         };
-        if let Some(as_photos) = pressed {
-            self.attach_pressed(place, as_photos, &*backend, ui.ctx(), now_secs);
-        }
         let was_open = self.attach_box.is_some();
+        let field = self.compose.place;
         if let Some(attach) = &mut self.attach_box {
             attach.has_emoji_panel = true;
         }
         self.show_files_box(ui, place, colors, backend, now_secs);
         if was_open && self.attach_box.is_none() {
             // The person goes on writing (`HistoryWidget::setInnerFocus`).
-            ui.memory_mut(|m| m.request_focus(field_id(place)));
+            ui.memory_mut(|m| m.request_focus(field_id(place, field)));
         }
         if let Some(text) = self.desk.text_back(&self.attach_box) {
-            self.add_to_field(place, &text, now_secs);
+            self.add_to_field(&text, now_secs);
         }
         if self.desk.entry.is_connected() {
             self.desk.entry.paint_drag(ui, self.files_frame, colors);
@@ -325,7 +320,7 @@ impl HistoryWidget {
                 if !self.check_caption_length_limit(&files.caption) {
                     return;
                 }
-                let terms = self.terms_of(place);
+                let terms = self.terms();
                 let done = self.desk.send(
                     &files,
                     at,
@@ -336,9 +331,9 @@ impl HistoryWidget {
                     view.now_unix,
                 );
                 if !done.messages.is_empty() {
-                    self.files_sent(place, done.took_text, backend);
+                    self.files_sent(done.took_text, backend);
                 }
-                if place.thread.is_none() && at.is_none() {
+                if self.open_place.is_none() && at.is_none() {
                     for message in done.messages {
                         self.inner.append_message(message, kind);
                     }
@@ -356,7 +351,7 @@ impl HistoryWidget {
                     (None, None) => self.show_toast("Files sent", now_secs),
                 }
             }
-            Some(DeskAction::Stash) if place == FilePlace::chat(place.peer_id) => {
+            Some(DeskAction::Stash) if self.open_place.is_none() => {
                 self.stash_box_files(place.peer_id, backend, now_secs);
             }
             Some(DeskAction::Stash) => {
@@ -370,105 +365,38 @@ impl HistoryWidget {
         }
     }
 
-    fn terms_of(&self, place: FilePlace) -> SendTerms {
-        match place.thread {
-            None if !place.scheduled => {
-                let (reply_to, reply_quote) = self.compose.reply_target();
-                SendTerms {
-                    reply_to,
-                    reply_quote,
-                    silent: self.compose.silent_mode,
-                    send_as: self.compose.send_as.selected,
-                }
-            }
-            Some(ThreadKey::Replies { .. }) => SendTerms {
-                reply_to: self
-                    .replies_section
-                    .reply_to_comment
-                    .as_ref()
-                    .map(|(id, _)| *id),
-                send_as: self.replies_section.selected_send_as,
-                ..SendTerms::default()
-            },
-            _ => SendTerms::default(),
+    fn terms(&self) -> SendTerms {
+        let (reply_to, reply_quote) = self.compose.reply_target();
+        SendTerms {
+            reply_to,
+            reply_quote,
+            silent: self.compose.silent_mode,
+            send_as: self.compose.send_as.selected,
         }
     }
 
     /// The text of the field, as Markdown.
-    fn field_of(&self, place: FilePlace) -> String {
-        match place.thread {
-            _ if place.scheduled => self.scheduled_section.compose_text.clone(),
-            None | Some(ThreadKey::Main(_)) => {
-                tg_app_core::history::sections_model::text_with_entities_to_markdown(
-                    &self.compose.field_text(),
-                )
-            }
-            Some(ThreadKey::Topic { .. }) => self.forum_topic_history.compose_text.clone(),
-            Some(ThreadKey::Replies { .. }) => self.replies_section.compose_text.clone(),
-            Some(ThreadKey::SavedSublist { .. })
-                if self.direct_place(place.peer_id) == Some(place) =>
-            {
-                self.monoforum_section.compose_text.clone()
-            }
-            Some(ThreadKey::SavedSublist { .. }) => {
-                self.saved_sublists.sublist_compose_text.clone()
-            }
+    fn field_as_markdown(&self) -> String {
+        tg_app_core::history::sections_model::text_with_entities_to_markdown(
+            &self.compose.field_text(),
+        )
+    }
+
+    fn add_to_field(&mut self, text: &str, now_secs: f64) {
+        let now_ms = (now_secs * 1000.0).max(0.0) as u64;
+        self.compose.insert_text(text, now_ms);
+    }
+
+    /// Files went out from the field: with them the reply, and the text if it was the caption.
+    fn files_sent(&mut self, with_text: bool, backend: &mut dyn HistoryBackend) {
+        if with_text {
+            self.compose.clear_after_send();
+            self.forget_sent_draft(backend);
+        } else if self.compose.reply_target().0.is_some() {
+            self.compose.cancel_mode();
         }
-    }
-
-    fn add_to_field(&mut self, place: FilePlace, text: &str, now_secs: f64) {
-        let field = match place.thread {
-            _ if place.scheduled => &mut self.scheduled_section.compose_text,
-            None | Some(ThreadKey::Main(_)) => {
-                let now_ms = (now_secs * 1000.0).max(0.0) as u64;
-                self.compose.insert_text(text, now_ms);
-                return;
-            }
-            Some(ThreadKey::Topic { .. }) => &mut self.forum_topic_history.compose_text,
-            Some(ThreadKey::Replies { .. }) => &mut self.replies_section.compose_text,
-            Some(ThreadKey::SavedSublist { .. })
-                if self.direct_place(place.peer_id) == Some(place) =>
-            {
-                &mut self.monoforum_section.compose_text
-            }
-            Some(ThreadKey::SavedSublist { .. }) => &mut self.saved_sublists.sublist_compose_text,
-        };
-        field.push_str(text);
-    }
-
-    /// Files went out from `place`: with them the reply, and the text if it was the caption.
-    fn files_sent(&mut self, place: FilePlace, with_text: bool, backend: &mut dyn HistoryBackend) {
-        match place.thread {
-            _ if place.scheduled => {
-                if with_text {
-                    self.scheduled_section.compose_text.clear();
-                }
-            }
-            None | Some(ThreadKey::Main(_)) => {
-                if with_text {
-                    self.compose.clear_after_send();
-                    self.forget_sent_draft(place.peer_id, backend);
-                } else if self.compose.reply_target().0.is_some() {
-                    self.compose.cancel_mode();
-                }
-            }
-            Some(key @ ThreadKey::Topic { .. }) => {
-                if with_text {
-                    self.forum_topic_history.field_sent(key, backend);
-                }
-            }
-            Some(key @ ThreadKey::Replies { .. }) => {
-                self.replies_section.field_sent(key, with_text, backend);
-            }
-            Some(ThreadKey::SavedSublist { .. }) => {
-                if with_text {
-                    if self.direct_place(place.peer_id) == Some(place) {
-                        self.monoforum_section.field_sent();
-                    } else {
-                        self.saved_sublists.sublist_compose_text.clear();
-                    }
-                }
-            }
+        if let Some(open) = &mut self.open_place {
+            open.list.show_what_was_sent();
         }
     }
 }

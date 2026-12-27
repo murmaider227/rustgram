@@ -30,6 +30,7 @@ pub mod history {
     pub mod file_sending;
     pub mod peer_menu;
     pub mod pending_sends;
+    pub mod places;
     pub mod sections_model;
     pub mod theme;
 }
@@ -62,6 +63,7 @@ pub mod stories {
 }
 pub mod themes {
     pub mod backend;
+    pub mod store;
 }
 pub mod wallet {
     pub mod backend;

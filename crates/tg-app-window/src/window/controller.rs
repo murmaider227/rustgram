@@ -12,10 +12,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{Ui, ViewportCommand};
-use tg_theme::{Color as ThemeColor, EmbeddedType};
 use tg_ui::theme::ThemeManager;
 
-use super::chat_window_files::WindowNote;
 use crate::mock_session::{MockSession, SharedSessionHandle, session_peers};
 use crate::window::chat_preview::WindowShellExtras;
 use crate::window::connecting_widget::{ConnectionIndicator, ConnectionWidgetAction};
@@ -137,6 +135,14 @@ pub struct WindowController {
     main_menu: MainMenu,
     connection_indicator: ConnectionIndicator,
     media_overlay: MediaOverlayWidget,
+    /// The ads for an open video are on their way.
+    pending_video_ads: Option<(
+        PeerId,
+        MsgId,
+        std::sync::mpsc::Receiver<
+            Vec<tg_app_core::core_types::dto::sponsored::SponsoredMessageItem>,
+        >,
+    )>,
     /// The delete box of a photo or video the media viewer showed, with its chat.
     viewer_delete: Option<(PeerId, DeleteConfirmBoxState)>,
     media_fullscreen: crate::window::media_fullscreen::MediaViewerFullscreen,
@@ -265,6 +271,7 @@ impl WindowController {
             main_menu,
             connection_indicator: ConnectionIndicator::new(tg_app_core::clock::now()),
             media_overlay: MediaOverlayWidget::new(),
+            pending_video_ads: None,
             viewer_delete: None,
             media_fullscreen: crate::window::media_fullscreen::MediaViewerFullscreen::default(),
             pip_window: None,
@@ -373,6 +380,16 @@ impl WindowController {
     /// Returns the requested target account slot once when the user clicks another account in
     /// [`MainMenu`].
     pub fn take_switch_account_request(&mut self) -> Option<i32> {
+        self.pending_account_switch?;
+        // `Window::Controller::preventOrInvoke`: a recording is not left without a question.
+        let asks = self
+            .session
+            .as_ref()
+            .is_some_and(|session| self.main_widget.ask_to_discard(session))
+            | self.shell_extras.saved_windows.ask_to_discard();
+        if asks {
+            return None;
+        }
         self.pending_account_switch.take()
     }
 
@@ -839,13 +856,6 @@ impl WindowController {
         }
     }
 
-    /// Applies a new embedded theme + optional accent color to `tg-ui`'s [`ThemeManager`] and persists it.
-    pub fn apply_theme(&mut self, kind: EmbeddedType, accent: Option<ThemeColor>) {
-        self.theme_manager.set_embedded(kind, accent);
-        self.settings.record_theme(kind, accent);
-        self.mark_settings_dirty();
-    }
-
     /// Toggles between Day and Night modes via [`ThemeManager`], without asking (see
     /// [`Self::request_night_mode_toggle`] for the menu switch).
     pub fn toggle_night_mode(&mut self) {
@@ -911,19 +921,8 @@ impl WindowController {
         self.shell_extras.saved_windows.set_file_sources(sources);
     }
 
-    /// Keeps the text in the separate chat windows, and sends what was sent from them.
-    fn sync_separate_windows(&mut self, ctx: &egui::Context) {
-        let now_ms = u64::try_from(self.elapsed_ms()).unwrap_or_default();
-        for (peer_id, text) in std::mem::take(&mut self.shell_extras.outgoing) {
-            let sent = self.shell_extras.saved_windows.send_from_window(
-                peer_id,
-                &text,
-                &mut *self.session_backend,
-            );
-            if let Err(error) = sent {
-                self.show_user_error(error);
-            }
-        }
+    /// Tells the separate chat windows what the server answered, and shows their notes.
+    fn sync_separate_windows(&mut self) {
         let chat_open = self
             .session
             .as_ref()
@@ -931,34 +930,17 @@ impl WindowController {
         if !chat_open && !self.shell_extras.saved_windows.open_windows().is_empty() {
             self.session_backend.give_back_failed_sends();
         }
-        if let Some(wait) = self
-            .shell_extras
-            .saved_windows
-            .sync_drafts(&mut *self.session_backend, now_ms)
-        {
-            ctx.request_repaint_after(wait);
-        }
-        if !self.shell_extras.saved_windows.open_windows().is_empty() {
-            let now_unix = tg_app_history::history::backend::HistoryBackend::current_unix_time(
-                &*self.session_backend,
-            )
-            .unwrap_or(now_ms as i64 / 1000);
-            let is_premium = self.main_widget.history().is_premium();
-            let notes = self.shell_extras.saved_windows.sync_files(
+        let mut answers = self.main_widget.history_mut().take_heard_submits();
+        if !chat_open && !self.shell_extras.saved_windows.open_windows().is_empty() {
+            answers.extend(HistoryBackend::take_finished_submits(
                 &mut *self.session_backend,
-                is_premium,
-                now_unix,
-                ctx,
-            );
-            for note in notes {
-                match note {
-                    WindowNote::Text(text) => self.show_toast(text),
-                    WindowNote::Error(error) => self.show_user_error(error),
-                }
-            }
+            ));
         }
-        if self.shell_extras.saved_windows.take_doubt() {
-            self.show_toast(tg_app_core::user_error::DRAFT_MAY_BE_SENT);
+        for answer in &answers {
+            self.shell_extras.saved_windows.edit_answered(answer);
+        }
+        for note in self.shell_extras.saved_windows.take_notes() {
+            self.show_toast(note);
         }
     }
 
@@ -1090,7 +1072,14 @@ impl WindowController {
         self.enter_passcode_lock();
     }
 
+    /// The window shows something else than this account: nothing goes on being recorded unseen.
+    pub fn pause_recordings(&mut self) {
+        self.main_widget.history_mut().pause_recording();
+        self.shell_extras.saved_windows.pause_recordings();
+    }
+
     fn enter_passcode_lock(&mut self) {
+        self.main_widget.history_mut().pause_recording();
         if let Some(settings) = self.main_widget.settings_mut() {
             settings.local_passcode.clear_manage_session();
             self.passcode_lock
@@ -1562,11 +1551,51 @@ impl WindowController {
         if !is_video {
             return;
         }
+        if let Some(shared) = self.session_backend.shared() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (peer, msg) = (peer_id.0, msg_id.0);
+            let spawned = std::thread::Builder::new()
+                .name("tg-video-ads".to_owned())
+                .spawn(move || {
+                    let _ = tx.send(shared.video_ads(peer, msg));
+                });
+            if spawned.is_ok() {
+                self.pending_video_ads = Some((peer_id, msg_id, rx));
+            }
+            return;
+        }
         let ads = tg_app_history::history::backend::HistoryBackend::as_layer233_extras_mut(
             &mut *self.session_backend,
         )
         .and_then(|ex| ex.get_sponsored_messages(peer_id, Some(msg_id)).ok())
         .unwrap_or_default();
+        self.attach_video_ads(ads, now_ms);
+    }
+
+    /// Takes the ads another thread asked for, if their video is still the one shown.
+    fn take_video_ads(&mut self, now_ms: i64) {
+        let Some((peer_id, msg_id, rx)) = &self.pending_video_ads else {
+            return;
+        };
+        let shown = self
+            .media_overlay
+            .gallery()
+            .current()
+            .is_some_and(|i| i.peer_id == peer_id.0 && i.msg_id == msg_id.0);
+        let ads = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) if shown => return,
+            Ok(ads) if shown => ads,
+            _ => Vec::new(),
+        };
+        self.pending_video_ads = None;
+        self.attach_video_ads(ads, now_ms);
+    }
+
+    fn attach_video_ads(
+        &mut self,
+        ads: Vec<tg_app_core::core_types::dto::sponsored::SponsoredMessageItem>,
+        now_ms: i64,
+    ) {
         if ads.is_empty() {
             return;
         }
@@ -2043,7 +2072,7 @@ impl WindowController {
         let body_rect = ui.max_rect();
         self.session_backend.sync_cached_user();
         self.sync_system_dark_mode();
-        self.sync_chat_background_dark_mode(&ctx);
+        self.sync_chat_background(&ctx);
         self.repaint_after_theme_change(&ctx);
         let palette = self.palette();
         let now_ms = self.elapsed_ms();
@@ -2331,6 +2360,7 @@ impl WindowController {
                 tg_app_core::clock::now(),
             );
         }
+        self.take_video_ads(now_ms);
         if self.media_overlay.is_open() {
             if let Some(settings) = self.main_widget.settings() {
                 self.media_overlay
@@ -2406,20 +2436,48 @@ impl WindowController {
 
         // Hover chat preview, Ctrl+Tab chat-switch overlay, and separate chat viewports.
         if self.root_screen == RootScreen::Main {
-            let backend = &self.session_backend;
-            let snapshot = &mut self.dialogs_snapshot;
-            let now = tg_app_core::clock::now();
-            let mut dialogs = || {
-                let version =
-                    tg_app_info::dialogs::backend::DialogsBackend::dialogs_version(&**backend);
-                snapshot.get(version, now, || backend.dialogs(FilterId::ALL, ""))
-            };
-            if let Some(peer) =
-                self.shell_extras
-                    .show_overlays(&ctx, screen_rect, &palette, &mut dialogs)
-                && let Some(session) = self.session.as_mut()
+            let hardware_audio = self.main_widget.hardware_audio_enabled();
+            self.shell_extras.saved_windows.prepare_lists(
+                self.main_widget.history(),
+                &*self.session_backend,
+                hardware_audio,
+            );
+            let wide = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.adaptive().is_chat_wide());
+            if let Some(peer) = self.shell_extras.show_overlays(
+                &ctx,
+                screen_rect,
+                &palette,
+                wide,
+                &mut *self.session_backend,
+            ) && let Some(session) = self.session.as_mut()
             {
                 session.show_peer_history(peer, SectionShow::clear_stack(), MsgId::SHOW_AT_END);
+            }
+            let asked = self.shell_extras.saved_windows.take_asked();
+            if !asked.is_empty() {
+                if asked.iter().any(|a| {
+                    matches!(
+                        a,
+                        tg_app_history::history::HistoryAction::OpenMusicAttach(_)
+                    )
+                }) {
+                    self.main_widget.history_mut().forget_music();
+                }
+                self.main_widget.queue_window_actions(asked);
+                ctx.request_repaint();
+            }
+            if self.shell_extras.saved_windows.take_settings_asked() {
+                self.handle_main_widget_action(MainWidgetAction::OpenStickerSetsSettings, &ctx);
+                // They are in this window, which can be behind the other one.
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+            for error in self.shell_extras.saved_windows.take_errors() {
+                self.show_user_error(error);
             }
             self.apply_chat_preview_request();
             let chat_open = self
@@ -2433,7 +2491,14 @@ impl WindowController {
             {
                 self.show_toast(toast);
             }
-            self.sync_separate_windows(&ctx);
+            self.sync_separate_windows();
+            crate::window::shortcuts_wiring::run_window_shortcuts(self, &ctx);
+            if self.main_widget.take_kept_recording()
+                | self.shell_extras.saved_windows.take_kept_recording()
+            {
+                // The person stays, and so does the account.
+                self.pending_account_switch = None;
+            }
             if !self.layer_stack.is_layer_shown()
                 && let Some(note) = self.session_backend.take_unsent_note()
             {
@@ -2658,6 +2723,33 @@ impl WindowController {
                 } else {
                     self.layer_stack.show_toast("Reconnected (mock)");
                 }
+            }
+            MainWidgetAction::OpenStickerSetsSettings => {
+                let settings_backend = self.session_backend.create_settings_backend();
+                self.main_widget.open_settings_page_and_section(
+                    SettingsPage::Main,
+                    SettingsSection::Chat,
+                    settings_backend,
+                    self.theme_manager.embedded_type(),
+                    self.theme_manager.accent(),
+                );
+                if let Some(ctrl) = self.main_widget.settings_mut() {
+                    ctrl.chat.sticker_sets_open = true;
+                    ctrl.chat.scroll_to_sticker_sets = true;
+                }
+                if let Some(session) = self.session.as_mut() {
+                    session.show_settings(SettingsPage::Main);
+                }
+            }
+            MainWidgetAction::ChooseChatTheme(peer_id) => {
+                use tg_app_settings::themes::{AppThemesHost, ThemesTab};
+                let name = self
+                    .all_dialogs()
+                    .iter()
+                    .find(|d| d.peer.id == peer_id)
+                    .map(|d| d.peer.title.clone())
+                    .unwrap_or_default();
+                AppThemesHost::open_for_peer(ctx, peer_id.0, name, ThemesTab::ChatThemes);
             }
             MainWidgetAction::ToggleTheme => self.request_night_mode_toggle(),
             MainWidgetAction::ApplyTheme { kind, accent } => {
@@ -2952,6 +3044,12 @@ impl WindowController {
                         slug: Some(format!("peer:{}", peer_id.0)),
                     });
             }
+            InfoWrapEvent::OpenDownload(id) => self.open_download(id),
+            InfoWrapEvent::ShowDownloadInFolder(id) => self.show_download_in_folder(id),
+            InfoWrapEvent::ToggleSavedMusic {
+                peer_id,
+                document_id,
+            } => self.toggle_saved_music(peer_id, document_id),
             // `Info::Downloads::Widget`, `lng_downloads_delete_sure_one`.
             InfoWrapEvent::AskDeleteDownload(id) => {
                 let text = format!(
@@ -3920,11 +4018,19 @@ impl WindowController {
                 self.pending_overlay_requests.push(req);
             }
             BoxEvent::SendMusicTracks { peer_id, tracks } => {
-                if let Err(err) = tg_app_core::history::backend::HistoryBackend::send_saved_music(
-                    &mut *self.session_backend,
-                    peer_id,
-                    &tracks,
-                ) {
+                // The box is over the field it was opened from.
+                let now_secs = ctx.input(|i| i.time);
+                let backend = &mut *self.session_backend;
+                let history = self.main_widget.history_mut();
+                if history.wants_music() {
+                    history.send_music(tracks, backend, now_secs);
+                } else if self.shell_extras.saved_windows.wants_music() {
+                    let windows = &mut self.shell_extras.saved_windows;
+                    windows.send_music(tracks, backend, now_secs);
+                } else if let Err(err) =
+                    tg_app_core::history::backend::HistoryBackend::send_saved_music(backend, peer_id, &tracks)
+                {
+                    // The box was not opened from a field: it names the chat itself.
                     self.layer_stack.show_toast(err);
                 }
             }
@@ -4001,6 +4107,7 @@ impl WindowController {
             }
             BoxEvent::LaunchExternalFileConfirmed {
                 item,
+                path,
                 remember_extension,
                 disable_ip_reveal_warning,
             } => {
@@ -4016,7 +4123,10 @@ impl WindowController {
                         settings.core_settings.ip_reveal_warning = false;
                     }
                 }
-                self.start_transfer(item, FileTarget::Open { confirmed: true });
+                match path {
+                    Some(path) => self.open_downloaded_file(&path),
+                    None => self.start_transfer(item, FileTarget::Open { confirmed: true }),
+                }
             }
         }
     }
@@ -4025,6 +4135,19 @@ impl WindowController {
     /// tdesktop's executable / unknown / extensionless / IP-reveal confirmation dialog first
     /// (`Data::LaunchWithWarning` in `data/data_document_resolver.cpp:91`).
     pub fn request_open_external_item(&mut self, item: MediaRef, file_name: &str) {
+        if !self.ask_before_launch(item, file_name, None) {
+            self.start_transfer(item, FileTarget::Open { confirmed: true });
+        }
+    }
+
+    /// The question before a file that can be a program or tells the IP address is opened
+    /// (`Data::LaunchWithWarning`). `false`: there is nothing to ask.
+    pub(super) fn ask_before_launch(
+        &mut self,
+        item: MediaRef,
+        file_name: &str,
+        path: Option<std::path::PathBuf>,
+    ) -> bool {
         if let Some(settings) = self.main_widget.settings() {
             for ext in &settings.core_settings.no_warning_extensions {
                 self.no_warning_extensions.insert(ext.clone());
@@ -4039,13 +4162,26 @@ impl WindowController {
             self.ip_reveal_warning,
         ) {
             self.media_overlay.close();
-            self.box_host.push_immediate(
-                BoxKind::LaunchFileConfirm(build_launch_file_confirm_box(item, file_name, kind)),
-                &self.theme_manager,
-            );
-            return;
+            let mut question = build_launch_file_confirm_box(item, file_name, kind);
+            question.path = path;
+            self.box_host
+                .push_immediate(BoxKind::LaunchFileConfirm(question), &self.theme_manager);
+            return true;
         }
-        self.start_transfer(item, FileTarget::Open { confirmed: true });
+        false
+    }
+
+    /// Sends a bot command that was clicked in a caption.
+    fn send_caption_command(&mut self, peer_id: PeerId, command: &str) {
+        let request = tg_app_core::history::backend::SendMessageRequest {
+            text: tg_text::TextWithEntities::simple(command.to_owned()),
+            reply_to: None,
+            silent: false,
+        };
+        if let Err(err) = HistoryBackend::send_message(&mut *self.session_backend, peer_id, request)
+        {
+            self.show_user_error(tg_app_core::user_error::open_media(&format!("{err:?}")));
+        }
     }
 
     /// The box [`OverlayEvent::Delete`] opened (`DeleteMessagesBox`, `deleteAndClear`).
@@ -4085,6 +4221,44 @@ impl WindowController {
     fn handle_overlay_event(&mut self, ev: OverlayEvent, ctx: &egui::Context) {
         match ev {
             OverlayEvent::Closed => {}
+            OverlayEvent::OpenLink { target, hidden } => {
+                use tg_ui::entity_link::EntityLink;
+                // The address of a text link is what its author wrote, never one of our own.
+                match EntityLink::parse(&target).filter(|_| !hidden) {
+                    None => {
+                        // A chat, a sticker set and so on open in the window behind the viewer.
+                        if crate::window::deep_links::try_convert_url_to_local(&target)
+                            .starts_with("tg://")
+                        {
+                            self.media_overlay.close();
+                        }
+                        if hidden {
+                            self.open_hidden_link(&target);
+                        } else {
+                            self.open_link(&target);
+                        }
+                    }
+                    Some(EntityLink::Hashtag(tag) | EntityLink::Cashtag(tag)) => {
+                        self.media_overlay.close();
+                        self.main_widget.history_mut().search_in_chat(&tag);
+                    }
+                    Some(EntityLink::MentionName(user_id)) => {
+                        self.media_overlay.close();
+                        if let Some(session) = self.session.as_mut() {
+                            let user = PeerId::from_user(user_id);
+                            session.show_peer_info(user, SectionShow::forward());
+                        }
+                    }
+                    // As a click in the chat: the command goes into the chat of the media.
+                    Some(EntityLink::BotCommand(command)) => {
+                        let peer_id = self.media_overlay.gallery().current().map(|i| i.peer_id);
+                        self.media_overlay.close();
+                        if let Some(peer_id) = peer_id {
+                            self.send_caption_command(PeerId(peer_id), &command);
+                        }
+                    }
+                }
+            }
             OverlayEvent::ShowInChat { peer_id, msg_id } => {
                 self.media_overlay.close();
                 if let Some(session) = self.session.as_mut() {
@@ -4227,16 +4401,13 @@ impl WindowController {
                 raw_bytes,
                 ..
             } => {
-                if self
-                    .theme_manager
-                    .load_custom_theme_bytes(&raw_bytes)
-                    .is_ok()
-                {
-                    self.theme_manager.apply_to_egui(ctx);
-                }
                 self.media_overlay.close();
-                self.layer_stack
-                    .show_toast(format!("Applied theme: {theme_name}"));
+                if self.try_theme_file(&raw_bytes, &theme_name) {
+                    self.theme_manager.apply_to_egui(ctx);
+                } else {
+                    self.layer_stack
+                        .show_toast(tg_lang::tr::lng_theme_preview_invalid());
+                }
             }
             OverlayEvent::AttachedStickers { media, media_label } => {
                 self.media_overlay.close();
@@ -4465,6 +4636,8 @@ impl WindowController {
 
 #[path = "forced_logout.rs"]
 mod forced_logout;
+#[path = "profile_files.rs"]
+mod profile_files;
 #[path = "theme_apply.rs"]
 mod theme_apply;
 #[path = "transfer_bar.rs"]
@@ -4485,6 +4658,9 @@ mod user_errors_w4_shots;
 mod user_errors_w4_tests;
 pub use theme_apply::follow_platform_dark_mode;
 
+#[cfg(test)]
+#[path = "tests_saved_look.rs"]
+mod saved_look_tests;
 #[cfg(test)]
 #[path = "controller_tests_w8.rs"]
 #[cfg(test)]
@@ -4512,6 +4688,8 @@ mod tests_3186;
 
 #[cfg(test)]
 mod tests {
+    use tg_theme::{Color as ThemeColor, EmbeddedType};
+
     use super::*;
     use crate::mock_session::session_folders;
     use crate::window::section::SectionMemento;
@@ -4779,6 +4957,38 @@ mod tests {
             ctrl.settings().resolved_embedded_type(),
             EmbeddedType::NightGreen
         );
+    }
+
+    /// The viewer fills the window: what a link opens must not stay behind it.
+    #[test]
+    fn a_telegram_link_in_a_caption_closes_the_viewer() {
+        let ctx = egui::Context::default();
+        for hidden in [false, true] {
+            let mut ctrl = make_signed_in_controller();
+            ctrl.open_history_media(session_peers::GROUP_CORE, MsgId(205), None);
+            assert!(ctrl.media_overlay().is_open());
+            let target = "https://t.me/catalog_demo_bot".to_owned();
+            ctrl.handle_overlay_event(OverlayEvent::OpenLink { target, hidden }, &ctx);
+            assert!(!ctrl.media_overlay().is_open(), "hidden: {hidden}");
+        }
+        // The address of a text link is what its author wrote: it is no command to a bot.
+        let mut ctrl = make_signed_in_controller();
+        ctrl.open_history_media(session_peers::GROUP_CORE, MsgId(205), None);
+        let count = |ctrl: &WindowController| {
+            let backend = &*ctrl.session_backend;
+            let page = backend.load_slice_around(session_peers::GROUP_CORE, MsgId(0), 200, 0);
+            page.messages.len()
+        };
+        let before = count(&ctrl);
+        let target = "tg-entity:bot_command//delete_everything".to_owned();
+        ctrl.handle_overlay_event(
+            OverlayEvent::OpenLink {
+                target,
+                hidden: true,
+            },
+            &ctx,
+        );
+        assert_eq!(count(&ctrl), before, "nothing is sent");
     }
 
     #[test]

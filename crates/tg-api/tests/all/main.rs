@@ -6,6 +6,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod chat_look;
 mod conversions;
 mod draft_flush_failure;
 mod entity_bounds;

@@ -1008,6 +1008,37 @@ impl BotsBackend for LiveSession {
         Ok(self.resolve_latest_sent_bot_message(peer_id, &ids, fallback))
     }
 
+    fn send_inline_result_to(
+        &mut self,
+        _bot_id: BotUserId,
+        result: &InlineResult,
+        action: &tg_app_core::history::backend::SendAction,
+    ) -> Result<(), String> {
+        let (target, reply_to) = self.send_destination(action)?;
+        let peer = self
+            .input_peer(target)
+            .ok_or_else(|| "Peer not found in session.".to_owned())?;
+        let random_id = self.bots_next_random_id();
+        let updates = self.bots_invoke_rpc(tl_fns::messages::SendInlineBotResult {
+            silent: action.silent,
+            background: false,
+            clear_draft: action.schedule_date.is_none(),
+            hide_via: false,
+            peer,
+            reply_to,
+            random_id,
+            query_id: result.query_id as i64,
+            id: result.id.clone(),
+            schedule_date: action.schedule_date,
+            send_as: action.send_as.and_then(|peer| self.input_peer(peer)),
+            quick_reply_shortcut: None,
+            allow_paid_stars: None,
+        })?;
+        self.bots_apply_updates(&updates);
+        self.apply_updates_side_caches(&updates);
+        Ok(())
+    }
+
     fn send_bot_command(
         &mut self,
         peer_id: BotPeerId,

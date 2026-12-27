@@ -307,6 +307,72 @@ pub trait WebViewBackend {
     ) -> Result<bool, WebViewBackendError> {
         Ok(false)
     }
+
+    /// Whether the bot may set the emoji status already (`BotInfo::canManageEmojiStatus`).
+    fn may_set_emoji_status(&self, _bot_id: u64) -> bool {
+        false
+    }
+
+    /// Sets the own emoji status the person agreed to, for `duration_secs` seconds or for good
+    /// (`WebViewInstance::botSetEmojiStatus`).
+    fn set_suggested_emoji_status(
+        &mut self,
+        _document_id: u64,
+        _duration_secs: i32,
+    ) -> Result<(), WebViewBackendError> {
+        Err(WebViewBackendError::new(
+            "UNKNOWN_ERROR",
+            "set_suggested_emoji_status is not supported by this backend",
+        ))
+    }
+
+    /// The loaded chats that fit what a bot asks for with `web_app_request_chat`
+    /// (`ShowChoosePeerBox`).
+    fn requested_chats(&self, _query: &tg_bots::markup::RequestPeerQuery) -> Vec<(PeerId, String)> {
+        Vec::new()
+    }
+
+    /// Tells the bot which chat was chosen (`messages.sendBotRequestedPeer`).
+    fn send_requested_chat(
+        &mut self,
+        _bot_id: u64,
+        _webapp_req_id: &str,
+        _button_id: i32,
+        _peer_id: PeerId,
+    ) -> Result<(), WebViewBackendError> {
+        Err(WebViewBackendError::new(
+            "UNKNOWN_ERROR",
+            "send_requested_chat is not supported by this backend",
+        ))
+    }
+
+    /// Loads a file from the web into `path` in the background. `None`: it cannot.
+    fn start_web_download(
+        &mut self,
+        _url: &str,
+        _path: &std::path::Path,
+    ) -> Option<std::sync::mpsc::Receiver<WebDownloadStep>> {
+        None
+    }
+}
+
+/// How far a download of [`WebViewBackend::start_web_download`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebDownloadStep {
+    /// Bytes so far, and all of them (`0`: not known).
+    Progress {
+        /// Bytes so far.
+        ready: u64,
+        /// All bytes.
+        total: u64,
+    },
+    /// The file is there.
+    Done {
+        /// Its size.
+        total: u64,
+    },
+    /// It ended early; there is no file.
+    Failed,
 }
 
 /// Events emitted by Instant View and Mini App windows back to the hosting application (`tg-app`).

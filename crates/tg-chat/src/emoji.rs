@@ -329,6 +329,34 @@ impl RecentEmojiStore {
         Self::default()
     }
 
+    /// The store as it was saved: entries with their ratings, and the hidden default emoji.
+    pub fn restored(list: Vec<(String, u16)>, hidden: BTreeSet<String>) -> Self {
+        Self {
+            preload: list,
+            skip: hidden,
+            ..Self::default()
+        }
+    }
+
+    /// Entries and hidden default emoji for [`Self::restored`] (`Settings::serialize`).
+    pub fn to_save(&self) -> (Vec<(String, u16)>, BTreeSet<String>) {
+        let list = if self.preload.is_empty() {
+            self.list
+                .iter()
+                .map(|entry| {
+                    let id = match &entry.id {
+                        RecentEmojiId::Unicode(text) => text.clone(),
+                        RecentEmojiId::Document(document) => document.serialize(),
+                    };
+                    (id, entry.rating)
+                })
+                .collect()
+        } else {
+            self.preload.clone()
+        };
+        (list, self.skip.clone())
+    }
+
     /// Sets preloaded serialized `(id, rating)` entries before resolution.
     pub fn set_preload(&mut self, data: Vec<(String, u16)>) {
         if !self.preload.is_empty() || data.is_empty() {

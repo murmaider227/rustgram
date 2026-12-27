@@ -204,6 +204,17 @@ pub enum InfoWrapEvent {
     OpenAddContact,
     /// Ask before a finished download is deleted with its file.
     AskDeleteDownload(u64),
+    /// Open the finished file of a row in the list of downloads.
+    OpenDownload(u64),
+    /// Show it in the file manager.
+    ShowDownloadInFolder(u64),
+    /// Play a track of the saved music of a profile, or pause it.
+    ToggleSavedMusic {
+        /// Whose profile it is.
+        peer_id: PeerId,
+        /// The track.
+        document_id: i64,
+    },
     /// Show the photos of this profile in the media viewer.
     OpenProfilePhoto(PeerId),
     /// Add this person to the contacts (`contacts.addContact`).
@@ -337,7 +348,8 @@ pub struct InfoWrapWidget {
     peer_gifts_filter: tg_payments::star_gifts::PeerGiftsFilter,
     selected_gift_id: Option<u64>,
     saved_music_search: String,
-    playing_music_doc_id: Option<i64>,
+    /// The song that plays now, set by the window.
+    pub playing_music_doc_id: Option<i64>,
     personal_channel_picker_open: bool,
     suggest_birthday_draft: Option<SuggestBirthdayDraft>,
     report_photo_draft: Option<ReportProfilePhotoDraft>,
@@ -977,6 +989,12 @@ impl InfoWrapWidget {
                                     Err(err) => events.push(InfoWrapEvent::Toast(err)),
                                 }
                             }
+                            DownloadsAction::Open(id) => {
+                                events.push(InfoWrapEvent::OpenDownload(id));
+                            }
+                            DownloadsAction::ShowInFolder(id) => {
+                                events.push(InfoWrapEvent::ShowDownloadInFolder(id));
+                            }
                             DownloadsAction::OpenSourceChat(pid) => {
                                 events.push(InfoWrapEvent::OpenHistory(pid));
                             }
@@ -1428,6 +1446,7 @@ impl InfoWrapWidget {
                         self.handle_profile_action(act, &peer, backend, &mut events);
                     }
 
+                    backend.want_media_counts(peer_id);
                     // `SetupSharedMediaClassic` (side column): right after the details block.
                     if !self.show_inline_media {
                         let mut media_act = None;
@@ -1656,6 +1675,12 @@ impl InfoWrapWidget {
                                     Err(err) => events.push(InfoWrapEvent::Toast(err)),
                                 }
                             }
+                            DownloadsAction::Open(id) => {
+                                events.push(InfoWrapEvent::OpenDownload(id));
+                            }
+                            DownloadsAction::ShowInFolder(id) => {
+                                events.push(InfoWrapEvent::ShowDownloadInFolder(id));
+                            }
                             DownloadsAction::OpenSourceChat(pid) => {
                                 events.push(InfoWrapEvent::OpenHistory(pid));
                             }
@@ -1826,7 +1851,7 @@ impl InfoWrapWidget {
                     ui.add_space(16.0);
                 }
                 InfoSection::SavedMusic { peer_id } => {
-                    let tracks = backend.peer_saved_music(peer_id, 0, 50).unwrap_or_default();
+                    let tracks = backend.saved_music_tracks(peer_id);
                     let can_manage = peer.can_edit || peer.kind == InfoPeerKind::SavedMessages;
                     if let Some(m_act) = SavedMusicSection::show(
                         ui,
@@ -1838,11 +1863,10 @@ impl InfoWrapWidget {
                     ) {
                         match m_act {
                             SavedMusicAction::TogglePlay(doc_id) => {
-                                if self.playing_music_doc_id == Some(doc_id) {
-                                    self.playing_music_doc_id = None;
-                                } else {
-                                    self.playing_music_doc_id = Some(doc_id);
-                                }
+                                events.push(InfoWrapEvent::ToggleSavedMusic {
+                                    peer_id,
+                                    document_id: doc_id,
+                                });
                             }
                             SavedMusicAction::ToggleSaveProfile { track, unsave } => {
                                 match backend.save_profile_music(&track, unsave) {

@@ -25,6 +25,7 @@ use tg_tl::enums as tl_enums;
 use crate::convert::now_unix_i32;
 use crate::media::{ResolvedMediaLocation, block_on_runtime, download_part_with_cdn_and_refresh};
 use crate::media_cache::MAX_INLINE_AUTO_DOWNLOAD_BYTES;
+use crate::saved_downloads::DownloadSource;
 use crate::session::{LiveSession, blob_key, is_whole, mark_downloaded_file_zone_identifier};
 
 /// A photo to upload.
@@ -257,6 +258,27 @@ impl Drop for PartFile {
 }
 
 impl LiveSession {
+    /// `PeerAccessHash` of the download manager.
+    fn peer_access_hash(&self, peer: tg_data::PeerId) -> u64 {
+        self.read_session(|session| match session.peer(peer) {
+            Some(tg_data::Peer::User(user)) => user.access_hash,
+            Some(tg_data::Peer::Channel(channel)) => channel.access_hash,
+            _ => 0,
+        })
+    }
+
+    /// The size a finished file has on the disk: it is recognized by it after a restart.
+    fn note_file_size(&self, download: u64, path: &Path) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        crate::admin::with_admin_state(self, |st| {
+            if let Some(entry) = st.downloads.iter_mut().find(|d| d.id == download) {
+                entry.total_bytes = meta.len();
+            }
+        });
+    }
+
     /// Stops all background transfers of this account.
     pub fn cancel_transfers(&self) {
         self.transfers.cancel_all();
@@ -362,6 +384,19 @@ impl LiveSession {
                 total_bytes: resolved.size,
             },
         });
+        let is_photo = matches!(
+            resolved.location,
+            tl_enums::InputFileLocation::InputPhotoFileLocation(_)
+        );
+        self.note_download_source(
+            download,
+            DownloadSource {
+                object_id: item.id.0,
+                is_photo,
+                peer_access_hash: self.peer_access_hash(peer),
+                started: i64::from(now_unix_i32()) * 1000,
+            },
+        );
         self.transfers
             .lock()
             .sources
@@ -385,6 +420,7 @@ impl LiveSession {
                 let (status, path) = match &saved {
                     Ok(path) => {
                         live.transfers.lock().sources.remove(&download);
+                        live.note_file_size(download, path);
                         (DownloadStatus::Completed, Some(path.display().to_string()))
                     }
                     Err(err) => {

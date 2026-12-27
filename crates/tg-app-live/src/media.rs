@@ -672,33 +672,36 @@ fn infer_origin_from_session(
 
     for peer_id in known_peer_ids(session) {
         for msg in stored_messages_ordered(session, peer_id) {
-            match msg.media() {
-                Some(MessageMedia::Photo(p)) if Some(p.id.0) == target_photo => {
-                    return (
-                        FileOrigin {
-                            peer_id: Some(peer_id.0),
-                            msg_id: Some(msg.id.0 as i32),
-                            sticker_set_id: None,
-                        },
-                        None,
-                    );
-                }
-                Some(MessageMedia::Document(d)) if Some(d.id.0) == target_doc => {
-                    if let Some(ref sm) = d.sticker
-                        && sm.set_id != 0
-                    {
-                        sticker_origin = Some((sm.set_id, sm.set_access_hash));
+            let shown = msg.media().map(MessageMedia::shown).unwrap_or_default();
+            for media in shown {
+                match media {
+                    MessageMedia::Photo(p) if Some(p.id.0) == target_photo => {
+                        return (
+                            FileOrigin {
+                                peer_id: Some(peer_id.0),
+                                msg_id: Some(msg.id.0 as i32),
+                                sticker_set_id: None,
+                            },
+                            None,
+                        );
                     }
-                    return (
-                        FileOrigin {
-                            peer_id: Some(peer_id.0),
-                            msg_id: Some(msg.id.0 as i32),
-                            sticker_set_id: sticker_origin.map(|(id, _)| id),
-                        },
-                        sticker_origin.map(|(_, ah)| ah),
-                    );
+                    MessageMedia::Document(d) if Some(d.id.0) == target_doc => {
+                        if let Some(ref sm) = d.sticker
+                            && sm.set_id != 0
+                        {
+                            sticker_origin = Some((sm.set_id, sm.set_access_hash));
+                        }
+                        return (
+                            FileOrigin {
+                                peer_id: Some(peer_id.0),
+                                msg_id: Some(msg.id.0 as i32),
+                                sticker_set_id: sticker_origin.map(|(id, _)| id),
+                            },
+                            sticker_origin.map(|(_, ah)| ah),
+                        );
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -2603,7 +2606,13 @@ impl PlaylistProvider for LivePlaylistProvider {
         block_on_runtime(&self.handle, async move {
             let guard = session.read().await;
             let mut entries = Vec::new();
-            for msg in history_messages_ordered(&guard, context.peer_id) {
+            // The saved music of a profile is in no history (`crate::saved_music`).
+            let messages = if context.peer_id.to_fake().is_some() {
+                crate::convert::stored_messages_ordered(&guard, context.peer_id)
+            } else {
+                history_messages_ordered(&guard, context.peer_id)
+            };
+            for msg in messages {
                 let Some(MessageMedia::Document(doc)) = msg.media() else {
                     continue;
                 };

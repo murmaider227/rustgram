@@ -978,6 +978,7 @@ fn wp62_capture_before_after_screenshots() {
                     is_default: false,
                     for_chat: false,
                     document: None,
+                    papers: Default::default(),
                 },
                 CloudThemeRecord {
                     theme: CloudTheme {
@@ -991,6 +992,7 @@ fn wp62_capture_before_after_screenshots() {
                     is_default: false,
                     for_chat: false,
                     document: None,
+                    papers: Default::default(),
                 },
             ]);
         }

@@ -89,15 +89,20 @@ pub fn load_story_media_from_path(path: &Path) -> Result<StoryUploadMedia, Strin
         .unwrap_or_default();
 
     match ext.as_str() {
-        "mp4" | "mov" | "m4v" | "webm" => Ok(StoryUploadMedia::Video {
-            bytes,
-            file_name,
-            width: 720,
-            height: 1280,
-            duration_secs: 5.0,
-            has_audio: true,
-            thumb_bytes: None,
-        }),
+        "mp4" | "mov" | "m4v" | "webm" => {
+            let video = tg_video::prepare_video(path)
+                .map_err(|err| format!("Could not read the video {file_name}: {err}"))?;
+            let side = |side: u32| i32::try_from(side).unwrap_or(i32::MAX);
+            Ok(StoryUploadMedia::Video {
+                bytes,
+                file_name,
+                width: side(video.width),
+                height: side(video.height),
+                duration_secs: video.duration_ms as f64 / 1000.0,
+                has_audio: video.has_audio,
+                thumb_bytes: Some(video.thumb.jpeg),
+            })
+        }
         "jpg" | "jpeg" | "png" | "webp" | "bmp" => Ok(StoryUploadMedia::Photo { bytes, file_name }),
         _ => {
             // Try decoding as an image before rejecting unknown extensions.
@@ -267,7 +272,7 @@ pub struct StoryPrivacyBox {
     pub close_friends: BTreeSet<PeerId>,
     /// Contacts bulk-blocked from viewing our stories (`contacts.setBlocked(my_stories_from=true)`).
     pub blocked_peers: BTreeSet<PeerId>,
-    /// Whether [`Self::blocked_peers`] has been synced from `backend.is_viewer_stories_blocked`.
+    /// Whether [`Self::blocked_peers`] holds the list of the server (`StoriesBackend::stories_blocklist`).
     blocklist_synced: bool,
     /// Active peer-list exception picker sub-view, if any.
     pub editing_list: Option<PrivacyPeerListKind>,
@@ -388,14 +393,15 @@ impl StoryPrivacyBox {
     /// Renders the privacy box content inside `ui`.
     pub fn show(&mut self, ui: &mut Ui, backend: &dyn StoriesBackend) -> StoryPrivacyOutcome {
         let mut outcome = StoryPrivacyOutcome::None;
-        if !self.blocklist_synced {
-            self.blocked_peers = backend
-                .contacts_for_privacy()
-                .into_iter()
-                .filter(|p| backend.is_viewer_stories_blocked(p.peer_id))
-                .map(|p| p.peer_id)
-                .collect();
-            self.blocklist_synced = true;
+        // Both lists belong to the account and count for every story: what was ticked and not saved
+        // is not shown as if it were, and no old copy is saved over the new list.
+        if self.editing_list != Some(PrivacyPeerListKind::StoriesBlocklist) {
+            let blocked = backend.stories_blocklist();
+            self.blocklist_synced = blocked.is_some();
+            self.blocked_peers = blocked.unwrap_or_default().into_iter().collect();
+        }
+        if self.editing_list != Some(PrivacyPeerListKind::CloseFriends) {
+            self.close_friends = backend.close_friends().into_iter().collect();
         }
 
         if let Some(list_kind) = self.editing_list {
@@ -542,7 +548,9 @@ impl StoryPrivacyBox {
         }
 
         // Bulk hidden-stories blocklist row (`contacts.setBlocked(my_stories_from=true)`).
-        let blocklist_subtitle = if self.blocked_peers.is_empty() {
+        let blocklist_subtitle = if !self.blocklist_synced {
+            "Loading...".to_owned()
+        } else if self.blocked_peers.is_empty() {
             "No contacts blocked from stories".to_owned()
         } else if self.blocked_peers.len() == 1 {
             let only = *self.blocked_peers.iter().next().unwrap_or(&PeerId::ZERO);
@@ -584,8 +592,10 @@ impl StoryPrivacyBox {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // A list made without the one of the server would replace it.
                         if ui
-                            .add(
+                            .add_enabled(
+                                self.blocklist_synced,
                                 egui::Button::new(
                                     RichText::new("Manage Blocklist...")
                                         .size(11.5)
@@ -1618,7 +1628,12 @@ impl SendStoryBox {
         }
         self.preview_dirty = false;
         self.preview_texture = None;
-        if let Some(StoryUploadMedia::Photo { bytes, .. }) = &self.media
+        let picture = match &self.media {
+            Some(StoryUploadMedia::Photo { bytes, .. }) => Some(bytes),
+            Some(StoryUploadMedia::Video { thumb_bytes, .. }) => thumb_bytes.as_ref(),
+            None => None,
+        };
+        if let Some(bytes) = picture
             && let Ok((decoded, _)) = decode_photo_via_tg_media(bytes)
         {
             let img =

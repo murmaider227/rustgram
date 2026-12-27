@@ -34,8 +34,9 @@ use crate::core_types::dto::todo::{
 use crate::history::file_sending::{FileSendRights, OutgoingContent};
 pub use crate::history::pending_sends::{
     BackgroundFailure, EditDraft, EditStart, FinishedSubmit, ForwardDraft, LocalField, RefusedSend,
-    SendPlace, SubmitKind,
+    SendAction, SendPlace, SubmitKind,
 };
+use crate::history::places::{HeldRange, PageAt};
 use crate::history::sections_model::{
     AddPollOptionRequest, AdminLogAdmin, AdminLogEntry, AdminLogFilter, ContactAttachment,
     CreatePollRequest, ForumTopic, ForwardOptions, InlineBotResult, LinkPreviewData,
@@ -911,6 +912,8 @@ pub struct MessageSummaryEntry {
 /// silent/effect flags, inline bot attribution, translation, link preview, and comments counter).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MessageExtra {
+    /// The caption goes above the photo, video or file (`HistoryItem::invertMedia`).
+    pub caption_above: bool,
     /// Optional forum topic root id or discussion thread root msg id.
     pub thread_id: Option<MsgId>,
     /// Optional original peer id for Saved Messages per-chat sublists.
@@ -1017,7 +1020,7 @@ pub struct SenderNameStatus {
 }
 
 /// Rich chat history message item owned by the history view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryMessage {
     /// Message id within the peer's history.
     pub id: MsgId,
@@ -1349,6 +1352,8 @@ pub struct SendMessageExtended {
     /// The message is the text of the field, so the server drops the chat's draft with it
     /// (`SendAction::clearDraft`).
     pub clear_draft: bool,
+    /// The offer of a suggested post in the direct messages of a channel.
+    pub suggest: Option<crate::core_types::dto::monoforum::SuggestOptions>,
 }
 
 /// Windowed slice returned by [`HistoryBackend::load_slice_around`], `before`, or `after`.
@@ -1564,6 +1569,9 @@ pub struct ChatSearchPage {
     pub next_offset: Option<MsgId>,
 }
 
+/// Reads a photo; to be called on a thread of its own.
+pub type PhotoReader = Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>;
+
 pub trait HistoryBackend: Send {
     /// Version of what the read methods return for `peer`'s chat view (`peer_info`, the slices,
     /// pinned bar, typing, drafts, ...): it changes whenever their result may have changed, so a
@@ -1614,6 +1622,88 @@ pub trait HistoryBackend: Send {
         limit: usize,
     ) -> Loadable<HistorySlice> {
         Loadable::Ready(self.load_slice_after(peer_id, after_id, limit))
+    }
+
+    /// The chat whose messages `place` shows, once it is known: the discussion group for comments
+    /// (`ChatWidget::_repliesRoot->history()`), the chat of the place otherwise. What a person does
+    /// to a message of the place goes to this chat.
+    fn place_peer(&self, place: SendPlace) -> Option<PeerId> {
+        Some(place.thread.peer_id())
+    }
+
+    /// Version of what [`Self::place_now`] returns, like [`Self::chat_version`].
+    fn place_version(&self, place: SendPlace) -> u64 {
+        self.chat_version(self.place_peer(place).unwrap_or(place.thread.peer_id()))
+    }
+
+    /// A page of `place` (`ListDelegate::listSource`), without waiting: [`Loadable::Loading`]
+    /// while it is requested. Taking a page of a chat here leaves what
+    /// [`Self::drain_history_updates`] has for its main view alone.
+    fn place_page(
+        &self,
+        place: SendPlace,
+        at: PageAt,
+        before: usize,
+        after: usize,
+    ) -> Loadable<HistorySlice> {
+        crate::history::places::default_place_page(self, place, at, before, after)
+    }
+
+    /// The messages of `held` as they are now, with what came after them when the list reaches the
+    /// newest message. `None` when that is not known at the moment: the list stays as it is.
+    fn place_now(&self, place: SendPlace, held: HeldRange) -> Option<HistorySlice> {
+        crate::history::places::default_place_now(self, place, held)
+    }
+
+    /// Messages of `place` up to `max_id` were seen (`ListDelegate::listMarkReadTill`). Scheduled
+    /// messages and the chats of Saved Messages have no read state.
+    fn mark_place_read(&mut self, place: SendPlace, max_id: MsgId) {
+        if place.scheduled {
+            return;
+        }
+        let failed = match place.thread {
+            ThreadKey::Main(peer_id) => {
+                self.mark_history_read(peer_id, max_id);
+                None
+            }
+            ThreadKey::Topic {
+                peer_id,
+                topic_root_id: top,
+            }
+            | ThreadKey::Replies {
+                peer_id,
+                root_msg_id: top,
+            } => self.read_discussion(peer_id, top, max_id).err(),
+            ThreadKey::SavedSublist {
+                peer_id,
+                sublist_peer_id,
+            } => self.as_layer233_extras_mut().and_then(|extras| {
+                extras
+                    .mark_monoforum_sublist_read(peer_id, sublist_peer_id, max_id)
+                    .err()
+            }),
+        };
+        if let Some(error) = failed {
+            tracing::debug!(%error, "a place was not marked as read");
+        }
+    }
+
+    /// Tells the backend that a list shows `place`, or stopped showing it. Never waits.
+    fn set_place_open(&self, place: SendPlace, open: bool) {
+        let _ = (place, open);
+    }
+
+    /// [`Self::inline_media_descriptor`] for a message of `place`. Scheduled messages have numbers
+    /// of their own, which other messages of the chat have too.
+    fn place_media_descriptor(
+        &self,
+        place: SendPlace,
+        msg_id: MsgId,
+    ) -> Option<crate::core_types::dto::inline_media::InlineMediaDescriptor> {
+        if place.scheduled {
+            return None;
+        }
+        self.inline_media_descriptor(self.place_peer(place)?, msg_id)
     }
 
     /// Returns the authenticated user's peer id and display name.
@@ -1717,15 +1807,54 @@ pub trait HistoryBackend: Send {
         None
     }
 
-    /// Keeps the text of a field on this device; an empty one is forgotten.
-    fn save_local_field(&mut self, field: LocalField, text: &str) {
-        let _ = (field, text);
+    /// Keeps what is in a field on this device; `None` forgets it.
+    fn save_local_field(&mut self, field: LocalField, draft: Option<RichThreadDraft>) {
+        let _ = (field, draft);
     }
 
-    /// The text kept for a field.
-    fn load_local_field(&self, field: LocalField) -> String {
+    /// What is kept for a field.
+    fn load_local_field(&self, field: LocalField) -> Option<RichThreadDraft> {
         let _ = field;
-        String::new()
+        None
+    }
+
+    /// Stores the draft of the field of `place`, where drafts of such a place belong.
+    fn save_place_draft(&mut self, place: SendPlace, draft: Option<RichThreadDraft>) {
+        match place.local_field(self.self_peer().0) {
+            Some(field) => self.save_local_field(field, draft),
+            None => self.save_rich_draft(place.thread, draft),
+        }
+    }
+
+    /// The stored draft of the field of `place`.
+    fn load_place_draft(&self, place: SendPlace) -> Option<RichThreadDraft> {
+        match place.local_field(self.self_peer().0) {
+            Some(field) => self.load_local_field(field),
+            None => self.load_rich_draft(place.thread),
+        }
+    }
+
+    /// Drops the draft of `place` after its text was sent.
+    fn forget_place_draft(&mut self, place: SendPlace) {
+        match place.local_field(self.self_peer().0) {
+            Some(field) => self.save_local_field(field, None),
+            None => self.forget_sent_draft(place.thread),
+        }
+    }
+
+    /// Keeps the unfinished edit of a place on this device; `None` when it is saved or cancelled.
+    fn save_place_edit(&mut self, place: SendPlace, draft: Option<EditDraft>) {
+        if place.is_chat() {
+            self.save_edit_draft(place.thread.peer_id(), draft);
+        }
+    }
+
+    /// The unfinished edit of a place.
+    fn load_place_edit(&self, place: SendPlace) -> Option<EditDraft> {
+        place
+            .is_chat()
+            .then(|| self.load_edit_draft(place.thread.peer_id()))
+            .flatten()
     }
 
     /// Keeps the unfinished edit of a chat on this device; `None` when it is saved or cancelled.
@@ -1793,6 +1922,14 @@ pub trait HistoryBackend: Send {
 
     /// Reports a local typing/recording action for `peer_id`.
     fn send_typing(&mut self, peer_id: PeerId, action: TypingAction);
+
+    /// [`Self::send_typing`] in a topic or in comments (`SendProgressManager::update` with a
+    /// `topMsgId`). Nothing is told about the notes and the scheduled messages.
+    fn send_typing_in(&mut self, place: SendPlace, action: TypingAction) {
+        if place.is_chat() {
+            self.send_typing(place.thread.peer_id(), action);
+        }
+    }
 
     /// Toggles `emoji` reaction on `msg_id`, returning the updated reactions list.
     fn toggle_reaction(
@@ -1878,6 +2015,83 @@ pub trait HistoryBackend: Send {
         _options: ForwardOptions,
     ) -> Result<Vec<HistoryMessage>, String> {
         self.forward_messages(from_peer, msg_ids, to_peer)
+    }
+
+    /// [`Self::forward_messages_with_options`] into a place.
+    fn forward_messages_to(
+        &mut self,
+        from_peer: PeerId,
+        msg_ids: &[MsgId],
+        options: ForwardOptions,
+        action: &SendAction,
+    ) -> Result<Vec<HistoryMessage>, String> {
+        if action.place.is_chat() && action.schedule_date.is_none() {
+            let to_peer = action.peer_id();
+            return self.forward_messages_with_options(from_peer, msg_ids, to_peer, options);
+        }
+        let mut copies = Vec::with_capacity(msg_ids.len());
+        for &msg_id in msg_ids {
+            let page = self.load_slice_around(from_peer, msg_id, 0, 0);
+            let Some(source) = page.messages.into_iter().find(|m| m.id == msg_id) else {
+                continue;
+            };
+            let without_text = options.drop_media_captions && source.media.is_some();
+            let request = SendMessageExtended {
+                text: if without_text {
+                    TextWithEntities::default()
+                } else {
+                    source.text
+                },
+                media: source.media,
+                ..action.fill(SendMessageExtended::default())
+            };
+            copies.push(self.send_message_extended(action.peer_id(), request)?);
+        }
+        Ok(copies)
+    }
+
+    /// Sends a sticker as `action` says (`Api::SendExistingDocument`).
+    fn send_sticker_to(
+        &mut self,
+        document_id: tg_chat::DocumentId,
+        action: &SendAction,
+    ) -> Result<HistoryMessage, String> {
+        let label = self
+            .as_chat_helpers_backend()
+            .and_then(|helpers| helpers.sticker_document(document_id))
+            .map_or_else(
+                || format!("Sticker #{}", document_id.0),
+                |d| format!("{} [Sticker]", d.alt_emoji),
+            );
+        self.send_message_extended(action.peer_id(), action.text_request(label))
+    }
+
+    /// Sends a GIF as `action` says.
+    fn send_gif_to(
+        &mut self,
+        document_id: tg_chat::DocumentId,
+        title: &str,
+        action: &SendAction,
+    ) -> Result<HistoryMessage, String> {
+        let _ = document_id;
+        let request = action.text_request(format!("[GIF] {title}"));
+        self.send_message_extended(action.peer_id(), request)
+    }
+
+    /// Sends a poll as `action` says: into its place, as an answer, silently, later.
+    fn send_poll_to(
+        &mut self,
+        mut request: CreatePollRequest,
+        extras: Option<PollMessageExtras>,
+        action: &SendAction,
+    ) -> Result<HistoryMessage, String> {
+        request.silent |= action.silent;
+        request.schedule_date = action.schedule_date.or(request.schedule_date);
+        let (peer_id, thread) = (action.peer_id(), Some(action.place.thread));
+        match extras {
+            Some(extras) => self.send_poll_with_extras(peer_id, thread, request, extras),
+            None => self.send_poll(peer_id, thread, request),
+        }
     }
 
     /// Returns scheduled messages for `peer_id` (optionally scoped to a forum topic).
@@ -2081,8 +2295,13 @@ pub trait HistoryBackend: Send {
     }
 
     /// What kinds of files can be sent to `peer_id`, in `thread` if it is given.
-    fn file_send_rights(&self, _peer_id: PeerId, _thread: Option<ThreadKey>) -> FileSendRights {
-        FileSendRights::default()
+    fn file_send_rights(&self, peer_id: PeerId, thread: Option<ThreadKey>) -> FileSendRights {
+        let closed = matches!(thread, Some(ThreadKey::Topic { topic_root_id, .. })
+            if self.forum_topics(peer_id).iter().any(|t| t.root_id == topic_root_id && t.is_closed));
+        FileSendRights {
+            read_only: closed,
+            ..FileSendRights::default()
+        }
     }
 
     /// Returns slow mode configuration and active cooldown for `peer_id`.
@@ -2546,6 +2765,13 @@ pub trait HistoryBackend: Send {
         _msg_id: MsgId,
     ) -> crate::info::backend::SharedMediaThumb {
         crate::info::backend::SharedMediaThumb::Unavailable
+    }
+
+    /// Reads the photo of `msg_id` in its full size, for "Draw to Reply"
+    /// (`HistoryView::ResolveDrawToReplyImage`). The reader waits for the disk or the network,
+    /// so it runs on a thread. `None`: there is no photo to draw on.
+    fn photo_reader(&self, _peer_id: PeerId, _msg_id: MsgId) -> Option<PhotoReader> {
+        None
     }
 
     /// Starts the download of `msg_id`'s media file that is not downloaded automatically or
@@ -3105,6 +3331,18 @@ pub trait HistoryBackend: Send {
         Err("Sending saved music is unavailable.".to_owned())
     }
 
+    /// [`Self::send_saved_music`] into a place.
+    fn send_saved_music_to(
+        &mut self,
+        tracks: &[crate::info::backend::SavedMusicTrack],
+        action: &SendAction,
+    ) -> Result<Vec<HistoryMessage>, String> {
+        if !action.place.is_chat() || action.schedule_date.is_some() {
+            return Err("Music can't be sent there.".to_owned());
+        }
+        self.send_saved_music(action.peer_id(), tracks)
+    }
+
     /// Rewrites, translates, or proofreads a Layer-233 rich message via
     /// `messages.composeRichMessageWithAI`.
     fn compose_rich_message_with_ai(
@@ -3456,6 +3694,18 @@ pub trait Layer233ExtrasBackend {
         request: CreateTodoListRequest,
     ) -> Result<HistoryMessage, String>;
 
+    /// [`Self::create_todo_list`] into a place.
+    fn create_todo_list_to(
+        &mut self,
+        request: CreateTodoListRequest,
+        action: &SendAction,
+    ) -> Result<HistoryMessage, String> {
+        if !action.place.is_chat() || action.schedule_date.is_some() {
+            return Err("Checklists can't be sent there.".to_owned());
+        }
+        self.create_todo_list(action.peer_id(), request)
+    }
+
     /// Edits an existing checklist message (`messages.editMessage` with `inputMediaTodo`).
     fn edit_todo_list(
         &mut self,
@@ -3545,7 +3795,7 @@ pub trait Layer233ExtrasBackend {
 
     /// Loads messages belonging to one monoforum sublist (`messages.getSavedHistory`).
     fn monoforum_sublist_messages(
-        &mut self,
+        &self,
         monoforum_peer_id: PeerId,
         sublist_peer_id: PeerId,
     ) -> Vec<HistoryMessage>;
@@ -3567,6 +3817,19 @@ pub trait Layer233ExtrasBackend {
         text: TextWithEntities,
         suggest: Option<SuggestOptions>,
     ) -> Result<HistoryMessage, String>;
+
+    /// [`Self::send_monoforum_message`] as an answer to a message, with the chosen part of it. The
+    /// demo has no replies there and sends the text alone.
+    fn send_monoforum_reply(
+        &mut self,
+        monoforum_peer_id: PeerId,
+        sublist_peer_id: PeerId,
+        text: TextWithEntities,
+        suggest: Option<SuggestOptions>,
+        _reply: Option<(MsgId, Option<ReplyQuote>)>,
+    ) -> Result<HistoryMessage, String> {
+        self.send_monoforum_message(monoforum_peer_id, sublist_peer_id, text, suggest)
+    }
 
     /// Offers new terms for the suggested post `msg_id` (`Api::SendSuggest`): the post goes out
     /// again as an answer to itself, with `suggest` attached.

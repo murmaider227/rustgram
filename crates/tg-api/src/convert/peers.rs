@@ -6,11 +6,11 @@
 use tg_data::{
     AllowedReactions, AllowedReactionsType, Birthday, BlockStatus, BotCommand, BotInfo,
     BotVerifyDetails, CallId, CallsStatus, Channel, ChannelFlags, ChannelId, ChannelLocation, Chat,
-    ChatAdminRights, ChatBannedRights, ChatFlags, ChatId, ChatRestrictionsInfo, CollectibleId,
-    ColorCollectibleAccent, ContactStatus, DialogKey, DocumentId, EmojiStatus, LastseenStatus,
-    LoadedStatus, MsgId, PeerBarSettings, PeerCommon, PeerId, PeerNotifySettings, PeerUpdateFlags,
-    PhotoId, ProfileTab, ReactionId, Session, StarsRating, UnavailableReason, User, UserFlags,
-    UserId, UserStatusInput, Username,
+    ChatAdminRights, ChatBannedRights, ChatFlags, ChatId, ChatRestrictionsInfo, ChatWallPaper,
+    ChatWallPaperFile, CollectibleId, ColorCollectibleAccent, ContactStatus, DialogKey, DocumentId,
+    EmojiStatus, LastseenStatus, LoadedStatus, MsgId, PeerBarSettings, PeerCommon, PeerId,
+    PeerNotifySettings, PeerUpdateFlags, PhotoId, ProfileTab, ReactionId, Session, StarsRating,
+    UnavailableReason, User, UserFlags, UserId, UserStatusInput, Username,
 };
 use tg_tl::{enums as tl_enums, types as tl_types};
 
@@ -614,6 +614,61 @@ fn peer_bar_settings_from_tl(settings: &tl_enums::PeerSettings) -> PeerBarSettin
     out
 }
 
+/// The wallpaper of a chat (`Data::WallPaper::Create`).
+#[must_use]
+pub fn chat_wallpaper_from_tl(paper: &tl_enums::WallPaper) -> ChatWallPaper {
+    let (mut out, settings) = match paper {
+        tl_enums::WallPaper::WallPaper(p) => {
+            let file = match &p.document {
+                tl_enums::Document::Document(d) => Some(ChatWallPaperFile {
+                    id: d.id,
+                    access_hash: d.access_hash,
+                    file_reference: d.file_reference.clone(),
+                    dc_id: d.dc_id,
+                    mime_type: d.mime_type.clone(),
+                    size: d.size,
+                }),
+                tl_enums::Document::Empty(_) => None,
+            };
+            let out = ChatWallPaper {
+                id: p.id as u64,
+                access_hash: p.access_hash as u64,
+                slug: p.slug.clone(),
+                pattern: p.pattern,
+                dark: p.dark,
+                file,
+                ..ChatWallPaper::default()
+            };
+            (out, &p.settings)
+        }
+        tl_enums::WallPaper::NoFile(p) => {
+            let out = ChatWallPaper {
+                id: p.id as u64,
+                dark: p.dark,
+                ..ChatWallPaper::default()
+            };
+            (out, &p.settings)
+        }
+    };
+    if let Some(tl_enums::WallPaperSettings::WallPaperSettings(s)) = settings {
+        out.blur = s.blur;
+        out.motion = s.motion;
+        out.colors = [
+            s.background_color,
+            s.second_background_color,
+            s.third_background_color,
+            s.fourth_background_color,
+        ]
+        .into_iter()
+        .map_while(|color| color)
+        .collect();
+        out.intensity = s.intensity;
+        out.rotation = s.rotation;
+        out.emoticon = s.emoticon.clone().unwrap_or_default();
+    }
+    out
+}
+
 fn chat_theme_token_from_tl(theme: Option<&tl_enums::ChatTheme>) -> String {
     match theme {
         Some(tl_enums::ChatTheme::ChatTheme(t)) => t.emoticon.clone(),
@@ -991,6 +1046,11 @@ pub fn apply_tl_user_full(session: &mut Session, tl_full: &tl_enums::UserFull) -
     user.common.bar_settings = peer_bar_settings_from_tl(&f.settings);
     user.common.messages_ttl = f.ttl_period.unwrap_or(0);
     user.common.theme_token = chat_theme_token_from_tl(f.theme.as_ref());
+    user.common.wallpaper = f
+        .wallpaper
+        .as_ref()
+        .map(chat_wallpaper_from_tl)
+        .map(Box::new);
     user.common.main_profile_tab = profile_tab_from_tl(f.main_tab.as_ref());
     user.common_chats_count = f.common_chats_count;
     user.peer_gifts_count = f.stargifts_count.unwrap_or(0);
@@ -1702,6 +1762,11 @@ pub fn apply_tl_chat_full(session: &mut Session, tl_full: &tl_enums::ChatFull) -
             let notify = peer_notify_settings_from_tl(&f.notify_settings);
             ch.common.messages_ttl = f.ttl_period.unwrap_or(0);
             ch.common.theme_token = f.theme_emoticon.clone().unwrap_or_default();
+            ch.common.wallpaper = f
+                .wallpaper
+                .as_ref()
+                .map(chat_wallpaper_from_tl)
+                .map(Box::new);
             ch.common.main_profile_tab = profile_tab_from_tl(f.main_tab.as_ref());
             ch.common.block_status = if f.blocked {
                 BlockStatus::Blocked

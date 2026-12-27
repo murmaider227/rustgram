@@ -36,8 +36,8 @@ use crate::contacts::{
 };
 use crate::convert::{
     apply_tl_chat_full, apply_tl_dialog, apply_tl_message, apply_tl_peer_dialogs_for_folder,
-    apply_tl_users_and_chats, dialog_filter_from_tl, dialog_key_from_tl, draft_from_tl,
-    emoji_status_from_tl, entities_from_tl_for_text, input_channel_for,
+    apply_tl_users_and_chats, chat_wallpaper_from_tl, dialog_filter_from_tl, dialog_key_from_tl,
+    draft_from_tl, emoji_status_from_tl, entities_from_tl_for_text, input_channel_for,
     message_from_short_chat_message, message_from_short_message, message_from_tl,
     message_media_from_tl, message_peer_loaded, peer_id_from_tl, peer_notify_settings_from_tl,
     reactions_from_tl, short_chat_message_data_loaded, short_message_data_loaded,
@@ -1975,6 +1975,35 @@ impl UpdatesHandler {
                 // (`api/api_updates.cpp:2270-2275`).
                 let peer_id = peer_id_from_tl(&u.peer_id);
                 session.set_peer_blocked(peer_id, u.blocked);
+            }
+            tl_enums::Update::MessageExtendedMedia(u) => {
+                // `MediaInvoice::updateExtendedMedia`: a paid post was unlocked.
+                let peer_id = peer_id_from_tl(&u.peer);
+                let full_id = FullMsgId::new(peer_id, MsgId(i64::from(u.msg_id)));
+                let items: Vec<_> = u
+                    .extended_media
+                    .iter()
+                    .map(crate::convert::media::extended_media_from_tl)
+                    .collect();
+                if session.set_extended_media(full_id, items) {
+                    session
+                        .changes()
+                        .message_updated(full_id, MessageUpdateFlags::EDITED);
+                }
+            }
+            tl_enums::Update::PeerWallpaper(u) => {
+                // Match `mtpc_updatePeerWallpaper` (`PeerData::setWallPaper`).
+                let peer_id = peer_id_from_tl(&u.peer);
+                if let Some(peer) = session.peer_mut(peer_id) {
+                    peer.common_mut().wallpaper = u
+                        .wallpaper
+                        .as_ref()
+                        .map(chat_wallpaper_from_tl)
+                        .map(Box::new);
+                    session
+                        .changes()
+                        .peer_updated(peer_id, PeerUpdateFlags::CHAT_WALLPAPER);
+                }
             }
             tl_enums::Update::Privacy(u) => {
                 // Match `Updates::applyUpdateNoPtsCheck(updatePrivacy)`

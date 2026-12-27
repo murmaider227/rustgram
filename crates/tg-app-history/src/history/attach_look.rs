@@ -1315,18 +1315,18 @@ impl AttachFilesBoxState {
     /// The right click on "Send" (`SetupMenuAndShortcuts`).
     fn send_rows(&self) -> Vec<EntryMenuRow> {
         let icons = &st::default_compose_icons;
-        let mut rows = vec![
-            EntryMenuRow::action(
-                "silent",
-                tr::lng_send_silent_message(),
-                Some(icons.menu_mute),
-            ),
-            EntryMenuRow::action(
+        let mut rows = vec![EntryMenuRow::action(
+            "silent",
+            tr::lng_send_silent_message(),
+            Some(icons.menu_mute),
+        )];
+        if !self.never_later {
+            rows.push(EntryMenuRow::action(
                 "schedule",
                 tr::lng_schedule_message(),
                 Some(icons.menu_schedule),
-            ),
-        ];
+            ));
+        }
         let media = self.media_rows();
         if !media.is_empty() {
             rows.push(EntryMenuRow::ExpandedSeparator);

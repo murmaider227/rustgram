@@ -71,7 +71,7 @@ impl HistoryWidget {
         peer_kind: PeerKind,
     ) {
         if !self.thanos_policy().allows_effect() {
-            self.inner.remove_messages(ids, peer_kind);
+            self.list_mut().remove_messages(ids, peer_kind);
             return;
         }
         match self.pending_dissolve.as_mut() {
@@ -124,7 +124,7 @@ impl HistoryWidget {
         let policy = self.thanos_policy();
         if !policy.allows_effect() {
             // Effects were turned off while the messages waited.
-            self.inner.remove_messages(&pending.ids, peer_kind);
+            self.list_mut().remove_messages(&pending.ids, peer_kind);
             return;
         }
         if let Some(shot) = shot {
@@ -132,14 +132,14 @@ impl HistoryWidget {
                 .ids
                 .iter()
                 .filter(|id| {
-                    self.inner
+                    self.list()
                         .messages()
                         .iter()
                         .any(|m| m.id == **id && m.id.0 > 0 && !m.is_service())
                 })
                 .filter_map(|id| {
-                    let rect = self.inner.last_painted_bubble_rect(*id)?;
-                    let corners = self.inner.bubble_corners(*id);
+                    let rect = self.list().last_painted_bubble_rect(*id)?;
+                    let corners = self.list().bubble_corners(*id);
                     visible_part(rect, corners, list_rect)
                 })
                 .collect();
@@ -153,7 +153,7 @@ impl HistoryWidget {
             }
         }
         let now_ms = ctx.input(|i| i.time) * 1000.0;
-        self.inner
+        self.list_mut()
             .remove_messages_collapsing(&pending.ids, peer_kind, now_ms);
         ctx.request_repaint();
     }

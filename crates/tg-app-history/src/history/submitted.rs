@@ -1,7 +1,9 @@
 //! Forwards, polls, checklists, captions and scheduled messages the server answers later: what the
 //! view says then, and how it gives refused content back (`ApiWrap::sendMessageFail`).
 
-use tg_app_core::history::backend::{ForwardDraft, HistoryBackend, HistoryMessage, SubmitKind};
+use tg_app_core::history::backend::{
+    ForwardDraft, HistoryBackend, HistoryMessage, SendPlace, SubmitKind,
+};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_core::user_error;
 
@@ -23,13 +25,16 @@ pub(super) enum SubmittedContent {
 
 /// Forwards, a poll or a checklist the server has not answered yet.
 pub(super) struct SubmittedMessages {
-    peer_id: PeerId,
-    local_ids: Vec<MsgId>,
+    /// The place whose field they are from.
+    place: SendPlace,
+    /// The chat they are in (the discussion group for comments).
+    pub(super) peer_id: PeerId,
+    pub(super) local_ids: Vec<MsgId>,
     /// They wait in the list of scheduled messages, not in the chat.
     scheduled: bool,
     content: SubmittedContent,
     /// The server refused; the content waits until its chat is open and has room for it.
-    refused: bool,
+    pub(super) refused: bool,
 }
 
 impl HistoryWidget {
@@ -37,7 +42,7 @@ impl HistoryWidget {
     /// are sent already.
     pub(super) fn remember_submitted(
         &mut self,
-        peer_id: PeerId,
+        place: SendPlace,
         messages: &[HistoryMessage],
         content: SubmittedContent,
     ) -> bool {
@@ -50,7 +55,8 @@ impl HistoryWidget {
             return false;
         }
         self.submitted_messages.push(SubmittedMessages {
-            peer_id,
+            place,
+            peer_id: messages[0].peer_id,
             local_ids,
             scheduled: messages.iter().any(|m| m.extra.scheduled_date.is_some()),
             content,
@@ -69,22 +75,8 @@ impl HistoryWidget {
         backend: &dyn HistoryBackend,
         now_secs: f64,
     ) {
-        // The box may have been closed and opened again: only the answer to its last caption is for
-        // the box on screen.
-        let captioned_again = kind == SubmitKind::Caption && self.caption_answered(peer_id, msg_id);
-        if kind == SubmitKind::Caption
-            && !captioned_again
-            && let Some(open) = &mut self.edit_caption_box
-            && (open.peer_id, open.msg_id) == (peer_id, msg_id)
-            && open.saving
-        {
-            // `EditCaptionBox::save`: the box closes once the server has it and stays open with
-            // its text otherwise.
-            open.saving = false;
-            if error.is_none() {
-                self.edit_caption_box = None;
-            }
-        }
+        let captioned_again = kind == SubmitKind::Caption
+            && self.caption_box_answered((peer_id, msg_id), error.is_some());
         let submitted = self
             .submitted_messages
             .iter()
@@ -111,7 +103,11 @@ impl HistoryWidget {
             return;
         }
         let from_here = submitted.map(|index| self.submitted_messages.remove(index));
-        if peer_id != self.active_peer {
+        let on_screen = match &from_here {
+            Some(submitted) => submitted.place == self.field_place(),
+            None => peer_id == self.active_peer,
+        };
+        if !on_screen {
             return;
         }
         let done = match kind {
@@ -138,6 +134,47 @@ impl HistoryWidget {
         self.show_toast(done, now_secs);
     }
 
+    /// Whether the box with the caption of a photo or file is open.
+    #[must_use]
+    pub const fn is_caption_box_open(&self) -> bool {
+        self.edit_caption_box.is_some()
+    }
+
+    /// The open caption box was submitted and waits for the server (tests). `false` without one.
+    #[doc(hidden)]
+    pub fn wait_for_caption(&mut self) -> bool {
+        let Some(open) = &mut self.edit_caption_box else {
+            return false;
+        };
+        open.saving = true;
+        self.submitted_captions.push((open.peer_id, open.msg_id));
+        true
+    }
+
+    /// The server answered a new caption. Returns whether another one is still to come.
+    pub(super) fn caption_box_answered(
+        &mut self,
+        (peer_id, msg_id): (PeerId, MsgId),
+        refused: bool,
+    ) -> bool {
+        // The box may have been closed and opened again: only the answer to its last caption is for
+        // the box on screen.
+        let captioned_again = self.caption_answered(peer_id, msg_id);
+        if !captioned_again
+            && let Some(open) = &mut self.edit_caption_box
+            && (open.peer_id, open.msg_id) == (peer_id, msg_id)
+            && open.saving
+        {
+            // `EditCaptionBox::save`: the box closes once the server has it and stays open with
+            // its text otherwise.
+            open.saving = false;
+            if !refused {
+                self.edit_caption_box = None;
+            }
+        }
+        captioned_again
+    }
+
     /// The answers for one message come in the order its captions were saved, so this one is for
     /// the oldest. Returns whether another one is still to come.
     fn caption_answered(&mut self, peer_id: PeerId, msg_id: MsgId) -> bool {
@@ -150,9 +187,9 @@ impl HistoryWidget {
 
     /// Keeps every forward bar for the next start.
     pub(super) fn save_forward_bars(&mut self, backend: &mut dyn HistoryBackend) {
-        if matches!(self.compose.mode, ComposeMode::Forward { .. }) {
-            self.forward_drafts
-                .insert(self.active_peer, self.compose.mode.clone());
+        let bar = self.chat_compose_mut().mode.clone();
+        if matches!(bar, ComposeMode::Forward { .. }) {
+            self.forward_drafts.insert(self.active_peer, bar);
         }
         for (&peer_id, bar) in &self.forward_drafts {
             if let ComposeMode::Forward {
@@ -180,9 +217,7 @@ impl HistoryWidget {
         backend: &mut dyn HistoryBackend,
         now_secs: f64,
     ) {
-        let busy = !matches!(self.compose.mode, ComposeMode::Normal)
-            || self.compose.recording_voice
-            || self.compose.voice_recorder.is_active();
+        let busy = !matches!(self.compose.mode, ComposeMode::Normal) || self.compose.is_recording();
         if busy || now_secs < self.forward_bar_check {
             return;
         }
@@ -212,20 +247,24 @@ impl HistoryWidget {
                 || s.local_ids
                     .iter()
                     .any(|&id| self.find_loaded_message(id).is_some());
-            s.refused && s.peer_id == self.active_peer && free && shown
+            s.refused && s.place == self.field_place() && free && shown
         });
         let Some(index) = ready else {
             return;
         };
         let SubmittedMessages {
+            place,
             peer_id,
             local_ids,
             content,
             ..
         } = self.submitted_messages.remove(index);
-        let _ = backend.delete_messages(peer_id, &local_ids, false);
+        if place.is_chat() {
+            let _ = backend.delete_messages(peer_id, &local_ids, false);
+        }
         backend.discard_refused_send(&local_ids);
         self.remove_local_messages(&local_ids, backend);
+        self.list_mut().look_again();
         match content {
             SubmittedContent::Forward(mode) => {
                 self.compose.mode = mode;

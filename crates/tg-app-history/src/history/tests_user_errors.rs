@@ -57,9 +57,27 @@ pub(super) struct FailingBackend {
     pub(super) rights: tg_app_core::history::file_sending::FileSendRights,
     pub(super) slow: tg_app_core::history::sections_model::SlowModeState,
     stashes: super::compose_stash::ComposeStashStore,
+    /// The photo every message has for "Draw to Reply".
+    pub(super) photo: Option<Vec<u8>>,
 }
 
 impl HistoryBackend for FailingBackend {
+    fn photo_reader(
+        &self,
+        _: PeerId,
+        _: MsgId,
+    ) -> Option<tg_app_core::history::backend::PhotoReader> {
+        let photo = self.photo.clone()?;
+        let window = std::thread::current().id();
+        Some(Box::new(move || {
+            assert_ne!(
+                window,
+                std::thread::current().id(),
+                "read on the window's thread"
+            );
+            Ok(photo)
+        }))
+    }
     fn self_peer(&self) -> (PeerId, String) {
         self.inner.self_peer()
     }
@@ -271,10 +289,17 @@ impl HistoryBackend for FailingBackend {
     ) -> Option<tg_app_core::core_types::dto::rich_message::RichMessagePayload> {
         self.inner.load_article_draft(peer_id)
     }
-    fn save_local_field(&mut self, field: LocalField, text: &str) {
-        self.inner.save_local_field(field, text);
+    fn save_local_field(
+        &mut self,
+        field: LocalField,
+        draft: Option<tg_app_core::core_types::dto::rich_compose::RichThreadDraft>,
+    ) {
+        self.inner.save_local_field(field, draft);
     }
-    fn load_local_field(&self, field: LocalField) -> String {
+    fn load_local_field(
+        &self,
+        field: LocalField,
+    ) -> Option<tg_app_core::core_types::dto::rich_compose::RichThreadDraft> {
         self.inner.load_local_field(field)
     }
     fn draft_may_be_sent(&self, thread: ThreadKey) -> bool {

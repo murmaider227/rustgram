@@ -70,6 +70,8 @@ pub struct LiveThemeColors {
     pub accent: Option<Color>,
     /// Finalized `tg-theme` palette.
     pub palette: ThemePalette,
+    /// The palette is that of a theme from a file or the cloud, not of `kind`.
+    pub is_file_theme: bool,
 }
 
 impl LiveThemeColors {
@@ -81,6 +83,7 @@ impl LiveThemeColors {
             kind,
             accent,
             palette,
+            is_file_theme: false,
         }
     }
 
@@ -92,10 +95,30 @@ impl LiveThemeColors {
 
     /// Rebuilds the palette if `kind` or `accent` changed.
     pub fn update(&mut self, kind: EmbeddedType, accent: Option<Color>) {
-        if self.kind != kind || self.accent != accent {
+        if self.kind != kind || self.accent != accent || self.is_file_theme {
+            self.is_file_theme = false;
             self.kind = kind;
             self.accent = accent;
             self.palette = prepare_embedded_palette(kind, accent).unwrap_or_default();
+        }
+    }
+
+    /// Follows the theme of the window: a built-in one, or the palette of a file theme.
+    pub fn follow(
+        &mut self,
+        kind: EmbeddedType,
+        accent: Option<Color>,
+        file_theme: Option<&ThemePalette>,
+    ) {
+        let Some(palette) = file_theme else {
+            self.update(kind, accent);
+            return;
+        };
+        self.kind = kind;
+        self.accent = accent;
+        if !self.is_file_theme || self.palette != *palette {
+            self.is_file_theme = true;
+            self.palette = palette.clone();
         }
     }
 

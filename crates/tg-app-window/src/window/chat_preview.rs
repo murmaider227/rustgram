@@ -12,7 +12,7 @@ use std::path::Path;
 
 use egui::{
     Align2, Area, Color32, CornerRadius, CursorIcon, Id, Key, Order, Pos2, Rect, ResizeDirection,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+    Sense, Stroke, StrokeKind, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
 use serde::{Deserialize, Serialize};
 use tg_platform::frameless::{
@@ -22,8 +22,11 @@ use tg_platform::frameless::{
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::tg_style::st;
 
+use super::chat_window_lists::{PreviewList, WindowLists};
+use tg_app_core::history::backend::HistoryBackend;
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::PeerId;
+use tg_app_history::history::place_list::PlaceLook;
 
 /// Delay in seconds before a hovered dialog row triggers [`ChatPreviewManager`].
 pub const CHAT_PREVIEW_HOVER_DELAY_SECS: f64 = 0.45;
@@ -49,19 +52,6 @@ pub const CHAT_SWITCH_TILE_SIZE: Vec2 = Vec2::new(88.0, 96.0);
 /// Filename used to persist separate saved chat windows inside `tdata/`.
 pub const SAVED_WINDOWS_FILENAME: &str = "saved-windows.json";
 
-/// Compact message bubble displayed inside the hover chat preview card.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatPreviewMessage {
-    /// Sender display name (empty for outgoing or 1:1 incoming).
-    pub sender: String,
-    /// Preview message body text.
-    pub text: String,
-    /// Formatted short timestamp (e.g. `"14:32"`).
-    pub time_text: String,
-    /// Whether the message was sent by the current user.
-    pub outgoing: bool,
-}
-
 /// Snapshot of a chat rendered inside [`ChatPreviewOverlay`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatPreviewData {
@@ -79,8 +69,6 @@ pub struct ChatPreviewData {
     pub unread_count: u32,
     /// Whether notifications are muted.
     pub muted: bool,
-    /// Recent messages ordered oldest to newest.
-    pub messages: Vec<ChatPreviewMessage>,
 }
 
 /// Action emitted by [`ChatPreviewManager::show`].
@@ -104,6 +92,8 @@ pub enum ChatPreviewAction {
 pub struct ChatPreviewManager {
     scheduled: Option<(PeerId, Pos2, f64)>,
     active: Option<(ChatPreviewData, Pos2)>,
+    /// The messages of the previewed chat.
+    list: Option<(PeerId, PreviewList)>,
 }
 
 impl ChatPreviewManager {
@@ -113,6 +103,7 @@ impl ChatPreviewManager {
         Self {
             scheduled: None,
             active: None,
+            list: None,
         }
     }
 
@@ -172,8 +163,21 @@ impl ChatPreviewManager {
         ctx: &egui::Context,
         viewport_rect: Rect,
         palette: &Palette,
+        backend: &mut dyn HistoryBackend,
     ) -> Option<ChatPreviewAction> {
+        let previewed = self.active.as_ref().map(|(data, _)| data.peer_id);
+        if self
+            .list
+            .as_ref()
+            .is_some_and(|(peer_id, _)| Some(*peer_id) != previewed)
+            && let Some((_, list)) = self.list.take()
+        {
+            list.close(&*backend);
+        }
         let (data, anchor) = self.active.clone()?;
+        let (_, list) = self
+            .list
+            .get_or_insert_with(|| (data.peer_id, PreviewList::new(data.peer_id, &*backend)));
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.close();
@@ -250,58 +254,25 @@ impl ChatPreviewManager {
 
                         ui.separator();
 
-                        // Scrollable message preview list.
+                        // The messages, as the chat shows them.
                         let msg_h = (card_size.y - 126.0).max(80.0);
-                        ScrollArea::vertical()
-                            .id_salt(("chat_preview_msgs", data.peer_id.0))
-                            .max_height(msg_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if data.messages.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("No messages yet")
-                                            .color(palette.window_sub_text_fg),
-                                    );
-                                } else {
-                                    for msg in &data.messages {
-                                        let bubble_bg = if msg.outgoing {
-                                            palette.msg_out_bg
-                                        } else {
-                                            palette.msg_in_bg
-                                        };
-                                        egui::Frame::NONE
-                                            .fill(bubble_bg)
-                                            .corner_radius(CornerRadius::same(8))
-                                            .inner_margin(egui::Margin::symmetric(8, 5))
-                                            .show(ui, |ui| {
-                                                if !msg.sender.is_empty() && !msg.outgoing {
-                                                    ui.label(
-                                                        egui::RichText::new(&msg.sender)
-                                                            .font(font_id_from_style(
-                                                                st::semibold_font,
-                                                            ))
-                                                            .color(palette.window_active_text_fg),
-                                                    );
-                                                }
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&msg.text)
-                                                            .font(font_id_from_style(
-                                                                st::normal_font,
-                                                            ))
-                                                            .color(palette.window_fg),
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(&msg.time_text)
-                                                            .size(11.0)
-                                                            .color(palette.window_sub_text_fg),
-                                                    );
-                                                });
-                                            });
-                                        ui.add_space(4.0);
-                                    }
-                                }
-                            });
+                        let (list_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), msg_h),
+                            Sense::hover(),
+                        );
+                        let colors =
+                            tg_app_history::history::theme::HistoryColors::from_palette(palette);
+                        let look = PlaceLook {
+                            colors: &colors,
+                            palette,
+                            wide: false,
+                        };
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+                            ui.set_clip_rect(list_rect);
+                            if list.show(ui, list_rect, &look, backend) {
+                                action = Some(ChatPreviewAction::OpenChat(data.peer_id));
+                            }
+                        });
 
                         ui.separator();
 
@@ -675,9 +646,9 @@ pub struct SavedChatWindow {
     pub width: f32,
     /// Last known window height in logical pixels.
     pub height: f32,
-    /// Text in the field of this window (the draft of its chat).
-    #[serde(default, skip_serializing)]
-    pub draft_text: String,
+    /// Screenshots of this window are blocked at the moment.
+    #[serde(skip)]
+    pub protected: bool,
 }
 
 impl SavedChatWindow {
@@ -691,7 +662,7 @@ impl SavedChatWindow {
             topic_root_id: 0,
             width: 520.0,
             height: 640.0,
-            draft_text: String::new(),
+            protected: false,
         }
     }
 
@@ -709,13 +680,6 @@ impl SavedChatWindow {
 /// Action emitted from a separate chat viewport window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeparateWindowAction {
-    /// User sent a text message from a separate chat window.
-    SendMessage {
-        /// Target peer ID.
-        peer_id: PeerId,
-        /// Message body text.
-        text: String,
-    },
     /// User closed the separate window.
     Closed(PeerId),
 }
@@ -726,9 +690,7 @@ pub enum SeparateWindowAction {
 pub struct SavedWindowsManager {
     pub(super) open: Vec<SavedChatWindow>,
     pub(super) closed: VecDeque<SavedChatWindow>,
-    pub(super) fields: super::chat_window_drafts::WindowFields,
-    pub(super) doubt: bool,
-    pub(super) files: super::chat_window_files::WindowFiles,
+    pub(super) lists: super::chat_window_lists::WindowLists,
     restore_on_launch: bool,
 }
 
@@ -834,36 +796,43 @@ impl SavedWindowsManager {
     }
 
     /// Renders every open separate chat window in its own `egui` immediate viewport.
-    pub fn show_viewports<F>(
+    pub fn show_viewports(
         &mut self,
         ctx: &egui::Context,
         palette: &Palette,
-        mut fetch_messages: F,
-    ) -> Vec<SeparateWindowAction>
-    where
-        F: FnMut(PeerId) -> Vec<ChatPreviewMessage>,
-    {
+        wide: bool,
+        backend: &mut dyn HistoryBackend,
+    ) -> Vec<SeparateWindowAction> {
+        self.lists.keep_only(&self.open, backend);
         let mut actions = Vec::new();
         let mut closed_peers = Vec::new();
         let colors = tg_app_history::history::theme::HistoryColors::from_palette(palette);
 
+        let look = PlaceLook {
+            colors: &colors,
+            palette,
+            wide,
+        };
         for win in &mut self.open {
-            let desk = self.files.of(win);
+            let lists = &mut self.lists;
+            lists.of(win);
+            let mut asked = None;
             let peer_id = PeerId(win.peer_id);
             let viewport_id = win.viewport_id();
             let builder = ViewportBuilder::default()
                 .with_title(format!("{} — Rustgram", win.title))
                 .with_inner_size([win.width, win.height])
                 .with_min_inner_size([320.0, 360.0]);
-            let messages = fetch_messages(peer_id);
 
             ctx.show_viewport_immediate(viewport_id, builder, |vp_ui, _| {
                 if vp_ui.ctx().input(|i| i.viewport().close_requested()) {
-                    closed_peers.push(peer_id);
-                    return;
+                    if lists.may_close(win) {
+                        closed_peers.push(peer_id);
+                        return;
+                    }
+                    vp_ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
                 }
-                desk.begin(vp_ui, win);
-
+                lists.take_keys(vp_ui, win);
                 egui::Panel::top(("sep_chat_header", win.peer_id))
                     .frame(
                         egui::Frame::NONE
@@ -880,7 +849,7 @@ impl SavedWindowsManager {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("Close").clicked() {
+                                    if ui.small_button("Close").clicked() && lists.may_close(win) {
                                         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                                         closed_peers.push(peer_id);
                                     }
@@ -889,73 +858,27 @@ impl SavedWindowsManager {
                         });
                     });
 
-                egui::Panel::bottom(("sep_chat_compose", win.peer_id))
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(palette.window_bg)
-                            .inner_margin(egui::Margin::symmetric(10, 8)),
-                    )
-                    .show(vp_ui, |ui| {
-                        ui.horizontal(|ui| {
-                            desk.button.show(ui, &colors);
-                            let field = super::chat_window_files::field_id(win);
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut win.draft_text)
-                                    .id(field)
-                                    .hint_text("Write a message...")
-                                    .desired_width((ui.available_width() - 64.0).max(120.0)),
-                            );
-                            let send_enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                            if (ui.button("Send").clicked() || send_enter)
-                                && !win.draft_text.trim().is_empty()
-                            {
-                                let text = std::mem::take(&mut win.draft_text);
-                                actions.push(SeparateWindowAction::SendMessage { peer_id, text });
-                            }
-                        });
-                    });
-
+                let whole = vp_ui.ctx().content_rect();
                 egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(palette.chat_canvas_bg)
-                            .inner_margin(egui::Margin::same(10)),
-                    )
+                    .frame(egui::Frame::NONE.fill(palette.chat_canvas_bg))
                     .show(vp_ui, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt(("sep_chat_scroll", win.peer_id))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                for msg in &messages {
-                                    let bg = if msg.outgoing {
-                                        palette.msg_out_bg
-                                    } else {
-                                        palette.msg_in_bg
-                                    };
-                                    egui::Frame::NONE
-                                        .fill(bg)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(egui::Margin::symmetric(10, 6))
-                                        .show(ui, |ui| {
-                                            if !msg.sender.is_empty() && !msg.outgoing {
-                                                ui.label(
-                                                    egui::RichText::new(&msg.sender)
-                                                        .font(font_id_from_style(st::semibold_font))
-                                                        .color(palette.window_active_text_fg),
-                                                );
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(&msg.text)
-                                                    .color(palette.window_fg),
-                                            );
-                                        });
-                                    ui.add_space(6.0);
-                                }
-                            });
+                        let rect = ui.max_rect();
+                        let view = lists.of(win);
+                        asked = WindowLists::show(view, ui, (whole, rect), win, &look, backend);
                     });
-                desk.end(vp_ui, win, &colors);
+                lists.show_helpers(vp_ui, win, asked.as_ref(), &look, backend);
+                if lists.ask_about_recording(vp_ui, win, &look, backend) {
+                    vp_ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    closed_peers.push(peer_id);
+                }
+                // A view-once message is not for screenshots, in whatever window it is open.
+                let protect = lists.of(win).is_view_once_open();
+                if std::mem::replace(&mut win.protected, protect) != protect {
+                    let command = ViewportCommand::ContentProtected(protect);
+                    vp_ui.ctx().send_viewport_cmd(command);
+                }
             });
+            self.lists.note(win.peer_id, asked);
         }
 
         for peer in closed_peers {
@@ -1437,8 +1360,6 @@ pub struct WindowShellExtras {
     pub frameless: FramelessTitleBarState,
     /// Saved-window restore offer and persistence (`window_restore_shell`, WP-40).
     pub restore: RestoreWindowsHost,
-    /// Messages sent from separate windows this frame.
-    pub outgoing: Vec<(PeerId, String)>,
     /// "Mark Read" or "Mute" / "Unmute" clicked in the chat preview this frame.
     pub preview_request: Option<ChatPreviewAction>,
 }
@@ -1501,12 +1422,6 @@ impl WindowShellExtras {
                     color_index: tg_ui::userpic::decide_color_index(d.peer.id.bare()),
                     unread_count: d.unread_count,
                     muted: d.peer.muted,
-                    messages: vec![ChatPreviewMessage {
-                        sender: d.last_sender.clone().unwrap_or_default(),
-                        text: d.last_message.clone(),
-                        time_text: String::new(),
-                        outgoing: false,
-                    }],
                 };
                 self.chat_preview.show_data(data, Pos2::new(340.0, 96.0));
             }
@@ -1518,8 +1433,7 @@ impl WindowShellExtras {
 
     /// Renders active preview / switcher overlays and separate chat viewports.
     ///
-    /// `dialogs` builds the main chat list. It is called only when a separate chat window opens
-    /// (for its title) or is open (for its preview), so a frame without one never builds the list.
+    /// None of them needs the chat list: titles and messages come from the chats themselves.
     ///
     /// Returns an optional `PeerId` to open in the main window if the user selected one.
     pub fn show_overlays(
@@ -1527,18 +1441,18 @@ impl WindowShellExtras {
         ctx: &egui::Context,
         viewport_rect: Rect,
         palette: &Palette,
-        dialogs: &mut dyn FnMut() -> std::sync::Arc<Vec<tg_app_core::stand_in::types::DialogEntry>>,
+        wide: bool,
+        backend: &mut dyn HistoryBackend,
     ) -> Option<PeerId> {
         let mut open_peer = None;
 
-        if let Some(act) = self.chat_preview.show(ctx, viewport_rect, palette) {
+        if let Some(act) = self.chat_preview.show(ctx, viewport_rect, palette, backend) {
             match act {
                 ChatPreviewAction::OpenChat(peer) => open_peer = Some(peer),
                 ChatPreviewAction::OpenSeparateWindow(peer) => {
-                    let title = dialogs()
-                        .iter()
-                        .find(|d| d.peer.id == peer)
-                        .map_or_else(|| format!("Chat {}", peer.0), |d| d.peer.title.clone());
+                    let title = backend
+                        .peer_info(peer)
+                        .map_or_else(|| format!("Chat {}", peer.0), |info| info.summary.title);
                     self.saved_windows
                         .open_window(SavedChatWindow::new(peer, title));
                 }
@@ -1555,29 +1469,13 @@ impl WindowShellExtras {
             open_peer = Some(peer);
         }
 
-        if !self.saved_windows.open_windows().is_empty() {
-            let dialogs = dialogs();
-            let actions = self.saved_windows.show_viewports(ctx, palette, |peer| {
-                dialogs
-                    .iter()
-                    .find(|d| d.peer.id == peer)
-                    .map(|d| {
-                        vec![ChatPreviewMessage {
-                            sender: d.last_sender.clone().unwrap_or_default(),
-                            text: d.last_message.clone(),
-                            time_text: String::new(),
-                            outgoing: false,
-                        }]
-                    })
-                    .unwrap_or_default()
-            });
-            for action in actions {
-                match action {
-                    SeparateWindowAction::SendMessage { peer_id, text } => {
-                        self.outgoing.push((peer_id, text));
-                    }
-                    SeparateWindowAction::Closed(_) => {}
-                }
+        // With no window open this lets go of the lists of closed ones.
+        let actions = self
+            .saved_windows
+            .show_viewports(ctx, palette, wide, backend);
+        for action in actions {
+            match action {
+                SeparateWindowAction::Closed(_) => {}
             }
         }
 
@@ -1591,7 +1489,15 @@ mod tests {
     use egui_kittest::kittest::Queryable;
 
     use super::*;
+    use crate::window::chat_window_lists::tests::chat_with_contents;
     use tg_app_core::stand_in::theme::ThemeMode;
+    use tg_app_history::history::mock::MockHistoryStore;
+
+    type Previewed = (
+        ChatPreviewManager,
+        Option<ChatPreviewAction>,
+        MockHistoryStore,
+    );
 
     #[test]
     fn saved_windows_reopen_and_persist_roundtrip() {
@@ -1619,6 +1525,7 @@ mod tests {
     #[test]
     fn kittest_chat_preview_renders_and_opens_chat() {
         let palette = Palette::for_mode(ThemeMode::Day);
+        let store = chat_with_contents(PeerId::from_user(42));
         let mut manager = ChatPreviewManager::new();
         manager.schedule(PeerId::from_user(42), Pos2::new(120.0, 80.0), 1.0);
         assert!(manager.poll_scheduled(1.2).is_none());
@@ -1634,20 +1541,6 @@ mod tests {
                 color_index: 5,
                 unread_count: 3,
                 muted: false,
-                messages: vec![
-                    ChatPreviewMessage {
-                        sender: "Lead".to_owned(),
-                        text: "Updated the icon grid".to_owned(),
-                        time_text: "10:15".to_owned(),
-                        outgoing: false,
-                    },
-                    ChatPreviewMessage {
-                        sender: String::new(),
-                        text: "Looks great!".to_owned(),
-                        time_text: "10:16".to_owned(),
-                        outgoing: true,
-                    },
-                ],
             },
             anchor,
         );
@@ -1660,19 +1553,26 @@ mod tests {
                 tg_ui::fonts::register_tdesktop_fonts(ctx);
             })
             .build_ui_state(
-                |ui, state: &mut (ChatPreviewManager, Option<ChatPreviewAction>)| {
+                |ui, state: &mut Previewed| {
                     let ctx = ui.ctx().clone();
                     let vp = ctx.viewport_rect();
-                    if let Some(act) = state.0.show(&ctx, vp, &palette) {
+                    if let Some(act) = state.0.show(&ctx, vp, &palette, &mut state.2) {
                         state.1 = Some(act);
                     }
                 },
-                (manager, None),
+                (manager, None, store),
             );
-        harness.run();
+        for _ in 0..12 {
+            harness.step();
+        }
 
         assert!(harness.query_by_label("Design Team").is_some());
         assert!(harness.query_by_label("Updated the icon grid").is_some());
+        // The chat itself is shown, not its last message, and nothing of it is marked as read.
+        let (_, shown) = harness.state().0.list.as_ref().expect("a list");
+        assert_eq!(shown.list().inner().messages().len(), 4);
+        let info = harness.state().2.peer_info(PeerId::from_user(42));
+        assert_eq!(info.expect("known").unread_count, 3);
         harness.get_by_label("Open Chat").click();
         harness.run();
 
@@ -1751,21 +1651,16 @@ mod tests {
         assert!(!harness.state().0.is_active());
     }
 
-    /// The per-frame overlay pass must not build the chat list: it used to convert every chat
-    /// of the account on every frame for a lookup that only separate chat windows need.
+    /// The titles and the messages of the windows come from the chats themselves: the overlays
+    /// have no way to the chat list any more, which was cloned on every frame for them.
     #[test]
-    fn overlays_build_the_chat_list_only_for_separate_windows() {
-        use std::cell::Cell;
-
+    fn overlays_show_and_drop_separate_windows_without_the_chat_list() {
         let ctx = egui::Context::default();
         let palette = Palette::for_mode(ThemeMode::Day);
         let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let peer = PeerId::from_user(10);
+        let mut store = chat_with_contents(peer);
         let mut extras = WindowShellExtras::new();
-        let built = Cell::new(0_u32);
-        let mut dialogs = || {
-            built.set(built.get() + 1);
-            std::sync::Arc::new(Vec::new())
-        };
         let mut run_frames = |extras: &mut WindowShellExtras, frames: usize| {
             for _ in 0..frames {
                 let input = egui::RawInput {
@@ -1773,23 +1668,22 @@ mod tests {
                     ..Default::default()
                 };
                 ctx.run_ui(input, |ui| {
-                    let _ = extras.show_overlays(ui.ctx(), viewport, &palette, &mut dialogs);
+                    let _ = extras.show_overlays(ui.ctx(), viewport, &palette, false, &mut store);
                 })
                 .drop_without_applying_deltas();
             }
         };
 
         run_frames(&mut extras, 60);
-        assert_eq!(built.get(), 0, "idle frames must not build the chat list");
-
+        assert!(extras.saved_windows.list_of(peer).is_none());
         extras
             .saved_windows
-            .open_window(SavedChatWindow::new(PeerId::from_user(10), "Saved Notes"));
+            .open_window(SavedChatWindow::new(peer, "Saved Notes"));
         run_frames(&mut extras, 3);
-        assert_eq!(
-            built.get(),
-            3,
-            "an open separate window reads the list once per frame"
-        );
+        let view = extras.saved_windows.list_of(peer).expect("a list");
+        assert_eq!(view.list().messages().len(), 4);
+        assert!(extras.saved_windows.close_window(peer));
+        run_frames(&mut extras, 1);
+        assert!(extras.saved_windows.list_of(peer).is_none());
     }
 }

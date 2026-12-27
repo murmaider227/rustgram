@@ -739,12 +739,60 @@ pub struct PeerCommon {
     pub messages_ttl: TimeId,
     /// Chat theme token (emoji or theme slug).
     pub theme_token: String,
+    /// The wallpaper of the chat (`PeerData::wallPaper`).
+    pub wallpaper: Option<Box<ChatWallPaper>>,
     /// Main profile tab.
     pub main_profile_tab: ProfileTab,
     /// Server unavailability / restriction reasons.
     pub unavailable_reasons: Vec<UnavailableReason>,
     /// Whether the peer is marked as sensitive content.
     pub sensitive_content: bool,
+}
+
+/// The file of a chat wallpaper.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChatWallPaperFile {
+    /// Document id.
+    pub id: i64,
+    /// Document access hash.
+    pub access_hash: i64,
+    /// File reference.
+    pub file_reference: Vec<u8>,
+    /// Data center the file is on.
+    pub dc_id: i32,
+    /// MIME type.
+    pub mime_type: String,
+    /// Size in bytes.
+    pub size: i64,
+}
+
+/// A wallpaper set for one chat, as the server describes it (`wallPaper`, `wallPaperNoFile`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChatWallPaper {
+    /// Wallpaper id.
+    pub id: u64,
+    /// Access hash (0 without a file).
+    pub access_hash: u64,
+    /// Name in links.
+    pub slug: String,
+    /// The file is the mask of a pattern.
+    pub pattern: bool,
+    /// Made for dark themes.
+    pub dark: bool,
+    /// The picture is shown blurred.
+    pub blur: bool,
+    /// The gradient moves.
+    pub motion: bool,
+    /// One to four `0xRRGGBB` colors.
+    pub colors: Vec<i32>,
+    /// Strength of the pattern, -100 to 100.
+    pub intensity: Option<i32>,
+    /// Rotation of the gradient in degrees.
+    pub rotation: Option<i32>,
+    /// Emoji of the chat theme the wallpaper belongs to.
+    pub emoticon: String,
+    /// The picture or pattern.
+    pub file: Option<ChatWallPaperFile>,
 }
 
 impl PeerCommon {
@@ -772,6 +820,7 @@ impl PeerCommon {
             loaded_status: LoadedStatus::Not,
             messages_ttl: 0,
             theme_token: String::new(),
+            wallpaper: None,
             main_profile_tab: ProfileTab::None,
             unavailable_reasons: Vec::new(),
             sensitive_content: false,

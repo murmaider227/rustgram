@@ -47,6 +47,31 @@ impl HistoryWidget {
         self.show_send_failure(error, kind, now_secs);
     }
 
+    /// Something typed or chosen in a place was refused at once. An error without a reason of the
+    /// server is told too: nothing else on screen says that nothing happened.
+    pub(crate) fn show_section_refusal(
+        &mut self,
+        sent_to: Option<PeerId>,
+        error: &str,
+        backend: &dyn HistoryBackend,
+        now_secs: f64,
+    ) {
+        let told = match sent_to {
+            Some(peer_id) => {
+                let kind = backend
+                    .peer_info(peer_id)
+                    .map_or(PeerKind::User, |info| info.summary.kind);
+                user_error::send_message(error, send_target(kind))
+            }
+            None => user_error::edit_message(error),
+        };
+        if told == UserFacingError::Silent {
+            self.show_toast(tg_lang::hardcoded::server_error(), now_secs);
+        } else {
+            self.show_user_error(told, now_secs);
+        }
+    }
+
     /// Drains the failures that need a box or a screen (inform boxes, the Premium screen).
     pub fn take_user_errors(&mut self) -> Vec<UserFacingError> {
         std::mem::take(&mut self.pending_user_errors)

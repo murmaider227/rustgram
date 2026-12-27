@@ -63,6 +63,9 @@ pub struct BoxModal {
     pub additional_title: Option<String>,
     pub width: f32,
     pub max_content_height: f32,
+    /// The box is as high as its content, up to `max_content_height`; without it a content over
+    /// 64 px scrolls.
+    pub fit_content: bool,
     pub close_by_outside_click: bool,
     pub show_close_button: bool,
     pub show_loading: bool,
@@ -79,6 +82,7 @@ impl BoxModal {
             additional_title: None,
             width: constants::BOX_WIDE_WIDTH,
             max_content_height: 360.0,
+            fit_content: false,
             close_by_outside_click: true,
             show_close_button: true,
             show_loading: false,
@@ -90,6 +94,12 @@ impl BoxModal {
     /// Set explicit box width.
     pub fn width(mut self, width: f32) -> Self {
         self.width = width;
+        self
+    }
+
+    /// Makes the box as high as its content.
+    pub fn fit_content(mut self) -> Self {
+        self.fit_content = true;
         self
     }
 
@@ -378,6 +388,7 @@ impl LayerStack {
                                         ui.set_max_width(body_w);
                                         TgScrollArea::new(&entry.modal.id, scroll_st)
                                             .max_height(entry.modal.max_content_height)
+                                            .fit_content(entry.modal.fit_content)
                                             .show_shadows(true)
                                             .show(ui, |ui| {
                                                 render_body(&entry.modal.id, ui);

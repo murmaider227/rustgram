@@ -332,6 +332,14 @@ fn now_unix() -> i32 {
 }
 
 /// Lets animations come to their end.
+/// Writes a picture into `DEAD_ENDS_SHOTS`, if it is set.
+fn save_shot(harness: &mut LiveHarness, name: &str) {
+    if let Some(dir) = std::env::var_os("DEAD_ENDS_SHOTS") {
+        let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+        harness.render().expect("render").save(path).expect("save");
+    }
+}
+
 fn settle(harness: &mut LiveHarness) {
     for _ in 0..40 {
         harness.step();
@@ -1109,29 +1117,31 @@ fn the_list_of_downloads_shows_what_runs_and_what_is_done() {
     assert!(list(&mut harness).is_empty());
 }
 
+/// A photo of 640x640 with 3 bytes.
+fn profile_photo(id: i64) -> tl_enums::Photo {
+    tl_enums::Photo::Photo(tl_types::Photo {
+        has_stickers: false,
+        id,
+        access_hash: 5,
+        file_reference: vec![1],
+        date: 1_760_000_000,
+        sizes: vec![tl_enums::PhotoSize::PhotoSize(tl_types::PhotoSize {
+            r#type: "x".to_owned(),
+            w: 640,
+            h: 640,
+            size: 3,
+        })],
+        video_sizes: None,
+        dc_id: 2,
+    })
+}
+
 #[test]
 fn the_photos_of_a_person_open_from_the_profile() {
     type GetPhotos = tl_fns::photos::GetUserPhotos;
     let env = LiveTestEnv::boot(9_351, 9_352, 9_353);
     let (fake, alice) = (env.fake.clone(), env.alice_peer);
-    let photo = |id: i64| {
-        tl_enums::Photo::Photo(tl_types::Photo {
-            has_stickers: false,
-            id,
-            access_hash: 5,
-            file_reference: vec![1],
-            date: 1_760_000_000,
-            sizes: vec![tl_enums::PhotoSize::PhotoSize(tl_types::PhotoSize {
-                r#type: "x".to_owned(),
-                w: 640,
-                h: 640,
-                size: 3,
-            })],
-            video_sizes: None,
-            dc_id: 2,
-        })
-    };
-    let shown = tg_api::convert::photo_from_tl(&photo(71)).expect("photo");
+    let shown = tg_api::convert::photo_from_tl(&profile_photo(71)).expect("photo");
     env.runtime.tokio_handle().block_on(async {
         let mut session = env.runtime.session().write().await;
         session.cache_photo(shown);
@@ -1149,7 +1159,7 @@ fn the_photos_of_a_person_open_from_the_profile() {
     fake.enqueue_ok(
         GetPhotos::CONSTRUCTOR_ID,
         &tl_enums::photos::Photos::Photos(tl_types::photos::Photos {
-            photos: vec![photo(71), photo(70)],
+            photos: vec![profile_photo(71), profile_photo(70)],
             users: Vec::new(),
         }),
     );
@@ -1176,4 +1186,407 @@ fn the_photos_of_a_person_open_from_the_profile() {
         ("Alice Tester", 0)
     );
     assert!(!item.allows_delete && !item.allows_forward);
+}
+
+#[test]
+fn a_click_on_a_finished_download_opens_the_file_and_asks_before_a_program() {
+    use tg_app::boxes::BoxKind;
+    use tg_app::info::InfoBackend;
+    type GetFile = tl_fns::upload::GetFile;
+    let env = LiveTestEnv::boot(9_361, 9_362, 9_363);
+    insert_media(&env, 43, Some(5));
+    let (fake, alice) = (env.fake.clone(), env.alice_peer);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut harness = build_live_harness(env.workspace);
+    harness.step();
+    harness.state_mut().controller_mut().open_downloads();
+    let mut paths = Vec::new();
+    for name in ["plan.pdf", "run.exe"] {
+        let path = dir.path().join(name);
+        fake.enqueue_ok(GetFile::CONSTRUCTOR_ID, &file_part(vec![3; 5]));
+        let ctrl = harness.state_mut().controller_mut();
+        ctrl.save_message_file(alice, MsgId(43), &path);
+        paths.push(path.clone());
+        let count = paths.len();
+        step_until(&mut harness, "the file is not done", |h| {
+            let list = h.state_mut().live_session_mut().downloads_list("");
+            list.len() == count && list.iter().all(|entry| entry.local_path.is_some())
+        });
+    }
+    settle(&mut harness);
+    // Both rows are named after the message; the file itself says whether it is a program.
+    let rows: Vec<_> = harness
+        .get_all_by_label("plan.pdf")
+        .map(|row| row.rect().center())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let asked = |h: &LiveHarness| match h.state().controller().box_host().top_kind() {
+        Some(BoxKind::LaunchFileConfirm(question)) => question.path.clone(),
+        _ => None,
+    };
+    crate::common::click_at(&mut harness, rows[1]);
+    harness.step();
+    assert_eq!(asked(&harness), None);
+    let chat = harness
+        .state()
+        .controller()
+        .session()
+        .map(|s| s.active_peer());
+    assert_ne!(chat, Some(alice), "the file opens, not its chat");
+    assert_ne!(
+        harness.state().controller().layer_stack().toast_text(),
+        Some("This file could not be opened.")
+    );
+
+    crate::common::click_at(&mut harness, rows[0]);
+    harness.step();
+    assert_eq!(asked(&harness).as_ref(), Some(&paths[1]));
+    harness.key_press(egui::Key::Escape);
+    settle(&mut harness);
+
+    std::fs::remove_file(&paths[0]).expect("remove");
+    crate::common::click_at(&mut harness, rows[1]);
+    harness.step();
+    assert_eq!(
+        harness.state().controller().layer_stack().toast_text(),
+        Some("The file was moved or deleted.")
+    );
+}
+
+/// Two seconds of silence, as a WAV file.
+fn silence() -> Vec<u8> {
+    tg_audio::encode_wav_pcm_s16le(&[0; 16_000], 8_000, 1)
+}
+
+fn track(id: i64, title: &str) -> tl_enums::Document {
+    tl_enums::Document::Document(tl_types::Document {
+        id,
+        access_hash: 1,
+        file_reference: vec![1],
+        date: 1_760_000_000,
+        mime_type: "audio/wav".to_owned(),
+        size: silence().len() as i64,
+        thumbs: None,
+        video_thumbs: None,
+        dc_id: 2,
+        attributes: vec![tl_enums::DocumentAttribute::Audio(
+            tl_types::DocumentAttributeAudio {
+                voice: false,
+                duration: 2,
+                title: Some(title.to_owned()),
+                performer: Some("Synth Trio".to_owned()),
+                waveform: None,
+            },
+        )],
+    })
+}
+
+#[test]
+fn a_track_of_the_saved_music_plays_and_the_next_one_follows() {
+    use tg_app::session_api::AppSession as _;
+    use tg_audio::{AudioType, PlaylistContext};
+    type GetSavedMusic = tl_fns::users::GetSavedMusic;
+    let env = LiveTestEnv::boot(9_371, 9_372, 9_373);
+    let (fake, alice) = (env.fake.clone(), env.alice_peer);
+    fake.enqueue_ok(
+        GetSavedMusic::CONSTRUCTOR_ID,
+        &tl_enums::users::SavedMusic::SavedMusic(tl_types::users::SavedMusic {
+            count: 2,
+            documents: vec![track(91, "First Song"), track(92, "Second Song")],
+        }),
+    );
+    let mut harness = build_live_harness(env.workspace);
+    harness.step();
+    if let Some(session) = harness.state_mut().controller_mut().session_mut() {
+        session.show_peer_info(alice, SectionShow::forward());
+    }
+    harness.step();
+    harness
+        .state_mut()
+        .controller_mut()
+        .main_widget_mut()
+        .third_info_mut()
+        .open_saved_music();
+    let first = "First Song — Synth Trio";
+    step_until(&mut harness, "the saved music did not come", |h| {
+        h.query_by_label(first).is_some()
+    });
+    settle(&mut harness);
+    assert_eq!(fake.invoked_count(GetSavedMusic::CONSTRUCTOR_ID), 1);
+    fake.enqueue_ok(
+        tl_fns::upload::GetFile::CONSTRUCTOR_ID,
+        &file_part(silence()),
+    );
+    harness.get_by_label(first).click();
+    settle(&mut harness);
+    save_shot(&mut harness, "music");
+    let current = |h: &LiveHarness| {
+        let bar = h.state().controller().main_widget().audio_player_bar();
+        bar.player().current(AudioType::Song)
+    };
+    let playing = current(&harness);
+    assert_eq!(playing.document_id.0, 91);
+    let live = harness.state().live_session();
+    assert_eq!(live.resolve_saved_music(alice, 91), Some(playing));
+    let context = PlaylistContext {
+        peer_id: playing.context_id.peer,
+        ..PlaylistContext::default()
+    };
+    let list = tg_app::media::backend::MediaBackend::playlist_provider(live)
+        .playlist_for(context, AudioType::Song);
+    let list: Vec<u64> = list.iter().map(|e| e.id.document_id.0).collect();
+    assert_eq!(list, [91, 92]);
+}
+
+#[test]
+fn the_numbers_of_a_profile_are_those_of_the_server() {
+    use tg_app::info::InfoBackend;
+    type Counters = tl_fns::messages::GetSearchCounters;
+    let env = LiveTestEnv::boot(9_381, 9_382, 9_383);
+    insert_media(&env, 43, Some(5));
+    let (fake, alice) = (env.fake.clone(), env.alice_peer);
+    let counter = |filter, count| {
+        tl_enums::messages::SearchCounter::SearchCounter(tl_types::messages::SearchCounter {
+            inexact: false,
+            filter,
+            count,
+        })
+    };
+    use tl_enums::MessagesFilter as Filter;
+    fake.enqueue_ok(
+        Counters::CONSTRUCTOR_ID,
+        &vec![
+            counter(Filter::InputMessagesFilterPhotoVideo, 1_500),
+            counter(Filter::InputMessagesFilterVideo, 300),
+            counter(Filter::InputMessagesFilterDocument, 77),
+            counter(Filter::InputMessagesFilterRoundVoice, 8),
+        ],
+    );
+    let mut harness = build_live_harness(env.workspace);
+    harness.step();
+    let counts = |h: &LiveHarness| {
+        let profile = h.state().live_session().peer_profile(alice);
+        profile.expect("Alice").media_counts
+    };
+    assert_eq!(counts(&harness).files, 1);
+    assert_eq!(fake.invoked_count(Counters::CONSTRUCTOR_ID), 0);
+    if let Some(session) = harness.state_mut().controller_mut().session_mut() {
+        session.show_peer_info(alice, SectionShow::forward());
+    }
+    step_until(&mut harness, "the numbers did not come", |h| {
+        counts(h).files == 77
+    });
+    settle(&mut harness);
+    let all = counts(&harness);
+    assert_eq!((all.photos_videos, all.videos, all.voice), (1_500, 300, 8));
+    assert_eq!((all.links, all.music, all.gifs), (0, 0, 0));
+    assert_eq!(fake.invoked_count(Counters::CONSTRUCTOR_ID), 1);
+    save_shot(&mut harness, "numbers");
+    for text in ["1200 photos", "300 videos", "77 files"] {
+        assert!(harness.query_by_label(text).is_some(), "{text}");
+    }
+}
+
+/// What the server answers to the question for the price of a paid post.
+fn price_form(stars: i64) -> tl_enums::payments::PaymentForm {
+    let price = tl_types::LabeledPrice {
+        label: "Paid photo".to_owned(),
+        amount: stars,
+    };
+    tl_enums::payments::PaymentForm::Stars(tl_types::payments::PaymentFormStars {
+        form_id: 77,
+        bot_id: 9_392,
+        title: "Paid post".to_owned(),
+        description: String::new(),
+        photo: None,
+        invoice: tl_enums::Invoice::Invoice(tl_types::Invoice {
+            test: false,
+            name_requested: false,
+            phone_requested: false,
+            email_requested: false,
+            shipping_address_requested: false,
+            flexible: false,
+            phone_to_provider: false,
+            email_to_provider: false,
+            recurring: false,
+            currency: "XTR".to_owned(),
+            prices: vec![tl_enums::LabeledPrice::LabeledPrice(price)],
+            max_tip_amount: None,
+            suggested_tip_amounts: None,
+            terms_url: None,
+            subscription_period: None,
+        }),
+        users: Vec::new(),
+    })
+}
+
+#[test]
+fn the_photos_of_a_paid_post_open_once_it_is_paid() {
+    use tg_app_core::payments::backend::PaymentsBackend as _;
+    use tg_data::{ExtendedMedia, MessageMedia, PaidMediaData};
+    let env = LiveTestEnv::boot(9_391, 9_392, 9_393);
+    let (fake, alice) = (env.fake.clone(), env.alice_peer);
+    let peer = tg_data::PeerId(alice.0);
+    let empty = tg_data::TextWithEntities::default;
+    let id = tg_data::MsgId(44);
+    let mut post = tg_data::Message::new_text(peer, id, Some(peer), now_unix(), empty());
+    let locked = || ExtendedMedia::Preview {
+        width: Some(640),
+        height: Some(640),
+        thumb: None,
+        duration: None,
+    };
+    post.content = tg_data::MessageContent::Regular {
+        text: empty(),
+        media: MessageMedia::PaidMedia(Box::new(PaidMediaData {
+            stars_amount: 50,
+            extended_media: vec![locked(), locked()],
+        })),
+    };
+    env.runtime.tokio_handle().block_on(async {
+        env.runtime.session().write().await.insert_message(post);
+    });
+    let mut harness = build_live_harness(env.workspace);
+    harness.step();
+    open_chat(&mut harness, alice);
+    settle(&mut harness);
+    assert!(harness.query_by_label("Unlock for 50 Stars").is_some());
+
+    fake.enqueue_ok(
+        tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID,
+        &price_form(50),
+    );
+    let opened = |id| {
+        let media = tl_types::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: Some(profile_photo(id)),
+            ttl_seconds: None,
+            video: None,
+        };
+        tl_enums::MessageExtendedMedia::MessageExtendedMedia(tl_types::MessageExtendedMedia {
+            media: Box::new(tl_enums::MessageMedia::Photo(media)),
+        })
+    };
+    let update = tl_enums::Update::MessageExtendedMedia(tl_types::UpdateMessageExtendedMedia {
+        peer: tl_enums::Peer::User(tl_types::PeerUser { user_id: 9_392 }),
+        msg_id: 44,
+        extended_media: vec![opened(81), opened(82)],
+    });
+    fake.enqueue_ok(
+        tl_fns::payments::SendStarsForm::CONSTRUCTOR_ID,
+        &tl_enums::payments::PaymentResult::PaymentResult(tl_types::payments::PaymentResult {
+            updates: tl_enums::Updates::Updates(tl_types::Updates {
+                updates: vec![update],
+                users: Vec::new(),
+                chats: Vec::new(),
+                date: now_unix(),
+                seq: 0,
+            }),
+        }),
+    );
+    let live = harness.state_mut().live_session_mut();
+    live.set_paid_media_target(alice, MsgId(44));
+    live.confirm_paid_media(1, 50).expect("paid");
+    step_until(&mut harness, "the post stays locked", |h| {
+        h.query_by_label("Unlock for 50 Stars").is_none()
+    });
+    settle(&mut harness);
+    save_shot(&mut harness, "paid");
+
+    // The second photo of the post.
+    let ctrl = harness.state_mut().controller_mut();
+    let bubble = ctrl.main_widget_mut().history_mut().inner_mut();
+    let bubble = bubble.last_painted_bubble_rect(MsgId(44)).expect("painted");
+    let second = bubble.center() + egui::Vec2::new(bubble.width() * 0.25, 0.0);
+    crate::common::click_at(&mut harness, second);
+    harness.step();
+    let viewer = harness.state().controller().media_overlay();
+    assert!(viewer.is_open());
+    let ids: Vec<u64> = viewer.gallery().items().iter().map(|i| i.id.0).collect();
+    assert_eq!(ids, [81, 82]);
+    assert_eq!(viewer.gallery().current().map(|i| i.id.0), Some(82));
+    fake.enqueue_ok(
+        tl_fns::upload::GetFile::CONSTRUCTOR_ID,
+        &file_part(vec![1, 2, 3]),
+    );
+    let live = harness.state().live_session();
+    let bytes = tg_app::media::backend::MediaBackend::load_bytes(
+        live,
+        tg_app::media::backend::MediaItemId(82),
+    );
+    assert_eq!(bytes.expect("the photo"), [1, 2, 3]);
+}
+
+/// The page offers the dictionaries, and the field of the chat uses those of the working folder.
+#[test]
+#[cfg(not(windows))]
+fn the_field_uses_the_dictionaries_of_the_working_folder() {
+    let dir = tempfile::tempdir().expect("dir");
+    let english = dir.path().join("tdata").join("dictionaries").join("en_US");
+    std::fs::create_dir_all(&english).expect("dir");
+    std::fs::write(english.join("en_US.dic"), "1\nhello\n").expect("dic");
+    std::fs::write(english.join("en_US.aff"), "SET UTF-8\n").expect("aff");
+    let env = LiveTestEnv::boot(9_411, 9_412, 9_413);
+    let mut harness = build_live_harness(env.workspace);
+    if let Some(session) = harness.state_mut().controller_mut().session_mut() {
+        session.show_settings(SettingsPage::Advanced);
+    }
+    settle(&mut harness);
+    use tg_lang::tr;
+    let offered = |h: &LiveHarness, label: &str| h.query_by_label_contains(label).is_some();
+    assert!(offered(&harness, &tr::lng_settings_custom_spellchecker()));
+    assert!(offered(&harness, &tr::lng_settings_manage_dictionaries()));
+    let unread = tr::lng_settings_auto_download_dictionaries();
+    assert!(!offered(&harness, &unread), "nothing reads it");
+
+    let main = harness.state_mut().controller_mut().main_widget_mut();
+    let settings = main.settings_mut().expect("settings");
+    settings.global_config.working_dir = dir.path().to_path_buf();
+    settings.core_settings.dictionaries_enabled = vec![31];
+    step_until(&mut harness, "nothing is checked", |h| {
+        let main = h.state_mut().controller_mut().main_widget_mut();
+        let checker = &mut main.history_mut().compose_mut().spellchecker;
+        checker.check("");
+        checker.check("hello helo").len() == 1
+    });
+}
+
+/// The answer to the question whom the stories are hidden from.
+fn hidden_people(ids: &[i64]) -> tl_enums::contacts::Blocked {
+    let blocked = ids.iter().map(|&user_id| {
+        tl_enums::PeerBlocked::PeerBlocked(tl_types::PeerBlocked {
+            peer_id: tl_enums::Peer::User(tl_types::PeerUser { user_id }),
+            date: 1,
+        })
+    });
+    tl_enums::contacts::Blocked::Blocked(tl_types::contacts::Blocked {
+        blocked: blocked.collect(),
+        chats: Vec::new(),
+        users: Vec::new(),
+    })
+}
+
+/// Someone hidden on the phone is in the list the next time the composer opens: saving an old list
+/// would show them the stories again.
+#[test]
+fn the_story_composer_asks_again_whom_the_stories_are_hidden_from() {
+    use tg_app_core::stories::backend::StoriesBackend as _;
+    let mut env = LiveTestEnv::boot(9_421, 9_422, 9_423);
+    let get = tl_fns::contacts::GetBlocked::CONSTRUCTOR_ID;
+    let mut ask = |ids: &[i64]| -> Vec<u64> {
+        env.fake.enqueue_ok(get, &hidden_people(ids));
+        env.workspace.stories_host_mut().open_composer();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(list) = env.workspace.live_session().stories_blocklist() {
+                let users = list.iter().filter_map(|peer| peer.to_user());
+                break users.map(|user| user.0).collect();
+            }
+            assert!(std::time::Instant::now() < deadline, "no list");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert_eq!(ask(&[7]), [7]);
+    assert_eq!(ask(&[7, 8]), [7, 8]);
 }

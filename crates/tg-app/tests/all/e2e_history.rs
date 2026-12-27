@@ -694,12 +694,14 @@ fn history_open_forum_topic_and_comments_thread_sections() {
             peer_id: DEMO_CHANNEL_PEER_ID,
             root_msg_id: DEMO_CHANNEL_POST_ID,
         });
-    wait_for_label_contains(&mut harness, "Channel Post");
+    // The post is above the comments in the list itself.
+    wait_for_label_contains(&mut harness, "layout cache stay bounded");
 
-    let comment_input = harness.get_by_role(egui::accesskit::Role::TextInput);
+    let comment_input = harness.get_by_role(egui::accesskit::Role::MultilineTextInput);
     comment_input.click();
     harness.step();
     type_text(&mut harness, "Great architecture update!");
+    wait_for_label(&mut harness, "Send");
     harness.get_by_label("Send").click();
     wait_for_label(&mut harness, "Great architecture update!");
 
@@ -882,7 +884,7 @@ fn history_forum_click_opens_topics_and_create_send_topic() {
         other => panic!("expected ForumTopicHistory for GROUP_CORE, got {other:?}"),
     };
 
-    // Send a message inside the topic via the section compose bar (TextInput in right pane).
+    // Send a message inside the topic via the section compose bar (field in right pane).
     let before_msgs = harness
         .state()
         .controller
@@ -890,13 +892,14 @@ fn history_forum_click_opens_topics_and_create_send_topic() {
         .load_topic_messages(session_peers::GROUP_CORE, opened_topic)
         .len();
     let topic_input_pos = harness
-        .query_all_by_role(egui::accesskit::Role::TextInput)
+        .query_all_by_role(egui::accesskit::Role::MultilineTextInput)
         .find(|n| n.rect().center().x > 400.0)
         .expect("topic compose TextInput")
         .rect()
         .center();
     click_at(&mut harness, topic_input_pos);
     type_text(&mut harness, "Topic reply from E2E test");
+    wait_for_label(&mut harness, "Send");
     harness.get_by_label("Send").click();
     wait_until(
         &mut harness,
@@ -969,20 +972,21 @@ fn history_channel_post_comments_button_opens_replies() {
                         peer_id: session_peers::CHANNEL_DEV_LOG,
                         root_msg_id: MsgId(301),
                     })
-                && h.query_all_by_role(egui::accesskit::Role::TextInput)
+                && h.query_all_by_role(egui::accesskit::Role::MultilineTextInput)
                     .any(|n| n.rect().center().x > 400.0)
         },
     );
 
-    // Post a new comment and verify MockSession records it (TextInput in right pane).
+    // Post a new comment and verify MockSession records it (field in right pane).
     let comment_input_pos = harness
-        .query_all_by_role(egui::accesskit::Role::TextInput)
+        .query_all_by_role(egui::accesskit::Role::MultilineTextInput)
         .find(|n| n.rect().center().x > 400.0)
         .expect("replies comment TextInput")
         .rect()
         .center();
     click_at(&mut harness, comment_input_pos);
     type_text(&mut harness, "Channel comments work end-to-end!");
+    wait_for_label(&mut harness, "Send");
     harness.get_by_label("Send").click();
     wait_until(
         &mut harness,

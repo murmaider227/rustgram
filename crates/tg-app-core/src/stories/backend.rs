@@ -181,7 +181,7 @@ pub struct EditStoryRequest {
     pub privacy: Option<StoryPrivacyInput>,
 }
 
-/// Local unsent story draft persisted in memory for [`crate::stories::compose::StoryDraftsBox`].
+/// Local unsent story draft of [`crate::stories::compose::StoryDraftsBox`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoryDraft {
     /// Unique local draft identifier.
@@ -419,6 +419,18 @@ pub trait StoriesBackend {
 
     /// Returns whether `peer_id` is currently blocked from viewing our own stories.
     fn is_viewer_stories_blocked(&self, peer_id: PeerId) -> bool;
+
+    /// Everyone our stories are hidden from (`Stories::blocklistValue`); `None` until the server
+    /// told it, the first call asks.
+    fn stories_blocklist(&self) -> Option<Vec<PeerId>> {
+        let peers = self.contacts_for_privacy().into_iter();
+        let hidden = peers.filter(|peer| self.is_viewer_stories_blocked(peer.peer_id));
+        Some(hidden.map(|peer| peer.peer_id).collect())
+    }
+
+    /// Forgets the list of [`Self::stories_blocklist`], which may be changed on another device: the
+    /// next call asks the server.
+    fn forget_stories_blocklist(&mut self) {}
 
     /// Returns any active outgoing story uploads to merge into the top strip.
     fn pending_uploads(&self) -> Vec<StoryUploadStatus>;

@@ -33,6 +33,7 @@ use crate::history::compose_extras::{
     RoundVideoRecorderState, SendAsChooserState, VoiceBarAction, VoiceRecorderController,
     paint_slow_mode_badge, paint_voice_recording_bar,
 };
+use crate::history::file_places::section_field_id;
 use crate::history::rich_compose::{
     ComposeHistoryShortcut, FormatStripAction, MentionAutocompleteState,
     QuickReplyAutocompleteState, RichThreadDraft, detect_compose_history_shortcut,
@@ -44,7 +45,9 @@ use crate::history::sections_model::{
 use crate::history::send_flight::SendingFieldText;
 use crate::history::text_bridge::parse_compose_markdown;
 use crate::history::theme::HistoryColors;
-use tg_app_core::history::pending_sends::EditDraft;
+use tg_app_core::core_types::dto::monoforum::SuggestOptions;
+use tg_app_core::history::pending_sends::{EditDraft, RefusedSend, SendPlace};
+use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind};
 
 /// Local draft debounce delay after typing stops (`kSaveDraftTimeout = 1000ms` in `history_widget.cpp:239`).
@@ -58,10 +61,19 @@ pub const SEND_MY_TYPING_INTERVAL_MS: u64 = 5_000;
 
 /// Height of the reply/edit/forward preview strip above the compose field.
 pub const PREVIEW_BAR_HEIGHT: f32 = 46.0;
-/// Base height of a single-line compose input row.
-pub const COMPOSE_MIN_HEIGHT: f32 = 48.0;
+/// Base height of a single-line compose input row (`historySendSize`).
+pub const COMPOSE_MIN_HEIGHT: f32 = 46.0;
+/// From the row to the field above and below it (`historySendPadding`).
+const FIELD_PADDING: f32 = 9.0;
+/// Around the text in the field (`setDocumentMargin` of `InitMessageFieldGeometry`).
+pub(super) const FIELD_TEXT_MARGIN: f32 = 4.0;
+/// Height of a line of `normalFont`.
+const FIELD_LINE_HEIGHT: f32 = 18.0;
 /// Maximum height of the auto-growing multi-line compose input row.
 pub const COMPOSE_MAX_HEIGHT: f32 = 160.0;
+
+/// Who wrote the answered message while that is not known.
+pub(crate) const REPLY_WITHOUT_NAME: &str = "Reply";
 
 /// Keyboard shortcut setting controlling how Enter submits messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -265,6 +277,8 @@ pub enum ComposeEvent {
         options: ForwardOptions,
         /// Optional extra comment message.
         comment: Option<TextWithEntities>,
+        /// Without sound: the forwards and the text under them.
+        silent: bool,
     },
     /// Attach file button clicked (opens Attach Files box).
     AttachClicked,
@@ -331,6 +345,12 @@ pub enum ComposeEvent {
     SaveDefaultSendAs(PeerId),
     /// User attempted to send while slow mode cooldown still had `remaining_secs` left.
     SlowModeBlocked(u32),
+    /// A recorded voice message in the list of scheduled messages: it waits, paused, for its time.
+    AskTimeForVoice,
+    /// The button that offers a price and a time for a post.
+    SuggestPost,
+    /// Something would be recorded for a place that is not loaded yet.
+    PlaceNotReady,
     /// The mic button was pressed but no microphone could start (`lng_record_audio_problem`).
     VoiceCaptureUnavailable,
 }
@@ -425,8 +445,15 @@ pub struct ComposeControls {
     /// Files can come in: the attach button opens the file dialog, and its menu opens when the
     /// pointer stays on it (`_attachBotsMenu`).
     pub takes_files: bool,
-    /// A box is open over the field: arrow keys are for the box.
+    /// A box is open over the field: the keys are for the box.
     pub covered: bool,
+    /// When the field was last on screen, by the clock of the window.
+    shown_at: f64,
+    /// Nothing can go out yet: the chat of the messages is not known. What would be recorded now
+    /// could not be sent.
+    pub waits_for_place: bool,
+    /// The field had the focus when a box came over it.
+    focus_after_box: bool,
     /// Where the attach button is.
     pub attach_button: Rect,
     /// Since when the pointer is on the attach button.
@@ -444,6 +471,12 @@ pub struct ComposeControls {
     pub bot_popup_active: bool,
     /// A shortcut pressed this frame, run where the field is drawn.
     pub pending_shortcut: Option<ComposeShortcut>,
+    /// The place this field belongs to when it is not the field of the chat.
+    pub place: Option<SendPlace>,
+    /// A post can be offered from this field.
+    pub offers: bool,
+    /// The offer that goes with the message, in the direct messages of a channel.
+    pub suggest: Option<SuggestOptions>,
     /// The field text painted this frame, when all of it is visible.
     last_field_text: Option<SendingFieldText>,
     /// The field text of the message sent this frame (`PrepareTextSending`).
@@ -473,6 +506,9 @@ impl Default for ComposeControls {
     fn default() -> Self {
         Self {
             pending_shortcut: None,
+            place: None,
+            offers: false,
+            suggest: None,
             last_field_text: None,
             sent_field_text: None,
             text: String::new(),
@@ -503,6 +539,9 @@ impl Default for ComposeControls {
             attach_menu_open: false,
             takes_files: false,
             covered: false,
+            shown_at: 0.0,
+            waits_for_place: false,
+            focus_after_box: false,
             attach_button: Rect::NOTHING,
             attach_hover: None,
             copied_rich_buffer: None,
@@ -522,6 +561,132 @@ impl ComposeControls {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The field of `place`, with the settings of the field of the chat.
+    #[must_use]
+    pub fn for_place(place: SendPlace, chat: &Self) -> Self {
+        let mut field = Self {
+            place: Some(place),
+            ..Self::default()
+        };
+        field.share_settings_of(chat);
+        field
+    }
+
+    /// Takes over what a person chose for every field.
+    pub fn share_settings_of(&mut self, other: &Self) {
+        self.send_shortcut = other.send_shortcut;
+        self.takes_files = other.takes_files;
+        self.record_mode = other.record_mode;
+        self.copied_rich_buffer
+            .clone_from(&other.copied_rich_buffer);
+        self.spellchecker.share_settings_of(&other.spellchecker);
+    }
+
+    /// Every send asks for a time first (`ScheduledWidget`).
+    const fn asks_time(&self) -> bool {
+        matches!(
+            self.place,
+            Some(SendPlace {
+                scheduled: true,
+                ..
+            })
+        )
+    }
+
+    /// Comments, notes and direct messages go out at once (`ChatWidget::sendMenuDetails`).
+    const fn can_schedule(&self) -> bool {
+        match self.place {
+            None => true,
+            Some(place) => matches!(place.thread, ThreadKey::Main(_) | ThreadKey::Topic { .. }),
+        }
+    }
+
+    /// The id of a control: fields of other places and windows can be on screen with this one.
+    fn id(&self, name: &'static str) -> Id {
+        match self.place {
+            None => Id::unique(name),
+            Some(place) => Id::unique((name, place)),
+        }
+    }
+
+    /// The id of the text field.
+    fn input_id(&self, peer_id: PeerId) -> Id {
+        match self.place {
+            Some(place) => section_field_id(Some(place.thread), place.scheduled),
+            None => Id::unique(("tg_compose_input", peer_id.0)),
+        }
+    }
+
+    /// While a box is over the field no key reaches it; the field has them again after the box
+    /// (`Window::Controller::showLayer`, `setInnerFocus`).
+    fn leave_keys_to_box(&mut self, ui: &Ui, peer_id: PeerId) {
+        if !self.covered {
+            self.focus_requested |= std::mem::take(&mut self.focus_after_box);
+            return;
+        }
+        let input = self.input_id(peer_id);
+        if ui.memory(|m| m.has_focus(input)) {
+            ui.memory_mut(|m| m.surrender_focus(input));
+            self.focus_after_box = true;
+        }
+        self.pending_shortcut = None;
+    }
+
+    /// Whether something is being recorded.
+    #[must_use]
+    pub const fn is_recording(&self) -> bool {
+        self.voice_recorder.is_active() || self.round_video_recorder.active
+    }
+
+    /// The field goes out of sight without the person asking for it. A voice message waits, paused;
+    /// the camera has no pause, so it is turned off.
+    pub fn pause_recording(&mut self) {
+        self.round_video_recorder.cancel();
+        self.voice_recorder.lock(self.shown_at);
+        if self.voice_recorder.is_active() && !self.voice_recorder.is_paused() {
+            self.voice_recorder.toggle_pause(self.shown_at);
+        }
+    }
+
+    /// Ends a recording without sending it. Returns whether there was one.
+    pub fn stop_recording(&mut self) -> bool {
+        let was = self.is_recording();
+        self.voice_recorder.cancel();
+        self.round_video_recorder.cancel();
+        self.recording_voice = false;
+        was
+    }
+
+    /// The field goes off screen: what is recorded ends, and so do its menus and popups.
+    pub fn put_away(&mut self) {
+        self.stop_recording();
+        self.inline_bot.clear();
+        self.mention_autocomplete.clear();
+        self.quick_reply_autocomplete.clear();
+        self.format_menu.close();
+        self.link_dialog = None;
+        self.send_menu_open = false;
+        self.attach_menu_open = false;
+        self.send_as.open = false;
+        self.effects.open = false;
+        self.pending_shortcut = None;
+        self.bot_popup_active = false;
+    }
+
+    /// A recorded voice message is ready: it goes out, or waits for its time.
+    fn voice_done(&mut self, now_secs: f64, events: &mut Vec<ComposeEvent>) {
+        if self.asks_time() {
+            self.voice_recorder.lock(now_secs);
+            if !self.voice_recorder.is_paused() {
+                self.voice_recorder.toggle_pause(now_secs);
+            }
+            events.push(ComposeEvent::AskTimeForVoice);
+        } else if let Some(voice) = self.voice_recorder.finish(now_secs) {
+            self.recording_voice = false;
+            events.push(ComposeEvent::VoiceCaptured(voice));
+        }
     }
 
     /// Installs an external inline bot query hook.
@@ -696,6 +861,30 @@ impl ComposeControls {
         }));
     }
 
+    /// Gives a refused message of this place back, with its offer; `false` when the field is used.
+    pub fn take_back(&mut self, refused: &RefusedSend) -> bool {
+        if !self.is_free() {
+            return false;
+        }
+        self.restore_refused(
+            refused.text.clone(),
+            refused.reply_to,
+            refused.reply_quote.clone(),
+        );
+        self.suggest.clone_from(&refused.suggest);
+        true
+    }
+
+    /// Nothing is typed, chosen, offered or recorded here.
+    #[must_use]
+    pub fn is_free(&self) -> bool {
+        self.text.trim().is_empty()
+            && matches!(self.mode, ComposeMode::Normal)
+            && self.suggest.is_none()
+            && !self.recording_voice
+            && !self.is_recording()
+    }
+
     /// Inserts an emoji or snippet from the `chat_helpers` emoji panel hook.
     pub fn insert_text(&mut self, snippet: &str, now_ms: u64) {
         self.sync_external_text_mutation();
@@ -749,6 +938,7 @@ impl ComposeControls {
         self.link_dialog = None;
         self.send_menu_open = false;
         self.attach_menu_open = false;
+        self.suggest = draft.as_ref().and_then(|d| d.suggest.clone());
         match draft {
             Some(d) => {
                 self.text = d.text.text.clone();
@@ -759,7 +949,7 @@ impl ComposeControls {
                 self.mode = match d.reply_to {
                     Some(msg_id) => ComposeMode::Reply {
                         msg_id,
-                        author: "Reply".to_owned(),
+                        author: REPLY_WITHOUT_NAME.to_owned(),
                         preview: format!("Message #{0}", msg_id.0),
                         quote: d.reply_quote,
                     },
@@ -822,7 +1012,7 @@ impl ComposeControls {
         }
         let (reply_to, reply_quote) = self.reply_target();
         let active_text = self.field_text();
-        if active_text.text.trim().is_empty() && reply_to.is_none() {
+        if active_text.text.trim().is_empty() && reply_to.is_none() && self.suggest.is_none() {
             None
         } else {
             Some(RichThreadDraft {
@@ -830,7 +1020,7 @@ impl ComposeControls {
                 reply_to,
                 reply_quote,
                 no_webpage: self.link_preview.is_disabled(),
-                suggest: None,
+                suggest: self.suggest.clone(),
             })
         }
     }
@@ -871,6 +1061,7 @@ impl ComposeControls {
             caption_above: false,
             voice_ogg: None,
             clear_draft: true,
+            suggest: self.suggest.clone(),
         }
     }
 
@@ -879,6 +1070,7 @@ impl ComposeControls {
         self.text.clear();
         self.rich_edit.clear();
         self.mode = ComposeMode::Normal;
+        self.suggest = None;
         self.effects.selected_effect_id = None;
         self.link_preview.clear();
         self.inline_bot.clear();
@@ -892,6 +1084,11 @@ impl ComposeControls {
     }
 
     /// Takes the field text of the message sent this frame, for the send animation.
+    #[cfg(test)]
+    pub(crate) fn field_text_for_tests(&self) -> Option<&SendingFieldText> {
+        self.last_field_text.as_ref()
+    }
+
     pub fn take_sent_field_text(&mut self) -> Option<SendingFieldText> {
         self.sent_field_text.take()
     }
@@ -924,7 +1121,9 @@ impl ComposeControls {
         let fmt_h = if self.show_format_strip { 28.0 } else { 0.0 };
         let input_w = (width - 190.0).max(80.0);
         let lines = tg_ui::widgets::input_field::estimate_wrapped_lines(&self.text, input_w, 13.5);
-        let field_h = (lines as f32 * 19.0 + 24.0).clamp(COMPOSE_MIN_HEIGHT, COMPOSE_MAX_HEIGHT);
+        let field_h = (lines as f32 * FIELD_LINE_HEIGHT
+            + 2.0 * (FIELD_PADDING + FIELD_TEXT_MARGIN))
+            .clamp(COMPOSE_MIN_HEIGHT, COMPOSE_MAX_HEIGHT);
         preview_h + link_h + fmt_h + field_h
     }
 
@@ -1085,7 +1284,7 @@ impl ComposeControls {
                 (false, false, true) => tg_lang::tr::lng_channel_unmute().to_uppercase(),
                 (false, false, false) => tg_lang::tr::lng_channel_mute().to_uppercase(),
             };
-            let button = ui.interact(rect, Id::unique("tg_compose_mute_join"), Sense::click());
+            let button = ui.interact(rect, self.id("tg_compose_mute_join"), Sense::click());
             button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
             if button.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1106,6 +1305,9 @@ impl ComposeControls {
             }
             return events;
         }
+
+        self.shown_at = now_secs;
+        self.leave_keys_to_box(ui, peer_id);
 
         // Sync external direct writes to `self.text` into `self.rich_edit`.
         self.sync_external_text_mutation();
@@ -1134,7 +1336,9 @@ impl ComposeControls {
         }
 
         // Floating `@mention` autocomplete popup above compose bar (`MentionName` insertion).
-        if let Some(chosen) = self.mention_autocomplete.handle_keys(ui.ctx()) {
+        if !self.covered
+            && let Some(chosen) = self.mention_autocomplete.handle_keys(ui.ctx())
+        {
             let range = self.mention_autocomplete.replace_char_range;
             insert_mention_candidate(&mut self.rich_edit, &chosen, self_user_id, range);
             self.text = self.rich_edit.text.clone();
@@ -1158,9 +1362,12 @@ impl ComposeControls {
             self.business_quick_replies_enabled,
             &self.business_quick_replies,
         );
-        if let Some(chosen_qr) = self
-            .quick_reply_autocomplete
-            .handle_keys(ui.ctx(), &self.text)
+        if let Some(chosen_qr) = (!self.covered)
+            .then(|| {
+                self.quick_reply_autocomplete
+                    .handle_keys(ui.ctx(), &self.text)
+            })
+            .flatten()
             .or_else(|| self.quick_reply_autocomplete.show(ui, rect, colors))
         {
             self.clear_after_send();
@@ -1237,10 +1444,13 @@ impl ComposeControls {
         // 3. Optional Send-As peer chooser button when peer allows posting as channel/alias.
         if send_as_peers.len() > 1 {
             let sa_rect = Rect::from_center_size(
-                Pos2::new(left_edge + 16.0, input_bar.bottom() - 24.0),
+                Pos2::new(
+                    left_edge + 16.0,
+                    input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
+                ),
                 Vec2::splat(30.0),
             );
-            let sa_resp = ui.interact(sa_rect, Id::unique("tg_compose_send_as"), Sense::click());
+            let sa_resp = ui.interact(sa_rect, self.id("tg_compose_send_as"), Sense::click());
             if sa_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -1308,10 +1518,13 @@ impl ComposeControls {
         let attach_highlighted =
             self.attach_menu_open || bot_chrome.as_ref().is_some_and(|c| c.bot_attach_open);
         let attach_rect = Rect::from_center_size(
-            Pos2::new(left_edge + 16.0, input_bar.bottom() - 24.0),
+            Pos2::new(
+                left_edge + 16.0,
+                input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
+            ),
             Vec2::splat(34.0),
         );
-        let attach_resp = ui.interact(attach_rect, Id::unique("tg_compose_attach"), Sense::click());
+        let attach_resp = ui.interact(attach_rect, self.id("tg_compose_attach"), Sense::click());
         attach_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Attach"));
         if attach_resp.hovered() || attach_highlighted {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1381,18 +1594,31 @@ impl ComposeControls {
         let is_broadcast = backend
             .and_then(|be| be.peer_info(peer_id))
             .is_some_and(|info| matches!(info.summary.kind, PeerKind::Channel));
-        let show_silent_toggle = is_broadcast && can_send;
+        // The comments of a post are in its discussion group, direct messages in a chat of their own.
+        let in_channel = self
+            .place
+            .is_none_or(|place| matches!(place.thread, ThreadKey::Main(_)));
+        let show_silent_toggle = is_broadcast && in_channel && can_send;
         let send_rect = Rect::from_center_size(
-            Pos2::new(input_bar.right() - 24.0, input_bar.bottom() - 24.0),
+            Pos2::new(
+                input_bar.right() - 24.0,
+                input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
+            ),
             Vec2::new(44.0, 46.0),
         );
         let emoji_rect = Rect::from_center_size(
-            Pos2::new(send_rect.left() - 22.0, input_bar.bottom() - 24.0),
+            Pos2::new(
+                send_rect.left() - 22.0,
+                input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
+            ),
             Vec2::new(44.0, 46.0),
         );
         let effects_rect = emoji_rect;
         let silent_rect = Rect::from_center_size(
-            Pos2::new(emoji_rect.left() - 22.0, input_bar.bottom() - 24.0),
+            Pos2::new(
+                emoji_rect.left() - 22.0,
+                input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
+            ),
             Vec2::new(44.0, 46.0),
         );
 
@@ -1405,7 +1631,10 @@ impl ComposeControls {
             && chrome.has_reply_keyboard
         {
             let kb_btn_rect = Rect::from_center_size(
-                Pos2::new(right_edge - 17.0, input_bar.bottom() - 24.0),
+                Pos2::new(
+                    right_edge - 17.0,
+                    input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
+                ),
                 Vec2::splat(34.0),
             );
             let clicked = ui
@@ -1425,13 +1654,16 @@ impl ComposeControls {
             right_edge = kb_btn_rect.left() - 4.0;
         }
         // `HistoryWidget::refreshScheduledToggle`: only while there are scheduled messages.
-        if can_send && backend.is_some_and(|be| be.scheduled_count(peer_id) > 0) {
+        if can_send && backend.is_some_and(|be| self.has_scheduled(peer_id, be)) {
             let rect = Rect::from_center_size(
-                Pos2::new(right_edge - 18.0, input_bar.bottom() - 24.0),
+                Pos2::new(
+                    right_edge - 18.0,
+                    input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
+                ),
                 Vec2::new(36.0, 46.0),
             );
             let resp = ui
-                .interact(rect, Id::unique("tg_compose_scheduled"), Sense::click())
+                .interact(rect, self.id("tg_compose_scheduled"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let label = tg_lang::tr::lng_scheduled_messages();
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
@@ -1447,14 +1679,50 @@ impl ComposeControls {
             }
             right_edge = rect.left() - 4.0;
         }
+        // `ChatWidget::refreshSuggestPostToggle`.
+        if self.offers_posts() {
+            let rect = Rect::from_center_size(
+                Pos2::new(
+                    right_edge - 18.0,
+                    input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
+                ),
+                Vec2::new(36.0, 46.0),
+            );
+            let resp = ui
+                .interact(rect, self.id("tg_compose_suggest"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Suggest Post"));
+            if resp.hovered() {
+                ui.painter()
+                    .circle_filled(rect.center(), 16.0, colors.bar_bg_over);
+            }
+            let color = if self.suggest.is_some() {
+                colors.accent
+            } else {
+                colors.sub_text_fg
+            };
+            tg_app_core::ui_icons::paint_style_tinted(
+                ui.painter(),
+                Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
+                tg_ui::tg_style::st::history_suggest_post_toggle.icon,
+                color,
+            );
+            if resp.on_hover_text("Suggest Post").clicked() {
+                events.push(ComposeEvent::SuggestPost);
+            }
+            right_edge = rect.left() - 4.0;
+        }
         if slow_mode_remaining_secs > 0 {
             let sm_rect = Rect::from_center_size(
-                Pos2::new(right_edge - 24.0, input_bar.bottom() - 24.0),
+                Pos2::new(
+                    right_edge - 24.0,
+                    input_bar.bottom() - COMPOSE_MIN_HEIGHT / 2.0,
+                ),
                 Vec2::new(46.0, 22.0),
             );
             paint_slow_mode_badge(ui.painter(), sm_rect, slow_mode_remaining_secs, colors);
             let _ = ui
-                .interact(sm_rect, Id::unique("tg_slow_mode_badge"), Sense::hover())
+                .interact(sm_rect, self.id("tg_slow_mode_badge"), Sense::hover())
                 .on_hover_text(format!(
                     "Slow mode enabled: wait {} before sending",
                     crate::history::sections_model::SlowModeState::format_countdown(
@@ -1470,7 +1738,7 @@ impl ComposeControls {
         // Silent broadcast toggle (`HistoryWidget::_silent`, broadcast channels only).
         if show_silent_toggle {
             let silent_resp =
-                ui.interact(silent_rect, Id::unique("tg_compose_silent"), Sense::click());
+                ui.interact(silent_rect, self.id("tg_compose_silent"), Sense::click());
             silent_resp.widget_info(|| {
                 WidgetInfo::selected(Role::Button, true, self.silent_mode, "Silent send")
             });
@@ -1518,7 +1786,7 @@ impl ComposeControls {
             .show_popup(ui, effects_rect.right_top(), colors);
 
         // Emoji panel button
-        let emoji_resp = ui.interact(emoji_rect, Id::unique("tg_compose_emoji"), Sense::click());
+        let emoji_resp = ui.interact(emoji_rect, self.id("tg_compose_emoji"), Sense::click());
         emoji_resp
             .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Emoji, stickers and GIFs"));
         if emoji_resp.hovered() {
@@ -1539,10 +1807,10 @@ impl ComposeControls {
 
         // 6. Multi-line compose field OR live `tg-audio` voice recording waveform bar
         let field_rect = Rect::from_min_max(
-            Pos2::new(attach_rect.right() + 6.0, input_bar.top() + 8.0),
+            Pos2::new(attach_rect.right() + 6.0, input_bar.top() + FIELD_PADDING),
             Pos2::new(
                 right_edge.max(attach_rect.right() + 60.0),
-                input_bar.bottom() - 8.0,
+                input_bar.bottom() - FIELD_PADDING,
             ),
         );
 
@@ -1569,15 +1837,12 @@ impl ComposeControls {
                         self.voice_recorder.lock(now_secs);
                     }
                     VoiceBarAction::Send => {
-                        if let Some(voice) = self.voice_recorder.finish(now_secs) {
-                            self.recording_voice = false;
-                            events.push(ComposeEvent::VoiceCaptured(voice));
-                        }
+                        self.voice_done(now_secs, &mut events);
                     }
                 }
             }
         } else {
-            let input_id = Id::unique(("tg_compose_input", peer_id.0));
+            let input_id = self.input_id(peer_id);
             let was_focused = ui.ctx().memory(|m| m.has_focus(input_id));
 
             // History navigation shortcuts: Up arrow (empty field -> edit last outgoing),
@@ -1682,22 +1947,32 @@ impl ComposeControls {
                 RichInputPalette::from_colors(colors.text_fg, colors.accent, colors.is_night);
             let mut input_secondary_pos = None;
             self.last_field_text = None;
+            let mut drawn = None;
+            // One line, whatever the width (`InputField::paintEvent` elides it).
+            let hint_width = (field_rect.width() - 8.0).max(0.0);
+            let hint = tg_ui::elide::elide_end(
+                ui.painter(),
+                placeholder,
+                &FontId::proportional(13.0),
+                hint_width,
+            );
             ui.scope_builder(egui::UiBuilder::new().max_rect(field_rect), |ui| {
                 ScrollArea::vertical()
                     .id_salt(("tg_compose_scroll", peer_id.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.add_space(FIELD_TEXT_MARGIN);
                         let out = show_rich_text_edit(
                             ui,
                             input_id,
                             &mut self.rich_edit,
-                            placeholder,
+                            &hint,
                             13.0,
                             field_rect.width(),
                             &rich_pal,
-                            self.focus_requested,
+                            self.focus_requested && !self.covered,
                         );
-                        if self.focus_requested {
+                        if self.focus_requested && !self.covered {
                             self.focus_requested = false;
                         }
                         if out.response.secondary_clicked() {
@@ -1706,6 +1981,7 @@ impl ComposeControls {
                         let no_selection = out
                             .cursor_range
                             .is_none_or(|range| range.primary == range.secondary);
+                        drawn = Some((std::sync::Arc::clone(&out.galley), out.galley_pos));
                         if no_selection {
                             self.last_field_text = SendingFieldText::visible_in(
                                 out.galley,
@@ -1716,13 +1992,22 @@ impl ComposeControls {
                     });
             });
             self.text = self.rich_edit.text.clone();
+            self.spellchecker
+                .set_entities(&self.text, &self.rich_edit.entities);
 
             // Right-click opens Formatting Context Menu (and spellcheck suggestions if on error).
             if let Some(pos) = input_secondary_pos {
                 self.spellchecker.check(&self.text);
                 let sel = self.rich_edit.normalized_selection();
-                if !self.spellchecker.errors().is_empty() && sel.0 == sel.1 {
-                    self.spellchecker.open_menu_for_text(&self.text, pos, None);
+                // The word the click put the cursor in (`FillSpellcheckerMenu`).
+                let wrong = self.spellchecker.errors().iter().copied().find(|word| {
+                    let start = self.text[..word.byte_start].chars().count();
+                    let end = word.byte_start + word.byte_len;
+                    let end = start + self.text[word.byte_start..end].chars().count();
+                    sel.0 == sel.1 && (start..=end).contains(&sel.0)
+                });
+                if wrong.is_some() {
+                    self.spellchecker.open_menu_for_text(&self.text, pos, wrong);
                 } else {
                     self.format_menu.open_at(pos, sel);
                 }
@@ -1769,10 +2054,13 @@ impl ComposeControls {
                 self.focus_requested = true;
             }
 
-            if self
-                .spellchecker
-                .paint_underlines_and_menu(ui, field_rect, &mut self.text, colors)
-            {
+            if self.spellchecker.paint_underlines_and_menu(
+                ui,
+                field_rect,
+                drawn.as_ref(),
+                &mut self.text,
+                colors,
+            ) {
                 self.sync_external_text_mutation();
                 self.draft_scheduler.mark_edited(now_ms);
             }
@@ -1789,7 +2077,7 @@ impl ComposeControls {
         // 7. Right-hand Send / Edit-Check / Voice-Mic / Round-Video Camera button
         let send_resp = ui.interact(
             send_rect,
-            Id::unique("tg_compose_send"),
+            self.id("tg_compose_send"),
             Sense::click_and_drag(),
         );
         let send_a11y_label = if self.voice_recorder.is_active() {
@@ -1797,6 +2085,8 @@ impl ComposeControls {
         } else if has_sendable_content {
             if matches!(self.mode, ComposeMode::Edit { .. }) {
                 "Save edit"
+            } else if self.asks_time() {
+                "Schedule"
             } else {
                 "Send"
             }
@@ -1832,17 +2122,11 @@ impl ComposeControls {
                         self.recording_voice = false;
                         events.push(ComposeEvent::SendTyping(TypingAction::Cancel));
                     }
-                } else if send_resp.drag_stopped()
-                    && let Some(voice) = self.voice_recorder.finish(now_secs)
-                {
-                    self.recording_voice = false;
-                    events.push(ComposeEvent::VoiceCaptured(voice));
+                } else if send_resp.drag_stopped() {
+                    self.voice_done(now_secs, &mut events);
                 }
-            } else if send_resp.on_hover_text("Send voice message").clicked()
-                && let Some(voice) = self.voice_recorder.finish(now_secs)
-            {
-                self.recording_voice = false;
-                events.push(ComposeEvent::VoiceCaptured(voice));
+            } else if send_resp.on_hover_text("Send voice message").clicked() {
+                self.voice_done(now_secs, &mut events);
             }
         } else if has_sendable_content {
             let icon = if matches!(self.mode, ComposeMode::Edit { .. }) {
@@ -1857,8 +2141,20 @@ impl ComposeControls {
             } else {
                 colors.accent
             };
-            paint_icon(ui.painter(), send_rect.shrink(9.0), icon, send_col);
-            if send_resp.secondary_clicked() {
+            let editing = matches!(self.mode, ComposeMode::Edit { .. });
+            if self.asks_time() && !editing {
+                tg_app_core::ui_icons::paint_style_tinted(
+                    ui.painter(),
+                    Rect::from_center_size(send_rect.center(), Vec2::splat(24.0)),
+                    tg_ui::tg_style::st::menu_icon_schedule,
+                    send_col,
+                );
+            } else {
+                paint_icon(ui.painter(), send_rect.shrink(9.0), icon, send_col);
+            }
+            // The text of an edit is not a new message: there is nothing to choose.
+            if send_resp.secondary_clicked() && (self.asks_time() || editing) {
+            } else if send_resp.secondary_clicked() {
                 self.send_menu_open = !self.send_menu_open;
             } else if send_resp
                 .on_hover_text(if slowmode_blocks {
@@ -1874,11 +2170,27 @@ impl ComposeControls {
                     submit_now = true;
                 }
             }
+        } else if self.waits_for_place {
+            match self.record_mode {
+                RecordButtonMode::Voice => {
+                    paint_mic_icon(ui.painter(), send_rect.center(), colors.sub_text_fg);
+                }
+                RecordButtonMode::RoundVideo => {
+                    paint_round_video_icon(ui.painter(), send_rect.center(), colors.sub_text_fg);
+                }
+            }
+            if send_resp.drag_started() || send_resp.clicked() {
+                events.push(ComposeEvent::PlaceNotReady);
+            }
         } else {
             match self.record_mode {
                 RecordButtonMode::Voice => {
                     paint_mic_icon(ui.painter(), send_rect.center(), colors.sub_text_fg);
-                    if send_resp.drag_started() {
+                    if slow_mode_remaining_secs > 0 && (send_resp.drag_started() || send_resp.clicked())
+                    {
+                        // `showSlowmodeError`: before, not once it is recorded.
+                        events.push(ComposeEvent::SlowModeBlocked(slow_mode_remaining_secs));
+                    } else if send_resp.drag_started() {
                         if self.voice_recorder.start_hold(now_secs).is_ok() {
                             self.recording_voice = true;
                             self.recording_started_at = now_secs;
@@ -1903,7 +2215,9 @@ impl ComposeControls {
                 }
                 RecordButtonMode::RoundVideo => {
                     paint_round_video_icon(ui.painter(), send_rect.center(), colors.accent);
-                    if send_resp.secondary_clicked() {
+                    if slow_mode_remaining_secs > 0 && send_resp.clicked() {
+                        events.push(ComposeEvent::SlowModeBlocked(slow_mode_remaining_secs));
+                    } else if send_resp.secondary_clicked() {
                         self.record_mode = RecordButtonMode::Voice;
                     } else if send_resp
                         .on_hover_text("Record round video · Right-click for Voice")
@@ -1933,7 +2247,9 @@ impl ComposeControls {
                         }
                     }
                 }
-                ComposeShortcut::Schedule if has_sendable_content && !editing => {
+                ComposeShortcut::Schedule
+                    if has_sendable_content && !editing && self.can_schedule() =>
+                {
                     events.push(ComposeEvent::OpenScheduleBox);
                 }
                 ComposeShortcut::RichEditor if !editing => {
@@ -1945,6 +2261,16 @@ impl ComposeControls {
                     } else {
                         self.link_preview.disabled_url = Some(String::new());
                     }
+                }
+                ComposeShortcut::RecordVoice | ComposeShortcut::RecordRound
+                    if idle && self.waits_for_place =>
+                {
+                    events.push(ComposeEvent::PlaceNotReady);
+                }
+                ComposeShortcut::RecordVoice | ComposeShortcut::RecordRound
+                    if idle && slow_mode_remaining_secs > 0 =>
+                {
+                    events.push(ComposeEvent::SlowModeBlocked(slow_mode_remaining_secs));
                 }
                 ComposeShortcut::RecordVoice if idle => {
                     if self.voice_recorder.start_locked(now_secs).is_ok() {
@@ -1990,6 +2316,9 @@ impl ComposeControls {
                     text: self.build_pending_extended(submit_silent_override).text,
                 });
             }
+        } else if submit_now && has_sendable_content && self.asks_time() {
+            // The text stays in the field until the time is chosen.
+            events.push(ComposeEvent::OpenScheduleBox);
         } else if submit_now && has_sendable_content && slow_mode_remaining_secs == 0 {
             let ext_req = self.build_pending_extended(submit_silent_override);
             let mode = std::mem::replace(&mut self.mode, ComposeMode::Normal);
@@ -2010,12 +2339,13 @@ impl ComposeControls {
                     options,
                     ..
                 } => {
-                    let comment = (!ext_req.text.text.is_empty()).then_some(ext_req.text);
+                    let comment = (!ext_req.text.text.is_empty()).then(|| ext_req.text.clone());
                     events.push(ComposeEvent::SubmitForwardWithOptions {
                         from_peer,
                         msg_ids,
                         options,
                         comment,
+                        silent: ext_req.silent,
                     });
                 }
             }
@@ -2066,6 +2396,32 @@ impl ComposeControls {
         }
     }
 
+    /// Direct messages of a channel can be posts offered to it.
+    const fn offers_posts(&self) -> bool {
+        self.offers
+    }
+
+    /// Whether messages wait for their time here.
+    fn has_scheduled(&self, peer_id: PeerId, backend: &dyn HistoryBackend) -> bool {
+        match self.place {
+            None => backend.scheduled_count(peer_id) > 0,
+            Some(SendPlace {
+                thread:
+                    ThreadKey::Topic {
+                        peer_id,
+                        topic_root_id,
+                    },
+                scheduled: false,
+            }) => {
+                backend.scheduled_count(peer_id) > 0
+                    && !backend
+                        .scheduled_messages(peer_id, Some(topic_root_id))
+                        .is_empty()
+            }
+            Some(place) => place.is_chat() && backend.scheduled_count(place.thread.peer_id()) > 0,
+        }
+    }
+
     /// A menu that came with the pointer goes with it.
     pub(crate) fn left_attach_menu(&self, ui: &Ui, menu: Rect) -> bool {
         let area = menu.union(self.attach_button).expand(14.0);
@@ -2085,7 +2441,7 @@ impl ComposeControls {
     ) {
         let pos = Pos2::new(anchor.x, (anchor.y - 204.0).max(8.0));
         let mut close = false;
-        let menu = egui::Area::new(Id::unique("tg_compose_attach_menu"))
+        let menu = egui::Area::new(self.id("tg_compose_attach_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
@@ -2271,7 +2627,7 @@ impl ComposeControls {
         let mut trigger_silent = None;
         let mut close = false;
         let pos = Pos2::new((anchor.x - 195.0).max(8.0), (anchor.y - 135.0).max(8.0));
-        egui::Area::new(Id::unique("tg_compose_send_menu"))
+        egui::Area::new(self.id("tg_compose_send_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
@@ -2298,18 +2654,23 @@ impl ComposeControls {
                             trigger_silent = Some(true);
                             close = true;
                         }
-                        if style_icon_menu_row(
-                            ui,
-                            st::menu_icon_schedule,
-                            icon_col,
-                            "Schedule Message...",
-                            text_col,
-                            hover_bg,
-                        ) {
+                        if self.can_schedule()
+                            && style_icon_menu_row(
+                                ui,
+                                st::menu_icon_schedule,
+                                icon_col,
+                                "Schedule Message...",
+                                text_col,
+                                hover_bg,
+                            )
+                        {
                             events.push(ComposeEvent::OpenScheduleBox);
                             close = true;
                         }
+                        // The server has no such time for forwards with a text.
+                        let forwards = matches!(self.mode, ComposeMode::Forward { .. });
                         if can_send_when_online
+                            && !forwards
                             && style_icon_menu_row(
                                 ui,
                                 st::menu_icon_when_online,
@@ -2518,7 +2879,7 @@ impl ComposeControls {
         // Cancel button (`×`)
         let close_resp = ui.interact(
             close_rect,
-            Id::unique("tg_compose_preview_cancel"),
+            self.id("tg_compose_preview_cancel"),
             Sense::click(),
         );
         close_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Cancel compose mode"));

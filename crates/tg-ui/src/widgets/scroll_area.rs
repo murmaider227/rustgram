@@ -85,6 +85,7 @@ pub struct TgScrollArea<'a> {
     style: ScrollAreaStyle,
     max_height: Option<f32>,
     show_shadows: bool,
+    fit_content: bool,
 }
 
 impl<'a> TgScrollArea<'a> {
@@ -95,6 +96,7 @@ impl<'a> TgScrollArea<'a> {
             style,
             max_height: None,
             show_shadows: false,
+            fit_content: false,
         }
     }
 
@@ -105,6 +107,11 @@ impl<'a> TgScrollArea<'a> {
     }
 
     /// Enable 1px top/bottom shadow lines when content is scrolled past an edge.
+    /// As high as the content, up to [`Self::max_height`], whatever the parent offers.
+    pub fn fit_content(mut self, fit: bool) -> Self {
+        self.fit_content = fit;
+        self
+    }
     pub fn show_shadows(mut self, show: bool) -> Self {
         self.show_shadows = show;
         self
@@ -131,6 +138,10 @@ impl<'a> TgScrollArea<'a> {
             .auto_shrink([false, false]);
         if let Some(mh) = self.max_height {
             sa = sa.max_height(mh);
+            if self.fit_content {
+                // The height of the parent does not count: a box has none before its content.
+                sa = sa.auto_shrink([false, true]).min_scrolled_height(mh);
+            }
         }
         if let Some(pending_y) = bar_state.pending_scroll_y.take() {
             sa = sa.vertical_scroll_offset(pending_y);

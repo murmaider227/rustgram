@@ -6,9 +6,9 @@
 
 use std::ops::Bound;
 
-use super::{Session, message_media_key};
+use super::{Session, message_media_keys};
 use crate::id::{FullMsgId, MsgId, PeerId};
-use crate::message::Message;
+use crate::message::{ExtendedMedia, Message, MessageContent, MessageMedia};
 
 impl Session {
     /// Stores `message` under its `FullMsgId`, keeping the indices in step.
@@ -21,7 +21,7 @@ impl Session {
         } else if self.ttl_viewed.contains(&full_id) {
             message.apply_ttl_media_viewed(self.ttl_destroy_at.contains_key(&full_id));
         }
-        let media = message_media_key(&message);
+        let media = message_media_keys(&message);
         let previous = self.messages.insert(full_id, message);
         self.peer_message_ids
             .entry(full_id.peer)
@@ -45,28 +45,34 @@ impl Session {
         Some(removed)
     }
 
-    fn index_media(&mut self, full_id: FullMsgId, media: Option<u64>) {
-        if self.message_media.get(&full_id).copied() == media {
+    fn index_media(&mut self, full_id: FullMsgId, media: Vec<u64>) {
+        let known = self
+            .message_media
+            .get(&full_id)
+            .map_or(&[][..], Vec::as_slice);
+        if known == media.as_slice() {
             return;
         }
         self.unindex_media(full_id);
-        if let Some(media_id) = media {
-            self.media_messages
-                .entry(media_id)
-                .or_default()
-                .push(full_id);
-            self.message_media.insert(full_id, media_id);
+        if media.is_empty() {
+            return;
         }
+        for &media_id in &media {
+            let list = self.media_messages.entry(media_id).or_default();
+            if !list.contains(&full_id) {
+                list.push(full_id);
+            }
+        }
+        self.message_media.insert(full_id, media);
     }
 
     fn unindex_media(&mut self, full_id: FullMsgId) {
-        let Some(media_id) = self.message_media.remove(&full_id) else {
-            return;
-        };
-        if let Some(list) = self.media_messages.get_mut(&media_id) {
-            list.retain(|id| *id != full_id);
-            if list.is_empty() {
-                self.media_messages.remove(&media_id);
+        for media_id in self.message_media.remove(&full_id).unwrap_or_default() {
+            if let Some(list) = self.media_messages.get_mut(&media_id) {
+                list.retain(|id| *id != full_id);
+                if list.is_empty() {
+                    self.media_messages.remove(&media_id);
+                }
             }
         }
     }
@@ -78,18 +84,57 @@ impl Session {
         }
         let dirty: Vec<FullMsgId> = self.media_dirty.drain().collect();
         for full_id in dirty {
-            match self.messages.get(&full_id).map(message_media_key) {
+            match self.messages.get(&full_id).map(message_media_keys) {
                 Some(media) => self.index_media(full_id, media),
                 None => self.unindex_media(full_id),
             }
         }
     }
 
+    /// Replaces what a paid post or an invoice shows. `false`: there is no such message.
+    ///
+    /// What is unlocked stays so (`UpdateExtendedMedia`): an answer from before the payment may
+    /// come after it.
+    pub fn set_extended_media(
+        &mut self,
+        full_id: FullMsgId,
+        mut items: Vec<ExtendedMedia>,
+    ) -> bool {
+        let Some(message) = self.message_mut(full_id) else {
+            return false;
+        };
+        let MessageContent::Regular { media, .. } = &mut message.content else {
+            return false;
+        };
+        let shown: &[ExtendedMedia] = match media {
+            MessageMedia::PaidMedia(paid) => &paid.extended_media,
+            MessageMedia::Invoice(invoice) => invoice
+                .extended_media
+                .as_deref()
+                .map_or(&[], std::slice::from_ref),
+            _ => return false,
+        };
+        for (item, shown) in items.iter_mut().zip(shown) {
+            if matches!(item, ExtendedMedia::Preview { .. })
+                && matches!(shown, ExtendedMedia::Media(_))
+            {
+                item.clone_from(shown);
+            }
+        }
+        match media {
+            MessageMedia::PaidMedia(paid) => paid.extended_media = items,
+            MessageMedia::Invoice(invoice) => {
+                invoice.extended_media = items.into_iter().next().map(Box::new);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn message_shows_media(&self, full_id: FullMsgId, media_id: u64) -> bool {
         self.messages
             .get(&full_id)
-            .and_then(message_media_key)
-            .is_some_and(|id| id == media_id)
+            .is_some_and(|message| message_media_keys(message).contains(&media_id))
     }
 
     /// Loaded messages whose photo or document id is `media_id`, sorted by `FullMsgId`

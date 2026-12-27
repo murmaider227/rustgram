@@ -22,6 +22,7 @@ pub mod copy_selection;
 pub mod delete_box;
 mod delete_collapse;
 mod delete_dissolve;
+mod draw_reply;
 pub mod edit_caption;
 pub mod emoji_interactions;
 mod entity_clicks;
@@ -48,6 +49,7 @@ pub mod read_receipts;
 pub mod reply_preview;
 pub mod rich_compose;
 pub use tg_app_core::history::sections_model;
+pub mod place_list;
 pub mod sections_ui;
 pub mod send_flight;
 pub mod sponsored;
@@ -56,6 +58,9 @@ pub mod suggestion_cards;
 pub mod summary_header;
 pub mod text_bridge;
 pub use tg_app_core::history::theme;
+mod field_events;
+mod place_field;
+pub mod recording;
 mod submitted;
 pub mod todo;
 pub mod unread_things;
@@ -65,7 +70,7 @@ pub mod video_cover;
 pub mod video_editor;
 pub mod video_message_seek;
 pub mod view_once;
-mod voice_send;
+use field_events::Outgoing;
 pub mod voice_view;
 pub use tg_app_info::boxes::welcome_messages;
 
@@ -111,6 +116,8 @@ mod tests_chat_search_snap;
 #[cfg(test)]
 mod tests_dead_ends;
 #[cfg(test)]
+mod tests_editors;
+#[cfg(test)]
 mod tests_emoji_status_snap;
 #[cfg(test)]
 mod tests_field_kept;
@@ -138,6 +145,10 @@ mod tests_perf_prepared;
 mod tests_photo_layout;
 #[cfg(test)]
 mod tests_photo_snap;
+#[cfg(test)]
+mod tests_places;
+#[cfg(test)]
+mod tests_places_snap;
 #[cfg(test)]
 mod tests_reactions_row_snap;
 #[cfg(test)]
@@ -246,7 +257,7 @@ use crate::business::model::{
 use crate::business::premium::{PremiumLimitsView, PremiumSettingsAction};
 use crate::history::backend::{
     DocumentAttachment, HistoryBackend, HistoryMedia, HistoryMessage, HistoryPeerInfo,
-    PhotoAttachment, PinnedMessageSummary, SendMessageExtended, SendMessageRequest,
+    PhotoAttachment, PinnedMessageSummary, SendMessageExtended, SendMessageRequest, SendPlace,
     TranscribeToggleOutcome, VoiceAttachment, to_bot_full, to_bot_peer, to_bot_peer_kind,
 };
 use crate::history::bars::{
@@ -261,9 +272,9 @@ use crate::history::compose::{ComposeBotChrome, ComposeControls, ComposeEvent, S
 use crate::history::compose_boxes::{
     AddPollOptionAction, AddPollOptionBoxState, AttachFilesBoxState, BlockFromRepliesAction,
     BlockFromRepliesBoxState, CreatePollBoxAction, CreatePollBoxState, DeleteConfirmAction,
-    DeleteConfirmBoxState, LocationPickerAction, LocationPickerBoxState, PhotoEditorModalState,
-    ReportMessageAction, ReportMessageBoxState, ScheduleBoxAction, ScheduleBoxMode,
-    ScheduleBoxState, ShareContactAction, ShareContactBoxState,
+    DeleteConfirmBoxState, LocationPickerAction, LocationPickerBoxState, ReportMessageAction,
+    ReportMessageBoxState, ScheduleBoxAction, ScheduleBoxMode, ScheduleBoxState,
+    ShareContactAction, ShareContactBoxState,
 };
 use crate::history::compose_extras::{
     InlineBotQueryHook, ReactionsPickerAction, ReactionsPickerState, TRANSLATE_BAR_HEIGHT,
@@ -354,6 +365,16 @@ pub type EmojiPanelCallback = Box<dyn FnMut(PeerId) + Send>;
 /// Events emitted by [`HistoryWidget`] to the parent shell (`MainWidget`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryAction {
+    /// "Forward" for messages of a topic, comments or another place: choose the chat
+    /// (`Window::ShowForwardMessagesBox`).
+    ForwardMessages {
+        /// Chat of the messages.
+        from_peer: PeerId,
+        /// The messages.
+        msg_ids: Vec<MsgId>,
+    },
+    /// Open the comments of a post in the main window (from a separate chat window).
+    OpenSection(HistorySectionKind),
     /// "Save As..." of the message menu: ask for a place and save the file there.
     SaveFileAs {
         /// Chat of the message.
@@ -557,6 +578,35 @@ pub struct HistoryWidget {
     last_compose_rect: Rect,
     // Extended sections & compose modals
     active_section: Option<HistorySectionKind>,
+    /// The message list of a place other than the chat, while one is on screen (`place_list.rs`).
+    open_place: Option<place_list::PlaceList>,
+    /// The field of the chat while a place is open ([`place_field`]).
+    chat_field: Option<Box<place_field::FieldState>>,
+    /// This view is a separate window.
+    separate_window: bool,
+    /// The field was painted this frame.
+    field_shown: bool,
+    /// What the open box about the time is asked for.
+    waiting_for_time: Option<field_events::Outgoing>,
+    /// The question about a recording that would be thrown away ([`recording`]).
+    discard_box: Option<recording::DiscardBox>,
+    /// The question whether a changed edit can be cancelled.
+    cancel_edit_box: bool,
+    /// The place whose field opened the box with the music.
+    music_for: Option<SendPlace>,
+    last_sent_text: String,
+    /// Unfinished polls and checklists of places that are not on screen.
+    left_boxes: HashMap<
+        SendPlace,
+        (
+            Option<CreatePollBoxState>,
+            Option<todo::EditTodoListBoxState>,
+        ),
+    >,
+    /// Texts sent from this separate window that are still on their way.
+    sent_from_window: Vec<MsgId>,
+    /// Edits answered since [`Self::take_heard_submits`].
+    heard_submits: Vec<tg_app_core::history::backend::FinishedSubmit>,
     scheduled_section: ScheduledSectionWidget,
     pinned_section: PinnedSectionWidget,
     replies_section: RepliesSectionWidget,
@@ -588,6 +638,8 @@ pub struct HistoryWidget {
     submitted_messages: Vec<submitted::SubmittedMessages>,
     /// The unfinished edit of the open chat, kept across chats and restarts.
     edits: edit_drafts::EditDrafts,
+    /// Edits on their way to the server, from every field.
+    saving_edits: edit_drafts::SavingEdits,
     /// The unsent Article as the draft of its chat.
     articles: article_drafts::ArticleDrafts,
     video_drafts_dir: Option<PathBuf>,
@@ -626,6 +678,8 @@ pub struct HistoryWidget {
     inline_results: InlineResultsPanel,
     callback_cache: CallbackAnswerCache,
     pending_callbacks: Vec<PendingHistoryCallback>,
+    /// Those of the chat while another place is on screen.
+    chat_callbacks: Vec<PendingHistoryCallback>,
     bot_commands_open: bool,
     bot_commands_opened_by_slash: bool,
     bot_commands_dismissed_for: Option<String>,
@@ -659,6 +713,8 @@ pub struct HistoryWidget {
     edit_caption_box: Option<edit_caption::EditCaptionBoxState>,
     monoforum_section: monoforum::MonoforumSectionWidget,
     monoforum_active: Option<(PeerId, String, bool)>,
+    /// The chat the direct messages were opened over.
+    monoforum_over: Option<PeerId>,
     active_widget_host: Option<tg_app_media::webview::widget_host::LiveWidgetHost>,
     active_widget_title: String,
     active_widget_query_status: Option<String>,
@@ -675,7 +731,9 @@ pub struct HistoryWidget {
     effects_emoji_enabled: bool,
     effects_animations_enabled: bool,
     last_list_rect: Rect,
-    draw_to_reply_editor: Option<(tg_editor::DrawToReplyRequest, PhotoEditorModalState)>,
+    drawing: Option<draw_reply::Drawing>,
+    /// Where the downloaded dictionaries of the spellchecker are.
+    pub dictionaries_dir: std::path::PathBuf,
     // WP-28 modals: TranslateBox, Compose with AI, Sticker Creator, Self-Destruct, Add Poll Option, View-Once Viewer
     translate_box: Option<TranslateBoxState>,
     compose_ai_box: Option<ComposeAiBoxState>,
@@ -789,9 +847,21 @@ impl HistoryWidget {
             emoji_panel_open: false,
             last_compose_rect: Rect::NOTHING,
             active_section: None,
+            open_place: None,
+            chat_field: None,
+            separate_window: false,
+            field_shown: false,
+            waiting_for_time: None,
+            discard_box: None,
+            cancel_edit_box: false,
+            music_for: None,
+            last_sent_text: String::new(),
+            left_boxes: HashMap::new(),
+            sent_from_window: Vec::new(),
+            heard_submits: Vec::new(),
             scheduled_section: ScheduledSectionWidget::default(),
             pinned_section: PinnedSectionWidget::default(),
-            replies_section: RepliesSectionWidget::default(),
+            replies_section: RepliesSectionWidget,
             forum_topics: ForumTopicsWidget::new(),
             forum_topic_history: ForumTopicHistoryWidget::default(),
             saved_sublists: SavedSublistsWidget::default(),
@@ -815,6 +885,7 @@ impl HistoryWidget {
             sent_or_not: unsent::SentOrNot::default(),
             submitted_messages: Vec::new(),
             edits: edit_drafts::EditDrafts::default(),
+            saving_edits: edit_drafts::SavingEdits::default(),
             articles: article_drafts::ArticleDrafts::default(),
             video_drafts_dir: None,
             rich_export_dir: None,
@@ -838,6 +909,7 @@ impl HistoryWidget {
             inline_results: InlineResultsPanel::new(),
             callback_cache: CallbackAnswerCache::new(),
             pending_callbacks: Vec::new(),
+            chat_callbacks: Vec::new(),
             bot_commands_open: false,
             bot_commands_opened_by_slash: false,
             bot_commands_dismissed_for: None,
@@ -863,6 +935,7 @@ impl HistoryWidget {
             edit_caption_box: None,
             monoforum_section: monoforum::MonoforumSectionWidget::default(),
             monoforum_active: None,
+            monoforum_over: None,
             active_widget_host: None,
             active_widget_title: String::new(),
             active_widget_query_status: None,
@@ -876,7 +949,8 @@ impl HistoryWidget {
             effects_emoji_enabled: true,
             effects_animations_enabled: true,
             last_list_rect: Rect::NOTHING,
-            draw_to_reply_editor: None,
+            drawing: None,
+            dictionaries_dir: std::path::PathBuf::new(),
             translate_box: None,
             compose_ai_box: None,
             about_cocoon_box: None,
@@ -1005,6 +1079,7 @@ impl HistoryWidget {
                 reply_quote: stash.draft.reply_quote.clone(),
                 no_webpage: stash.draft.no_webpage,
                 silent,
+                send_as: self.compose.send_as.selected,
                 ttl_seconds: stash.files_ttl_seconds.filter(|_| media.is_some()),
                 media,
                 ..SendMessageExtended::default()
@@ -1028,12 +1103,12 @@ impl HistoryWidget {
         }
         let mut forwarded = Vec::new();
         if let Some(fwd) = stash.forward.as_ref().filter(|f| !f.msg_ids.is_empty()) {
-            match backend.forward_messages_with_options(
-                fwd.from_peer,
-                &fwd.msg_ids,
-                peer_id,
-                fwd.options,
-            ) {
+            let to = tg_app_core::history::pending_sends::SendAction {
+                silent,
+                send_as: self.compose.send_as.selected,
+                ..tg_app_core::history::pending_sends::SendAction::to(SendPlace::chat(peer_id))
+            };
+            match backend.forward_messages_to(fwd.from_peer, &fwd.msg_ids, fwd.options, &to) {
                 Ok(messages) => {
                     let bar = crate::history::compose::ComposeMode::Forward {
                         from_peer: fwd.from_peer,
@@ -1042,7 +1117,8 @@ impl HistoryWidget {
                         options: fwd.options,
                     };
                     let content = submitted::SubmittedContent::Forward(bar);
-                    let sending = self.remember_submitted(peer_id, &messages, content);
+                    let sending =
+                        self.remember_submitted(SendPlace::chat(peer_id), &messages, content);
                     for message in messages {
                         if !sending {
                             forwarded.push(message.id);
@@ -1409,7 +1485,8 @@ impl HistoryWidget {
             return;
         };
         // The editor stays open while the user looks at other chats.
-        let in_open_chat = target_peer == open_peer;
+        let in_open_chat =
+            target_peer == open_peer && (edit_msg_id.is_some() || self.open_place.is_none());
         let reply_to = if in_open_chat && edit_msg_id.is_none() {
             self.compose.reply_target().0
         } else {
@@ -1442,7 +1519,7 @@ impl HistoryWidget {
                 }
                 if edit_msg_id.is_some() {
                     if in_open_chat {
-                        self.inner.update_message_in_place(message);
+                        self.list_mut().update_message_in_place(message);
                     }
                     self.show_toast("Rich message updated", now_secs);
                 } else {
@@ -1573,6 +1650,7 @@ impl HistoryWidget {
     ) {
         self.monoforum_section.active_sublist = None;
         self.monoforum_active = Some((monoforum_peer_id, channel_title.into(), is_admin));
+        self.monoforum_over = None;
     }
 
     /// Closes the Channel Direct Messages (monoforum) section if open.
@@ -2071,6 +2149,7 @@ impl HistoryWidget {
     /// Configures whether `Enter` or `Ctrl+Enter` sends messages.
     pub fn set_send_shortcut(&mut self, shortcut: SendShortcut) {
         self.compose.send_shortcut = shortcut;
+        self.chat_compose_mut().send_shortcut = shortcut;
     }
 
     /// Returns the active [`SendShortcut`] setting.
@@ -2101,13 +2180,13 @@ impl HistoryWidget {
 
     /// Returns a reference to the inline media & audio playback runtime.
     #[must_use]
-    pub const fn media_runtime(&self) -> &crate::history::inline_media::HistoryMediaRuntime {
-        self.inner.media_runtime()
+    pub fn media_runtime(&self) -> &crate::history::inline_media::HistoryMediaRuntime {
+        self.list().media_runtime()
     }
 
     /// Returns a mutable reference to the inline media & audio playback runtime.
     pub fn media_runtime_mut(&mut self) -> &mut crate::history::inline_media::HistoryMediaRuntime {
-        self.inner.media_runtime_mut()
+        self.list_mut().media_runtime_mut()
     }
 
     /// Controls whether `HistoryWidget` paints its own docked top `AudioPlayerBar`.
@@ -2130,18 +2209,12 @@ impl HistoryWidget {
     }
 
     /// Takes over a draft written on another device and text typed in a notification.
-    fn sync_open_chat_draft(
-        &mut self,
-        peer_id: PeerId,
-        backend: &mut dyn HistoryBackend,
-        now_ms: u64,
-    ) {
+    fn sync_draft(&mut self, place: SendPlace, backend: &mut dyn HistoryBackend, now_ms: u64) {
         let busy = matches!(
             self.compose.mode,
             crate::history::compose::ComposeMode::Edit { .. }
                 | crate::history::compose::ComposeMode::Forward { .. }
-        ) || self.compose.recording_voice
-            || self.compose.voice_recorder.is_active();
+        ) || self.compose.is_recording();
         if busy {
             return;
         }
@@ -2149,11 +2222,13 @@ impl HistoryWidget {
         if let Some(draft) = self.draft_sync.incoming(
             now_ms,
             || compose.current_rich_draft(),
-            || backend.load_rich_draft(ThreadKey::Main(peer_id)),
+            || backend.load_place_draft(place),
         ) {
             self.load_draft_into_field(draft);
         }
-        if let Some(typed) = self.draft_sync.take_typed_for(peer_id) {
+        if place.is_chat()
+            && let Some(typed) = self.draft_sync.take_typed_for(place.thread.peer_id())
+        {
             self.compose.append_text(&typed);
         }
         let compose = &self.compose;
@@ -2174,17 +2249,14 @@ impl HistoryWidget {
         self.save_forward_bars(backend);
     }
 
-    /// Saves the field of the open chat now, before it goes away.
+    /// Saves the field of the open chat, and of the open place, now, before they go away.
     pub fn save_open_draft(&mut self, backend: &mut dyn HistoryBackend) {
-        self.monoforum_section.save_field(backend);
-        self.edits
-            .save_now(self.active_peer, &self.compose, backend);
-        self.save_open_article(backend);
-        let current = self.compose.current_rich_draft();
-        if !self.active_peer.is_zero() && self.draft_sync.is_changed(&current) {
-            backend.save_rich_draft(ThreadKey::Main(self.active_peer), current.clone());
-            self.draft_sync.saved(current);
+        if let Some(open) = &self.open_place {
+            self.save_field_of(open.place, backend);
         }
+        let chat = SendPlace::chat(self.active_peer);
+        self.with_chat_field(|this| this.save_field_of(chat, backend));
+        self.save_open_article(backend);
     }
 
     /// Forwards messages into the open chat, and then the text typed under them.
@@ -2192,20 +2264,36 @@ impl HistoryWidget {
         &mut self,
         peer_info: &crate::history::backend::HistoryPeerInfo,
         (from_peer, msg_ids, options): (PeerId, Vec<MsgId>, ForwardOptions),
-        comment: Option<tg_text::TextWithEntities>,
+        (comment, silent): (Option<tg_text::TextWithEntities>, bool),
         backend: &mut dyn HistoryBackend,
         now_secs: f64,
     ) {
         let peer_id = peer_info.summary.id;
         let kind = peer_info.summary.kind;
-        let forwarded =
-            match backend.forward_messages_with_options(from_peer, &msg_ids, peer_id, options) {
-                Ok(forwarded) => forwarded,
-                Err(err) => {
-                    self.show_send_failure_to(&err, peer_id, &*backend, now_secs);
-                    return;
+        let mut to = self.send_action();
+        (to.reply_to, to.reply_quote, to.suggest) = (None, None, None);
+        to.silent = silent;
+        let forwarded = match backend.forward_messages_to(from_peer, &msg_ids, options, &to) {
+            Ok(forwarded) => forwarded,
+            Err(err) => {
+                // Nothing went out: the text and the bar over it are back.
+                self.compose
+                    .restore_refused(comment.unwrap_or_default(), None, None);
+                if matches!(
+                    self.compose.mode,
+                    crate::history::compose::ComposeMode::Normal
+                ) {
+                    self.compose.mode = crate::history::compose::ComposeMode::Forward {
+                        from_peer,
+                        summary: forward_summary(&*backend, from_peer, msg_ids.len()),
+                        msg_ids,
+                        options,
+                    };
                 }
-            };
+                self.show_send_failure_to(&err, peer_id, &*backend, now_secs);
+                return;
+            }
+        };
         let ids: Vec<MsgId> = forwarded.iter().map(|m| m.id).collect();
         let bar = crate::history::compose::ComposeMode::Forward {
             from_peer,
@@ -2214,12 +2302,13 @@ impl HistoryWidget {
             options,
         };
         let content = submitted::SubmittedContent::Forward(bar);
-        let sending = self.remember_submitted(peer_id, &forwarded, content);
+        let sending =
+            !forwarded.is_empty() && self.remember_submitted(to.place, &forwarded, content);
         for message in forwarded {
-            self.inner.append_message(message, kind);
+            self.show_sent(message, kind);
         }
         if let Some(text) = comment {
-            self.send_forward_comment(peer_id, text, backend, kind, now_secs);
+            self.send_forward_comment((text, silent), backend, kind, now_secs);
         }
         // What is still being sent is reported when the server answers.
         if sending || ids.is_empty() {
@@ -2236,21 +2325,24 @@ impl HistoryWidget {
     /// Sends the text typed under a forward; a refused one goes back into the field.
     fn send_forward_comment(
         &mut self,
-        peer_id: PeerId,
-        text: tg_text::TextWithEntities,
+        (text, silent): (tg_text::TextWithEntities, bool),
         backend: &mut dyn HistoryBackend,
         kind: PeerKind,
         now_secs: f64,
     ) {
+        let place = self.field_place();
         let request = SendMessageExtended {
             text: text.clone(),
             clear_draft: true,
+            thread_key: place.thread_key(),
+            silent,
+            send_as: self.compose.send_as.selected,
             ..SendMessageExtended::default()
         };
-        match backend.send_message_extended(peer_id, request) {
+        match backend.send_message_extended(place.thread.peer_id(), request) {
             Ok(sent) => {
-                self.forget_sent_draft(peer_id, backend);
-                self.inner.append_message(sent, kind);
+                self.forget_sent_draft(backend);
+                self.show_sent(sent, kind);
             }
             Err(err) => {
                 self.compose.restore_refused(text, None, None);
@@ -2261,12 +2353,7 @@ impl HistoryWidget {
 
     /// Nothing is typed, chosen or recorded in the field.
     fn field_is_free(&self) -> bool {
-        self.compose.text.trim().is_empty()
-            && matches!(
-                self.compose.mode,
-                crate::history::compose::ComposeMode::Normal
-            )
-            && !self.compose.recording_voice
+        self.compose.is_free()
     }
 
     /// Puts the text of messages the server refused back into an empty field and removes the
@@ -2280,7 +2367,7 @@ impl HistoryWidget {
         kind: PeerKind,
     ) {
         let messages: Vec<&HistoryMessage> = self
-            .inner
+            .list()
             .messages()
             .iter()
             .filter(|m| failed.contains(&m.id))
@@ -2311,12 +2398,12 @@ impl HistoryWidget {
         let ids: Vec<MsgId> = messages.iter().map(|m| m.id).collect();
         self.compose.restore_refused(text, reply_to, reply_quote);
         let _ = backend.delete_messages(peer_id, &ids, false);
-        self.inner.remove_messages(&ids, kind);
+        self.list_mut().remove_messages(&ids, kind);
     }
 
     /// The text of the field went out as a message.
-    fn forget_sent_draft(&mut self, peer_id: PeerId, backend: &mut dyn HistoryBackend) {
-        backend.forget_sent_draft(ThreadKey::Main(peer_id));
+    fn forget_sent_draft(&mut self, backend: &mut dyn HistoryBackend) {
+        backend.forget_place_draft(self.field_place());
         self.draft_sync.saved(self.compose.current_rich_draft());
     }
 
@@ -2381,44 +2468,6 @@ impl HistoryWidget {
         }
     }
 
-    /// Sends files, places and contacts as the reply that is open, and closes the reply bar once
-    /// something went out. Returns whether everything was sent; a refusal is shown to the user.
-    fn send_attachments(
-        &mut self,
-        peer_id: PeerId,
-        requests: Vec<SendMessageExtended>,
-        backend: &mut dyn HistoryBackend,
-        kind: PeerKind,
-        now_secs: f64,
-    ) -> bool {
-        let (reply_to, reply_quote) = self.compose.reply_target();
-        let mut sent_any = false;
-        let mut sent_all = true;
-        for request in requests {
-            let request = SendMessageExtended {
-                reply_to,
-                reply_quote: reply_quote.clone(),
-                silent: self.compose.silent_mode,
-                send_as: self.compose.send_as.selected,
-                ..request
-            };
-            match backend.send_message_extended(peer_id, request) {
-                Ok(sent) => {
-                    sent_any = true;
-                    self.inner.append_message(sent, kind);
-                }
-                Err(err) => {
-                    sent_all = false;
-                    self.show_send_failure(&err, kind, now_secs);
-                }
-            }
-        }
-        if sent_any && reply_to.is_some() {
-            self.compose.cancel_mode();
-        }
-        sent_all
-    }
-
     /// Returns a mutable reference to the compose controls (for tests / setup).
     pub fn compose_mut(&mut self) -> &mut ComposeControls {
         &mut self.compose
@@ -2434,6 +2483,9 @@ impl HistoryWidget {
         self.compose
             .spellchecker
             .set_enabled(settings.spellchecker_enabled);
+        self.compose
+            .spellchecker
+            .use_dictionaries(&self.dictionaries_dir, &settings.dictionaries_enabled);
         let ps = if settings.power_saving_force_all && !settings.ignore_battery_saving {
             tg_core::settings::PowerSavingFlags::ALL
         } else {
@@ -2741,11 +2793,11 @@ impl HistoryWidget {
             return self.render_empty_placeholder(ui, palette, strings);
         };
 
-        if self
-            .view_once
-            .as_ref()
-            .is_some_and(|layer| layer.peer_id() != peer_id)
-        {
+        if self.view_once.as_ref().is_some_and(|layer| {
+            // Comments are in the discussion group.
+            let of_place = self.open_place.as_ref().map(|open| open.list.peer_id());
+            layer.peer_id() != peer_id && Some(layer.peer_id()) != of_place
+        }) {
             self.finish_view_once(backend);
         }
 
@@ -2755,10 +2807,14 @@ impl HistoryWidget {
         let now_ms_u64 = now_ms.max(0) as u64;
         let rect = ui.max_rect();
         self.settle_submits(backend, now_secs);
-        self.leave_closed_sections(peer_id, backend);
         self.tell_of_doubt(peer_id, &*backend, now_secs);
         self.autosave_article(backend, ui.ctx(), now_secs);
 
+        // Another chat was opened, by a key or a notification: the direct messages are not over it.
+        if self.monoforum_active.is_some() && *self.monoforum_over.get_or_insert(peer_id) != peer_id
+        {
+            self.monoforum_active = None;
+        }
         // Dispatch Channel Direct Messages (monoforum) section if active.
         if let Some((mf_peer, ref mf_title, mf_admin)) = self.monoforum_active.clone()
             && backend.as_layer233_extras_mut().is_some()
@@ -2767,21 +2823,35 @@ impl HistoryWidget {
                 .current_unix_time()
                 .and_then(|now| i32::try_from(now).ok())
                 .unwrap_or(DEFAULT_SECTION_NOW_UNIX + now_secs.floor() as i32);
-            self.monoforum_section.sync_field_owner(mf_peer, backend);
             let place = self.direct_place(mf_peer);
+            let shown = place.and_then(|place| place.thread).map(SendPlace::thread);
+            self.change_place(shown, backend);
+            self.begin_place(ui.ctx());
+            self.begin_field(ui.ctx(), backend, now_secs);
             self.begin_files(ui, rect, place, backend, now_secs);
-            self.give_back_to_direct_messages(mf_peer, mf_admin, now_unix, backend, now_secs);
-            let event = backend.as_layer233_extras_mut().and_then(|ex| {
-                self.monoforum_section
-                    .show(ui, rect, mf_peer, mf_title, mf_admin, now_unix, &colors, ex)
-            });
+            let field_height = self.field_height(rect.width());
+            let look = place_list::PlaceLook {
+                colors: &colors,
+                palette,
+                wide: is_chat_wide,
+            };
+            let event = self.monoforum_section.show(
+                ui,
+                rect,
+                mf_peer,
+                mf_title,
+                mf_admin,
+                now_unix,
+                self.open_place.as_mut(),
+                &look,
+                (&mut self.compose.suggest, field_height),
+                backend,
+            );
+            let field = self.show_place_field(ui, None, &look, backend, now_secs);
+            let action = self
+                .finish_place(ui, rect, &look, backend, now_secs)
+                .or(field);
             self.end_files(ui, place, &colors, backend, now_secs);
-            if let Some(wait) = self
-                .monoforum_section
-                .save_field_when_due(backend, now_ms_u64)
-            {
-                ui.ctx().request_repaint_after(wait);
-            }
             if let Some(ev) = event {
                 match ev {
                     monoforum::MonoforumSectionAction::Back => self.monoforum_active = None,
@@ -2791,7 +2861,7 @@ impl HistoryWidget {
                 }
             }
             self.paint_status_toast(ui, rect, now_secs);
-            return None;
+            return action;
         }
 
         // Dispatch specialized history sections if one is active for the current peer.
@@ -2801,9 +2871,19 @@ impl HistoryWidget {
             self.active_section = None;
         }
         if let Some(section) = self.active_section {
-            self.give_back_to_section(section, backend, now_secs);
             let place = Self::section_place(section);
+            self.change_place(Self::place_of_section(section), backend);
+            self.begin_place(ui.ctx());
+            let look = place_list::PlaceLook {
+                colors: &colors,
+                palette,
+                wide: is_chat_wide,
+            };
+            self.begin_field(ui.ctx(), backend, now_secs);
             self.begin_files(ui, rect, place, backend, now_secs);
+            let read_only = self.why_read_only(&*backend);
+            let compose = &self.compose;
+            let field_height = |width: f32| compose.desired_height(width, read_only.is_none());
             let sec_action = match section {
                 HistorySectionKind::Main(_) => {
                     self.active_section = None;
@@ -2812,48 +2892,72 @@ impl HistoryWidget {
                 HistorySectionKind::Scheduled {
                     peer_id: sp,
                     topic_root_id,
-                } => self
-                    .scheduled_section
-                    .show(ui, rect, sp, topic_root_id, backend, &colors),
+                } => self.open_place.as_mut().and_then(|list| {
+                    self.scheduled_section.show(
+                        ui,
+                        rect,
+                        (sp, topic_root_id),
+                        list,
+                        backend,
+                        &look,
+                        &field_height,
+                    )
+                }),
                 HistorySectionKind::Pinned {
                     peer_id: sp,
                     topic_root_id,
                 } => self
                     .pinned_section
                     .show(ui, rect, sp, topic_root_id, backend, &colors),
-                HistorySectionKind::Replies {
-                    peer_id: sp,
-                    root_msg_id,
-                } => self
-                    .replies_section
-                    .show(ui, rect, sp, root_msg_id, backend, &colors),
+                HistorySectionKind::Replies { peer_id: sp, .. } => {
+                    self.open_place.as_mut().and_then(|list| {
+                        self.replies_section
+                            .show(ui, rect, sp, list, backend, &look, &field_height)
+                    })
+                }
                 HistorySectionKind::ForumTopics { peer_id: sp } => {
                     self.forum_topics.show(ui, rect, sp, backend, &colors)
                 }
                 HistorySectionKind::ForumTopicHistory {
                     peer_id: sp,
                     topic_root_id,
-                } => self
-                    .forum_topic_history
-                    .show(ui, rect, sp, topic_root_id, backend, &colors),
+                } => self.open_place.as_mut().and_then(|list| {
+                    self.forum_topic_history.show(
+                        ui,
+                        rect,
+                        (sp, topic_root_id),
+                        list,
+                        backend,
+                        &look,
+                        &field_height,
+                    )
+                }),
                 HistorySectionKind::SavedSublists { peer_id: sp } => self
                     .saved_sublists
                     .show_list(ui, rect, sp, backend, &colors),
                 HistorySectionKind::SavedSublistHistory {
                     peer_id: sp,
                     sublist_peer_id,
-                } => self.saved_sublists.show_sublist_history(
-                    ui,
-                    rect,
-                    sp,
-                    sublist_peer_id,
-                    backend,
-                    &colors,
-                ),
+                } => self.open_place.as_mut().and_then(|list| {
+                    self.saved_sublists.show_sublist_history(
+                        ui,
+                        rect,
+                        (sp, sublist_peer_id),
+                        list,
+                        backend,
+                        &look,
+                        &field_height,
+                    )
+                }),
                 HistorySectionKind::AdminLog { peer_id: sp } => {
                     self.admin_log.show(ui, rect, sp, backend, &colors)
                 }
             };
+            let field = self.show_place_field(ui, read_only.as_deref(), &look, backend, now_secs);
+            let action = self
+                .finish_place(ui, rect, &look, backend, now_secs)
+                .or(field);
+            self.end_field();
             self.end_files(ui, place, &colors, backend, now_secs);
             if let Some(sa) = sec_action {
                 match sa {
@@ -2871,11 +2975,16 @@ impl HistoryWidget {
                         self.inner.jump_to_message(msg_id, backend, kind, now_ms);
                     }
                     HistorySectionAction::Toast(msg) => self.show_toast(msg, now_secs),
+                    HistorySectionAction::Refused { sent_to, error } => {
+                        self.show_section_refusal(sent_to, &error, &*backend, now_secs);
+                    }
                 }
             }
             self.paint_status_toast(ui, rect, now_secs);
-            return None;
+            return action;
         }
+
+        self.change_place(None, backend);
 
         // Handle peer switch: flush previous thread rich draft (with entities), load new peer's slice & draft.
         // Port of `HistoryWidget::showHistory` + `updateForwarding`: a forward bar belongs to the
@@ -2909,6 +3018,13 @@ impl HistoryWidget {
                 self.location_box = None;
                 self.contact_box = None;
                 self.poll_box = None;
+                self.todo_box = None;
+                self.compose_ai_box = None;
+                self.schedule_box = None;
+                self.waiting_for_time = None;
+                self.discard_box = None;
+                self.cancel_edit_box = false;
+                self.close_message_boxes();
             }
             // Only the chat on screen keeps its messages loaded (`History::unloadBlocks`).
             if !self.active_peer.is_zero() {
@@ -2961,10 +3077,10 @@ impl HistoryWidget {
             self.sync_live_history_updates(peer_id, &peer_info, backend, ui.ctx());
         }
         self.begin_files(ui, rect, Some(FilePlace::chat(peer_id)), backend, now_secs);
-        self.give_back_to_chat(peer_id, backend, now_secs);
-        self.sync_open_chat_draft(peer_id, backend, now_ms_u64);
+        self.give_back_to_field(SendPlace::scheduled(peer_id, None), backend, now_secs);
+        self.sync_draft(SendPlace::chat(peer_id), backend, now_ms_u64);
         self.restore_forward_bar(peer_id, backend, now_secs);
-        self.sync_open_edit(peer_id, backend, ui.ctx(), now_ms_u64);
+        self.sync_open_edit(SendPlace::chat(peer_id), backend, ui.ctx(), now_ms_u64);
 
         // WP-38: Sync active streamed bot drafts, poll interactive emoji sync, and flush due read metrics.
         let streamed_drafts = backend.streamed_draft_messages(peer_id, None);
@@ -3678,8 +3794,9 @@ impl HistoryWidget {
                     match sa {
                         HistorySectionAction::OpenSection(next) => self.active_section = Some(next),
                         HistorySectionAction::Toast(msg) => self.show_toast(msg, now_secs),
-                        HistorySectionAction::Back | HistorySectionAction::JumpToMessage { .. } => {
-                        }
+                        HistorySectionAction::Back
+                        | HistorySectionAction::JumpToMessage { .. }
+                        | HistorySectionAction::Refused { .. } => {}
                     }
                 }
             }
@@ -3791,14 +3908,18 @@ impl HistoryWidget {
                 .and_then(|flight| flight.row(peer_id, now_secs)),
         );
         self.finish_pending_dissolve(ui.ctx(), peer_id, peer_info.summary.kind, list_rect);
+        // The messages, not the bars, take the theme of the chat.
+        let chat_palette =
+            tg_app_settings::themes::chat_look::chat_palette(ui.ctx(), peer_id.0, colors.is_night);
+        let chat_palette = chat_palette.as_ref().unwrap_or(palette);
         let inner_events = self.inner.show_with_bots(
             ui,
             list_rect,
             &peer_info,
             is_chat_wide,
             &self.search_query,
-            &colors,
-            palette,
+            &HistoryColors::from_palette(chat_palette),
+            chat_palette,
             bot_snapshot.as_ref().map(|s| s.bot_id),
             bot_snapshot.as_ref().is_some_and(|s| s.bot_verified),
             backend,
@@ -4096,7 +4217,8 @@ impl HistoryWidget {
             use_rich_inline_results: has_bots_backend,
             palette,
         };
-        self.compose.covered = self.attach_box.is_some();
+        self.compose.covered = self.box_over_field();
+        self.field_shown = !self.search_open && !bot_start && peer_info.summary.can_send;
         let compose_events = if self.search_open {
             let members = || backend.chat_mention_candidates(peer_id);
             let can_choose_from =
@@ -4179,6 +4301,11 @@ impl HistoryWidget {
         };
         // Pressed while something else covers the field: it must not wait for the next chat.
         self.compose.pending_shortcut = None;
+        if (self.search_open || bot_start || !peer_info.summary.can_send)
+            && self.compose.is_recording()
+        {
+            self.pause_recording();
+        }
         if is_broadcast_channel {
             // `PullToNextChannel::HintOverlay` covers everything below the list.
             let below_list = Rect::from_min_max(
@@ -4201,411 +4328,15 @@ impl HistoryWidget {
                 self.show_toast(tip, now_secs);
             }
         }
-        for cev in compose_events {
-            match cev {
-                ComposeEvent::SendMessage { text, reply_to } => {
-                    let plain_copy = text.text.clone();
-                    let req = SendMessageRequest {
-                        text,
-                        reply_to,
-                        silent: false,
-                    };
-                    match backend.send_message(peer_id, req) {
-                        Ok(sent) => {
-                            self.forget_sent_draft(peer_id, backend);
-                            backend.record_slow_mode_send(peer_id, now_unix_i64);
-                            let sent_id = sent.id;
-                            self.inner.append_message(sent, peer_info.summary.kind);
-                            self.start_send_flight(ui, peer_id, sent_id, &plain_copy, now_secs);
-                            action = Some(HistoryAction::SendMessage {
-                                peer_id,
-                                text: plain_copy,
-                            });
-                        }
-                        Err(err) => self.show_toast(err, now_secs),
-                    }
-                }
-                ComposeEvent::SendMessageExtended(req) => {
-                    let plain_copy = req.text.text.clone();
-                    let requested_effect_id = req.effect_id;
-                    let refused = (req.text.clone(), req.reply_to, req.reply_quote.clone());
-                    match backend.send_message_extended(peer_id, req) {
-                        Ok(sent) => {
-                            self.forget_sent_draft(peer_id, backend);
-                            backend.record_slow_mode_send(peer_id, now_unix_i64);
-                            let sent_id = sent.id;
-                            let effect_to_play = sent.extra.effect_id.or(requested_effect_id);
-                            self.inner.append_message(sent, peer_info.summary.kind);
-                            if let Some(eff_id) = effect_to_play {
-                                let mark = self.effect_watermark.entry(peer_id).or_default();
-                                *mark = (*mark).max(sent_id);
-                                if self.effects_animations_enabled {
-                                    if !self.compose.effects.is_catalog_loaded() {
-                                        self.compose
-                                            .effects
-                                            .sync_catalog(backend.available_effects());
-                                    }
-                                    let lottie_json = backend.effect_lottie_json(eff_id);
-                                    self.compose.effects.trigger_effect(
-                                        sent_id,
-                                        eff_id,
-                                        lottie_json,
-                                        now_secs,
-                                    );
-                                }
-                            }
-                            self.start_send_flight(ui, peer_id, sent_id, &plain_copy, now_secs);
-                            action = Some(HistoryAction::SendMessage {
-                                peer_id,
-                                text: plain_copy,
-                            });
-                        }
-                        Err(err) => {
-                            let (text, reply_to, reply_quote) = refused;
-                            self.compose.restore_refused(text, reply_to, reply_quote);
-                            self.show_toast(err, now_secs);
-                        }
-                    }
-                }
-                ComposeEvent::SubmitEdit { msg_id, text } => {
-                    let is_media_caption = self
-                        .find_loaded_message(msg_id)
-                        .is_some_and(|m| m.media.is_some());
-                    // The text stays in the field, in edit mode, until it is saved
-                    // (`HistoryWidget::saveEditMessage`).
-                    if !is_media_caption || self.check_caption_length_limit(&text.text) {
-                        match backend.begin_edit_message(peer_id, msg_id, text) {
-                            Ok(EditStart::Saved(edited)) => {
-                                self.compose.edit_answered(msg_id, true);
-                                self.inner.update_message_in_place(*edited);
-                                self.show_toast("Message updated", now_secs);
-                            }
-                            Ok(EditStart::Saving) => {
-                                self.edits.saving(peer_id, &self.compose);
-                            }
-                            Err(err) => {
-                                self.compose.edit_answered(msg_id, false);
-                                self.show_user_error(
-                                    tg_app_core::user_error::edit_message(&err),
-                                    now_secs,
-                                );
-                            }
-                        }
-                    } else {
-                        self.compose.edit_answered(msg_id, false);
-                    }
-                }
-                ComposeEvent::SubmitForward {
-                    from_peer,
-                    msg_ids,
-                    comment,
-                } => self.submit_forward(
-                    &peer_info,
-                    (from_peer, msg_ids, ForwardOptions::default()),
-                    comment,
-                    backend,
-                    now_secs,
-                ),
-                ComposeEvent::SubmitForwardWithOptions {
-                    from_peer,
-                    msg_ids,
-                    options,
-                    comment,
-                } => self.submit_forward(
-                    &peer_info,
-                    (from_peer, msg_ids, options),
-                    comment,
-                    backend,
-                    now_secs,
-                ),
-                ComposeEvent::AttachClicked => {
-                    self.attach_pressed(
-                        FilePlace::chat(peer_id),
-                        None,
-                        &*backend,
-                        ui.ctx(),
-                        now_secs,
-                    );
-                }
-                ComposeEvent::AttachPhotoOrVideo | ComposeEvent::AttachFile => {
-                    let as_photos = matches!(cev, ComposeEvent::AttachPhotoOrVideo);
-                    self.attach_pressed(
-                        FilePlace::chat(peer_id),
-                        Some(as_photos),
-                        &*backend,
-                        ui.ctx(),
-                        now_secs,
-                    );
-                }
-                ComposeEvent::OpenRichEditor => {
-                    self.close_article(backend);
-                    self.open_article(peer_id, &*backend);
-                }
-                ComposeEvent::OpenCreatePollBox => {
-                    self.poll_box = Some(CreatePollBoxState::new());
-                }
-                ComposeEvent::OpenComposeAi => {
-                    let text = if self.compose.text.trim().is_empty() {
-                        tg_text::TextWithEntities::simple(
-                            "Draft message to polish with Telegram AI",
-                        )
-                    } else {
-                        self.compose.rich_edit.to_text_with_entities()
-                    };
-                    self.compose_ai_box = Some(ComposeAiBoxState::new(text));
-                }
-                ComposeEvent::OpenStickerCreator => {
-                    self.sticker_creator_box =
-                        Some(StickerCreatorBoxState::new(StickerSetKind::Regular));
-                }
-                ComposeEvent::OpenSelfDestructBox => {
-                    self.self_destruct_box = Some(SelfDestructionBoxState::new(
-                        SelfDestructionBoxType::Account,
-                        180,
-                    ));
-                }
-                ComposeEvent::OpenCreateTodoBox => {
-                    self.open_create_todo_box();
-                }
-                ComposeEvent::OpenMusicAttach => {
-                    action = Some(HistoryAction::OpenMusicAttach(peer_id));
-                }
-                ComposeEvent::OpenLocationPicker => {
-                    self.open_location_box(&*backend);
-                }
-                ComposeEvent::OpenShareContact => {
-                    self.contact_box = Some(ShareContactBoxState::new(backend.contacts()));
-                }
-                ComposeEvent::OpenScheduleBox => {
-                    let mode = if peer_info.summary.is_saved_messages {
-                        ScheduleBoxMode::SetReminder
-                    } else {
-                        ScheduleBoxMode::ScheduleMessage
-                    };
-                    self.schedule_box = Some(ScheduleBoxState::new(
-                        mode,
-                        section_now_unix(backend),
-                        can_send_when_online,
-                        peer_info.summary.title.clone(),
-                    ));
-                }
-                ComposeEvent::SendWhenOnline(req) => {
-                    let refused = (req.text.clone(), req.reply_to, req.reply_quote.clone());
-                    match backend.send_message_extended(peer_id, req) {
-                        Ok(_) => {
-                            self.forget_sent_draft(peer_id, backend);
-                            self.show_toast("Scheduled to send when online", now_secs);
-                        }
-                        Err(err) => {
-                            let (text, reply_to, reply_quote) = refused;
-                            self.compose.restore_refused(text, reply_to, reply_quote);
-                            self.show_send_failure(&err, peer_info.summary.kind, now_secs);
-                        }
-                    }
-                }
-                ComposeEvent::SendInlineResult(res) => {
-                    let req = SendMessageExtended {
-                        text: tg_text::TextWithEntities::simple(res.send_text),
-                        via_bot: Some(res.bot_username),
-                        ..SendMessageExtended::default()
-                    };
-                    if let Ok(sent) = backend.send_message_extended(peer_id, req) {
-                        self.inner.append_message(sent, peer_info.summary.kind);
-                    }
-                }
-                ComposeEvent::ToggleEmojiPanel => {
-                    self.emoji_panel_open = !self.emoji_panel_open;
-                    if let Some(ref mut cb) = self.on_emoji_panel_toggle {
-                        cb(peer_id);
-                    }
-                    action = Some(HistoryAction::ToggleEmojiPanel(peer_id));
-                }
-                ComposeEvent::SendTyping(act) => {
-                    backend.send_typing(peer_id, act);
-                }
-                ComposeEvent::SaveDraft(draft) => {
-                    backend.save_draft(peer_id, draft);
-                    self.draft_sync.saved(self.compose.current_rich_draft());
-                }
-                ComposeEvent::SaveThreadDraft(draft) => {
-                    backend.save_thread_draft(ThreadKey::Main(peer_id), draft);
-                    self.draft_sync.saved(self.compose.current_rich_draft());
-                }
-                ComposeEvent::SaveRichDraft(draft) => {
-                    backend.save_rich_draft(ThreadKey::Main(peer_id), draft);
-                    self.draft_sync.saved(self.compose.current_rich_draft());
-                }
-                ComposeEvent::EditLastOutgoing => {
-                    if let Some(target) =
-                        find_last_editable_outgoing(self.inner.messages()).cloned()
-                    {
-                        self.compose.start_edit_rich(
-                            target.id,
-                            target.text.clone(),
-                            target.preview_snippet(),
-                        );
-                    }
-                }
-                ComposeEvent::ReplyNavigate(delta) => {
-                    let current_reply = match self.compose.mode {
-                        crate::history::compose::ComposeMode::Reply { msg_id, .. } => Some(msg_id),
-                        _ => None,
-                    };
-                    if let Some(next_target) =
-                        step_reply_target(self.inner.messages(), current_reply, delta)
-                    {
-                        match next_target.cloned() {
-                            Some(target) => {
-                                self.compose.start_reply(
-                                    target.id,
-                                    target.sender_name.clone(),
-                                    target.preview_snippet(),
-                                );
-                            }
-                            None => {
-                                self.compose.cancel_mode();
-                            }
-                        }
-                    }
-                }
-                ComposeEvent::VoiceRecorded { duration_secs } => {
-                    let req = SendMessageRequest {
-                        text: tg_text::TextWithEntities::simple(format!(
-                            "Voice note recorded ({duration_secs}s)"
-                        )),
-                        reply_to: None,
-                        silent: false,
-                    };
-                    if let Ok(sent) = backend.send_message(peer_id, req) {
-                        self.inner.append_message(sent, peer_info.summary.kind);
-                    }
-                }
-                ComposeEvent::VoiceCaptured(voice) => {
-                    if self.send_recorded_voice(
-                        peer_id,
-                        peer_info.summary.kind,
-                        voice,
-                        backend,
-                        now_secs,
-                    ) {
-                        backend.record_slow_mode_send(peer_id, now_unix_i64);
-                    }
-                }
-                ComposeEvent::RoundVideoCaptured(rv) => {
-                    let round_video_path =
-                        self.compose.round_video_recorder.last_captured_mp4.take();
-                    let req = SendMessageExtended {
-                        media: Some(HistoryMedia::RoundVideo(rv)),
-                        round_video_path,
-                        ..SendMessageExtended::default()
-                    };
-                    self.send_attachments(
-                        peer_id,
-                        vec![req],
-                        backend,
-                        peer_info.summary.kind,
-                        now_secs,
-                    );
-                }
-                ComposeEvent::ToggleMute => {
-                    let _ = backend.toggle_mute(peer_id);
-                }
-                ComposeEvent::JoinChat => match backend.join_chat(peer_id) {
-                    Ok(()) => self.reload_active_peer(backend),
-                    Err(err) => self.show_send_failure(&err, peer_info.summary.kind, now_secs),
-                },
-                ComposeEvent::SendQuickReply(shortcut) => {
-                    if let Some(sent) = backend.send_own_quick_reply(peer_id, &shortcut) {
-                        match sent {
-                            Ok(()) => {
-                                backend.record_slow_mode_send(peer_id, now_unix_i64);
-                                self.reload_active_peer(backend);
-                            }
-                            Err(err) => {
-                                self.show_send_failure(&err, peer_info.summary.kind, now_secs);
-                            }
-                        }
-                        continue;
-                    }
-                    let count = self.send_quick_reply_shortcut(
-                        peer_id,
-                        peer_info.summary.kind,
-                        &shortcut,
-                        backend,
-                    );
-                    if count > 0 {
-                        backend.record_slow_mode_send(peer_id, now_unix_i64);
-                        action = Some(HistoryAction::SendMessage {
-                            peer_id,
-                            text: format!("/{}", shortcut.name),
-                        });
-                    }
-                }
-                ComposeEvent::BotMenuButton(menu_act) => match menu_act {
-                    BotMenuButtonAction::ToggleCommandsPopup => {
-                        self.bot_commands_open = !self.bot_commands_open;
-                        self.bot_commands_opened_by_slash = false;
-                        self.bot_commands_dismissed_for = None;
-                        self.bot_attach_open = false;
-                        self.inline_results.visible = false;
-                    }
-                    BotMenuButtonAction::OpenWebApp { text, url } => {
-                        self.bot_commands_open = false;
-                        self.bot_attach_open = false;
-                        let bot_id = bot_snapshot
-                            .as_ref()
-                            .map(|s| PeerId::from_user(s.bot_id.0))
-                            .unwrap_or(peer_id);
-                        self.show_toast(format!("Opening {text}..."), now_secs);
-                        action = Some(HistoryAction::OpenMiniApp {
-                            bot_id,
-                            url: Some(url),
-                            start_param: None,
-                            confirm_open: true,
-                        });
-                    }
-                },
-                ComposeEvent::OpenScheduled => {
-                    self.open_section(HistorySectionKind::Scheduled {
-                        peer_id,
-                        topic_root_id: None,
-                    });
-                }
-                ComposeEvent::ToggleReplyKeyboard => {
-                    self.reply_keyboard.toggle_visible();
-                }
-                ComposeEvent::ToggleBotAttachMenu => {
-                    self.bot_attach_open = !self.bot_attach_open;
-                    self.bot_commands_open = false;
-                    self.inline_results.visible = false;
-                }
-                ComposeEvent::SaveDefaultSendAs(chosen_sa) => {
-                    if let Err(err) = backend.save_default_send_as(peer_id, chosen_sa) {
-                        self.show_user_error(
-                            tg_app_core::user_error::chat_silent(
-                                "messages.saveDefaultSendAs",
-                                &err,
-                            ),
-                            now_secs,
-                        );
-                    }
-                }
-                ComposeEvent::SlowModeBlocked(remaining) => {
-                    self.show_toast(
-                        format!(
-                            "Slow mode is enabled. Wait {} before sending another message.",
-                            crate::history::sections_model::SlowModeState::format_countdown(
-                                remaining
-                            )
-                        ),
-                        now_secs,
-                    );
-                }
-                ComposeEvent::VoiceCaptureUnavailable => {
-                    self.show_toast(tg_lang::tr::lng_record_audio_problem(), now_secs);
-                }
-            }
-        }
+        let handled = self.handle_compose_events(
+            ui,
+            compose_events,
+            &peer_info,
+            bot_snapshot.as_ref(),
+            backend,
+            now_secs,
+        );
+        action = handled.or(action);
 
         // 8a. Reply keyboard drawer below the compose bar (`chat_helpers/bot_keyboard.cpp`).
         if peer_info.summary.can_send && self.reply_keyboard.is_shown() && reply_kb_h > 0.0 {
@@ -4731,6 +4462,56 @@ impl HistoryWidget {
                     .trigger_effect(mid, eff_id, lottie_json, now_secs);
             }
         }
+        self.show_effects_and_picker(ui, list_rect, peer_id, &colors, backend, now_secs);
+
+        // 8c. Compose, message-action, and bot modal boxes.
+        if let Some(modal_act) =
+            self.show_active_modals(ui, peer_id, &peer_info, backend, now_secs, palette, &colors)
+        {
+            action = Some(modal_act);
+        }
+        if let Some(modal_act) = self.show_bot_boxes(ui, rect, peer_id, backend, palette, now_secs)
+        {
+            action = Some(modal_act);
+        }
+
+        // 9. Ephemeral floating status toast inside the chat column.
+        self.paint_status_toast(ui, list_rect, now_secs);
+
+        action
+    }
+
+    /// What bots ask and answer: their boxes, and a place that is on its way to one.
+    fn show_bot_boxes(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        peer_id: PeerId,
+        backend: &mut dyn HistoryBackend,
+        palette: &Palette,
+        now_secs: f64,
+    ) -> Option<HistoryAction> {
+        if self.poll_bot_location_share(backend, now_secs).is_none()
+            && self.bot_location_pending.is_some()
+        {
+            ui.ctx().request_repaint_after(
+                tg_app_core::core_types::platform_call::PLATFORM_CALL_REPAINT_INTERVAL,
+            );
+        }
+        self.show_bot_modal(ui, rect, peer_id, backend, palette, now_secs)
+    }
+
+    /// Reaction bursts, message effects, dust of deleted messages and the reactions picker, above
+    /// the list in `list_rect`.
+    fn show_effects_and_picker(
+        &mut self,
+        ui: &mut Ui,
+        list_rect: Rect,
+        peer_id: PeerId,
+        colors: &HistoryColors,
+        backend: &mut dyn HistoryBackend,
+        now_secs: f64,
+    ) {
         let thanos_pol = self.thanos_policy();
         let fly_pol = self.fly_policy();
         self.thanos_effect.paint(ui, now_secs, thanos_pol);
@@ -4755,7 +4536,7 @@ impl HistoryWidget {
             now_secs,
             &available_reacts,
             &default_react,
-            &colors,
+            colors,
         ) {
             match pick_act {
                 ReactionsPickerAction::Pick(mid, emoji) => {
@@ -4763,7 +4544,7 @@ impl HistoryWidget {
                         && let Some(mut copy) = self.find_loaded_message(mid).cloned()
                     {
                         copy.reactions = updated;
-                        self.inner.update_message_in_place(copy);
+                        self.list_mut().update_message_in_place(copy);
                         if self.last_list_rect.is_positive() {
                             let from = Rect::from_center_size(
                                 self.reactions_picker.anchor_pos,
@@ -4800,29 +4581,6 @@ impl HistoryWidget {
                 }
             }
         }
-
-        // 8c. Compose, message-action, and bot modal boxes.
-        if let Some(modal_act) =
-            self.show_active_modals(ui, peer_id, &peer_info, backend, now_secs, palette, &colors)
-        {
-            action = Some(modal_act);
-        }
-        if self.poll_bot_location_share(backend, now_secs).is_none()
-            && self.bot_location_pending.is_some()
-        {
-            ui.ctx().request_repaint_after(
-                tg_app_core::core_types::platform_call::PLATFORM_CALL_REPAINT_INTERVAL,
-            );
-        }
-        if let Some(modal_act) = self.show_bot_modal(ui, rect, peer_id, backend, palette, now_secs)
-        {
-            action = Some(modal_act);
-        }
-
-        // 9. Ephemeral floating status toast inside the chat column.
-        self.paint_status_toast(ui, list_rect, now_secs);
-
-        action
     }
 
     fn reset_bot_state_for_peer(&mut self, peer_id: PeerId, backend: &dyn HistoryBackend) {
@@ -4937,7 +4695,7 @@ impl HistoryWidget {
 
         let mut out_action = None;
         for item in ready {
-            self.inner
+            self.list_mut()
                 .inline_kb_state_mut()
                 .clear_loading(item.msg_id, item.row, item.col);
             if let Some(act) = self.execute_bot_callback_now(
@@ -5169,7 +4927,7 @@ impl HistoryWidget {
                         now_secs,
                     );
                 }
-                self.inner
+                self.list_mut()
                     .inline_kb_state_mut()
                     .set_loading(act.msg_id, act.row, act.col, now_secs);
                 self.pending_callbacks.push(PendingHistoryCallback {
@@ -5352,12 +5110,14 @@ impl HistoryWidget {
             BotButtonAction::SendCommand {
                 command, reply_to, ..
             } => {
-                let req = SendMessageRequest {
+                let req = SendMessageExtended {
                     text: tg_text::TextWithEntities::simple(command.clone()),
                     reply_to: reply_to.map(|f| MsgId(f.msg.0)),
                     silent: self.compose.silent_mode,
+                    send_as: self.compose.send_as.selected,
+                    ..SendMessageExtended::default()
                 };
-                match backend.send_message(peer_id, req) {
+                match backend.send_message_extended(peer_id, req) {
                     Ok(sent) => {
                         self.inner.append_message(sent, peer_info.summary.kind);
                         Some(HistoryAction::SendMessage {
@@ -5526,23 +5286,18 @@ impl HistoryWidget {
             if let Some(ev) = inline_ev {
                 match ev {
                     InlineResultsEvent::SendResult { bot_id, result } => {
-                        let sent_ok = backend.as_bots_backend_mut().is_some_and(|b| {
-                            b.send_inline_result(bot_id, bot_peer_id, &result).is_ok()
-                        });
-                        if sent_ok {
-                            self.reload_active_peer(backend);
-                            self.compose.clear_after_send();
-                            self.inline_results.visible = false;
-                            let title = if result.title.is_empty() {
-                                result.id.clone()
-                            } else {
-                                result.title.clone()
-                            };
+                        let title = if result.title.is_empty() {
+                            result.id.clone()
+                        } else {
+                            result.title.clone()
+                        };
+                        let out = Outgoing::Inline(bot_id, result);
+                        if self.send_out(out, peer_info, backend, now_secs) {
                             self.show_toast(format!("Sent inline result: {title}"), now_secs);
-                            out_action = Some(HistoryAction::SendMessage {
-                                peer_id,
-                                text: title,
-                            });
+                            out_action = self.told_as_sent(self.field_place(), title);
+                        }
+                        if self.compose.text.is_empty() || self.waiting_for_time.is_some() {
+                            self.inline_results.visible = false;
                         }
                     }
                     InlineResultsEvent::SwitchPm { bot_id, button } => {
@@ -5618,16 +5373,13 @@ impl HistoryWidget {
                         self.bot_commands_open = false;
                         self.bot_commands_opened_by_slash = false;
                         self.bot_commands_dismissed_for = None;
-                        self.compose.clear_after_send();
-                        let req = SendMessageRequest {
-                            text: tg_text::TextWithEntities::simple(cmd.clone()),
-                            reply_to: None,
-                            silent: self.compose.silent_mode,
-                        };
-                        if let Ok(sent) = backend.send_message(peer_id, req) {
-                            self.inner.append_message(sent, peer_info.summary.kind);
+                        if self.put_command_into_edit(&cmd) {
+                            return None;
+                        }
+                        let out = Outgoing::Typed(Box::new(Outgoing::Command(cmd.clone())));
+                        if self.send_out(out, peer_info, backend, now_secs) {
                             self.show_toast(format!("Executed {cmd}"), now_secs);
-                            out_action = Some(HistoryAction::SendMessage { peer_id, text: cmd });
+                            out_action = self.told_as_sent(self.field_place(), cmd);
                         }
                     }
                     BotCommandsPopupEvent::Dismissed => {
@@ -5675,6 +5427,9 @@ impl HistoryWidget {
                                 "Checklist" => {
                                     self.open_create_todo_box();
                                 }
+                                "Article" if self.open_place.is_some() => {
+                                    self.show_toast(field_events::ARTICLE_ONLY_IN_CHAT, now_secs);
+                                }
                                 "Article" => {
                                     self.close_article(backend);
                                     self.open_article(peer_id, &*backend);
@@ -5685,11 +5440,12 @@ impl HistoryWidget {
                                         Some(ShareContactBoxState::new(backend.contacts()));
                                 }
                                 "Music" => {
+                                    self.music_for = Some(self.field_place());
                                     out_action = Some(HistoryAction::OpenMusicAttach(peer_id));
                                 }
                                 _ => {
                                     self.attach_pressed(
-                                        FilePlace::chat(peer_id),
+                                        FilePlace::of(self.field_place()),
                                         Some(kind == "Photo or Video"),
                                         &*backend,
                                         ui.ctx(),
@@ -6003,46 +5759,7 @@ impl HistoryWidget {
                     }
                 }
                 InnerEvent::DrawToReply(msg_id) => {
-                    if let Some(target) = self.find_loaded_message(msg_id).cloned() {
-                        let (w, h, fname, rgb) = match target.media {
-                            Some(HistoryMedia::Photo(ref p)) => (
-                                p.width.clamp(120, 480) as u32,
-                                p.height.clamp(90, 360) as u32,
-                                p.file_name.clone(),
-                                p.fallback_rgb,
-                            ),
-                            _ => (
-                                240,
-                                180,
-                                format!("reply_{}.jpg", msg_id.0),
-                                ([0x4E, 0x90, 0xC8], [0x26, 0x4D, 0x73]),
-                            ),
-                        };
-                        let mut img = image::RgbaImage::new(w, h);
-                        for y in 0..h {
-                            let t = y as f32 / h.max(1) as f32;
-                            let r =
-                                (f32::from(rgb.0[0]) * (1.0 - t) + f32::from(rgb.1[0]) * t) as u8;
-                            let g =
-                                (f32::from(rgb.0[1]) * (1.0 - t) + f32::from(rgb.1[1]) * t) as u8;
-                            let b =
-                                (f32::from(rgb.0[2]) * (1.0 - t) + f32::from(rgb.1[2]) * t) as u8;
-                            for x in 0..w {
-                                img.put_pixel(x, y, image::Rgba([r, g, b, 255]));
-                            }
-                        }
-                        let req = tg_editor::DrawToReplyRequest {
-                            peer_id: peer_id.0,
-                            reply_to_msg_id: msg_id.0,
-                            photo_id: Some(msg_id.0.max(0) as u64),
-                            document_id: None,
-                            file_name: fname,
-                        };
-                        self.draw_to_reply_editor = Some((
-                            req.clone(),
-                            PhotoEditorModalState::for_draw_to_reply(req, img),
-                        ));
-                    }
+                    self.start_drawing(peer_id, msg_id, backend, now_secs);
                 }
                 InnerEvent::Edit(msg_id) => {
                     if let Some(target) = self.find_loaded_message(msg_id).cloned() {
@@ -6095,7 +5812,7 @@ impl HistoryWidget {
                         && let Some(mut copy) = self.find_loaded_message(msg_id).cloned()
                     {
                         copy.is_pinned = !unpin;
-                        self.inner.update_message_in_place(copy);
+                        self.list_mut().update_message_in_place(copy);
                         self.pinned_bar_index = 0;
                         self.show_toast(
                             if unpin {
@@ -6164,7 +5881,7 @@ impl HistoryWidget {
                         && let Some(mut copy) = self.find_loaded_message(msg_id).cloned()
                     {
                         copy.reactions = updated_reactions;
-                        self.inner.update_message_in_place(copy);
+                        self.list_mut().update_message_in_place(copy);
                         self.reactions_picker
                             .trigger_burst(msg_id, &emoji, now_secs);
                         if self.last_list_rect.is_positive() {
@@ -6189,12 +5906,7 @@ impl HistoryWidget {
                     option_index,
                 } => {
                     if backend.vote_poll(peer_id, msg_id, &[option_index]).is_ok() {
-                        let refreshed = backend.load_slice_around(peer_id, msg_id, 0, 0);
-                        if let Some(updated) =
-                            refreshed.messages.into_iter().find(|m| m.id == msg_id)
-                        {
-                            self.inner.update_message_in_place(updated);
-                        }
+                        self.reread(peer_id, msg_id, &*backend);
                     }
                 }
                 InnerEvent::Copied(msg) => self.show_toast(msg, now_secs),
@@ -6290,7 +6002,7 @@ impl HistoryWidget {
                     for play in plays {
                         let lottie = backend
                             .resolve_emoji_interaction_lottie(&play.emoticon, play.variant_index);
-                        self.inner.play_emoji_interaction_with_lottie(
+                        self.list_mut().play_emoji_interaction_with_lottie(
                             play.msg_id,
                             play.emoticon,
                             Some(anchor),
@@ -6320,13 +6032,13 @@ impl HistoryWidget {
                 InnerEvent::ToggleSummary(msg_id) => {
                     match backend.toggle_message_summary(peer_id, msg_id, None) {
                         Ok(entry) => {
-                            self.inner.invalidate_message_layout(msg_id);
+                            self.list_mut().invalidate_message_layout(msg_id);
                             if entry.shown {
-                                self.inner.highlight_message(msg_id);
+                                self.list_mut().highlight_message(msg_id);
                             }
                         }
                         Err(err) => {
-                            self.inner.invalidate_message_layout(msg_id);
+                            self.list_mut().invalidate_message_layout(msg_id);
                             self.show_toast(err, now_secs);
                         }
                     }
@@ -6369,6 +6081,10 @@ impl HistoryWidget {
                         Err(err) => self.show_toast(err, now_secs),
                     }
                 }
+                // Only direct messages and the scheduled list have these (`place_list.rs`).
+                InnerEvent::Offer(_)
+                | InnerEvent::SendScheduledNow(_)
+                | InnerEvent::Reschedule(_) => {}
                 InnerEvent::ViewSuggestedUserpic(msg_id) => {
                     out_action = Some(HistoryAction::OpenMedia {
                         peer_id,
@@ -6391,7 +6107,7 @@ impl HistoryWidget {
                         backend.clear_message_translation(peer_id, msg_id);
                         if let Some(mut copy) = self.find_loaded_message(msg_id).cloned() {
                             copy.extra.translated_text = None;
-                            self.inner.update_message_in_place(copy);
+                            self.list_mut().update_message_in_place(copy);
                         }
                     } else {
                         let lang = backend.target_translation_language();
@@ -6399,7 +6115,7 @@ impl HistoryWidget {
                             Ok(tr) => {
                                 if let Some(mut copy) = self.find_loaded_message(msg_id).cloned() {
                                     copy.extra.translated_text = Some((lang, tr));
-                                    self.inner.update_message_in_place(copy);
+                                    self.list_mut().update_message_in_place(copy);
                                 }
                             }
                             Err(err) => self.show_user_error(
@@ -6440,9 +6156,9 @@ impl HistoryWidget {
                         });
                     } else {
                         self.finish_view_once(backend);
-                        self.view_once = self.find_loaded_message(msg_id).and_then(|msg| {
-                            view_once::ViewOnceLayer::for_message(msg, &peer_info.summary.title)
-                        });
+                        if let Some(message) = self.find_loaded_message(msg_id).cloned() {
+                            self.open_view_once(&message, &peer_info.summary.title);
+                        }
                     }
                 }
                 InnerEvent::Report(msg_ids) => {
@@ -6660,12 +6376,7 @@ impl HistoryWidget {
                 InnerEvent::RetractPollVote(msg_id) => {
                     match backend.retract_poll_vote(peer_id, msg_id) {
                         Ok(()) => {
-                            let refreshed = backend.load_slice_around(peer_id, msg_id, 0, 0);
-                            if let Some(updated) =
-                                refreshed.messages.into_iter().find(|m| m.id == msg_id)
-                            {
-                                self.inner.update_message_in_place(updated);
-                            }
+                            self.reread(peer_id, msg_id, &*backend);
                             self.show_toast("Vote retracted", now_secs);
                         }
                         Err(err) => {
@@ -6675,12 +6386,7 @@ impl HistoryWidget {
                 }
                 InnerEvent::StopPoll(msg_id) => match backend.stop_poll(peer_id, msg_id) {
                     Ok(()) => {
-                        let refreshed = backend.load_slice_around(peer_id, msg_id, 0, 0);
-                        if let Some(updated) =
-                            refreshed.messages.into_iter().find(|m| m.id == msg_id)
-                        {
-                            self.inner.update_message_in_place(updated);
-                        }
+                        self.reread(peer_id, msg_id, &*backend);
                         self.show_toast("Poll stopped", now_secs);
                     }
                     Err(err) => self.show_toast(err, now_secs),
@@ -6727,7 +6433,7 @@ impl HistoryWidget {
                         .unwrap_or_else(|| peer_info.summary.title.clone());
                     let bot_verified = bot_snapshot.is_some_and(|s| s.bot_verified);
                     let bot_trusted_for_game = bot_snapshot.is_some_and(|s| s.bot_trusted_for_game);
-                    self.inner
+                    self.list_mut()
                         .inline_kb_state_mut()
                         .set_loading(bot_full, 0, 0, now_secs);
                     self.pending_callbacks.push(PendingHistoryCallback {
@@ -6761,7 +6467,7 @@ impl HistoryWidget {
                             (vec![item_id], Vec::new())
                         };
                         match ex.toggle_todo_completed(peer_id, msg_id, &comp, &incomp) {
-                            Ok(Some(updated)) => self.inner.update_message_in_place(updated),
+                            Ok(Some(updated)) => self.list_mut().update_message_in_place(updated),
                             Ok(None) => {}
                             Err(err) => self.show_user_error(
                                 tg_app_core::user_error::chat_silent(
@@ -6944,30 +6650,17 @@ impl HistoryWidget {
         colors: &HistoryColors,
     ) -> Option<HistoryAction> {
         let mut out_action: Option<HistoryAction> = None;
+        // The place whose field is on screen has all boxes that were opened from it.
+        let in_chat = self.open_place.is_none();
         if let Some(ref mut box_state) = self.schedule_box
             && let Some(ev) = box_state.show(ui, colors, false)
         {
-            if let ScheduleBoxAction::Confirmed { target, .. } = ev {
-                let mut req = self.compose.build_pending_extended(None);
-                req.schedule_date = Some(target.to_time_id());
-                if !req.text.text.is_empty() {
-                    match backend.send_message_extended(peer_id, req) {
-                        Ok(_) => {
-                            self.compose.clear_after_send();
-                            self.forget_sent_draft(peer_id, backend);
-                            self.show_toast(
-                                crate::history::sections_model::format_schedule_badge(
-                                    target.to_time_id(),
-                                ),
-                                now_secs,
-                            );
-                        }
-                        // The text is still in the field.
-                        Err(err) => self.show_send_failure(&err, peer_info.summary.kind, now_secs),
-                    }
-                }
-            }
             self.schedule_box = None;
+            let at = match ev {
+                ScheduleBoxAction::Confirmed { target, .. } => Some(target.to_time_id()),
+                ScheduleBoxAction::Cancelled => None,
+            };
+            self.time_chosen(at, peer_info, backend, now_secs);
         }
 
         if let Some(ref mut widget_host) = self.active_widget_host {
@@ -7114,34 +6807,15 @@ impl HistoryWidget {
         if let Some(ref mut box_state) = self.poll_box
             && let Some(ev) = box_state.show(ui, colors, false)
         {
-            let sent = match ev {
-                CreatePollBoxAction::Submit(req) => {
-                    Some(backend.send_poll(peer_id, Some(ThreadKey::Main(peer_id)), req))
-                }
-                CreatePollBoxAction::SubmitWithExtras(req, extras) => {
-                    Some(backend.send_poll_with_extras(
-                        peer_id,
-                        Some(ThreadKey::Main(peer_id)),
-                        req,
-                        extras,
-                    ))
-                }
+            let poll = self.poll_box.take().map(Box::new);
+            let made = match ev {
+                CreatePollBoxAction::Submit(req) => Some((req, None)),
+                CreatePollBoxAction::SubmitWithExtras(req, extras) => Some((req, Some(extras))),
                 CreatePollBoxAction::Cancelled => None,
             };
-            let poll = self.poll_box.take();
-            match sent {
-                Some(Ok(msg)) => {
-                    let sending = poll.is_some_and(|poll| {
-                        let content = submitted::SubmittedContent::Poll(Box::new(poll));
-                        self.remember_submitted(peer_id, std::slice::from_ref(&msg), content)
-                    });
-                    self.inner.append_message(msg, peer_info.summary.kind);
-                    if !sending {
-                        self.show_toast("Poll created", now_secs);
-                    }
-                }
-                Some(Err(err)) => self.show_send_failure_to(&err, peer_id, &*backend, now_secs),
-                None => {}
+            if let Some(made) = made {
+                let out = Outgoing::Poll(Box::new(made), poll);
+                self.send_out(out, peer_info, backend, now_secs);
             }
         }
 
@@ -7151,7 +6825,7 @@ impl HistoryWidget {
             if let AddPollOptionAction::Submit { msg_id, request } = ev {
                 match backend.add_poll_option(peer_id, msg_id, request) {
                     Ok(updated) => {
-                        self.inner.update_message_in_place(updated);
+                        self.list_mut().update_message_in_place(updated);
                         self.show_toast("Poll option added", now_secs);
                     }
                     Err(err) => self
@@ -7162,6 +6836,7 @@ impl HistoryWidget {
         }
 
         if let Some(ref mut editor) = self.rich_editor
+            && (in_chat || editor.edit_msg_id().is_some())
             && let Some(ev) = editor.show_window(ui.ctx(), colors.is_night)
         {
             self.finish_rich_editor(ev, peer_id, backend, peer_info.summary.kind, now_secs);
@@ -7195,13 +6870,7 @@ impl HistoryWidget {
                         media: Some(HistoryMedia::Location(loc)),
                         ..SendMessageExtended::default()
                     };
-                    self.send_attachments(
-                        peer_id,
-                        vec![req],
-                        backend,
-                        peer_info.summary.kind,
-                        now_secs,
-                    );
+                    self.send_out(Outgoing::Messages(vec![req]), peer_info, backend, now_secs);
                 }
                 self.location_box = None;
             }
@@ -7215,25 +6884,26 @@ impl HistoryWidget {
                     media: Some(HistoryMedia::Contact(contact)),
                     ..SendMessageExtended::default()
                 };
-                self.send_attachments(
-                    peer_id,
-                    vec![req],
-                    backend,
-                    peer_info.summary.kind,
-                    now_secs,
-                );
+                self.send_out(Outgoing::Messages(vec![req]), peer_info, backend, now_secs);
             }
             self.contact_box = None;
         }
 
-        self.end_files(
-            ui,
-            Some(FilePlace::chat(peer_id)),
-            colors,
-            backend,
-            now_secs,
-        );
+        if in_chat {
+            self.end_files(
+                ui,
+                Some(FilePlace::chat(peer_id)),
+                colors,
+                backend,
+                now_secs,
+            );
+        }
 
+        let scheduled = self
+            .open_place
+            .as_ref()
+            .filter(|open| open.place.scheduled)
+            .map(|open| open.place.thread.peer_id());
         if let Some(ref mut box_state) = self.delete_box
             && let Some(ev) = box_state.show(ui, colors)
         {
@@ -7241,49 +6911,37 @@ impl HistoryWidget {
                 msg_ids,
                 revoke_for_everyone,
             } = ev
-                && backend
-                    .delete_messages(peer_id, &msg_ids, revoke_for_everyone)
-                    .is_ok()
             {
-                // The messages turn to dust where they are painted (TGB-3011); like
-                // `DeleteMessagesBox::deleteAndClear`, an ordinary delete shows no toast.
-                self.inner.clear_selection();
-                self.remove_messages_with_effect(
-                    ui.ctx(),
-                    peer_id,
-                    &msg_ids,
-                    peer_info.summary.kind,
-                );
+                let done = match scheduled {
+                    Some(chat) => backend.delete_scheduled_messages(chat, &msg_ids),
+                    None => backend.delete_messages(peer_id, &msg_ids, revoke_for_everyone),
+                };
+                match done {
+                    // The messages turn to dust where they are painted (TGB-3011); like
+                    // `DeleteMessagesBox::deleteAndClear`, an ordinary delete shows no toast.
+                    Ok(()) => {
+                        self.list_mut().clear_selection();
+                        self.remove_messages_with_effect(
+                            ui.ctx(),
+                            peer_id,
+                            &msg_ids,
+                            peer_info.summary.kind,
+                        );
+                    }
+                    Err(error) => self.show_user_error(
+                        tg_app_core::user_error::delete_messages(
+                            &error,
+                            msg_ids.len(),
+                            scheduled.is_some(),
+                        ),
+                        now_secs,
+                    ),
+                }
             }
             self.delete_box = None;
         }
 
-        if let Some((req, mut editor)) = self.draw_to_reply_editor.take() {
-            if let Some(result) = editor.show(ui, colors) {
-                if let Some(jpeg_bytes) = result {
-                    let send_req = SendMessageExtended {
-                        text: tg_text::TextWithEntities::default(),
-                        reply_to: Some(MsgId(req.reply_to_msg_id)),
-                        media: Some(HistoryMedia::Photo(PhotoAttachment {
-                            width: editor.width as i32,
-                            height: editor.height as i32,
-                            stripped_thumb: None,
-                            fallback_rgb: ([0x4E, 0x90, 0xC8], [0x26, 0x4D, 0x73]),
-                            file_name: req.file_name,
-                            size_bytes: jpeg_bytes.len() as u64,
-                        })),
-                        silent: self.compose.silent_mode,
-                        ..SendMessageExtended::default()
-                    };
-                    if let Ok(sent) = backend.send_message_extended(peer_id, send_req) {
-                        self.inner.append_message(sent, peer_info.summary.kind);
-                        self.show_toast("Sent drawn reply", now_secs);
-                    }
-                }
-            } else {
-                self.draw_to_reply_editor = Some((req, editor));
-            }
-        }
+        self.show_drawing(ui, peer_id, now_secs, colors);
 
         if let Some(ref mut box_state) = self.report_box
             && let Some(ev) = box_state.show(ui, colors)
@@ -7315,7 +6973,7 @@ impl HistoryWidget {
                             let to_remove: Vec<MsgId> = if req.delete_history
                                 && let Some(from_id) = target_from
                             {
-                                self.inner
+                                self.list()
                                     .messages()
                                     .iter()
                                     .filter(|m| m.from_id == from_id || m.id == req.msg_id)
@@ -7350,31 +7008,14 @@ impl HistoryWidget {
             let list = self.todo_box.take();
             match ev {
                 todo::EditTodoListBoxAction::Create(req) => {
-                    if let Some(ex) = backend.as_layer233_extras_mut() {
-                        match ex.create_todo_list(peer_id, req) {
-                            Ok(sent) => {
-                                let sending = list.is_some_and(|list| {
-                                    let content =
-                                        submitted::SubmittedContent::Checklist(Box::new(list));
-                                    let sent = std::slice::from_ref(&sent);
-                                    self.remember_submitted(peer_id, sent, content)
-                                });
-                                self.inner.append_message(sent, peer_info.summary.kind);
-                                if !sending {
-                                    self.show_toast("Checklist created", now_secs);
-                                }
-                            }
-                            Err(err) => {
-                                self.show_send_failure_to(&err, peer_id, &*backend, now_secs)
-                            }
-                        }
-                    }
+                    let out = Outgoing::Checklist(req, list.map(Box::new));
+                    self.send_out(out, peer_info, backend, now_secs);
                 }
                 todo::EditTodoListBoxAction::SaveEdit { msg_id, request } => {
                     if let Some(ex) = backend.as_layer233_extras_mut() {
                         match ex.edit_todo_list(peer_id, msg_id, request) {
                             Ok(updated) => {
-                                self.inner.update_message_in_place(updated);
+                                self.list_mut().update_message_in_place(updated);
                                 self.show_toast("Checklist updated", now_secs);
                             }
                             Err(err) => self.show_user_error(
@@ -7396,7 +7037,7 @@ impl HistoryWidget {
             {
                 match ex.append_todo_list(peer_id, msg_id, items) {
                     Ok(Some(updated)) => {
-                        self.inner.update_message_in_place(updated);
+                        self.list_mut().update_message_in_place(updated);
                         self.show_toast("Tasks added to checklist", now_secs);
                     }
                     Ok(None) => {}
@@ -7432,7 +7073,8 @@ impl HistoryWidget {
             }
         }
 
-        if let Some(ref mut box_state) = self.calendar_box
+        if in_chat
+            && let Some(ref mut box_state) = self.calendar_box
             && let Some(ev) = box_state.show_in_history(ui, colors, |pid, y, m| {
                 backend.search_results_calendar(pid, y, m)
             })
@@ -7443,7 +7085,7 @@ impl HistoryWidget {
                 } else {
                     MsgId::SHOW_AT_END
                 };
-                self.inner.jump_to_message(
+                self.list_mut().jump_to_message(
                     jump_id,
                     backend,
                     peer_info.summary.kind,
@@ -7470,7 +7112,7 @@ impl HistoryWidget {
                         self.submitted_captions.push((target_peer, msg_id));
                     }
                     Ok(EditStart::Saved(updated)) => {
-                        self.inner.update_message_in_place(*updated);
+                        self.list_mut().update_message_in_place(*updated);
                         self.show_toast("Caption updated", now_secs);
                     }
                     Err(err) => {
@@ -7926,7 +7568,7 @@ impl HistoryWidget {
                             if let Some(mut copy) = self.find_loaded_message(modal.msg_id).cloned()
                             {
                                 copy.media = Some(HistoryMedia::Poll(updated.clone()));
-                                self.inner.update_message_in_place(copy);
+                                self.list_mut().update_message_in_place(copy);
                             }
                             modal.apply_poll_results(updated);
                             self.show_toast("Poll results refreshed", now_secs);
@@ -7969,7 +7611,7 @@ impl HistoryWidget {
     }
 
     fn find_loaded_message(&self, msg_id: MsgId) -> Option<&HistoryMessage> {
-        self.inner.messages().iter().find(|m| m.id == msg_id)
+        self.list().messages().iter().find(|m| m.id == msg_id)
     }
 
     /// Whether a view-once voice or round video message is open: the window is protected from
@@ -7977,6 +7619,11 @@ impl HistoryWidget {
     #[must_use]
     pub const fn is_view_once_open(&self) -> bool {
         self.view_once.is_some()
+    }
+
+    /// Opens a view-once voice or round video message.
+    pub fn open_view_once(&mut self, message: &HistoryMessage, chat_title: &str) {
+        self.view_once = view_once::ViewOnceLayer::for_message(message, chat_title);
     }
 
     /// Escape closes the view-once layer. Returns whether it was open.
@@ -7991,7 +7638,7 @@ impl HistoryWidget {
     /// that was played is used up.
     pub fn finish_view_once<B: HistoryBackend + ?Sized>(&mut self, backend: &mut B) {
         if let Some(mut layer) = self.view_once.take() {
-            let outcome = layer.close(self.inner.media_runtime_mut());
+            let outcome = layer.close(self.list_mut().media_runtime_mut());
             self.apply_view_once_outcome(&layer, outcome, backend);
         }
     }
@@ -8017,7 +7664,7 @@ impl HistoryWidget {
         self.view_once_painted = true;
         let outcome = layer.show(
             ui,
-            self.inner.media_runtime_mut(),
+            self.list_mut().media_runtime_mut(),
             &*backend,
             colors,
             now_secs,
@@ -8047,7 +7694,7 @@ impl HistoryWidget {
             view_once::ViewOnceOutcome::Closed { burn: true } => {
                 if let Some(mut copy) = self.find_loaded_message(msg_id).cloned() {
                     copy.extra.ttl_viewed = true;
-                    self.inner.update_message_in_place(copy);
+                    self.list_mut().update_message_in_place(copy);
                 }
                 backend.expire_ttl_media(peer_id, msg_id)
             }
@@ -8071,11 +7718,12 @@ impl HistoryWidget {
             summary.id,
             summary.kind,
             &summary.title,
-            summary.is_saved_messages,
+            // Nobody else has a message that is only scheduled.
+            summary.is_saved_messages || self.list().is_scheduled(),
             is_bot,
             peer_info.can_delete,
         );
-        DeleteConfirmBoxState::for_messages(msg_ids, &chat, self.inner.messages(), now_unix)
+        DeleteConfirmBoxState::for_messages(msg_ids, &chat, self.list().messages(), now_unix)
     }
 
     fn show_toast(&mut self, message: impl Into<String>, now_secs: f64) {

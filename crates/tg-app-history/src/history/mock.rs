@@ -26,6 +26,7 @@ use crate::history::sections_model::{
     ScheduleTarget, SendAsPeer, SlowModeState, ThreadKey, VenueItem,
 };
 use crate::history::text_bridge::parse_compose_markdown;
+use tg_app_core::history::file_sending::FileSendRights;
 use tg_app_core::stand_in::backend::{Backend, MockBackend};
 use tg_app_core::stand_in::types::{MessageItem, MsgId, PeerId, PeerKind, PeerSummary};
 
@@ -224,8 +225,14 @@ pub struct MockHistoryStore {
     pending_first_loads: HashSet<PeerId>,
     drafts: HashMap<PeerId, DraftMessage>,
     rich_drafts: HashMap<ThreadKey, RichThreadDraft>,
-    edit_drafts: HashMap<PeerId, tg_app_core::history::backend::EditDraft>,
-    local_fields: HashMap<tg_app_core::history::backend::LocalField, String>,
+    edit_drafts:
+        HashMap<tg_app_core::history::backend::SendPlace, tg_app_core::history::backend::EditDraft>,
+    /// Every message is refused with this error.
+    refuse_sends: Option<String>,
+    local_fields: HashMap<
+        tg_app_core::history::backend::LocalField,
+        tg_app_core::core_types::dto::rich_compose::RichThreadDraft,
+    >,
     article_drafts: HashMap<PeerId, tg_app_core::core_types::dto::rich_message::RichMessagePayload>,
     media_descriptors: RefCell<HashMap<(PeerId, MsgId), InlineMediaDescriptor>>,
     /// Voice files `start_media_download` "downloads" at once (tests).
@@ -258,6 +265,11 @@ impl Default for MockHistoryStore {
 }
 
 impl MockHistoryStore {
+    /// Refuses every message from now on (tests).
+    pub fn refuse_sends(&mut self, error: &str) {
+        self.refuse_sends = Some(error.to_owned());
+    }
+
     /// Creates a richly populated synthetic history store with neutral fictional names.
     #[must_use]
     pub fn new() -> Self {
@@ -1195,6 +1207,7 @@ impl MockHistoryStore {
             rich_drafts: HashMap::new(),
             edit_drafts: HashMap::new(),
             local_fields: HashMap::new(),
+            refuse_sends: None,
             article_drafts: HashMap::new(),
             media_descriptors: RefCell::new(HashMap::new()),
             voice_files: HashMap::new(),
@@ -1334,6 +1347,38 @@ impl MockHistoryStore {
         &self,
     ) -> &[tg_app_core::core_types::dto::contacts_extras::BlockFromRepliesRequest] {
         &self.blocked_from_replies
+    }
+
+    /// Every place that shows message `msg_id` of `peer_id`: the chat, a topic, comments, a saved
+    /// chat.
+    fn copies_mut(&mut self, peer_id: PeerId, msg_id: MsgId) -> Vec<&mut HistoryMessage> {
+        let ext = &mut self.ext;
+        let chat = self
+            .histories
+            .iter_mut()
+            .filter(|(peer, _)| **peer == peer_id)
+            .map(|(_, list)| list);
+        let topics = ext
+            .topic_messages
+            .iter_mut()
+            .filter(|(key, _)| key.0 == peer_id)
+            .map(|(_, list)| list);
+        let comments = ext
+            .replies
+            .iter_mut()
+            .filter(|(key, _)| key.0 == peer_id)
+            .map(|(_, list)| list);
+        let saved = ext
+            .saved_sublist_messages
+            .iter_mut()
+            .filter(|(key, _)| key.0 == peer_id)
+            .map(|(_, list)| list);
+        chat.chain(topics)
+            .chain(comments)
+            .chain(saved)
+            .flat_map(|list| list.iter_mut())
+            .filter(|m| m.id == msg_id)
+            .collect()
     }
 
     /// Registers a peer info entry in this mock store (used by tests).
@@ -1544,19 +1589,18 @@ impl HistoryBackend for MockHistoryStore {
         if text.text.trim().is_empty() {
             return Err("Edited message cannot be empty.".to_owned());
         }
-        let msgs = self
-            .histories
-            .get_mut(&peer_id)
-            .ok_or_else(|| "Peer history not found.".to_owned())?;
-        let msg = msgs
-            .iter_mut()
-            .find(|m| m.id == msg_id)
+        let mut copies = self.copies_mut(peer_id, msg_id);
+        let (msg, others) = copies
+            .split_first_mut()
             .ok_or_else(|| "Message not found.".to_owned())?;
         if !msg.outgoing {
             return Err("Only your own messages can be edited.".to_owned());
         }
         msg.text = text;
         msg.edited = true;
+        for other in others {
+            (**other).clone_from(msg);
+        }
         Ok(msg.clone())
     }
 
@@ -1626,6 +1670,7 @@ impl HistoryBackend for MockHistoryStore {
         if let Some(msgs) = self.histories.get_mut(&peer_id) {
             msgs.retain(|m| !msg_ids.contains(&m.id));
         }
+        self.ext.delete_from_places(peer_id, msg_ids);
         if let Some(pins) = self.pinned.get_mut(&peer_id) {
             pins.retain(|id| !msg_ids.contains(id));
         }
@@ -1720,13 +1765,9 @@ impl HistoryBackend for MockHistoryStore {
         msg_id: MsgId,
         emoji: &str,
     ) -> Result<Vec<ReactionCounter>, String> {
-        let msgs = self
-            .histories
-            .get_mut(&peer_id)
-            .ok_or_else(|| "Peer history not found.".to_owned())?;
-        let msg = msgs
-            .iter_mut()
-            .find(|m| m.id == msg_id)
+        let mut copies = self.copies_mut(peer_id, msg_id);
+        let (msg, others) = copies
+            .split_first_mut()
             .ok_or_else(|| "Message not found.".to_owned())?;
 
         if let Some(pos) = msg.reactions.iter().position(|r| r.emoji == emoji) {
@@ -1749,6 +1790,9 @@ impl HistoryBackend for MockHistoryStore {
             });
         }
 
+        for other in others {
+            other.reactions.clone_from(&msg.reactions);
+        }
         Ok(msg.reactions.clone())
     }
 
@@ -1764,9 +1808,7 @@ impl HistoryBackend for MockHistoryStore {
         } else if !pins.contains(&msg_id) {
             pins.insert(0, msg_id);
         }
-        if let Some(msgs) = self.histories.get_mut(&peer_id)
-            && let Some(m) = msgs.iter_mut().find(|m| m.id == msg_id)
-        {
+        for m in self.copies_mut(peer_id, msg_id) {
             m.is_pinned = !unpin;
         }
         Ok(self.pinned_messages(peer_id))
@@ -1926,6 +1968,9 @@ impl HistoryBackend for MockHistoryStore {
         peer_id: PeerId,
         request: SendMessageExtended,
     ) -> Result<HistoryMessage, String> {
+        if let Some(error) = &self.refuse_sends {
+            return Err(error.clone());
+        }
         if request.text.text.trim().is_empty() && request.media.is_none() {
             return Err("Cannot send an empty message.".to_owned());
         }
@@ -2217,11 +2262,34 @@ impl HistoryBackend for MockHistoryStore {
         self.ext.reschedule(peer_id, msg_id, target)
     }
 
+    fn place_page(
+        &self,
+        place: tg_app_core::history::backend::SendPlace,
+        at: tg_app_core::history::places::PageAt,
+        before: usize,
+        after: usize,
+    ) -> tg_app_core::history::backend::Loadable<HistorySlice> {
+        if self.ext.refuse_pages {
+            return tg_app_core::history::backend::Loadable::Failed;
+        }
+        tg_app_core::history::places::default_place_page(self, place, at, before, after)
+    }
+
+    fn place_version(&self, place: tg_app_core::history::backend::SendPlace) -> u64 {
+        if self.ext.quiet {
+            return 1;
+        }
+        self.chat_version(place.thread.peer_id())
+    }
+
     fn delete_scheduled_messages(
         &mut self,
         peer_id: PeerId,
         msg_ids: &[MsgId],
     ) -> Result<(), String> {
+        if let Some(error) = &self.ext.refuse_scheduled {
+            return Err(error.clone());
+        }
         if let Some(list) = self.ext.scheduled.get_mut(&peer_id) {
             list.retain(|m| !msg_ids.contains(&m.id));
         }
@@ -2461,6 +2529,36 @@ impl HistoryBackend for MockHistoryStore {
             .unwrap_or_default()
     }
 
+    fn place_peer(&self, place: tg_app_core::history::backend::SendPlace) -> Option<PeerId> {
+        let peer_id = place.thread.peer_id();
+        if self.ext.groups_unknown && matches!(place.thread, ThreadKey::Replies { .. }) {
+            return None;
+        }
+        let group = match place.thread {
+            ThreadKey::Replies { .. } => self.ext.discussion_groups.get(&peer_id).copied(),
+            _ => None,
+        };
+        Some(group.unwrap_or(peer_id))
+    }
+
+    fn default_send_as_peer(&self, peer_id: PeerId) -> Option<PeerId> {
+        self.ext.default_send_as.get(&peer_id).copied()
+    }
+
+    fn save_default_send_as(&mut self, peer_id: PeerId, send_as: PeerId) -> Result<(), String> {
+        self.ext.default_send_as.insert(peer_id, send_as);
+        Ok(())
+    }
+
+    fn file_send_rights(&self, peer_id: PeerId, thread: Option<ThreadKey>) -> FileSendRights {
+        let closed = matches!(thread, Some(ThreadKey::Topic { topic_root_id, .. })
+            if self.forum_topics(peer_id).iter().any(|t| t.root_id == topic_root_id && t.is_closed));
+        FileSendRights {
+            read_only: closed && !self.ext.manages_topics,
+            ..FileSendRights::default()
+        }
+    }
+
     fn slow_mode_state(&self, peer_id: PeerId) -> SlowModeState {
         self.ext
             .slow_mode
@@ -2553,27 +2651,51 @@ impl HistoryBackend for MockHistoryStore {
         }
     }
 
+    fn save_place_edit(
+        &mut self,
+        place: tg_app_core::history::backend::SendPlace,
+        draft: Option<tg_app_core::history::backend::EditDraft>,
+    ) {
+        match draft {
+            Some(draft) => self.edit_drafts.insert(place, draft),
+            None => self.edit_drafts.remove(&place),
+        };
+    }
+
+    fn load_place_edit(
+        &self,
+        place: tg_app_core::history::backend::SendPlace,
+    ) -> Option<tg_app_core::history::backend::EditDraft> {
+        self.edit_drafts.get(&place).cloned()
+    }
+
     fn save_edit_draft(
         &mut self,
         peer_id: PeerId,
         draft: Option<tg_app_core::history::backend::EditDraft>,
     ) {
+        self.save_place_edit(
+            tg_app_core::history::backend::SendPlace::chat(peer_id),
+            draft,
+        );
+    }
+
+    fn save_local_field(
+        &mut self,
+        field: tg_app_core::history::backend::LocalField,
+        draft: Option<tg_app_core::core_types::dto::rich_compose::RichThreadDraft>,
+    ) {
         match draft {
-            Some(draft) => self.edit_drafts.insert(peer_id, draft),
-            None => self.edit_drafts.remove(&peer_id),
+            Some(draft) => self.local_fields.insert(field, draft),
+            None => self.local_fields.remove(&field),
         };
     }
 
-    fn save_local_field(&mut self, field: tg_app_core::history::backend::LocalField, text: &str) {
-        if text.trim().is_empty() {
-            self.local_fields.remove(&field);
-        } else {
-            self.local_fields.insert(field, text.to_owned());
-        }
-    }
-
-    fn load_local_field(&self, field: tg_app_core::history::backend::LocalField) -> String {
-        self.local_fields.get(&field).cloned().unwrap_or_default()
+    fn load_local_field(
+        &self,
+        field: tg_app_core::history::backend::LocalField,
+    ) -> Option<tg_app_core::core_types::dto::rich_compose::RichThreadDraft> {
+        self.local_fields.get(&field).cloned()
     }
 
     fn save_article_draft(
@@ -2599,7 +2721,7 @@ impl HistoryBackend for MockHistoryStore {
     }
 
     fn load_edit_draft(&self, peer_id: PeerId) -> Option<tg_app_core::history::backend::EditDraft> {
-        self.edit_drafts.get(&peer_id).cloned()
+        self.load_place_edit(tg_app_core::history::backend::SendPlace::chat(peer_id))
     }
 
     fn load_rich_draft(&self, thread: ThreadKey) -> Option<RichThreadDraft> {

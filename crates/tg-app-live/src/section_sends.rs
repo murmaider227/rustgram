@@ -26,7 +26,7 @@ use tg_app_core::history::backend::HistoryMessage;
 use tg_app_core::history::pending_sends::{
     BackgroundFailure, FinishedSubmit, RefusedSend, SendPlace, SubmitKind,
 };
-use tg_app_core::history::sections_model::{ReplyQuote, ThreadKey, text_with_entities_to_markdown};
+use tg_app_core::history::sections_model::{ReplyQuote, ThreadKey};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 use crate::background_sends::{LaneAnswer, SectionRequest, note_sent_polls, sent_message_ids};
@@ -268,11 +268,17 @@ impl LiveSession {
             mut messages,
             random_ids,
             schedule_date,
+            suggest,
         } = request;
         for message in &mut messages {
             put_in_place(message, place, schedule_date);
         }
         let first = messages.first().map_or(MsgId(0), |m| m.id);
+        if let Some(offer) = &suggest {
+            for message in &messages {
+                crate::layer233_extras::show_pending_offer(self, target, message.id, offer);
+            }
+        }
         self.section_sends.lock().push(SectionSend {
             place,
             target,
@@ -281,6 +287,7 @@ impl LiveSession {
             content: SentContent {
                 not_text: true,
                 kind,
+                suggest,
                 ..SentContent::default()
             },
             state: State::Sending,
@@ -532,7 +539,7 @@ impl LiveSession {
                 };
                 Unsent {
                     maybe_sent: matches!(send.state, State::Sending),
-                    draft: section_draft(thread, send.content),
+                    draft: section_draft(send.content),
                     thread,
                 }
             })
@@ -544,7 +551,7 @@ impl LiveSession {
         if self.load_rich_draft_live(thread).is_some() {
             return;
         }
-        self.save_rich_draft_live(thread, Some(section_draft(thread, content)));
+        self.save_rich_draft_live(thread, Some(section_draft(content)));
         self.section_sends.remove(local_ids);
     }
 
@@ -559,16 +566,9 @@ impl LiveSession {
     }
 }
 
-fn section_draft(thread: ThreadKey, content: SentContent) -> RichThreadDraft {
-    let text = match thread {
-        // The fields of these lists hold markdown.
-        ThreadKey::Topic { .. } | ThreadKey::Replies { .. } => {
-            TextWithEntities::simple(text_with_entities_to_markdown(&content.text))
-        }
-        ThreadKey::Main(_) | ThreadKey::SavedSublist { .. } => content.text,
-    };
+fn section_draft(content: SentContent) -> RichThreadDraft {
     RichThreadDraft {
-        text,
+        text: content.text,
         reply_to: content.reply_to,
         reply_quote: content.reply_quote,
         suggest: content.suggest,

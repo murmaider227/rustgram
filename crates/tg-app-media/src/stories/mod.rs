@@ -16,13 +16,17 @@ pub mod compose;
 pub mod layout;
 pub mod media_loader;
 pub mod mock;
+mod saved_drafts;
 #[cfg(test)]
 mod snap_w7;
 pub mod strip;
 #[cfg(test)]
+mod tests_saved_drafts;
+#[cfg(test)]
 mod tests_w7_strip;
 pub mod viewer;
 
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tg_data::{FullStoryId, PeerId, TimeId};
@@ -62,6 +66,7 @@ pub use viewer::{
     HOLD_TO_PAUSE_THRESHOLD_MS, QUICK_REACTIONS, StoryViewerOverlay, format_reply_placeholder,
 };
 
+use saved_drafts::DraftsFolder;
 use tg_app_core::stand_in::theme::Palette;
 
 /// Self-contained stories host wiring [`StoriesStore`], [`StoriesStrip`], [`StoryViewerOverlay`],
@@ -77,6 +82,9 @@ pub struct AppStoriesHost {
     drafts_box: Option<StoryDraftsBox>,
     drafts: Vec<StoryDraft>,
     next_draft_id: u64,
+    /// The working folder, where the drafts are kept; without one they end with the program.
+    drafts_root: Option<PathBuf>,
+    drafts_loaded: bool,
     toast_text: Option<(String, i64)>,
     media_cache: StoryMediaCache,
     last_strip_rect: Option<egui::Rect>,
@@ -108,6 +116,8 @@ impl AppStoriesHost {
             drafts_box: None,
             drafts: Vec::new(),
             next_draft_id: 1,
+            drafts_root: None,
+            drafts_loaded: false,
             toast_text: None,
             media_cache: StoryMediaCache::new(),
             last_strip_rect: None,
@@ -128,6 +138,8 @@ impl AppStoriesHost {
             drafts_box: None,
             drafts: Vec::new(),
             next_draft_id: 1,
+            drafts_root: None,
+            drafts_loaded: false,
             toast_text: None,
             media_cache: StoryMediaCache::new(),
             last_strip_rect: None,
@@ -198,30 +210,144 @@ impl AppStoriesHost {
         &self.drafts
     }
 
-    /// Saves or updates a local [`StoryDraft`] and returns its assigned draft ID.
-    pub fn save_draft(&mut self, mut draft: StoryDraft) -> u64 {
-        if draft.id != 0
-            && let Some(existing) = self.drafts.iter_mut().find(|d| d.id == draft.id)
+    /// Keeps the drafts under `working_dir` over a restart.
+    pub fn keep_drafts_in(&mut self, working_dir: &Path) {
+        self.drafts_root = Some(working_dir.to_path_buf());
+        self.drafts_loaded = false;
+    }
+
+    fn drafts_folder(&self) -> Option<DraftsFolder> {
+        let root = self.drafts_root.as_deref()?;
+        Some(DraftsFolder::new(root, self.backend.self_peer_id()))
+    }
+
+    /// Reads the saved drafts once and leaves out the ones older than a week.
+    fn load_drafts(&mut self) {
+        let folder = self.drafts_folder();
+        if let Some(folder) = &folder
+            && !self.drafts_loaded
         {
-            *existing = draft;
-            return existing.id;
+            self.drafts = folder.load();
         }
-        let id = self.next_draft_id;
-        self.next_draft_id = self.next_draft_id.saturating_add(1);
-        draft.id = id;
-        self.drafts.insert(0, draft);
-        id
+        self.drafts_loaded = true;
+        self.remove_expired_drafts(folder.as_ref());
+    }
+
+    fn remove_expired_drafts(&mut self, folder: Option<&DraftsFolder>) {
+        let gone = saved_drafts::take_expired(&mut self.drafts, current_unix_secs());
+        if let Some(folder) = folder
+            && !gone.is_empty()
+        {
+            for draft in &gone {
+                folder.remove_files(draft);
+            }
+            self.write_drafts(folder);
+        }
+    }
+
+    fn write_drafts(&self, folder: &DraftsFolder) -> bool {
+        let written = folder.write(&self.drafts);
+        if let Err(err) = &written {
+            tracing::warn!(%err, "the list of story drafts is not saved");
+        }
+        written.is_ok()
+    }
+
+    /// Saves or updates a local [`StoryDraft`] and returns its assigned draft ID, or nothing when
+    /// it could not be written.
+    pub fn save_draft(&mut self, mut draft: StoryDraft) -> Option<u64> {
+        self.load_drafts();
+        let existing = self.drafts.iter().position(|d| d.id == draft.id);
+        if let Some(index) = existing {
+            draft.created_at = self.drafts[index].created_at;
+        } else {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now = now.map_or(0, |now| now.as_millis().min(u128::from(u64::MAX)) as u64);
+            draft.id = now.max(self.next_draft_id);
+        }
+        let id = draft.id;
+        self.next_draft_id = self.next_draft_id.max(id.saturating_add(1));
+
+        let folder = self.drafts_folder();
+        if let Some(folder) = &folder {
+            if let Err(err) = folder.save_media(&draft) {
+                tracing::warn!(%err, "a story draft is not saved");
+                if existing.is_none() {
+                    folder.remove_files(&draft);
+                }
+                return None;
+            }
+            saved_drafts::forget_bytes(&mut draft);
+        }
+        match existing {
+            Some(index) => {
+                let old = std::mem::replace(&mut self.drafts[index], draft);
+                if let Some(folder) = &folder {
+                    folder.remove_replaced(&old, &self.drafts[index]);
+                }
+            }
+            None => self.drafts.insert(0, draft),
+        }
+        if let Some(folder) = &folder
+            && !self.write_drafts(folder)
+        {
+            // Without the list the draft is gone after a restart.
+            if existing.is_none() {
+                folder.remove_files(&self.drafts.remove(0));
+            }
+            return None;
+        }
+        self.remove_expired_drafts(folder.as_ref());
+        Some(id)
     }
 
     /// Deletes a saved draft by `id`, returning `true` if a draft was removed.
     pub fn delete_draft(&mut self, id: u64) -> bool {
-        let before = self.drafts.len();
-        self.drafts.retain(|d| d.id != id);
-        self.drafts.len() < before
+        self.load_drafts();
+        let Some(index) = self.drafts.iter().position(|d| d.id == id) else {
+            return false;
+        };
+        let draft = self.drafts.remove(index);
+        if let Some(folder) = self.drafts_folder() {
+            folder.remove_files(&draft);
+            self.write_drafts(&folder);
+        }
+        true
+    }
+
+    /// Deletes every draft of the account that logs out.
+    pub fn clear_drafts(&mut self) {
+        self.load_drafts();
+        self.drafts.clear();
+        if let Some(folder) = self.drafts_folder() {
+            folder.remove();
+        }
+    }
+
+    /// Opens the draft `id` in the composer.
+    fn resume_draft(&mut self, id: u64, now_ms: i64) {
+        let Some(mut draft) = self.drafts.iter().find(|d| d.id == id).cloned() else {
+            return;
+        };
+        if let Some(folder) = self.drafts_folder() {
+            match folder.media(&draft) {
+                Ok(media) => draft.media = media,
+                Err(err) => {
+                    tracing::warn!(%err, "the media of a story draft is gone");
+                    self.show_toast("The draft media could not be loaded.", now_ms);
+                    return;
+                }
+            }
+        }
+        self.backend.forget_stories_blocklist();
+        let close_friends = self.backend.close_friends();
+        self.composer = Some(SendStoryBox::from_draft(&draft, &close_friends));
     }
 
     /// Opens the story composer ([`SendStoryBox`]) for the signed-in account.
     pub fn open_composer(&mut self) {
+        self.load_drafts();
+        self.backend.forget_stories_blocklist();
         let self_peer = self.backend.self_peer_id();
         let close_friends = self.backend.close_friends();
         self.drafts_box = None;
@@ -233,6 +359,8 @@ impl AppStoriesHost {
         let Ok(story) = self.store.lookup(story_id).cloned() else {
             return false;
         };
+        self.load_drafts();
+        self.backend.forget_stories_blocklist();
         let close_friends = self.backend.close_friends();
         self.viewer.close(&mut self.store, &mut self.media_cache);
         self.drafts_box = None;
@@ -259,6 +387,7 @@ impl AppStoriesHost {
 
     /// Opens the [`StoryDraftsBox`] modal.
     pub fn open_drafts(&mut self, choosing_media: bool) {
+        self.load_drafts();
         self.composer = None;
         self.drafts_box = Some(StoryDraftsBox::new(choosing_media));
     }
@@ -569,10 +698,14 @@ impl AppStoriesHost {
                 false
             }
             SendStoryOutcome::SaveDraft(draft) => {
-                let id = self.save_draft(draft);
-                composer.draft_id = Some(id);
-                self.show_toast("Story draft saved", now_ms);
-                false
+                let saved = self.save_draft(draft);
+                if let Some(id) = saved {
+                    composer.draft_id = Some(id);
+                    self.show_toast("Story draft saved", now_ms);
+                } else {
+                    composer.error_message = Some("Could not save the draft.".to_owned());
+                }
+                saved.is_none()
             }
             SendStoryOutcome::UpdateCloseFriends(peers) => {
                 if let Err(err) = self.backend.set_close_friends(peers) {
@@ -584,7 +717,10 @@ impl AppStoriesHost {
             }
             SendStoryOutcome::SaveStoriesBlocklist(peers) => {
                 match self.backend.save_stories_blocklist(&peers) {
-                    Ok(_) => {
+                    Ok(false) => {
+                        composer.error_message = Some("Could not save the list.".to_owned());
+                    }
+                    Ok(true) => {
                         self.show_toast(
                             if peers.is_empty() {
                                 "Stories blocklist cleared"
@@ -646,10 +782,7 @@ impl AppStoriesHost {
                 false
             }
             StoryDraftsOutcome::ResumeDraft(id) => {
-                if let Some(draft) = self.drafts.iter().find(|d| d.id == id).cloned() {
-                    let close_friends = self.backend.close_friends();
-                    self.composer = Some(SendStoryBox::from_draft(&draft, &close_friends));
-                }
+                self.resume_draft(id, now_ms);
                 false
             }
             StoryDraftsOutcome::DeleteDraft(id) => {

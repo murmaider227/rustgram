@@ -332,6 +332,13 @@ impl ThemeManager {
         &self.palette
     }
 
+    /// The palette when it is not that of the built-in theme: a theme file, a cloud theme or an
+    /// edited palette.
+    #[must_use]
+    pub fn custom_palette(&self) -> Option<&Palette> {
+        self.recipe.is_none().then_some(&self.palette)
+    }
+
     /// Night-mode state machine.
     #[must_use]
     pub const fn night_mode_state(&self) -> &NightModeState {

@@ -14,7 +14,7 @@ impl ChatBackground {
                 if let Ok(image) = pending.result.recv_timeout(Duration::from_secs(30)) {
                     let handle = self.upload_sized(ctx, image);
                     if let Some(done) = self.pending_render.take() {
-                        self.insert_texture(done.key, handle, true);
+                        self.insert_texture(done.key, handle, true, &done.config);
                     }
                 } else {
                     self.pending_render = None;

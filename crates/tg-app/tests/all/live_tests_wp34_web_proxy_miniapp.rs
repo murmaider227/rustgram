@@ -1243,3 +1243,588 @@ fn live_window_opens_hidden_web_proxy_carrier_and_routes_mtproto_streams_through
     assert!(tg_mtproto::active_web_proxy_bridge(&transport_proxy).is_none());
     drop(conn);
 }
+
+// ============================================================================
+// Every request of a page gets its answer
+// ============================================================================
+
+/// A web server for one file of the given bytes; its address.
+fn file_server(answers: usize, body: &'static [u8], announced: usize) -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(answers) {
+            let mut stream = stream.expect("stream");
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {announced}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    format!("http://{address}/report.txt")
+}
+
+struct Page {
+    window: tg_app::webview::mini_app::MiniAppWindow,
+    live: LiveSession,
+    rpc: FakeRpcClient,
+}
+
+impl Page {
+    fn open(self_uid: u64, bot_id: u64) -> Self {
+        let rpc = FakeRpcClient::new();
+        let result = tl_enums::WebViewResult::Url(tl_types::WebViewResultUrl {
+            fullsize: false,
+            fullscreen: false,
+            same_origin: false,
+            query_id: None,
+            url: "https://bot.example/app".to_owned(),
+        });
+        rpc.enqueue_ok(tl_fns::messages::RequestWebView::CONSTRUCTOR_ID, &result);
+        let mut live = make_live(self_uid, rpc.clone());
+        seed_user_and_bot(&live, self_uid, bot_id);
+        let request = WebViewRequest {
+            bot_id,
+            start_param: None,
+            url_override: Some("https://bot.example/app".to_owned()),
+            fullscreen: false,
+            theme_params_json: "{}".to_owned(),
+        };
+        let launch = live.request_web_view(request).expect("the page");
+        let window = tg_app::webview::mini_app::MiniAppWindow::new(launch);
+        Self { window, live, rpc }
+    }
+
+    /// The page asks, the person presses `button` in the box, if there is one. Returns the answers.
+    fn ask(
+        &mut self,
+        event: &str,
+        data: serde_json::Value,
+        button: Option<&str>,
+    ) -> Vec<HostEvent> {
+        let message = WebMessage {
+            text: json!([event, data]).to_string(),
+            source_url: "https://bot.example/app".to_owned(),
+        };
+        let now = Instant::now();
+        let _ = self.window.handle_web_message(
+            &message,
+            &TgPalette::default(),
+            &mut self.live,
+            &NoopExternalOpener,
+            &NoopClipboard::default(),
+            now,
+        );
+        let asked = self.window.promote_pending_modal_headless().is_some();
+        assert_eq!(asked, button.is_some(), "{event}: a box");
+        if let Some(button) = button {
+            self.press(button);
+        }
+        self.window.drain_emitted_host_events()
+    }
+
+    fn press(&mut self, button: &str) {
+        let now = Instant::now();
+        let _ = self
+            .window
+            .resolve_active_modal(button, &mut self.live, &NoopExternalOpener, now);
+    }
+
+    fn refuse(&self, ctor: u32, name: &str) {
+        let error = RpcError {
+            code: 400,
+            name: name.to_owned(),
+            value: None,
+        };
+        self.rpc.enqueue_err(ctor, error);
+    }
+}
+
+#[test]
+fn a_page_gets_an_answer_about_the_emoji_status() {
+    let mut page = Page::open(100_011, 777_110);
+    let failed = |error: &str| {
+        vec![HostEvent::EmojiStatusFailed {
+            error: error.to_owned(),
+        }]
+    };
+    let status = || json!({ "custom_emoji_id": "5550001", "duration": 3600 });
+    let ask = "web_app_set_emoji_status";
+    assert_eq!(
+        page.ask(ask, status(), Some("cancel")),
+        failed("USER_DECLINED")
+    );
+    let update = tl_fns::account::UpdateEmojiStatus::CONSTRUCTOR_ID;
+    assert!(!page.rpc.recorded_ctors().contains(&update));
+    page.refuse(update, "DOCUMENT_INVALID");
+    assert_eq!(
+        page.ask(ask, status(), Some("set")),
+        failed("DOCUMENT_INVALID")
+    );
+    page.rpc.enqueue_ok(update, &true);
+    assert_eq!(
+        page.ask(ask, status(), Some("set")),
+        [HostEvent::EmojiStatusSet]
+    );
+
+    use tg_webview::AccessRequestStatus::{Allowed, Cancelled};
+    let access = |status| vec![HostEvent::EmojiStatusAccessRequested { status }];
+    let ask = "web_app_request_emoji_status_access";
+    assert_eq!(page.ask(ask, json!({}), Some("cancel")), access(Cancelled));
+    let toggle = tl_fns::bots::ToggleUserEmojiStatusPermission::CONSTRUCTOR_ID;
+    page.rpc.enqueue_ok(toggle, &true);
+    assert_eq!(page.ask(ask, json!({}), Some("allow")), access(Allowed));
+    // Allowed already: no second question.
+    assert_eq!(page.ask(ask, json!({}), None), access(Allowed));
+}
+
+#[test]
+fn a_page_that_asks_for_a_chat_gets_one_or_the_reason() {
+    let mut page = Page::open(100_012, 777_120);
+    // The bot and a person are in the list of chats.
+    let session = Arc::clone(page.live.runtime().session());
+    page.live.runtime().tokio_handle().block_on(async {
+        let mut session = session.write().await;
+        for id in [777_120, 555_001] {
+            let peer = tg_data::PeerId::from_user(UserId(id));
+            session.ensure_history(peer).in_chat_list = true;
+            session.sync_dialog_lists(peer);
+        }
+    });
+    let ask = "web_app_request_chat";
+    let get = tl_fns::bots::GetRequestedWebViewButton::CONSTRUCTOR_ID;
+    let failed = |error: &str| {
+        vec![HostEvent::RequestedChatFailed {
+            req_id: "r1".to_owned(),
+            error: error.to_owned(),
+        }]
+    };
+    let request = || json!({ "req_id": "r1" });
+    page.refuse(get, "WEBAPP_REQ_ID_INVALID");
+    assert_eq!(
+        page.ask(ask, request(), None),
+        failed("WEBAPP_REQ_ID_INVALID")
+    );
+
+    let user = tl_types::RequestPeerTypeUser {
+        bot: Some(true),
+        premium: None,
+    };
+    let button = tl_enums::KeyboardButton::KeyboardButton(tl_types::KeyboardButton {
+        style: None,
+        text: "Choose".to_owned(),
+        r#type: tl_enums::ButtonType::RequestPeer(tl_types::ButtonTypeRequestPeer {
+            button_id: 55,
+            peer_type: tl_enums::RequestPeerType::User(user),
+            max_quantity: 1,
+        }),
+    });
+    page.rpc.enqueue_ok(get, &button);
+    assert_eq!(
+        page.ask(ask, request(), Some("cancel")),
+        failed("USER_DECLINED")
+    );
+
+    // "OK" without a choice keeps the box; then the chosen one is sent.
+    page.rpc.enqueue_ok(get, &button);
+    assert_eq!(page.ask(ask, request(), Some("choose")), []);
+    let Some(ActiveMiniAppModal::ChooseChat(prompt)) = page.window.promote_pending_modal_headless()
+    else {
+        panic!("the box is gone");
+    };
+    let bot = PeerId::from_user(777_120);
+    let offered = prompt.candidates.iter().map(|(peer, _)| *peer);
+    assert_eq!(offered.collect::<Vec<_>>(), [bot], "bots only");
+    page.window.set_requested_chat(bot);
+    let send = tl_fns::messages::SendBotRequestedPeer::CONSTRUCTOR_ID;
+    page.rpc.enqueue_ok(
+        send,
+        &tl_enums::Updates::Updates(tl_types::Updates {
+            updates: Vec::new(),
+            users: Vec::new(),
+            chats: Vec::new(),
+            date: 1_795_305_600,
+            seq: 0,
+        }),
+    );
+    page.press("choose");
+    let sent = HostEvent::RequestedChatSent {
+        req_id: "r1".to_owned(),
+    };
+    assert_eq!(page.window.drain_emitted_host_events(), [sent]);
+    assert!(page.rpc.recorded_ctors().contains(&send));
+}
+
+#[test]
+fn a_file_of_a_page_is_downloaded_after_the_server_and_the_person_agree() {
+    use tg_webview::FileDownloadStatus::{Cancelled, Downloading};
+    let mut page = Page::open(100_013, 777_130);
+    let dir = TempDir::new().expect("dir");
+    page.window
+        .set_bot_storage_dir(Some(dir.path().join("bot_storage")));
+    let check = tl_fns::bots::CheckDownloadFileParams::CONSTRUCTOR_ID;
+    let ask = "web_app_request_file_download";
+    let answer = |status| vec![HostEvent::FileDownloadRequested { status }];
+    let whole = file_server(1, b"the report", 10);
+    let file = |url: &str| json!({ "url": url, "file_name": "report.txt" });
+
+    page.rpc.enqueue_ok(check, &false);
+    assert_eq!(page.ask(ask, file(&whole), None), answer(Cancelled));
+    page.rpc.enqueue_ok(check, &true);
+    assert_eq!(
+        page.ask(ask, file(&whole), Some("cancel")),
+        answer(Cancelled)
+    );
+    assert!(page.window.bot_downloads().list(777_130).is_empty());
+
+    let mut load = |url: &str| {
+        page.rpc.enqueue_ok(check, &true);
+        assert_eq!(
+            page.ask(ask, file(url), Some("download")),
+            answer(Downloading)
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while page.window.poll_downloads() {
+            assert!(Instant::now() < deadline, "the download does not end");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        page.window
+            .bot_downloads()
+            .list(777_130)
+            .last()
+            .expect("a row")
+            .clone()
+    };
+    let done = load(&whole);
+    assert_eq!((done.loading, done.failed, done.ready), (false, false, 10));
+    assert_eq!(std::fs::read(&done.path).expect("the file"), b"the report");
+
+    let broken = file_server(1, b"half", 10);
+    let failed = load(&broken);
+    assert_eq!((failed.loading, failed.failed), (false, true));
+    assert!(!std::path::Path::new(&failed.path).exists(), "no half file");
+}
+
+/// A file goes on loading when its Mini App is closed, and the person hears of the end.
+#[test]
+fn a_file_of_a_page_is_loaded_after_the_page_is_closed() {
+    use std::io::{Read as _, Write as _};
+    let page = Page::open(100_017, 777_170);
+    let mut live = page.live;
+    let dir = TempDir::new().expect("dir");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("stream");
+        let _ = stream.read(&mut [0; 2048]);
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhal";
+        let _ = stream.write_all(head.as_bytes());
+        let _ = wait.recv();
+        let _ = stream.write_all(b"ves");
+    });
+    let mut host = AppWebViewHost::with_dependencies(
+        Box::new(live.clone()),
+        Box::new(NoopExternalOpener),
+        Box::new(NoopClipboard::default()),
+    );
+    host.set_bot_storage_dir(Some(dir.path().join("bot_storage")));
+    let result = tl_enums::WebViewResult::Url(tl_types::WebViewResultUrl {
+        fullsize: false,
+        fullscreen: false,
+        same_origin: false,
+        query_id: None,
+        url: "https://bot.example/app".to_owned(),
+    });
+    let rpc = page.rpc;
+    rpc.enqueue_ok(tl_fns::messages::RequestWebView::CONSTRUCTOR_ID, &result);
+    rpc.enqueue_ok(tl_fns::bots::CheckDownloadFileParams::CONSTRUCTOR_ID, &true);
+    host.open_mini_app(WebViewRequest {
+        bot_id: 777_170,
+        start_param: None,
+        url_override: Some("https://bot.example/app".to_owned()),
+        fullscreen: false,
+        theme_params_json: "{}".to_owned(),
+    });
+    let window = host.mini_app_mut().expect("the page");
+    let file = json!({ "url": format!("http://{address}/a"), "file_name": "a.txt" });
+    let message = WebMessage {
+        text: json!(["web_app_request_file_download", file]).to_string(),
+        source_url: "https://bot.example/app".to_owned(),
+    };
+    let now = Instant::now();
+    let _ = window.handle_web_message(
+        &message,
+        &TgPalette::default(),
+        &mut live,
+        &NoopExternalOpener,
+        &NoopClipboard::default(),
+        now,
+    );
+    assert!(window.promote_pending_modal_headless().is_some());
+    let _ = window.resolve_active_modal("download", &mut live, &NoopExternalOpener, now);
+    let path = window.bot_downloads().list(777_170)[0].path.clone();
+    let path = std::path::PathBuf::from(path);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "the download does not begin");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    host.close_mini_app();
+    go_on.send(()).expect("the server waits");
+    let done = AppWebViewEvent::Toast {
+        message: "a.txt is downloaded.".to_owned(),
+    };
+    let ctx = egui::Context::default();
+    loop {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            host.update_and_render(ui.ctx(), Default::default());
+        });
+        out.textures_delta.clear();
+        if host.take_events().contains(&done) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "nothing is said of the file");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(std::fs::read(path).expect("the file"), b"halves");
+}
+
+/// The server adds the bot to the group that is chosen: the box says so before "OK".
+#[test]
+fn the_choice_of_a_group_says_that_the_bot_is_added_to_it() {
+    use egui_kittest::kittest::Queryable;
+    let mut page = Page::open(100_016, 777_160);
+    let session = Arc::clone(page.live.runtime().session());
+    let group = tg_data::ChatId(4_001);
+    page.live.runtime().tokio_handle().block_on(async {
+        let mut session = session.write().await;
+        let mut chat = tg_data::Chat::new(group);
+        chat.common.name = "Family".to_owned();
+        chat.bot_status = tg_data::BotStatus::HasBots;
+        session.upsert_chat(chat, PeerUpdateFlags::empty());
+        let peer = tg_data::PeerId::from_chat(group);
+        session.ensure_history(peer).in_chat_list = true;
+        session.sync_dialog_lists(peer);
+    });
+    let wanted = tl_types::RequestPeerTypeChat {
+        creator: false,
+        bot_participant: true,
+        has_username: None,
+        forum: None,
+        user_admin_rights: None,
+        bot_admin_rights: None,
+    };
+    let choose = tl_enums::KeyboardButton::KeyboardButton(tl_types::KeyboardButton {
+        style: None,
+        text: "Choose".to_owned(),
+        r#type: tl_enums::ButtonType::RequestPeer(tl_types::ButtonTypeRequestPeer {
+            button_id: 55,
+            peer_type: tl_enums::RequestPeerType::Chat(wanted),
+            max_quantity: 1,
+        }),
+    });
+    page.rpc.enqueue_ok(
+        tl_fns::bots::GetRequestedWebViewButton::CONSTRUCTOR_ID,
+        &choose,
+    );
+    let message = WebMessage {
+        text: json!(["web_app_request_chat", { "req_id": "r1" }]).to_string(),
+        source_url: "https://bot.example/app".to_owned(),
+    };
+    let _ = page.window.handle_web_message(
+        &message,
+        &TgPalette::default(),
+        &mut page.live,
+        &NoopExternalOpener,
+        &NoopClipboard::default(),
+        Instant::now(),
+    );
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::Vec2::new(700.0, 760.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, page: &mut Page| {
+                let _ = page.window.show_viewport(
+                    ui.ctx(),
+                    &TgPalette::default(),
+                    false,
+                    &mut page.live,
+                    &NoopExternalOpener,
+                    &NoopClipboard::default(),
+                );
+            },
+            page,
+        );
+    harness.run_steps(20);
+    harness.get_by_label("Family").click();
+    harness.run_steps(5);
+    assert!(
+        harness
+            .query_by_label_contains("This will also add")
+            .is_some()
+    );
+}
+
+/// Two files of the same name asked for one after the other are both there in the end.
+#[test]
+fn two_files_of_a_page_with_one_name_are_both_saved() {
+    use tg_webview::FileDownloadStatus::Downloading;
+    let mut page = Page::open(100_015, 777_150);
+    let dir = TempDir::new().expect("dir");
+    page.window
+        .set_bot_storage_dir(Some(dir.path().join("bot_storage")));
+    for body in [b"one", b"two"] {
+        let file = json!({ "url": file_server(1, body, 3), "file_name": "report.txt" });
+        page.rpc
+            .enqueue_ok(tl_fns::bots::CheckDownloadFileParams::CONSTRUCTOR_ID, &true);
+        let answer = page.ask("web_app_request_file_download", file, Some("download"));
+        let status = Downloading;
+        assert_eq!(answer, [HostEvent::FileDownloadRequested { status }]);
+    }
+    let paths = page.window.bot_downloads().list(777_150);
+    assert_ne!(paths[0].path, paths[1].path);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while page.window.poll_downloads() {
+        assert!(Instant::now() < deadline, "the download does not end");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let saved = page.window.bot_downloads().list(777_150).iter();
+    let saved: Vec<_> = saved.map(|entry| std::fs::read(&entry.path).ok()).collect();
+    assert_eq!(saved, [Some(b"one".to_vec()), Some(b"two".to_vec())]);
+}
+
+/// The box names the file as it will be saved, not as the page writes it.
+#[test]
+fn the_question_about_a_file_shows_the_name_it_gets() {
+    let mut page = Page::open(100_014, 777_140);
+    let check = tl_fns::bots::CheckDownloadFileParams::CONSTRUCTOR_ID;
+    page.rpc.enqueue_ok(check, &true);
+    let file = json!({
+        "url": "https://bot.example/file",
+        "file_name": "holiday\u{202E}gpj.exe",
+    });
+    let message = WebMessage {
+        text: json!(["web_app_request_file_download", file]).to_string(),
+        source_url: "https://bot.example/app".to_owned(),
+    };
+    let _ = page.window.handle_web_message(
+        &message,
+        &TgPalette::default(),
+        &mut page.live,
+        &NoopExternalOpener,
+        &NoopClipboard::default(),
+        Instant::now(),
+    );
+    let asked = page.window.promote_pending_modal_headless();
+    let Some(ActiveMiniAppModal::ConfirmDownloadFile(prompt)) = asked else {
+        panic!("no question");
+    };
+    assert_eq!(prompt.file_name, "holidaygpj.exe");
+}
+
+/// The boxes of a page are as high as what they say: the name and the address of a file, the
+/// chats to choose from. Pictures go to `DEAD_ENDS_SHOTS`, if it is set.
+#[test]
+fn the_boxes_of_a_page_show_all_they_say() {
+    use egui_kittest::kittest::Queryable;
+    let check = tl_fns::bots::CheckDownloadFileParams::CONSTRUCTOR_ID;
+    let get = tl_fns::bots::GetRequestedWebViewButton::CONSTRUCTOR_ID;
+    let file = json!({ "url": "https://example.org/report.pdf", "file_name": "report.pdf" });
+    let boxes = [
+        ("web_app_request_file_download", file, "Download", 2),
+        ("web_app_request_chat", json!({ "req_id": "r1" }), "OK", 6),
+    ];
+    for (event, data, button, lines) in boxes {
+        let mut page = Page::open(100_013, 777_130);
+        let session = Arc::clone(page.live.runtime().session());
+        page.live.runtime().tokio_handle().block_on(async {
+            let mut session = session.write().await;
+            for id in 0..6 {
+                let peer = tg_data::PeerId::from_user(UserId(600_000 + id));
+                let mut user = User::new(UserId(600_000 + id), false);
+                user.access_hash = 444;
+                user.set_name(format!("Person {id}"), "", "", "");
+                session.upsert_user(user, PeerUpdateFlags::empty());
+                session.ensure_history(peer).in_chat_list = true;
+                session.sync_dialog_lists(peer);
+            }
+        });
+        let user = tl_types::RequestPeerTypeUser {
+            bot: Some(false),
+            premium: None,
+        };
+        let choose = tl_types::ButtonTypeRequestPeer {
+            button_id: 55,
+            peer_type: tl_enums::RequestPeerType::User(user),
+            max_quantity: 1,
+        };
+        let choose = tl_types::KeyboardButton {
+            style: None,
+            text: "Choose".to_owned(),
+            r#type: tl_enums::ButtonType::RequestPeer(choose),
+        };
+        let choose = tl_enums::KeyboardButton::KeyboardButton(choose);
+        if lines == 2 {
+            page.rpc.enqueue_ok(check, &true);
+        } else {
+            page.rpc.enqueue_ok(get, &choose);
+        }
+        let message = WebMessage {
+            text: json!([event, data]).to_string(),
+            source_url: "https://bot.example/app".to_owned(),
+        };
+        let _ = page.window.handle_web_message(
+            &message,
+            &TgPalette::default(),
+            &mut page.live,
+            &NoopExternalOpener,
+            &NoopClipboard::default(),
+            Instant::now(),
+        );
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(700.0, 760.0))
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, page: &mut Page| {
+                    let _ = page.window.show_viewport(
+                        ui.ctx(),
+                        &TgPalette::default(),
+                        false,
+                        &mut page.live,
+                        &NoopExternalOpener,
+                        &NoopClipboard::default(),
+                    );
+                },
+                page,
+            );
+        harness.run_steps(20);
+        if let Some(dir) = std::env::var_os("DEAD_ENDS_SHOTS") {
+            let path = std::path::Path::new(&dir).join(format!("{event}.png"));
+            harness
+                .render()
+                .expect("render")
+                .save(path)
+                .expect("a picture");
+        }
+        let texts = if lines == 2 {
+            vec![
+                "report.pdf".to_owned(),
+                "https://example.org/report.pdf".to_owned(),
+            ]
+        } else {
+            (0..lines).map(|id| format!("Person {id}")).collect()
+        };
+        let button = harness.get_by_label(button).rect().top();
+        for text in texts {
+            let bottom = harness.get_by_label(&text).rect().bottom();
+            assert!(bottom <= button, "{text} ends at {bottom}, under {button}");
+        }
+    }
+}

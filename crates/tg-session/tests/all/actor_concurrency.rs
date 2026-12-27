@@ -1609,7 +1609,16 @@ async fn a_difference_asked_for_during_another_runs_once_after_it() {
 
     let _ = new_session_tx.send(2);
     rpc.push_update(tl_enums::Updates::TooLong);
-    let second = reconnect(&rt);
+    // The first poll queues the request: it is in front of everything that follows, so it cannot
+    // reach the session late and ask for a third difference.
+    let again = Arc::clone(&rt);
+    let mut second = Box::pin(async move { again.on_reconnect().await });
+    std::future::poll_fn(|cx| {
+        assert!(second.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    let second = tokio::spawn(second);
     chats_work(&rpc, &rt, 110, 103).await;
     assert_eq!(rpc.count::<GetDifference>(), 1, "one at a time");
 

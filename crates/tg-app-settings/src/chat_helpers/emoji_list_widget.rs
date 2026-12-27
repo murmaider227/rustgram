@@ -139,6 +139,7 @@ pub struct EmojiListWidget {
     mood_icons: MoodIconCache,
     mood_groups_polled_at: Option<f64>,
     mood_groups_from_server: bool,
+    settings_requested: bool,
     columns: usize,
 }
 
@@ -180,6 +181,7 @@ impl EmojiListWidget {
             mood_icons: MoodIconCache::default(),
             mood_groups_polled_at: None,
             mood_groups_from_server: false,
+            settings_requested: false,
             columns: EMOJI_COLUMNS,
         }
     }
@@ -201,6 +203,11 @@ impl EmojiListWidget {
     #[must_use]
     pub const fn active_group(&self) -> Option<usize> {
         self.active_group
+    }
+
+    /// Returns `true` once after the gear of the footer was clicked (`openSettingsRequests`).
+    pub fn take_settings_requested(&mut self) -> bool {
+        std::mem::take(&mut self.settings_requested)
     }
 
     /// Selects (or clears) an emoji group of the search row ([`Self::mood_groups`]).
@@ -879,6 +886,23 @@ impl EmojiListWidget {
         // group icon that expands into all seven category icons while one of them is active.
         paint_footer_background(ui, footer_rect, palette);
         let icons = &st::default_compose_icons;
+        // `StickersListFooter::paintStickerSettingsIcon`: before the first section.
+        let settings_rect = footer_slot_rect(footer_rect, 0);
+        let settings = ui.interact(
+            settings_rect,
+            ui.make_persistent_id("tg_emoji_footer_settings"),
+            Sense::click(),
+        );
+        settings.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, tr::lng_stickers_installed_tab())
+        });
+        if settings.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        paint_footer_icon(ui, settings_rect, icons.settings);
+        if settings.clicked() {
+            self.settings_requested = true;
+        }
         let searching = !self.search_query.is_empty() || self.active_group.is_some();
         let expanded = !searching && self.active_section != Section::Recent;
         let categories = &EMOJI_SECTIONS[1..];
@@ -896,13 +920,13 @@ impl EmojiListWidget {
 
         if !searching {
             if expanded {
-                paint_footer_selection(ui, footer_rect, 1, categories.len());
+                paint_footer_selection(ui, footer_rect, 2, categories.len() + 1);
             } else {
-                paint_footer_selection(ui, footer_rect, 0, 0);
+                paint_footer_selection(ui, footer_rect, 1, 1);
             }
         }
         for (idx, (sec, icon, icon_active)) in slots.into_iter().enumerate() {
-            let slot_rect = footer_slot_rect(footer_rect, idx);
+            let slot_rect = footer_slot_rect(footer_rect, idx + 1);
             let resp = ui.interact(
                 slot_rect,
                 ui.make_persistent_id(("tg_emoji_footer", idx)),
@@ -1414,12 +1438,39 @@ pub(crate) fn render_tabbed_search(
     };
     let field_left = search_btn.right();
     // Groups start at `FadeLeftStart` (search icon x + its width) + `defaultFieldWidth`.
-    let groups_left = bar.left()
-        + ts.search.icon_position.x.0 as f32
-        + SEARCH_ICON_WIDTH
-        + ts.default_field_width.0 as f32;
+    let fade_left = bar.left() + ts.search.icon_position.x.0 as f32 + SEARCH_ICON_WIDTH;
+    let groups_default = fade_left + ts.default_field_width.0 as f32;
+    // `SearchWithGroups::moveGroupsBy`: the wheel and dragging move the strip over the field,
+    // until its last icon is whole at the right end.
+    let scroll_id = ui.make_persistent_id(("tg_tabbed_search_scroll", id_salt));
+    let strip_width = icons.groups().len() as f32 * ts.group_width.0 as f32;
+    let most = (groups_default + strip_width - bar.right()).max(0.0);
+    let mut scrolled = ui.data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0);
+    if show_groups && ui.rect_contains_pointer(bar) {
+        let (wheel, drag) = ui.input(|i| {
+            let from_strip = i
+                .pointer
+                .press_origin()
+                .is_some_and(|pos| bar.contains(pos) && pos.x > fade_left);
+            let drag = if from_strip && i.pointer.is_decidedly_dragging() {
+                i.pointer.delta().x
+            } else {
+                0.0
+            };
+            (i.smooth_scroll_delta, drag)
+        });
+        let wheel = if wheel.x == 0.0 { wheel.y } else { wheel.x };
+        scrolled -= wheel + drag;
+    }
+    scrolled = if show_groups {
+        scrolled.clamp(0.0, most)
+    } else {
+        0.0
+    };
+    ui.data_mut(|d| d.insert_temp(scroll_id, scrolled));
+    let groups_left = groups_default - scrolled;
     let field_right = if show_groups {
-        groups_left.min(bar.right() - 4.0)
+        groups_left.clamp(fade_left, bar.right() - 4.0)
     } else {
         bar.right() - cancel_w - 4.0
     };
@@ -1433,6 +1484,11 @@ pub(crate) fn render_tabbed_search(
         Pos2::new(field_rect.left() + 4.0, field_rect.top() + 5.0),
         Pos2::new(field_rect.right() - 2.0, field_rect.bottom() - 5.0),
     );
+    let hint = if text_rect.width() >= HINT_MIN_WIDTH {
+        tr::lng_dlg_filter()
+    } else {
+        String::new()
+    };
     let edit_resp = ui.put(
         text_rect,
         TextEdit::singleline(query)
@@ -1441,11 +1497,7 @@ pub(crate) fn render_tabbed_search(
             .font(font.clone())
             .text_color(text_fg)
             .align(Align2::LEFT_CENTER)
-            .hint_text(
-                egui::RichText::new(tr::lng_dlg_filter())
-                    .font(font)
-                    .color(placeholder_fg),
-            ),
+            .hint_text(egui::RichText::new(hint).font(font).color(placeholder_fg)),
     );
     if edit_resp.changed() {
         out.changed = true;
@@ -1463,7 +1515,10 @@ pub(crate) fn render_tabbed_search(
         let skip = ts.group_skip.0 as f32;
         let group_titles: Vec<String> = icons.groups().iter().map(|g| g.title.clone()).collect();
         for (idx, title) in group_titles.iter().enumerate() {
-            let x = groups_rect.left() + idx as f32 * group_w;
+            let x = groups_left + idx as f32 * group_w;
+            if x + group_w <= groups_rect.left() {
+                continue;
+            }
             if x >= groups_rect.right() {
                 break;
             }
@@ -1542,6 +1597,9 @@ pub(crate) fn render_tabbed_search(
     );
     out
 }
+
+/// Below this width the field shows no hint: the strip was moved over it.
+const HINT_MIN_WIDTH: f32 = 50.0;
 
 /// Drawn size of a search-row group icon. tdesktop draws the server's icons at 22 px
 /// (`SearchWithGroups::IconSizeOverride`) with about 2 px of padding inside; the outlines made

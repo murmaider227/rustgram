@@ -61,6 +61,8 @@ struct AlbumRequest {
     invert_media: bool,
     schedule_date: Option<i32>,
     effect: Option<i64>,
+    /// Only for a single file.
+    suggested_post: Option<tl_enums::SuggestedPost>,
 }
 
 /// What became of the album once its place in the queue came.
@@ -94,6 +96,10 @@ impl LiveSession {
         if items.is_empty() {
             return Err("Album must contain at least one item.".to_owned());
         }
+        if options.suggest.is_some() && items.len() > 1 {
+            // `messages.sendMultiMedia` has no place for it.
+            return Err("An album can't be a suggested post.".to_owned());
+        }
         let section = section_place(peer_id, options.thread, options.schedule_date);
         // A single file is not an album (`apiwrap.cpp:5660`).
         if items.len() == 1 && section.is_none() {
@@ -105,7 +111,7 @@ impl LiveSession {
             return self.send_uploaded_media_queued(peer_id, item.media, single, item.shown);
         }
 
-        let (target, reply_to) = self.media_destination(peer_id, &options);
+        let (target, reply_to) = self.media_destination(peer_id, &options)?;
         let input_peer = resolve_input_peer_sync(self, target)
             .ok_or_else(|| "Peer not found in session.".to_owned())?;
         let send_as = options
@@ -194,6 +200,10 @@ impl LiveSession {
             invert_media: options.invert_media,
             schedule_date: options.schedule_date,
             effect: options.effect_id.map(|id| id as i64),
+            suggested_post: options
+                .suggest
+                .as_ref()
+                .map(crate::layer233_extras::suggest_options_to_tl),
         };
         if let Some(place) = section {
             return self.queue_section_files(target, place, &options, locals, jobs, request);
@@ -295,6 +305,7 @@ impl LiveSession {
             messages,
             random_ids,
             schedule_date: options.schedule_date,
+            suggest: options.suggest.clone(),
         };
         self.queue_section_request(section, answer)
             .into_iter()
@@ -330,6 +341,7 @@ impl LiveSession {
             messages: vec![pending],
             random_ids: vec![send.random_id],
             schedule_date: options.schedule_date,
+            suggest: options.suggest.clone(),
         };
         let runtime = Arc::clone(self.runtime());
         let mut in_flight = self.sends.begin_media_send();
@@ -669,7 +681,7 @@ where
                 quick_reply_shortcut: None,
                 effect: request.effect,
                 allow_paid_stars: None,
-                suggested_post: None,
+                suggested_post: request.suggested_post,
             };
             invoke_with_upload_retry(rpc, &req, &[], cfg, &no_cancel)
                 .await

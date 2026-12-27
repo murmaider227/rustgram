@@ -22,6 +22,7 @@ tg-emoji = { path = "../tg-emoji" }
 tg-iv = { path = "../tg-iv" }
 tg-lang = { path = "../tg-lang" }
 tg-media = { path = "../tg-media" }
+tg-bots = { path = "../tg-bots" }
 tg-platform = { path = "../tg-platform" }
 tg-storage = { path = "../tg-storage" }
 tg-stories = { path = "../tg-stories" }

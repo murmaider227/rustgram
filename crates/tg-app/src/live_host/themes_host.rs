@@ -1,8 +1,34 @@
 //! Shell-host `AppThemesHost` bindings for `LiveSession`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use tg_app_core::themes::store::{TdataAccess, ThemeStore};
 use tg_app_live::session::LiveSession;
+use tg_session::AccountManager;
+use tg_storage::LocalStorage;
+
+/// The `tdata` storage of the running accounts, for the saved theme and wallpaper.
+struct ManagerTdata(Arc<Mutex<Option<AccountManager>>>);
+
+impl TdataAccess for ManagerTdata {
+    fn with_storage(&self, f: &mut dyn FnMut(&mut LocalStorage)) {
+        if let Ok(mut manager) = self.0.lock()
+            && let Some(manager) = manager.as_mut()
+        {
+            f(manager.local_storage_mut());
+        }
+    }
+}
+
+/// Connects a window to the theme and wallpaper saved in `tdata`, once.
+pub fn ensure_theme_store(
+    controller: &mut crate::window::controller::WindowController,
+    manager: &Arc<Mutex<Option<AccountManager>>>,
+) {
+    if !controller.has_theme_store() {
+        controller.set_theme_store(ThemeStore::new(Arc::new(ManagerTdata(Arc::clone(manager)))));
+    }
+}
 
 /// Wires `live`'s [`ThemesBackend`] into [`crate::themes::AppThemesHost`].
 ///

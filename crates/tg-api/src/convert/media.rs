@@ -365,7 +365,7 @@ pub const fn stars_amount_from_tl(amount: &tl_enums::StarsAmount) -> StarsAmount
     }
 }
 
-fn extended_media_from_tl(em: &tl_enums::MessageExtendedMedia) -> ExtendedMedia {
+pub(crate) fn extended_media_from_tl(em: &tl_enums::MessageExtendedMedia) -> ExtendedMedia {
     match em {
         tl_enums::MessageExtendedMedia::Preview(p) => {
             let thumb = p.thumb.as_ref().and_then(|sz| match sz {

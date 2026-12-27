@@ -4,8 +4,7 @@
 //! (`ApiWrap::sendMessage`, `fail`; `ApiWrap::sendRichMessage`, `recoverRichFailure`).
 
 use tg_app_core::history::backend::{
-    BackgroundFailure, FinishedSubmit, HistoryBackend, LocalField, RefusedSend, SendPlace,
-    SubmitKind,
+    BackgroundFailure, FinishedSubmit, HistoryBackend, SendPlace, SubmitKind,
 };
 use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
@@ -30,7 +29,7 @@ pub(super) struct SubmittedArticle {
 
 impl HistorySectionKind {
     /// Where a message sent from this section is shown until the server has it.
-    fn send_place(self) -> Option<SendPlace> {
+    pub(super) fn send_place(self) -> Option<SendPlace> {
         match self {
             Self::Scheduled {
                 peer_id,
@@ -82,35 +81,13 @@ const DOUBT_SECS: f64 = 8.0;
 impl HistoryWidget {
     /// The list on screen, when it is one with a draft of its own.
     fn thread_on_screen(&self, peer_id: PeerId) -> Option<ThreadKey> {
-        if let Some((peer_id, _, _)) = self.monoforum_active {
-            let sublist_peer_id = self.monoforum_section.active_sublist?;
-            return Some(ThreadKey::SavedSublist {
-                peer_id,
-                sublist_peer_id,
-            });
-        }
-        match self.active_section.filter(|s| s.peer_id() == peer_id) {
-            None => Some(ThreadKey::Main(peer_id)),
-            Some(section) => section
-                .send_place()
-                .filter(|place| !place.scheduled)
-                .map(|place| place.thread),
-        }
-    }
-
-    /// Topics and comments no longer on screen give their field up, so it is loaded again with
-    /// whatever became the draft meanwhile. Call before anything is given back.
-    pub(super) fn leave_closed_sections(
-        &mut self,
-        peer_id: PeerId,
-        backend: &mut dyn HistoryBackend,
-    ) {
-        let thread = self.thread_on_screen(peer_id);
-        if !matches!(thread, Some(ThreadKey::Topic { .. })) {
-            self.forum_topic_history.leave(backend);
-        }
-        if !matches!(thread, Some(ThreadKey::Replies { .. })) {
-            self.replies_section.leave(backend);
+        match &self.open_place {
+            Some(open) => (!open.place.scheduled).then_some(open.place.thread),
+            None => self
+                .active_section
+                .filter(|section| section.peer_id() == peer_id)
+                .is_none()
+                .then_some(ThreadKey::Main(peer_id)),
         }
     }
 
@@ -147,6 +124,12 @@ impl HistoryWidget {
     /// Takes the server's answers to edits and Articles, whichever chat is open.
     pub(super) fn settle_submits(&mut self, backend: &mut dyn HistoryBackend, now_secs: f64) {
         for finished in backend.take_finished_submits() {
+            if finished.kind != SubmitKind::Article {
+                // Nobody asks in a program without separate windows: only the last ones count.
+                let too_many = self.heard_submits.len().saturating_sub(15);
+                self.heard_submits.drain(..too_many);
+                self.heard_submits.push(finished.clone());
+            }
             let FinishedSubmit {
                 peer_id,
                 msg_id,
@@ -160,6 +143,7 @@ impl HistoryWidget {
             {
                 self.inner.update_message_in_place(*message);
             }
+            self.look_at_answered(peer_id);
             if kind == SubmitKind::Article {
                 self.article_answered(peer_id, msg_id, error, &*backend, now_secs);
                 continue;
@@ -168,15 +152,15 @@ impl HistoryWidget {
                 self.settle_submit((peer_id, msg_id), kind, sent, error, &*backend, now_secs);
                 continue;
             }
-            let edited_again = self
-                .edits
-                .answered(peer_id, msg_id, error.is_none(), backend);
-            if peer_id == self.active_peer && !edited_again {
-                self.compose.edit_answered(msg_id, error.is_none());
+            let edited_again =
+                self.saving_edits
+                    .answered(peer_id, msg_id, error.is_none(), backend);
+            if !edited_again {
+                self.edit_in_field_answered(peer_id, msg_id, error.is_none());
             }
             match error {
                 Some(error) => self.show_user_error(user_error::edit_message(&error), now_secs),
-                None if peer_id == self.active_peer => {
+                None if self.shows_messages_of(peer_id) => {
                     self.show_toast("Message updated", now_secs);
                 }
                 None => {}
@@ -259,6 +243,7 @@ impl HistoryWidget {
             if peer_id == self.active_peer {
                 self.remove_local_messages(&[msg_id], backend);
                 if let Some(reply_to) = reply_to
+                    && self.open_place.is_none()
                     && matches!(self.compose.mode, ComposeMode::Normal)
                     && let Some(target) = self.find_loaded_message(reply_to).cloned()
                 {
@@ -314,120 +299,47 @@ impl HistoryWidget {
         }
     }
 
-    /// Gives refused texts of `place` back to `field`, which returns whether it had room; with no
-    /// room the text stays in the list as not sent and is offered again later.
-    fn give_back_refused(
+    /// Whether messages of `peer_id` are on screen, or its chat is under the open place.
+    fn shows_messages_of(&self, peer_id: PeerId) -> bool {
+        peer_id == self.active_peer
+            || self
+                .open_place
+                .as_ref()
+                .is_some_and(|open| open.list.peer_id() == peer_id)
+    }
+
+    /// The field on screen gets back what the server refused of `place`. With no room for it the
+    /// text stays in the list as not sent and is offered again later.
+    pub(super) fn give_back_to_field(
         &mut self,
-        place: Option<SendPlace>,
+        place: SendPlace,
         backend: &mut dyn HistoryBackend,
         now_secs: f64,
-        mut field: impl FnMut(&mut Self, &mut dyn HistoryBackend, &RefusedSend) -> bool,
     ) {
-        for refused in backend.refused_sends(place) {
-            if let (Some(error), Some(place)) = (&refused.error, place) {
+        for refused in backend.refused_sends(Some(place)) {
+            if let Some(error) = &refused.error {
                 self.show_send_failure_to(error, place.thread.peer_id(), &*backend, now_secs);
             }
-            if field(self, backend, &refused) {
+            let taken = if refused.change_of.is_some() {
+                let now_unix = super::place_list::unix_now(&*backend, now_secs) as i32;
+                let is_admin = self.is_direct_admin();
+                self.monoforum_section
+                    .take_back_terms(&refused, is_admin, now_unix)
+            } else {
+                self.compose.take_back(&refused)
+            };
+            if taken {
+                // The message goes, so its text must not wait for the next save.
+                self.save_field_of(self.field_place(), backend);
                 backend.discard_refused_send(&refused.local_ids);
             }
         }
     }
 
-    /// The chat itself is on screen: a scheduled message it could not send goes back to its field.
-    pub(super) fn give_back_to_chat(
-        &mut self,
-        peer_id: PeerId,
-        backend: &mut dyn HistoryBackend,
-        now_secs: f64,
-    ) {
-        let place = SendPlace::scheduled(peer_id, None);
-        self.give_back_refused(Some(place), backend, now_secs, |this, _, refused| {
-            let free = this.field_is_free();
-            if free {
-                this.compose.restore_refused(
-                    refused.text.clone(),
-                    refused.reply_to,
-                    refused.reply_quote.clone(),
-                );
-            }
-            free
-        });
-    }
-
-    /// `section` is on screen: its refused messages go back to its field.
-    pub(super) fn give_back_to_section(
-        &mut self,
-        section: HistorySectionKind,
-        backend: &mut dyn HistoryBackend,
-        now_secs: f64,
-    ) {
-        self.give_back_refused(
-            section.send_place(),
-            backend,
-            now_secs,
-            |this, backend, refused| match section {
-                HistorySectionKind::Scheduled {
-                    peer_id,
-                    topic_root_id,
-                } => this.scheduled_section.take_back(
-                    LocalField::Scheduled {
-                        peer_id,
-                        topic_root_id,
-                    },
-                    &refused.text,
-                    backend,
-                ),
-                HistorySectionKind::Replies {
-                    peer_id,
-                    root_msg_id,
-                } => this
-                    .replies_section
-                    .take_back((peer_id, root_msg_id), refused, backend),
-                HistorySectionKind::ForumTopicHistory {
-                    peer_id,
-                    topic_root_id,
-                } => this.forum_topic_history.take_back(
-                    (peer_id, topic_root_id),
-                    &refused.text,
-                    backend,
-                ),
-                HistorySectionKind::SavedSublistHistory {
-                    peer_id,
-                    sublist_peer_id,
-                } => this.saved_sublists.take_back(
-                    LocalField::SavedNotes {
-                        peer_id,
-                        sublist_peer_id,
-                    },
-                    &refused.text,
-                    backend,
-                ),
-                _ => false,
-            },
-        );
-    }
-
-    /// Direct messages of a channel are on screen.
-    pub(super) fn give_back_to_direct_messages(
-        &mut self,
-        monoforum_peer_id: PeerId,
-        is_admin: bool,
-        now_unix: i32,
-        backend: &mut dyn HistoryBackend,
-        now_secs: f64,
-    ) {
-        let place = self
-            .monoforum_section
-            .active_sublist
-            .map(|sublist_peer_id| {
-                SendPlace::thread(ThreadKey::SavedSublist {
-                    peer_id: monoforum_peer_id,
-                    sublist_peer_id,
-                })
-            });
-        self.give_back_refused(place, backend, now_secs, |this, _, refused| {
-            this.monoforum_section
-                .take_back(refused, is_admin, now_unix)
-        });
+    /// The direct messages on screen are those of a channel the person runs.
+    pub(super) fn is_direct_admin(&self) -> bool {
+        self.monoforum_active
+            .as_ref()
+            .is_some_and(|(.., is_admin)| *is_admin)
     }
 }

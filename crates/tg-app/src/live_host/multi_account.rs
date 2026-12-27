@@ -605,6 +605,10 @@ impl MultiAccountWorkspaceHost {
                 .controller_mut()
                 .media_overlay_mut()
                 .set_save_directory(dir.clone());
+            entry
+                .workspace
+                .webview_host_mut()
+                .set_save_directory(dir.clone());
         }
     }
 
@@ -702,6 +706,9 @@ impl MultiAccountWorkspaceHost {
             .media_overlay_mut()
             .set_save_directory(self.downloads_dir.clone());
         workspace
+            .webview_host_mut()
+            .set_save_directory(self.downloads_dir.clone());
+        workspace
             .controller_mut()
             .set_window_hwnd(self.window_hwnd as isize);
         let will_be_active = self.accounts.is_empty() || make_active;
@@ -768,6 +775,28 @@ impl MultiAccountWorkspaceHost {
         }
     }
 
+    /// Fills the list of downloads of the account in `slot_index` with the saved ones.
+    pub fn load_downloads(&self, slot_index: i32, manager: &tg_session::AccountManager) {
+        let Some(entry) = self.accounts.get(&slot_index) else {
+            return;
+        };
+        match manager.load_downloads(slot_index) {
+            Ok(saved) => entry.workspace.live_session().load_downloads(&saved),
+            Err(err) => tracing::warn!(%err, slot_index, "no saved list of downloads"),
+        }
+    }
+
+    /// Saves the lists of downloads that changed.
+    pub fn save_downloads(&self, manager: &mut tg_session::AccountManager) {
+        for (&slot_index, entry) in &self.accounts {
+            if let Some(saved) = entry.workspace.live_session().take_changed_downloads()
+                && let Err(err) = manager.save_downloads(slot_index, saved)
+            {
+                tracing::warn!(%err, slot_index, "the list of downloads is not saved");
+            }
+        }
+    }
+
     /// Removes an account slot, shutting down its auxiliary hosts and `SessionRuntime`.
     ///
     /// If the removed slot was active, automatically switches `active_slot` to another remaining
@@ -790,6 +819,7 @@ impl MultiAccountWorkspaceHost {
                 .live_session()
                 .cleanup_account_temp_files();
             removed.workspace.live_session().close_drafts_store();
+            removed.workspace.stories_host_mut().clear_drafts();
             removed.workspace.on_exit();
             let runtime = removed.runtime;
             drop(removed.workspace);
@@ -835,6 +865,7 @@ impl MultiAccountWorkspaceHost {
             if let Some(prev) = self.accounts.get_mut(&self.active_slot) {
                 self.settings = prev.workspace.controller().settings().clone();
                 prev.workspace.controller_mut().set_native_hwnd(0);
+                prev.workspace.controller_mut().pause_recordings();
             }
             self.active_slot = slot_index;
             if let Some(next) = self.accounts.get_mut(&slot_index) {
@@ -1602,6 +1633,11 @@ mod sec2b_host_tests {
             .expect("start runtime"),
         );
         host.add_account(0, UserId(42), false, false, rt, None, true, false);
+
+        // The files of a Mini App are saved there too, not in the hidden folder of the account.
+        let entry = host.account_mut(0).expect("slot 0");
+        let webview = entry.workspace.webview_host_mut();
+        assert_eq!(webview.save_directory(), Some(custom_dl.as_path()));
 
         // Verify the media overlay saves into `custom_dl` (NOT %TEMP%\rustgram_downloads) with Zone.Identifier.
         let entry = host.account_mut(0).expect("slot 0");

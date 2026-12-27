@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use tg_api::RpcClient;
-use tg_api::SendOptions;
 use tg_api::convert::{
     apply_tl_users_and_chats, entities_from_tl_for_text, input_peer_for, message_from_tl,
 };
@@ -33,14 +32,14 @@ use tg_data::{
 use tg_text::TextWithEntities;
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 
-use crate::background_sends::{MediaSend, MediaSource};
+use crate::background_sends::{MediaSend, MediaSource, action_place};
 use crate::bridge::LiveBridgeState;
 use crate::convert::{
     avatar_rgb_for_color_index, from_data_peer, message_to_history_message, now_unix_i32,
     peer_display_title, to_data_msg, to_data_peer, ui_text_to_data_text, ui_text_to_tl_entities,
 };
 use crate::media::{block_on_runtime, with_rpc_timeout};
-use crate::section_sends::{SectionText, SentContent};
+use crate::section_sends::SentContent;
 use crate::session::LiveSession;
 use crate::upload::SendMediaOptions;
 use tg_app_core::core_types::dto::factcheck::{FactCheckBatcher, FactCheckData};
@@ -55,8 +54,10 @@ use tg_app_core::core_types::dto::sponsored::{
 use tg_app_core::core_types::dto::todo::{
     CreateTodoListRequest, TodoItemInput, TodoListAttachment, TodoTaskItem, TodoToggleBatcher,
 };
-use tg_app_core::history::backend::{HistoryMedia, HistoryMessage, Layer233ExtrasBackend};
-use tg_app_core::history::pending_sends::{SendPlace, SubmitKind};
+use tg_app_core::history::backend::{
+    HistoryMedia, HistoryMessage, Layer233ExtrasBackend, SendMessageExtended,
+};
+use tg_app_core::history::pending_sends::{SendAction, SendPlace, SubmitKind};
 use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{FullMsgId, MsgId, PeerId};
 
@@ -405,6 +406,79 @@ pub(crate) fn show_sent_direct_message(
     });
 }
 
+/// Keeps the offers that came with direct messages of `monoforum_peer_id`.
+pub(crate) fn note_suggested_posts(
+    live: &LiveSession,
+    monoforum_peer_id: PeerId,
+    messages: &[tl_enums::Message],
+) {
+    let offers: Vec<(MsgId, SuggestedPostData)> = messages
+        .iter()
+        .filter_map(|message| match message {
+            tl_enums::Message::Message(m) => m.suggested_post.as_ref().map(|post| {
+                let data = suggested_post_from_tl(
+                    post,
+                    m.paid_suggested_post_stars,
+                    m.paid_suggested_post_ton,
+                );
+                (MsgId(m.id), data)
+            }),
+            _ => None,
+        })
+        .collect();
+    if offers.is_empty() {
+        return;
+    }
+    with_state(live, |st| {
+        for (id, offer) in offers {
+            st.suggested_posts.insert((monoforum_peer_id, id), offer);
+        }
+    });
+}
+
+/// How far the direct messages with a person are read: own, theirs, and how many are not.
+pub(crate) fn direct_read_state(
+    live: &LiveSession,
+    monoforum_peer_id: PeerId,
+    sublist_peer_id: PeerId,
+) -> Option<(MsgId, MsgId, i32)> {
+    with_state(live, |st| {
+        st.monoforum_sublists
+            .get(&monoforum_peer_id)?
+            .iter()
+            .find(|s| s.sublist_peer_id == sublist_peer_id)
+            .map(|s| {
+                let unread = i32::try_from(s.unread_count).unwrap_or(i32::MAX);
+                (s.read_inbox_max_id, s.read_outbox_max_id, unread)
+            })
+    })
+}
+
+/// The direct messages with a person were seen up to `max_id`.
+pub(crate) fn direct_read_locally(
+    live: &LiveSession,
+    monoforum_peer_id: PeerId,
+    sublist_peer_id: PeerId,
+    max_id: MsgId,
+    left: Option<i32>,
+) {
+    with_state(live, |st| {
+        if let Some(sub) = st
+            .monoforum_sublists
+            .get_mut(&monoforum_peer_id)
+            .and_then(|list| {
+                list.iter_mut()
+                    .find(|s| s.sublist_peer_id == sublist_peer_id)
+            })
+        {
+            sub.apply_read_till(max_id, false);
+            if let Some(left) = left.and_then(|left| u32::try_from(left).ok()) {
+                sub.unread_count = left;
+            }
+        }
+    });
+}
+
 fn offered_post(offer: &SuggestOptions) -> SuggestedPostData {
     SuggestedPostData {
         price: offer.price,
@@ -414,7 +488,7 @@ fn offered_post(offer: &SuggestOptions) -> SuggestedPostData {
 }
 
 /// Shows the offer of a direct message that is still being sent.
-fn show_pending_offer(
+pub(crate) fn show_pending_offer(
     live: &LiveSession,
     monoforum_peer_id: PeerId,
     local_id: MsgId,
@@ -562,12 +636,21 @@ impl Layer233ExtrasBackend for LiveSession {
         peer_id: PeerId,
         request: CreateTodoListRequest,
     ) -> Result<HistoryMessage, String> {
+        self.create_todo_list_to(request, &SendAction::to(SendPlace::chat(peer_id)))
+    }
+
+    fn create_todo_list_to(
+        &mut self,
+        request: CreateTodoListRequest,
+        action: &SendAction,
+    ) -> Result<HistoryMessage, String> {
         let media = read_session(self, |s| todo_request_to_input_media(&request, s));
+        let (target, reply) = self.send_destination(action)?;
         self.queue_media(MediaSend {
             kind: SubmitKind::Checklist,
-            target: peer_id,
-            place: None,
-            reply: None,
+            target,
+            place: action_place(action),
+            reply,
             media: MediaSource::Ready(Box::new(media)),
             shown: HistoryMedia::TodoList(TodoListAttachment {
                 title: request.title,
@@ -585,7 +668,7 @@ impl Layer233ExtrasBackend for LiveSession {
                 others_can_append: request.others_can_append,
                 others_can_complete: request.others_can_complete,
             }),
-            options: SendMediaOptions::default(),
+            options: SendMediaOptions::of(action),
             update_stickersets_order: false,
         })
     }
@@ -1124,7 +1207,7 @@ impl Layer233ExtrasBackend for LiveSession {
     }
 
     fn monoforum_sublist_messages(
-        &mut self,
+        &self,
         monoforum_peer_id: PeerId,
         sublist_peer_id: PeerId,
     ) -> Vec<HistoryMessage> {
@@ -1260,38 +1343,39 @@ impl Layer233ExtrasBackend for LiveSession {
         text: TextWithEntities,
         suggest: Option<SuggestOptions>,
     ) -> Result<HistoryMessage, String> {
+        self.send_monoforum_reply(monoforum_peer_id, sublist_peer_id, text, suggest, None)
+    }
+
+    fn send_monoforum_reply(
+        &mut self,
+        monoforum_peer_id: PeerId,
+        sublist_peer_id: PeerId,
+        text: TextWithEntities,
+        suggest: Option<SuggestOptions>,
+        answered: Option<(
+            MsgId,
+            Option<tg_app_core::history::sections_model::ReplyQuote>,
+        )>,
+    ) -> Result<HistoryMessage, String> {
         if resolve_input_peer(self, monoforum_peer_id).is_none() {
             return Err("Monoforum peer not found.".to_owned());
         }
-        let sub_ip = resolve_input_peer(self, sublist_peer_id)
-            .ok_or_else(|| "Sublist peer not found.".to_owned())?;
-        let message = self.queue_section_send(SectionText {
-            place: SendPlace::thread(ThreadKey::SavedSublist {
-                peer_id: monoforum_peer_id,
-                sublist_peer_id,
-            }),
-            target: monoforum_peer_id,
-            content: SentContent {
+        let (reply_to, reply_quote) =
+            answered.map_or((None, None), |(id, quote)| (Some(id), quote));
+        self.send_thread_or_scheduled_extended(
+            monoforum_peer_id,
+            SendMessageExtended {
                 text,
-                suggest: suggest.clone(),
-                ..SentContent::default()
+                reply_to,
+                reply_quote,
+                suggest,
+                thread_key: Some(ThreadKey::SavedSublist {
+                    peer_id: monoforum_peer_id,
+                    sublist_peer_id,
+                }),
+                ..SendMessageExtended::default()
             },
-            reply: Some(tl_enums::InputReplyTo::MonoForum(
-                tl_types::InputReplyToMonoForum {
-                    monoforum_peer_id: sub_ip,
-                },
-            )),
-            send_as: None,
-            options: SendOptions {
-                clear_draft: true,
-                suggested_post: suggest.as_ref().map(suggest_options_to_tl),
-                ..SendOptions::default()
-            },
-        })?;
-        if let Some(offer) = &suggest {
-            show_pending_offer(self, monoforum_peer_id, message.id, offer);
-        }
-        Ok(message)
+        )
     }
 
     fn suggest_post_changes(

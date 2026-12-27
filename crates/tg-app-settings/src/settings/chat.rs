@@ -46,6 +46,8 @@ pub struct ChatSettingsState {
     pub custom_accent_hex: String,
     /// Whether the installed/archived sticker sets manager is expanded.
     pub sticker_sets_open: bool,
+    /// Bring the list of the sets into view on the next frame.
+    pub scroll_to_sticker_sets: bool,
     /// Show archived sets tab inside sticker sets manager.
     pub sticker_sets_show_archived: bool,
     /// Whether the desktop Emoji Sets manager (`chat_helpers/emoji_sets_manager`) is expanded.
@@ -70,6 +72,7 @@ impl Default for ChatSettingsState {
             custom_accent_open: false,
             custom_accent_hex: "#40a7e3".to_owned(),
             sticker_sets_open: false,
+            scroll_to_sticker_sets: false,
             sticker_sets_show_archived: false,
             emoji_sets_open: false,
             emoji_sets_manager: crate::chat_helpers::EmojiSetsManager::default(),
@@ -472,7 +475,7 @@ pub fn render_chat_settings_section(
 
     let sets = backend.sticker_sets();
     let active_sets_count = sets.iter().filter(|s| !s.archived).count().to_string();
-    if settings_row(
+    let sets_row = settings_row(
         ui,
         strings::MANAGE_STICKER_SETS,
         None,
@@ -481,9 +484,11 @@ pub fn render_chat_settings_section(
         false,
         true,
         colors,
-    )
-    .clicked()
-    {
+    );
+    if std::mem::take(&mut state.scroll_to_sticker_sets) {
+        sets_row.scroll_to_me(Some(egui::Align::TOP));
+    }
+    if sets_row.clicked() {
         state.sticker_sets_open = !state.sticker_sets_open;
     }
 
@@ -688,7 +693,7 @@ fn render_embedded_theme_cards(
             colorize_scheme(&mut scheme, &colorizer);
         }
 
-        let selected = live_theme.kind == scheme.kind;
+        let selected = live_theme.kind == scheme.kind && !live_theme.is_file_theme;
         let display_name = localized_theme_name(scheme.kind);
         let left = row.left() + pad_x + i as f32 * (card_w + gap);
         let rect = Rect::from_min_size(Pos2::new(left, row.top()), Vec2::new(card_w, row.height()));

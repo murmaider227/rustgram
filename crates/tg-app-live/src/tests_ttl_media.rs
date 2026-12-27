@@ -367,3 +367,37 @@ fn a_view_the_server_did_not_hear_of_is_reported_after_a_restart() {
     wait_stored(0);
     assert!(viewed(&live, 5) && !has_file(&live, 5));
 }
+
+/// `HistoryItem::forbidsSaving`: the viewer neither saves nor copies what a chat protects and what
+/// was paid for.
+#[test]
+fn protected_and_paid_media_cannot_be_saved_or_copied() {
+    let mut paid = photo(6, None, MessageFlags::empty());
+    let shown = paid.media().cloned().expect("a photo");
+    paid.content = MessageContent::Regular {
+        text: tg_data::TextWithEntities::default(),
+        media: MessageMedia::PaidMedia(Box::new(tg_data::PaidMediaData {
+            stars_amount: 5,
+            extended_media: vec![tg_data::ExtendedMedia::Media(Box::new(shown))],
+        })),
+    };
+    let (live, _) = live(vec![photo(5, None, MessageFlags::empty()), paid]);
+    let allows = |msg: i32| {
+        let item = MediaBackend::get_item(&live, item(msg)).expect("shown");
+        (item.allows_save, item.allows_forward)
+    };
+    let picture = image::RgbaImage::new(1, 1);
+    let refused = |msg: i32| {
+        let copied = live.copy_picture(item(msg), &picture);
+        copied.is_err_and(|err| err.to_string().contains("restricted"))
+    };
+    assert_eq!(allows(5), (true, true));
+    assert_eq!(allows(6), (false, true), "a paid post");
+    assert!(refused(6));
+    live.write_session(|s| {
+        let user = s.user_mut(UserId(201)).expect("the chat");
+        user.flags |= tg_data::UserFlags::NO_FORWARDS_PEER_ENABLED;
+    });
+    assert_eq!(allows(5), (false, false), "a protected chat");
+    assert!(refused(5));
+}

@@ -774,10 +774,10 @@ fn a_comment_goes_with_its_reply_its_text_and_its_sender() {
         root_msg_id: DEMO_CHANNEL_POST_ID,
     });
     window.step();
-    let section = &mut window.state_mut().widget.replies_section;
-    section.compose_text = "Look".to_owned();
-    section.reply_to_comment = Some((MsgId(7), "Mira".to_owned()));
-    section.selected_send_as = Some(DEMO_FORUM_PEER_ID);
+    let compose = window.state_mut().widget.compose_mut();
+    compose.text = "Look".to_owned();
+    compose.start_reply(MsgId(7), "Mira".to_owned(), "Hi".to_owned());
+    compose.send_as.selected = Some(DEMO_FORUM_PEER_ID);
     *locked(&desktop.picks) = vec![photo(dir.path(), "a.jpg", (640, 480))];
     press(&mut window, "Attach");
     box_opens(&mut window);
@@ -785,9 +785,9 @@ fn a_comment_goes_with_its_reply_its_text_and_its_sender() {
     assert_eq!(sent[0].text.text, "Look");
     assert_eq!(sent[0].reply_to, Some(MsgId(7)));
     assert_eq!(sent[0].send_as, Some(DEMO_FORUM_PEER_ID));
-    let section = &window.state().widget.replies_section;
-    assert_eq!(section.compose_text, "");
-    assert_eq!(section.reply_to_comment, None);
+    let compose = window.state_mut().widget.compose_mut();
+    assert_eq!(compose.text, "");
+    assert_eq!(compose.reply_target().0, None);
 }
 
 #[test]
@@ -800,7 +800,6 @@ fn direct_messages_of_a_channel_take_files() {
     widget.set_file_sources(Some(desktop as Arc<dyn FileSources>));
     let (channel, mira) = (DEMO_FORUM_PEER_ID, PeerId::from_user(1001));
     widget.monoforum_section.active_sublist = Some(mira);
-    widget.monoforum_section.compose_text = "For you".to_owned();
     let place = widget.direct_place(channel);
     let key = ThreadKey::SavedSublist {
         peer_id: channel,
@@ -813,6 +812,10 @@ fn direct_messages_of_a_channel_take_files() {
             ..FilePlace::chat(channel)
         })
     );
+    widget.monoforum_active = Some((channel, "Channel".to_owned(), true));
+    let of_mira = tg_app_core::history::backend::SendPlace::thread(key);
+    widget.change_place(Some(of_mira), &mut backend);
+    widget.compose.text = "For you".to_owned();
     let ctx = egui::Context::default();
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut input = egui::RawInput {
@@ -843,7 +846,7 @@ fn direct_messages_of_a_channel_take_files() {
     assert_eq!(backend.requests.len(), 1, "{:?}", widget.active_toast());
     assert_eq!(backend.requests[0].thread_key, Some(key));
     assert_eq!(backend.requests[0].text.text, "For you");
-    assert_eq!(widget.monoforum_section.compose_text, "");
+    assert_eq!(widget.compose.text, "");
 }
 
 #[test]

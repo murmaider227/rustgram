@@ -109,7 +109,7 @@ pub struct Session {
     /// Photo / document id -> messages showing it ([`Session::messages_with_media`]).
     media_messages: FxHashMap<u64, Vec<FullMsgId>>,
     /// Reverse of `media_messages`.
-    message_media: FxHashMap<FullMsgId, u64>,
+    message_media: FxHashMap<FullMsgId, Vec<u64>>,
     /// Messages handed out by [`Session::message_mut`] since they were last indexed: their
     /// media may have changed, so lookups check them and the next insert or delete reindexes.
     media_dirty: FxHashSet<FullMsgId>,
@@ -147,13 +147,17 @@ struct UsernameIndex {
     by_name: FxHashMap<String, PeerId>,
 }
 
-/// Photo or document id a message shows, the key of [`Session::messages_with_media`].
-fn message_media_key(message: &Message) -> Option<u64> {
-    match message.media()? {
-        MessageMedia::Photo(photo) => Some(photo.id.0),
-        MessageMedia::Document(document) => Some(document.id.0),
-        _ => None,
-    }
+/// Photo and document ids a message shows, the keys of [`Session::messages_with_media`].
+fn message_media_keys(message: &Message) -> Vec<u64> {
+    let shown = message.media().map(MessageMedia::shown).unwrap_or_default();
+    shown
+        .into_iter()
+        .filter_map(|media| match media {
+            MessageMedia::Photo(photo) => Some(photo.id.0),
+            MessageMedia::Document(document) => Some(document.id.0),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether a loaded message counts as unread once past the read mark: a regular incoming one

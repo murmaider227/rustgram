@@ -21,6 +21,7 @@ use crate::upload::SendMediaOptions;
 use tg_app_core::history::backend::{
     DocumentAttachment, HistoryMedia, HistoryMessage, MessageExtra,
 };
+use tg_app_core::history::pending_sends::{SendAction, SendPlace};
 use tg_app_core::info::backend::SavedMusicTrack;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
@@ -70,6 +71,17 @@ pub fn send_saved_music_live(
     peer_id: PeerId,
     tracks: &[SavedMusicTrack],
 ) -> Result<Vec<HistoryMessage>, String> {
+    let action = SendAction::to(SendPlace::chat(peer_id));
+    send_saved_music_as(live, tracks, &action)
+}
+
+/// [`send_saved_music_live`] with everything `action` says.
+pub(crate) fn send_saved_music_as(
+    live: &mut LiveSession,
+    tracks: &[SavedMusicTrack],
+    action: &SendAction,
+) -> Result<Vec<HistoryMessage>, String> {
+    let options = SendMediaOptions::of(action);
     if tracks.is_empty() {
         return Err("Select at least one track to send.".to_owned());
     }
@@ -78,11 +90,15 @@ pub fn send_saved_music_live(
         let track = &tracks[0];
         let doc = input_document_from_track(track);
         let shown = audio_attachment_from_track(track);
-        let msg =
-            live.send_existing_document(peer_id, doc, shown, false, SendMediaOptions::default())?;
+        let msg = live.send_existing_document(action.peer_id(), doc, shown, false, options)?;
         return Ok(vec![msg]);
     }
 
+    if options.suggest.is_some() {
+        return Err("An album can't be a suggested post.".to_owned());
+    }
+    let (peer_id, reply_to) = live.send_destination(action)?;
+    let send_as = options.send_as.and_then(|peer| live.input_peer(peer));
     let data_peer = to_data_peer(peer_id);
     let session_arc = live.runtime().session().clone();
     let input_peer = block_on_runtime(live.runtime().tokio_handle(), async move {
@@ -113,7 +129,7 @@ pub fn send_saved_music_live(
         .collect();
 
     let req = tl_fns::messages::SendMultiMedia {
-        silent: false,
+        silent: options.silent,
         background: false,
         clear_draft: false,
         noforwards: false,
@@ -121,10 +137,10 @@ pub fn send_saved_music_live(
         invert_media: false,
         allow_paid_floodskip: false,
         peer: input_peer,
-        reply_to: None,
+        reply_to,
         multi_media,
-        schedule_date: None,
-        send_as: None,
+        schedule_date: options.schedule_date,
+        send_as,
         quick_reply_shortcut: None,
         effect: None,
         allow_paid_stars: None,
@@ -140,6 +156,7 @@ pub fn send_saved_music_live(
     })?;
 
     let new_ids = live.apply_updates_to_session(&updates);
+    live.apply_updates_side_caches(&updates);
     live.bridge_state().notify_ui();
 
     let session_arc = live.runtime().session().clone();

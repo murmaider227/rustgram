@@ -102,14 +102,14 @@ The people and messages are invented; the photos are in the public domain ([cred
 |---|---|---|
 | **Account** | Phone, code, QR and passkey login, two-step verification, several accounts, sessions, privacy, passcode | |
 | **Chats** | Folders, archive, contacts, pins, unread counters, search, drafts, Saved Messages, scheduled messages | |
-| **Topics, comments, channel direct messages** | Reading and sending text | Photos and files are not shown there yet |
+| **Topics, comments, channel direct messages** | The same messages, menus and message field as in a chat | Search inside a topic |
 | **Messages** | Formatting, replies, forwards, edits, reactions, polls, checklists, translation, rich messages, view-once media | |
 | **Files** | Sending with the file dialog, drag and drop or paste; opening, saving, a list of downloads | |
 | **Media** | Photos, videos, albums, voice and round messages, stickers, animated emoji, GIFs, streaming | |
 | **Groups and channels** | Admin rights, permissions, invite links, join requests, statistics, stories | |
 | **Calls** | One-to-one and group voice calls, screen sharing on Windows | Video of the other side |
-| **Bots** | Keyboards, inline mode, payments, Mini Apps on Windows | Downloads and some requests of Mini Apps |
-| **System** | Notifications with reply, tray, themes, data export, updates on Windows | Chosen wallpaper is forgotten at restart |
+| **Bots** | Keyboards, inline mode, payments, Mini Apps on Windows | Stories from Mini Apps |
+| **System** | Notifications with reply, tray, themes, data export, updates on Windows | |
 
 "Works" means that it is built, tested and leads somewhere when you click it. Most of it has been tried on Telegram's test
 servers, not yet for months of daily use. The notes of each [release](https://github.com/murmaider227/rustgram/releases)

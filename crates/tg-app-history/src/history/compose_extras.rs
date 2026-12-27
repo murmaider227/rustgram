@@ -22,6 +22,10 @@ use egui::{
     ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui,
     Vec2, WidgetInfo,
 };
+use tg_app_core::core_types::dto::dictionaries::{HunspellEngine, save_custom_word};
+use tg_app_core::core_types::platform_call::{
+    PLATFORM_CALL_REPAINT_INTERVAL, PlatformCall, PlatformCallState,
+};
 use tg_audio::capture::{AudioRecorder, CaptureConfig, CaptureUpdate, VoiceCapturePipeline};
 use tg_audio::device::DeviceManager;
 use tg_audio::waveform::encode_5bit;
@@ -29,7 +33,9 @@ use tg_chat::emoji::DEFAULT_RECENT_EMOJI;
 use tg_emoji::EmojiTextureCache;
 use tg_lang::tr;
 use tg_lottie::{Composition, Size as LottieSize, render_composition};
-use tg_platform::spellcheck::{DEFAULT_MAX_SUGGESTIONS, MisspelledRange, SpellChecker};
+use tg_platform::spellcheck::{
+    DEFAULT_MAX_SUGGESTIONS, MisspelledRange, SpellChecker, is_system_spellchecker_supported,
+};
 use tg_text::emoji::{self, Section as EmojiSection};
 use tg_text::{EntityType, TextParseFlags, parse_entities};
 use tg_ui::fonts::{family_regular, family_semibold};
@@ -1033,15 +1039,57 @@ impl RoundVideoRecorderState {
 // 3. Spellcheck Underline & Context Menu (`tg-platform` `ISpellChecker`)
 // ---------------------------------------------------------------------------
 
+/// The dictionaries of `Manage dictionaries` (`ThirdParty::HunspellService`), one set for all
+/// fields of an account.
+#[derive(Default)]
+struct Dictionaries {
+    /// Grows when words may be judged differently.
+    generation: u64,
+    root: std::path::PathBuf,
+    enabled: Vec<i32>,
+    engine: Option<Arc<HunspellEngine>>,
+    loading: Option<PlatformCall<HunspellEngine>>,
+    /// Words added since the dictionaries were read.
+    added: HashSet<String>,
+}
+
+/// Corrections of a misspelled word. The dictionaries take up to half a second to find them.
+enum Corrections {
+    Searching(PlatformCall<Vec<String>>),
+    Found(Vec<String>),
+}
+
+impl Dictionaries {
+    fn take_loaded(&mut self) {
+        let Some(call) = &self.loading else {
+            return;
+        };
+        match call.poll() {
+            PlatformCallState::Pending => return,
+            PlatformCallState::Done(engine) => self.engine = Some(Arc::new(engine)),
+            PlatformCallState::Lost => {}
+        }
+        self.loading = None;
+        self.generation += 1;
+    }
+}
+
 /// Stateful compose spellchecker wrapping `tg_platform::spellcheck::SpellChecker`.
 pub struct ComposeSpellchecker {
     engine: Option<SpellChecker>,
+    /// The downloaded dictionaries, where the system checks nothing.
+    dictionaries: Arc<Mutex<Dictionaries>>,
+    /// The generation of the dictionaries `cached_errors` are from.
+    generation: u64,
     enabled: bool,
     last_text: String,
+    /// Bytes of the text that are not checked: code, links, mentions, custom emoji and what is
+    /// underlined.
+    skipped: Vec<std::ops::Range<usize>>,
     cached_errors: Vec<MisspelledRange>,
     ignored_words: HashSet<String>,
     /// Currently open suggestion menu for `(range, word, suggestions, screen_pos)`.
-    active_menu: Option<(MisspelledRange, String, Vec<String>, Pos2)>,
+    active_menu: Option<(MisspelledRange, String, Corrections, Pos2)>,
 }
 
 impl fmt::Debug for ComposeSpellchecker {
@@ -1063,11 +1111,16 @@ impl ComposeSpellchecker {
     /// Initializes the native OS spellchecker (`ISpellChecker` on Windows).
     #[must_use]
     pub fn new() -> Self {
-        let engine = SpellChecker::new().ok();
+        let engine = is_system_spellchecker_supported()
+            .then(|| SpellChecker::new().ok())
+            .flatten();
         Self {
             engine,
+            dictionaries: Arc::default(),
+            generation: 0,
             enabled: true,
             last_text: String::new(),
+            skipped: Vec::new(),
             cached_errors: Vec::new(),
             ignored_words: HashSet::new(),
             active_menu: None,
@@ -1089,8 +1142,91 @@ impl ComposeSpellchecker {
         }
     }
 
+    /// Takes over the switch and the dictionaries of another field.
+    pub fn share_settings_of(&mut self, other: &Self) {
+        self.set_enabled(other.enabled);
+        if !Arc::ptr_eq(&self.dictionaries, &other.dictionaries) {
+            self.dictionaries = Arc::clone(&other.dictionaries);
+            self.last_text.clear();
+        }
+    }
+
+    fn dictionaries(&self) -> std::sync::MutexGuard<'_, Dictionaries> {
+        self.dictionaries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Uses the dictionaries `enabled` under `root` where the system has no checker of its own
+    /// (`Platform::Spellchecker::UpdateLanguages`). A thread reads them.
+    pub fn use_dictionaries(&mut self, root: &std::path::Path, enabled: &[i32]) {
+        let mut known = self.dictionaries();
+        let same = known.root == root && known.enabled == enabled;
+        if is_system_spellchecker_supported() || root.as_os_str().is_empty() || same {
+            return;
+        }
+        known.root = root.to_owned();
+        known.enabled = enabled.to_vec();
+        if enabled.is_empty() {
+            known.engine = None;
+            known.loading = None;
+            known.generation += 1;
+            return;
+        }
+        let (root, enabled) = (known.root.clone(), known.enabled.clone());
+        known.loading = Some(PlatformCall::spawn("dictionaries", None, move || {
+            let mut engine = HunspellEngine::new();
+            engine.load_enabled(&root, &enabled);
+            engine
+        }));
+    }
+
+    /// Whether dictionaries are still read.
+    #[must_use]
+    pub fn is_loading(&self) -> bool {
+        self.dictionaries().loading.is_some()
+    }
+
+    /// Tells what the text consists of besides words (`SpellingHighlighter`,
+    /// `IsTagUnspellcheckable`, `kUnspellcheckableTags`): only text that is merely formatted is
+    /// checked, and not what the person underlined.
+    pub fn set_entities(&mut self, text: &str, entities: &[tg_text::EntityInText]) {
+        let checked = |kind: EntityType| {
+            matches!(
+                kind,
+                EntityType::Bold
+                    | EntityType::Semibold
+                    | EntityType::Italic
+                    | EntityType::StrikeOut
+                    | EntityType::Spoiler
+                    | EntityType::Blockquote
+            )
+        };
+        let special = || entities.iter().filter(|e| !checked(e.entity_type()));
+        let mapper = special().next().map(|_| tg_text::OffsetMapper::new(text));
+        let skipped: Vec<_> = special()
+            .filter_map(|entity| {
+                let offset = usize::try_from(entity.offset()).ok()?;
+                let length = usize::try_from(entity.length()).ok()?;
+                mapper.as_ref()?.utf16_range_to_utf8(offset, length)
+            })
+            .collect();
+        if self.skipped != skipped {
+            self.skipped = skipped;
+            self.last_text.clear();
+        }
+    }
+
     /// Checks `text` (using cached results when unchanged) and returns misspelled ranges.
     pub fn check(&mut self, text: &str) -> &[MisspelledRange] {
+        let generation = {
+            let mut dictionaries = self.dictionaries();
+            dictionaries.take_loaded();
+            dictionaries.generation
+        };
+        if std::mem::replace(&mut self.generation, generation) != generation {
+            self.last_text.clear();
+        }
         if !self.enabled || text.trim().is_empty() {
             self.last_text.clear();
             self.cached_errors.clear();
@@ -1102,13 +1238,38 @@ impl ComposeSpellchecker {
         self.last_text = text.to_owned();
         self.cached_errors.clear();
 
-        if let Some(ref engine) = self.engine {
-            let raw = engine.check_text(text);
+        let (dictionaries, added) = {
+            let known = self.dictionaries();
+            (known.engine.clone(), known.added.clone())
+        };
+        let raw: Vec<_> = match (&self.engine, dictionaries) {
+            (Some(engine), _) => engine.check_text(text),
+            (None, Some(dictionaries)) => dictionaries
+                .check_text(text)
+                .into_iter()
+                .filter(|word| !added.contains(&text[word.clone()].to_lowercase()))
+                .map(|word| MisspelledRange {
+                    utf16_start: text[..word.start].encode_utf16().count(),
+                    utf16_len: text[word.clone()].encode_utf16().count(),
+                    byte_start: word.start,
+                    byte_len: word.len(),
+                })
+                .collect(),
+            (None, None) => Vec::new(),
+        };
+        {
             for r in raw {
                 let end = r.byte_start.saturating_add(r.byte_len);
                 if end > text.len()
                     || !text.is_char_boundary(r.byte_start)
                     || !text.is_char_boundary(end)
+                {
+                    continue;
+                }
+                if self
+                    .skipped
+                    .iter()
+                    .any(|skip| skip.start < end && r.byte_start < skip.end)
                 {
                     continue;
                 }
@@ -1136,6 +1297,10 @@ impl ComposeSpellchecker {
         self.engine
             .as_ref()
             .map(|e| e.suggestions(word, DEFAULT_MAX_SUGGESTIONS))
+            .or_else(|| {
+                let engine = self.dictionaries().engine.clone()?;
+                Some(engine.suggestions(word, DEFAULT_MAX_SUGGESTIONS))
+            })
             .unwrap_or_default()
     }
 
@@ -1143,6 +1308,15 @@ impl ComposeSpellchecker {
     pub fn add_to_dictionary(&mut self, word: &str) {
         if let Some(ref engine) = self.engine {
             let _ = engine.add_word(word);
+        } else {
+            let mut dictionaries = self.dictionaries();
+            dictionaries.added.insert(word.to_lowercase());
+            dictionaries.generation += 1;
+            if !dictionaries.root.as_os_str().is_empty()
+                && let Err(err) = save_custom_word(&dictionaries.root, word)
+            {
+                tracing::warn!(%err, "a word is not added to the own dictionary");
+            }
         }
         self.ignored_words.insert(word.to_lowercase());
         self.last_text.clear();
@@ -1183,33 +1357,48 @@ impl ComposeSpellchecker {
             return;
         }
         let word = text[range.byte_start..end].to_owned();
-        let suggs = self.suggestions(&word);
-        self.active_menu = Some((range, word, suggs, screen_pos));
+        let dictionaries = self.dictionaries().engine.clone();
+        let corrections = match dictionaries.filter(|_| self.engine.is_none()) {
+            Some(dictionaries) => {
+                let word = word.clone();
+                Corrections::Searching(PlatformCall::spawn("corrections", None, move || {
+                    dictionaries.suggestions(&word, DEFAULT_MAX_SUGGESTIONS)
+                }))
+            }
+            None => Corrections::Found(self.suggestions(&word)),
+        };
+        self.active_menu = Some((range, word, corrections, screen_pos));
     }
 
-    /// Paints red wavy underlines over `field_rect` for all misspelled spans and renders the
-    /// suggestion context menu if open. Returns `true` if `text` was mutated by a suggestion.
+    /// Paints red wavy underlines for all misspelled spans of the text `drawn` in `field_rect` and
+    /// renders the suggestion context menu if open. Returns `true` if `text` was mutated by a suggestion.
     pub fn paint_underlines_and_menu(
         &mut self,
         ui: &mut Ui,
         field_rect: Rect,
+        drawn: Option<&(Arc<egui::Galley>, Pos2)>,
         text: &mut String,
         colors: &HistoryColors,
     ) -> bool {
         self.check(text);
+        if self.is_loading() {
+            ui.ctx()
+                .request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL);
+        }
+        // The menu is for one word at one place: when the text moved on, it goes.
+        let moved = self.active_menu.as_ref().is_some_and(|(range, word, ..)| {
+            let end = range.byte_start.saturating_add(range.byte_len);
+            text.get(range.byte_start..end) != Some(word.as_str())
+        });
+        if moved {
+            self.active_menu = None;
+        }
         if self.cached_errors.is_empty() && self.active_menu.is_none() {
             return false;
         }
 
-        // Paint wavy red underlines aligned to the compose TextEdit galley layout.
-        if !self.cached_errors.is_empty() {
-            let galley = ui.painter().layout(
-                text.clone(),
-                FontId::proportional(13.5),
-                colors.text_fg,
-                field_rect.width().max(60.0),
-            );
-            let origin = field_rect.min + Vec2::new(4.0, 2.0);
+        // Wavy red underlines below the words as the field has drawn them.
+        if let Some((galley, origin)) = drawn.filter(|(galley, _)| galley.text() == text) {
             let clipped = ui.painter().with_clip_rect(field_rect);
 
             for err in &self.cached_errors {
@@ -1220,7 +1409,7 @@ impl ComposeSpellchecker {
                 let start_char = text[..err.byte_start].chars().count();
                 let end_char = start_char + text[err.byte_start..end].chars().count();
                 for sr in crate::history::text_bridge::char_range_rects(
-                    &galley, origin, start_char, end_char,
+                    galley, *origin, start_char, end_char,
                 ) {
                     paint_wavy_underline(
                         &clipped,
@@ -1235,7 +1424,27 @@ impl ComposeSpellchecker {
 
         // Context menu with spelling suggestions.
         let mut modified = false;
-        if let Some((range, word, suggs, pos)) = self.active_menu.clone() {
+        if let Some((.., corrections, _)) = &mut self.active_menu
+            && let Corrections::Searching(call) = corrections
+        {
+            match call.poll() {
+                PlatformCallState::Pending => ui
+                    .ctx()
+                    .request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL),
+                PlatformCallState::Done(found) => *corrections = Corrections::Found(found),
+                PlatformCallState::Lost => *corrections = Corrections::Found(Vec::new()),
+            }
+        }
+        let menu = self.active_menu.as_ref().map(|(range, word, found, pos)| {
+            let found = match found {
+                Corrections::Searching(_) => None,
+                Corrections::Found(found) => Some(found.clone()),
+            };
+            (*range, word.clone(), found, *pos)
+        });
+        if let Some((range, word, found, pos)) = menu {
+            let searching = found.is_none();
+            let suggs = found.unwrap_or_default();
             let mut close = false;
             egui::Area::new(Id::unique("tg_spellcheck_ctx_menu"))
                 .order(egui::Order::Foreground)
@@ -1255,8 +1464,9 @@ impl ComposeSpellchecker {
                             );
                             ui.separator();
                             if suggs.is_empty() {
+                                let text = if searching { "..." } else { "No suggestions" };
                                 ui.label(
-                                    egui::RichText::new("No suggestions")
+                                    egui::RichText::new(text)
                                         .size(12.0)
                                         .color(colors.sub_text_fg),
                                 );
@@ -1456,6 +1666,8 @@ impl LinkPreviewEditorState {
                 }
             }
             _ => {
+                // The preview of the link before is not that of this one.
+                self.preview = None;
                 self.pending_debounce =
                     Some((url, now_ms.saturating_add(LINK_PREVIEW_DEBOUNCE_MS)));
                 true

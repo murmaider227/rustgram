@@ -431,18 +431,22 @@ pub fn peer_saved_music(
     let res = invoke_rpc(live, req)?;
     let _ = crate::live_extras::load_saved_music_ids(live, false);
     match res {
-        tl_enums::users::SavedMusic::SavedMusic(m) => Ok(m
-            .documents
-            .into_iter()
-            .filter_map(tl_doc_to_saved_music)
-            .map(|mut track| {
-                if !is_self {
-                    track.saved_on_profile =
-                        crate::live_extras::has_saved_music_id(live, track.document_id);
-                }
-                track
-            })
-            .collect()),
+        tl_enums::users::SavedMusic::SavedMusic(m) => Ok({
+            if offset <= 0 {
+                live.keep_saved_music(peer_id, &m.documents);
+            }
+            m.documents
+                .into_iter()
+                .filter_map(tl_doc_to_saved_music)
+                .map(|mut track| {
+                    if !is_self {
+                        track.saved_on_profile =
+                            crate::live_extras::has_saved_music_id(live, track.document_id);
+                    }
+                    track
+                })
+                .collect()
+        }),
         tl_enums::users::SavedMusic::NotModified(_) => Ok(Vec::new()),
     }
 }
@@ -465,6 +469,7 @@ pub fn save_profile_music(
     };
     let _ = invoke_rpc(live, req)?;
     crate::live_extras::record_saved_music_mutation(live, track.document_id, unsave);
+    live.forget_saved_music();
     live.bridge_state().notify_ui();
     Ok(())
 }

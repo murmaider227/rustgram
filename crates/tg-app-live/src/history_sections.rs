@@ -32,7 +32,7 @@ use tokio::sync::{RwLock, broadcast};
 use tracing::debug;
 
 use crate::background_edits::Edit;
-use crate::background_sends::{MediaSend, MediaSource, section_place};
+use crate::background_sends::{MediaSend, MediaSource, action_place};
 use crate::bridge::LiveBridgeState;
 use crate::convert::{
     avatar_rgb_for_color_index, data_text_to_ui_text, from_data_msg, from_data_peer,
@@ -48,7 +48,7 @@ use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::backend::{
     HistoryMedia, HistoryMessage, PollAttachment, PollOption, SendMessageExtended,
 };
-use tg_app_core::history::pending_sends::{SendPlace, SubmitKind};
+use tg_app_core::history::pending_sends::{SendAction, SendPlace, SubmitKind};
 use tg_app_core::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, AdminLogFilterFlags, CreatePollRequest,
     FORUM_GENERAL_TOPIC_ID, FORUM_TOPIC_ICON_COLORS, ForumTopic, ForumTopicIconEntry,
@@ -170,6 +170,11 @@ impl AdminLogCacheKey {
     }
 }
 
+#[path = "place_pages.rs"]
+mod place_pages;
+pub(crate) use place_pages::{message_added, message_deleted, message_unheard, messages_skipped};
+use tg_app_core::history::places::PageAt;
+
 /// Per-session mutable state for extended history sections, synchronized across clones of [`LiveSession`].
 struct LiveHistorySectionsState {
     updates_listener_started: bool,
@@ -186,7 +191,10 @@ struct LiveHistorySectionsState {
     // Peer member custom ranks / tags (`messages.editChatParticipantRank`)
     member_ranks: HashMap<(PeerId, PeerId), String>,
     // Scheduled messages
+    /// The chats whose scheduled messages are known.
     scheduled_loaded: HashSet<PeerId>,
+    /// Those the server was asked about once by itself.
+    scheduled_asked: HashSet<PeerId>,
     scheduled_messages: HashMap<PeerId, Vec<HistoryMessage>>,
     // Channel discussion / replies threads keyed by (channel_peer_id, channel_post_msg_id)
     discussion_threads: HashMap<(PeerId, MsgId), DiscussionThreadMeta>,
@@ -205,6 +213,8 @@ struct LiveHistorySectionsState {
     poll_voters_by_option: HashMap<i64, BTreeMap<Vec<u8>, Vec<PeerId>>>,
     // Rich per-thread drafts
     rich_thread_drafts: HashMap<ThreadKey, RichThreadDraft>,
+    // Pages of topics, comments, saved chats and direct messages (`place_pages.rs`)
+    pages: place_pages::PlacePages,
 }
 
 impl LiveHistorySectionsState {
@@ -222,6 +232,7 @@ impl LiveHistorySectionsState {
             topic_messages: HashMap::new(),
             member_ranks: HashMap::new(),
             scheduled_loaded: HashSet::new(),
+            scheduled_asked: HashSet::new(),
             scheduled_messages: HashMap::new(),
             discussion_threads: HashMap::new(),
             admin_log_cache: HashMap::new(),
@@ -235,6 +246,7 @@ impl LiveHistorySectionsState {
             poll_message_index: HashMap::new(),
             poll_voters_by_option: HashMap::new(),
             rich_thread_drafts: HashMap::new(),
+            pages: place_pages::PlacePages::default(),
         }
     }
 
@@ -284,6 +296,18 @@ fn sections_state_for(live: &LiveSession) -> Arc<Mutex<LiveHistorySectionsState>
 
     ensure_updates_listener(live, &state, session_weak);
     state
+}
+
+/// The state of `session`, if anything asked for it already.
+fn known_sections_state(
+    session: &Arc<RwLock<Session>>,
+) -> Option<Arc<Mutex<LiveHistorySectionsState>>> {
+    let map = sections_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = map.get(&(Arc::as_ptr(session) as usize))?;
+    let same = entry.session_weak.ptr_eq(&Arc::downgrade(session));
+    same.then(|| Arc::clone(&entry.state))
 }
 
 /// Attaches the background updates listener for history sections (scheduled messages, polls,
@@ -364,6 +388,9 @@ fn ensure_updates_listener(
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     debug!(skipped, "live history sections updates listener lagged");
+                    if let Some(session) = session_weak.upgrade() {
+                        messages_skipped(&session, None);
+                    }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -462,7 +489,7 @@ fn parse_icon_emoji_id(raw: Option<&str>) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
-fn make_reply_to_message(
+pub(crate) fn make_reply_to_message(
     reply_to_msg_id: i32,
     top_msg_id: Option<i32>,
     quote: Option<&ReplyQuote>,
@@ -1646,53 +1673,18 @@ impl LiveSession {
         let first_request = state
             .lock()
             .is_ok_and(|mut g| g.topic_messages_loaded.insert(key));
-        if first_request && let Some(peer) = input_peer(self, peer_id) {
-            let req = tl_fns::messages::GetReplies {
-                peer,
-                msg_id: topic_root_id.0,
-                offset_id: 0,
-                offset_date: 0,
-                add_offset: 0,
-                limit: SECTION_HISTORY_LIMIT,
-                max_id: 0,
-                min_id: 0,
-                hash: 0,
+        if first_request {
+            let thread = ThreadKey::Topic {
+                peer_id,
+                topic_root_id,
             };
-            match invoke_rpc(self, req) {
-                Ok(resp) => {
-                    let (raw_msgs, chats, users, channel_pts) = extract_messages_payload(resp);
-                    if let Some(pts) = channel_pts
-                        && let Some(ch_id) = to_data_peer(peer_id).to_channel()
-                    {
-                        let _ = self.apply_channel_pts(ch_id, pts, 0);
-                    }
-                    let mut converted = write_session(self, |session| {
-                        apply_tl_users_and_chats(session, &users, &chats);
-                        let self_uid = session.self_user_id();
-                        let mut out = Vec::with_capacity(raw_msgs.len());
-                        for raw in &raw_msgs {
-                            if let Some(dm) = message_from_tl(raw, self_uid) {
-                                let mut hm = message_to_history_message(session, &dm);
-                                hm.extra.thread_id = Some(topic_root_id);
-                                session.insert_existing_message(dm);
-                                out.push(hm);
-                            }
-                        }
-                        out
-                    });
-                    converted.sort_by_key(|m| m.id.0);
-                    if let Ok(mut g) = state.lock() {
-                        g.topic_messages.insert(key, converted);
-                    }
-                }
-                Err(err) => {
-                    debug!(
-                        peer = peer_id.0,
-                        topic = topic_root_id.0,
-                        error = %err,
-                        "messages.getReplies for forum topic failed"
-                    );
-                }
+            if let Err(err) = self.fetch_place_page(thread, PageAt::Around(MsgId::SHOW_AT_END)) {
+                debug!(
+                    peer = peer_id.0,
+                    topic = topic_root_id.0,
+                    error = %err,
+                    "messages.getReplies for forum topic failed"
+                );
             }
         }
         let mut messages = state
@@ -1791,9 +1783,9 @@ impl LiveSession {
         self.settle_section_sends();
         self.settle_edits();
         let state = sections_state_for(self);
-        let first_request = state
-            .lock()
-            .is_ok_and(|mut g| g.scheduled_loaded.insert(peer_id));
+        let first_request = state.lock().is_ok_and(|mut g| {
+            !g.scheduled_loaded.contains(&peer_id) && g.scheduled_asked.insert(peer_id)
+        });
         if first_request
             && let Err(err) = self.refresh_scheduled_messages(peer_id, now_unix_ms(), false)
         {
@@ -1830,7 +1822,7 @@ impl LiveSession {
         let (known, first) = state.lock().map_or((0, false), |mut g| {
             (
                 g.scheduled_messages.get(&peer_id).map_or(0, Vec::len),
-                g.scheduled_loaded.insert(peer_id),
+                !g.scheduled_loaded.contains(&peer_id) && g.scheduled_asked.insert(peer_id),
             )
         });
         if first {
@@ -2074,64 +2066,69 @@ impl LiveSession {
         peer_id: PeerId,
         top_msg_id: MsgId,
         read_max_id: MsgId,
+        left: Option<i32>,
     ) {
         let state = sections_state_for(self);
         if let Ok(mut guard) = state.lock() {
-            for (&(chan_peer, chan_root), meta) in &mut guard.discussion_threads {
-                let matches_direct =
-                    meta.discussion_peer_id == peer_id && meta.discussion_root_msg_id == top_msg_id;
-                let matches_channel = chan_peer == peer_id && chan_root == top_msg_id;
-                if matches_direct || matches_channel {
-                    let next_max = meta
-                        .read_inbox_max_id
-                        .map_or(read_max_id, |prev| MsgId(prev.0.max(read_max_id.0)));
-                    meta.read_inbox_max_id = Some(next_max);
-                    if meta.max_id.is_none_or(|max_id| next_max.0 >= max_id.0) {
-                        meta.unread_count = 0;
-                    } else if !meta.comments.is_empty() {
-                        meta.unread_count = meta
-                            .comments
-                            .iter()
-                            .filter(|m| !m.outgoing && m.id.0 > next_max.0)
-                            .count() as i32;
-                    } else {
-                        meta.unread_count = 0;
-                    }
-                }
+            let read: Vec<_> = guard
+                .discussion_threads
+                .iter()
+                .filter(|(key, meta)| {
+                    **key == (peer_id, top_msg_id)
+                        || (meta.discussion_peer_id, meta.discussion_root_msg_id)
+                            == (peer_id, top_msg_id)
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            for key in read {
+                read_comments_till(&mut guard, key, read_max_id);
             }
             if let Some(topics) = guard.forum_topics.get_mut(&peer_id)
                 && let Some(topic) = topics.iter_mut().find(|t| t.root_id == top_msg_id)
+                && let Some(left) = left
             {
-                topic.unread_count = 0;
+                topic.unread_count = u32::try_from(left).unwrap_or(0);
             }
         }
     }
 
     fn load_discussion_thread_inner(&self, peer_id: PeerId, root_msg_id: MsgId) {
-        let Some(peer) = input_peer(self, peer_id) else {
-            return;
+        let thread = ThreadKey::Replies {
+            peer_id,
+            root_msg_id,
         };
+        let loaded = self
+            .load_discussion_meta(peer_id, root_msg_id)
+            .and_then(|()| self.fetch_place_page(thread, PageAt::Around(MsgId::SHOW_AT_END)));
+        if let Err(err) = loaded {
+            debug!(
+                peer = peer_id.0,
+                msg = root_msg_id.0,
+                error = %err,
+                "the comments of a post were not loaded"
+            );
+        }
+        if let Ok(mut guard) = sections_state_for(self).lock()
+            && let Some(meta) = guard.discussion_threads.get_mut(&(peer_id, root_msg_id))
+        {
+            meta.comments_loaded = true;
+        }
+    }
+
+    /// Where the comments of a post are, and how far they are read
+    /// (`messages.getDiscussionMessage`).
+    fn load_discussion_meta(&self, peer_id: PeerId, root_msg_id: MsgId) -> Result<(), String> {
+        let peer = input_peer(self, peer_id).ok_or_else(|| "Peer not found.".to_owned())?;
         let state = sections_state_for(self);
         let key = (peer_id, root_msg_id);
 
-        let dm_resp = match invoke_rpc(
+        let tl_enums::messages::DiscussionMessage::DiscussionMessage(dm_resp) = invoke_rpc(
             self,
             tl_fns::messages::GetDiscussionMessage {
                 peer,
                 msg_id: root_msg_id.0,
             },
-        ) {
-            Ok(tl_enums::messages::DiscussionMessage::DiscussionMessage(dm)) => dm,
-            Err(err) => {
-                debug!(
-                    peer = peer_id.0,
-                    msg = root_msg_id.0,
-                    error = %err,
-                    "messages.getDiscussionMessage failed"
-                );
-                return;
-            }
-        };
+        )?;
 
         let (discussion_peer_id, discussion_root_msg_id, root_post) =
             write_session(self, |session| {
@@ -2161,60 +2158,8 @@ impl LiveSession {
                 (disc_peer, disc_root, channel_root.or(fallback_root))
             });
 
-        let mut comments = Vec::new();
-        if let Some(disc_input) = input_peer(self, discussion_peer_id) {
-            let replies_req = tl_fns::messages::GetReplies {
-                peer: disc_input,
-                msg_id: discussion_root_msg_id.0,
-                offset_id: 0,
-                offset_date: 0,
-                add_offset: 0,
-                limit: SECTION_HISTORY_LIMIT,
-                max_id: 0,
-                min_id: 0,
-                hash: 0,
-            };
-            match invoke_rpc(self, replies_req) {
-                Ok(resp) => {
-                    let (raw_msgs, chats, users, channel_pts) = extract_messages_payload(resp);
-                    if let Some(pts) = channel_pts
-                        && let Some(ch_id) = to_data_peer(discussion_peer_id).to_channel()
-                    {
-                        let _ = self.apply_channel_pts(ch_id, pts, 0);
-                    }
-                    comments = write_session(self, |session| {
-                        apply_tl_users_and_chats(session, &users, &chats);
-                        let self_uid = session.self_user_id();
-                        let mut out = Vec::with_capacity(raw_msgs.len());
-                        for raw in &raw_msgs {
-                            if let Some(dm) = message_from_tl(raw, self_uid) {
-                                let mut hm = message_to_history_message(session, &dm);
-                                hm.extra.thread_id = Some(root_msg_id);
-                                if let Some(outbox_max) = dm_resp.read_outbox_max_id
-                                    && hm.outgoing
-                                {
-                                    hm.is_read = hm.id.0 <= outbox_max;
-                                }
-                                session.insert_existing_message(dm);
-                                out.push(hm);
-                            }
-                        }
-                        out
-                    });
-                    comments.sort_by_key(|m| m.id.0);
-                }
-                Err(err) => {
-                    debug!(
-                        disc_peer = discussion_peer_id.0,
-                        disc_root = discussion_root_msg_id.0,
-                        error = %err,
-                        "messages.getReplies for discussion thread failed"
-                    );
-                }
-            }
-        }
-
         if let Ok(mut guard) = state.lock() {
+            let comments = guard.discussion_threads.remove(&key);
             guard.discussion_threads.insert(
                 key,
                 DiscussionThreadMeta {
@@ -2225,11 +2170,13 @@ impl LiveSession {
                     read_inbox_max_id: dm_resp.read_inbox_max_id.map(MsgId),
                     read_outbox_max_id: dm_resp.read_outbox_max_id.map(MsgId),
                     unread_count: dm_resp.unread_count,
-                    comments_loaded: true,
-                    comments,
+                    comments_loaded: false,
+                    // What is loaded stays: `pages.loaded` counts on it.
+                    comments: comments.map(|meta| meta.comments).unwrap_or_default(),
                 },
             );
         }
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -2451,61 +2398,17 @@ impl LiveSession {
         let first_request = state
             .lock()
             .is_ok_and(|mut g| g.saved_sublist_messages_loaded.insert(key));
-        if first_request && let Some(sub_input) = input_peer(self, sublist_peer_id) {
-            let req = tl_fns::messages::GetSavedHistory {
-                parent_peer: None,
-                peer: sub_input,
-                offset_id: 0,
-                offset_date: 0,
-                add_offset: 0,
-                limit: SECTION_HISTORY_LIMIT,
-                max_id: 0,
-                min_id: 0,
-                hash: 0,
+        if first_request {
+            let thread = ThreadKey::SavedSublist {
+                peer_id,
+                sublist_peer_id,
             };
-            match invoke_rpc(self, req) {
-                Ok(resp) => {
-                    let (raw_msgs, chats, users, channel_pts) = extract_messages_payload(resp);
-                    if let Some(pts) = channel_pts
-                        && let Some(ch_id) = to_data_peer(peer_id)
-                            .to_channel()
-                            .or_else(|| to_data_peer(sublist_peer_id).to_channel())
-                    {
-                        let _ = self.apply_channel_pts(ch_id, pts, 0);
-                    }
-                    let mut converted = write_session(self, |session| {
-                        apply_tl_users_and_chats(session, &users, &chats);
-                        let self_uid = session.self_user_id();
-                        let mut out = Vec::with_capacity(raw_msgs.len());
-                        for raw in &raw_msgs {
-                            if let Some(dm) = message_from_tl(raw, self_uid) {
-                                let mut hm = message_to_history_message(session, &dm);
-                                hm.extra.saved_from_peer = Some(sublist_peer_id);
-                                out.push(hm);
-                            }
-                        }
-                        out
-                    });
-                    converted.sort_by_key(|m| m.id.0);
-                    let count = converted.len() as u32;
-                    if let Ok(mut g) = state.lock() {
-                        if let Some(list) = g.saved_sublists.get_mut(&peer_id)
-                            && let Some(sub) = list
-                                .iter_mut()
-                                .find(|s| s.sublist_peer_id == sublist_peer_id)
-                        {
-                            sub.message_count = count;
-                        }
-                        g.saved_sublist_messages.insert(key, converted);
-                    }
-                }
-                Err(err) => {
-                    debug!(
-                        sublist = sublist_peer_id.0,
-                        error = %err,
-                        "messages.getSavedHistory failed"
-                    );
-                }
+            if let Err(err) = self.fetch_place_page(thread, PageAt::Around(MsgId::SHOW_AT_END)) {
+                debug!(
+                    sublist = sublist_peer_id.0,
+                    error = %err,
+                    "messages.getSavedHistory failed"
+                );
             }
         }
         let mut messages = state
@@ -2702,7 +2605,10 @@ impl LiveSession {
         thread_key: Option<ThreadKey>,
         request: CreatePollRequest,
     ) -> Result<HistoryMessage, String> {
-        self.send_poll_with_options(peer_id, thread_key, request, LivePollOptions::default())
+        let action = SendAction::to(SendPlace::thread(
+            thread_key.unwrap_or(ThreadKey::Main(peer_id)),
+        ));
+        self.send_poll_as(&action, request, LivePollOptions::default())
     }
 
     /// Creates and sends a poll or quiz with explicit `close_period` / `close_date` via
@@ -2714,10 +2620,23 @@ impl LiveSession {
         request: CreatePollRequest,
         poll_options: LivePollOptions,
     ) -> Result<HistoryMessage, String> {
+        let action = SendAction::to(SendPlace::thread(
+            thread_key.unwrap_or(ThreadKey::Main(peer_id)),
+        ));
+        self.send_poll_as(&action, request, poll_options)
+    }
+
+    /// [`Self::send_poll_with_options`] with everything `action` says.
+    pub(crate) fn send_poll_as(
+        &mut self,
+        action: &SendAction,
+        request: CreatePollRequest,
+        poll_options: LivePollOptions,
+    ) -> Result<HistoryMessage, String> {
+        let action = &with_poll_terms(action, &request);
         validate_create_poll(&request, POLL_MAX_OPTIONS).map_err(|e| e.message())?;
         let state = sections_state_for(self);
-        let (target_peer, reply_to) =
-            self.resolve_thread_send_target(peer_id, thread_key, None, None);
+        let (target_peer, reply_to) = self.send_destination(action)?;
         let random_id = state
             .lock()
             .map_err(|_| "history sections state lock poisoned".to_owned())?
@@ -2809,7 +2728,7 @@ impl LiveSession {
         self.queue_media(MediaSend {
             kind: SubmitKind::Poll,
             target: target_peer,
-            place: section_place(peer_id, thread_key, request.schedule_date),
+            place: action_place(action),
             reply: reply_to,
             media: MediaSource::Ready(Box::new(media)),
             shown: HistoryMedia::Poll(PollAttachment {
@@ -2822,11 +2741,7 @@ impl LiveSession {
                 total_voters: 0,
                 explanation: solution,
             }),
-            options: SendMediaOptions {
-                silent: request.silent,
-                schedule_date: request.schedule_date,
-                ..SendMediaOptions::default()
-            },
+            options: SendMediaOptions::of(action),
             update_stickersets_order: false,
         })
     }
@@ -2867,7 +2782,7 @@ impl LiveSession {
         to_peer: PeerId,
         options: LiveForwardOptions,
     ) -> Result<Vec<HistoryMessage>, String> {
-        self.queue_forwards(from_peer, msg_ids, to_peer, options)
+        self.queue_forwards(from_peer, msg_ids, to_peer, options, None)
     }
 
     // -------------------------------------------------------------------------
@@ -2875,7 +2790,10 @@ impl LiveSession {
     // -------------------------------------------------------------------------
 
     /// The peer, topic and sublist whose draft slot `thread` writes to.
-    fn draft_target(&self, thread: ThreadKey) -> (PeerId, Option<MsgId>, Option<PeerId>) {
+    pub(crate) fn draft_target(
+        &self,
+        thread: ThreadKey,
+    ) -> (PeerId, Option<MsgId>, Option<PeerId>) {
         let state = sections_state_for(self);
         match thread {
             ThreadKey::Main(p) => (p, None, None),
@@ -2948,8 +2866,57 @@ impl LiveSession {
         })
     }
 
+    /// Comments whose discussion group is not known yet: [`Self::draft_target`] is the post.
+    fn awaits_group(&self, thread: ThreadKey) -> bool {
+        matches!(thread, ThreadKey::Replies { .. }) && self.check_place(Some(thread)).is_err()
+    }
+
+    /// Text written before the discussion group was known goes to where the draft of the comments
+    /// is, once it is.
+    fn bring_early_comment(&self, thread: ThreadKey) {
+        let ThreadKey::Replies {
+            peer_id,
+            root_msg_id,
+        } = thread
+        else {
+            return;
+        };
+        let early = DraftKey::local(to_data_msg(root_msg_id), DataPeerId::ZERO);
+        let post = to_data_peer(peer_id);
+        let draft = read_session(self, |session| {
+            session
+                .history(post)
+                .and_then(|h| h.draft(early))
+                .map(draft_from_data)
+        });
+        let Some(draft) =
+            draft.filter(|_| self.draft_target(thread).0 != peer_id && !self.awaits_group(thread))
+        else {
+            return;
+        };
+        let drafts = self.local_drafts.clone();
+        write_session(self, |session| {
+            let _ = session.clear_draft(post, early);
+            let _ = session.clear_draft(
+                post,
+                DraftKey::cloud(to_data_msg(root_msg_id), DataPeerId::ZERO),
+            );
+            drop(drafts.set(session, post, early, None));
+        });
+        self.save_thread_draft_as(
+            thread,
+            Some(RichThreadDraft {
+                // It answered nothing: the messages were not there.
+                reply_to: None,
+                reply_quote: None,
+                ..draft
+            }),
+            false,
+        );
+    }
+
     fn save_thread_draft_as(
-        &mut self,
+        &self,
         thread: ThreadKey,
         draft: Option<RichThreadDraft>,
         maybe_sent: bool,
@@ -2958,6 +2925,13 @@ impl LiveSession {
         let effective = draft
             .filter(|d| !d.text.text.is_empty() || d.reply_to.is_some() || d.suggest.is_some());
         let saved = self.store_draft(thread, effective.as_ref(), maybe_sent);
+        if self.awaits_group(thread) {
+            // The server would show the comment as the draft of a post in the channel. It waits on
+            // this device until the discussion group is known.
+            drop(saved);
+            self.bridge_state().notify_ui();
+            return;
+        }
         if self.has_article_draft(thread) {
             // The server keeps the Article; the text stays in the file.
             drop(saved);
@@ -3088,7 +3062,6 @@ impl LiveSession {
         let key_saved = saved_peer_id.map_or(DataPeerId::ZERO, to_data_peer);
         let local_key = DraftKey::local(key_top, key_saved);
         let cloud_key = DraftKey::cloud(key_top, key_saved);
-        let now = now_unix_i32();
 
         let local_drafts = self.local_drafts.clone();
         let is_article = self.has_article_draft(thread);
@@ -3099,42 +3072,7 @@ impl LiveSession {
         }
         write_session(self, |session| match draft {
             Some(d) => {
-                let data_text = ui_text_to_data_text(&d.text);
-                let quote_data = d.reply_quote.as_ref().map(|q| {
-                    ui_text_to_data_text(&tg_text::TextWithEntities {
-                        text: q.text.clone(),
-                        entities: q.entities.clone(),
-                    })
-                });
-                let reply = if d.reply_to.is_some() || top_msg_id.is_some() {
-                    Some(ReplyInfo {
-                        reply_to_msg_id: d.reply_to.map(to_data_msg),
-                        top_msg_id: top_msg_id.map(to_data_msg),
-                        quote_text: quote_data,
-                        quote_offset: d.reply_quote.as_ref().map(|q| q.offset_utf16),
-                        ..ReplyInfo::default()
-                    })
-                } else {
-                    None
-                };
-                let data_draft = Draft {
-                    date: now,
-                    text: data_text,
-                    reply,
-                    webpage: WebPageDraft {
-                        removed: d.no_webpage,
-                        ..WebPageDraft::default()
-                    },
-                    cursor_position: 0,
-                    cursor_anchor: 0,
-                    effect_id: None,
-                    suggest: d
-                        .suggest
-                        .as_ref()
-                        .map(crate::convert::draft_suggest_from_ui),
-                    article: None,
-                    maybe_sent,
-                };
+                let data_draft = draft_to_data(d, top_msg_id, maybe_sent);
                 let saved = local_drafts.set(session, data_peer, local_key, Some(&data_draft));
                 session.set_draft(data_peer, local_key, data_draft.clone());
                 if !is_article {
@@ -3155,6 +3093,7 @@ impl LiveSession {
     /// Loads a saved per-thread compose draft preserving `tg-text` UTF-16 entities.
     #[must_use]
     pub fn load_rich_draft_live(&self, thread: ThreadKey) -> Option<RichThreadDraft> {
+        self.bring_early_comment(thread);
         let state = sections_state_for(self);
         let saved_here = state
             .lock()
@@ -3218,36 +3157,15 @@ impl LiveSession {
             if d.is_empty() {
                 return None;
             }
-            let suggest = d.suggest.as_ref().map(crate::convert::draft_suggest_to_ui);
-            let reply_to = d
-                .reply
-                .as_ref()
-                .and_then(|r| r.reply_to_msg_id)
-                .map(from_data_msg);
-            let text = data_text_to_ui_text(&d.text);
+            let draft = draft_from_data(d);
             if let Some(saved) = saved_here
-                && saved.text.text == text.text
-                && saved.reply_to == reply_to
-                && saved.suggest == suggest
+                && saved.text.text == draft.text.text
+                && saved.reply_to == draft.reply_to
+                && saved.suggest == draft.suggest
             {
                 return Some(saved);
             }
-            let reply_quote = d.reply.as_ref().and_then(|r| {
-                let qt = r.quote_text.as_ref()?;
-                let ui_qt = data_text_to_ui_text(qt);
-                Some(ReplyQuote {
-                    text: ui_qt.text,
-                    entities: ui_qt.entities,
-                    offset_utf16: r.quote_offset.unwrap_or(0),
-                })
-            });
-            Some(RichThreadDraft {
-                text,
-                reply_to,
-                reply_quote,
-                no_webpage: d.webpage.removed,
-                suggest,
-            })
+            Some(draft)
         })
     }
 
@@ -3275,6 +3193,7 @@ impl LiveSession {
         if input_peer(self, target_peer).is_none() {
             return Err("Peer not found in session.".to_owned());
         }
+        self.check_place(request.thread_key)?;
         let place = SendPlace {
             thread: request.thread_key.unwrap_or(ThreadKey::Main(peer_id)),
             scheduled: request.schedule_date.is_some(),
@@ -3284,21 +3203,119 @@ impl LiveSession {
             // whether it came from the field.
             clear_draft: (request.clear_draft || !place.scheduled)
                 && !self.has_article_draft(place.thread),
+            suggested_post: request
+                .suggest
+                .as_ref()
+                .map(crate::layer233_extras::suggest_options_to_tl),
             ..self.text_send_options(&request)
         };
-        self.queue_section_send(SectionText {
+        let suggest = request.suggest.clone();
+        let message = self.queue_section_send(SectionText {
             place,
             target: target_peer,
             content: SentContent {
                 text: request.text,
                 reply_to: request.reply_to,
                 reply_quote: request.reply_quote,
+                suggest: request.suggest,
                 ..SentContent::default()
             },
             reply: reply_to,
             send_as: request.send_as,
             options,
-        })
+        })?;
+        if let Some(offer) = &suggest {
+            crate::layer233_extras::show_pending_offer(self, target_peer, message.id, offer);
+        }
+        Ok(message)
+    }
+
+    /// Whether a message to `thread` would arrive there. Direct messages must name the person:
+    /// without, the message would reach the wrong list. The comments of a post are in the
+    /// discussion group: before that is known, a comment would be a post of the channel.
+    pub(crate) fn check_place(&self, thread: Option<ThreadKey>) -> Result<(), String> {
+        if let Some(ThreadKey::Replies {
+            peer_id,
+            root_msg_id,
+        }) = thread
+        {
+            let state = sections_state_for(self);
+            let known = state
+                .lock()
+                .is_ok_and(|g| g.discussion_threads.contains_key(&(peer_id, root_msg_id)));
+            let of_channel = read_session(self, |s| {
+                s.peer(to_data_peer(peer_id))
+                    .is_some_and(|peer| peer.is_broadcast())
+            });
+            if of_channel && !known {
+                return Err("The comments are not loaded yet.".to_owned());
+            }
+        }
+        match self.direct_messages_of(thread) {
+            Some(person)
+                if read_session(self, |s| s.peer(to_data_peer(person)).is_none())
+                    || input_peer(self, person).is_none() =>
+            {
+                Err("Sublist peer not found.".to_owned())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The person whose direct messages to a channel `thread` is.
+    fn direct_messages_of(&self, thread: Option<ThreadKey>) -> Option<PeerId> {
+        let Some(ThreadKey::SavedSublist {
+            peer_id,
+            sublist_peer_id,
+        }) = thread
+        else {
+            return None;
+        };
+        let own = read_session(self, |s| from_data_peer(s.self_peer_id()));
+        (peer_id != own).then_some(sublist_peer_id)
+    }
+
+    /// The chat a message of `action` goes to, and the `reply_to` that puts it into its place.
+    pub(crate) fn send_destination(
+        &self,
+        action: &SendAction,
+    ) -> Result<(PeerId, Option<tl_enums::InputReplyTo>), String> {
+        let thread = Some(action.place.thread);
+        self.check_place(thread)?;
+        let quote = action.reply_quote.as_ref();
+        Ok(self.resolve_thread_send_target(action.peer_id(), thread, action.reply_to, quote))
+    }
+
+    /// Forwards into a place in the background; returns the pending messages.
+    pub(crate) fn forward_messages_into(
+        &self,
+        from_peer: PeerId,
+        msg_ids: &[MsgId],
+        options: ForwardOptions,
+        action: &SendAction,
+    ) -> Result<Vec<HistoryMessage>, String> {
+        let without_answer = SendAction {
+            reply_to: None,
+            reply_quote: None,
+            ..action.clone()
+        };
+        let (target, reply) = self.send_destination(&without_answer)?;
+        let top_msg_id = match &reply {
+            Some(tl_enums::InputReplyTo::Message(message)) => message.top_msg_id.map(MsgId),
+            _ => None,
+        };
+        let options = LiveForwardOptions {
+            silent: action.silent,
+            schedule_date: action.schedule_date,
+            top_msg_id,
+            send_as: action.send_as,
+            ..options.into()
+        };
+        let into = crate::background_sends::ForwardInto {
+            place: action.place,
+            person: reply.filter(|_| top_msg_id.is_none()),
+        };
+        self.queue_forwards(from_peer, msg_ids, target, options, Some(into))
     }
 
     pub(crate) fn resolve_thread_send_target(
@@ -3347,6 +3364,20 @@ impl LiveSession {
             )),
             (None, None) => None,
         });
+        // `ReplyToForMTP`: an answer names the person too.
+        let person = self
+            .direct_messages_of(thread_key)
+            .and_then(|person| input_peer(self, person));
+        let tl_reply = match (tl_reply, person) {
+            (reply, None) => reply,
+            (Some(tl_enums::InputReplyTo::Message(mut message)), person) => {
+                message.monoforum_peer_id = person;
+                Some(tl_enums::InputReplyTo::Message(message))
+            }
+            (_, Some(monoforum_peer_id)) => Some(tl_enums::InputReplyTo::MonoForum(
+                tl_types::InputReplyToMonoForum { monoforum_peer_id },
+            )),
+        };
 
         (target_peer, tl_reply)
     }
@@ -3413,9 +3444,15 @@ pub(crate) fn show_sent_in_section(live: &LiveSession, sent: SentInSection<'_>) 
                 peer_id,
                 sublist_peer_id,
                 pending.id,
-                message,
+                message.clone(),
                 suggest,
             );
+            message.extra.saved_from_peer = Some(sublist_peer_id);
+            if let Ok(mut guard) = state.lock()
+                && let Some(list) = guard.pages.direct.get_mut(&(peer_id, sublist_peer_id))
+            {
+                upsert_ordered_message(list, message);
+            }
             return;
         }
         message.extra.saved_from_peer = Some(sublist_peer_id);
@@ -3665,16 +3702,15 @@ fn apply_single_section_update(
         }
         tl_enums::Update::DeleteMessages(u) => {
             let del_set: HashSet<i32> = u.messages.iter().copied().collect();
-            let mut changed = false;
-            let mut updated_counts: Vec<(PeerId, PeerId, usize)> = Vec::new();
-            for (&(owner_peer, sub_peer), msgs) in &mut state.saved_sublist_messages {
-                let before = msgs.len();
-                msgs.retain(|m| !del_set.contains(&m.id.0));
-                if msgs.len() != before {
-                    changed = true;
-                    updated_counts.push((owner_peer, sub_peer, msgs.len()));
-                }
-            }
+            let own = from_data_peer(session.self_peer_id());
+            let taken = place_pages::forget_deleted(state, own, &del_set);
+            let changed = !taken.is_empty();
+            let updated_counts: Vec<(PeerId, PeerId, usize)> = state
+                .saved_sublist_messages
+                .iter()
+                .filter(|_| changed)
+                .map(|(&(owner_peer, sub_peer), msgs)| (owner_peer, sub_peer, msgs.len()))
+                .collect();
             for (owner_peer, sub_peer, remaining) in updated_counts {
                 if let Some(list) = state.saved_sublists.get_mut(&owner_peer)
                     && let Some(sub) = list.iter_mut().find(|s| s.sublist_peer_id == sub_peer)
@@ -3688,29 +3724,21 @@ fn apply_single_section_update(
             let peer_id =
                 from_data_peer(DataPeerId::from_channel(ChannelId::from_tl(u.channel_id)));
             let del_set: HashSet<i32> = u.messages.iter().copied().collect();
-            let mut changed = false;
-            for ((p, _), msgs) in &mut state.topic_messages {
-                if *p == peer_id {
-                    let before = msgs.len();
-                    msgs.retain(|m| !del_set.contains(&m.id.0));
-                    if msgs.len() != before {
-                        changed = true;
-                    }
-                }
-            }
-            for meta in state.discussion_threads.values_mut() {
-                if meta.discussion_peer_id == peer_id {
-                    let before = meta.comments.len();
-                    meta.comments.retain(|m| !del_set.contains(&m.id.0));
-                    if meta.comments.len() != before {
-                        changed = true;
-                    }
-                }
-            }
-            changed
+            !place_pages::forget_deleted(state, peer_id, &del_set).is_empty()
         }
         _ => false,
     }
+}
+
+/// The chat inside Saved Messages, or the person in the direct messages of a channel, that a
+/// message belongs to (`HistoryItem::sublistPeerId`).
+fn raw_saved_peer(raw: &tl_enums::Message) -> Option<PeerId> {
+    let peer = match raw {
+        tl_enums::Message::Message(m) => m.saved_peer_id.as_ref(),
+        tl_enums::Message::Service(m) => m.saved_peer_id.as_ref(),
+        tl_enums::Message::Empty(_) => None,
+    };
+    peer.map(|peer| from_data_peer(peer_id_from_tl(peer)))
 }
 
 fn apply_message_to_section_caches(
@@ -3808,11 +3836,8 @@ fn apply_message_to_section_caches(
         index_poll_message(state, poll.id.0 as i64, dm.peer_id, dm.id);
     }
     let peer_id = from_data_peer(dm.peer_id);
-    let top_msg_id = dm
-        .reply_to
-        .as_ref()
-        .and_then(|r| r.top_msg_id.or(r.reply_to_msg_id))
-        .map(from_data_msg);
+    state.pages.hear(peer_id, from_data_msg(dm.id));
+    let top_msg_id = place_pages::thread_root_of(session, &dm);
 
     if let Some(tid) = top_msg_id {
         if state.topic_messages.contains_key(&(peer_id, tid)) {
@@ -3843,13 +3868,24 @@ fn apply_message_to_section_caches(
         }
     }
 
+    // Direct messages of a channel that were opened.
+    if let Some(person) = raw_saved_peer(raw_msg)
+        && let Some(list) = state.pages.direct.get_mut(&(peer_id, person))
+    {
+        let mut hm = message_to_history_message(session, &dm);
+        hm.extra.saved_from_peer = Some(person);
+        upsert_ordered_message(list, hm);
+        changed = true;
+    }
+
     // Mirror new/edited messages in Saved Messages into cached saved sublists.
     if dm.peer_id == session.self_peer_id() {
-        let sub_peer = dm
-            .forward_from
-            .as_ref()
-            .and_then(|f| f.saved_from_peer)
-            .map_or(peer_id, from_data_peer);
+        let sub_peer = raw_saved_peer(raw_msg).unwrap_or_else(|| {
+            dm.forward_from
+                .as_ref()
+                .and_then(|f| f.saved_from_peer)
+                .map_or(peer_id, from_data_peer)
+        });
         if state
             .saved_sublist_messages
             .contains_key(&(peer_id, sub_peer))
@@ -4206,6 +4242,34 @@ fn apply_update_message_poll_vote(
     true
 }
 
+/// Comments were read up to `till`, here or on another device.
+fn read_comments_till(state: &mut LiveHistorySectionsState, key: (PeerId, MsgId), till: MsgId) {
+    let Some(meta) = state.discussion_threads.get(&key) else {
+        return;
+    };
+    let was = meta.read_inbox_max_id.unwrap_or(MsgId(0));
+    let till = MsgId(till.0.max(was.0));
+    let all = meta.max_id.is_some_and(|newest| till.0 >= newest.0);
+    let thread = ThreadKey::Replies {
+        peer_id: key.0,
+        root_msg_id: key.1,
+    };
+    let left = if all {
+        Some(0)
+    } else {
+        place_pages::unread_after(state, thread, Some((was, meta.unread_count)), till)
+    };
+    if let Some(meta) = state.discussion_threads.get_mut(&key) {
+        meta.read_inbox_max_id = Some(till);
+        let unknown = if meta.max_id.is_none() {
+            0
+        } else {
+            meta.unread_count
+        };
+        meta.unread_count = left.unwrap_or(unknown);
+    }
+}
+
 fn apply_read_channel_discussion_inbox(
     state: &mut LiveHistorySectionsState,
     u: &tl_types::UpdateReadChannelDiscussionInbox,
@@ -4215,56 +4279,35 @@ fn apply_read_channel_discussion_inbox(
     let read_max = MsgId(u.read_max_id);
     let mut changed = false;
 
-    if let (Some(bcast_id), Some(bcast_post)) = (u.broadcast_id, u.broadcast_post) {
-        let bcast_peer = from_data_peer(DataPeerId::from_channel(ChannelId::from_tl(bcast_id)));
-        if let Some(meta) = state
-            .discussion_threads
-            .get_mut(&(bcast_peer, MsgId(bcast_post)))
-        {
-            meta.read_inbox_max_id = Some(read_max);
-            if meta.max_id.is_some_and(|max_id| read_max.0 >= max_id.0) {
-                meta.unread_count = 0;
-            } else if !meta.comments.is_empty() {
-                meta.unread_count = meta
-                    .comments
-                    .iter()
-                    .filter(|m| !m.outgoing && m.id.0 > read_max.0)
-                    .count() as i32;
-            }
-            changed = true;
-        }
-    }
-
-    for meta in state.discussion_threads.values_mut() {
-        if meta.discussion_peer_id == channel_peer && meta.discussion_root_msg_id == top_msg_id {
-            meta.read_inbox_max_id = Some(read_max);
-            if meta.max_id.is_some_and(|max_id| read_max.0 >= max_id.0) {
-                meta.unread_count = 0;
-            } else if !meta.comments.is_empty() {
-                meta.unread_count = meta
-                    .comments
-                    .iter()
-                    .filter(|m| !m.outgoing && m.id.0 > read_max.0)
-                    .count() as i32;
-            }
-            changed = true;
-        }
+    let post = u.broadcast_id.zip(u.broadcast_post).map(|(channel, post)| {
+        let channel = DataPeerId::from_channel(ChannelId::from_tl(channel));
+        (from_data_peer(channel), MsgId(post))
+    });
+    let read: Vec<_> = state
+        .discussion_threads
+        .iter()
+        .filter(|(key, meta)| {
+            Some(**key) == post
+                || (meta.discussion_peer_id, meta.discussion_root_msg_id)
+                    == (channel_peer, top_msg_id)
+        })
+        .map(|(key, _)| *key)
+        .collect();
+    for key in read {
+        read_comments_till(state, key, read_max);
+        changed = true;
     }
 
     // Also update forum topic unread counter if `channel_peer` is a forum.
+    let thread = ThreadKey::Topic {
+        peer_id: channel_peer,
+        topic_root_id: top_msg_id,
+    };
+    let left = place_pages::unread_after(state, thread, None, read_max);
     if let Some(list) = state.forum_topics.get_mut(&channel_peer)
         && let Some(topic) = list.iter_mut().find(|t| t.root_id == top_msg_id)
     {
-        let unread_remaining = state
-            .topic_messages
-            .get(&(channel_peer, top_msg_id))
-            .map(|msgs| {
-                msgs.iter()
-                    .filter(|m| !m.outgoing && m.id.0 > read_max.0)
-                    .count() as u32
-            })
-            .unwrap_or(0);
-        topic.unread_count = unread_remaining;
+        topic.unread_count = left.and_then(|left| u32::try_from(left).ok()).unwrap_or(0);
         changed = true;
     }
 
@@ -5132,5 +5175,70 @@ fn admin_log_event_from_tl(
         summary,
         before_text,
         after_text,
+    }
+}
+
+/// The silence and the time a poll was made with are those of its message.
+pub(crate) fn with_poll_terms(action: &SendAction, request: &CreatePollRequest) -> SendAction {
+    let schedule_date = action.schedule_date.or(request.schedule_date);
+    SendAction {
+        silent: action.silent || request.silent,
+        schedule_date,
+        ..action.clone()
+    }
+}
+
+/// A draft as the session and the drafts file have it.
+pub(crate) fn draft_to_data(
+    d: &RichThreadDraft,
+    top_msg_id: Option<MsgId>,
+    maybe_sent: bool,
+) -> Draft {
+    let quote_data = d.reply_quote.as_ref().map(|q| {
+        ui_text_to_data_text(&tg_text::TextWithEntities {
+            text: q.text.clone(),
+            entities: q.entities.clone(),
+        })
+    });
+    let answers = d.reply_to.is_some() || top_msg_id.is_some();
+    Draft {
+        date: now_unix_i32(),
+        text: ui_text_to_data_text(&d.text),
+        reply: answers.then(|| ReplyInfo {
+            reply_to_msg_id: d.reply_to.map(to_data_msg),
+            top_msg_id: top_msg_id.map(to_data_msg),
+            quote_text: quote_data,
+            quote_offset: d.reply_quote.as_ref().map(|q| q.offset_utf16),
+            ..ReplyInfo::default()
+        }),
+        webpage: WebPageDraft {
+            removed: d.no_webpage,
+            ..WebPageDraft::default()
+        },
+        suggest: d
+            .suggest
+            .as_ref()
+            .map(crate::convert::draft_suggest_from_ui),
+        maybe_sent,
+        ..Draft::default()
+    }
+}
+
+/// The other way round.
+pub(crate) fn draft_from_data(d: &Draft) -> RichThreadDraft {
+    let reply = d.reply.as_ref();
+    RichThreadDraft {
+        text: data_text_to_ui_text(&d.text),
+        reply_to: reply.and_then(|r| r.reply_to_msg_id).map(from_data_msg),
+        reply_quote: reply.and_then(|r| {
+            let quote = data_text_to_ui_text(r.quote_text.as_ref()?);
+            Some(ReplyQuote {
+                text: quote.text,
+                entities: quote.entities,
+                offset_utf16: r.quote_offset.unwrap_or(0),
+            })
+        }),
+        no_webpage: d.webpage.removed,
+        suggest: d.suggest.as_ref().map(crate::convert::draft_suggest_to_ui),
     }
 }

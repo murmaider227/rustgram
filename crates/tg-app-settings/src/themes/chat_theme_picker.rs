@@ -1336,6 +1336,7 @@ fn bg_from_theme_settings(
         pattern,
         pattern_bytes: None,
         custom_image: None,
+        pattern_image: None,
         tiled: paper.is_pattern(),
         motion: paper.background_colors.len() >= 3,
         dark_dimming: 0,

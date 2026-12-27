@@ -124,9 +124,21 @@ pub struct BackgroundPreviewState {
     solid_editor: ColorEditorState,
     /// Whether the inline solid color picker is expanded.
     pub solid_editor_open: bool,
+    /// The picture of the wallpaper is not there yet: nothing can be applied.
+    pub(super) waits_for_picture: bool,
 }
 
 impl BackgroundPreviewState {
+    /// The cloud wallpaper on show, if its picture or pattern still has to be loaded.
+    pub(super) fn missing_picture(&self) -> Option<&CloudWallPaperRecord> {
+        let config = &self.config;
+        let there = config.custom_image.is_some() || config.has_real_pattern();
+        let chosen_pattern = config.wallpaper.is_pattern() && config.pattern != PatternKind::None;
+        self.cloud_record
+            .as_ref()
+            .filter(|record| record.document.is_some() && !there && !chosen_pattern)
+    }
+
     /// Creates a preview state for `config` with optional target peer `(peer_id, peer_name)`.
     #[must_use]
     pub fn new(
@@ -149,6 +161,7 @@ impl BackgroundPreviewState {
             cloud_synced: false,
             solid_editor: ColorEditorState::new(ColorEditorMode::Rgba, initial_color),
             solid_editor_open: false,
+            waits_for_picture: false,
         }
     }
 
@@ -186,6 +199,10 @@ impl BackgroundPreviewState {
                 document: None,
             });
         rec.wallpaper = self.config.wallpaper.clone();
+        // `BackgroundPreviewBox::createDimmingSlider`: the dimming of a photo is its intensity.
+        if self.config.custom_image.is_some() && !rec.wallpaper.is_pattern() {
+            rec.wallpaper.intensity = i32::from(self.config.dark_dimming.min(100));
+        }
         rec.motion = self.config.motion;
         rec
     }
@@ -473,7 +490,8 @@ impl BackgroundPreviewState {
             )
             .fill(accent_bg)
             .min_size(Vec2::new(146.0, 32.0));
-            if ui.add(apply_all).clicked() {
+            let ready = !self.waits_for_picture;
+            if ui.add_enabled(ready, apply_all).clicked() {
                 self.apply_to(chat_bg, BackgroundApplyScope::AllChats);
                 out.applied = Some(BackgroundApplyScope::AllChats);
                 out.toast = Some("Background applied to all chats".to_owned());
@@ -482,7 +500,10 @@ impl BackgroundPreviewState {
             if let Some((peer_id, ref peer_name)) = self.target_peer {
                 let label = format!("Apply for {peer_name}");
                 if ui
-                    .add(egui::Button::new(label).min_size(Vec2::new(140.0, 32.0)))
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(label).min_size(Vec2::new(140.0, 32.0)),
+                    )
                     .clicked()
                 {
                     let scope = BackgroundApplyScope::SingleChat {
@@ -697,6 +718,26 @@ impl BackgroundPickerState {
         }
     }
 
+    /// Gives the wallpapers with this file the picture that was loaded.
+    pub(super) fn set_picture(&mut self, document: i64, loaded: &BackgroundConfig) {
+        let has_file = |record: &Option<CloudWallPaperRecord>| {
+            let file = record.as_ref().and_then(|record| record.document.as_ref());
+            file.is_some_and(|doc| doc.id == document)
+        };
+        let items = self.items.iter_mut();
+        let shown = items
+            .filter(|item| has_file(&item.cloud_record))
+            .map(|item| &mut item.config)
+            .chain(has_file(&self.preview.cloud_record).then_some(&mut self.preview.config));
+        for config in shown {
+            *config = BackgroundConfig {
+                wallpaper: config.wallpaper.clone(),
+                motion: config.motion,
+                ..loaded.clone()
+            };
+        }
+    }
+
     /// Merges cloud wallpapers returned by `account.getWallPapers` / `account.getMultiWallPapers`
     /// into the gallery, preserving pattern, blur, motion, rotation, and colors.
     pub fn merge_cloud_wallpapers(&mut self, records: &[CloudWallPaperRecord]) {
@@ -732,6 +773,7 @@ impl BackgroundPickerState {
                 pattern,
                 pattern_bytes: None,
                 custom_image: None,
+                pattern_image: None,
                 tiled: rec.wallpaper.is_pattern(),
                 motion: rec.motion,
                 dark_dimming: 0,

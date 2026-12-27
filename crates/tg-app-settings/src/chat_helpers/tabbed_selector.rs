@@ -227,10 +227,11 @@ impl TabbedSelector {
         &mut self.gifs_list
     }
 
-    /// Returns `true` once after the Stickers footer settings button was clicked; the host
-    /// then opens the installed sticker sets box (`StickersBox`).
+    /// Returns `true` once after the gear of the Emoji or Stickers footer was clicked; the host
+    /// then opens the settings of the sets (`Settings::EmojiPacksId`, `Settings::StickersId`).
     pub fn take_sticker_settings_requested(&mut self) -> bool {
-        self.stickers_list.take_settings_requested()
+        let stickers = self.stickers_list.take_settings_requested();
+        self.emoji_list.take_settings_requested() || stickers
     }
 
     /// Mutable access to the shared [`StickerMediaCache`] (useful for autocomplete previews).

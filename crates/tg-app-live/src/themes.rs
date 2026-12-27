@@ -23,7 +23,7 @@ use std::time::Duration;
 use tg_api::RpcClient;
 use tg_api::cached_lists::{CachedPeerColorOption, PEER_COLORS_REFRESH_MS, PeerColorsSync};
 use tg_api::convert::{apply_tl_users_and_chats, input_peer_for};
-use tg_data::Session;
+use tg_data::{ChatWallPaper, ChatWallPaperFile, PeerCommon, Session};
 use tg_theme::{CloudTheme, CloudThemeSettings, CloudThemeType, Color, WallPaper, WallPaperFlags};
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 
@@ -33,7 +33,7 @@ use crate::media::{block_on_runtime, download_file_bytes, with_rpc_timeout};
 use crate::session::LiveSession;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::themes::backend::{
-    ChatThemeChoice, CloudBaseTheme, CloudDocumentRef, CloudThemeCreateRequest,
+    ChatLook, ChatThemeChoice, CloudBaseTheme, CloudDocumentRef, CloudThemeCreateRequest,
     CloudThemeInstallRequest, CloudThemeRecord, CloudThemeSettingsInput, CloudThemeUpdateRequest,
     CloudThemesResult, CloudWallPaperRecord, CloudWallPapersResult, PeerColorOptionRecord,
     PeerColorsResult, PeerProfileColorOptionRecord, PeerProfileColorSet, PeerProfileColorsResult,
@@ -492,14 +492,17 @@ pub fn cloud_theme_from_tl(theme: &tl_enums::Theme, self_user_id: u64) -> CloudT
     let tl_enums::Theme::Theme(t) = theme;
     let doc = t.document.as_ref().and_then(document_from_tl);
     let mut settings_map: BTreeMap<CloudThemeType, CloudThemeSettings> = BTreeMap::new();
+    let mut papers = BTreeMap::new();
     if let Some(ref list) = t.settings {
         for item in list {
             let tl_enums::ThemeSettings::ThemeSettings(ts) = item;
             let variant = base_theme_to_cloud_type(&ts.base_theme);
-            let paper = ts
-                .wallpaper
-                .as_ref()
-                .map(|w| wallpaper_from_tl(w).wallpaper);
+            let paper = ts.wallpaper.as_ref().map(|w| {
+                let record = wallpaper_from_tl(w);
+                let paper = record.wallpaper.clone();
+                papers.insert(variant, record);
+                paper
+            });
             let outgoing_messages_colors = ts
                 .message_colors
                 .as_ref()
@@ -533,6 +536,7 @@ pub fn cloud_theme_from_tl(theme: &tl_enums::Theme, self_user_id: u64) -> CloudT
         is_default: t.default,
         for_chat: t.for_chat,
         document: doc,
+        papers,
     }
 }
 
@@ -591,6 +595,87 @@ fn wallpaper_lookup_to_tl(lookup: &WallPaperLookup) -> tl_enums::InputWallPaper 
 // ThemesBackend implementation for LiveSession
 // =============================================================================
 
+/// A wallpaper of one chat in the form of the wallpaper lists.
+fn chat_wallpaper_record(paper: &ChatWallPaper) -> CloudWallPaperRecord {
+    let mut wallpaper = WallPaper::new(paper.id);
+    wallpaper.access_hash = paper.access_hash;
+    wallpaper.slug = paper.slug.clone();
+    if paper.pattern {
+        wallpaper.flags = wallpaper.flags.union(WallPaperFlags::PATTERN);
+    }
+    if paper.dark {
+        wallpaper.flags = wallpaper.flags.union(WallPaperFlags::DARK);
+    }
+    wallpaper.blurred = paper.blur;
+    wallpaper.emoji_id = paper.emoticon.clone();
+    wallpaper.background_colors = paper
+        .colors
+        .iter()
+        .copied()
+        .map(deserialize_tl_color)
+        .collect();
+    if let Some(intensity) = paper.intensity {
+        wallpaper.intensity = intensity;
+    }
+    wallpaper.rotation = (paper.rotation.unwrap_or(0).rem_euclid(360) / 45) * 45;
+    wallpaper.document_id = paper.file.as_ref().map(|file| file.id as u64);
+    CloudWallPaperRecord {
+        wallpaper,
+        motion: paper.motion,
+        is_no_file: paper.file.is_none(),
+        document: paper.file.as_ref().map(|file| CloudDocumentRef {
+            id: file.id,
+            access_hash: file.access_hash,
+            file_reference: file.file_reference.clone(),
+            dc_id: file.dc_id,
+            mime_type: file.mime_type.clone(),
+            size: file.size,
+        }),
+    }
+}
+
+fn chat_wallpaper_of_record(record: &CloudWallPaperRecord) -> ChatWallPaper {
+    let paper = &record.wallpaper;
+    ChatWallPaper {
+        id: paper.id,
+        access_hash: paper.access_hash,
+        slug: paper.slug.clone(),
+        pattern: paper.is_pattern(),
+        dark: paper.is_dark(),
+        blur: paper.blurred,
+        motion: record.motion,
+        colors: paper
+            .background_colors
+            .iter()
+            .copied()
+            .map(serialize_tl_color)
+            .collect(),
+        intensity: Some(paper.intensity),
+        rotation: Some(paper.rotation),
+        emoticon: paper.emoji_id.clone(),
+        file: record.document.as_ref().map(|doc| ChatWallPaperFile {
+            id: doc.id,
+            access_hash: doc.access_hash,
+            file_reference: doc.file_reference.clone(),
+            dc_id: doc.dc_id,
+            mime_type: doc.mime_type.clone(),
+            size: doc.size,
+        }),
+    }
+}
+
+impl LiveSession {
+    /// Shows a chat theme or wallpaper this account has just set, without waiting for the update.
+    fn edit_peer_look(&self, peer_id: i64, edit: impl FnOnce(&mut PeerCommon) + Send) {
+        let peer_id = to_data_peer(PeerId(peer_id));
+        write_session(self, |session| {
+            if let Some(peer) = session.peer_mut(peer_id) {
+                edit(peer.common_mut());
+            }
+        });
+    }
+}
+
 impl ThemesBackend for LiveSession {
     fn get_themes(&self, hash: i64) -> Result<CloudThemesResult, String> {
         let self_uid = read_session(self, |s| s.self_user_id().0);
@@ -620,6 +705,37 @@ impl ThemesBackend for LiveSession {
                 })
             }
         }
+    }
+
+    fn chat_look(&self, peer_id: i64) -> ChatLook {
+        let peer_id = to_data_peer(PeerId(peer_id));
+        read_session(self, |session| {
+            session
+                .peer(peer_id)
+                .map(|peer| ChatLook {
+                    theme_token: peer.common().theme_token.clone(),
+                    wallpaper: peer
+                        .common()
+                        .wallpaper
+                        .as_deref()
+                        .map(chat_wallpaper_record),
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    fn get_theme_by_slug(&self, slug: &str) -> Result<CloudThemeRecord, String> {
+        let self_uid = read_session(self, |s| s.self_user_id().0);
+        let theme = invoke_rpc(
+            self,
+            tl_fns::account::GetTheme {
+                format: CLOUD_THEME_FORMAT.to_owned(),
+                theme: tl_enums::InputTheme::Slug(tl_types::InputThemeSlug {
+                    slug: slug.to_owned(),
+                }),
+            },
+        )?;
+        Ok(cloud_theme_from_tl(&theme, self_uid))
     }
 
     fn get_chat_themes(&self, hash: i64) -> Result<CloudThemesResult, String> {
@@ -830,6 +946,11 @@ impl ThemesBackend for LiveSession {
             }
         };
         let updates = invoke_rpc(self, tl_fns::messages::SetChatTheme { peer, theme })?;
+        let token = match choice {
+            ChatThemeChoice::Empty => String::new(),
+            ChatThemeChoice::Emoticon(token) | ChatThemeChoice::UniqueGift(token) => token.clone(),
+        };
+        self.edit_peer_look(peer_id, |common| common.theme_token = token);
         apply_updates_users_chats(self, &updates);
         self.bridge_state().notify_ui();
         Ok(())
@@ -973,6 +1094,10 @@ impl ThemesBackend for LiveSession {
                 id: from_message_id,
             },
         )?;
+        let shown = (!revert)
+            .then(|| record.map(chat_wallpaper_of_record))
+            .flatten();
+        self.edit_peer_look(peer_id, |common| common.wallpaper = shown.map(Box::new));
         apply_updates_users_chats(self, &updates);
         self.bridge_state().notify_ui();
         Ok(())

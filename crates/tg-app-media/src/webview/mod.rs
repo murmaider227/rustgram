@@ -34,19 +34,22 @@ mod tests_wire2;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::TryRecvError;
 
 use egui::{Key, Modifiers, ViewportCommand};
+use tg_lang::tr;
 use tg_theme::Palette as TgPalette;
 
 use crate::webview::backend::{
     AppWebViewCallbacks, AppWebViewEvent, ClipboardAccess, ExternalOpener, PlatformExternalOpener,
-    WebViewBackend, WebViewRequest,
+    WebDownloadStep, WebViewBackend, WebViewRequest,
 };
 use crate::webview::instant_view::InstantViewWindow;
 use crate::webview::mini_app::MiniAppWindow;
 use crate::webview::mock::{MockWebViewBackend, SAMPLE_BOT_ID, SAMPLE_IV_URL};
 use crate::webview::runtime_error::RuntimeErrorKind;
 use crate::webview::theme::{build_webview_theme_params, tg_palette_for_mode};
+use tg_app_core::core_types::platform_call::PLATFORM_CALL_REPAINT_INTERVAL;
 use tg_app_core::stand_in::theme::ThemeMode;
 
 /// Top-level coordinator hosting both the Instant View window and Bot Mini App panel
@@ -61,6 +64,9 @@ pub struct AppWebViewHost {
     instant_view: Option<InstantViewWindow>,
     mini_app: Option<MiniAppWindow>,
     bot_storage_dir: Option<PathBuf>,
+    save_dir: Option<PathBuf>,
+    /// Downloads of Mini Apps that are closed.
+    left_downloads: Vec<mini_app::LeftDownload>,
     iv_cache_dir: Option<PathBuf>,
     recent_events: Vec<AppWebViewEvent>,
     passcode_locked: bool,
@@ -102,6 +108,8 @@ impl AppWebViewHost {
             instant_view: None,
             mini_app: None,
             bot_storage_dir: None,
+            save_dir: None,
+            left_downloads: Vec::new(),
             iv_cache_dir: None,
             recent_events: Vec::new(),
             passcode_locked: false,
@@ -125,6 +133,20 @@ impl AppWebViewHost {
         if let Some(ma) = &mut self.mini_app {
             ma.set_bot_storage_dir(dir);
         }
+    }
+
+    /// The folder of Settings the files of a Mini App are saved to.
+    pub fn set_save_directory(&mut self, dir: PathBuf) {
+        self.save_dir = Some(dir);
+        if let Some(ma) = &mut self.mini_app {
+            ma.set_save_dir(self.save_dir.clone());
+        }
+    }
+
+    /// The folder of [`Self::set_save_directory`].
+    #[must_use]
+    pub fn save_directory(&self) -> Option<&std::path::Path> {
+        self.save_dir.as_deref()
     }
 
     /// Installs application callbacks for `tg://` links, media viewer, channels, share, and toasts.
@@ -263,6 +285,7 @@ impl AppWebViewHost {
         if let Some(existing) = self.mini_app.take() {
             let mut ex = existing;
             ex.close_immediately();
+            self.left_downloads.extend(ex.take_running_downloads());
         }
         match self.backend.request_web_view(request) {
             Ok(launch) => {
@@ -274,6 +297,7 @@ impl AppWebViewHost {
                 {
                     win.set_bot_storage_dir(Some(dir));
                 }
+                win.set_save_dir(self.save_dir.clone());
                 self.mini_app = Some(win);
             }
             Err(err) => {
@@ -309,6 +333,7 @@ impl AppWebViewHost {
     pub fn close_mini_app(&mut self) {
         if let Some(mut ma) = self.mini_app.take() {
             ma.close_immediately();
+            self.left_downloads.extend(ma.take_running_downloads());
         }
     }
 
@@ -337,6 +362,7 @@ impl AppWebViewHost {
             return;
         }
         self.sync_theme(theme_mode);
+        self.poll_left_downloads(ctx);
 
         // Developer / preview shortcuts from the main window:
         // Ctrl+Shift+I -> Open sample Instant View window
@@ -385,8 +411,33 @@ impl AppWebViewHost {
             );
             if ma.is_open() {
                 self.mini_app = Some(ma);
+            } else {
+                self.left_downloads.extend(ma.take_running_downloads());
             }
             self.process_events(evs, Some(ctx));
+        }
+    }
+
+    /// Tells how the downloads of closed Mini Apps ended.
+    fn poll_left_downloads(&mut self, ctx: &egui::Context) {
+        let mut notes = Vec::new();
+        self.left_downloads.retain(|(name, steps)| {
+            loop {
+                let message = match steps.try_recv() {
+                    Ok(WebDownloadStep::Progress { .. }) => continue,
+                    Err(TryRecvError::Empty) => return true,
+                    Ok(WebDownloadStep::Done { .. }) => format!("{name} is downloaded."),
+                    Ok(WebDownloadStep::Failed) | Err(TryRecvError::Disconnected) => {
+                        tr::lng_bot_download_failed("").trim().to_owned()
+                    }
+                };
+                notes.push(AppWebViewEvent::Toast { message });
+                return false;
+            }
+        });
+        self.process_events(notes, Some(ctx));
+        if !self.left_downloads.is_empty() {
+            ctx.request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL);
         }
     }
 
@@ -394,6 +445,7 @@ impl AppWebViewHost {
     pub fn on_exit(&mut self) {
         self.close_instant_view();
         self.close_mini_app();
+        self.left_downloads.clear();
     }
 
     fn process_events(&mut self, events: Vec<AppWebViewEvent>, ctx: Option<&egui::Context>) {
