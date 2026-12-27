@@ -382,6 +382,48 @@ impl SessionController {
         }
     }
 
+    /// Every chat on screen and on the way back.
+    pub(crate) fn shown_peers(&self) -> Vec<PeerId> {
+        let sections = self.main_section.iter().chain(&self.third_section);
+        let behind = self
+            .stack
+            .iter()
+            .flat_map(|item| std::iter::once(&item.memento).chain(&item.third_section));
+        let mut peers: Vec<PeerId> = sections
+            .chain(behind)
+            .filter_map(SectionMemento::peer_id)
+            .collect();
+        if !self.active_peer.is_zero() {
+            peers.push(self.active_peer);
+        }
+        peers.sort_unstable_by_key(|peer| peer.0);
+        peers.dedup();
+        peers
+    }
+
+    /// The chat `old` became `new` (`HistoryWidget::handlePeerMigration`): what is on screen and
+    /// on the way back stays where it is and shows `new`.
+    pub(crate) fn replace_peer(&mut self, old: PeerId, new: PeerId) {
+        if self.active_peer == old {
+            self.active_peer = new;
+            if self.active_msg_id.0 > 0 {
+                self.active_msg_id = MsgId::SHOW_AT_UNREAD;
+            }
+        }
+        let behind = self
+            .stack
+            .iter_mut()
+            .flat_map(|item| std::iter::once(&mut item.memento).chain(&mut item.third_section));
+        for section in self
+            .main_section
+            .iter_mut()
+            .chain(&mut self.third_section)
+            .chain(behind)
+        {
+            section.replace_peer(old, new);
+        }
+    }
+
     /// Shows a general section memento (`SessionController::showSection` / `MainWidget::showNewSection`).
     pub fn show_section(&mut self, memento: SectionMemento, params: SectionShow) {
         if let SectionMemento::PeerHistory { peer_id, msg_id } = memento {

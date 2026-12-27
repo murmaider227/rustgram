@@ -228,6 +228,7 @@ impl CreateGroupBoxState {
                         )
                         .error(self.error.is_some())
                         .width((ui.available_width() - 34.0).max(120.0))
+                        .main_field()
                         .show(ui);
                         // `setMaxLength(kMaxGroupChannelTitle)` without a visible counter.
                         if self.name.chars().count() > MAX_GROUP_CHANNEL_TITLE {
@@ -539,6 +540,7 @@ impl CreateChannelBoxState {
                         )
                         .max_length(MAX_GROUP_CHANNEL_TITLE)
                         .error(self.error.is_some())
+                        .main_field()
                         .show(ui);
                     });
                 });
@@ -612,6 +614,7 @@ impl CreateChannelBoxState {
                         )
                         .max_length(MAX_USERNAME_LENGTH)
                         .error(uname_err)
+                        .main_field()
                         .show(ui);
                         if resp.changed() || !self.username.is_empty() {
                             self.check_username(backend);

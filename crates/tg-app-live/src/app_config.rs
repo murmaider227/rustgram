@@ -1,8 +1,9 @@
 //! The server's app config (`help.getAppConfig`) as far as the session needs it.
 //!
 //! Port of `Main::AppConfig` (`main/main_app_config.cpp`): requested at start, every hour and on
-//! `updateConfig`. Only `ignore_restriction_reasons` (`updateIgnoredRestrictionReasons`) is read
-//! here; the wallet reads its own keys (`wallet.rs`).
+//! `updateConfig`. Only `ignore_restriction_reasons` (`updateIgnoredRestrictionReasons`) and
+//! `forum_upgrade_participants_min` (`EnableForumMinMembers`) are read here; the wallet reads its
+//! own keys (`wallet.rs`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -27,6 +28,15 @@ pub fn ignored_restriction_reasons(values: &BTreeMap<String, AppConfigValue>) ->
             })
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// `forum_upgrade_participants_min`, 200 when missing.
+#[must_use]
+pub fn topics_min_members(values: &BTreeMap<String, AppConfigValue>) -> i32 {
+    match values.get("forum_upgrade_participants_min") {
+        Some(AppConfigValue::Number(members)) => *members as i32,
+        _ => 200,
     }
 }
 
@@ -66,14 +76,15 @@ pub fn start(live: &LiveSession) {
                 return;
             };
             let loaded = config.hash != 0 || !config.values.is_empty();
-            if loaded
-                && session
-                    .write()
-                    .await
-                    .set_ignored_restriction_reasons(ignored)
-            {
-                bridge.mark_views_changed();
-                bridge.notify_ui();
+            if loaded {
+                let mut session = session.write().await;
+                session.set_topics_min_members(topics_min_members(&config.values));
+                let changed = session.set_ignored_restriction_reasons(ignored);
+                drop(session);
+                if changed {
+                    bridge.mark_views_changed();
+                    bridge.notify_ui();
+                }
             }
             drop((session, bridge));
 
@@ -116,5 +127,13 @@ mod tests {
         ]);
         assert_eq!(ignored_restriction_reasons(&values), ["terms", "sensitive"]);
         assert!(ignored_restriction_reasons(&BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn reads_how_many_members_topics_need() {
+        let key = "forum_upgrade_participants_min".to_owned();
+        let values = BTreeMap::from([(key, AppConfigValue::Number(2.0))]);
+        assert_eq!(topics_min_members(&values), 2);
+        assert_eq!(topics_min_members(&BTreeMap::new()), 200);
     }
 }

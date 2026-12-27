@@ -625,6 +625,7 @@ pub fn render_local_passcode_section(
                         InputFieldStyle::default_input(colors),
                     )
                     .password(true)
+                    .main_field()
                     .show(ui);
                     render_strength_meter(ui, &state.new_input, colors);
                     ui.add_space(6.0);
@@ -746,6 +747,7 @@ pub fn render_local_passcode_section(
             )
             .password(true)
             .error(state.error.is_some())
+            .main_field()
             .show(ui);
             if let Some(err) = &state.error {
                 ui.add_space(4.0);
@@ -865,6 +867,7 @@ pub fn render_local_passcode_section(
                 InputFieldStyle::default_input(colors),
             )
             .password(true)
+            .main_field()
             .show(ui);
             render_strength_meter(ui, &state.new_input, colors);
             ui.add_space(6.0);

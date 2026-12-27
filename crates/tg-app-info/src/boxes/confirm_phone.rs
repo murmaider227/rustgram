@@ -177,6 +177,7 @@ impl ConfirmPhoneCodeBoxState {
             InputFieldStyle::default_input(colors),
         )
         .error(self.error.is_some())
+        .main_field()
         .show(ui);
         field_resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Verification code"));
 

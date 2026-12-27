@@ -220,6 +220,7 @@ impl VerifyPeersBoxState {
                     "Search users, groups, or channels",
                     InputFieldStyle::default_input(colors),
                 )
+                .main_field()
                 .show(ui);
                 ui.add_space(8.0);
 
@@ -379,6 +380,7 @@ impl VerifyPeersBoxState {
                         InputFieldStyle::default_input(colors),
                     )
                     .error(len > BOT_VERIFY_DESCRIPTION_LIMIT)
+                    .main_field()
                     .show(ui);
                 }
             }

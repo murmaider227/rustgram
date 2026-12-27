@@ -119,6 +119,8 @@ pub struct Session {
     ttl_viewed: FxHashSet<FullMsgId>,
     /// `ignore_restriction_reasons` of the app config, sorted.
     ignored_restriction_reasons: Vec<String>,
+    /// `forum_upgrade_participants_min` of the app config, once it is here.
+    topics_min_members: Option<i32>,
     /// Bumped by every accessor that can change a peer (usernames, loaded state).
     peers_generation: u64,
     /// Lowercased username -> peer, rebuilt on lookup when `peers_generation` moved.
@@ -211,6 +213,7 @@ impl Session {
             ttl_destroy_at: FxHashMap::default(),
             ttl_viewed: FxHashSet::default(),
             ignored_restriction_reasons: Vec::new(),
+            topics_min_members: None,
             peers_generation: 0,
             username_index: Mutex::new(UsernameIndex::default()),
             message_budget: Some(DEFAULT_MESSAGE_BUDGET),
@@ -833,6 +836,27 @@ impl Session {
             }
         }
         peer_id
+    }
+
+    /// How many members a group needs before topics can be switched on (`EnableForumMinMembers`);
+    /// `None` while the app config is not here.
+    #[must_use]
+    pub const fn topics_min_members(&self) -> Option<i32> {
+        self.topics_min_members
+    }
+
+    /// Takes over `forum_upgrade_participants_min` of the app config.
+    pub const fn set_topics_min_members(&mut self, members: i32) {
+        self.topics_min_members = Some(members);
+    }
+
+    /// The basic group a megagroup came from, when the current account is in the megagroup
+    /// (`PeerData::migrateFrom`).
+    #[must_use]
+    pub fn migrated_from(&self, peer_id: PeerId) -> Option<PeerId> {
+        let from = self.peers.get(&peer_id)?.as_channel()?.migrated_from()?;
+        let from = PeerId::from_chat(from);
+        (self.migrate_to_or_self(from) == peer_id).then_some(from)
     }
 
     /// Checks `CanSendAnyOf` for `peer_id` using this session's `SendCheckContext`.
@@ -2270,8 +2294,12 @@ impl Session {
         };
         // `History::shouldBeInChatList` (`history/history.cpp:3464-3466`): a history whose
         // folder is not known yet could belong to the archive, so it stays out of every list
-        // until its dialog entry arrives.
-        if !history.in_chat_list || !history.folder_known() {
+        // until its dialog entry arrives. A basic group that became a supergroup never comes
+        // back (`peer->migrateTo()`), whatever arrives for it later.
+        if !history.in_chat_list
+            || !history.folder_known()
+            || self.migrate_to_or_self(peer_id) != peer_id
+        {
             let key = DialogKey::History(peer_id);
             self.main_list.remove_entry(key);
             self.archive.chats_list.remove_entry(key);

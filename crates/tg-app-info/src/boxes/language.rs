@@ -75,6 +75,7 @@ impl LanguageBoxState {
             strings::SEARCH_LANGUAGES_PH,
             InputFieldStyle::rounded_search(colors),
         )
+        .main_field()
         .show(ui);
         ui.add_space(8.0);
 

@@ -5703,6 +5703,7 @@ fn context_menu_icon(id: &str, fallback: Option<IconKind>) -> Option<tg_ui::tg_s
             st::menu_icon_delete
         }
         "select" => st::menu_icon_select,
+        "reschedule" => st::menu_icon_reschedule,
         "report" | "report_msg_reaction" => st::menu_icon_report,
         "save_as" => st::menu_icon_download,
         "draw_to_reply" => st::menu_icon_draw,

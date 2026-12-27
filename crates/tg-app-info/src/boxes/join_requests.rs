@@ -251,6 +251,7 @@ impl JoinRequestsBoxState {
             "Search requests",
             InputFieldStyle::default_input(colors),
         )
+        .main_field()
         .show(ui);
         ui.add_space(6.0);
 

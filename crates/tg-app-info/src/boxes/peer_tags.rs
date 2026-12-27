@@ -136,6 +136,7 @@ impl EditTagControl {
             InputFieldStyle::default_input(colors),
         )
         .max_length(MAX_PEER_TAG_RANK_LEN)
+        .main_field()
         .show(ui);
 
         // Enforce live emoji removal while typing (preserving interior space while editing).

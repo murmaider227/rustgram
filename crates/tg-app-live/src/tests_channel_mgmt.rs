@@ -934,3 +934,300 @@ fn deactivate_usernames_stickers_paid_price_discussion_delete_chat_and_admins_wi
         BOOL_FALSE_ID
     );
 }
+
+// ---------------------------------------------------------------------------
+// A basic group: its settings that only a supergroup has (`ApiWrap::migrateChat`)
+// ---------------------------------------------------------------------------
+
+const NEW_CID: ChannelId = ChannelId(7_100);
+
+fn new_group_pid() -> PeerId {
+    from_data_peer(DataPeerId::from_channel(NEW_CID))
+}
+
+/// The server's answer to `messages.migrateChat` for the basic group of [`make_fixture`].
+fn migration_answer(f: &TestFixture) -> tl_enums::Updates {
+    let new = NEW_CID.0 as i64;
+    let old = tl_types::Chat {
+        creator: true,
+        left: false,
+        deactivated: true,
+        call_active: false,
+        call_not_empty: false,
+        noforwards: false,
+        id: f.basic_chat_id.0 as i64,
+        title: "Demo Basic Group".to_owned(),
+        photo: tl_enums::ChatPhoto::Empty,
+        participants_count: 4,
+        date: 1_700_000_000,
+        version: 2,
+        migrated_to: Some(tl_enums::InputChannel::InputChannel(
+            tl_types::InputChannel {
+                channel_id: new,
+                access_hash: 77,
+            },
+        )),
+        admin_rights: None,
+        default_banned_rights: None,
+    };
+    let mut supergroup = synthetic_tl_channel(new, 77, "Demo Basic Group", true);
+    if let tl_enums::Chat::Channel(channel) = &mut supergroup {
+        channel.username = None;
+    }
+    tl_enums::Updates::Updates(tl_types::Updates {
+        updates: Vec::new(),
+        users: Vec::new(),
+        chats: vec![tl_enums::Chat::Chat(old), supergroup],
+        date: 1_700_000_100,
+        seq: 0,
+    })
+}
+
+fn answer_migration(f: &TestFixture) {
+    f.rpc.enqueue_ok(
+        tl_fns::messages::MigrateChat::CONSTRUCTOR_ID,
+        &migration_answer(f),
+    );
+}
+
+fn migrations(f: &TestFixture) -> usize {
+    f.rpc.calls_of::<tl_fns::messages::MigrateChat>().len()
+}
+
+fn new_input() -> tl_enums::InputChannel {
+    tl_enums::InputChannel::InputChannel(tl_types::InputChannel {
+        channel_id: NEW_CID.0 as i64,
+        access_hash: 77,
+    })
+}
+
+#[test]
+fn topics_of_a_basic_group_are_switched_on_in_the_supergroup_it_becomes() {
+    let mut f = make_fixture();
+    answer_migration(&f);
+    f.rpc.enqueue_ok(
+        tl_fns::channels::ToggleForum::CONSTRUCTOR_ID,
+        &empty_updates(),
+    );
+    assert_eq!(f.live.migrated_to(f.basic_chat_pid), None);
+
+    f.live
+        .toggle_channel_forum(f.basic_chat_pid, true, true)
+        .expect("topics");
+
+    let calls = f.rpc.calls_matching(&[
+        tl_fns::messages::MigrateChat::CONSTRUCTOR_ID,
+        tl_fns::channels::ToggleForum::CONSTRUCTOR_ID,
+    ]);
+    assert_eq!(calls.len(), 2, "first the supergroup, then its topics");
+    assert_eq!(
+        tl_fns::messages::MigrateChat::from_bytes(&calls[0].1)
+            .expect("decode")
+            .chat_id,
+        f.basic_chat_id.0 as i64
+    );
+    let toggle = tl_fns::channels::ToggleForum::from_bytes(&calls[1].1).expect("decode");
+    assert_eq!(toggle.channel, new_input());
+    assert!(toggle.enabled && toggle.tabs);
+    assert_eq!(f.live.migrated_to(f.basic_chat_pid), Some(new_group_pid()));
+    assert!(
+        f.live
+            .channel_management_state(new_group_pid())
+            .expect("state")
+            .is_forum
+    );
+
+    // What still knows the old group goes on with the new one, without a second migration.
+    f.rpc.enqueue_ok(
+        tl_fns::channels::ToggleForum::CONSTRUCTOR_ID,
+        &empty_updates(),
+    );
+    f.live
+        .toggle_channel_forum(f.basic_chat_pid, false, false)
+        .expect("topics off");
+    assert_eq!(migrations(&f), 1);
+}
+
+#[test]
+fn a_group_too_small_for_topics_stays_a_basic_group_and_says_why() {
+    let mut f = make_fixture();
+    f.live.write_session(|s| s.set_topics_min_members(200));
+    let refused = f
+        .live
+        .toggle_channel_forum(f.basic_chat_pid, true, true)
+        .expect_err("four members");
+    assert_eq!(
+        refused,
+        tg_lang::tr::lng_forum_topics_not_enough(200).replace("**", "")
+    );
+    assert_eq!(migrations(&f), 0, "it cannot be undone");
+}
+
+#[test]
+fn settings_a_basic_group_has_do_not_turn_it_into_a_supergroup() {
+    let mut f = make_fixture();
+    let group = f.basic_chat_pid;
+    let state = f.live.channel_management_state(group).expect("state");
+    assert!(state.pre_history_hidden, "always hidden in a basic group");
+
+    f.live.toggle_pre_history_hidden(group, true).expect("same");
+    f.live
+        .toggle_channel_forum(group, false, false)
+        .expect("same");
+    f.live
+        .set_boosts_to_unblock_restrictions(group, 0)
+        .expect("same");
+
+    f.rpc.enqueue_ok(
+        tl_fns::messages::EditChatDefaultBannedRights::CONSTRUCTOR_ID,
+        &empty_updates(),
+    );
+    f.live
+        .update_default_permissions(group, tg_data::ChatBannedRights::SEND_POLLS, 0)
+        .expect("permissions");
+    f.rpc.enqueue_ok(
+        tl_fns::messages::SetHistoryTTL::CONSTRUCTOR_ID,
+        &empty_updates(),
+    );
+    f.live.set_auto_delete_ttl(group, 86_400).expect("timer");
+    f.rpc.enqueue_ok(
+        tl_fns::messages::ToggleNoForwards::CONSTRUCTOR_ID,
+        &empty_updates(),
+    );
+    f.live
+        .update_peer_info(
+            group,
+            tg_app_core::info::backend::UpdatePeerInfoRequest {
+                title: "Demo Basic Group".to_owned(),
+                description: String::new(),
+                is_public: false,
+                username: None,
+                no_forwards: true,
+            },
+        )
+        .expect("restrict saving");
+    assert_eq!(migrations(&f), 0);
+}
+
+#[test]
+fn slow_mode_history_and_a_public_link_need_a_supergroup() {
+    type Save = fn(&mut LiveSession, PeerId) -> Result<(), String>;
+    let cases: [(u32, Save); 4] = [
+        (
+            tl_fns::channels::ToggleSlowMode::CONSTRUCTOR_ID,
+            |live, group| {
+                live.update_default_permissions(group, tg_data::ChatBannedRights::empty(), 30)
+            },
+        ),
+        (
+            tl_fns::channels::TogglePreHistoryHidden::CONSTRUCTOR_ID,
+            |live, group| live.toggle_pre_history_hidden(group, false),
+        ),
+        (
+            tl_fns::channels::SetBoostsToUnblockRestrictions::CONSTRUCTOR_ID,
+            |live, group| live.set_boosts_to_unblock_restrictions(group, 1),
+        ),
+        (
+            tl_fns::channels::UpdateUsername::CONSTRUCTOR_ID,
+            |live, group| {
+                live.update_peer_info(
+                    group,
+                    tg_app_core::info::backend::UpdatePeerInfoRequest {
+                        title: "Demo Basic Group".to_owned(),
+                        description: String::new(),
+                        is_public: true,
+                        username: Some("demo_link".to_owned()),
+                        no_forwards: false,
+                    },
+                )
+            },
+        ),
+    ];
+    for (request, save) in cases {
+        let mut f = make_fixture();
+        answer_migration(&f);
+        f.rpc.enqueue_ok(
+            tl_fns::messages::EditChatDefaultBannedRights::CONSTRUCTOR_ID,
+            &empty_updates(),
+        );
+        if request == tl_fns::channels::UpdateUsername::CONSTRUCTOR_ID {
+            f.rpc.enqueue_ok(request, &true);
+        } else {
+            f.rpc.enqueue_ok(request, &empty_updates());
+        }
+        let group = f.basic_chat_pid;
+        save(&mut f.live, group).unwrap_or_else(|e| panic!("{request:#x}: {e}"));
+        assert_eq!(migrations(&f), 1, "{request:#x}");
+        assert_eq!(f.rpc.calls_matching(&[request]).len(), 1, "{request:#x}");
+    }
+}
+
+#[test]
+fn only_an_unusual_choice_of_admin_rights_needs_a_supergroup() {
+    use tg_data::ChatAdminRights;
+    let mut f = make_fixture();
+    let member = DataUserId(300);
+    f.live.write_session(|s| {
+        let mut user = User::new(member, false);
+        user.access_hash = 5;
+        s.upsert_user(user, PeerUpdateFlags::empty());
+    });
+    let member = from_data_peer(DataPeerId::from_user(member));
+    let group = f.basic_chat_pid;
+
+    f.rpc
+        .enqueue_ok(tl_fns::messages::EditChatAdmin::CONSTRUCTOR_ID, &true);
+    f.live
+        .update_admin_rights(group, member, ChatAdminRights::BASIC_GROUP, String::new())
+        .expect("administrator");
+    assert_eq!(migrations(&f), 0);
+    assert_eq!(f.rpc.calls_of::<tl_fns::messages::EditChatAdmin>().len(), 1);
+
+    answer_migration(&f);
+    f.rpc.enqueue_ok(
+        tl_fns::channels::EditAdmin::CONSTRUCTOR_ID,
+        &empty_updates(),
+    );
+    f.live
+        .update_admin_rights(group, member, ChatAdminRights::BAN_USERS, String::new())
+        .expect("may only ban");
+    assert_eq!(migrations(&f), 1);
+    let calls = f.rpc.calls_of::<tl_fns::channels::EditAdmin>();
+    let sent = tl_fns::channels::EditAdmin::from_bytes(&calls[0].1).expect("decode");
+    assert_eq!(sent.channel, new_input());
+}
+
+#[test]
+fn a_basic_group_becomes_a_supergroup_to_be_the_discussion_of_a_channel() {
+    let mut f = make_fixture();
+    answer_migration(&f);
+    f.rpc
+        .enqueue_ok(tl_fns::channels::SetDiscussionGroup::CONSTRUCTOR_ID, &true);
+    let (channel, group) = (f.broadcast_pid, f.basic_chat_pid);
+    f.live
+        .set_linked_discussion(channel, Some(group))
+        .expect("link");
+    let calls = f.rpc.calls_of::<tl_fns::channels::SetDiscussionGroup>();
+    let sent = tl_fns::channels::SetDiscussionGroup::from_bytes(&calls[0].1).expect("decode");
+    assert_eq!(sent.group, new_input());
+    assert_eq!(migrations(&f), 1);
+}
+
+#[test]
+fn a_refused_migration_keeps_its_error_type() {
+    let mut f = make_fixture();
+    f.rpc.enqueue_rpc_err(
+        tl_fns::messages::MigrateChat::CONSTRUCTOR_ID,
+        400,
+        "CHANNELS_TOO_MUCH",
+    );
+    let raw = f
+        .live
+        .toggle_channel_forum(f.basic_chat_pid, true, true)
+        .expect_err("refused");
+    assert_eq!(
+        tg_app_core::user_error::group_setting(&raw),
+        tg_app_core::user_error::channels_limit_box()
+    );
+    assert!(f.rpc.calls_of::<tl_fns::channels::ToggleForum>().is_empty());
+}

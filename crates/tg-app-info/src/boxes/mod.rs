@@ -342,11 +342,88 @@ impl BoxKind {
     }
 }
 
+/// Whether a setting was saved; tells the user when it was not.
+fn saved(events: &mut Vec<BoxEvent>, result: Result<(), String>) -> bool {
+    saved_value(events, result).is_some()
+}
+
+/// The answer to a request of a box; tells the user when there is none.
+fn saved_value<T>(events: &mut Vec<BoxEvent>, result: Result<T, String>) -> Option<T> {
+    result
+        .map_err(|raw| {
+            events.push(BoxEvent::Refused(tg_app_core::user_error::group_setting(
+                &raw,
+            )));
+        })
+        .ok()
+}
+
+impl BoxKind {
+    /// The group or channel whose settings the box edits.
+    fn edited_peer_mut(&mut self) -> Option<&mut PeerId> {
+        Some(match self {
+            Self::EditPermissions(s) => &mut s.peer_id,
+            Self::AdminsList(s) => &mut s.peer_id,
+            Self::EditAdminRights(s) => &mut s.peer_id,
+            Self::EditPeerTag(s) => &mut s.peer_id,
+            Self::AutoDeleteTimer(s) => &mut s.peer_id,
+            Self::DeleteChat(s) => &mut s.peer_id,
+            Self::EditInviteLinks(s) => &mut s.peer_id,
+            Self::JoinRequests(s) => &mut s.peer_id,
+            Self::EditPeerColor(s) => &mut s.peer_id,
+            Self::OwnershipTransfer(s) => &mut s.peer_id,
+            Self::EmojiUserpic(s) => &mut s.peer_id,
+            Self::EditPeerReactions(s) => &mut s.peer_id,
+            Self::WelcomeMessages(s) => &mut s.section.peer_id,
+            Self::EditHistoryVisibility(s) => &mut s.peer_id,
+            Self::EditGroupStickers(s) => &mut s.peer_id,
+            Self::PeerList(s) => match &mut s.purpose {
+                PeerListPurpose::AddMembers { group_id } => group_id,
+                PeerListPurpose::PickAdmin { peer_id } => peer_id,
+                _ => return None,
+            },
+            Self::PhotoCrop { target_peer, .. } => target_peer.as_mut()?,
+            Self::Confirm(s) => match &mut s.tag {
+                ConfirmTag::LeavePeer(peer_id) => peer_id,
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Goes on with the supergroup when the basic group became one (`SubscribeToMigration`).
+    fn follow_migration(&mut self, backend: &dyn InfoBackend) {
+        if let Self::EditPeerInfo(s) = self {
+            if let Some(supergroup) = backend.migrated_to(s.peer_id) {
+                s.migrated(supergroup);
+            }
+            return;
+        }
+        let Some(peer_id) = self.edited_peer_mut() else {
+            return;
+        };
+        let Some(supergroup) = backend.migrated_to(*peer_id) else {
+            return;
+        };
+        *peer_id = supergroup;
+        match self {
+            // Their lists are those of the old group.
+            Self::EditInviteLinks(s) => s.loaded = false,
+            Self::JoinRequests(s) => s.loaded = false,
+            Self::WelcomeMessages(s) => s.section.loaded = false,
+            Self::EditHistoryVisibility(s) => s.is_legacy = false,
+            _ => {}
+        }
+    }
+}
+
 /// High-level outcomes emitted by [`BoxHost::show`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxEvent {
     /// Display a transient toast message.
     Toast(String),
+    /// The server refused what a box wanted to save.
+    Refused(tg_app_core::user_error::UserFacingError),
     /// A new peer (contact, group, or channel) was created and should be opened.
     PeerCreated(PeerId),
     /// A peer's profile or settings were updated.
@@ -738,6 +815,10 @@ impl BoxHost {
             return events;
         }
 
+        for entry in &mut self.stack {
+            entry.kind.follow_migration(&*backend);
+        }
+
         let escape_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
         let current_frame = ctx.cumulative_frame_nr();
         let contacts = backend.contacts();
@@ -756,6 +837,7 @@ impl BoxHost {
         let top_idx = self.stack.len() - 1;
         for (idx, entry) in self.stack.iter_mut().enumerate() {
             let is_top = idx == top_idx;
+            tg_ui::widgets::input_field::cover_fields(ctx, !is_top);
             let progress = entry.enter_anim.sample(now, 1.0);
             if entry.enter_anim.animating() {
                 ctx.request_repaint();
@@ -1041,6 +1123,8 @@ impl BoxHost {
                 });
         }
 
+        tg_ui::widgets::input_field::cover_fields(ctx, false);
+
         if triggered_action.is_none()
             && let Some(top) = self.stack.last()
             && current_frame > top.opened_frame
@@ -1237,7 +1321,7 @@ impl BoxHost {
             },
             BoxKind::EditPeerInfo(s) if action_id == "save" => {
                 let pid = s.peer_id;
-                if s.submit(backend).is_ok() {
+                if saved(events, s.submit(backend)) {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast(strings::TOAST_SAVED_CHANGES.to_owned()));
                     should_pop = true;
@@ -1245,7 +1329,7 @@ impl BoxHost {
             }
             BoxKind::EditPermissions(s) if action_id == "save" => {
                 let pid = s.peer_id;
-                if s.submit(backend).is_ok() {
+                if saved(events, s.submit(backend)) {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast(
                         strings::TOAST_PERMISSIONS_UPDATED.to_owned(),
@@ -1263,11 +1347,11 @@ impl BoxHost {
             }
             BoxKind::EditAdminRights(s) => {
                 let pid = s.peer_id;
-                if action_id == "save" && s.submit(backend).is_ok() {
+                if action_id == "save" && saved(events, s.submit(backend)) {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast(strings::TOAST_ADMIN_UPDATED.to_owned()));
                     should_pop = true;
-                } else if action_id == "dismiss" && s.dismiss_admin(backend).is_ok() {
+                } else if action_id == "dismiss" && saved(events, s.dismiss_admin(backend)) {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast(strings::TOAST_ADMIN_DISMISSED.to_owned()));
                     should_pop = true;
@@ -1276,7 +1360,7 @@ impl BoxHost {
             BoxKind::EditPeerTag(s) => {
                 let pid = s.peer_id;
                 if action_id == "save"
-                    && let Ok(saved) = s.submit(backend)
+                    && let Some(saved) = saved_value(events, s.submit(backend))
                 {
                     events.push(BoxEvent::PeerUpdated(pid));
                     let msg = if saved.is_empty() {
@@ -1293,7 +1377,9 @@ impl BoxHost {
                 if action_id == "disable" {
                     s.selected_ttl = 0;
                 }
-                if (action_id == "save" || action_id == "disable") && s.submit(backend).is_ok() {
+                if (action_id == "save" || action_id == "disable")
+                    && saved(events, s.submit(backend))
+                {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast(strings::TOAST_TTL_UPDATED.to_owned()));
                     should_pop = true;
@@ -1301,7 +1387,9 @@ impl BoxHost {
             }
             BoxKind::PeerList(s) if action_id == "confirm" => match s.purpose.clone() {
                 PeerListPurpose::AddMembers { group_id } => {
-                    if let Ok(added) = backend.add_members(group_id, &s.selected) {
+                    if let Some(added) =
+                        saved_value(events, backend.add_members(group_id, &s.selected))
+                    {
                         events.push(BoxEvent::PeerUpdated(group_id));
                         events.push(BoxEvent::Toast(format!("Added {added} member(s)")));
                         should_pop = true;
@@ -1309,7 +1397,7 @@ impl BoxHost {
                 }
                 PeerListPurpose::LinkDiscussion { channel_id } => {
                     let chosen = s.selected.first().copied();
-                    if backend.set_linked_discussion(channel_id, chosen).is_ok() {
+                    if saved(events, backend.set_linked_discussion(channel_id, chosen)) {
                         events.push(BoxEvent::PeerUpdated(channel_id));
                         events.push(BoxEvent::Toast(
                             strings::TOAST_DISCUSSION_UPDATED.to_owned(),
@@ -1541,7 +1629,7 @@ impl BoxHost {
                 }
                 "save_link" => {
                     let pid = s.peer_id;
-                    if s.submit_editor(backend).is_ok() {
+                    if saved_value(events, s.submit_editor(backend)).is_some() {
                         events.push(BoxEvent::PeerUpdated(pid));
                         events.push(BoxEvent::Toast("Invite link saved".to_owned()));
                         should_refresh_modal = true;
@@ -1558,12 +1646,12 @@ impl BoxHost {
             BoxKind::JoinRequests(s) => {
                 let pid = s.peer_id;
                 if action_id == "approve_all" {
-                    if let Ok(n) = s.decide_all(true, backend) {
+                    if let Some(n) = saved_value(events, s.decide_all(true, backend)) {
                         events.push(BoxEvent::PeerUpdated(pid));
                         events.push(BoxEvent::Toast(format!("Approved {n} join request(s)")));
                     }
                 } else if action_id == "dismiss_all"
-                    && let Ok(n) = s.decide_all(false, backend)
+                    && let Some(n) = saved_value(events, s.decide_all(false, backend))
                 {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast(format!("Dismissed {n} join request(s)")));
@@ -1575,12 +1663,12 @@ impl BoxHost {
                     s.profile_color_index = None;
                     s.profile_background_emoji_id = 0;
                     s.custom_emoji_input.clear();
-                    if s.submit(backend).is_ok() {
+                    if saved(events, s.submit(backend)) {
                         events.push(BoxEvent::PeerUpdated(pid));
                         events.push(BoxEvent::Toast("Profile color reset".to_owned()));
                         should_pop = true;
                     }
-                } else if action_id == "apply_color" && s.submit(backend).is_ok() {
+                } else if action_id == "apply_color" && saved(events, s.submit(backend)) {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast("Appearance updated".to_owned()));
                     should_pop = true;
@@ -1663,7 +1751,7 @@ impl BoxHost {
             }
             BoxKind::EmojiUserpic(s) if action_id == "save_emoji_userpic" => {
                 let pid = s.peer_id;
-                if s.submit(backend).is_ok() {
+                if saved(events, s.submit(backend)) {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast("Emoji avatar updated".to_owned()));
                     parent_photo = Some(None);
@@ -1672,7 +1760,7 @@ impl BoxHost {
             }
             BoxKind::EditPeerReactions(s) if action_id == "save_reactions" => {
                 let pid = s.peer_id;
-                if s.submit(backend).is_ok() {
+                if saved(events, s.submit(backend)) {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast("Chat reactions updated".to_owned()));
                     should_pop = true;
@@ -1874,7 +1962,7 @@ impl BoxHost {
             }
             BoxKind::EditHistoryVisibility(s) if action_id == "save" => {
                 let pid = s.peer_id;
-                if s.submit(backend).is_ok() {
+                if saved(events, s.submit(backend)) {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast(
                         "Chat history visibility updated".to_owned(),
@@ -1884,11 +1972,11 @@ impl BoxHost {
             }
             BoxKind::EditGroupStickers(s) => {
                 let pid = s.peer_id;
-                if action_id == "save" && s.submit(backend).is_ok() {
+                if action_id == "save" && saved(events, s.submit(backend)) {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast("Group sticker pack updated".to_owned()));
                     should_pop = true;
-                } else if action_id == "clear_stickers" && s.clear_all(backend).is_ok() {
+                } else if action_id == "clear_stickers" && saved(events, s.clear_all(backend)) {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast("Group sticker packs removed".to_owned()));
                     should_pop = true;
@@ -2017,7 +2105,9 @@ fn render_box_kind_body(
         }
         BoxKind::EditPeerInfo(s) => {
             let peer_snap = backend.peer_profile(s.peer_id);
-            if let Some(sub) = s.show_body(ui, peer_snap.as_ref(), backend, colors) {
+            let sub_action = s.show_body(ui, peer_snap.as_ref(), backend, colors);
+            body_events.extend(s.take_refusal().map(BoxEvent::Refused));
+            if let Some(sub) = sub_action {
                 match sub {
                     EditPeerSubAction::OpenPhotoCrop => {
                         *deferred_push = photo_crop_box(

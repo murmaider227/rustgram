@@ -70,6 +70,7 @@ impl ContactsBoxState {
                 InputFieldStyle::rounded_search(colors),
             )
             .width(ui.available_width() - sort_size - ui.spacing().item_spacing.x)
+            .main_field()
             .show(ui);
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(sort_size), Sense::click());
             let icon = if self.by_name {

@@ -216,6 +216,7 @@ impl ShareBoxState {
             strings::SHARE_SEARCH_PH,
             InputFieldStyle::rounded_search(colors),
         )
+        .main_field()
         .show(ui);
         ui.add_space(10.0);
 
@@ -340,6 +341,7 @@ impl ShareBoxState {
             &tr::lng_participant_filter(),
             InputFieldStyle::rounded_search(colors),
         )
+        .main_field()
         .show(ui);
         ui.add_space(6.0);
 

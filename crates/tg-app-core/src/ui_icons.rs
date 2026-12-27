@@ -588,7 +588,9 @@ pub fn icon_label_button(
     resp
 }
 
-/// Paints a clickable popup menu row with a leading `tg_style::Icon` and plain text label.
+/// Paints a clickable popup menu row with a leading `tg_style::Icon` and plain text label. The menu
+/// is as wide as its widest row: the whole width there is belongs to the menu only once its
+/// [`egui::Area`] has measured the rows.
 pub fn style_icon_menu_row(
     ui: &mut Ui,
     icon: Icon,
@@ -601,7 +603,12 @@ pub fn style_icon_menu_row(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, text_color);
-    let w = ui.available_width().max(galley.size().x + 36.0);
+    let needed = (galley.size().x + 36.0).max(ui.min_rect().width());
+    let w = if ui.is_sizing_pass() {
+        needed
+    } else {
+        ui.available_width().max(needed)
+    };
     let h = 28.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));

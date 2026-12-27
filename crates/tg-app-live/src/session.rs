@@ -5243,6 +5243,34 @@ impl HistoryBackend for LiveSession {
         crate::engagement::get_message_author(self, peer_id, msg_id)
     }
 
+    fn send_menu_details(&self, peer_id: PeerId) -> tg_chat::send_options::SendMenuDetails {
+        use tg_chat::send_options::{SendTargetPeer, send_menu_details_for_peer};
+        self.read_session(|s| {
+            let peer = s.peer(to_data_peer(peer_id));
+            let user;
+            let target = match peer {
+                Some(Peer::User(u)) => {
+                    user = crate::chat_helpers::user_to_chat_user_info(u, u.is_self());
+                    Some(SendTargetPeer::User(&user))
+                }
+                Some(Peer::Chat(chat)) => Some(SendTargetPeer::BasicChat {
+                    peer_id: chat.common.id,
+                }),
+                Some(Peer::Channel(channel)) => Some(SendTargetPeer::Channel {
+                    peer_id: channel.common.id,
+                    stars_per_message: channel.stars_per_message.max(0) as u64,
+                }),
+                None => None,
+            };
+            send_menu_details_for_peer(target.as_ref(), false)
+        })
+    }
+
+    fn migrated_from(&self, peer_id: PeerId) -> Option<PeerId> {
+        let from = self.read_session(|s| s.migrated_from(to_data_peer(peer_id)))?;
+        Some(from_data_peer(from))
+    }
+
     fn migrate_chat(
         &mut self,
         chat_peer_id: PeerId,
@@ -6383,6 +6411,13 @@ impl InfoBackend for LiveSession {
 
     fn deactivate_all_channel_usernames(&mut self, peer_id: PeerId) -> Result<(), String> {
         crate::channel_mgmt::deactivate_all_channel_usernames(self, peer_id)
+    }
+
+    fn migrated_to(&self, peer_id: PeerId) -> Option<PeerId> {
+        let old = to_data_peer(peer_id);
+        old.to_chat()?;
+        let new = self.read_session(|s| s.migrate_to_or_self(old));
+        (new != old).then(|| from_data_peer(new))
     }
 
     fn toggle_channel_forum(

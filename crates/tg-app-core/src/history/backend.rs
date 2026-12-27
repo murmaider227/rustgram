@@ -3593,6 +3593,32 @@ pub trait HistoryBackend: Send {
         Err("Migrating chats is not supported by this backend.".to_owned())
     }
 
+    /// What the menu of the send button offers in `peer_id` (`HistoryWidget::sendMenuDetails`).
+    fn send_menu_details(&self, peer_id: PeerId) -> tg_chat::send_options::SendMenuDetails {
+        use tg_chat::send_options::{SendMenuDetails, SendMenuType};
+        let Some(info) = self.peer_info(peer_id) else {
+            return SendMenuDetails::default();
+        };
+        let is_user = info.summary.kind == PeerKind::User;
+        SendMenuDetails {
+            menu_type: if info.summary.is_saved_messages {
+                SendMenuType::Reminder
+            } else if is_user {
+                SendMenuType::ScheduledToUser
+            } else {
+                SendMenuType::Scheduled
+            },
+            effect_allowed: is_user,
+            ..SendMenuDetails::default()
+        }
+    }
+
+    /// The basic group the supergroup `peer_id` came from (`PeerData::migrateFrom`): its unsent
+    /// text goes on in the supergroup (`History::takeLocalDraft`).
+    fn migrated_from(&self, _peer_id: PeerId) -> Option<PeerId> {
+        None
+    }
+
     /// Queries who would become the new creator if the current owner leaves `peer_id` via
     /// `messages.getFutureChatCreatorAfterLeave` (`window_peer_menu.cpp:4367-4389`).
     fn future_chat_creator_after_leave(

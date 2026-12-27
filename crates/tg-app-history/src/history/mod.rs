@@ -3044,6 +3044,7 @@ impl HistoryWidget {
             self.poll_voters_modal = None;
             self.compose.send_as.selected = backend.default_send_as_peer(peer_id);
             self.compose.send_as.open = false;
+            draft_sync::take_migrated_draft(peer_id, backend);
             self.load_draft_into_field(backend.load_rich_draft(ThreadKey::Main(peer_id)));
             if let Some(fwd) = pending_forward {
                 self.compose.mode = fwd;

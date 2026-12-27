@@ -424,6 +424,7 @@ impl ManageCommunityBoxState {
             )
             .max_length(MAX_GROUP_CHANNEL_TITLE)
             .error(title_err)
+            .main_field()
             .show(ui);
         } else {
             ui.label(
@@ -729,6 +730,7 @@ impl CreateCommunityBoxState {
         )
         .max_length(MAX_GROUP_CHANNEL_TITLE)
         .error(title_err)
+        .main_field()
         .show(ui);
         ui.add_space(8.0);
         InputField::multi_line(
@@ -1033,6 +1035,7 @@ impl AddToCommunityBoxState {
             "Search groups, channels, or bots...",
             input_st,
         )
+        .main_field()
         .show(ui);
         ui.add_space(6.0);
 

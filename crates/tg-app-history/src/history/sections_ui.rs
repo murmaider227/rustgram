@@ -707,11 +707,12 @@ impl ForumTopicsWidget {
                 egui::UiBuilder::new().max_rect(cr.shrink2(Vec2::new(14.0, 8.0))),
                 |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(
+                        let field = ui.add(
                             TextEdit::singleline(&mut self.new_title)
                                 .desired_width(190.0)
                                 .hint_text("New topic title..."),
                         );
+                        tg_ui::widgets::input_field::focus_on_open(ui, &field);
                         ui.add(
                             TextEdit::singleline(&mut self.new_emoji)
                                 .desired_width(44.0)
@@ -848,11 +849,12 @@ impl ForumTopicsWidget {
                                 .size(12.0)
                                 .color(colors.active_text_fg),
                         );
-                        ui.add(
+                        let field = ui.add(
                             TextEdit::singleline(&mut edit_title)
                                 .desired_width(180.0)
                                 .hint_text("Topic title..."),
                         );
+                        tg_ui::widgets::input_field::focus_on_open(ui, &field);
                         if ui.button("Save").clicked() && !edit_title.trim().is_empty() {
                             match backend.edit_forum_topic(
                                 peer_id,

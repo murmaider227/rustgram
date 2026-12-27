@@ -835,6 +835,7 @@ impl MusicAttachBoxState {
             InputFieldStyle::rounded_search(colors),
         )
         .width(avail_w)
+        .main_field()
         .show(ui);
 
         ui.add_space(10.0);

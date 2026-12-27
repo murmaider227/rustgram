@@ -729,6 +729,18 @@ impl SavedWindowsManager {
         self.open.push(window);
     }
 
+    /// The chat `old` became `new`: its window, open or closed, is that of `new`.
+    pub(super) fn replace_peer(&mut self, old: PeerId, new: PeerId) {
+        if self.open.iter().any(|w| w.peer_id == new.0) {
+            self.open.retain(|w| w.peer_id != old.0);
+        }
+        for window in self.open.iter_mut().chain(&mut self.closed) {
+            if window.peer_id == old.0 {
+                window.peer_id = new.0;
+            }
+        }
+    }
+
     /// Closes the separate window for `peer_id` and pushes it onto the reopen stack (`Ctrl+Shift+T`).
     pub fn close_window(&mut self, peer_id: PeerId) -> bool {
         if let Some(pos) = self.open.iter().position(|w| w.peer_id == peer_id.0) {

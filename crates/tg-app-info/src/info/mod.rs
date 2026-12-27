@@ -240,7 +240,7 @@ fn peer_profile_from_summary(summary: &PeerSummary) -> PeerProfile {
         kind,
         title: summary.title.clone(),
         status: summary.status.clone(),
-        is_online: summary.status == "online",
+        is_online: summary.status == tg_lang::tr::lng_status_online(),
         verified: false,
         premium: false,
         emoji_status_id: None,

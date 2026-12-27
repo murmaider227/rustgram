@@ -674,6 +674,7 @@ fn render_edit_filter_box(
                     InputFieldStyle::default_input(colors),
                 )
                 .max_length(MAX_FOLDER_TITLE_LEN)
+                .main_field()
                 .show(ui);
             });
 

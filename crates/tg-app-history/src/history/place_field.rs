@@ -164,6 +164,9 @@ impl HistoryWidget {
         field.compose.offers = self.monoforum_active.is_some();
         self.swap_field(&mut field);
         self.chat_field = Some(field);
+        if place == SendPlace::chat(place.thread.peer_id()) {
+            super::draft_sync::take_migrated_draft(place.thread.peer_id(), backend);
+        }
         self.load_draft_into_field(backend.load_place_draft(place));
         self.edits.opened();
         if let Some((poll, list)) = self.left_boxes.remove(&place) {

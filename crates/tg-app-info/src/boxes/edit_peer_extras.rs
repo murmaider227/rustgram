@@ -263,6 +263,7 @@ impl EditGroupStickersBoxState {
             "Sticker pack short name (e.g. rust_core_stickers)",
             input_st,
         )
+        .main_field()
         .show(ui);
         ui.add_space(4.0);
         FlatLabel::plain(

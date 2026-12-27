@@ -55,6 +55,19 @@ bitflags! {
     }
 }
 
+impl ChatAdminRights {
+    /// What every administrator of a basic group may do (`ChatData::defaultAdminRights`): a
+    /// basic group knows administrators, but no choice of rights.
+    pub const BASIC_GROUP: Self = Self::OTHER
+        .union(Self::CHANGE_INFO)
+        .union(Self::DELETE_MESSAGES)
+        .union(Self::BAN_USERS)
+        .union(Self::INVITE_USERS)
+        .union(Self::PIN_MESSAGES)
+        .union(Self::MANAGE_CALL)
+        .union(Self::MANAGE_WELCOME_MESSAGES);
+}
+
 bitflags! {
     /// Banned / restricted rights bitflags with exact Telegram API bit positions
     /// (`chatBannedRights#9f120418` in `schema/api.tl`).

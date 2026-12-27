@@ -6,6 +6,8 @@
 //! added to the draft of its own chat.
 
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
+use tg_app_core::history::backend::HistoryBackend;
+use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::PeerId;
 
 /// How often the stored draft of the open chat is looked at.
@@ -91,6 +93,27 @@ impl DraftSync {
             .take_if(|(peer, _)| *peer == peer_id)
             .map(|(_, text)| text)
     }
+}
+
+/// The unsent text of the basic group the supergroup `peer_id` came from goes on in the supergroup,
+/// once (`History::takeLocalDraft`): a reply stays behind, and a text already there wins.
+pub(crate) fn take_migrated_draft(peer_id: PeerId, backend: &mut dyn HistoryBackend) {
+    let Some(from) = backend.migrated_from(peer_id).map(ThreadKey::Main) else {
+        return;
+    };
+    let Some(old) = backend.load_rich_draft(from) else {
+        return;
+    };
+    let to = ThreadKey::Main(peer_id);
+    if !old.text.text.trim().is_empty() && backend.load_rich_draft(to).is_none() {
+        let moved = RichThreadDraft {
+            text: old.text,
+            no_webpage: old.no_webpage,
+            ..RichThreadDraft::default()
+        };
+        backend.save_rich_draft(to, Some(moved));
+    }
+    backend.save_rich_draft(from, None);
 }
 
 /// Our own save can come back with small differences (a server date, a normalized quote): only the

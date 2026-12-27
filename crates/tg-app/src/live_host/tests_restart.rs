@@ -213,9 +213,12 @@ fn finished_downloads_are_in_the_list_after_a_restart_while_their_file_is_there(
     );
     let first = &me.downloads_list("")[0];
     assert_eq!((first.peer_id.0, first.msg_id), (peer.0, 6));
+    // Windows may give the folder of the test under its short name.
+    let saved = dir.path().join("second.exe").canonicalize().expect("saved");
+    let listed = first.local_path.as_deref().expect("a path");
     assert_eq!(
-        first.local_path.as_deref(),
-        dir.path().join("second.exe").to_str()
+        std::path::Path::new(listed).canonicalize().expect("listed"),
+        saved
     );
     assert!(names(&live(&run, 1)).is_empty(), "each account has its own");
 

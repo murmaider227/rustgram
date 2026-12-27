@@ -2034,6 +2034,7 @@ pub(super) fn render_proxy_editor(
                     InputFieldStyle::default_input(colors),
                 )
                 .width(210.0)
+                .main_field()
                 .show(ui);
                 ui.add_space(8.0);
                 InputField::single_line(

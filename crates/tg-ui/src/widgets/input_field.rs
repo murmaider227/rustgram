@@ -53,6 +53,40 @@ pub struct InputField<'a> {
     max_length: Option<usize>,
     width: Option<f32>,
     lines: Option<usize>,
+    main: bool,
+}
+
+/// Whether the boxes drawn now are under another one ([`cover_fields`]).
+fn covered_key() -> Id {
+    Id::unique("tg_fields_covered")
+}
+
+/// Tells [`focus_on_open`] that what is drawn next is under another box: its field takes the
+/// keyboard when that box is gone.
+pub fn cover_fields(ctx: &egui::Context, covered: bool) {
+    ctx.data_mut(|d| d.insert_temp(covered_key(), covered));
+}
+
+/// Gives the keyboard to the main field of a box when the box opens, when a step of it brings the
+/// field, and when a box over it closes (`BoxContent::setInnerFocus`). Call it every frame with
+/// the response of the field.
+pub fn focus_on_open(ui: &Ui, field: &Response) {
+    let ctx = ui.ctx();
+    let covered = ctx.data(|d| d.get_temp::<bool>(covered_key()).unwrap_or(false));
+    // A measured area is not on screen yet, and its widgets cannot take the focus.
+    if covered || ui.is_sizing_pass() || !ui.is_enabled() {
+        return;
+    }
+    let key = field.id.with("_tg_on_screen_in");
+    let frame = ctx.cumulative_frame_nr();
+    let before = ctx.data_mut(|d| {
+        let before = d.get_temp::<u64>(key);
+        d.insert_temp(key, frame);
+        before
+    });
+    if before.is_none_or(|before| before + 1 < frame) {
+        field.request_focus();
+    }
 }
 
 impl<'a> InputField<'a> {
@@ -74,6 +108,7 @@ impl<'a> InputField<'a> {
             max_length: None,
             width: None,
             lines: None,
+            main: false,
         }
     }
 
@@ -117,6 +152,12 @@ impl<'a> InputField<'a> {
     /// The number of lines `text` takes, when the caller has laid it out; it is estimated otherwise.
     pub fn lines(mut self, lines: usize) -> Self {
         self.lines = Some(lines);
+        self
+    }
+
+    /// This is the field a person types into when the box opens ([`focus_on_open`]).
+    pub fn main_field(mut self) -> Self {
+        self.main = true;
         self
     }
 
@@ -291,6 +332,10 @@ impl<'a> InputField<'a> {
                     .unwrap_or_else(|| child_ui.allocate_response(Vec2::ZERO, egui::Sense::hover()))
             }
         };
+
+        if self.main {
+            focus_on_open(ui, &response);
+        }
 
         // Clicking anywhere on the outer container focuses the text edit.
         let click_rect = rect;

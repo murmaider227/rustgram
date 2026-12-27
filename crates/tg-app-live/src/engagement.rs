@@ -1873,7 +1873,7 @@ pub(crate) fn migrate_chat(
             return Err("Chat not found in session for messages.migrateChat.".to_owned());
         };
         let Some(chat) = peer.as_chat() else {
-            return Err("BAD_MIGRATION: Peer is not a basic group chat.".to_owned());
+            return Err("RPC error 400: BAD_MIGRATION (not a basic group)".to_owned());
         };
         if let Some(target_channel) = chat.migrated_to {
             return Ok(Err(ChatMigrationResult {
@@ -1883,10 +1883,10 @@ pub(crate) fn migrate_chat(
             }));
         }
         if chat.flags.contains(ChatFlags::DEACTIVATED) {
-            return Err("BAD_MIGRATION: Chat is already deactivated.".to_owned());
+            return Err("RPC error 400: BAD_MIGRATION (already deactivated)".to_owned());
         }
         if !chat.flags.contains(ChatFlags::CREATOR) {
-            return Err("BAD_MIGRATION: Current user is not the creator of that chat.".to_owned());
+            return Err("RPC error 400: BAD_MIGRATION (not the creator)".to_owned());
         }
         Ok(Ok(chat.chat_id()))
     })?;
@@ -1904,7 +1904,8 @@ pub(crate) fn migrate_chat(
     ) {
         Ok(u) => u,
         Err(InvocationError::Rpc(rpc_err)) => {
-            return Err(format!("RPC {} {}", rpc_err.code, rpc_err.name));
+            // The form the UI reads the error type back from (`RpcError::find_in_text`).
+            return Err(InvocationError::Rpc(rpc_err).to_string());
         }
         Err(other) => return Err(format!("messages.migrateChat failed: {other}")),
     };
@@ -1963,13 +1964,42 @@ pub(crate) fn migrate_chat(
     });
 
     let Some(channel_id) = migrated_channel else {
-        return Err("MIGRATION_FAIL: No target supergroup channel returned.".to_owned());
+        return Err("RPC error 500: MIGRATION_FAIL (no channel)".to_owned());
     };
     live.bridge_state().notify_ui();
     Ok(ChatMigrationResult {
         old_chat_id: chat_peer_id,
         new_channel_id: from_data_peer(DataPeerId::from_channel(channel_id)),
         already_migrated: false,
+    })
+}
+
+/// The peer a setting only a supergroup has is saved for: `peer_id` itself, or the supergroup a
+/// basic group became. A basic group that is still one becomes a supergroup now, and its full info
+/// is loaded, as `ApiWrap::migrateDone` runs only after `requestFullPeer(channel)`.
+///
+/// This cannot be undone: callers check first that there is something to save.
+pub(crate) fn supergroup_for_setting(
+    live: &LiveSession,
+    peer_id: PeerId,
+) -> Result<PeerId, String> {
+    if to_data_peer(peer_id).to_chat().is_none() {
+        return Ok(peer_id);
+    }
+    let migrated = migrate_chat(live, peer_id)?;
+    if !migrated.already_migrated {
+        crate::profile_info_extras::load_full_peer(live, migrated.new_channel_id);
+        live.bridge_state().notify_ui();
+    }
+    Ok(migrated.new_channel_id)
+}
+
+/// `true` for a basic group that did not become a supergroup yet (`PeerData::asChatNotMigrated`).
+pub(crate) fn is_basic_group(live: &LiveSession, peer_id: PeerId) -> bool {
+    live.read_session(|s| {
+        s.peer(to_data_peer(peer_id))
+            .and_then(Peer::as_chat)
+            .is_some_and(|chat| chat.migrated_to.is_none())
     })
 }
 

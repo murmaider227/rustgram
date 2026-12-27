@@ -79,6 +79,7 @@ mod e2e_wp78_ui_parity;
 
 mod live_inline_tests;
 mod live_tests;
+mod live_tests_basic_group_settings;
 mod live_tests_cable_tunnel;
 mod live_tests_calls_e2e;
 mod live_tests_chat_import;

@@ -269,12 +269,13 @@ impl EditCaptionBoxState {
                                     },
                                 );
                             });
-                            ui.add(
+                            let field = ui.add(
                                 TextEdit::multiline(&mut self.caption)
                                     .desired_width(f32::INFINITY)
                                     .desired_rows(4)
                                     .hint_text("Add a caption..."),
                             );
+                            tg_ui::widgets::input_field::focus_on_open(ui, &field);
                         });
 
                         if let Some(ref err) = self.error {

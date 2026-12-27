@@ -662,7 +662,7 @@ pub(crate) fn maybe_refresh_contact_statuses(
                         let online = u.status.online_till() > now;
                         (
                             if online {
-                                "online".to_owned()
+                                tg_lang::tr::lng_status_online()
                             } else {
                                 "offline".to_owned()
                             },

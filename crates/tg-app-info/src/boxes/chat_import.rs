@@ -330,6 +330,7 @@ impl ChatImportBoxState {
                     "Search destination chat...",
                     field_st,
                 )
+                .main_field()
                 .show(ui);
                 ui.add_space(6.0);
 

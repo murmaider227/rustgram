@@ -157,3 +157,89 @@ fn a_comment_with_a_longer_link_does_not_swallow_the_shared_one() {
     let sent = &backend.forward_records[0].comment;
     assert!(sent.starts_with(&format!("{link}\n")), "{sent}");
 }
+
+/// A window with only the box `kind`; what is typed goes where the keyboard is.
+fn typed_into(kind: BoxKind, text: &str) -> egui_kittest::Harness<'static, (BoxHost, MockBackend)> {
+    let mut host = BoxHost::new();
+    host.push_immediate(kind, &InfoColors::day());
+    let mut harness = egui_kittest::HarnessBuilder::default()
+        .with_size(egui::vec2(900.0, 700.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
+        .build_ui_state(
+            |ui, (host, backend): &mut (BoxHost, MockBackend)| {
+                let ctx = ui.ctx().clone();
+                let _ = host.show(&ctx, ui.max_rect(), backend, &InfoColors::day());
+            },
+            (host, MockBackend::new()),
+        );
+    type_text(&mut harness, text);
+    harness
+}
+
+fn type_text(harness: &mut egui_kittest::Harness<'static, (BoxHost, MockBackend)>, text: &str) {
+    for _ in 0..3 {
+        harness.step();
+    }
+    harness.event(egui::Event::Text(text.to_owned()));
+    harness.step();
+}
+
+#[test]
+fn a_box_with_a_name_opens_with_the_keyboard_in_it() {
+    use crate::boxes::add_contact::AddContactBoxState;
+    use crate::boxes::contacts::ContactsBoxState;
+    use crate::boxes::create_peer::CreateChannelBoxState;
+
+    let group = BoxKind::CreateGroup(CreateGroupBoxState::new());
+    let mut harness = typed_into(group, "Hikers");
+    {
+        let Some(BoxKind::CreateGroup(group)) = harness.state_mut().0.top_kind_mut() else {
+            panic!("the box is gone");
+        };
+        assert_eq!(group.name, "Hikers");
+        group.advance_to_members().expect("a name");
+    }
+    // The next step has its own field.
+    type_text(&mut harness, "Mira");
+    let Some(BoxKind::CreateGroup(group)) = harness.state().0.top_kind() else {
+        panic!("the box is gone");
+    };
+    assert_eq!(group.member_picker.search_query, "Mira");
+    assert_eq!(group.name, "Hikers");
+
+    let channel = BoxKind::CreateChannel(CreateChannelBoxState::new());
+    let harness = typed_into(channel, "Trails");
+    assert!(matches!(
+        harness.state().0.top_kind(),
+        Some(BoxKind::CreateChannel(channel)) if channel.name == "Trails"
+    ));
+    let harness = typed_into(BoxKind::AddContact(AddContactBoxState::new()), "Robin");
+    assert!(matches!(
+        harness.state().0.top_kind(),
+        Some(BoxKind::AddContact(contact)) if contact.first_name == "Robin"
+    ));
+    let harness = typed_into(BoxKind::Contacts(ContactsBoxState::default()), "Ro");
+    assert!(matches!(
+        harness.state().0.top_kind(),
+        Some(BoxKind::Contacts(contacts)) if contacts.search_query == "Ro"
+    ));
+}
+
+#[test]
+fn a_field_gets_the_keyboard_back_when_the_box_over_it_closes() {
+    use crate::boxes::add_contact::AddContactBoxState;
+    let group = BoxKind::CreateGroup(CreateGroupBoxState::new());
+    let mut harness = typed_into(group, "Hik");
+    let over = BoxKind::AddContact(AddContactBoxState::new());
+    let colors = InfoColors::day();
+    harness.state_mut().0.push_immediate(over, &colors);
+    type_text(&mut harness, "Robin");
+    harness.state_mut().0.pop_immediate();
+    type_text(&mut harness, "ers");
+    assert!(matches!(
+        harness.state().0.top_kind(),
+        Some(BoxKind::CreateGroup(group)) if group.name == "Hikers"
+    ));
+}

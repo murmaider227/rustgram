@@ -489,3 +489,34 @@ impl HistoryInnerWidget {
             .sync_peer_audio_tracks(self.peer_id, &self.messages);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::context_menu_icon;
+    use super::*;
+    use tg_app_core::history::backend::HistoryBackend;
+    use tg_app_core::stand_in::types::{MsgId, PeerId};
+
+    #[test]
+    fn every_row_in_the_menu_of_a_scheduled_message_has_an_icon() {
+        let chat = PeerId::from_user(1001);
+        let store = crate::history::mock::MockHistoryStore::new();
+        let info = store.peer_info(chat).expect("the chat");
+        let message = HistoryMessage {
+            id: MsgId(7),
+            peer_id: chat,
+            text: tg_text::TextWithEntities::simple("later"),
+            ..HistoryMessage::default()
+        };
+        let items = scheduled_menu_items(&message, &info);
+        assert_eq!(items.len(), 5);
+        for item in items {
+            if let MenuItem::Action {
+                id, label, icon, ..
+            } = item
+            {
+                assert!(context_menu_icon(&id, icon).is_some(), "{label}");
+            }
+        }
+    }
+}

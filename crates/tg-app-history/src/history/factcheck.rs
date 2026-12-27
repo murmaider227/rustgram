@@ -303,13 +303,14 @@ impl EditFactCheckBoxState {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .fixed_size(Vec2::new(380.0, 210.0))
             .show(ui.ctx(), |ui| {
-                ui.add(
+                let field = ui.add(
                     TextEdit::multiline(&mut self.draft_text)
                         .id(Id::unique("tg_factcheck_input"))
                         .hint_text("Enter fact-check note...")
                         .desired_rows(4)
                         .desired_width(350.0),
                 );
+                tg_ui::widgets::input_field::focus_on_open(ui, &field);
                 // Strip newlines matching `Ui::InputField::Mode::NoNewlines`
                 if self.draft_text.contains('\n') || self.draft_text.contains('\r') {
                     self.draft_text = self.draft_text.replace(['\r', '\n'], " ");

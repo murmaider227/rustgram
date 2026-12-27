@@ -1739,7 +1739,7 @@ impl LiveSession {
                                 pid,
                                 MemberRole::Admin {
                                     custom_title,
-                                    rights: ChatAdminRights::all(),
+                                    rights: ChatAdminRights::BASIC_GROUP,
                                 },
                             ));
                         }

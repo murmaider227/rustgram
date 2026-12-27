@@ -233,6 +233,7 @@ impl UsernameBoxState {
             self.availability != UsernameAvailability::Empty
                 && self.availability != UsernameAvailability::Available,
         )
+        .main_field()
         .show(ui);
 
         if resp.changed() {

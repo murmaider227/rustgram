@@ -1268,7 +1268,9 @@ impl User {
             .format_english(tz_offset_secs)
     }
 
-    fn special_status_text(&self) -> Option<String> {
+    /// What stands for the last seen time of bots, support and service accounts
+    /// (`OnlineTextSpecial`).
+    pub fn special_status_text(&self) -> Option<String> {
         if self.is_notifications_user() {
             Some("service notifications".to_owned())
         } else if self.is_support() {
@@ -1433,6 +1435,17 @@ impl Chat {
     #[inline]
     pub const fn has_admin_rights(&self) -> bool {
         !self.admin_rights.is_empty()
+    }
+
+    /// The rights an administrator `user` of this basic group has
+    /// (`ChatData::defaultAdminRights`).
+    #[must_use]
+    pub fn default_admin_rights(&self, user: UserId) -> ChatAdminRights {
+        if user != UserId::ZERO && self.creator == user {
+            ChatAdminRights::BASIC_GROUP | ChatAdminRights::ADD_ADMINS
+        } else {
+            ChatAdminRights::BASIC_GROUP
+        }
     }
 
     /// Returns `true` if this basic group has been migrated to a megagroup.

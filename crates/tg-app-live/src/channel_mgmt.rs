@@ -37,6 +37,7 @@ use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns};
 
 use crate::bridge::LiveBridgeState;
 use crate::convert::{from_data_peer, to_data_peer};
+use crate::engagement::{is_basic_group, supergroup_for_setting};
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
 use tg_app_core::info::backend::{
@@ -186,6 +187,16 @@ pub(crate) fn channel_management_state(
     peer_id: PeerId,
 ) -> Option<ChannelManagementState> {
     let data_peer = to_data_peer(peer_id);
+    if data_peer.to_chat().is_some() {
+        // `fillHistoryVisibilityButton`: the history of a basic group is always hidden from new
+        // members (`!channel || channel->hiddenPreHistory()`).
+        return read_session(live, |s| s.peer(data_peer).is_some()).then(|| {
+            ChannelManagementState {
+                pre_history_hidden: true,
+                ..ChannelManagementState::default()
+            }
+        });
+    }
     let cid = data_peer.to_channel()?;
     let mut state = read_session(live, |s| {
         let ch = s.channel(cid)?;
@@ -323,6 +334,11 @@ pub(crate) fn toggle_pre_history_hidden(
     peer_id: PeerId,
     hidden: bool,
 ) -> Result<(), String> {
+    if hidden && is_basic_group(live, peer_id) {
+        // Already so: nothing to save (`saveHistoryVisibility`).
+        return Ok(());
+    }
+    let peer_id = supergroup_for_setting(live, peer_id)?;
     let (cid, channel) = resolve_channel(live, peer_id)?;
     let req = build_toggle_pre_history_hidden(channel, hidden);
     match invoke_rpc_raw(live, req) {
@@ -445,6 +461,13 @@ pub(crate) fn toggle_channel_forum(
     enabled: bool,
     tabs: bool,
 ) -> Result<(), String> {
+    if enabled {
+        // `refreshForumToggleLocked`: asked before the group becomes a supergroup for nothing.
+        enough_members_for_topics(live, peer_id)?;
+    } else if is_basic_group(live, peer_id) {
+        return Ok(());
+    }
+    let peer_id = supergroup_for_setting(live, peer_id)?;
     let (cid, channel) = resolve_channel(live, peer_id)?;
     let effective_tabs = enabled && tabs;
     let req = build_toggle_forum(channel, enabled, effective_tabs, false);
@@ -462,6 +485,24 @@ pub(crate) fn toggle_channel_forum(
     });
     live.bridge_state().notify_ui();
     Ok(())
+}
+
+/// `EnableForumMinMembers` (`edit_peer_info_box.cpp:128-132`). While the app config is not here the
+/// server decides.
+fn enough_members_for_topics(live: &LiveSession, peer_id: PeerId) -> Result<(), String> {
+    let missing = read_session(live, |s| {
+        let min = s.topics_min_members()?;
+        let (members, is_forum) = match s.peer(to_data_peer(peer_id))? {
+            Peer::Chat(chat) => (chat.count, false),
+            Peer::Channel(channel) => (channel.members_count, channel.is_forum()),
+            Peer::User(_) => return None,
+        };
+        // Zero is a count that is not known yet.
+        (!is_forum && members > 0 && members < min).then_some(min)
+    });
+    missing.map_or(Ok(()), |min| {
+        Err(tg_lang::tr::lng_forum_topics_not_enough(i64::from(min)).replace("**", ""))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +570,10 @@ pub(crate) fn set_boosts_to_unblock_restrictions(
     peer_id: PeerId,
     boosts: u32,
 ) -> Result<(), String> {
+    if boosts == 0 && is_basic_group(live, peer_id) {
+        return Ok(());
+    }
+    let peer_id = supergroup_for_setting(live, peer_id)?;
     let (cid, channel) = resolve_channel(live, peer_id)?;
     let boosts_i32 = boosts.min(i32::MAX as u32) as i32;
     let req = build_set_boosts_to_unblock_restrictions(channel, boosts_i32);

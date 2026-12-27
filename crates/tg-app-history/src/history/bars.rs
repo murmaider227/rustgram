@@ -583,7 +583,7 @@ pub fn paint_top_bar_with_menu(
         );
         let (status_str, status_fg) = if let Some(ref typing) = peer.typing_text {
             (typing.as_str(), colors.active_text_fg)
-        } else if peer.summary.status == "online" {
+        } else if peer.summary.status == tg_lang::tr::lng_status_online() {
             (peer.summary.status.as_str(), colors.active_text_fg)
         } else {
             (peer.summary.status.as_str(), colors.sub_text_fg)

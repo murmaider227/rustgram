@@ -115,6 +115,7 @@ impl AddContactBoxState {
                 .max_length(MAX_USER_FIRST_LAST_NAME)
                 .error(first_err)
                 .width(field_w)
+                .main_field()
                 .show(ui);
 
                 ui.add_space(4.0);

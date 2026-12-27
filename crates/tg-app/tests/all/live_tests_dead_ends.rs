@@ -1240,7 +1240,12 @@ fn a_click_on_a_finished_download_opens_the_file_and_asks_before_a_program() {
 
     crate::common::click_at(&mut harness, rows[0]);
     harness.step();
-    assert_eq!(asked(&harness).as_ref(), Some(&paths[1]));
+    // Windows may give the folder of the test under its short name.
+    let same = |path: &std::path::Path| path.canonicalize().expect("path");
+    assert_eq!(
+        asked(&harness).map(|path| same(&path)),
+        Some(same(&paths[1]))
+    );
     harness.key_press(egui::Key::Escape);
     settle(&mut harness);
 

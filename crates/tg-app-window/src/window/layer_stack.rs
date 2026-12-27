@@ -739,12 +739,13 @@ fn render_modal_box(
                     .color(palette.window_sub_text_fg),
             );
             ui.add_space(12.0);
-            ui.add_sized(
+            let field = ui.add_sized(
                 Vec2::new(ui.available_width(), 34.0),
                 TextEdit::singleline(draft)
                     .password(true)
                     .hint_text("Enter new passcode (e.g. 1234)"),
             );
+            tg_ui::widgets::input_field::focus_on_open(ui, &field);
             if !error.is_empty() {
                 ui.add_space(6.0);
                 ui.label(

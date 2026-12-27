@@ -1234,20 +1234,15 @@ fn show_search_suggestions(
                 colors.bold_fg(),
             );
 
-            let status_fg = if item.status == "online" {
+            let status_fg = if item.status == tg_lang::tr::lng_status_online() {
                 colors.active_text_fg()
             } else {
                 colors.sub_text_fg()
             };
-            let status_text = if item.status == "online" {
-                tg_lang::tr::lng_status_online()
-            } else {
-                item.status.clone()
-            };
             ui.painter().text(
                 Pos2::new(text_left, row_rect.top() + 38.0),
                 Align2::LEFT_CENTER,
-                status_text,
+                &item.status,
                 font_id_from_style(st::dialogs_text_font),
                 status_fg,
             );

@@ -204,6 +204,7 @@ pub fn render_cloud_password_section(
                 )
                 .password(true)
                 .error(wizard.error.is_some())
+                .main_field()
                 .show(ui);
                 render_error(ui, &wizard.error, colors);
                 ui.add_space(10.0);
@@ -343,6 +344,7 @@ pub fn render_cloud_password_section(
                     InputFieldStyle::default_input(colors),
                 )
                 .password(true)
+                .main_field()
                 .show(ui);
                 ui.add_space(6.0);
                 InputField::single_line(
@@ -391,6 +393,7 @@ pub fn render_cloud_password_section(
                     &tr::lng_cloud_password_hint(),
                     InputFieldStyle::default_input(colors),
                 )
+                .main_field()
                 .show(ui);
                 render_error(ui, &wizard.error, colors);
                 ui.add_space(10.0);
@@ -435,6 +438,7 @@ pub fn render_cloud_password_section(
                     &tr::lng_cloud_password_email(),
                     InputFieldStyle::default_input(colors),
                 )
+                .main_field()
                 .show(ui);
                 render_error(ui, &wizard.error, colors);
 
@@ -546,6 +550,7 @@ pub fn render_cloud_password_section(
                     InputFieldStyle::default_input(colors),
                 )
                 .max_length(6)
+                .main_field()
                 .show(ui);
                 render_error(ui, &wizard.error, colors);
                 ui.add_space(10.0);

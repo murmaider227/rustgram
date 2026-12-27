@@ -1556,7 +1556,11 @@ fn an_edit_is_saved_and_never_sent_as_a_new_message() {
     let before = in_chat(&harness);
     harness.get_by_label("Save edit").click_secondary();
     settle(&mut harness);
-    assert!(harness.query_by_label("Schedule Message...").is_none());
+    assert!(
+        harness
+            .query_by_label(&tg_lang::tr::lng_schedule_message())
+            .is_none()
+    );
     let Stage { widget, store, .. } = harness.state_mut();
     let info = store.peer_info(chat()).expect("the chat");
     widget.ask_time(super::field_events::Outgoing::Field, &info, store);

@@ -687,12 +687,13 @@ pub fn show_bot_modal_box(
                     .color(palette.window_sub_text_fg),
                 );
                 ui.add_space(10.0);
-                ui.add(
+                let field = ui.add(
                     TextEdit::singleline(password_input)
                         .password(true)
                         .hint_text(tr::lng_cloud_password_enter_old())
                         .desired_width(ui.available_width()),
                 );
+tg_ui::widgets::input_field::focus_on_open(ui, &field);
                 if let Some(err) = error.as_deref() {
                     ui.add_space(4.0);
                     ui.label(
@@ -879,11 +880,12 @@ pub fn show_bot_modal_box(
                         .color(palette.window_bold_fg),
                 );
                 ui.add_space(8.0);
-                ui.add(
+                let field = ui.add(
                     TextEdit::singleline(question)
                         .hint_text("Ask a question…")
                         .desired_width(ui.available_width()),
                 );
+tg_ui::widgets::input_field::focus_on_open(ui, &field);
                 ui.add_space(8.0);
 
                 for (idx, opt) in options.iter_mut().enumerate() {
@@ -985,11 +987,12 @@ pub fn show_bot_modal_box(
                         .color(palette.window_bold_fg),
                 );
                 ui.add_space(6.0);
-                ui.add(
+                let field = ui.add(
                     TextEdit::singleline(search)
                         .hint_text("Filter peers…")
                         .desired_width(ui.available_width()),
                 );
+tg_ui::widgets::input_field::focus_on_open(ui, &field);
                 ui.add_space(8.0);
 
                 let q_lower = search.trim().to_ascii_lowercase();
@@ -1155,11 +1158,12 @@ pub fn show_bot_modal_box(
                 }
 
                 ui.add_space(8.0);
-                ui.add(
+                let field = ui.add(
                     TextEdit::singleline(search)
                         .hint_text("Search chat to share with…")
                         .desired_width(ui.available_width()),
                 );
+tg_ui::widgets::input_field::focus_on_open(ui, &field);
                 ui.add_space(6.0);
 
                 let q_lower = search.trim().to_ascii_lowercase();

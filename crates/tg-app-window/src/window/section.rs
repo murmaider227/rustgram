@@ -59,6 +59,24 @@ impl SectionMemento {
         }
     }
 
+    /// Shows `new` where `old` was shown. A message of `old` does not exist in `new`.
+    pub(crate) fn replace_peer(&mut self, old: PeerId, new: PeerId) {
+        match self {
+            Self::PeerHistory { peer_id, msg_id } if *peer_id == old => {
+                *peer_id = new;
+                if msg_id.0 > 0 {
+                    *msg_id = MsgId::SHOW_AT_UNREAD;
+                }
+            }
+            Self::PeerInfo { peer_id, .. } | Self::Statistics { peer_id, .. }
+                if *peer_id == old =>
+            {
+                *peer_id = new;
+            }
+            _ => {}
+        }
+    }
+
     /// Returns `true` if `self` and `other` belong to the same section category
     /// (`SectionWidget::sameTypeAs`).
     #[must_use]

@@ -207,3 +207,47 @@ fn a_deletion_the_server_refused_leaves_the_chat_as_it_was() {
     session.restore_messages(deleted);
     assert_eq!(state(&session), before);
 }
+
+/// `History::shouldBeInChatList`: a basic group that became a supergroup leaves the chat list for
+/// good, also when the server sends its last service message after the supergroup.
+#[test]
+fn a_migrated_group_is_not_shown_twice() {
+    let old = PeerId::from_chat(ChatId(800));
+    let new = PeerId::from_channel(ChannelId(900));
+    let message = |id: i64, peer: PeerId| {
+        let mut message = incoming(id);
+        message.peer_id = peer;
+        message
+    };
+    let mut session = Session::new(UserId(1));
+    session.upsert_chat(Chat::new(ChatId(800)), PeerUpdateFlags::NAME);
+    session.set_history_folder(old, None);
+    session.apply_sent_or_new_message(message(1, old));
+    assert!(
+        session
+            .main_list()
+            .indexed()
+            .contains(DialogKey::History(old))
+    );
+
+    let mut supergroup = Channel::new(ChannelId(900));
+    supergroup.set_flags(ChannelFlags::MEGAGROUP);
+    session.upsert_channel(supergroup, PeerUpdateFlags::NAME);
+    session.apply_migration(ChatId(800), ChannelId(900));
+    session.apply_sent_or_new_message(message(2, old));
+    session.set_history_folder(new, None);
+    session.apply_sent_or_new_message(message(3, new));
+
+    assert!(
+        session
+            .main_list()
+            .indexed()
+            .contains(DialogKey::History(new))
+    );
+    assert!(
+        !session
+            .main_list()
+            .indexed()
+            .contains(DialogKey::History(old))
+    );
+}

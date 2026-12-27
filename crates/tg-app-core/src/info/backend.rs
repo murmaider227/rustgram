@@ -2106,6 +2106,12 @@ pub trait InfoBackend: Send {
         Err("Deactivating all channel usernames is not supported by this backend.".to_owned())
     }
 
+    /// The supergroup the basic group `peer_id` became (`PeerData::migrateTo`), if it did. What
+    /// shows the group goes on with that one (`SubscribeToMigration`).
+    fn migrated_to(&self, _peer_id: PeerId) -> Option<PeerId> {
+        None
+    }
+
     /// Enables or disables forum topics mode and tabbed subsection layout on a supergroup
     /// (`channels.toggleForum`, `edit_peer_info_box.cpp:2872-2891`).
     fn toggle_channel_forum(

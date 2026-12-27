@@ -419,6 +419,7 @@ fn render_inline_editor(
                 &tr::lng_signup_firstname(),
                 InputFieldStyle::default_input(colors),
             )
+            .main_field()
             .show(ui);
             ui.add_space(6.0);
             InputField::single_line(
@@ -484,6 +485,7 @@ fn render_inline_editor(
                 InputFieldStyle::default_input(colors),
             )
             .error(is_err)
+            .main_field()
             .show(ui);
             ui.add_space(4.0);
             let (status_text, status_color) = match status {

@@ -948,6 +948,32 @@ fn local_short_time_converts_utc_to_local_and_uses_unpadded_h_mm() {
     assert_eq!(format_short_time(ts), "3:07");
 }
 
+/// `Data::OnlineText`: one text for the header of a chat and for every list of people.
+#[test]
+fn last_seen_is_told_in_words_and_in_local_time() {
+    use crate::convert::peer_status_text;
+    use tg_data::{LastseenStatus, Peer};
+    let _tz = UtcOffsetGuard::set(2 * 3600); // UTC+2
+    let unix = |day, hour, minute| {
+        LocalDateTime::new(2026, 12, day, hour, minute, 0).to_local_epoch_secs() as i32
+    };
+    let now = unix(28, 21, 30); // 23:30 local
+    let told = |till: i32| {
+        let mut user = User::new(DataUserId(2001), false);
+        user.set_name("Sam", "Test", "", "");
+        user.lastseen = LastseenStatus::online_till_status(till, false, false);
+        peer_status_text(&Peer::User(Box::new(user)), now).0
+    };
+    assert_eq!(told(now - 20), "last seen just now");
+    assert_eq!(told(now - 60), "last seen 1 minute ago");
+    assert_eq!(told(now - 3 * 3600), "last seen 3 hours ago");
+    assert_eq!(told(unix(28, 1, 5)), "last seen today at 3:05");
+    // Yesterday in UTC, but today where the person is.
+    assert_eq!(told(unix(27, 22, 5)), "last seen today at 0:05");
+    assert_eq!(told(unix(27, 8, 0)), "last seen yesterday at 10:00");
+    assert_eq!(told(unix(1, 8, 0) - 3 * 86_400), "last seen 28.11.26");
+}
+
 #[test]
 fn dialogs_date_today_shows_local_h_mm() {
     let _tz = UtcOffsetGuard::set(2 * 3600); // UTC+2

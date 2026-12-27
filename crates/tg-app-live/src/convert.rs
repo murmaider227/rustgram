@@ -540,6 +540,32 @@ pub fn peer_to_auth_user(peer: &Peer) -> AuthUser {
     }
 }
 
+/// When a user was last seen, in the words of the language pack and in local time
+/// (`Data::OnlineText`). The header of a chat, the profile and every list of people use it.
+#[must_use]
+pub fn lastseen_text(status: tg_data::LastseenStatus, now: i32) -> String {
+    use tg_data::OnlineStatusText as Text;
+    use tg_lang::tr;
+    let till = match Text::classify(status, now, 0) {
+        Text::Online => return tr::lng_status_online(),
+        Text::LongAgo => return tr::lng_status_offline(),
+        Text::Recently => return tr::lng_status_recently(),
+        Text::WithinWeek => return tr::lng_status_last_week(),
+        Text::WithinMonth => return tr::lng_status_last_month(),
+        Text::JustNow => return tr::lng_status_lastseen_now(),
+        Text::MinutesAgo(minutes) => return tr::lng_status_lastseen_minutes(i64::from(minutes)),
+        Text::HoursAgo(hours) => return tr::lng_status_lastseen_hours(i64::from(hours)),
+        // Which day it was depends on the time zone.
+        Text::TodayAt(till) | Text::YesterdayAt(till) | Text::DateAt(till) => till,
+    };
+    let seen = unix_to_local_datetime(till);
+    match seen.date.days_to(unix_to_local_datetime(now).date) {
+        0 => tr::lng_status_lastseen_today(&format_short_time(till)),
+        1 => tr::lng_status_lastseen_yesterday(&format_short_time(till)),
+        _ => tr::lng_status_lastseen_date(&format_short_calendar_date(seen)),
+    }
+}
+
 /// Formats a peer's presence or member/subscriber subtitle.
 #[must_use]
 pub fn peer_status_text(peer: &Peer, now: i32) -> (String, bool) {
@@ -549,7 +575,10 @@ pub fn peer_status_text(peer: &Peer, now: i32) -> (String, bool) {
                 ("cloud storage".to_owned(), false)
             } else {
                 let online = u.is_online(now);
-                (u.online_text(now, 0), online)
+                let text = u
+                    .special_status_text()
+                    .unwrap_or_else(|| lastseen_text(u.lastseen, now));
+                (text, online)
             }
         }
         Peer::Chat(c) => {

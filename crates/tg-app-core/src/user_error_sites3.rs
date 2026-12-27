@@ -9,6 +9,27 @@ fn toast(text: String) -> UserFacingError {
     UserFacingError::Toast(text)
 }
 
+/// A setting of a group or channel that was not saved (`Controller::save…` of
+/// `boxes/peers/edit_peer_info_box.cpp` and the boxes opened from it): the error type as a toast,
+/// the limit box when the group could not become a supergroup (`ApiWrap::migrateFail`). Unlike
+/// tdesktop, which resends a request that got no answer, this always says something. A text that
+/// is not a failed request (a check made here) is shown as it is.
+#[must_use]
+pub fn group_setting(raw: &str) -> UserFacingError {
+    let failure = ApiFailure::parse("group setting", raw);
+    if failure.is("CHANNELS_TOO_MUCH") {
+        return super::channels_limit_box();
+    }
+    let unanswered = ["request ", "transport error", "deserialize error"]
+        .iter()
+        .any(|start| raw.starts_with(start));
+    toast(if failure.rpc().is_some() || unanswered {
+        super::refused_text("group setting", raw)
+    } else {
+        raw.to_owned()
+    })
+}
+
 /// `messages.getMessageReactionsList` for the "who reacted" list
 /// (`history/view/reactions/history_view_reactions_list.cpp:440-480`): no failure handler.
 #[must_use]

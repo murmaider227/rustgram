@@ -313,7 +313,7 @@ fn dialog_item_from_stand_in(entry: &DialogEntry) -> DialogItem {
         verified: false,
         premium: false,
         emoji_status_id: None,
-        online: entry.peer.status == "online",
+        online: entry.peer.status == tg_lang::tr::lng_status_online(),
         active_call: false,
         muted: entry.peer.muted,
         pinned: entry.pinned,

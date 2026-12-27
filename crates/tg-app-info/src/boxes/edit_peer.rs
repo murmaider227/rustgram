@@ -39,6 +39,7 @@ use crate::info::values::{
     format_slowmode, slowmode_delay_by_index, slowmode_index_for_seconds,
 };
 use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::user_error::{self, UserFacingError};
 
 /// Sticky group-level send media rights mask matching `NestedRestrictionLabelsList` in `edit_peer_permissions_box.cpp`.
 pub const STICKERS_AND_GIFS_RIGHTS: ChatBannedRights = ChatBannedRights::SEND_STICKERS
@@ -193,6 +194,9 @@ pub struct EditPeerInfoBoxState {
     pub color_index: u8,
     /// Validation error text.
     pub error: Option<String>,
+    /// A setting that was just refused, for the window to show
+    /// ([`Self::take_refusal`]): the box scrolls, and a note in it can be out of sight.
+    refusal: Option<UserFacingError>,
 }
 
 impl EditPeerInfoBoxState {
@@ -227,7 +231,34 @@ impl EditPeerInfoBoxState {
             has_custom_photo: false,
             color_index: peer.color_index,
             error: None,
+            refusal: None,
         }
+    }
+
+    /// What to show about a setting that was refused since the last call.
+    pub fn take_refusal(&mut self) -> Option<UserFacingError> {
+        self.refusal.take()
+    }
+
+    fn refuse(&mut self, raw: &str) {
+        let error = user_error::group_setting(raw);
+        self.mgmt_notice = error.clone().into_text();
+        self.refusal = Some(error);
+    }
+
+    fn refuse_anti_spam(&mut self, raw: &str) {
+        let error = user_error::group_setting(raw);
+        self.anti_spam_notice = error.clone().into_text();
+        self.refusal = Some(error);
+    }
+
+    /// The basic group became the supergroup `peer_id` (`Controller::migrate`): the box goes on
+    /// with it, and what was typed stays.
+    pub(super) fn migrated(&mut self, peer_id: PeerId) {
+        self.peer_id = peer_id;
+        self.kind = InfoPeerKind::Supergroup;
+        self.mgmt_loaded = false;
+        self.anti_spam_loaded = false;
     }
 
     /// Synchronizes [`Self::mgmt`] from `backend.channel_management_state(self.peer_id)`.
@@ -249,7 +280,7 @@ impl EditPeerInfoBoxState {
     ) -> Result<(), String> {
         if enabled && has_linked_discussion {
             let msg = tr::lng_forum_topics_no_discussion();
-            self.mgmt_notice = Some(msg.clone());
+            self.refuse(&msg);
             return Err(msg);
         }
         match backend.toggle_channel_forum(self.peer_id, enabled, enabled && tabs) {
@@ -263,7 +294,7 @@ impl EditPeerInfoBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.mgmt_notice = Some(err.clone());
+                self.refuse(&err);
                 Err(err)
             }
         }
@@ -282,7 +313,7 @@ impl EditPeerInfoBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.mgmt_notice = Some(err.clone());
+                self.refuse(&err);
                 Err(err)
             }
         }
@@ -301,7 +332,7 @@ impl EditPeerInfoBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.mgmt_notice = Some(err.clone());
+                self.refuse(&err);
                 Err(err)
             }
         }
@@ -321,7 +352,7 @@ impl EditPeerInfoBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.mgmt_notice = Some(err.clone());
+                self.refuse(&err);
                 Err(err)
             }
         }
@@ -337,7 +368,7 @@ impl EditPeerInfoBoxState {
     ) -> Result<(), String> {
         if !(0..=10_000).contains(&stars_per_message) {
             let msg = "Paid message price must be between 0 and 10,000 Stars.".to_owned();
-            self.mgmt_notice = Some(msg.clone());
+            self.refuse(&msg);
             return Err(msg);
         }
         match backend.update_channel_paid_messages_price(
@@ -353,7 +384,7 @@ impl EditPeerInfoBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.mgmt_notice = Some(err.clone());
+                self.refuse(&err);
                 Err(err)
             }
         }
@@ -372,7 +403,7 @@ impl EditPeerInfoBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.mgmt_notice = Some(err.clone());
+                self.refuse(&err);
                 Err(err)
             }
         }
@@ -390,7 +421,7 @@ impl EditPeerInfoBoxState {
             self.anti_spam_enabled = false;
             let msg =
                 format!("Aggressive Anti-Spam requires at least {ANTISPAM_MIN_MEMBERS} members.");
-            self.anti_spam_notice = Some(msg.clone());
+            self.refuse_anti_spam(&msg);
             return Err(msg);
         }
         match backend.toggle_channel_anti_spam(self.peer_id, enabled) {
@@ -401,7 +432,7 @@ impl EditPeerInfoBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.anti_spam_notice = Some(err.clone());
+                self.refuse_anti_spam(&err);
                 Err(err)
             }
         }
@@ -431,7 +462,7 @@ impl EditPeerInfoBoxState {
                 Ok(())
             }
             Err(err) => {
-                self.error = Some(err.clone());
+                self.error = user_error::group_setting(&err).into_text();
                 Err(err)
             }
         }
@@ -497,6 +528,7 @@ impl EditPeerInfoBoxState {
                 )
                 .max_length(MAX_GROUP_CHANNEL_TITLE)
                 .error(title_err)
+                .main_field()
                 .show(ui);
             });
         });
@@ -507,8 +539,13 @@ impl EditPeerInfoBoxState {
             .max_length(MAX_CHANNEL_DESCRIPTION)
             .show(ui);
 
+        // A basic group becomes a supergroup when its creator, and only the creator, saves what a
+        // basic group cannot have.
+        let is_basic = self.kind == InfoPeerKind::Group;
+        let may_migrate = !is_basic || peer.is_some_and(|p| p.can_manage_admins);
+
         // 2. Group / Channel Type (Public vs Private + Username)
-        if self.kind.is_group() || self.kind.is_channel() {
+        if (self.kind.is_group() || self.kind.is_channel()) && may_migrate {
             ui.add_space(10.0);
             divider_bar(ui, 6.0, colors);
             ui.add_space(8.0);
@@ -577,7 +614,9 @@ impl EditPeerInfoBoxState {
             Toggle::new(&mut self.no_forwards, ToggleStyle::default_toggle(colors))
                 .with_label(strings::RESTRICT_SAVING_CONTENT, colors.color("windowFg"))
                 .show(ui);
+        }
 
+        if self.kind.is_group() || self.kind.is_channel() {
             // 3. Sub-editor navigation rows (Permissions, Admins, Linked Discussion, Auto-Delete)
             ui.add_space(8.0);
             divider_bar(ui, 6.0, colors);
@@ -643,7 +682,10 @@ impl EditPeerInfoBoxState {
                     sub_action = Some(EditPeerSubAction::OpenJoinRequests);
                 }
 
-                if nav_setting_row(ui, st::menu_icon_palette, "Appearance & Color", "", colors) {
+                // `canEditColorIndex`: channels and supergroups only.
+                if !is_basic
+                    && nav_setting_row(ui, st::menu_icon_palette, "Appearance & Color", "", colors)
+                {
                     sub_action = Some(EditPeerSubAction::OpenPeerColor);
                 }
 
@@ -739,12 +781,15 @@ impl EditPeerInfoBoxState {
                 }
 
                 // Linked Community (`CommunityBox` / `CreateCommunityBox`)
-                let comm_badge = backend
-                    .community_for_peer(p.id)
-                    .map(|c| c.title)
-                    .unwrap_or_else(|| "None".to_owned());
-                if nav_setting_row(ui, st::menu_icon_groups, "Community", &comm_badge, colors) {
-                    sub_action = Some(EditPeerSubAction::OpenCommunity);
+                // `communityEligible`: channels and supergroups only.
+                if !is_basic {
+                    let comm_badge = backend
+                        .community_for_peer(p.id)
+                        .map(|c| c.title)
+                        .unwrap_or_else(|| "None".to_owned());
+                    if nav_setting_row(ui, st::menu_icon_groups, "Community", &comm_badge, colors) {
+                        sub_action = Some(EditPeerSubAction::OpenCommunity);
+                    }
                 }
 
                 // -------------------------------------------------------------
@@ -765,6 +810,7 @@ impl EditPeerInfoBoxState {
 
                 // A. Chat history for new members (private non-forum groups without linked channel)
                 if p.kind.is_group()
+                    && may_migrate
                     && self.visibility == ChannelVisibility::Private
                     && !self.mgmt.is_forum
                     && p.linked_discussion_peer.is_none()
@@ -787,7 +833,7 @@ impl EditPeerInfoBoxState {
 
                 // B. Forum Topics, Tabbed Layout & View as Messages (`channels.toggleForum` /
                 //    `channels.toggleViewForumAsMessages`)
-                if p.kind.is_group() {
+                if p.kind.is_group() && may_migrate {
                     let mut forum_on = self.mgmt.is_forum;
                     let topics_lbl = tr::lng_forum_topics_switch();
                     if Toggle::new(&mut forum_on, ToggleStyle::default_toggle(colors))
@@ -832,8 +878,11 @@ impl EditPeerInfoBoxState {
                             }
                         });
                     }
+                }
 
-                    // C. Hide Members (`channels.toggleParticipantsHidden`)
+                // C. Hide Members (`channels.toggleParticipantsHidden`; `CreateMembersVisibleButton`
+                //    takes a supergroup)
+                if p.kind.is_group() && !is_basic {
                     ui.add_space(4.0);
                     let mut hide_members = self.mgmt.participants_hidden;
                     let hide_lbl = tr::lng_profile_hide_participants();
@@ -850,7 +899,9 @@ impl EditPeerInfoBoxState {
                     )
                     .id_salt("edit_hide_members_about")
                     .show(ui);
+                }
 
+                if p.kind.is_group() && may_migrate {
                     // D. Boosts to Unrestrict (`channels.setBoostsToUnblockRestrictions`)
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -886,8 +937,11 @@ impl EditPeerInfoBoxState {
                             let _ = self.try_set_boosts_unrestrict(next, backend);
                         }
                     });
+                }
 
-                    // E. Group Stickers & Emoji Pack (`channels.setStickers` / `setEmojiStickers`)
+                // E. Group Stickers & Emoji Pack (`channels.setStickers` / `setEmojiStickers`;
+                //    `canEditStickers`: supergroups only)
+                if p.kind.is_group() && !is_basic {
                     ui.add_space(4.0);
                     let stickers_badge = format_sticker_set_badge(self.mgmt.sticker_set.as_ref());
                     if nav_setting_row(
@@ -914,59 +968,64 @@ impl EditPeerInfoBoxState {
                     }
                 }
 
-                // G. Paid Messages Price & Channel Direct Messages (`channels.updatePaidMessagesPrice`)
-                ui.add_space(6.0);
-                FlatLabel::plain(
-                    "Paid Messages (Stars)",
-                    FlatLabelStyle::subsection_title(colors),
-                )
-                .id_salt("edit_paid_msgs_hdr")
-                .show(ui);
-                ui.add_space(4.0);
-                if p.kind.is_channel() {
-                    let mut dm_allowed = self.mgmt.broadcast_messages_allowed;
-                    if Toggle::new(&mut dm_allowed, ToggleStyle::default_toggle(colors))
-                        .with_label("Allow Direct Messages to Channel", colors.color("windowFg"))
-                        .show(ui)
-                        .changed()
-                    {
-                        let _ = self.try_apply_paid_messages_price(
-                            dm_allowed,
-                            self.mgmt.stars_per_message,
-                            backend,
-                        );
-                    }
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Stars per message:")
-                            .font(FontId::new(12.5, family_regular()))
-                            .color(colors.color("windowFg")),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.paid_stars_draft)
-                            .desired_width(68.0)
-                            .hint_text("0"),
-                    );
-                    if ui.button("Apply Price").clicked() {
-                        match self.paid_stars_draft.trim().parse::<i64>() {
-                            Ok(stars) => {
-                                let _ = self.try_apply_paid_messages_price(
-                                    self.mgmt.broadcast_messages_allowed,
-                                    stars,
-                                    backend,
-                                );
-                            }
-                            Err(_) => {
-                                self.mgmt_notice =
-                                    Some("Enter a whole number of Stars (0 to 10,000).".to_owned());
-                            }
+                // G. Paid Messages Price & Channel Direct Messages (`channels.updatePaidMessagesPrice`;
+                //    `paidMessagesAvailable`: never for a basic group)
+                if !is_basic {
+                    ui.add_space(6.0);
+                    FlatLabel::plain(
+                        "Paid Messages (Stars)",
+                        FlatLabelStyle::subsection_title(colors),
+                    )
+                    .id_salt("edit_paid_msgs_hdr")
+                    .show(ui);
+                    ui.add_space(4.0);
+                    if p.kind.is_channel() {
+                        let mut dm_allowed = self.mgmt.broadcast_messages_allowed;
+                        if Toggle::new(&mut dm_allowed, ToggleStyle::default_toggle(colors))
+                            .with_label(
+                                "Allow Direct Messages to Channel",
+                                colors.color("windowFg"),
+                            )
+                            .show(ui)
+                            .changed()
+                        {
+                            let _ = self.try_apply_paid_messages_price(
+                                dm_allowed,
+                                self.mgmt.stars_per_message,
+                                backend,
+                            );
                         }
                     }
-                });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Stars per message:")
+                                .font(FontId::new(12.5, family_regular()))
+                                .color(colors.color("windowFg")),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.paid_stars_draft)
+                                .desired_width(68.0)
+                                .hint_text("0"),
+                        );
+                        if ui.button("Apply Price").clicked() {
+                            match self.paid_stars_draft.trim().parse::<i64>() {
+                                Ok(stars) => {
+                                    let _ = self.try_apply_paid_messages_price(
+                                        self.mgmt.broadcast_messages_allowed,
+                                        stars,
+                                        backend,
+                                    );
+                                }
+                                Err(_) => {
+                                    self.refuse("Enter a whole number of Stars (0 to 10,000).");
+                                }
+                            }
+                        }
+                    });
+                }
 
                 // H. Convert to Broadcast Group (`channels.convertToGigagroup`)
-                if p.kind.is_group() && !self.mgmt.is_gigagroup {
+                if p.kind.is_group() && !is_basic && !self.mgmt.is_gigagroup {
                     ui.add_space(6.0);
                     if nav_setting_row(
                         ui,
@@ -1355,8 +1414,12 @@ impl EditAdminRightsBoxState {
     #[must_use]
     pub fn from_member(peer: &PeerProfile, member: &MemberEntry) -> Self {
         let is_owner = matches!(member.role, MemberRole::Owner { .. });
+        let is_basic = peer.kind == InfoPeerKind::Group;
         let initial_rights = if member.role.is_admin_or_owner() {
             member.role.admin_rights()
+        } else if is_basic {
+            // `EditAdminBox::defaultRights`: with these the group stays a basic group.
+            ChatAdminRights::BASIC_GROUP
         } else if peer.kind.is_channel() {
             ChatAdminRights::CHANGE_INFO
                 | ChatAdminRights::POST_MESSAGES

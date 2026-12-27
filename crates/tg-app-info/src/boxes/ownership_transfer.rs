@@ -211,6 +211,7 @@ impl OwnershipTransferBoxState {
                 )
                 .password(true)
                 .error(self.error.is_some())
+                .main_field()
                 .show(ui);
 
                 if !self.password_hint.is_empty() {

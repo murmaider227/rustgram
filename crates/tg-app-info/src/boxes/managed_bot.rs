@@ -238,6 +238,7 @@ impl CreateManagedBotBoxState {
         InputField::single_line("managed_bot_name", &mut self.name, "Bot Name", input_st)
             .max_length(MAX_GROUP_CHANNEL_TITLE)
             .error(name_err)
+            .main_field()
             .show(ui);
 
         ui.add_space(8.0);
@@ -499,6 +500,7 @@ impl EditBotInfoBoxState {
 
         InputField::single_line("edit_bot_name", &mut cur.name, "Bot Name", input_st)
             .max_length(MAX_BOT_NAME_LENGTH)
+            .main_field()
             .show(ui);
         ui.add_space(8.0);
 

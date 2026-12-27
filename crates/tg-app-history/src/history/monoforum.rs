@@ -599,12 +599,13 @@ impl DeclineSuggestBoxState {
             .fixed_size(Vec2::new(340.0, 170.0))
             .show(ui.ctx(), |ui| {
                 ui.label("Optionally add a reason for declining this suggested post:");
-                ui.add(
+                let field = ui.add(
                     TextEdit::singleline(&mut self.reason)
                         .id(Id::unique("tg_decline_suggest_reason"))
                         .hint_text("Reason (optional)")
                         .desired_width(310.0),
                 );
+                tg_ui::widgets::input_field::focus_on_open(ui, &field);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {

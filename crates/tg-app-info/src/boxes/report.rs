@@ -184,6 +184,7 @@ impl ReportBoxState {
                 )
                 .max_length(MAX_REPORT_COMMENT_LENGTH)
                 .error(self.error.is_some())
+                .main_field()
                 .show(ui);
 
                 ui.add_space(8.0);

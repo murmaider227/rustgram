@@ -444,12 +444,13 @@ impl EditTodoListBoxState {
                 let title_len = self.title.chars().count();
                 let title_rem = self.title_limit as isize - title_len as isize;
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let field = ui.add(
                         TextEdit::singleline(&mut self.title)
                             .id(Id::unique("tg_todo_title_input"))
                             .hint_text("Checklist title")
                             .desired_width(310.0),
                     );
+                    tg_ui::widgets::input_field::focus_on_open(ui, &field);
                     if title_rem < TODO_WARN_TITLE_LIMIT as isize {
                         let col = if title_rem < 0 {
                             colors.attention_fg

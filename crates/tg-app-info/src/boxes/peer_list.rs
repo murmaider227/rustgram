@@ -206,6 +206,7 @@ impl PeerListBoxState {
             &search_ph,
             InputFieldStyle::rounded_search(colors),
         )
+        .main_field()
         .show(ui);
 
         // Selected chips bar (`Ui::MultiSelect` equivalent)

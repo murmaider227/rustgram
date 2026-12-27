@@ -183,3 +183,73 @@ fn the_translation_settings_are_followed() {
         );
     }
 }
+
+/// Opens the menu of the send button over the text "hi" in the chat `peer`.
+fn open_send_menu(peer: PeerId) -> Harness<'static, Chat> {
+    let mut harness = open(peer);
+    harness.state_mut().widget.compose_mut().text = "hi".to_owned();
+    harness.step();
+    harness.get_by_label("Send").click_secondary();
+    for _ in 0..3 {
+        harness.step();
+    }
+    harness
+}
+
+#[test]
+fn the_menu_of_the_send_button_is_as_wide_as_its_rows() {
+    use tg_lang::tr;
+    let person = PeerId::from_user(1001);
+    let mut harness = open_send_menu(person);
+    let send = harness.get_by_label("Send").rect();
+    for label in [
+        tr::lng_send_silent_message(),
+        tr::lng_schedule_message(),
+        tr::lng_scheduled_send_until_online(),
+        tr::lng_effect_add_title(),
+    ] {
+        let row = harness.get_by_label(&label).rect();
+        assert!(row.width() < 260.0, "{label}: {row:?} in a chat of 900");
+        assert!(row.right() <= send.right(), "{label}: {row:?} {send:?}");
+        assert!(row.bottom() <= send.top(), "{label}: {row:?} {send:?}");
+    }
+
+    // The other menu made of the same rows.
+    harness.state_mut().widget.compose_mut().send_menu_open = false;
+    harness.state_mut().widget.compose_mut().attach_menu_open = true;
+    for _ in 0..3 {
+        harness.step();
+    }
+    let row = harness.get_by_label(&tr::lng_polls_create()).rect();
+    assert!(row.width() < 260.0, "{row:?}");
+}
+
+#[test]
+fn the_menu_of_the_send_button_offers_what_the_chat_has() {
+    use tg_lang::tr;
+    let offered = |peer| {
+        let harness = open_send_menu(peer);
+        [
+            tr::lng_send_silent_message(),
+            tr::lng_schedule_message(),
+            tr::lng_reminder_message(),
+            tr::lng_scheduled_send_until_online(),
+            tr::lng_effect_add_title(),
+        ]
+        .map(|label| harness.query_by_label(&label).is_some())
+    };
+    let store = MockHistoryStore::new();
+    let is_saved = |peer| {
+        store
+            .peer_info(peer)
+            .is_some_and(|info| info.summary.is_saved_messages)
+    };
+    let saved = PeerId::from_user(1000);
+    assert!(is_saved(saved), "the chat with oneself");
+    // Nobody hears a message to oneself.
+    assert_eq!(offered(saved), [false, false, true, false, true]);
+    let person = PeerId::from_user(1001);
+    assert_eq!(offered(person), [true, true, false, true, true]);
+    let group = PeerId::from_chat(2001);
+    assert_eq!(offered(group), [true, true, false, false, false]);
+}

@@ -31,6 +31,7 @@ use tracing::warn;
 
 use crate::bridge::LiveBridgeState;
 use crate::convert::{from_data_peer, to_data_peer};
+use crate::engagement::{is_basic_group, supergroup_for_setting};
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
 use tg_app_core::info::backend::{
@@ -354,6 +355,18 @@ pub(crate) fn update_peer_info(
     if title.is_empty() {
         return Err("Chat title cannot be empty.".to_owned());
     }
+    // `Controller::saveUsername` comes before the rest and needs a supergroup.
+    let wants_link = req.is_public
+        && req
+            .username
+            .as_deref()
+            .is_some_and(|name| !name.trim().trim_start_matches('@').is_empty());
+    let peer_id = if wants_link {
+        supergroup_for_setting(live, peer_id)?
+    } else {
+        peer_id
+    };
+    let data_peer = to_data_peer(peer_id);
     let about = req.description.trim();
 
     enum PeerKindSnapshot {
@@ -518,6 +531,12 @@ pub(crate) fn update_default_permissions(
     rights: ChatBannedRights,
     slowmode_seconds: u32,
 ) -> Result<(), String> {
+    // `ShowEditPermissions`: only slow mode needs a supergroup.
+    let peer_id = if slowmode_seconds > 0 {
+        supergroup_for_setting(live, peer_id)?
+    } else {
+        peer_id
+    };
     let ip = input_peer(live, peer_id).ok_or_else(|| "Peer not found in session.".to_owned())?;
     let upd = invoke_rpc(
         live,
@@ -562,6 +581,26 @@ pub(crate) fn update_default_permissions(
     Ok(())
 }
 
+/// Whether `rights` are those every administrator of a basic group has
+/// (`ChatData::defaultAdminRights`). A right a basic group never gives counts as different.
+fn has_usual_group_admin_rights(
+    live: &LiveSession,
+    peer_id: PeerId,
+    user_id: PeerId,
+    rights: ChatAdminRights,
+) -> bool {
+    read_session(live, |s| {
+        s.peer(to_data_peer(peer_id))
+            .and_then(Peer::as_chat)
+            .zip(to_data_peer(user_id).to_user())
+            .is_some_and(|(chat, user)| {
+                // The box has no switches for these two.
+                let not_shown = ChatAdminRights::OTHER | ChatAdminRights::MANAGE_WELCOME_MESSAGES;
+                chat.default_admin_rights(user) | not_shown == rights | not_shown
+            })
+    })
+}
+
 /// Promotes, updates, or demotes an administrator via `channels.editAdmin` (or
 /// `messages.editChatAdmin` for basic groups).
 ///
@@ -579,6 +618,16 @@ pub(crate) fn update_admin_rights(
 ) -> Result<(), String> {
     let target_user = input_user(live, user_id)
         .ok_or_else(|| "Administrator target must be a user.".to_owned())?;
+    // `SaveAdminCallback`: a basic group knows administrators with the usual rights and nobody in
+    // between. Any other choice of rights needs a supergroup.
+    let peer_id = if rights.is_empty()
+        || !is_basic_group(live, peer_id)
+        || has_usual_group_admin_rights(live, peer_id, user_id, rights)
+    {
+        peer_id
+    } else {
+        supergroup_for_setting(live, peer_id)?
+    };
     if let Some(channel) = input_channel(live, peer_id) {
         // Match `RemoveAdmin` / `SaveChannelAdmin` (`boxes/peers/edit_participants_box.cpp:63-78,
         // 165-183`): explicitly send `rank: Some("")` when clearing the rank or demoting.
@@ -600,6 +649,18 @@ pub(crate) fn update_admin_rights(
                 is_admin: !rights.is_empty(),
             },
         )?;
+        // `SaveMemberRank`, after the server took the administrator.
+        let rank = if rights.is_empty() {
+            ""
+        } else {
+            custom_title.trim()
+        };
+        let known = live
+            .cached_member_rank(peer_id, user_id)
+            .unwrap_or_default();
+        if rank != known {
+            live.edit_chat_participant_rank(peer_id, user_id, rank)?;
+        }
     } else {
         return Err("Peer is not a group or channel.".to_owned());
     }
@@ -728,6 +789,20 @@ pub(crate) fn set_linked_discussion(
 ) -> Result<(), String> {
     let broadcast = input_channel(live, channel_id)
         .ok_or_else(|| "Broadcast channel not found in session.".to_owned())?;
+    // A basic group becomes a supergroup first (`edit_discussion_link_box.cpp`,
+    // `Controller::choose`), and new members see its history (`Controller::saveDiscussionLink`).
+    let group_id = group_id
+        .map(|group| supergroup_for_setting(live, group))
+        .transpose()?;
+    if let Some(group) = group_id
+        && read_session(live, |s| {
+            s.peer(to_data_peer(group))
+                .and_then(Peer::as_channel)
+                .is_some_and(|ch| ch.flags.contains(ChannelFlags::PRE_HISTORY_HIDDEN))
+        })
+    {
+        crate::channel_mgmt::toggle_pre_history_hidden(live, group, false)?;
+    }
     let group = match group_id {
         Some(gid) => input_channel(live, gid)
             .ok_or_else(|| "Discussion supergroup not found in session.".to_owned())?,
@@ -761,9 +836,14 @@ pub(crate) fn update_username(
     if is_self {
         return SettingsBackend::update_username(live, username);
     }
+    let cleaned = username.trim().trim_start_matches('@').to_owned();
+    if cleaned.is_empty() && is_basic_group(live, peer_id) {
+        return Ok(());
+    }
+    let peer_id = supergroup_for_setting(live, peer_id)?;
+    let data_peer = to_data_peer(peer_id);
     let channel = input_channel(live, peer_id)
         .ok_or_else(|| "Only channels and supergroups support public usernames.".to_owned())?;
-    let cleaned = username.trim().trim_start_matches('@').to_owned();
     let _ = invoke_rpc(
         live,
         tl_fns::channels::UpdateUsername {

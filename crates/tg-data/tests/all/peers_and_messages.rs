@@ -290,6 +290,10 @@ fn slowmode_usernames_migration_and_utf16_entities() {
         session.channel(ChannelId(900)).unwrap().migrated_from(),
         Some(ChatId(800))
     );
+    assert_eq!(
+        session.migrated_from(PeerId::from_channel(ChannelId(900))),
+        Some(PeerId::from_chat(ChatId(800)))
+    );
 
     // UTF-16 entity offsets with non-BMP emoji (2 UTF-16 code units).
     let text = "Hi 😀 @alice!";

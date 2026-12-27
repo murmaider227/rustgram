@@ -2065,6 +2065,24 @@ impl WindowController {
         self.show_with_stories(ui, None);
     }
 
+    /// Goes on with the supergroup where a basic group that became one is open: the chat, the
+    /// profile, what is on the way back, the separate windows. Its unsent text follows when the
+    /// field of the supergroup opens; the boxes follow by themselves ([`BoxHost::show`]).
+    fn follow_migrated_chats(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let windows = &mut self.shell_extras.saved_windows;
+        let mut shown = session.shown_peers();
+        shown.extend(windows.open_windows().iter().map(|w| PeerId(w.peer_id)));
+        for old in shown {
+            if let Some(new) = InfoBackend::migrated_to(&*self.session_backend, old) {
+                session.replace_peer(old, new);
+                windows.replace_peer(old, new);
+            }
+        }
+    }
+
     /// Renders the entire window frame, optionally embedding an [`AppStoriesHost`]'s collapsible
     /// stories strip at the top of the dialogs column.
     pub fn show_with_stories(&mut self, ui: &mut Ui, stories: Option<&mut AppStoriesHost>) {
@@ -2087,6 +2105,7 @@ impl WindowController {
         }
 
         self.handle_global_shortcuts(&ctx, now_ms);
+        self.follow_migrated_chats();
 
         match self.root_screen {
             RootScreen::Intro => {
@@ -3586,6 +3605,7 @@ impl WindowController {
     fn handle_box_event(&mut self, ev: BoxEvent, ctx: &egui::Context) {
         match ev {
             BoxEvent::Toast(msg) => self.layer_stack.show_toast(msg),
+            BoxEvent::Refused(error) => self.show_user_error(error),
             BoxEvent::PeerCreated(pid) | BoxEvent::OpenPeerHistory(pid) => {
                 self.box_host.close_all(ctx, &self.theme_manager);
                 if let Some(session) = self.session.as_mut() {

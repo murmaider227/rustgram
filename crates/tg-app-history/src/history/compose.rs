@@ -14,6 +14,9 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Id, Key, Pos2, Rect, Role,
     ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
+use tg_chat::send_options::{
+    BuiltSendMenu, SendMenuDetails, SendMenuItem, SendMenuType, build_send_menu,
+};
 use tg_text::TextWithEntities;
 use tg_ui::widgets::buttons::{IconKind, paint_icon};
 use tg_ui::widgets::rich_input::{
@@ -65,6 +68,8 @@ pub const PREVIEW_BAR_HEIGHT: f32 = 46.0;
 pub const COMPOSE_MIN_HEIGHT: f32 = 46.0;
 /// From the row to the field above and below it (`historySendPadding`).
 const FIELD_PADDING: f32 = 9.0;
+/// The menu of the send button is at least this wide.
+const SEND_MENU_MIN_WIDTH: f32 = 196.0;
 /// Around the text in the field (`setDocumentMargin` of `InitMessageFieldGeometry`).
 pub(super) const FIELD_TEXT_MARGIN: f32 = 4.0;
 /// Height of a line of `normalFont`.
@@ -1590,7 +1595,7 @@ impl ComposeControls {
 
         // 5. Right buttons (`HistoryWidget::updateControlsGeometry`): Send/Mic, Emoji and, for
         // broadcast channels the user can post in, the silent toggle (`hasSilentToggle`).
-        // Message effects live in the Send menu ("Message Effect...").
+        // Message effects live in the Send menu (`lng_effect_add_title`).
         let is_broadcast = backend
             .and_then(|be| be.peer_info(peer_id))
             .is_some_and(|info| matches!(info.summary.kind, PeerKind::Channel));
@@ -1775,7 +1780,17 @@ impl ComposeControls {
             }
         }
 
-        // Message effects picker (opened from the Send menu's "Message Effect...").
+        // An effect goes only with a message to a person; it can have been chosen in another chat.
+        if self.effects.selected_effect_id.is_some()
+            && !self
+                .send_menu_details(peer_id, can_send_when_online, backend)
+                .effect_allowed
+            && backend.is_some()
+        {
+            self.effects.selected_effect_id = None;
+        }
+
+        // Message effects picker (opened from the Send menu).
         if self.effects.open
             && !self.effects.is_catalog_loaded()
             && let Some(be) = backend
@@ -2290,17 +2305,14 @@ impl ComposeControls {
         }
 
         // Right-click Send Context Menu (`menu_send.cpp`)
-        if self.send_menu_open
-            && let Some(silent_ov) = self.paint_send_menu(
-                ui,
-                send_rect.right_top(),
-                can_send_when_online,
-                colors,
-                &mut events,
-            )
-        {
-            submit_silent_override = Some(silent_ov);
-            submit_now = true;
+        if self.send_menu_open {
+            let details = self.send_menu_details(peer_id, can_send_when_online, backend);
+            let silent =
+                self.paint_send_menu(ui, send_rect.right_top(), &details, colors, &mut events);
+            if silent.is_some() {
+                submit_silent_override = silent;
+                submit_now = true;
+            }
         }
 
         // 8. Dispatch submission if triggered by shortcut or Send click.
@@ -2498,7 +2510,7 @@ impl ComposeControls {
                             ui,
                             st::menu_icon_create_poll,
                             icon_col,
-                            "Create Poll / Quiz",
+                            &tg_lang::tr::lng_polls_create(),
                             text_col,
                             hover_bg,
                         ) {
@@ -2509,7 +2521,7 @@ impl ComposeControls {
                             ui,
                             st::menu_icon_create_todo_list,
                             icon_col,
-                            "Checklist",
+                            &tg_lang::tr::lng_todo_create(),
                             text_col,
                             hover_bg,
                         ) {
@@ -2531,7 +2543,7 @@ impl ComposeControls {
                             ui,
                             st::media_menu_icon_location,
                             icon_col,
-                            "Send Location",
+                            &tg_lang::tr::lng_maps_point(),
                             text_col,
                             hover_bg,
                         ) {
@@ -2542,7 +2554,7 @@ impl ComposeControls {
                             ui,
                             st::menu_icon_profile,
                             icon_col,
-                            "Share Contact",
+                            &tg_lang::tr::lng_in_dlg_contact(),
                             text_col,
                             hover_bg,
                         ) {
@@ -2616,20 +2628,59 @@ impl ComposeControls {
         }
     }
 
+    /// What the menu of the send button offers here (`HistoryWidget::sendMenuDetails`,
+    /// `ChatWidget::sendMenuDetails`).
+    fn send_menu_details(
+        &self,
+        peer_id: PeerId,
+        can_send_when_online: bool,
+        backend: Option<&dyn HistoryBackend>,
+    ) -> SendMenuDetails {
+        let mut details = backend.map_or_else(SendMenuDetails::default, |backend| {
+            backend.send_menu_details(peer_id)
+        });
+        let forwards = matches!(self.mode, ComposeMode::Forward { .. });
+        details.menu_type = match details.menu_type {
+            SendMenuType::Disabled if can_send_when_online => SendMenuType::ScheduledToUser,
+            SendMenuType::Disabled => SendMenuType::Scheduled,
+            known => known,
+        };
+        if !self.can_schedule() {
+            details.menu_type = SendMenuType::SilentOnly;
+        } else if details.menu_type == SendMenuType::ScheduledToUser
+            // The server has no such time for forwards with a text.
+            && (!can_send_when_online || forwards)
+        {
+            details.menu_type = SendMenuType::Scheduled;
+        }
+        details
+    }
+
     fn paint_send_menu(
         &mut self,
         ui: &mut Ui,
         anchor: Pos2,
-        can_send_when_online: bool,
+        details: &SendMenuDetails,
         colors: &HistoryColors,
         events: &mut Vec<ComposeEvent>,
     ) -> Option<bool> {
+        use tg_app_core::ui_icons::style_icon_menu_row;
+        use tg_lang::tr;
+        use tg_ui::tg_style::st;
         let mut trigger_silent = None;
         let mut close = false;
-        let pos = Pos2::new((anchor.x - 195.0).max(8.0), (anchor.y - 135.0).max(8.0));
+        let BuiltSendMenu::Prepared {
+            items,
+            attach_effects,
+        } = build_send_menu(details)
+        else {
+            self.send_menu_open = false;
+            return None;
+        };
         egui::Area::new(self.id("tg_compose_send_menu"))
             .order(egui::Order::Foreground)
-            .fixed_pos(pos)
+            .pivot(Align2::RIGHT_BOTTOM)
+            .fixed_pos(anchor)
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
                     .fill(colors.bar_bg)
@@ -2637,66 +2688,55 @@ impl ComposeControls {
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
-                        use tg_app_core::ui_icons::style_icon_menu_row;
-                        use tg_ui::tg_style::st;
-                        ui.set_min_width(196.0);
-                        let icon_col = colors.sub_text_fg;
-                        let text_col = colors.text_fg;
-                        let hover_bg = colors.bar_bg_over;
-                        if style_icon_menu_row(
-                            ui,
-                            st::menu_icon_mute,
-                            icon_col,
-                            "Send Without Sound",
-                            text_col,
-                            hover_bg,
-                        ) {
-                            trigger_silent = Some(true);
-                            close = true;
-                        }
-                        if self.can_schedule()
-                            && style_icon_menu_row(
+                        ui.set_min_width(SEND_MENU_MIN_WIDTH);
+                        let mut row = |icon, label: String| {
+                            let clicked = style_icon_menu_row(
                                 ui,
-                                st::menu_icon_schedule,
-                                icon_col,
-                                "Schedule Message...",
-                                text_col,
-                                hover_bg,
-                            )
-                        {
-                            events.push(ComposeEvent::OpenScheduleBox);
-                            close = true;
+                                icon,
+                                colors.sub_text_fg,
+                                &label,
+                                colors.text_fg,
+                                colors.bar_bg_over,
+                            );
+                            close |= clicked;
+                            clicked
+                        };
+                        for item in &items {
+                            match item {
+                                SendMenuItem::SendSilent => {
+                                    if row(st::menu_icon_mute, tr::lng_send_silent_message()) {
+                                        trigger_silent = Some(true);
+                                    }
+                                }
+                                SendMenuItem::Schedule { is_reminder } => {
+                                    let label = if *is_reminder {
+                                        tr::lng_reminder_message()
+                                    } else {
+                                        tr::lng_schedule_message()
+                                    };
+                                    if row(st::menu_icon_schedule, label) {
+                                        events.push(ComposeEvent::OpenScheduleBox);
+                                    }
+                                }
+                                SendMenuItem::SendWhenOnline => {
+                                    let label = tr::lng_scheduled_send_until_online();
+                                    if row(st::menu_icon_when_online, label) {
+                                        let mut req = self.build_pending_extended(None);
+                                        req.schedule_date = Some(
+                                            tg_chat::send_options::SCHEDULED_UNTIL_ONLINE_TIMESTAMP,
+                                        );
+                                        self.clear_after_send();
+                                        events.push(ComposeEvent::SendWhenOnline(req));
+                                    }
+                                }
+                                // Not asked for by [`Self::send_menu_details`].
+                                _ => {}
+                            }
                         }
-                        // The server has no such time for forwards with a text.
-                        let forwards = matches!(self.mode, ComposeMode::Forward { .. });
-                        if can_send_when_online
-                            && !forwards
-                            && style_icon_menu_row(
-                                ui,
-                                st::menu_icon_when_online,
-                                icon_col,
-                                "Send When Online",
-                                text_col,
-                                hover_bg,
-                            )
+                        if attach_effects
+                            && row(st::menu_icon_customize, tr::lng_effect_add_title())
                         {
-                            let mut req = self.build_pending_extended(None);
-                            req.schedule_date =
-                                Some(tg_chat::send_options::SCHEDULED_UNTIL_ONLINE_TIMESTAMP);
-                            self.clear_after_send();
-                            events.push(ComposeEvent::SendWhenOnline(req));
-                            close = true;
-                        }
-                        if style_icon_menu_row(
-                            ui,
-                            st::menu_icon_customize,
-                            icon_col,
-                            "Message Effect...",
-                            text_col,
-                            hover_bg,
-                        ) {
                             self.effects.open = true;
-                            close = true;
                         }
                     });
             });

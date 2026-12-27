@@ -215,11 +215,12 @@ impl QuickRepliesView {
                                         .strong()
                                         .color(palette.window_active_text_fg),
                                 );
-                                ui.add(
+                                let field = ui.add(
                                     egui::TextEdit::singleline(&mut self.new_shortcut_name)
                                         .hint_text("e.g. refund, address, catalog")
                                         .desired_width((ui.available_width() - 96.0).max(120.0)),
                                 );
+                                tg_ui::widgets::input_field::focus_on_open(ui, &field);
                                 let len = self.new_shortcut_name.trim().chars().count();
                                 ui.label(
                                     egui::RichText::new(format!("{len}/{SHORTCUT_NAME_LIMIT}"))
@@ -589,10 +590,11 @@ impl QuickRepliesView {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label("/");
-                        ui.add(
+                        let field = ui.add(
                             egui::TextEdit::singleline(&mut self.rename_draft)
                                 .desired_width((ui.available_width() - 90.0).max(120.0)),
                         );
+                        tg_ui::widgets::input_field::focus_on_open(ui, &field);
                         if pill_button(
                             ui,
                             "Save",

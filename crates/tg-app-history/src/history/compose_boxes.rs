@@ -676,11 +676,12 @@ impl AddPollOptionBoxState {
             );
             ui.add_space(8.0);
 
-            ui.add(
+            let field = ui.add(
                 TextEdit::singleline(&mut self.text)
                     .desired_width(f32::INFINITY)
                     .hint_text("Option text..."),
             );
+            tg_ui::widgets::input_field::focus_on_open(ui, &field);
             ui.add_space(6.0);
 
             // Media / link attachment controls (`poll/*`)
@@ -1078,12 +1079,13 @@ impl CreatePollBoxState {
                     });
                 }
             });
-            ui.add(
+            let field = ui.add(
                 TextEdit::multiline(&mut state.question)
                     .desired_width(f32::INFINITY)
                     .desired_rows(2)
                     .hint_text("Ask a question..."),
             );
+            tg_ui::widgets::input_field::focus_on_open(ui, &field);
 
             ui.add_space(10.0);
 
@@ -2250,11 +2252,12 @@ impl ShareContactBoxState {
                     .color(colors.bold_fg),
             );
             ui.add_space(6.0);
-            ui.add(
+            let field = ui.add(
                 TextEdit::singleline(&mut self.search_query)
                     .desired_width(f32::INFINITY)
                     .hint_text("Search contacts..."),
             );
+            tg_ui::widgets::input_field::focus_on_open(ui, &field);
             ui.add_space(6.0);
 
             let q = self.search_query.trim().to_lowercase();
