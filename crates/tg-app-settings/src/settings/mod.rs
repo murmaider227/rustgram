@@ -86,7 +86,7 @@ use websites::{WebsitesState, render_websites_section};
 use widgets::{settings_top_bar, settings_top_bar_height};
 
 /// Actions emitted by [`SettingsWidget`] to the outer window shell (`main_widget.rs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
     /// Navigate back from Settings.
     Back,
@@ -110,6 +110,12 @@ pub enum SettingsAction {
     OpenBusiness,
     /// Open `EditPeerColorBox` for the currently signed-in user.
     OpenEditSelfColor,
+    /// Open a link (`UrlClickHandler::Open`): the Help section.
+    OpenLink(String),
+    /// Show the QR code of the own profile (`Ui::DefaultShowFillPeerQrBoxCallback`).
+    OpenProfileQr,
+    /// Open the Downloads section.
+    OpenDownloads,
     /// Toggle `"Suggest frequent contacts"` (`contacts.toggleTopPeers` via `DialogsBackend`).
     ToggleTopPeers(bool),
     /// Request Log Out confirmation box.
@@ -252,8 +258,6 @@ pub struct SettingsController {
     /// The host draws the top bar (the Settings layer's `st::infoLayerTopBar`), so
     /// [`Self::show`] skips its own and the body fills the whole rect.
     pub host_top_bar: bool,
-    /// Whether the profile QR preview card is open on Main.
-    pub qr_open: bool,
     /// Secret keyboard code tracker (`settings_codes.cpp`).
     pub secret_codes: SecretCodeTracker,
     /// Experimental / debug runtime flags.
@@ -318,7 +322,6 @@ impl SettingsController {
             last_shell_page: None,
             search_query: String::new(),
             host_top_bar: false,
-            qr_open: false,
             secret_codes: SecretCodeTracker::new(),
             debug_options: DebugOptions::default(),
             toasts: ToastManager::new(),
@@ -672,7 +675,6 @@ impl SettingsController {
                                     let out = render_main_settings_page_with_extras(
                                         ui,
                                         &mut self.search_query,
-                                        &mut self.qr_open,
                                         &mut self.global_config,
                                         &mut self.core_settings,
                                         &mut self.faq_suggestions,
@@ -690,6 +692,10 @@ impl SettingsController {
                                         action = Some(SettingsAction::OpenPayments(screen));
                                     } else if out.open_business {
                                         action = Some(SettingsAction::OpenBusiness);
+                                    } else if let Some(url) = out.open_link {
+                                        action = Some(SettingsAction::OpenLink(url));
+                                    } else if out.open_profile_qr {
+                                        action = Some(SettingsAction::OpenProfileQr);
                                     }
                                 }
                                 SettingsSection::Information => {
@@ -817,6 +823,9 @@ impl SettingsController {
                                     if out.toggled_folders_sidebar {
                                         action = Some(SettingsAction::ToggleFoldersSidebar);
                                     }
+                                    if out.open_name_color {
+                                        action = Some(SettingsAction::OpenEditSelfColor);
+                                    }
                                     if out.open_shortcuts {
                                         pending_nav = Some(SettingsSection::Shortcuts);
                                     }
@@ -895,6 +904,9 @@ impl SettingsController {
                                             );
                                         }
                                     }
+                                    if out.open_downloads {
+                                        action = Some(SettingsAction::OpenDownloads);
+                                    }
                                     if out.open_experimental {
                                         pending_nav = Some(SettingsSection::Experimental);
                                     }
@@ -917,6 +929,7 @@ impl SettingsController {
                                         ui,
                                         &mut self.calls,
                                         &mut self.core_settings,
+                                        self.backend.is_signed_in_account(),
                                         &colors,
                                     );
                                 }
@@ -1030,6 +1043,14 @@ impl SettingsWidget {
     }
 }
 
+/// What to tell when a request was refused; `None` lets the success text through.
+pub(crate) fn refused(site: &str, done: Result<(), String>) -> Option<String> {
+    done.err()
+        .map(|err| tg_app_core::user_error::refused_text(site, &err))
+}
+
+#[cfg(test)]
+mod tests_dead_ends;
 #[cfg(test)]
 mod tests_proxy_note;
 #[cfg(test)]
@@ -1145,20 +1166,24 @@ mod tests {
             never_allow: vec![1002, 1003],
             ..PrivacyRule::default()
         };
-        backend.set_privacy_rule(PrivacyKey::LastSeen, rule);
+        backend
+            .set_privacy_rule(PrivacyKey::LastSeen, rule)
+            .expect("rule");
         let stored = backend.privacy_rule(PrivacyKey::LastSeen);
         assert_eq!(stored.always_allow, vec![1001]);
         assert_eq!(stored.never_allow, vec![1002, 1003]);
         assert_eq!(stored.summary(PrivacyKey::LastSeen), "My Contacts (-2, +1)");
 
         // AddedByPhone cannot be set to Nobody; backend clamps to Contacts.
-        backend.set_privacy_rule(
-            PrivacyKey::AddedByPhone,
-            PrivacyRule {
-                option: PrivacyOption::Nobody,
-                ..PrivacyRule::default()
-            },
-        );
+        backend
+            .set_privacy_rule(
+                PrivacyKey::AddedByPhone,
+                PrivacyRule {
+                    option: PrivacyOption::Nobody,
+                    ..PrivacyRule::default()
+                },
+            )
+            .expect("accepted");
         assert_eq!(
             backend.privacy_rule(PrivacyKey::AddedByPhone).option,
             PrivacyOption::Contacts

@@ -304,7 +304,7 @@ pub fn paint_radial_backdrop(
     inner: Color32,
     outer: Color32,
 ) {
-    painter.rect_filled(rect, 0.0, outer);
+    painter.rect_filled(rect, CALL_WINDOW_CORNER_RADIUS, outer);
     let max_radius = rect
         .min
         .distance(center)
@@ -313,23 +313,26 @@ pub fn paint_radial_backdrop(
         .max(Pos2::new(rect.left(), rect.bottom()).distance(center))
         .max(1.0);
 
-    const SECTORS: usize = 48;
+    // Enough directions for the arcs of the window's corners.
+    const SECTORS: usize = 360;
     const RINGS: usize = 16;
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(center, inner);
+    let directions: Vec<(Vec2, f32)> = (0..SECTORS)
+        .map(|s| {
+            let direction = Vec2::angled((s as f32 / SECTORS as f32) * TAU);
+            let edge = distance_to_rounded_edge(rect, CALL_WINDOW_CORNER_RADIUS, center, direction);
+            (direction, edge)
+        })
+        .collect();
 
     for ring in 1..=RINGS {
-        let frac = ring as f32 / RINGS as f32;
-        let r = max_radius * frac;
-        // Smooth ease-out curve for rich glow around the userpic.
-        let t = (frac * frac * (3.0 - 2.0 * frac)).clamp(0.0, 1.0);
-        let col = lerp_color(inner, outer, t);
-        for s in 0..SECTORS {
-            let theta = (s as f32 / SECTORS as f32) * TAU;
-            mesh.colored_vertex(
-                Pos2::new(center.x + theta.cos() * r, center.y + theta.sin() * r),
-                col,
-            );
+        for &(direction, edge) in &directions {
+            let r = (max_radius * ring as f32 / RINGS as f32).min(edge);
+            let frac = r / max_radius;
+            // Smooth ease-out curve for rich glow around the userpic.
+            let t = (frac * frac * (3.0 - 2.0 * frac)).clamp(0.0, 1.0);
+            mesh.colored_vertex(center + direction * r, lerp_color(inner, outer, t));
         }
     }
 
@@ -349,6 +352,37 @@ pub fn paint_radial_backdrop(
         }
     }
     painter.add(Shape::mesh(mesh));
+}
+
+/// Corner radius of the floating call window.
+pub const CALL_WINDOW_CORNER_RADIUS: f32 = 12.0;
+
+/// How far one can go from `from` (inside `rect`) along the unit vector `direction` before
+/// leaving `rect` with its corners rounded by `radius`.
+fn distance_to_rounded_edge(rect: Rect, radius: f32, from: Pos2, direction: Vec2) -> f32 {
+    let along = |pos: f32, dir: f32, min: f32, max: f32| {
+        if dir > f32::EPSILON {
+            (max - pos) / dir
+        } else if dir < -f32::EPSILON {
+            (min - pos) / dir
+        } else {
+            f32::INFINITY
+        }
+    };
+    let straight = along(from.x, direction.x, rect.left(), rect.right())
+        .min(along(from.y, direction.y, rect.top(), rect.bottom()))
+        .max(0.0);
+    let hit = from + direction * straight;
+    let arc_center = rect.shrink(radius).clamp(hit);
+    let corner = hit - arc_center;
+    if corner.x == 0.0 || corner.y == 0.0 || corner.length() <= radius {
+        return straight;
+    }
+    // The way leaves through a corner: where it crosses the corner's circle.
+    let to_center = arc_center - from;
+    let middle = to_center.dot(direction);
+    let half_chord = (radius * radius - to_center.length_sq() + middle * middle).max(0.0);
+    (middle + half_chord.sqrt()).clamp(0.0, straight)
 }
 
 /// Paints a circular avatar with initials and subtle top highlight.
@@ -1094,4 +1128,44 @@ pub fn paint_audio_blob(
         mesh.add_triangle(c_idx, c_idx + 1 + i, c_idx + 1 + next);
     }
     painter.add(Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod tests_backdrop {
+    use super::*;
+
+    #[test]
+    fn the_call_backdrop_stays_inside_the_rounded_window() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(100.0, 80.0), Vec2::new(720.0, 540.0));
+        let center = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.36);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.ctx().layer_painter(egui::LayerId::background());
+            paint_radial_backdrop(&painter, rect, center, Color32::GREEN, Color32::BLACK);
+        });
+        out.textures_delta.clear();
+        let mesh = out
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Mesh(mesh) => Some(mesh.clone()),
+                _ => None,
+            })
+            .expect("the gradient is a mesh");
+        let arcs = rect.shrink(CALL_WINDOW_CORNER_RADIUS);
+        let mut farthest = 0.0_f32;
+        for vertex in &mesh.vertices {
+            let outside = vertex.pos.distance(arcs.clamp(vertex.pos));
+            assert!(
+                outside <= CALL_WINDOW_CORNER_RADIUS + 0.01,
+                "{:?} is outside the window's corner",
+                vertex.pos
+            );
+            farthest = farthest.max(outside);
+        }
+        assert!(
+            farthest > CALL_WINDOW_CORNER_RADIUS - 0.01,
+            "it fills the window"
+        );
+    }
 }

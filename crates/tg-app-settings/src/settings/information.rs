@@ -4,6 +4,7 @@
 //! and `Telegram/SourceFiles/boxes/username_box.cpp`.
 
 use egui::{Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use tg_app_core::media::transfers::Started;
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::stand_in::{Colors, InputFieldStyle, RoundButtonStyle};
@@ -13,6 +14,7 @@ use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
 use super::backend::{Birthday, MAX_BIO_LEN, ProfilePhotoUpload, SettingsBackend, UsernameStatus};
+use super::refused;
 use super::strings;
 use super::widgets::{
     SettingsIconKind, paint_tinted_icon, settings_divider, settings_row, settings_row_pad_x,
@@ -640,8 +642,9 @@ fn render_inline_editor(
                 .show(ui)
                 .clicked()
                 {
-                    let _ = backend.update_birthday(None);
-                    out.toast = Some(strings::BIRTHDAY_REMOVED_TOAST.to_owned());
+                    let done = backend.update_birthday(None);
+                    out.toast = refused("account.updateBirthday", done)
+                        .or_else(|| Some(strings::BIRTHDAY_REMOVED_TOAST.to_owned()));
                     close = true;
                 }
                 ui.add_space(8.0);
@@ -758,10 +761,13 @@ fn render_inline_editor(
                                 } else {
                                     ProfilePhotoUpload::static_photo(name, bytes, *fallback)
                                 };
-                                match backend.upload_profile_photo(upload) {
-                                    Ok(_) => {
+                                let done = strings::PHOTO_UPDATED_TOAST;
+                                match backend.start_profile_photo(upload, done) {
+                                    Ok(started) => {
                                         *error = None;
-                                        out.toast = Some(strings::PHOTO_UPDATED_TOAST.to_owned());
+                                        if started == Started::Done {
+                                            out.toast = Some(done.to_owned());
+                                        }
                                         close = true;
                                     }
                                     Err(e) => *error = Some(e),

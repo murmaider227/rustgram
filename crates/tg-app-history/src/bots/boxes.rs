@@ -25,6 +25,7 @@ use tg_bots::mini_app::{
     AttachMenuBot, GameData, GameHighScore, build_game_share_link, can_share_game_to_peer,
 };
 use tg_bots::stand_in::{FullMsgId, PeerId, UserId};
+use tg_lang::tr;
 use tg_platform::geolocation::{GeoLocation, GeoLocationProvider, GeolocationStatus};
 
 use crate::bots::backend::{BotPeerCandidate, SubmittedPoll};
@@ -69,8 +70,6 @@ pub enum BotModalBox {
     CallbackPassword {
         /// Original callback request awaiting 2FA verification.
         request: CallbackQueryRequest,
-        /// Button label.
-        button_text: String,
         /// Entered password text.
         password_input: String,
         /// Optional validation error message.
@@ -673,29 +672,25 @@ pub fn show_bot_modal_box(
             }
             BotModalBox::CallbackPassword {
                 request,
-                button_text,
                 password_input,
                 error,
             } => {
                 ui.label(
-                    egui::RichText::new("Cloud Password Required")
+                    egui::RichText::new(tr::lng_bots_password_confirm_title())
                         .size(16.0)
                         .strong()
                         .color(palette.window_bold_fg),
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Confirm \"{button_text}\" by entering your 2FA password (demo: any non-empty text)."
-                    ))
-                    .size(12.5)
+                    egui::RichText::new(tr::lng_bots_password_confirm_description()).size(12.5)
                     .color(palette.window_sub_text_fg),
                 );
                 ui.add_space(10.0);
                 ui.add(
                     TextEdit::singleline(password_input)
                         .password(true)
-                        .hint_text("Enter cloud password")
+                        .hint_text(tr::lng_cloud_password_enter_old())
                         .desired_width(ui.available_width()),
                 );
                 if let Some(err) = error.as_deref() {
@@ -711,7 +706,7 @@ pub fn show_bot_modal_box(
                     let half = (ui.available_width() - 8.0) / 2.0;
                     if box_action_button(
                         ui,
-                        "Cancel",
+                        &tr::lng_cancel(),
                         palette.window_bg_over,
                         palette.window_fg,
                         half,
@@ -723,7 +718,7 @@ pub fn show_bot_modal_box(
                     }
                     if box_action_button(
                         ui,
-                        "Confirm",
+                        &tr::lng_passcode_submit(),
                         palette.window_bg_active,
                         palette.window_fg_active,
                         half,

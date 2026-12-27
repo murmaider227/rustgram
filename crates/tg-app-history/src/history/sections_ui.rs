@@ -26,9 +26,11 @@ use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::buttons::{IconKind, paint_icon};
 
 use crate::history::HISTORY_TOP_BAR_HEIGHT;
+use crate::history::attach_desk::AttachButton;
 use crate::history::backend::{HistoryBackend, HistoryMessage, SendMessageExtended, ThreadDraft};
 use crate::history::bubble::format_compact_views;
 use crate::history::compose_boxes::{ScheduleBoxAction, ScheduleBoxMode, ScheduleBoxState};
+use crate::history::file_places::section_field_id;
 use crate::history::sections_model::{
     ADMIN_LOG_FILTER_CATEGORIES, AdminLogEntry, AdminLogFilter, AdminLogFilterFlags,
     FORUM_TOPIC_ICON_COLORS, ForumTopic, ForumTopicIconEntry, ScheduleDateTime,
@@ -43,6 +45,14 @@ use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// Reference "now" timestamp used by section schedule dialogs when no live wall clock is injected.
 pub const DEFAULT_SECTION_NOW_UNIX: i32 = 1_795_341_600; // 2026-11-22 10:00:00 UTC
+
+/// Now by the server's clock; the fixed moment above only for a backend without a clock.
+pub(crate) fn section_now_unix(backend: &dyn HistoryBackend) -> i32 {
+    backend
+        .current_unix_time()
+        .and_then(|now| i32::try_from(now).ok())
+        .unwrap_or(DEFAULT_SECTION_NOW_UNIX)
+}
 
 /// Active specialized history section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +147,14 @@ pub enum HistorySectionAction {
     Toast(String),
 }
 
+/// The note after a request: `success`, or why it was refused.
+fn told(site: &str, done: Result<(), String>, success: &str) -> HistorySectionAction {
+    HistorySectionAction::Toast(match done {
+        Ok(()) => success.to_owned(),
+        Err(err) => tg_app_core::user_error::refused_text(site, &err),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 1. Scheduled Messages Section (`history_view_scheduled_section.cpp`)
 // ---------------------------------------------------------------------------
@@ -148,6 +166,8 @@ pub struct ScheduledSectionWidget {
     pub compose_text: String,
     /// Active schedule/reschedule modal box.
     pub schedule_box: Option<ScheduleBoxState>,
+    /// Brings files in.
+    pub attach: AttachButton,
     field: OwnedField,
 }
 
@@ -415,15 +435,17 @@ impl ScheduledSectionWidget {
                 self.schedule_box = Some(ScheduleBoxState::for_reschedule(
                     id,
                     current_ts,
-                    DEFAULT_SECTION_NOW_UNIX,
+                    section_now_unix(backend),
                     can_when_online,
                     peer_title.clone(),
                 ));
             }
             if let Some(id) = delete_id {
-                let _ = backend.delete_scheduled_messages(peer_id, &[id]);
-                action = Some(HistorySectionAction::Toast(
-                    "Scheduled message deleted".to_owned(),
+                let done = backend.delete_scheduled_messages(peer_id, &[id]);
+                action = Some(told(
+                    "messages.deleteScheduledMessages",
+                    done,
+                    "Scheduled message deleted",
                 ));
             }
         }
@@ -442,9 +464,19 @@ impl ScheduledSectionWidget {
             egui::UiBuilder::new().max_rect(compose_rect.shrink2(Vec2::new(12.0, 10.0))),
             |ui| {
                 ui.horizontal(|ui| {
+                    self.attach.show(ui, colors);
                     let resp = ui.add(
                         TextEdit::singleline(&mut self.compose_text)
-                            .desired_width((compose_rect.width() - 124.0).max(120.0))
+                            .id(section_field_id(
+                                topic_root_id.map(|topic_root_id| ThreadKey::Topic {
+                                    peer_id,
+                                    topic_root_id,
+                                }),
+                                true,
+                            ))
+                            .desired_width(
+                                (compose_rect.width() - 124.0 - self.attach.width()).max(120.0),
+                            )
                             .hint_text("Write a message to schedule..."),
                     );
                     let enter = resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
@@ -457,7 +489,7 @@ impl ScheduledSectionWidget {
                             } else {
                                 ScheduleBoxMode::ScheduleMessage
                             },
-                            DEFAULT_SECTION_NOW_UNIX,
+                            section_now_unix(backend),
                             can_when_online,
                             peer_title.clone(),
                         ));
@@ -661,8 +693,12 @@ impl PinnedSectionWidget {
                 });
             }
             if let Some(id) = unpin_id {
-                let _ = backend.pin_message(peer_id, id, true);
-                action = Some(HistorySectionAction::Toast("Message unpinned".to_owned()));
+                let done = backend.pin_message(peer_id, id, true).map(|_| ());
+                action = Some(told(
+                    "messages.updatePinnedMessage",
+                    done,
+                    "Message unpinned",
+                ));
             }
         }
 
@@ -704,10 +740,12 @@ impl PinnedSectionWidget {
             );
             if resp.clicked() {
                 if self.confirm_unpin_all {
-                    let _ = backend.unpin_all_messages(peer_id, topic_root_id);
+                    let done = backend.unpin_all_messages(peer_id, topic_root_id);
                     self.confirm_unpin_all = false;
-                    action = Some(HistorySectionAction::Toast(
-                        "All messages unpinned".to_owned(),
+                    action = Some(told(
+                        "messages.unpinAllMessages",
+                        done,
+                        "All messages unpinned",
                     ));
                 } else {
                     self.confirm_unpin_all = true;
@@ -739,6 +777,8 @@ pub struct RepliesSectionWidget {
     pub reply_to_comment: Option<(MsgId, String)>,
     /// Selected Send-As peer for comments.
     pub selected_send_as: Option<PeerId>,
+    /// Brings files in.
+    pub attach: AttachButton,
 }
 
 impl RepliesSectionWidget {
@@ -770,6 +810,25 @@ impl RepliesSectionWidget {
             );
         }
         taken
+    }
+
+    /// The reply went out with files, and the text if it was their caption.
+    pub(crate) fn field_sent(
+        &mut self,
+        thread: ThreadKey,
+        with_text: bool,
+        backend: &mut dyn HistoryBackend,
+    ) {
+        self.reply_to_comment = None;
+        if with_text {
+            self.compose_text.clear();
+        }
+        self.stored = self.field();
+        let draft = (!self.compose_text.trim().is_empty()).then(|| ThreadDraft {
+            text: self.compose_text.clone(),
+            ..ThreadDraft::default()
+        });
+        backend.save_thread_draft(thread, draft);
     }
 
     fn field(&self) -> (String, Option<MsgId>) {
@@ -1213,10 +1272,14 @@ impl RepliesSectionWidget {
                     });
                 }
                 ui.horizontal(|ui| {
+                    self.attach.show(ui, colors);
                     let prev = self.compose_text.clone();
                     let resp = ui.add(
                         TextEdit::singleline(&mut self.compose_text)
-                            .desired_width((compose_rect.width() - 104.0).max(120.0))
+                            .id(section_field_id(Some(thread_key), false))
+                            .desired_width(
+                                (compose_rect.width() - 104.0 - self.attach.width()).max(120.0),
+                            )
                             .hint_text("Leave a comment..."),
                     );
                     if self.compose_text != prev {
@@ -1886,6 +1949,8 @@ pub struct ForumTopicHistoryWidget {
     stored_text: String,
     /// Compose text for this forum topic.
     pub compose_text: String,
+    /// Brings files in.
+    pub attach: AttachButton,
     /// Persistent subsection tabs slider state (`Top` / `Left` / `Bottom`).
     pub subsection_tabs: SubsectionTabsWidget,
     emoji_cache: EmojiTextureCache,
@@ -1923,6 +1988,13 @@ impl ForumTopicHistoryWidget {
             );
         }
         taken
+    }
+
+    /// The text of the field went out as the caption of files.
+    pub(crate) fn field_sent(&mut self, thread: ThreadKey, backend: &mut dyn HistoryBackend) {
+        self.compose_text.clear();
+        self.stored_text.clear();
+        backend.save_thread_draft(thread, None);
     }
 
     /// The topic is not on screen any more. The field is stored when it changed, and loaded again
@@ -2072,10 +2144,14 @@ impl ForumTopicHistoryWidget {
                 egui::UiBuilder::new().max_rect(compose_rect.shrink2(Vec2::new(12.0, 10.0))),
                 |ui| {
                     ui.horizontal(|ui| {
+                        self.attach.show(ui, colors);
                         let prev = self.compose_text.clone();
                         let resp = ui.add(
                             TextEdit::singleline(&mut self.compose_text)
-                                .desired_width((compose_rect.width() - 104.0).max(120.0))
+                                .id(section_field_id(Some(thread_key), false))
+                                .desired_width(
+                                    (compose_rect.width() - 104.0 - self.attach.width()).max(120.0),
+                                )
                                 .hint_text(format!("Message in {heading}...")),
                         );
                         if self.compose_text != prev {
@@ -2124,6 +2200,8 @@ pub struct SavedSublistsWidget {
     pub search_query: String,
     /// Compose text when inside a sublist history.
     pub sublist_compose_text: String,
+    /// Brings files in.
+    pub attach: AttachButton,
     field: OwnedField,
     /// Persistent subsection tabs slider for Saved Messages sublists.
     pub subsection_tabs: SubsectionTabsWidget,
@@ -2361,9 +2439,17 @@ impl SavedSublistsWidget {
             egui::UiBuilder::new().max_rect(compose_rect.shrink2(Vec2::new(12.0, 10.0))),
             |ui| {
                 ui.horizontal(|ui| {
+                    self.attach.show(ui, colors);
+                    let thread = ThreadKey::SavedSublist {
+                        peer_id,
+                        sublist_peer_id,
+                    };
                     let resp = ui.add(
                         TextEdit::singleline(&mut self.sublist_compose_text)
-                            .desired_width((compose_rect.width() - 104.0).max(120.0))
+                            .id(section_field_id(Some(thread), false))
+                            .desired_width(
+                                (compose_rect.width() - 104.0 - self.attach.width()).max(120.0),
+                            )
                             .hint_text("Add a note to this saved sublist..."),
                     );
                     let enter = resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));

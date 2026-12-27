@@ -332,6 +332,15 @@ fn synth_photo_bytes() -> Vec<u8> {
     )
 }
 
+/// What "Choose Photo..." does with the file the person picks.
+fn pick_photo(composer: &mut tg_app::stories::compose::SendStoryBox) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("sunset.png");
+    let picture = image::RgbaImage::from_pixel(360, 640, image::Rgba([20, 40, 80, 255]));
+    picture.save(&path).expect("write picture");
+    composer.load_media_from_path(&path).expect("load picture");
+}
+
 #[test]
 fn parse_story_caption_entities_extracts_markdown_and_merges_explicit_utf16_spans() {
     let parsed = parse_story_caption_entities(
@@ -836,8 +845,14 @@ fn kittest_strip_add_story_opens_composer_edits_privacy_and_posts_live_story() {
         "open_composer must open SendStoryBox"
     );
 
-    // 2. Pick sample photo, type formatted caption, pick 12h period, disallow forwards.
-    harness.get_by_label("Sample Photo").click();
+    // 2. Pick a photo, type formatted caption, pick 12h period, disallow forwards.
+    pick_photo(
+        harness
+            .state_mut()
+            .host
+            .composer_mut()
+            .expect("composer open"),
+    );
     harness.step();
     harness.step();
     {
@@ -846,10 +861,7 @@ fn kittest_strip_add_story_opens_composer_edits_privacy_and_posts_live_story() {
             .host
             .composer_mut()
             .expect("composer open");
-        assert!(
-            comp.media.is_some(),
-            "Sample Photo button must attach media"
-        );
+        assert!(comp.media.is_some(), "the picked photo must be attached");
         comp.caption_text = "**Bold** sunrise".to_owned();
         comp.allow_forwards = false;
     }
@@ -965,7 +977,13 @@ fn kittest_story_drafts_save_resume_delete_and_upload_progress_strip() {
     harness.state_mut().host.open_composer();
     harness.step();
     harness.step();
-    harness.get_by_label("Sample Photo").click();
+    pick_photo(
+        harness
+            .state_mut()
+            .host
+            .composer_mut()
+            .expect("composer open"),
+    );
     harness.step();
     harness.step();
     harness
@@ -1147,7 +1165,13 @@ fn kittest_privacy_cancel_reverts_and_caption_limit_blocks_submit() {
     );
 
     // Non-premium caption over STORY_CAPTION_LIMIT_DEFAULT blocks submission with error_message.
-    harness.get_by_label("Sample Photo").click();
+    pick_photo(
+        harness
+            .state_mut()
+            .host
+            .composer_mut()
+            .expect("composer open"),
+    );
     harness.step();
     harness.step();
     harness

@@ -2037,3 +2037,42 @@ fn business_conformance_greeting_away_links_and_chatbots() {
     );
     disable_business_bot(&h.live, contact).expect("disable bot");
 }
+
+/// A new quick reply exists only here until its first message (`ShortcutMessages::updateShortcuts`).
+#[test]
+fn a_new_quick_reply_stays_until_its_first_message_exists() {
+    type GetReplies = tl_fns::messages::GetQuickReplies;
+    let mut h = Wp58Harness::start();
+    let replies = |list: Vec<(i32, &str)>| {
+        tl_enums::messages::QuickReplies::QuickReplies(tl_types::messages::QuickReplies {
+            quick_replies: list
+                .into_iter()
+                .map(|(shortcut_id, name)| {
+                    tl_enums::QuickReply::QuickReply(tl_types::QuickReply {
+                        shortcut_id,
+                        shortcut: name.to_owned(),
+                        top_message: 0,
+                        count: 0,
+                    })
+                })
+                .collect(),
+            messages: Vec::new(),
+            chats: Vec::new(),
+            users: Vec::new(),
+        })
+    };
+    let created = h.live.emplace_shortcut("hello").expect("new shortcut");
+    assert!(created.id < 0);
+    h.rpc
+        .enqueue_ok(GetReplies::CONSTRUCTOR_ID, &replies(vec![(7, "other")]));
+    let loaded = h.live.load_quick_replies().expect("replies");
+    assert_eq!(loaded.keys().copied().collect::<Vec<_>>(), [created.id, 7]);
+    let again = h.live.emplace_shortcut("hello").expect("the same");
+    assert_eq!(again.id, created.id);
+
+    // The server knows it now, under an id of its own: the local one goes.
+    let list = replies(vec![(7, "other"), (8, "hello")]);
+    h.rpc.enqueue_ok(GetReplies::CONSTRUCTOR_ID, &list);
+    let loaded = h.live.load_quick_replies().expect("replies");
+    assert_eq!(loaded.keys().copied().collect::<Vec<_>>(), [7, 8]);
+}

@@ -83,9 +83,6 @@ impl MediaBackend for ChatBackend {
     fn forward_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
-    fn delete_item(&self, _item: MediaRef) -> anyhow::Result<()> {
-        Ok(())
-    }
     fn show_in_chat(&self, _peer_id: i64, _msg_id: i32) {}
     fn open_in_external_app(&self, _item: MediaRef) -> anyhow::Result<PathBuf> {
         Ok(PathBuf::from("x"))

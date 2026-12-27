@@ -40,68 +40,64 @@ pub async fn get_scheduled_history<C: RpcClient>(
     now_ms: u64,
     force: bool,
 ) -> Result<ScheduledHistoryOutcome, ApiError> {
-    if let Some(Peer::Channel(ch)) = session.peer(peer_id)
-        && ch.is_broadcast()
-        && !ch.can_post_messages()
-    {
+    let Some(req) = scheduled_history_request(session, peer_id, now_ms, force) else {
         return Ok(ScheduledHistoryOutcome::Skipped);
-    }
-    if !force
-        && session
-            .scheduled_messages()
-            .too_early_for_request(peer_id, now_ms)
-    {
-        return Ok(ScheduledHistoryOutcome::Skipped);
-    }
-
-    let hash = session.scheduled_messages().count_list_hash(peer_id);
-    let req = tl_fns::messages::GetScheduledHistory {
-        peer: input_peer_for(session, peer_id),
-        hash,
     };
-
-    let resp = match rpc.invoke(&req).await {
-        Ok(r) => r,
+    match rpc.invoke(&req).await {
+        Ok(resp) => apply_scheduled_history(session, peer_id, &resp, now_ms),
         Err(err) => {
             session
                 .scheduled_messages_mut()
                 .clear_request_state(peer_id);
-            return Err(ApiError::Invocation(err.into()));
+            Err(ApiError::Invocation(err.into()))
         }
-    };
+    }
+}
 
-    match resp {
+/// The request of [`get_scheduled_history`], for callers that must not hold the session while they
+/// wait for the answer; `None` when it is skipped. Its answer goes to [`apply_scheduled_history`].
+#[must_use]
+pub fn scheduled_history_request(
+    session: &Session,
+    peer_id: PeerId,
+    now_ms: u64,
+    force: bool,
+) -> Option<tl_fns::messages::GetScheduledHistory> {
+    if let Some(Peer::Channel(ch)) = session.peer(peer_id)
+        && ch.is_broadcast()
+        && !ch.can_post_messages()
+    {
+        return None;
+    }
+    let scheduled = session.scheduled_messages();
+    if !force && scheduled.too_early_for_request(peer_id, now_ms) {
+        return None;
+    }
+    Some(tl_fns::messages::GetScheduledHistory {
+        peer: input_peer_for(session, peer_id),
+        hash: scheduled.count_list_hash(peer_id),
+    })
+}
+
+/// Takes the answer of `messages.getScheduledHistory` into `session` (`ScheduledMessages::parse`).
+pub fn apply_scheduled_history(
+    session: &mut Session,
+    peer_id: PeerId,
+    answer: &tl_enums::messages::Messages,
+    now_ms: u64,
+) -> Result<ScheduledHistoryOutcome, ApiError> {
+    let (users, chats, messages) = match answer {
         tl_enums::messages::Messages::NotModified(_) => {
             session
                 .scheduled_messages_mut()
                 .mark_received(peer_id, now_ms);
-            Ok(ScheduledHistoryOutcome::NotModified)
+            return Ok(ScheduledHistoryOutcome::NotModified);
         }
-        tl_enums::messages::Messages::Messages(d) => apply_scheduled_messages_payload(
-            session,
-            peer_id,
-            &d.users,
-            &d.chats,
-            &d.messages,
-            now_ms,
-        ),
-        tl_enums::messages::Messages::Slice(d) => apply_scheduled_messages_payload(
-            session,
-            peer_id,
-            &d.users,
-            &d.chats,
-            &d.messages,
-            now_ms,
-        ),
-        tl_enums::messages::Messages::ChannelMessages(d) => apply_scheduled_messages_payload(
-            session,
-            peer_id,
-            &d.users,
-            &d.chats,
-            &d.messages,
-            now_ms,
-        ),
-    }
+        tl_enums::messages::Messages::Messages(d) => (&d.users, &d.chats, &d.messages),
+        tl_enums::messages::Messages::Slice(d) => (&d.users, &d.chats, &d.messages),
+        tl_enums::messages::Messages::ChannelMessages(d) => (&d.users, &d.chats, &d.messages),
+    };
+    apply_scheduled_messages_payload(session, peer_id, users, chats, messages, now_ms)
 }
 
 fn apply_scheduled_messages_payload(

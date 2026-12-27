@@ -54,6 +54,7 @@ use crate::info::strings;
 use crate::info::top_bar::{INFO_TOP_BAR_HEIGHT, InfoTopBar, TopBarAction, TopBarConfig};
 use tg_app_core::chat_helpers::backend::AttachedStickersMedia;
 use tg_app_core::core_types::dto::contacts_extras::ContactProfilePhotoMode;
+use tg_app_core::media::transfers::Started;
 use tg_app_core::stand_in::types::PeerId;
 
 /// Active view inside [`InfoWrapWidget`].
@@ -201,6 +202,12 @@ pub enum InfoWrapEvent {
     OpenAddMembers(PeerId),
     /// Open Add Contact modal box.
     OpenAddContact,
+    /// Ask before a finished download is deleted with its file.
+    AskDeleteDownload(u64),
+    /// Show the photos of this profile in the media viewer.
+    OpenProfilePhoto(PeerId),
+    /// Add this person to the contacts (`contacts.addContact`).
+    AddToContacts(PeerId),
     /// Open Share / Forward modal box.
     OpenShare {
         /// Chat of the messages; `None` when only a link is shared.
@@ -599,6 +606,11 @@ impl InfoWrapWidget {
         });
     }
 
+    /// The open "Suggest photo" / "Set photo for ..." card.
+    pub fn contact_photo_draft_mut(&mut self) -> Option<&mut ContactPhotoDraft> {
+        self.contact_photo_draft.as_mut()
+    }
+
     /// Navigates to the Community Pending Link Requests tab (`info/community_requests/`).
     pub fn open_community_requests(&mut self, community_id: PeerId) {
         self.push_section(InfoSection::CommunityRequests {
@@ -938,15 +950,23 @@ impl InfoWrapWidget {
                         self.downloads_search.as_str()
                     };
                     let entries = backend.downloads_list(effective_q);
-                    if let Some(dl_act) =
-                        DownloadsSection::show(ui, &entries, &mut self.downloads_search, colors)
-                    {
+                    if let Some(dl_act) = DownloadsSection::show(
+                        ui,
+                        &entries,
+                        &mut self.downloads_search,
+                        backend.downloads_can_pause(),
+                        colors,
+                    ) {
                         match dl_act {
                             DownloadsAction::TogglePause(id) => {
                                 if let Err(err) = backend.toggle_download_pause(id) {
                                     events.push(InfoWrapEvent::Toast(err));
                                 }
                             }
+                            DownloadsAction::Delete {
+                                download_id,
+                                delete_file: true,
+                            } => events.push(InfoWrapEvent::AskDeleteDownload(download_id)),
                             DownloadsAction::Delete {
                                 download_id,
                                 delete_file,
@@ -1076,10 +1096,7 @@ impl InfoWrapWidget {
                                 if peer.can_edit {
                                     events.push(InfoWrapEvent::OpenPhotoCrop(peer_id));
                                 } else {
-                                    events.push(InfoWrapEvent::Toast(format!(
-                                        "Viewing {}'s profile photo",
-                                        peer.title
-                                    )));
+                                    events.push(InfoWrapEvent::OpenProfilePhoto(peer_id));
                                 }
                             }
                             CoverAction::BalancePillClicked(kind) => {
@@ -1368,15 +1385,14 @@ impl InfoWrapWidget {
                         match show_contact_photo_card(ui, &mut draft, colors) {
                             Some(ContactPhotoOutcome::Upload(req)) => {
                                 let is_suggest = req.mode == ContactProfilePhotoMode::Suggest;
-                                match backend.upload_contact_profile_photo(draft.peer_id, req) {
-                                    Ok(_) => events.push(InfoWrapEvent::Toast(if is_suggest {
-                                        format!("Suggested profile photo to {}", draft.peer_title)
-                                    } else {
-                                        format!(
-                                            "Personal profile photo set for {}",
-                                            draft.peer_title
-                                        )
-                                    })),
+                                let done = if is_suggest {
+                                    format!("Suggested profile photo to {}", draft.peer_title)
+                                } else {
+                                    format!("Personal profile photo set for {}", draft.peer_title)
+                                };
+                                match backend.start_contact_photo(draft.peer_id, req, &done) {
+                                    Ok(Started::Done) => events.push(InfoWrapEvent::Toast(done)),
+                                    Ok(Started::Running) => {}
                                     Err(err) => {
                                         draft.error = Some(err);
                                         self.contact_photo_draft = Some(draft);
@@ -1613,15 +1629,23 @@ impl InfoWrapWidget {
                         self.downloads_search.as_str()
                     };
                     let entries = backend.downloads_list(effective_q);
-                    if let Some(dl_act) =
-                        DownloadsSection::show(ui, &entries, &mut self.downloads_search, colors)
-                    {
+                    if let Some(dl_act) = DownloadsSection::show(
+                        ui,
+                        &entries,
+                        &mut self.downloads_search,
+                        backend.downloads_can_pause(),
+                        colors,
+                    ) {
                         match dl_act {
                             DownloadsAction::TogglePause(id) => {
                                 if let Err(err) = backend.toggle_download_pause(id) {
                                     events.push(InfoWrapEvent::Toast(err));
                                 }
                             }
+                            DownloadsAction::Delete {
+                                download_id,
+                                delete_file: true,
+                            } => events.push(InfoWrapEvent::AskDeleteDownload(download_id)),
                             DownloadsAction::Delete {
                                 download_id,
                                 delete_file,
@@ -1906,6 +1930,7 @@ impl InfoWrapWidget {
             }),
             ProfileAction::OpenAddMembers => events.push(InfoWrapEvent::OpenAddMembers(peer.id)),
             ProfileAction::OpenAddContact => events.push(InfoWrapEvent::OpenAddContact),
+            ProfileAction::AddToContacts(id) => events.push(InfoWrapEvent::AddToContacts(id)),
             ProfileAction::OpenSharePeer => events.push(InfoWrapEvent::OpenShare {
                 from_peer: None,
                 message_ids: Vec::new(),
@@ -1937,11 +1962,10 @@ impl InfoWrapWidget {
                 if peer.is_blocked && bot {
                     events.push(InfoWrapEvent::RestartBot(pid));
                 } else if peer.is_blocked || bot {
-                    let blocked = backend.toggle_block_user(pid);
-                    events.push(InfoWrapEvent::Toast(if blocked {
-                        tr::lng_new_contact_block_done(&peer.title)
-                    } else {
-                        format!("{} unblocked", peer.title)
+                    events.push(InfoWrapEvent::Toast(match backend.toggle_block_user(pid) {
+                        Ok(true) => tr::lng_new_contact_block_done(&peer.title),
+                        Ok(false) => format!("{} unblocked", peer.title),
+                        Err(err) => tg_app_core::user_error::refused_text("contacts.block", &err),
                     }));
                 } else {
                     events.push(InfoWrapEvent::OpenBlockUser {
@@ -2497,7 +2521,8 @@ fn push_profile_extra_items(items: &mut Vec<MenuItem>, peer: &PeerProfile, has_p
         items
             .push(MenuItem::action("profile:saved_music", "Saved Music").with_icon(IconKind::Star));
     }
-    if peer.kind != InfoPeerKind::SavedMessages && peer.primary_username().is_none() {
+    // Without a username only an invite link can be shown as a code.
+    if peer.primary_username().is_none() && peer.invite_link.is_some() {
         items.push(MenuItem::action("qr_code", "QR Code").with_icon(IconKind::Info));
     }
     if peer.can_edit {

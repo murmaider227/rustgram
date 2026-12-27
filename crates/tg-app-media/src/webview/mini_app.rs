@@ -607,7 +607,13 @@ impl MiniAppWindow {
                 }
                 MiniAppAction::SendData(data) => {
                     let button_text = self.controller.state().main_button.text.clone();
-                    let _ = backend.send_web_app_data(self.bot.id, &button_text, &data);
+                    if let Err(err) = backend.send_web_app_data(self.bot.id, &button_text, &data) {
+                        self.show_toast(tg_app_core::user_error::refused_text(
+                            "messages.sendWebViewData",
+                            &err.to_string(),
+                        ));
+                        continue;
+                    }
                     self.show_toast(format!(
                         "{}{}{}{}",
                         strings::SENT_BYTES_PREFIX,
@@ -662,6 +668,14 @@ impl MiniAppWindow {
                 MiniAppAction::ReadClipboard { req_id, allowed } => {
                     let data = if allowed { clipboard.read_text() } else { None };
                     self.post_host_event(&HostEvent::ClipboardTextReceived { req_id, data });
+                }
+                // `botCheckWriteAccess`: the box only when the bot may not write yet.
+                MiniAppAction::RequestWriteAccess
+                    if matches!(backend.can_send_message(self.bot.id), Ok(true)) =>
+                {
+                    self.post_host_event(&HostEvent::WriteAccessRequested {
+                        status: AccessRequestStatus::Allowed,
+                    });
                 }
                 MiniAppAction::RequestWriteAccess => {
                     self.enqueue_modal(ActiveMiniAppModal::ConfirmWriteAccess);
@@ -929,7 +943,13 @@ impl MiniAppWindow {
             }
             ActiveMiniAppModal::ConfirmRemoveFromMenu => {
                 if action_id == "remove" {
-                    let _ = backend.remove_bot_from_menu(self.bot.id);
+                    if let Err(err) = backend.remove_bot_from_menu(self.bot.id) {
+                        self.show_toast(tg_app_core::user_error::refused_text(
+                            "messages.toggleBotInAttachMenu",
+                            &err.to_string(),
+                        ));
+                        return Vec::new();
+                    }
                     let bot_id = self.bot.id;
                     self.close_immediately();
                     return vec![
@@ -942,7 +962,8 @@ impl MiniAppWindow {
                 Vec::new()
             }
             ActiveMiniAppModal::ConfirmWriteAccess => {
-                let allowed = action_id == "allow";
+                let allowed = action_id == "allow"
+                    && matches!(backend.allow_send_message(self.bot.id), Ok(true));
                 self.post_host_event(&HostEvent::WriteAccessRequested {
                     status: if allowed {
                         AccessRequestStatus::Allowed
@@ -968,7 +989,8 @@ impl MiniAppWindow {
                 Vec::new()
             }
             ActiveMiniAppModal::ConfirmPhone => {
-                let sent = action_id == "share";
+                let sent = action_id == "share"
+                    && matches!(backend.share_phone_with_bot(self.bot.id), Ok(true));
                 self.post_host_event(&HostEvent::PhoneRequested {
                     status: if sent {
                         PhoneRequestStatus::Sent

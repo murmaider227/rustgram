@@ -454,6 +454,11 @@ impl AppStoriesHost {
         self.viewer.take_premium_request()
     }
 
+    /// Consumes a link, place or channel post clicked in the story viewer.
+    pub fn take_link_request(&mut self) -> Option<String> {
+        self.viewer.take_link_request()
+    }
+
     /// Consumes a pending request from an unsupported story card to check for app updates.
     pub const fn take_update_app_request(&mut self) -> bool {
         self.viewer.take_update_app_request()

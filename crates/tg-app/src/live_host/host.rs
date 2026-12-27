@@ -16,6 +16,7 @@ use egui::{
     Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
 use tg_api::{ApiCredentials, LoginStep};
+use tg_app_core::core_types::startup_types::StartupPrefs;
 use tg_core::domain::Environment;
 use tg_core::{CoreSettings, GlobalConfig};
 use tg_data::UserId;
@@ -281,6 +282,7 @@ impl LiveActiveWorkspace {
 
         let live_session_clone = live_session.clone();
         let mut controller = WindowController::with_session(live_session, settings, settings_path);
+        controller.set_file_sources(Some(std::sync::Arc::new(super::system_files::SystemFiles)));
         if let Some(ctx) = egui_ctx {
             controller.theme_manager_mut().apply_to_egui(ctx);
             if with_tray {
@@ -646,6 +648,9 @@ impl LiveActiveWorkspace {
             self.controller
                 .media_overlay_mut()
                 .open_video_stream(stream_desc, now_ms);
+            if let Some(stream) = self.controller.media_overlay_mut().video_stream_mut() {
+                stream.set_comments_unavailable();
+            }
             if let Some(viewer) = self.controller.media_overlay_mut().video_stream_mut() {
                 match info_res {
                     Ok(info) => {
@@ -662,6 +667,10 @@ impl LiveActiveWorkspace {
         }
         if self.stories_host.take_open_premium_request() {
             self.open_live_payments_premium();
+        }
+        if let Some(url) = self.stories_host.take_link_request() {
+            self.stories_host.close_for_passcode_lock();
+            self.controller.open_hidden_link(&url);
         }
         if self.stories_host.take_update_app_request() {
             self.controller.request_update_check();
@@ -1117,6 +1126,96 @@ fn make_passcode_verifier(manager: &ManagerSlot) -> PasscodeVerifierFn {
     })
 }
 
+/// The folder of Settings > "Download path" (`Core::Settings::downloadPath`): empty is the
+/// default one, `tmp` the temporary folder (`FileDialog::Tmp()`).
+#[must_use]
+pub fn downloads_dir_for(download_path: &str) -> std::path::PathBuf {
+    match download_path.trim() {
+        "" => crate::live::multi_account::resolve_default_downloads_dir(),
+        "tmp" => std::env::temp_dir().join("rustgram_downloads"),
+        path => path.into(),
+    }
+}
+
+/// "Launch minimized": the start with the system reads it before any account is open.
+fn save_start_minimized(global: &GlobalConfig) {
+    let dir = &global.working_dir;
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let mut prefs = StartupPrefs::load_from(dir);
+    prefs.start_minimized_on_autostart = global.start_minimized;
+    if let Err(error) = prefs.save_to(dir) {
+        warn!(%error, "failed to save \"launch minimized\"");
+    }
+}
+
+/// Takes "Disable notifications" of the tray menu over into the settings of the active account's
+/// window, from where they are saved and reach the other accounts.
+pub fn save_tray_toggle(host: &mut MultiAccountWorkspaceHost) {
+    let Some(mut core) = host
+        .active_workspace()
+        .and_then(|ws| ws.controller().main_widget().settings())
+        .map(|s| s.core_settings.clone())
+    else {
+        return;
+    };
+    let toggled = host
+        .notify_tray_mut()
+        .is_some_and(|tray| tray.save_tray_toggle(&mut core));
+    if toggled
+        && let Some(settings) = host
+            .active_workspace_mut()
+            .and_then(|ws| ws.controller_mut().main_widget_mut().settings_mut())
+    {
+        settings.core_settings = core;
+    }
+}
+
+/// Speakers, microphone and camera of Settings > Speakers and Camera, for the next call and the
+/// running one (`Calls::Call::setCurrentAudioDevice`). A call without devices of its own uses
+/// the ones for everything else.
+pub fn apply_call_devices(ws: &mut LiveActiveWorkspace, core: &CoreSettings) {
+    let of_calls =
+        |own: &String, common: &String| if own.is_empty() { common } else { own }.clone();
+    let output = of_calls(&core.call_playback_device_id, &core.playback_device_id);
+    let input = of_calls(&core.call_capture_device_id, &core.capture_device_id);
+    let calls = ws.calls_host_mut().backend_mut();
+    let now = calls.audio_settings();
+    let is_default = |id: &str| matches!(id, "" | "default");
+    let same =
+        |used: &str, chosen: &str| used == chosen || (is_default(used) && is_default(chosen));
+    if !same(&now.input_device_id, &input) || !same(&now.output_device_id, &output) {
+        calls.set_audio_devices(input, output);
+    }
+    calls.set_call_volumes(core.call_output_volume, core.call_input_volume);
+    if !core.camera_device_id.is_empty() {
+        calls.set_camera_device(core.camera_device_id.clone());
+    }
+}
+
+/// [`apply_call_devices`] when the settings of the devices changed from `old` to `new`. Any other
+/// change (each move of the window is one) leaves the devices chosen in the call alone.
+pub fn apply_changed_call_devices(
+    ws: &mut LiveActiveWorkspace,
+    old: &CoreSettings,
+    new: &CoreSettings,
+) {
+    let devices = |core: &CoreSettings| {
+        [
+            &core.playback_device_id,
+            &core.capture_device_id,
+            &core.call_playback_device_id,
+            &core.call_capture_device_id,
+            &core.camera_device_id,
+        ]
+        .map(String::clone)
+    };
+    if devices(old) != devices(new) {
+        apply_call_devices(ws, new);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn configure_account_workspace_from_tdata(
     ws: &mut LiveActiveWorkspace,
@@ -1144,6 +1243,7 @@ fn configure_account_workspace_from_tdata(
     }
     ws.live_session()
         .set_platform_translation_live(core_settings.use_platform_translation);
+    apply_call_devices(ws, core_settings);
 
     let settings_backend = Box::new(ws.live_session().handle());
     {
@@ -1196,6 +1296,8 @@ struct LiveActivePhase {
     /// App-wide passcode lock (`Core::Application::_passcodeLock`): every account is locked
     /// together and account switching is refused while it is set.
     app_locked: bool,
+    /// The window title that was set last.
+    last_title: String,
 }
 
 impl LiveActivePhase {
@@ -1238,6 +1340,9 @@ impl LiveActivePhase {
             }
         }
         let last_window_pos = host.settings().window_position;
+        if !core.download_path.is_empty() {
+            host.set_downloads_dir(downloads_dir_for(&core.download_path));
+        }
 
         Self {
             rt,
@@ -1250,6 +1355,7 @@ impl LiveActivePhase {
             last_notify_sync_versions: notify_versions,
             last_window_pos,
             app_locked: false,
+            last_title: String::new(),
         }
     }
 
@@ -1262,6 +1368,11 @@ impl LiveActivePhase {
         let action =
             refuse_account_switch_while_locked(&mut self.host, was_locked, slot_before, action);
         self.tick_settings_and_passcode(ctx);
+        let title = super::window_title::window_title(&self.host);
+        if self.last_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
         self.app_locked = sync_app_wide_passcode_lock(&mut self.host, self.app_locked, ctx);
         action
     }
@@ -1289,6 +1400,8 @@ impl LiveActivePhase {
                 }
             }
         }
+
+        save_tray_toggle(&mut self.host);
 
         // 3. Persist modified CoreSettings, GlobalConfig, and per-account StoredSessionSettings.
         let active_slot = self.host.active_slot();
@@ -1325,6 +1438,15 @@ impl LiveActivePhase {
             let global_changed = global != self.last_persisted_global;
 
             if core_changed {
+                for &slot in &all_slots {
+                    if let Some(entry) = self.host.account_mut(slot) {
+                        apply_changed_call_devices(
+                            &mut entry.workspace,
+                            &self.last_persisted_core,
+                            &core,
+                        );
+                    }
+                }
                 if let Some(notify_tray) = self.host.notify_tray_mut() {
                     notify_tray.apply_core_settings(&core);
                 }
@@ -1338,6 +1460,14 @@ impl LiveActivePhase {
                         live.set_platform_translation_live(core.use_platform_translation);
                     }
                 }
+            }
+
+            if core.download_path != self.last_persisted_core.download_path {
+                self.host
+                    .set_downloads_dir(downloads_dir_for(&core.download_path));
+            }
+            if global.start_minimized != self.last_persisted_global.start_minimized {
+                save_start_minimized(&global);
             }
 
             if core_changed || global_changed {
@@ -3078,6 +3208,7 @@ fn build_phase_after_unlock_with(
             last_notify_sync_versions,
             last_window_pos,
             app_locked: false,
+            last_title: String::new(),
         }));
     }
 

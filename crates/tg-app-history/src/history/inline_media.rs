@@ -534,14 +534,6 @@ impl MediaBackend for CompositeMetadataBackend<'_> {
         }
     }
 
-    fn delete_item(&self, id: MediaRef) -> anyhow::Result<()> {
-        if let Some(base) = self.base {
-            base.delete_item(id)
-        } else {
-            Ok(())
-        }
-    }
-
     fn show_in_chat(&self, peer_id: i64, msg_id: i32) {
         if let Some(base) = self.base {
             base.show_in_chat(peer_id, msg_id);
@@ -622,10 +614,6 @@ impl MediaBackend for SharedAudioBackend {
     }
 
     fn forward_item(&self, _item: MediaRef) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    fn delete_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -2619,9 +2607,6 @@ mod tests_sec2a {
             Ok(())
         }
         fn forward_item(&self, _item: MediaRef) -> anyhow::Result<()> {
-            Ok(())
-        }
-        fn delete_item(&self, _item: MediaRef) -> anyhow::Result<()> {
             Ok(())
         }
         fn show_in_chat(&self, _peer_id: i64, _msg_id: i32) {}

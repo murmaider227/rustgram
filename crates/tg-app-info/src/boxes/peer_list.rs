@@ -174,14 +174,7 @@ impl PeerListBoxState {
         candidates
             .iter()
             .filter(|p| !self.excluded.contains(&p.id))
-            .filter(|p| {
-                if q.is_empty() {
-                    return true;
-                }
-                p.title.to_lowercase().contains(&q)
-                    || p.primary_username()
-                        .is_some_and(|u| u.to_lowercase().contains(&q))
-            })
+            .filter(|p| title_or_username_matches(p, &q))
             .collect()
     }
 
@@ -259,11 +252,20 @@ impl PeerListBoxState {
 
         for peer in &filtered {
             let is_selected = self.selected.contains(&peer.id);
-            if peer_picker_row(ui, peer, is_selected, colors) {
+            if peer_row(ui, peer, Some(is_selected), colors) {
                 self.toggle_peer(peer.id);
             }
         }
     }
+}
+
+/// Whether `peer` fits a search for `query` (lower case, trimmed; empty fits all).
+pub(super) fn title_or_username_matches(peer: &PeerProfile, query: &str) -> bool {
+    query.is_empty()
+        || peer.title.to_lowercase().contains(query)
+        || peer
+            .primary_username()
+            .is_some_and(|name| name.to_lowercase().contains(query))
 }
 
 fn selected_chip(ui: &mut Ui, label: &str, colors: &dyn Colors) -> bool {
@@ -298,7 +300,13 @@ fn selected_chip(ui: &mut Ui, label: &str, colors: &dyn Colors) -> bool {
     resp.clicked()
 }
 
-fn peer_picker_row(ui: &mut Ui, peer: &PeerProfile, selected: bool, colors: &dyn Colors) -> bool {
+/// One peer of a list; `selected` is `None` where a click opens it instead of choosing it.
+pub(super) fn peer_row(
+    ui: &mut Ui,
+    peer: &PeerProfile,
+    selected: Option<bool>,
+    colors: &dyn Colors,
+) -> bool {
     let width = ui.available_width().max(200.0);
     let row_h = (st::peer_list_box_item.height.0 as f32).min(54.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
@@ -327,7 +335,7 @@ fn peer_picker_row(ui: &mut Ui, peer: &PeerProfile, selected: bool, colors: &dyn
     let resolver = ColorsResolver(colors);
 
     // Checkmark badge overlay on avatar when selected (`RoundImageCheckbox` style)
-    if selected {
+    if selected == Some(true) {
         let badge_c = Pos2::new(av_rect.max.x - 4.0, av_rect.max.y - 4.0);
         ui.painter()
             .circle_filled(badge_c, 8.5, colors.color("windowBg"));
@@ -366,7 +374,7 @@ fn peer_picker_row(ui: &mut Ui, peer: &PeerProfile, selected: bool, colors: &dyn
 
     // Selection circle indicator on the right
     let ind_c = Pos2::new(rect.max.x - 16.0, rect.center().y);
-    if selected {
+    if selected == Some(true) {
         ui.painter()
             .circle_filled(ind_c, 9.0, colors.color("windowBgActive"));
         let chk_rect = Rect::from_center_size(ind_c, Vec2::splat(13.0));
@@ -377,7 +385,7 @@ fn peer_picker_row(ui: &mut Ui, peer: &PeerProfile, selected: bool, colors: &dyn
             &resolver,
             Some(Color32::WHITE),
         );
-    } else {
+    } else if selected.is_some() {
         ui.painter()
             .circle_stroke(ind_c, 9.0, Stroke::new(1.5, colors.color("checkboxFg")));
     }

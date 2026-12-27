@@ -652,6 +652,7 @@ impl EditInviteLinksBoxState {
                     colors.color("activeButtonBg"),
                     Color32::WHITE,
                 ) {
+                    ui.ctx().copy_text(prim.link.clone());
                     action = Some(InviteLinksBoxAction::Toast(format!(
                         "Invite link copied: {}",
                         prim.link
@@ -1130,6 +1131,7 @@ impl EditInviteLinksBoxState {
                 colors.color("activeButtonBg"),
                 Color32::WHITE,
             ) {
+                ui.ctx().copy_text(link.link.clone());
                 action = Some(InviteLinksBoxAction::Toast(format!(
                     "Invite link copied: {}",
                     link.link

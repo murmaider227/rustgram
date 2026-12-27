@@ -8,8 +8,7 @@
 use std::collections::BTreeMap;
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke,
-    Ui, Vec2,
+    Align2, CornerRadius, CursorIcon, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
 
 use crate::business::backend::BusinessBackend;
@@ -22,6 +21,18 @@ use crate::business::ui_helpers::{
     subsection_title, thin_divider, with_alpha,
 };
 use tg_app_core::stand_in::theme::Palette;
+
+/// The shortcut called `name` (`LookupShortcutId`).
+#[must_use]
+pub fn shortcut_id_by_name(
+    shortcuts: &BTreeMap<BusinessShortcutId, QuickReplyShortcut>,
+    name: &str,
+) -> Option<BusinessShortcutId> {
+    shortcuts
+        .values()
+        .find(|sc| sc.name.eq_ignore_ascii_case(name))
+        .map(|sc| sc.id)
+}
 
 /// Interactive view-model for Quick Replies & Shortcut Messages.
 pub struct QuickRepliesView {
@@ -67,19 +78,20 @@ impl QuickRepliesView {
             editor_attachment: QuickReplyAttachment::None,
             editing_message: None,
             compose_preview_input: "/".to_owned(),
-            compose_preview_sent: vec![
-                "Customer: Hi! Do you have pricing and weekend hours?".to_owned(),
-            ],
+            compose_preview_sent: Vec::new(),
         }
     }
 
     /// Synchronizes shortcuts from a refreshed snapshot.
     pub fn sync_shortcuts(&mut self, shortcuts: BTreeMap<BusinessShortcutId, QuickReplyShortcut>) {
-        self.shortcuts = shortcuts;
+        let old = std::mem::replace(&mut self.shortcuts, shortcuts);
         if let Some(id) = self.active_shortcut_id
             && !self.shortcuts.contains_key(&id)
         {
-            self.active_shortcut_id = None;
+            // The first message gives a new shortcut its real id (`shortcutIdChanged`).
+            self.active_shortcut_id = old
+                .get(&id)
+                .and_then(|was| shortcut_id_by_name(&self.shortcuts, &was.name));
         }
     }
 
@@ -779,41 +791,6 @@ impl QuickRepliesView {
             .show(ui, |ui| {
                 subsection_title(ui, "Add Message to Shortcut", palette);
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Attachment:")
-                            .size(11.5)
-                            .color(palette.window_sub_text_fg),
-                    );
-                    let kinds = [
-                        (QuickReplyAttachment::None, "Text Only"),
-                        (QuickReplyAttachment::Photo, "Photo"),
-                        (QuickReplyAttachment::Document, "Document"),
-                        (QuickReplyAttachment::Voice, "Voice"),
-                    ];
-                    for (kind, label) in kinds {
-                        let active = self.editor_attachment == kind;
-                        if pill_button(
-                            ui,
-                            label,
-                            if active {
-                                palette.window_bg_active
-                            } else {
-                                palette.window_bg_over
-                            },
-                            if active {
-                                Color32::WHITE
-                            } else {
-                                palette.window_fg
-                            },
-                            Some(palette.divider),
-                        )
-                        .clicked()
-                        {
-                            self.editor_attachment = kind;
-                        }
-                    }
-                });
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.editor_message_draft)

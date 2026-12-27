@@ -2113,14 +2113,26 @@ pub(crate) fn get_channel_recommendations(
 
 /// Lists tracked downloads in `LiveSession`'s Downloads Manager filtered by `query`.
 pub(crate) fn downloads_list(live: &LiveSession, query: &str) -> Vec<DownloadEntry> {
-    let q = query.trim().to_ascii_lowercase();
-    with_admin_state(live, |st| {
+    let q = query.trim().to_lowercase();
+    let mut downloads: Vec<DownloadEntry> = with_admin_state(live, |st| {
         st.downloads
             .iter()
             .filter(|d| d.matches_query(&q))
             .cloned()
             .collect()
-    })
+    });
+    for entry in &mut downloads {
+        if let Some((received_bytes, total_bytes)) = live.transfers.download_progress(entry.id) {
+            entry.status = DownloadStatus::Downloading {
+                received_bytes,
+                total_bytes,
+            };
+        }
+        if entry.date_group.is_empty() {
+            entry.date_group = crate::convert::format_month_year(entry.started_at);
+        }
+    }
+    downloads
 }
 
 /// Toggles pause/resume on a tracked download in `LiveSession`.
@@ -2128,6 +2140,13 @@ pub(crate) fn toggle_download_pause(
     live: &mut LiveSession,
     download_id: u64,
 ) -> Result<(), String> {
+    // Like in tdesktop a download that runs can only be cancelled.
+    if live.transfers.download_progress(download_id).is_some() {
+        return Err(tg_lang::hardcoded::server_error().to_owned());
+    }
+    if live.restart_download(download_id)? {
+        return Ok(());
+    }
     let res = with_admin_state(live, |st| {
         let entry = st
             .downloads
@@ -2171,6 +2190,7 @@ pub(crate) fn cancel_or_delete_download(
     download_id: u64,
     delete_file: bool,
 ) -> Result<(), String> {
+    live.transfers.forget_download(download_id);
     let removed_path = with_admin_state(live, |st| {
         let idx = st
             .downloads
@@ -2201,11 +2221,11 @@ pub(crate) fn clear_completed_downloads(live: &mut LiveSession) -> Result<usize,
 
 /// Deletes all download entries from `LiveSession`'s Downloads Manager.
 pub(crate) fn delete_all_downloads(live: &mut LiveSession) -> Result<usize, String> {
-    let removed = with_admin_state(live, |st| {
-        let count = st.downloads.len();
-        st.downloads.clear();
-        count
-    });
+    let removed = with_admin_state(live, |st| std::mem::take(&mut st.downloads));
+    for entry in &removed {
+        live.transfers.forget_download(entry.id);
+    }
+    let removed = removed.len();
     live.bridge_state().notify_ui();
     Ok(removed)
 }
@@ -2222,6 +2242,12 @@ impl LiveSession {
         });
         self.bridge_state().notify_ui();
         id
+    }
+
+    /// Takes an entry out of the Downloads Manager.
+    pub(crate) fn forget_download_entry(&self, download_id: u64) {
+        with_admin_state(self, |st| st.downloads.retain(|d| d.id != download_id));
+        self.bridge_state().notify_ui();
     }
 
     /// Updates status (and optional local file path) of an existing live download entry.

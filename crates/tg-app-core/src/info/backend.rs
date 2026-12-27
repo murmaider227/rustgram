@@ -8,6 +8,7 @@
 use tg_data::rights::{ChatAdminRights, ChatBannedRights};
 
 use crate::info::values::{Birthday, UsernameAvailability};
+use crate::media::transfers::Started;
 use crate::stand_in::types::PeerId;
 
 /// Detailed peer category shown by the Info/Profile screen.
@@ -1148,6 +1149,28 @@ pub trait InfoBackend: Send {
     /// Returns user contacts eligible for group creation and add-member pickers.
     fn contacts(&self) -> Vec<PeerProfile>;
 
+    /// The photo of the profile for the media viewer (`Window::SessionController::openPhoto`).
+    ///
+    /// Older photos of a person come later, as its neighbours there.
+    fn open_profile_photo(&mut self, _peer_id: PeerId) -> Option<crate::media::backend::MediaRef> {
+        None
+    }
+
+    /// The contacts, the one seen last first (`Data::SortByOnlineValue`).
+    fn contacts_by_last_seen(&self) -> Vec<PeerProfile> {
+        let mut contacts = self.contacts();
+        contacts.sort_by_key(|peer| !peer.is_online);
+        contacts
+    }
+
+    /// Asks the server for the contacts, without waiting (`ApiWrap::requestContacts`).
+    fn request_contacts(&mut self) {}
+
+    /// Whether the contacts are asked for and not there yet.
+    fn contacts_loading(&self) -> bool {
+        false
+    }
+
     /// Returns members of a group or channel filtered by case-insensitive `query`.
     fn peer_members(&self, peer_id: PeerId, query: &str) -> Vec<MemberEntry>;
 
@@ -1171,7 +1194,7 @@ pub trait InfoBackend: Send {
     fn toggle_notifications(&mut self, peer_id: PeerId) -> bool;
 
     /// Toggles block status for a user/bot and returns the new `is_blocked` flag.
-    fn toggle_block_user(&mut self, peer_id: PeerId) -> bool;
+    fn toggle_block_user(&mut self, peer_id: PeerId) -> Result<bool, String>;
 
     /// Adds a new contact and returns its newly created [`PeerId`].
     fn add_contact(
@@ -1439,6 +1462,11 @@ pub trait InfoBackend: Send {
         Err("Downloads manager is not supported by this backend.".to_owned())
     }
 
+    /// Whether a running download can be paused; tdesktop only knows "Cancel".
+    fn downloads_can_pause(&self) -> bool {
+        true
+    }
+
     /// Cancels an active download or removes a finished entry (optionally deleting the local file).
     fn cancel_or_delete_download(
         &mut self,
@@ -1605,6 +1633,23 @@ pub trait InfoBackend: Send {
         _req: EmojiUserpicRequest,
     ) -> Result<(), String> {
         Err("Emoji userpic builder is not supported by this backend.".to_owned())
+    }
+
+    /// Sets the photo of your own profile, a bot, group or channel to a JPEG file
+    /// (`Api::PeerPhoto::upload`).
+    fn set_peer_photo(&mut self, _peer_id: PeerId, _jpeg: Vec<u8>) -> Result<(), String> {
+        Err("Changing the photo is not supported by this backend.".to_owned())
+    }
+
+    /// [`Self::peer_available_reactions`] for the box that saves them; an error when they are not
+    /// known, so that the box never saves a guess over the real ones.
+    fn load_peer_reactions(&self, peer_id: PeerId) -> Result<PeerReactionsConfig, String> {
+        Ok(self.peer_available_reactions(peer_id))
+    }
+
+    /// [`Self::set_peer_photo`] without waiting for the upload.
+    fn start_peer_photo(&mut self, peer_id: PeerId, jpeg: Vec<u8>) -> Result<Started, String> {
+        self.set_peer_photo(peer_id, jpeg).map(|()| Started::Done)
     }
 
     /// Returns the allowed reactions configuration for `peer_id`.
@@ -2233,6 +2278,18 @@ pub trait InfoBackend: Send {
         _request: crate::core_types::dto::contacts_extras::ContactProfilePhotoUpload,
     ) -> Result<i64, String> {
         Err("Uploading contact profile photos is not supported by this backend.".to_owned())
+    }
+
+    /// [`Self::upload_contact_profile_photo`] without waiting for the upload; `done_text` is
+    /// what to tell when it is there.
+    fn start_contact_photo(
+        &mut self,
+        peer_id: PeerId,
+        request: crate::core_types::dto::contacts_extras::ContactProfilePhotoUpload,
+        _done_text: &str,
+    ) -> Result<Started, String> {
+        self.upload_contact_profile_photo(peer_id, request)
+            .map(|_| Started::Done)
     }
 
     /// Clears the personal contact profile photo for `peer_id` (`PeerPhoto::clearPersonal`).

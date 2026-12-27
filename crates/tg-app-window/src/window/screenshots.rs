@@ -3,8 +3,18 @@
 //!
 //! Run with:
 //! ```sh
-//! cargo test -p tg-app capture_app_screenshots -- --ignored --nocapture
+//! cargo test -p tg-app-window capture_app_screenshots -- --ignored --nocapture
 //! ```
+//!
+//! These show the demo session. The pictures of the repository page (`assets/screenshots/*.webp`)
+//! show the showcase session (`mock_session/showcase.rs`) and are drawn off screen by
+//! `showcase_shots.rs`. One command makes all of them again, frames and photo credits included:
+//! ```sh
+//! python3 tools/showcase/make.py          # all of them
+//! python3 tools/showcase/make.py night    # draws only `night` again
+//! ```
+//! It needs the FFmpeg variables of every build (`FFMPEG_DIR`, on Linux `LD_LIBRARY_PATH`), a
+//! graphics driver (a software one is enough) and Python with Pillow; no window, no network.
 
 use std::path::PathBuf;
 use std::sync::{

@@ -98,6 +98,8 @@ pub struct MockBackend {
     next_channel_bare: u64,
     /// Audit log of submitted abuse reports (for tests & verification).
     pub submitted_reports: Vec<SubmittedReport>,
+    /// Photos set for a peer: `(peer_id, jpeg)`.
+    pub set_photos: Vec<(PeerId, Vec<u8>)>,
     /// Audit log of message forwards (for tests & verification).
     pub forward_records: Vec<ForwardRecord>,
     /// Audit log of `(peer_id, deleted_count, revoke_for_everyone)` deletions.
@@ -972,6 +974,7 @@ impl MockBackend {
             languages,
             active_language: "en".to_owned(),
             tos,
+            set_photos: Vec::new(),
             next_user_bare: 1100,
             next_chat_bare: 2100,
             next_channel_bare: 3100,
@@ -1331,13 +1334,12 @@ impl InfoBackend for MockBackend {
         }
     }
 
-    fn toggle_block_user(&mut self, peer_id: PeerId) -> bool {
-        if let Some(peer) = self.peer_mut(peer_id) {
-            peer.is_blocked = !peer.is_blocked;
-            peer.is_blocked
-        } else {
-            false
-        }
+    fn toggle_block_user(&mut self, peer_id: PeerId) -> Result<bool, String> {
+        let peer = self
+            .peer_mut(peer_id)
+            .ok_or_else(|| "Peer not found.".to_owned())?;
+        peer.is_blocked = !peer.is_blocked;
+        Ok(peer.is_blocked)
     }
 
     fn add_contact(
@@ -2222,6 +2224,11 @@ impl InfoBackend for MockBackend {
         req: EmojiUserpicRequest,
     ) -> Result<(), String> {
         self.profile_extras.upload_emoji_userpic(peer_id, req)
+    }
+
+    fn set_peer_photo(&mut self, peer_id: PeerId, jpeg: Vec<u8>) -> Result<(), String> {
+        self.set_photos.push((peer_id, jpeg));
+        Ok(())
     }
 
     fn peer_available_reactions(&self, peer_id: PeerId) -> PeerReactionsConfig {

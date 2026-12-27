@@ -1195,6 +1195,7 @@ impl DialogsPanel {
                             TextEdit::singleline(&mut self.search_query)
                                 .id(input_id)
                                 .frame(Frame::NONE)
+                                .align(egui::Align2::LEFT_CENTER)
                                 .hint_text(tg_lang::tr::lng_dlg_filter()),
                         );
                         if self.request_search_focus {

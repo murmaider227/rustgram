@@ -456,6 +456,11 @@ pub trait CallsBackend {
         Err("RTMP stream keys are only available in live sessions.".to_owned())
     }
 
+    /// Whether camera and screen of a group call are captured, sent and shown.
+    fn supports_group_video(&self) -> bool {
+        true
+    }
+
     /// Enumerates shareable monitors and windows for the screen-sharing source picker.
     fn screen_share_sources(&self) -> Vec<ScreenShareSource> {
         enumerate_screen_sources()
@@ -573,6 +578,15 @@ pub trait CallsBackend {
 
     /// Updates selected audio input/output devices.
     fn set_audio_devices(&mut self, input_id: String, output_id: String);
+
+    /// Volume of the other person and of the microphone in percent (`0..=200`,
+    /// `Core::Settings::callOutputVolume` / `callInputVolume`).
+    fn set_call_volumes(&mut self, _output_pct: i32, _input_pct: i32) {}
+
+    /// What [`Self::set_call_volumes`] chose.
+    fn call_volumes(&mut self) -> (i32, i32) {
+        (100, 100)
+    }
 
     /// Updates selected camera device.
     fn set_camera_device(&mut self, camera_id: String);

@@ -30,12 +30,12 @@ use tg_app_core::session_api::{AppSession, ChatInvitePreview};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_history::bots::backend::BotsBackend;
 use tg_app_info::boxes::BoxKind;
-use tg_app_info::boxes::add_contact::AddContactBoxState;
 use tg_app_info::boxes::click_handlers::{
     BankCardActionBoxState, PhoneActionBoxState, UrlAuthConfirmBoxState, normalize_phone_digits,
 };
 use tg_app_info::boxes::compose_ai::PreviewAiToneBoxState;
 use tg_app_info::boxes::confirm::{ConfirmBoxState, ConfirmPhoneCodeBoxState, ConfirmTag};
+use tg_app_info::boxes::contacts::ContactsBoxState;
 use tg_app_info::boxes::create_peer::{CreateChannelBoxState, CreateGroupBoxState};
 use tg_app_info::boxes::join_invite::JoinInviteBoxState;
 use tg_app_info::boxes::language::LanguageBoxState;
@@ -1924,7 +1924,7 @@ fn dispatch_router_link(
         RouterDeepLink::FocusSearch => DeepLinkOutcome::FocusSearch,
         RouterDeepLink::OpenMainMenu { .. } => DeepLinkOutcome::OpenMainMenu,
         RouterDeepLink::OpenContacts { .. } => {
-            DeepLinkOutcome::show_box(BoxKind::AddContact(AddContactBoxState::new()))
+            DeepLinkOutcome::show_box(BoxKind::Contacts(ContactsBoxState::default()))
         }
         RouterDeepLink::NewGroup => {
             DeepLinkOutcome::show_box(BoxKind::CreateGroup(CreateGroupBoxState::new()))

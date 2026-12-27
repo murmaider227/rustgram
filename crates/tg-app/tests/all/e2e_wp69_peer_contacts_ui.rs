@@ -685,7 +685,7 @@ fn e2e_wp69_invite_links_other_admins_and_peer_qr_contact_token() {
         );
     }
 
-    // Pop invite links and push PeerQrBox for a private user without username
+    // Pop invite links and push PeerQrBox for the own account without a username
     {
         let st = harness.state_mut();
         st.host.pop(&ctx, &st.colors);
@@ -693,6 +693,7 @@ fn e2e_wp69_invite_links_other_admins_and_peer_qr_contact_token() {
             .session
             .peer_profile(session_peers::USER_MIRA)
             .expect("user profile");
+        peer.kind = tg_app::info::InfoPeerKind::SavedMessages;
         peer.usernames.clear();
         peer.invite_link = None;
         let qr = PeerQrBoxState::from_profile_with_backend(&peer, &st.session);
@@ -754,6 +755,23 @@ fn e2e_wp69_profile_contact_note_delete_contact_and_photos() {
     // 2. Suggest & Set Personal Contact Photo (`photos.uploadContactProfilePhoto`)
     click_profile_menu_item(&mut harness, "Suggest Profile Photo");
     step_n(&mut harness, 4);
+    // Nothing goes out before a picture is chosen.
+    assert!(
+        harness
+            .state_mut()
+            .wrap
+            .contact_photo_draft_mut()
+            .expect("card")
+            .build_upload_request()
+            .is_none()
+    );
+    harness
+        .state_mut()
+        .wrap
+        .contact_photo_draft_mut()
+        .expect("card")
+        .photo = Some(vec![1, 2, 3]);
+    step_n(&mut harness, 2);
     harness.get_by_label("Send Photo Suggestion").click();
     step_n(&mut harness, 4);
     assert!(harness.state().events.iter().any(|ev| matches!(
@@ -767,6 +785,23 @@ fn e2e_wp69_profile_contact_note_delete_contact_and_photos() {
         .get_by_label(&tr::lng_profile_set_photo_for())
         .click();
     step_n(&mut harness, 4);
+    // Nothing goes out before a picture is chosen.
+    assert!(
+        harness
+            .state_mut()
+            .wrap
+            .contact_photo_draft_mut()
+            .expect("card")
+            .build_upload_request()
+            .is_none()
+    );
+    harness
+        .state_mut()
+        .wrap
+        .contact_photo_draft_mut()
+        .expect("card")
+        .photo = Some(vec![1, 2, 3]);
+    step_n(&mut harness, 2);
     harness.get_by_label("Set Personal Photo").click();
     step_n(&mut harness, 4);
     assert!(harness.state().events.iter().any(|ev| matches!(

@@ -48,6 +48,10 @@ use tg_app_media::media::inline::InlinePlaybackKind;
 /// Interaction emitted from clicking inside a media block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaInteraction {
+    /// Open a link: the map of a place (`LocationClickHandler`), a phone number.
+    OpenLink(String),
+    /// Open the person of a contact card.
+    OpenPeer(PeerId),
     /// A sticker was clicked: show its pack (`StickerSetBox`).
     OpenStickerSet(crate::history::backend::StickerSetId),
     /// Open photo/video/album tile in media viewer.
@@ -2248,10 +2252,10 @@ fn paint_location(
     );
     let resp = ui.interact(rect, Id::unique(("tg_loc_media", msg_id.0)), Sense::click());
     if resp.clicked() {
-        return Some(MediaInteraction::OpenMedia {
-            msg_id,
-            album_index: None,
-        });
+        return Some(MediaInteraction::OpenLink(format!(
+            "https://maps.google.com/maps?q={},{}&ll={},{}&z=16",
+            loc.lat, loc.lon, loc.lat, loc.lon
+        )));
     }
     None
 }
@@ -2299,9 +2303,9 @@ fn paint_contact(
         Sense::click(),
     );
     if resp.clicked() {
-        return Some(MediaInteraction::OpenMedia {
-            msg_id,
-            album_index: None,
+        return Some(match contact.user_id {
+            Some(user) => MediaInteraction::OpenPeer(user),
+            None => MediaInteraction::OpenLink(format!("tel:{}", contact.phone_number)),
         });
     }
     None
@@ -3312,6 +3316,11 @@ fn paint_video_stream_card(
     }
     None
 }
+
+#[cfg(test)]
+#[path = "media_tests_cards.rs"]
+#[cfg(test)]
+mod tests_cards;
 
 #[cfg(test)]
 mod tests_wave4_downloads;

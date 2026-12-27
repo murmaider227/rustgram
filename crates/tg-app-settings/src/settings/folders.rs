@@ -548,38 +548,41 @@ pub fn render_folders_section(
     }
 
     ui.add_space(4.0);
-    settings_radio_row(
-        ui,
-        &mut core.chat_filters_tabs_mode,
-        ChatsFiltersTabsMode::Default,
-        &tr::lng_filters_tabs_default(),
-        true,
-        colors,
-    );
-    settings_radio_row(
-        ui,
-        &mut core.chat_filters_tabs_mode,
-        ChatsFiltersTabsMode::TextAndIcons,
-        &tr::lng_filters_tabs_text_icons(),
-        true,
-        colors,
-    );
-    settings_radio_row(
-        ui,
-        &mut core.chat_filters_tabs_mode,
-        ChatsFiltersTabsMode::IconsOnly,
-        &tr::lng_filters_tabs_icons(),
-        true,
-        colors,
-    );
-    settings_radio_row(
-        ui,
-        &mut core.chat_filters_tabs_mode,
-        ChatsFiltersTabsMode::TextOnly,
-        &tr::lng_filters_tabs_text(),
-        true,
-        colors,
-    );
+    // The tabs always show the name: the styles are not for a signed-in account yet.
+    if !backend.is_signed_in_account() {
+        settings_radio_row(
+            ui,
+            &mut core.chat_filters_tabs_mode,
+            ChatsFiltersTabsMode::Default,
+            &tr::lng_filters_tabs_default(),
+            true,
+            colors,
+        );
+        settings_radio_row(
+            ui,
+            &mut core.chat_filters_tabs_mode,
+            ChatsFiltersTabsMode::TextAndIcons,
+            &tr::lng_filters_tabs_text_icons(),
+            true,
+            colors,
+        );
+        settings_radio_row(
+            ui,
+            &mut core.chat_filters_tabs_mode,
+            ChatsFiltersTabsMode::IconsOnly,
+            &tr::lng_filters_tabs_icons(),
+            true,
+            colors,
+        );
+        settings_radio_row(
+            ui,
+            &mut core.chat_filters_tabs_mode,
+            ChatsFiltersTabsMode::TextOnly,
+            &tr::lng_filters_tabs_text(),
+            true,
+            colors,
+        );
+    }
 
     // Multi-link invite manager modal overlay (`boxes/folder_links.rs`).
     let mut close_links = false;

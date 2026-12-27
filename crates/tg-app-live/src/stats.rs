@@ -38,15 +38,16 @@ use tokio::sync::RwLock;
 use tracing::debug;
 
 use crate::convert::{
-    avatar_rgb_for_color_index, initials_from_name, known_peer_ids, peer_display_title,
-    peer_primary_username, to_data_peer,
+    avatar_rgb_for_color_index, initials_from_name, peer_display_title, peer_primary_username,
+    to_data_peer,
 };
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::statistics::backend::{
     BoostStatusBundle, BotEarnBundle, ChannelEarnBundle, ChannelStatsBundle, MessageStatsBundle,
-    PeerDisplayInfo, PublicForwardRow, RecentPostPreview, StatsBackend, SupergroupStatsBundle,
+    PeerDisplayInfo, PublicForwardRow, RecentPostPreview, STATS_NOT_AVAILABLE, StatsBackend,
+    StatsPeerKind, SupergroupStatsBundle,
 };
 
 /// Default timeout for synchronous statistics RPCs triggered from UI trait methods.
@@ -749,15 +750,9 @@ impl LiveSession {
         self.read_session_stats(|s| {
             let pick = explicit
                 .and_then(|pid| s.peer(pid))
-                .filter(|p| p.as_channel().is_some_and(|ch| ch.is_broadcast()))
-                .or_else(|| {
-                    known_peer_ids(s)
-                        .into_iter()
-                        .filter_map(|pid| s.peer(pid))
-                        .find(|p| p.as_channel().is_some_and(|ch| ch.is_broadcast()))
-                });
+                .filter(|p| p.as_channel().is_some_and(|ch| ch.is_broadcast()));
             let Some(peer) = pick else {
-                return Err("No broadcast channel selected for statistics.".to_owned());
+                return Err(STATS_NOT_AVAILABLE.to_owned());
             };
             let ch = peer
                 .as_channel()
@@ -780,15 +775,9 @@ impl LiveSession {
         self.read_session_stats(|s| {
             let pick = explicit
                 .and_then(|pid| s.peer(pid))
-                .filter(|p| p.as_channel().is_some_and(|ch| ch.is_megagroup()))
-                .or_else(|| {
-                    known_peer_ids(s)
-                        .into_iter()
-                        .filter_map(|pid| s.peer(pid))
-                        .find(|p| p.as_channel().is_some_and(|ch| ch.is_megagroup()))
-                });
+                .filter(|p| p.as_channel().is_some_and(|ch| ch.is_megagroup()));
             let Some(peer) = pick else {
-                return Err("No supergroup selected for statistics.".to_owned());
+                return Err(STATS_NOT_AVAILABLE.to_owned());
             };
             let ch = peer
                 .as_channel()
@@ -820,15 +809,9 @@ impl LiveSession {
         self.read_session_stats(|s| {
             let pick = explicit
                 .and_then(|pid| s.peer(pid))
-                .filter(|p| p.as_channel().is_some())
-                .or_else(|| {
-                    known_peer_ids(s)
-                        .into_iter()
-                        .filter_map(|pid| s.peer(pid))
-                        .find(|p| p.as_channel().is_some())
-                });
+                .filter(|p| p.as_channel().is_some());
             let Some(peer) = pick else {
-                return Err("No channel or supergroup selected for statistics.".to_owned());
+                return Err(STATS_NOT_AVAILABLE.to_owned());
             };
             let ch = peer
                 .as_channel()
@@ -858,15 +841,9 @@ impl LiveSession {
         self.read_session_stats(|s| {
             let pick = explicit
                 .and_then(|pid| s.peer(pid))
-                .filter(|p| p.as_user().is_some())
-                .or_else(|| {
-                    known_peer_ids(s)
-                        .into_iter()
-                        .filter_map(|pid| s.peer(pid))
-                        .find(|p| p.as_user().is_some_and(tg_data::User::is_bot))
-                });
+                .filter(|p| p.as_user().is_some_and(tg_data::User::is_bot));
             let Some(peer) = pick else {
-                return Err("No bot selected for monetization statistics.".to_owned());
+                return Err(STATS_NOT_AVAILABLE.to_owned());
             };
             let input_peer = input_peer_for(s, peer.id());
             Ok((peer.id(), input_peer, peer_to_display_info(s, peer.id())))
@@ -985,6 +962,22 @@ impl LiveSession {
 }
 
 impl StatsBackend for LiveSession {
+    fn stats_peer_kind(&self) -> Option<StatsPeerKind> {
+        let target = self.stats_target_peer();
+        Some(self.read_session_stats(|s| {
+            let peer = target.and_then(|pid| s.peer(to_data_peer(pid)));
+            match (
+                peer.and_then(Peer::as_channel),
+                peer.and_then(Peer::as_user),
+            ) {
+                (Some(channel), _) if channel.is_megagroup() => StatsPeerKind::Supergroup,
+                (Some(_), _) => StatsPeerKind::Channel,
+                (_, Some(user)) if user.is_bot() => StatsPeerKind::Bot,
+                _ => StatsPeerKind::Other,
+            }
+        }))
+    }
+
     fn channel_statistics(&self) -> Result<ChannelStatsBundle, String> {
         let (peer_id, input_channel, peer_info) = self.resolve_broadcast_channel()?;
         let dc_id = self.stats_dc_for(peer_id);

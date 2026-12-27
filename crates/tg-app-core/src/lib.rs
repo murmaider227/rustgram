@@ -6,6 +6,7 @@ pub mod core_types;
 pub mod session_api;
 pub mod stand_in;
 pub mod ui_icons;
+pub mod ui_toast;
 pub mod user_error;
 
 pub mod bots {
@@ -26,6 +27,7 @@ pub mod dialogs {
 }
 pub mod history {
     pub mod backend;
+    pub mod file_sending;
     pub mod peer_menu;
     pub mod pending_sends;
     pub mod sections_model;
@@ -37,6 +39,7 @@ pub mod info {
 }
 pub mod media {
     pub mod backend;
+    pub mod transfers;
 }
 pub mod notifications {
     pub mod backend;

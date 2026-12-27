@@ -1157,6 +1157,8 @@ pub struct ContactPhotoDraft {
     pub peer_title: String,
     /// Selected upload mode (`Suggest` vs personal `Save`).
     pub mode: ContactProfilePhotoMode,
+    /// The chosen picture, cropped to a square JPEG.
+    pub photo: Option<Vec<u8>>,
     /// Inline error message.
     pub error: Option<String>,
 }
@@ -1173,26 +1175,35 @@ impl ContactPhotoDraft {
             peer_id,
             peer_title: peer_title.into(),
             mode,
+            photo: None,
             error: None,
         }
     }
 
-    /// Builds a deterministic synthetic JPEG/PNG avatar payload for offline / fake-RPC submission.
+    /// The upload of the chosen picture; `None` before one is chosen.
     #[must_use]
-    pub fn build_upload_request(&self) -> ContactProfilePhotoUpload {
-        let filename = match self.mode {
-            ContactProfilePhotoMode::Suggest => {
-                format!("suggest_photo_{}.jpg", self.peer_id.bare())
+    pub fn build_upload_request(&self) -> Option<ContactProfilePhotoUpload> {
+        let jpeg = self.photo.clone()?;
+        Some(ContactProfilePhotoUpload::static_photo(
+            self.mode,
+            "photo.jpg",
+            jpeg,
+        ))
+    }
+
+    /// Asks for a picture and keeps its square middle part, as the crop box starts with.
+    fn choose_photo(&mut self) {
+        use crate::boxes::photo_crop::PhotoCropBoxState;
+        match PhotoCropBoxState::choose_file(tr::lng_choose_image())
+            .map(|chosen| chosen.and_then(|mut crop| crop.finalize_jpeg()))
+        {
+            Some(Ok(jpeg)) => {
+                self.photo = Some(jpeg);
+                self.error = None;
             }
-            ContactProfilePhotoMode::Save => {
-                format!("personal_photo_{}.jpg", self.peer_id.bare())
-            }
-        };
-        // Minimal valid JPEG SOI/EOI marker bytes for deterministic offline/fake tests.
-        let bytes = vec![
-            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9,
-        ];
-        ContactProfilePhotoUpload::static_photo(self.mode, filename, bytes)
+            Some(Err(err)) => self.error = Some(err), // local error: not a picture
+            None => {}
+        }
     }
 }
 
@@ -1295,9 +1306,21 @@ pub fn show_contact_photo_card(
                             ContactProfilePhotoMode::Suggest => "Send Photo Suggestion",
                             ContactProfilePhotoMode::Save => "Set Personal Photo",
                         };
-                        if ui.button(primary_lbl).clicked() {
-                            outcome =
-                                Some(ContactPhotoOutcome::Upload(draft.build_upload_request()));
+                        let choose = if draft.photo.is_some() {
+                            "Choose Another Photo..."
+                        } else {
+                            "Choose Photo..."
+                        };
+                        if ui.button(choose).clicked() {
+                            draft.choose_photo();
+                        }
+                        if ui
+                            .add_enabled(draft.photo.is_some(), egui::Button::new(primary_lbl))
+                            .clicked()
+                        {
+                            outcome = draft
+                                .build_upload_request()
+                                .map(ContactPhotoOutcome::Upload);
                         }
                         let clear_btn = egui::Button::new(
                             egui::RichText::new("Reset Personal Photo")

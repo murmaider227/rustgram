@@ -9,7 +9,9 @@
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
-use tg_app_core::history::backend::HistoryMessage;
+use tg_app_core::bots::backend::BotChatSnapshot;
+pub use tg_app_core::history::backend::DeleteItem;
+use tg_app_core::history::backend::{HistoryBackend, HistoryMessage};
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind};
 
 use crate::history::theme::HistoryColors;
@@ -83,27 +85,6 @@ impl DeleteChat {
     }
 }
 
-/// What `canDeleteForEveryone` needs to know about one message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeleteItem {
-    /// Sent by us (`HistoryItem::out`).
-    pub outgoing: bool,
-    /// Unix send time.
-    pub date_unix: i32,
-    /// A channel post (`HistoryItem::isPost`).
-    pub is_post: bool,
-}
-
-impl From<&HistoryMessage> for DeleteItem {
-    fn from(msg: &HistoryMessage) -> Self {
-        Self {
-            outgoing: msg.outgoing,
-            date_unix: msg.date_unix,
-            is_post: msg.is_post,
-        }
-    }
-}
-
 /// Server revoke limits (`help.getConfig`: `revoke_time_limit`, `revoke_pm_time_limit`,
 /// `revoke_pm_inbox`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +106,12 @@ impl Default for RevokeLimits {
             private_inbox: true,
         }
     }
+}
+
+/// Whether the chat is one with a bot: live sessions have a snapshot for every chat.
+#[must_use]
+pub fn is_bot_chat(snapshot: Option<&BotChatSnapshot>) -> bool {
+    snapshot.is_some_and(|chat| chat.peer_kind == tg_bots::stand_in::PeerKind::Bot)
 }
 
 /// `HistoryItem::canDeleteForEveryone` (`history/history_item.cpp`).
@@ -317,6 +304,38 @@ impl DeleteConfirmBoxState {
             now_unix,
             RevokeLimits::default(),
         )
+    }
+
+    /// Opens the box for one message that need not be in the open chat (`Box<DeleteMessagesBox>(item)`
+    /// of the media viewer).
+    #[must_use]
+    pub fn for_message_of(
+        backend: &dyn HistoryBackend,
+        peer_id: PeerId,
+        msg_id: MsgId,
+        now_unix: i64,
+    ) -> Option<Self> {
+        let info = backend.peer_info(peer_id)?;
+        let bot = backend.as_bots_backend().and_then(|bots| {
+            bots.load_bot_chat_for_peer(tg_app_core::history::backend::to_bot_peer(peer_id))
+        });
+        let is_bot = is_bot_chat(bot.as_ref());
+        let chat = DeleteChat::from_peer(
+            info.summary.id,
+            info.summary.kind,
+            &info.summary.title,
+            info.summary.is_saved_messages,
+            is_bot,
+            info.can_delete,
+        );
+        let item = backend.delete_item_of(peer_id, msg_id);
+        Some(Self::new(
+            vec![msg_id],
+            &chat,
+            item.as_ref().map(std::slice::from_ref),
+            now_unix,
+            RevokeLimits::default(),
+        ))
     }
 
     /// Renders the box; Enter confirms and Escape cancels like `DeleteMessagesBox::keyPressEvent`.

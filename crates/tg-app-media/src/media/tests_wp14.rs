@@ -65,10 +65,6 @@ impl MediaBackend for CoverInjectingBackend {
         self.inner.forward_item(id)
     }
 
-    fn delete_item(&self, id: MediaRef) -> anyhow::Result<()> {
-        self.inner.delete_item(id)
-    }
-
     fn show_in_chat(&self, peer_id: i64, msg_id: i32) {
         self.inner.show_in_chat(peer_id, msg_id);
     }
@@ -92,6 +88,47 @@ impl MediaBackend for CoverInjectingBackend {
     fn audio_track_cover(&self, _id: AudioMsgId) -> Option<Vec<u8>> {
         Some(self.cover_bytes.clone())
     }
+}
+
+#[test]
+fn a_click_on_the_song_title_shows_its_message() {
+    use crate::media::player_bar::AudioPlayerBarEvent;
+
+    let backend = MockMediaBackend::new();
+    let song_id = backend.sample_song_ids()[0];
+    let mut bar = AudioPlayerBar::new(&backend, false);
+    bar.play_item(song_id, None).expect("play mock song");
+    let palette = tg_app_core::stand_in::theme::Palette::for_mode(
+        tg_app_core::stand_in::theme::ThemeMode::Day,
+    );
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::Vec2::new(800.0, 60.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, (bar, event): &mut (AudioPlayerBar, Option<AudioPlayerBarEvent>)| {
+                let shown = bar.show(ui, &backend, &palette, 0);
+                *event = event.or(shown);
+            },
+            (bar, None),
+        );
+    harness.step();
+    let title = egui::Pos2::new(400.0, 16.0);
+    harness.hover_at(title);
+    harness.step();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos: title,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+    }
+    assert_eq!(
+        harness.state().1,
+        Some(AudioPlayerBarEvent::ShowItem(song_id.context_id))
+    );
 }
 
 #[test]
@@ -260,4 +297,16 @@ fn media_overlay_screenshot_protection_and_ocr_selection() {
 
     overlay.close();
     assert!(!overlay.content_needs_screenshot_protection());
+}
+
+#[test]
+fn save_as_suggests_a_name_without_folders_and_hidden_direction_marks() {
+    use super::overlay::suggested_file_name;
+
+    assert_eq!(suggested_file_name("../../.config/autostart/x.sh"), "x.sh");
+    assert_eq!(
+        suggested_file_name("holiday\u{202E}gpj.exe"),
+        "holidaygpj.exe"
+    );
+    assert_eq!(suggested_file_name("report.pdf"), "report.pdf");
 }

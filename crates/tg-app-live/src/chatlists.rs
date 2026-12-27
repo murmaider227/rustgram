@@ -207,7 +207,7 @@ fn tl_peer_to_ui_peer(peer: &tl_enums::Peer) -> PeerId {
     from_data_peer(data_peer)
 }
 
-fn tl_input_peer_to_data_peer(peer: &tl_enums::InputPeer) -> Option<DataPeerId> {
+pub(crate) fn tl_input_peer_to_data_peer(peer: &tl_enums::InputPeer) -> Option<DataPeerId> {
     match peer {
         tl_enums::InputPeer::User(u) => Some(DataPeerId::from_user(UserId(u.user_id as u64))),
         tl_enums::InputPeer::Chat(c) => Some(DataPeerId::from_chat(ChatId(c.chat_id as u64))),

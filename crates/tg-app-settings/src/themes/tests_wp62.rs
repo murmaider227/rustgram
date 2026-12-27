@@ -999,3 +999,20 @@ fn wp62_capture_before_after_screenshots() {
             .expect("save previews png");
     }
 }
+
+#[test]
+fn a_signed_in_account_never_sees_the_demo_chat_in_the_studio() {
+    let mut studio = crate::themes::ThemesStudio::new();
+    assert!(studio.bg_picker.preview.target_peer.is_some());
+    studio.set_backend(sample_recording_backend());
+    assert!(studio.bg_picker.preview.target_peer.is_none());
+    assert_eq!(studio.chat_theme_picker.peer_id, 0);
+
+    studio.set_target_peer(5, "Ann");
+    assert_eq!(
+        studio.bg_picker.preview.target_peer,
+        Some((5, "Ann".to_owned()))
+    );
+    studio.set_backend(sample_recording_backend());
+    assert_eq!(studio.chat_theme_picker.peer_id, 5);
+}

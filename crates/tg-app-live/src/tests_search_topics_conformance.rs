@@ -1412,3 +1412,51 @@ fn item14_saved_reaction_tags_resets_hash_to_zero_on_error() {
         "getSavedReactionTags must reset cached hash to 0 on RPC error"
     );
 }
+
+#[test]
+fn quick_replies_follow_changes_made_on_another_device() {
+    let (rpc, live) = build_live_session();
+    let tl_self = tl_enums::Peer::User(tl_types::PeerUser { user_id: 100 });
+    let message = |text: &str| {
+        synthetic_tl_message(
+            51,
+            tl_self.clone(),
+            100,
+            true,
+            1_795_340_100,
+            None,
+            text,
+            Some(7),
+        )
+    };
+    rpc.enqueue_ok(
+        tl_fns::messages::GetQuickReplies::CONSTRUCTOR_ID,
+        &tl_enums::messages::QuickReplies::QuickReplies(tl_types::messages::QuickReplies {
+            quick_replies: vec![tl_enums::QuickReply::QuickReply(tl_types::QuickReply {
+                shortcut_id: 7,
+                shortcut: "price".to_owned(),
+                top_message: 51,
+                count: 1,
+            })],
+            messages: vec![message("It costs 10")],
+            chats: Vec::new(),
+            users: Vec::new(),
+        }),
+    );
+    live.load_quick_replies().expect("getQuickReplies");
+    let shown = |live: &LiveSession| -> Vec<String> {
+        let replies = live.cached_quick_replies();
+        replies.iter().map(|r| r.messages[0].text.clone()).collect()
+    };
+    assert_eq!(shown(&live), ["It costs 10"]);
+
+    // `updateQuickReplyMessage`, then `updateDeleteQuickReply`.
+    let edited = tg_api::convert::message_from_tl(&message("It costs 20"), DataUserId(100));
+    live.write_session(|s| {
+        let store = s.shortcut_messages_mut();
+        store.upsert_server_message(7, edited.expect("message"));
+    });
+    assert_eq!(shown(&live), ["It costs 20"]);
+    live.write_session(|s| s.shortcut_messages_mut().apply_delete_quick_reply(7));
+    assert!(shown(&live).is_empty());
+}

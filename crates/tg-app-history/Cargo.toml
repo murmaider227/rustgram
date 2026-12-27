@@ -37,6 +37,9 @@ tg-ui = { path = "../tg-ui" }
 tg-video = { path = "../tg-video" }
 tracing = "0.1.44"
 
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6.2"
+
 [dev-dependencies]
 eframe = { workspace = true }
 egui_kittest = { version = "0.37.0", features = ["snapshot", "wgpu"] }

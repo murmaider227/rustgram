@@ -183,6 +183,15 @@ pub enum InnerEvent {
         /// Optional album tile index.
         album_index: Option<usize>,
     },
+    /// Show the profile of this person.
+    OpenPeer(PeerId),
+    /// Click on a file: download and open it (`DocumentOpenClickHandler`).
+    OpenFile {
+        /// Target message id.
+        msg_id: MsgId,
+        /// Name of the file.
+        file_name: String,
+    },
     /// User triggered Save As on a document or media item.
     SaveAs {
         /// Target message id.
@@ -534,6 +543,8 @@ pub struct HistoryInnerWidget {
     corner_reply: bool,
     /// Whether hover corner Quick React pill is enabled (`CoreSettings::corner_reaction`).
     corner_reaction: bool,
+    /// Settings > "Show Translate button".
+    translate_button: bool,
     /// Quick reaction emoji used by double-click React and corner React pill.
     quick_reaction_emoji: String,
     /// Reduced-motion flag (`PowerSavingFlags::ANIMATIONS`).
@@ -628,6 +639,7 @@ impl HistoryInnerWidget {
             large_emoji: true,
             corner_reply: true,
             corner_reaction: true,
+            translate_button: false,
             quick_reaction_emoji: crate::history::quick_action::DEFAULT_QUICK_REACTION_EMOJI
                 .to_owned(),
             reduced_motion: false,
@@ -887,6 +899,7 @@ impl HistoryInnerWidget {
         self.set_large_emoji(settings.large_emoji);
         self.corner_reply = settings.corner_reply;
         self.corner_reaction = settings.corner_reaction;
+        self.translate_button = settings.translate_button_enabled;
         self.reduced_motion =
             settings.is_power_saving_on(tg_core::settings::PowerSavingFlags::ANIMATIONS);
     }
@@ -2051,6 +2064,12 @@ impl HistoryInnerWidget {
     /// messages and reactions are not marked read.
     pub fn set_marking_as_read(&mut self, marking: bool) {
         self.marking_as_read = marking;
+    }
+
+    /// Whether a live-host overlay covers the chat.
+    #[must_use]
+    pub const fn is_host_overlay_open(&self) -> bool {
+        self.host_overlay_open
     }
 
     /// Tells the widget that a live-host overlay covers the chat, so nothing is marked read.
@@ -3351,9 +3370,17 @@ impl HistoryInnerWidget {
                                                     });
                                                 }
                                             }
+                                            MediaInteraction::OpenPeer(peer) => {
+                                                events.push(InnerEvent::OpenPeer(peer));
+                                            }
+                                            MediaInteraction::OpenLink(url) => {
+                                                events.push(InnerEvent::OpenLink(url));
+                                            }
                                             MediaInteraction::SaveAs { msg_id, file_name } => {
-                                                events
-                                                    .push(InnerEvent::SaveAs { msg_id, file_name });
+                                                events.push(InnerEvent::OpenFile {
+                                                    msg_id,
+                                                    file_name,
+                                                });
                                             }
                                             MediaInteraction::VotePoll {
                                                 msg_id,
@@ -3950,6 +3977,9 @@ impl HistoryInnerWidget {
             let has_quote_sel = self.selected_quote_for_msg(target_id).is_some();
             let ref_now_unix = now_unix_secs.max(i64::from(target_msg.date_unix) + 60);
             let mut items = build_context_menu_items(&target_msg, peer, has_quote_sel);
+            if self.translate_button {
+                add_translate_item(&mut items, &target_msg);
+            }
             copy_selection::apply_upon_selected(&mut items, self.upon_selected(target_id));
             let allows_forwarding = backend.peer_allows_forwarding(self.peer_id);
             copy_restriction::drop_restricted_copy_items(
@@ -6032,6 +6062,20 @@ fn paint_side_comments_button(
 /// Builds the message context menu in Telegram Desktop 7.4.6 order
 /// (`HistoryInner::showContextMenu`): Reply, Edit, Pin, Copy Text, Copy Link, media actions,
 /// Forward, Delete, Report, Select. Reactions are chosen from the strip above the menu.
+/// "Translate" after "Copy Text" (`HistoryView::AddTranslateAction`), with Settings > "Show Translate
+/// button".
+fn add_translate_item(items: &mut Vec<MenuItem>, msg: &HistoryMessage) {
+    if msg.text.is_empty() || msg.extra.translated_text.is_some() {
+        return;
+    }
+    let is_copy =
+        |item: &MenuItem| matches!(item, MenuItem::Action { id, .. } if id == "copy_text");
+    if let Some(copy) = items.iter().position(is_copy) {
+        let item = MenuItem::action("translate", tg_lang::tr::lng_context_translate());
+        items.insert(copy + 1, item);
+    }
+}
+
 fn build_context_menu_items(
     msg: &HistoryMessage,
     peer: &HistoryPeerInfo,

@@ -19,6 +19,7 @@ use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
 use super::backend::SettingsBackend;
+use super::refused;
 use super::strings;
 use super::theme_bridge::{
     LiveThemeColors, core_color_to_theme, theme_color_to_core, theme_color_to_egui,
@@ -89,6 +90,8 @@ pub struct ChatSettingsOutput {
     /// User clicked "Choose from gallery": the Chat Background gallery box
     /// (`AppThemesHost` on [`crate::themes::ThemesTab::Backgrounds`]) was opened.
     pub open_theme_studio: bool,
+    /// User clicked "Your name color".
+    pub open_name_color: bool,
     /// User clicked the "Keyboard Shortcuts" navigation row.
     pub open_shortcuts: bool,
     /// Toast message to display.
@@ -121,13 +124,16 @@ pub fn render_chat_settings_section(
     if live_theme.is_dark() != was_dark {
         out.toggled_dark_mode = Some(live_theme.is_dark());
     }
-    settings_checkbox_row(
-        ui,
-        &mut core.system_accent_color_enabled,
-        &tr::lng_settings_theme_system_accent_color(),
-        true,
-        colors,
-    );
+    // Read by nobody yet: not shown to a signed-in account.
+    if !backend.is_signed_in_account() {
+        settings_checkbox_row(
+            ui,
+            &mut core.system_accent_color_enabled,
+            &tr::lng_settings_theme_system_accent_color(),
+            true,
+            colors,
+        );
+    }
     // `AddSkip` closing `SetupDefaultThemes`, another closing `SetupThemeOptions`, then
     // `SetupThemeSettings`: divider and `settingsPrivacySkip`.
     ui.add_space(SETTINGS_LIST_SKIP * 2.0);
@@ -155,7 +161,7 @@ pub fn render_chat_settings_section(
         colors,
     );
     if name_resp.clicked() {
-        out.toast = Some(tr::lng_settings_theme_name_color());
+        out.open_name_color = true;
     }
 
     // `SetupThemeSettings`: the row exists only `if (settings->systemDarkMode().has_value())`.
@@ -188,17 +194,21 @@ pub fn render_chat_settings_section(
         core.custom_font_family.clone()
     };
     let font_row_lbl = tr::lng_settings_font_family();
-    if settings_row(
-        ui,
-        &font_row_lbl,
-        None,
-        Some(&font_label),
-        Some(SettingsIconKind::Brush),
-        false,
-        false,
-        colors,
-    )
-    .clicked()
+    // Font family, emoji set and animated suggestions are read by nobody yet: a signed-in account
+    // does not see them.
+    let unread_by_the_app = !backend.is_signed_in_account();
+    if unread_by_the_app
+        && settings_row(
+            ui,
+            &font_row_lbl,
+            None,
+            Some(&font_label),
+            Some(SettingsIconKind::Brush),
+            false,
+            false,
+            colors,
+        )
+        .clicked()
     {
         state.font_editor_open = !state.font_editor_open;
     }
@@ -438,15 +448,17 @@ pub fn render_chat_settings_section(
         colors,
     );
     let suggest_anim_lbl = tr::lng_settings_suggest_animated_emoji();
-    settings_toggle_row(
-        ui,
-        &suggest_anim_lbl,
-        None,
-        None,
-        &mut core.suggest_animated_emoji,
-        true,
-        colors,
-    );
+    if unread_by_the_app {
+        settings_toggle_row(
+            ui,
+            &suggest_anim_lbl,
+            None,
+            None,
+            &mut core.suggest_animated_emoji,
+            true,
+            colors,
+        );
+    }
     let loop_stickers_lbl = tr::lng_settings_loop_stickers();
     settings_toggle_row(
         ui,
@@ -484,17 +496,18 @@ pub fn render_chat_settings_section(
         state.emoji_sets_manager.current_set_id(),
     )
     .map_or("Mac", |d| d.name);
-    if settings_row(
-        ui,
-        "Emoji Sets",
-        None,
-        Some(active_emoji_set_name),
-        Some(SettingsIconKind::Sticker),
-        false,
-        true,
-        colors,
-    )
-    .clicked()
+    if unread_by_the_app
+        && settings_row(
+            ui,
+            "Emoji Sets",
+            None,
+            Some(active_emoji_set_name),
+            Some(SettingsIconKind::Sticker),
+            false,
+            true,
+            colors,
+        )
+        .clicked()
     {
         state.emoji_sets_open = !state.emoji_sets_open;
     }
@@ -1126,8 +1139,9 @@ fn render_sticker_sets_manager(
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button(&remove_lbl).clicked() {
-                            backend.remove_sticker_set(set.id);
-                            out.toast = Some(format!("{remove_lbl}: {}", set.title));
+                            let done = backend.remove_sticker_set(set.id);
+                            out.toast = refused("messages.uninstallStickerSet", done)
+                                .or_else(|| Some(format!("{remove_lbl}: {}", set.title)));
                         }
                         let arch_label = if set.archived {
                             strings::STICKERS_RESTORE_BTN
@@ -1135,8 +1149,9 @@ fn render_sticker_sets_manager(
                             strings::STICKERS_ARCHIVE_BTN
                         };
                         if ui.small_button(arch_label).clicked() {
-                            backend.set_sticker_set_archived(set.id, !set.archived);
-                            out.toast = Some(format!("{arch_label}: {}", set.title));
+                            let done = backend.set_sticker_set_archived(set.id, !set.archived);
+                            out.toast = refused("messages.toggleStickerSets", done)
+                                .or_else(|| Some(format!("{arch_label}: {}", set.title)));
                         }
                     });
                 });

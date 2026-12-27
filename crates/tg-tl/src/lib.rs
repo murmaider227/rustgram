@@ -15,7 +15,8 @@ pub use cursor::{
 pub use error::DeserializeError;
 pub use traits::{
     BOOL_FALSE_ID, BOOL_TRUE_ID, BareVec, Boxed, Deserializable, Identifiable, RawObject,
-    RemoteCall, Serializable, VECTOR_ID, deserialize_bare_vec, serialize_bare_vec, write_tl_bytes,
+    RemoteCall, Serializable, VECTOR_ID, deserialize_bare_vec, deserialize_variant,
+    serialize_bare_vec, write_tl_bytes,
 };
 
 // Generated Telegram API schema (`LAYER`, `types`, `enums`, `functions`).

@@ -14,6 +14,7 @@ use egui::{
 };
 use image::DynamicImage;
 use tg_app_core::chat_helpers::backend::AttachedStickersMedia;
+use tg_app_core::media::transfers::{FileTarget, FinishedTransfer, TransferError, TransferKind};
 use tg_text::{EntityType, TextWithEntities, utf16_range_to_utf8};
 use tg_ui::fonts::{ensure_tdesktop_fonts, font_id_from_style};
 use tg_ui::tg_style::st;
@@ -320,8 +321,15 @@ pub enum OverlayEvent {
     },
     /// User clicked "Forward".
     Forward(MediaRef),
-    /// User deleted `item_id`.
-    Deleted(MediaItemId),
+    /// User chose "Delete": the viewer closed, the window asks with the normal delete box.
+    Delete(MediaRef),
+    /// "Save" with "Ask download path for each file": the window asks where.
+    SaveAs {
+        /// The message and its media.
+        item: MediaRef,
+        /// Suggested file name.
+        file_name: String,
+    },
     /// Media was saved to `path`.
     Saved(PathBuf),
     /// Media or current video frame was copied.
@@ -403,6 +411,8 @@ pub struct MediaOverlayWidget {
     last_viewport_size: Vec2,
     last_world_ms: i64,
     save_directory: PathBuf,
+    /// Settings > "Ask download path for each file".
+    ask_save_path: bool,
     volume: f64,
     speed: f64,
     ocr: OcrOverlayState,
@@ -426,6 +436,21 @@ impl Default for MediaOverlayWidget {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The name the "Save As" dialog starts with (`FileNameForSave`): the sender chose it, so no
+/// folders and no marks that turn its end around.
+pub(crate) fn suggested_file_name(file_name: &str) -> String {
+    tg_platform::file_safety::sanitize_filename(file_name)
+}
+
+/// Asks where to save a file (`FileDialog::GetWritePath`); `None` when the person cancels.
+#[must_use]
+pub fn choose_save_path(folder: &std::path::Path, file_name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_directory(folder)
+        .set_file_name(suggested_file_name(file_name))
+        .save_file()
 }
 
 /// Default folder for "Save as" from the media viewer: the user's Downloads folder
@@ -461,6 +486,7 @@ impl MediaOverlayWidget {
             last_viewport_size: Vec2::new(1280.0, 800.0),
             last_world_ms: 0,
             save_directory: default_save_directory(),
+            ask_save_path: false,
             volume: 1.0,
             speed: 1.0,
             ocr: OcrOverlayState::default(),
@@ -653,6 +679,11 @@ impl MediaOverlayWidget {
     }
 
     /// Configures the default directory used by quick Save As actions.
+    pub const fn set_ask_save_path(&mut self, ask: bool) {
+        self.ask_save_path = ask;
+    }
+
+    /// Sets the folder "Save" writes to.
     pub fn set_save_directory(&mut self, dir: PathBuf) {
         self.save_directory = dir;
     }
@@ -977,6 +1008,22 @@ impl MediaOverlayWidget {
         self.controls_fade = ControlsFade::default();
         self.controls_fade.activate(world_now_ms);
         self.load_current_item(backend, world_now_ms, resume.position_ms, resume.paused)
+    }
+
+    /// Takes the photos of a profile that came since the viewer opened.
+    pub fn refresh_profile_photos(&mut self, backend: &dyn MediaBackend) {
+        let Some((peer_id, id)) = self
+            .gallery
+            .current()
+            .filter(|item| self.open && item.msg_id == 0)
+            .map(|item| (item.peer_id, item.id))
+        else {
+            return;
+        };
+        let photos = backend.siblings_in_chat(peer_id, id);
+        if photos.len() > self.gallery.len() && photos.iter().any(|item| item.id == id) {
+            self.gallery = GalleryNavigator::new(photos, id);
+        }
     }
 
     /// Navigates gallery by `delta` (`-1` previous, `+1` next) and reloads the active media.
@@ -2312,7 +2359,7 @@ impl MediaOverlayWidget {
             );
         }
         painter.galley(footer.date_rect.min, galley, date_fg);
-        if date_resp.clicked() {
+        if date_resp.clicked() && item.msg_id != 0 {
             backend.show_in_chat(item.peer_id, item.msg_id);
             events.push(OverlayEvent::ShowInChat {
                 peer_id: item.peer_id,
@@ -2525,6 +2572,10 @@ impl MediaOverlayWidget {
             ("show_in_chat", tg_lang::tr::lng_context_to_msg(), false),
             ("rotate", strings::ROTATE_CW_90.to_owned(), false),
         ];
+        // The photo of a profile is in no message.
+        if item.msg_id == 0 {
+            entries.remove(0);
+        }
         if item.allows_save {
             if matches!(self.content, ActiveContent::Photo { .. }) {
                 entries.push((
@@ -2652,15 +2703,10 @@ impl MediaOverlayWidget {
                 "forward" => {
                     self.trigger_forward(item, backend, world_now_ms, events);
                 }
-                "delete" if backend.delete_item(item.media_ref()).is_ok() => {
-                    self.gallery.remove_current();
-                    events.push(OverlayEvent::Deleted(item.id));
-                    if self.gallery.is_empty() {
-                        self.close();
-                        events.push(OverlayEvent::Closed);
-                    } else {
-                        let _ = self.load_current_item(backend, world_now_ms, 0, false);
-                    }
+                "delete" => {
+                    // `OverlayWidget::deleteContext`: close, then `DeleteMessagesBox` in the window.
+                    events.push(OverlayEvent::Delete(item.media_ref()));
+                    self.close();
                 }
                 _ => {}
             }
@@ -2727,13 +2773,55 @@ impl MediaOverlayWidget {
             });
             return;
         }
-        match backend.open_in_external_app(item.media_ref()) {
+        let target = FileTarget::Open { confirmed: false };
+        if let Some(done) = backend.start_file_transfer(item.media_ref(), target) {
+            events.extend(self.file_done(&done, world_now_ms));
+        }
+    }
+
+    /// Tells in the viewer how a file it saved or opened ended, when it is open.
+    pub fn file_done(
+        &mut self,
+        done: &FinishedTransfer,
+        world_now_ms: i64,
+    ) -> Option<OverlayEvent> {
+        let TransferKind::File { item, target } = &done.kind else {
+            return None;
+        };
+        let saves = !matches!(target, FileTarget::Open { .. });
+        match &done.result {
             Ok(path) => {
-                self.show_toast(strings::OPENED_IN_EXTERNAL_APP, world_now_ms);
-                events.push(OverlayEvent::OpenExternal(path));
+                let toast = if saves {
+                    let downloads = tg_lang::tr::lng_mediaview_downloads();
+                    let shown = self.gallery.current().filter(|shown| shown.id == item.id);
+                    if shown.is_some_and(|shown| shown.kind.is_video_like()) {
+                        tg_lang::tr::lng_mediaview_video_saved_to(&downloads)
+                    } else {
+                        tg_lang::tr::lng_mediaview_saved_to(&downloads)
+                    }
+                } else {
+                    strings::OPENED_IN_EXTERNAL_APP.to_owned()
+                };
+                self.show_toast(toast, world_now_ms);
+                let path = path.clone().unwrap_or_default();
+                Some(if saves {
+                    OverlayEvent::Saved(path)
+                } else {
+                    OverlayEvent::OpenExternal(path)
+                })
             }
-            Err(err) => {
-                self.show_toast(format!("Failed to open file: {err}"), world_now_ms);
+            Err(
+                TransferError::Refused(err)
+                | TransferError::NotWritten(err)
+                | TransferError::Broken(err),
+            ) => {
+                let toast = if saves {
+                    format!("{}: {err}", strings::SAVE_FAILED_PREFIX)
+                } else {
+                    format!("Failed to open file: {err}")
+                };
+                self.show_toast(toast, world_now_ms);
+                None
             }
         }
     }
@@ -2746,6 +2834,13 @@ impl MediaOverlayWidget {
         events: &mut Vec<OverlayEvent>,
     ) {
         if !item.allows_save {
+            return;
+        }
+        if self.ask_save_path {
+            events.push(OverlayEvent::SaveAs {
+                item: item.media_ref(),
+                file_name: tg_platform::file_safety::sanitize_filename(&item.file_name),
+            });
             return;
         }
         let dest = match tg_platform::file_safety::resolve_safe_path_in_dir(
@@ -2761,23 +2856,9 @@ impl MediaOverlayWidget {
                 return;
             }
         };
-        match backend.save_to_disk(item.media_ref(), &dest) {
-            Ok(saved) => {
-                let downloads = tg_lang::tr::lng_mediaview_downloads();
-                let toast = if item.kind.is_video_like() {
-                    tg_lang::tr::lng_mediaview_video_saved_to(&downloads)
-                } else {
-                    tg_lang::tr::lng_mediaview_saved_to(&downloads)
-                };
-                self.show_toast(toast, world_now_ms);
-                events.push(OverlayEvent::Saved(saved));
-            }
-            Err(err) => {
-                self.show_toast(
-                    format!("{}: {err}", strings::SAVE_FAILED_PREFIX),
-                    world_now_ms,
-                );
-            }
+        let target = FileTarget::Save(dest);
+        if let Some(done) = backend.start_file_transfer(item.media_ref(), target) {
+            events.extend(self.file_done(&done, world_now_ms));
         }
     }
 

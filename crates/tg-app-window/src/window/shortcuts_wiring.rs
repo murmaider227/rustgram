@@ -30,10 +30,12 @@ use tg_app_core::session_api::AppSession;
 use tg_app_core::stand_in::backend::Backend;
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::{FilterId, PeerId};
+use tg_app_history::history::backend::HistoryBackend;
+use tg_app_history::history::compose::{ComposeMode, ComposeShortcut};
 use tg_app_history::history::sections_ui::HistorySectionKind;
 use tg_app_info::boxes::BoxKind;
-use tg_app_info::boxes::add_contact::AddContactBoxState;
 use tg_app_info::boxes::add_proxy::AddProxyBoxState;
+use tg_app_info::boxes::contacts::ContactsBoxState;
 use tg_app_info::dialogs::DialogsShortcut;
 use tg_app_info::dialogs::suggestions::{PromoSuggestion, PromoSuggestionKind};
 use tg_app_info::payments::PaymentsScreen;
@@ -217,6 +219,37 @@ pub fn dispatch_global_shortcuts(
     }
 }
 
+/// Whether the message field of a chat is on screen.
+fn writable_chat_shown(controller: &WindowController) -> bool {
+    let Some(session) = controller.session() else {
+        return false;
+    };
+    let peer = session.active_peer();
+    session.main_section().is_none()
+        && !peer.is_zero()
+        && HistoryBackend::peer_info(controller.session_backend(), peer)
+            .is_some_and(|info| info.summary.can_send)
+}
+
+/// Hands `shortcut` to the message field, which runs it when it is drawn this frame. Returns
+/// `false`, so that another command on the same keys gets its turn (Ctrl+R is "Record voice
+/// message" and "Read chat"), when there is no field or it holds something to send already.
+fn compose_shortcut(controller: &mut WindowController, shortcut: ComposeShortcut) -> bool {
+    if !writable_chat_shown(controller) {
+        return false;
+    }
+    let compose = controller.main_widget_mut().history_mut().compose_mut();
+    let records = matches!(
+        shortcut,
+        ComposeShortcut::RecordVoice | ComposeShortcut::RecordRound
+    );
+    if records && !(compose.mode == ComposeMode::Normal && compose.text.trim().is_empty()) {
+        return false;
+    }
+    compose.pending_shortcut = Some(shortcut);
+    true
+}
+
 /// Executes a single workspace [`ShortcutCommand`] against `controller`, returning `true` if handled.
 pub fn execute_workspace_command(
     controller: &mut WindowController,
@@ -253,7 +286,7 @@ pub fn execute_workspace_command(
             true
         }
         ShortcutCommand::ShowContacts => {
-            controller.push_box_kind(ctx, BoxKind::AddContact(AddContactBoxState::new()));
+            controller.push_box_kind(ctx, BoxKind::Contacts(ContactsBoxState::default()));
             true
         }
         ShortcutCommand::ChatSelf => {
@@ -531,6 +564,24 @@ pub fn execute_workspace_command(
                     .close_window(peer);
             }
             true
+        }
+        ShortcutCommand::JustSendMessage => compose_shortcut(controller, ComposeShortcut::Send),
+        ShortcutCommand::SendSilentMessage => {
+            compose_shortcut(controller, ComposeShortcut::SendSilent)
+        }
+        ShortcutCommand::ScheduleMessage => compose_shortcut(controller, ComposeShortcut::Schedule),
+        ShortcutCommand::ShowRichEditor => {
+            compose_shortcut(controller, ComposeShortcut::RichEditor)
+        }
+        ShortcutCommand::ToggleWebPagePreview => {
+            compose_shortcut(controller, ComposeShortcut::ToggleLinkPreview)
+        }
+        ShortcutCommand::RecordVoice => compose_shortcut(controller, ComposeShortcut::RecordVoice),
+        ShortcutCommand::RecordRound => compose_shortcut(controller, ComposeShortcut::RecordRound),
+        ShortcutCommand::StashMessage => {
+            let shown = writable_chat_shown(controller);
+            controller.main_widget_mut().history_mut().stash_requested = shown;
+            shown
         }
         ShortcutCommand::MediaPlay => controller
             .main_widget_mut()

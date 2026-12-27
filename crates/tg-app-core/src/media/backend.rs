@@ -12,6 +12,8 @@ use tg_audio::{AudioDataSource, AudioMsgId, PlaylistProvider};
 use tg_text::TextWithEntities;
 use tg_video::RangeLoader;
 
+use super::transfers::{FileTarget, FinishedTransfer, Transfer, TransferError, TransferKind};
+
 /// Unique identifier for a viewable media item (photo, video, GIF, round video, or document).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct MediaItemId(pub u64);
@@ -197,6 +199,39 @@ pub trait MediaBackend: Send + Sync {
     /// Saves `id` to `destination` on disk and returns the final written path.
     fn save_to_disk(&self, item: MediaRef, destination: &Path) -> anyhow::Result<PathBuf>;
 
+    /// Downloads the file of `item` for `target` without waiting for it. `Some` when it is done
+    /// already; otherwise [`Self::take_finished_transfers`] tells the end.
+    fn start_file_transfer(&self, item: MediaRef, target: FileTarget) -> Option<FinishedTransfer> {
+        let saved = match &target {
+            FileTarget::Save(path) => self.save_to_disk(item, path),
+            FileTarget::Replace(path) => self.save_to_disk(item, path).and_then(|saved| {
+                std::fs::rename(&saved, path)?;
+                Ok(path.clone())
+            }),
+            FileTarget::Open { confirmed: true } => self.open_in_external_app_confirmed(item),
+            FileTarget::Open { confirmed: false } => self.open_in_external_app(item),
+        };
+        Some(FinishedTransfer {
+            kind: TransferKind::File { item, target },
+            result: saved
+                .map(Some)
+                .map_err(|err| TransferError::Broken(format!("{err:#}"))),
+        })
+    }
+
+    /// Transfers that run.
+    fn transfers(&self) -> Vec<Transfer> {
+        Vec::new()
+    }
+
+    /// Stops a transfer and removes what it wrote.
+    fn cancel_transfer(&self, _id: u64) {}
+
+    /// Transfers that ended since the last call.
+    fn take_finished_transfers(&self) -> Vec<FinishedTransfer> {
+        Vec::new()
+    }
+
     /// Hook triggered when the user chooses "Copy" / "Copy Frame" on `id`.
     fn copy_item(&self, item: MediaRef) -> anyhow::Result<()>;
 
@@ -207,9 +242,6 @@ pub trait MediaBackend: Send + Sync {
     fn forward_item_to(&self, item: MediaRef, _to_peer: i64) -> anyhow::Result<()> {
         self.forward_item(item)
     }
-
-    /// Hook triggered when the user confirms "Delete" on `id`.
-    fn delete_item(&self, item: MediaRef) -> anyhow::Result<()>;
 
     /// Hook triggered when the user chooses "Show in Chat" on `id`.
     fn show_in_chat(&self, peer_id: i64, msg_id: i32);

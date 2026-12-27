@@ -205,6 +205,31 @@ pub trait BotsBackend: Send {
         request: &CallbackQueryRequest,
     ) -> Result<CallbackAnswerInput, String>;
 
+    /// Presses a button that needs the cloud password without one
+    /// (`SendBotCallbackDataWithPassword`, `api/api_bot.cpp`): the error tells whether the account
+    /// may go on (`PASSWORD_HASH_INVALID`) or not yet (`PASSWORD_MISSING`, `*_TOO_FRESH_*`).
+    ///
+    /// # Errors
+    /// The error of the request.
+    fn try_callback_without_password(
+        &mut self,
+        _request: &CallbackQueryRequest,
+    ) -> Result<CallbackAnswerInput, String> {
+        Err("PASSWORD_HASH_INVALID".to_owned())
+    }
+
+    /// [`Self::send_callback_query`] with the cloud password the person entered.
+    ///
+    /// # Errors
+    /// The error of the request.
+    fn send_callback_query_with_password(
+        &mut self,
+        request: &CallbackQueryRequest,
+        _password: &str,
+    ) -> Result<CallbackAnswerInput, String> {
+        self.send_callback_query(request)
+    }
+
     /// Executes `messages.requestUrlAuth` for an inline login button or standalone URL.
     ///
     /// # Errors

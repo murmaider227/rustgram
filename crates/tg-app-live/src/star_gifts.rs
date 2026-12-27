@@ -224,26 +224,12 @@ fn resolve_channel_peer(
     live: &LiveSession,
     channel_name: &str,
 ) -> Result<(DataPeerId, String, tl_enums::InputPeer), String> {
-    if !channel_name.trim().is_empty() {
-        let (pid, ip) = resolve_input_peer(live, channel_name)?;
-        let title = read_session(live, |s| peer_display_title(s, pid));
-        return Ok((pid, title, ip));
+    if channel_name.trim().is_empty() {
+        return Err(crate::payments::NO_CHANNEL.to_owned());
     }
-    let found = read_session(live, |s| {
-        let pid = known_peer_ids(s)
-            .into_iter()
-            .find(|&p| s.peer(p).is_some_and(|peer| peer.as_channel().is_some()))
-            .unwrap_or_else(|| s.self_peer_id());
-        let title = peer_display_title(s, pid);
-        let ip = input_peer_for(s, pid);
-        let ip = if matches!(ip, tl_enums::InputPeer::Empty) {
-            tl_enums::InputPeer::Self_
-        } else {
-            ip
-        };
-        (pid, title, ip)
-    });
-    Ok(found)
+    let (pid, ip) = resolve_input_peer(live, channel_name)?;
+    let title = read_session(live, |s| peer_display_title(s, pid));
+    Ok((pid, title, ip))
 }
 
 fn resolve_input_user(

@@ -33,10 +33,9 @@ use tg_app_core::stand_in::theme::Palette;
 pub enum AudioPlayerBarEvent {
     /// User closed the top audio player bar.
     Closed,
-    /// User clicked the voice/audio label to jump to its message in chat.
+    /// User clicked the voice/audio label to jump to its message in chat. (For a song tdesktop
+    /// opens the playlist panel, which is not ported yet.)
     ShowItem(FullMsgId),
-    /// User clicked the song title area to toggle the playlist panel.
-    TogglePlaylist,
 }
 
 /// Top audio player bar widget (`Media::Player::Widget`) wrapping [`PlayerInstance`].
@@ -802,11 +801,7 @@ impl AudioPlayerBar {
             bold_fg,
         );
         if label_resp.clicked() {
-            if self.active_type == AudioType::Voice {
-                event = Some(AudioPlayerBarEvent::ShowItem(current_id.context_id));
-            } else {
-                event = Some(AudioPlayerBarEvent::TogglePlaylist);
-            }
+            event = Some(AudioPlayerBarEvent::ShowItem(current_id.context_id));
         }
 
         // ── Bottom edge progress scrubber (`mediaPlayerPlayback`: 2px resting, 6px hit/hover) ──

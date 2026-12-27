@@ -40,6 +40,8 @@ mod tests_uip4c;
 #[cfg(test)]
 mod tests_wp78;
 
+use tg_app_core::media::transfers::Started;
+
 pub use actions::{ProfileAction, ProfileActionsView};
 pub use backend::{
     ChatAvailableReactionsMode, CommonGroupEntry, CreateChannelRequest, CreateGroupRequest,
@@ -296,6 +298,21 @@ impl InfoBackend for SinglePeerFallback {
     fn contacts(&self) -> Vec<PeerProfile> {
         self.inner.contacts()
     }
+    fn open_profile_photo(
+        &mut self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::media::backend::MediaRef> {
+        self.inner.open_profile_photo(peer_id)
+    }
+    fn contacts_by_last_seen(&self) -> Vec<PeerProfile> {
+        self.inner.contacts_by_last_seen()
+    }
+    fn request_contacts(&mut self) {
+        self.inner.request_contacts();
+    }
+    fn contacts_loading(&self) -> bool {
+        self.inner.contacts_loading()
+    }
     fn peer_members(&self, peer_id: PeerId, query: &str) -> Vec<MemberEntry> {
         self.inner.peer_members(peer_id, query)
     }
@@ -313,7 +330,7 @@ impl InfoBackend for SinglePeerFallback {
             self.inner.toggle_notifications(peer_id)
         }
     }
-    fn toggle_block_user(&mut self, peer_id: PeerId) -> bool {
+    fn toggle_block_user(&mut self, peer_id: PeerId) -> Result<bool, String> {
         self.inner.toggle_block_user(peer_id)
     }
     fn add_contact(&mut self, f: &str, l: &str, p: &str) -> Result<PeerId, String> {
@@ -491,6 +508,9 @@ impl InfoBackend for SinglePeerFallback {
     fn downloads_list(&self, query: &str) -> Vec<DownloadEntry> {
         self.inner.downloads_list(query)
     }
+    fn downloads_can_pause(&self) -> bool {
+        self.inner.downloads_can_pause()
+    }
     fn toggle_download_pause(&mut self, download_id: u64) -> Result<(), String> {
         self.inner.toggle_download_pause(download_id)
     }
@@ -574,6 +594,12 @@ impl InfoBackend for SinglePeerFallback {
         req: EmojiUserpicRequest,
     ) -> Result<(), String> {
         self.inner.upload_emoji_userpic(peer_id, req)
+    }
+    fn set_peer_photo(&mut self, peer_id: PeerId, jpeg: Vec<u8>) -> Result<(), String> {
+        self.inner.set_peer_photo(peer_id, jpeg)
+    }
+    fn load_peer_reactions(&self, peer_id: PeerId) -> Result<PeerReactionsConfig, String> {
+        self.inner.load_peer_reactions(peer_id)
     }
     fn peer_available_reactions(&self, peer_id: PeerId) -> PeerReactionsConfig {
         self.inner.peer_available_reactions(peer_id)
@@ -794,6 +820,17 @@ impl InfoBackend for SinglePeerFallback {
         photos: &[crate::info::backend::ProfilePhotoRef],
     ) -> Result<Vec<i64>, String> {
         self.inner.delete_profile_photos(photos)
+    }
+    fn start_peer_photo(&mut self, peer_id: PeerId, jpeg: Vec<u8>) -> Result<Started, String> {
+        self.inner.start_peer_photo(peer_id, jpeg)
+    }
+    fn start_contact_photo(
+        &mut self,
+        peer_id: PeerId,
+        request: tg_app_core::core_types::dto::contacts_extras::ContactProfilePhotoUpload,
+        done_text: &str,
+    ) -> Result<Started, String> {
+        self.inner.start_contact_photo(peer_id, request, done_text)
     }
     fn upload_contact_profile_photo(
         &mut self,

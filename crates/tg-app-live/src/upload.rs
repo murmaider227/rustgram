@@ -47,10 +47,14 @@ use crate::optimistic_send::SendResolution;
 use crate::session::{LiveSession, make_input_reply_to};
 use tg_app_core::core_types::misc::transform_dynamic_image;
 use tg_app_core::history::backend::{
-    HistoryBackend, HistoryMedia, HistoryMessage, MediaUploadStatus, SendMessageExtended,
+    DocumentAttachment, HistoryBackend, HistoryMedia, HistoryMessage, MediaUploadStatus,
+    OutgoingVideo, PhotoAttachment, SendMessageExtended, VideoAttachment,
 };
+use tg_app_core::history::file_sending::OutgoingContent;
 use tg_app_core::history::pending_sends::SubmitKind;
-use tg_app_core::history::sections_model::{ContactAttachment, ForwardOptions, LocationAttachment};
+use tg_app_core::history::sections_model::{
+    ContactAttachment, ForwardOptions, LocationAttachment, ReplyQuote, ThreadKey,
+};
 use tg_app_core::info::backend::TermsOfServiceData;
 use tg_app_core::media::backend::{MediaBackend, MediaRef};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
@@ -145,8 +149,8 @@ pub struct UploadedFileResult {
     pub input_file: tl_enums::InputFile,
     /// Upload plan (retained so `FILE_PART_X_MISSING` on send RPCs can re-upload the exact part).
     pub plan: UploadPlan,
-    /// Raw bytes retained for on-demand part re-upload on `FILE_PART_X_MISSING`.
-    pub bytes: Arc<Vec<u8>>,
+    /// The file, for the parts the server asks for again (`FILE_PART_X_MISSING`).
+    pub source: FileSource,
 }
 
 /// Outgoing media payload for [`LiveSession::send_uploaded_media`] and [`LiveSession::send_album`].
@@ -154,8 +158,8 @@ pub struct UploadedFileResult {
 pub enum OutgoingMedia {
     /// Compressed photo (`inputMediaUploadedPhoto`).
     Photo {
-        /// Encoded JPEG/PNG/WebP image bytes.
-        bytes: Vec<u8>,
+        /// Encoded JPEG/PNG/WebP image.
+        bytes: FileSource,
         /// File name (`.jpg` is appended if missing, matching `file_upload.cpp:1130`).
         file_name: String,
         /// Whether to mark the photo with a spoiler veil.
@@ -165,8 +169,8 @@ pub enum OutgoingMedia {
     },
     /// Generic document sent as file (`inputMediaUploadedDocument`).
     Document {
-        /// Raw document bytes.
-        bytes: Vec<u8>,
+        /// The document.
+        bytes: FileSource,
         /// Display file name.
         file_name: String,
         /// MIME type (e.g. `"application/pdf"`).
@@ -180,8 +184,8 @@ pub enum OutgoingMedia {
     },
     /// Video attachment (`inputMediaUploadedDocument` + `documentAttributeVideo`).
     Video {
-        /// Encoded video bytes (e.g. MP4).
-        bytes: Vec<u8>,
+        /// Encoded video (e.g. MP4).
+        bytes: FileSource,
         /// File name.
         file_name: String,
         /// MIME type (defaults to `"video/mp4"` if empty).
@@ -208,6 +212,10 @@ pub enum OutgoingMedia {
         /// Optional self-destruct TTL in seconds.
         ttl_seconds: Option<i32>,
     },
+    /// A photo or a song that is read in the background before the upload.
+    LocalFile(Box<LocalFile>),
+    /// A video file on the disk with its edits; read, and converted if needed, before the upload.
+    LocalVideo(Box<LocalVideo>),
     /// Voice note attachment (`documentAttributeAudio` with `voice: true` and 5-bit waveform).
     Voice {
         /// Encoded OGG/Opus audio bytes.
@@ -221,8 +229,8 @@ pub enum OutgoingMedia {
     },
     /// Music / audio file (`documentAttributeAudio` with `voice: false`, title, and performer).
     Audio {
-        /// Encoded audio bytes.
-        bytes: Vec<u8>,
+        /// Encoded audio.
+        bytes: FileSource,
         /// File name.
         file_name: String,
         /// MIME type (defaults to `"audio/mpeg"` if empty).
@@ -253,8 +261,8 @@ pub enum OutgoingMedia {
     },
     /// Animated GIF / silent looping video (`documentAttributeAnimated` + `nosound_video`).
     Gif {
-        /// Encoded GIF or MP4 animation bytes.
-        bytes: Vec<u8>,
+        /// Encoded GIF or MP4 animation.
+        bytes: FileSource,
         /// File name.
         file_name: String,
         /// MIME type (defaults to `"video/mp4"` if empty).
@@ -288,35 +296,35 @@ impl OutgoingMedia {
             | Self::Audio { file_name, .. }
             | Self::Sticker { file_name, .. }
             | Self::Gif { file_name, .. } => file_name.clone(),
+            Self::LocalFile(local) => local.file_name.clone(),
+            Self::LocalVideo(local) => local.file_name(),
             Self::Location(_) => "location".to_owned(),
             Self::Contact(c) => c.full_name(),
         }
     }
 
     fn total_upload_bytes(&self) -> u64 {
+        let extra = |bytes: &Option<Vec<u8>>| bytes.as_ref().map_or(0, |b| b.len() as u64);
         match self {
-            Self::Photo { bytes, .. } | Self::Voice { bytes, .. } | Self::Sticker { bytes, .. } => {
-                bytes.len() as u64
-            }
+            Self::Photo { bytes, .. } => bytes.size(),
+            Self::Voice { bytes, .. } | Self::Sticker { bytes, .. } => bytes.len() as u64,
             Self::Video {
                 bytes,
                 thumb_bytes,
                 video_cover_bytes,
                 ..
-            } => {
-                (bytes.len()
-                    + thumb_bytes.as_ref().map_or(0, Vec::len)
-                    + video_cover_bytes.as_ref().map_or(0, Vec::len)) as u64
-            }
+            } => bytes.size() + extra(thumb_bytes) + extra(video_cover_bytes),
             Self::Document {
-                bytes, thumb_bytes, ..
-            }
-            | Self::Audio {
                 bytes, thumb_bytes, ..
             }
             | Self::Gif {
                 bytes, thumb_bytes, ..
-            } => (bytes.len() + thumb_bytes.as_ref().map_or(0, Vec::len)) as u64,
+            } => bytes.size() + extra(thumb_bytes),
+            Self::Audio {
+                bytes, thumb_bytes, ..
+            } => bytes.size() + extra(thumb_bytes),
+            Self::LocalFile(local) => local.source.size(),
+            Self::LocalVideo(local) => local.size,
             Self::Location(_) | Self::Contact(_) => 0,
         }
     }
@@ -327,6 +335,10 @@ impl OutgoingMedia {
             | Self::Document { spoiler, .. }
             | Self::Video { spoiler, .. }
             | Self::Gif { spoiler, .. } => *spoiler,
+            Self::LocalFile(local) => {
+                matches!(local.kind, LocalFileKind::Photo { spoiler: true, .. })
+            }
+            Self::LocalVideo(local) => local.spoiler,
             _ => false,
         }
     }
@@ -353,6 +365,8 @@ pub struct SendMediaOptions {
     pub invert_media: bool,
     /// Clear cloud draft on send.
     pub clear_draft: bool,
+    /// Topic, comments or direct messages it goes to; `None` for the chat itself.
+    pub thread: Option<ThreadKey>,
 }
 
 /// One element of a multi-media album sent via `messages.uploadMedia` + `messages.sendMultiMedia`.
@@ -366,6 +380,14 @@ pub struct AlbumUploadItem {
 }
 
 mod album_queue;
+mod local_file;
+mod local_video;
+mod source;
+
+pub use local_file::{LocalFile, LocalFileKind};
+use local_video::LocalMedia;
+pub use local_video::LocalVideo;
+pub use source::FileSource;
 
 // ============================================================================
 // Per-session state registry (keeps LiveSession struct untouched for clean merges)
@@ -383,11 +405,46 @@ struct PreparedMediaSend {
     upload_id: u64,
     random_id: i64,
     cancel: CancelToken,
-    /// TGB-2998: the file, to seed the media cache under the document the server returns.
-    seed_bytes: Option<Vec<u8>>,
-    request: std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<tl_enums::Updates, String>> + Send>,
-    >,
+    request: std::pin::Pin<Box<dyn std::future::Future<Output = Result<SentMedia, String>> + Send>>,
+}
+
+/// The server took a media message.
+struct SentMedia {
+    updates: tl_enums::Updates,
+    /// TGB-2998: the uploaded document, to seed the media cache under the one the server returns.
+    seed: Option<FileSource>,
+}
+
+/// Progress of [`upload_outgoing_media_async`].
+enum UploadStep {
+    /// The size is known now: the converted video, not its source, is uploaded.
+    Total(u64),
+    /// So many more bytes are uploaded.
+    Sent(u64),
+}
+
+/// Shows `step` in the uploads bar.
+fn show_upload_step(
+    state: &Mutex<UploadLiveState>,
+    upload_id: u64,
+    step: &UploadStep,
+    bridge: &LiveBridgeState,
+) {
+    if let Ok(mut guard) = state.lock()
+        && let Some(entry) = guard.active_uploads.get_mut(&upload_id)
+    {
+        let status = &mut entry.status;
+        match *step {
+            UploadStep::Total(total) => status.total_bytes = total,
+            UploadStep::Sent(delta) => {
+                status.uploaded_bytes = status
+                    .uploaded_bytes
+                    .saturating_add(delta)
+                    .min(status.total_bytes);
+            }
+        }
+    }
+    bridge.notify_ui();
 }
 
 /// Ends the tracking of `upload_id`: a success drops it from the uploads bar, a failure stays
@@ -536,11 +593,18 @@ async fn sleep_cancellable(duration: Duration, cancel: &CancelToken) -> Result<(
 // Core async file uploader (`upload.saveFilePart` / `upload.saveBigFilePart`)
 // ============================================================================
 
-/// Uploads one specific part `part_index` of `plan` from `data` with `FLOOD_WAIT` retry.
+/// Offset and length of part `index`.
+fn part_range(plan: &UploadPlan, index: u32) -> (u64, usize) {
+    let offset = u64::from(index) * u64::from(plan.part_size);
+    let left = plan.file_size.saturating_sub(offset);
+    (offset, left.min(u64::from(plan.part_size)) as usize)
+}
+
+/// Uploads one specific part `part_index` of `plan` from `source` with `FLOOD_WAIT` retry.
 pub(crate) async fn upload_single_part_async<C: RpcClient>(
     rpc: &C,
     plan: &UploadPlan,
-    data: &[u8],
+    source: &FileSource,
     part_index: u32,
     cfg: LiveUploadConfig,
     cancel: &CancelToken,
@@ -551,9 +615,11 @@ pub(crate) async fn upload_single_part_async<C: RpcClient>(
             plan.total_parts
         )));
     }
-    let offset = (u64::from(part_index) * u64::from(plan.part_size)) as usize;
-    let end = (offset + plan.part_size as usize).min(data.len());
-    let slice = data[offset..end].to_vec();
+    let (offset, length) = part_range(plan, part_index);
+    let slice = source
+        .read(offset, length)
+        .await
+        .map_err(UploadError::InvalidFile)?;
 
     let mut attempt = 0usize;
     loop {
@@ -635,6 +701,19 @@ pub async fn upload_file_bytes_async<C: RpcClient + Clone + 'static>(
     bytes: Arc<Vec<u8>>,
     cfg: LiveUploadConfig,
     cancel: &CancelToken,
+    on_progress: impl FnMut(UploadProgress),
+) -> Result<UploadedFileResult, UploadError> {
+    upload_source_async(rpc, file_name, bytes.into(), cfg, cancel, on_progress).await
+}
+
+/// [`upload_file_bytes_async`] for a file in memory or on the disk; one on the disk is read part by
+/// part, so no more of it is in memory than is on its way.
+async fn upload_source_async<C: RpcClient + Clone + 'static>(
+    rpc: &C,
+    file_name: impl Into<String>,
+    source: FileSource,
+    cfg: LiveUploadConfig,
+    cancel: &CancelToken,
     mut on_progress: impl FnMut(UploadProgress),
 ) -> Result<UploadedFileResult, UploadError> {
     if cancel.is_cancelled() {
@@ -642,13 +721,8 @@ pub async fn upload_file_bytes_async<C: RpcClient + Clone + 'static>(
     }
 
     let file_id = cfg.explicit_file_id.unwrap_or_else(generate_random_file_id);
-    let plan = UploadPlan::with_file_id(
-        file_id,
-        file_name,
-        bytes.len() as u64,
-        cfg.to_media_config(),
-    )
-    .map_err(|e| UploadError::InvalidFile(e.to_string()))?;
+    let plan = UploadPlan::with_file_id(file_id, file_name, source.size(), cfg.to_media_config())
+        .map_err(|e| UploadError::InvalidFile(e.to_string()))?;
 
     // Compute MD5 incrementally across parts in sequential order for small files (`file_upload.cpp:665`).
     let md5_checksum = if plan.is_big {
@@ -656,9 +730,11 @@ pub async fn upload_file_bytes_async<C: RpcClient + Clone + 'static>(
     } else {
         let mut hasher = Md5Hasher::new();
         for part in plan.parts() {
-            let start = part.offset as usize;
-            let end = start + part.length as usize;
-            hasher.update(&bytes[start..end]);
+            let piece = source
+                .read(part.offset, part.length as usize)
+                .await
+                .map_err(UploadError::InvalidFile)?;
+            hasher.update(&piece);
         }
         let digest = hasher.finalize();
         let mut hex = String::with_capacity(32);
@@ -709,9 +785,7 @@ pub async fn upload_file_bytes_async<C: RpcClient + Clone + 'static>(
             let Some(&next_idx) = pending.front() else {
                 break;
             };
-            let offset = (u64::from(next_idx) * u64::from(plan.part_size)) as usize;
-            let end = (offset + plan.part_size as usize).min(bytes.len());
-            let part_len = end - offset;
+            let (offset, part_len) = part_range(&plan, next_idx);
             let now_ms = started_at.elapsed().as_millis() as u64;
 
             let Some(session_index) = balancer.choose_session(part_len, &used_sessions, now_ms)
@@ -729,13 +803,25 @@ pub async fn upload_file_bytes_async<C: RpcClient + Clone + 'static>(
             }
 
             let rpc_clone = rpc.clone();
-            let bytes_clone = Arc::clone(&bytes);
+            let source = source.clone();
             let file_id = plan.file_id;
             let total_parts = plan.total_parts;
             let is_big = plan.is_big;
 
             join_set.spawn(async move {
-                let slice = bytes_clone[offset..end].to_vec();
+                let slice = match source.read(offset, part_len).await {
+                    Ok(slice) => slice,
+                    Err(err) => {
+                        return PartOutcome {
+                            part_index: next_idx,
+                            part_len,
+                            session_index,
+                            queued_before,
+                            sent_at_ms: now_ms,
+                            result: Err(InvocationError::Transport(err)),
+                        };
+                    }
+                };
                 let res: Result<bool, InvocationError> = if is_big {
                     let req = tl_fns::upload::SaveBigFilePart {
                         file_id,
@@ -902,7 +988,7 @@ pub async fn upload_file_bytes_async<C: RpcClient + Clone + 'static>(
     Ok(UploadedFileResult {
         input_file,
         plan,
-        bytes,
+        source,
     })
 }
 
@@ -955,7 +1041,7 @@ where
                             upload_single_part_async(
                                 rpc,
                                 &uploaded.plan,
-                                &uploaded.bytes,
+                                &uploaded.source,
                                 missing_part,
                                 cfg,
                                 cancel,
@@ -991,16 +1077,34 @@ async fn upload_outgoing_media_async<C: RpcClient + Clone + 'static>(
     media: OutgoingMedia,
     base_cfg: LiveUploadConfig,
     cancel: &CancelToken,
-    mut on_bytes_delta: impl FnMut(u64),
+    mut on_step: impl FnMut(UploadStep),
 ) -> Result<PreparedUploadMedia, UploadError>
 where
     C::Error: std::fmt::Display,
 {
+    let media = match media {
+        OutgoingMedia::LocalVideo(local) => match local_video::resolve(*local, cancel).await? {
+            LocalMedia::Video(video) => {
+                on_step(UploadStep::Total(video.total_bytes()));
+                return upload_video_async(rpc, peer, *video, base_cfg, cancel, on_step).await;
+            }
+            LocalMedia::File(file) => {
+                on_step(UploadStep::Total(file.total_upload_bytes()));
+                file
+            }
+        },
+        OutgoingMedia::LocalFile(local) => {
+            let ready = local_file::resolve(*local).await?;
+            on_step(UploadStep::Total(ready.total_upload_bytes()));
+            ready
+        }
+        other => other,
+    };
     let mut track_upload = |prev: &mut u64, progress: UploadProgress| {
         if progress.uploaded > *prev {
             let delta = progress.uploaded - *prev;
             *prev = progress.uploaded;
-            on_bytes_delta(delta);
+            on_step(UploadStep::Sent(delta));
         }
     };
 
@@ -1014,14 +1118,14 @@ where
             let mut cfg = base_cfg;
             cfg.is_photo = true;
             let mut prev = 0u64;
-            let uploaded = upload_file_bytes_async(
+            let uploaded = upload_source_async(
                 rpc,
                 if file_name.is_empty() {
                     "photo.jpg".to_owned()
                 } else {
                     file_name
                 },
-                Arc::new(bytes),
+                bytes,
                 cfg,
                 cancel,
                 |p| track_upload(&mut prev, p),
@@ -1076,15 +1180,11 @@ where
                 file_name
             };
             let mut prev = 0u64;
-            let main_upload = upload_file_bytes_async(
-                rpc,
-                effective_name.clone(),
-                Arc::new(bytes),
-                cfg,
-                cancel,
-                |p| track_upload(&mut prev, p),
-            )
-            .await?;
+            let main_upload =
+                upload_source_async(rpc, effective_name.clone(), bytes, cfg, cancel, |p| {
+                    track_upload(&mut prev, p)
+                })
+                .await?;
             let effective_mime = if mime_type.is_empty() {
                 guess_mime_from_filename(&effective_name).to_owned()
             } else {
@@ -1130,140 +1230,25 @@ where
             spoiler,
             ttl_seconds,
         } => {
-            let mut cfg = base_cfg;
-            cfg.is_photo = false;
-            let mut uploaded_files = Vec::new();
-            let thumb = if let Some(tb) = thumb_bytes
-                && !tb.is_empty()
-            {
-                let mut tcfg = base_cfg;
-                tcfg.is_photo = true;
-                tcfg.explicit_file_id = None;
-                let mut prev = 0u64;
-                let res =
-                    upload_file_bytes_async(rpc, "thumb.jpg", Arc::new(tb), tcfg, cancel, |p| {
-                        track_upload(&mut prev, p)
-                    })
-                    .await?;
-                let f = res.input_file.clone();
-                uploaded_files.push(res);
-                Some(f)
-            } else {
-                None
+            let video = VideoUpload {
+                source: bytes,
+                file_name,
+                mime_type,
+                width,
+                height,
+                duration_secs,
+                start_secs: 0.0,
+                supports_streaming,
+                nosound,
+                nosound_video: nosound,
+                animated: false,
+                round_message,
+                thumb_bytes,
+                cover_bytes: video_cover_bytes,
+                spoiler,
+                ttl_seconds,
             };
-            let video_cover = if let Some(cover_bytes) = video_cover_bytes
-                && !cover_bytes.is_empty()
-            {
-                let mut ccfg = base_cfg;
-                ccfg.is_photo = true;
-                ccfg.explicit_file_id = None;
-                let mut prev = 0u64;
-                let cover_res = upload_file_bytes_async(
-                    rpc,
-                    "cover.jpg",
-                    Arc::new(cover_bytes),
-                    ccfg,
-                    cancel,
-                    |p| track_upload(&mut prev, p),
-                )
-                .await?;
-                let cover_input_file = cover_res.input_file.clone();
-                uploaded_files.push(cover_res);
-                let upload_cover_req = tl_fns::messages::UploadMedia {
-                    business_connection_id: None,
-                    peer: peer.clone(),
-                    media: tl_enums::InputMedia::UploadedPhoto(tl_types::InputMediaUploadedPhoto {
-                        spoiler: false,
-                        live_photo: false,
-                        file: cover_input_file,
-                        stickers: None,
-                        ttl_seconds: None,
-                        video: None,
-                    }),
-                };
-                let uploaded_cover_media =
-                    with_rpc_timeout(UPLOAD_PART_RPC_TIMEOUT, rpc.invoke(&upload_cover_req))
-                        .await
-                        .map_err(UploadError::Rpc)?;
-                match uploaded_cover_media {
-                    tl_enums::MessageMedia::Photo(p) => match p.photo {
-                        Some(tl_enums::Photo::Photo(photo)) => {
-                            Some(tl_enums::InputPhoto::InputPhoto(tl_types::InputPhoto {
-                                id: photo.id,
-                                access_hash: photo.access_hash,
-                                file_reference: photo.file_reference,
-                            }))
-                        }
-                        _ => {
-                            return Err(UploadError::Rpc(
-                                "messages.uploadMedia returned empty video cover photo".to_owned(),
-                            ));
-                        }
-                    },
-                    other => {
-                        return Err(UploadError::Rpc(format!(
-                            "messages.uploadMedia returned unexpected video cover media: {other:?}"
-                        )));
-                    }
-                }
-            } else {
-                None
-            };
-            let effective_name = if file_name.is_empty() {
-                "video.mp4".to_owned()
-            } else {
-                file_name
-            };
-            let mut prev = 0u64;
-            let main_upload = upload_file_bytes_async(
-                rpc,
-                effective_name.clone(),
-                Arc::new(bytes),
-                cfg,
-                cancel,
-                |p| track_upload(&mut prev, p),
-            )
-            .await?;
-            let effective_mime = if mime_type.is_empty() {
-                "video/mp4".to_owned()
-            } else {
-                mime_type
-            };
-            let attributes = vec![
-                tl_enums::DocumentAttribute::Filename(tl_types::DocumentAttributeFilename {
-                    file_name: effective_name,
-                }),
-                tl_enums::DocumentAttribute::Video(tl_types::DocumentAttributeVideo {
-                    round_message,
-                    supports_streaming,
-                    nosound,
-                    duration: duration_secs.max(0.0),
-                    w: width.max(1),
-                    h: height.max(1),
-                    preload_prefix_size: None,
-                    video_start_ts: None,
-                    video_codec: None,
-                }),
-            ];
-            let input_media =
-                tl_enums::InputMedia::UploadedDocument(tl_types::InputMediaUploadedDocument {
-                    nosound_video: nosound,
-                    force_file: false,
-                    spoiler,
-                    file: main_upload.input_file.clone(),
-                    thumb,
-                    mime_type: effective_mime,
-                    attributes,
-                    stickers: None,
-                    video_cover,
-                    video_timestamp: None,
-                    ttl_seconds,
-                });
-            uploaded_files.push(main_upload);
-            Ok(PreparedUploadMedia {
-                input_media,
-                uploaded_files,
-            })
+            upload_video_async(rpc, peer, video, base_cfg, cancel, on_step).await
         }
         OutgoingMedia::Voice {
             bytes,
@@ -1354,15 +1339,11 @@ where
                 file_name
             };
             let mut prev = 0u64;
-            let main_upload = upload_file_bytes_async(
-                rpc,
-                effective_name.clone(),
-                Arc::new(bytes),
-                cfg,
-                cancel,
-                |p| track_upload(&mut prev, p),
-            )
-            .await?;
+            let main_upload =
+                upload_source_async(rpc, effective_name.clone(), bytes, cfg, cancel, |p| {
+                    track_upload(&mut prev, p)
+                })
+                .await?;
             let effective_mime = if mime_type.is_empty() {
                 "audio/mpeg".to_owned()
             } else {
@@ -1502,15 +1483,11 @@ where
                 file_name
             };
             let mut prev = 0u64;
-            let main_upload = upload_file_bytes_async(
-                rpc,
-                effective_name.clone(),
-                Arc::new(bytes),
-                cfg,
-                cancel,
-                |p| track_upload(&mut prev, p),
-            )
-            .await?;
+            let main_upload =
+                upload_source_async(rpc, effective_name.clone(), bytes, cfg, cancel, |p| {
+                    track_upload(&mut prev, p)
+                })
+                .await?;
             let effective_mime = if mime_type.is_empty() {
                 "video/mp4".to_owned()
             } else {
@@ -1564,6 +1541,9 @@ where
                 uploaded_files,
             })
         }
+        OutgoingMedia::LocalFile(_) | OutgoingMedia::LocalVideo(_) => {
+            Err(UploadError::InvalidFile("the file was not read".to_owned()))
+        }
         OutgoingMedia::Location(loc) => Ok(PreparedUploadMedia {
             input_media: location_input_media(loc),
             uploaded_files: Vec::new(),
@@ -1573,6 +1553,203 @@ where
             uploaded_files: Vec::new(),
         }),
     }
+}
+
+/// A video as `inputMediaUploadedDocument` describes it.
+struct VideoUpload {
+    source: FileSource,
+    file_name: String,
+    /// `"video/mp4"` if empty.
+    mime_type: String,
+    width: i32,
+    height: i32,
+    duration_secs: f64,
+    /// The frame shown before it plays (`video_start_ts`).
+    start_secs: f64,
+    supports_streaming: bool,
+    /// It has no sound (`documentAttributeVideo.nosound`).
+    nosound: bool,
+    /// It stays a video although it has no sound (`nosound_video`).
+    nosound_video: bool,
+    /// It is a GIF (`documentAttributeAnimated`).
+    animated: bool,
+    round_message: bool,
+    thumb_bytes: Option<Vec<u8>>,
+    cover_bytes: Option<Vec<u8>>,
+    spoiler: bool,
+    ttl_seconds: Option<i32>,
+}
+
+impl VideoUpload {
+    fn total_bytes(&self) -> u64 {
+        let extra = |bytes: &Option<Vec<u8>>| bytes.as_ref().map_or(0, |b| b.len() as u64);
+        self.source.size() + extra(&self.thumb_bytes) + extra(&self.cover_bytes)
+    }
+}
+
+async fn upload_video_async<C: RpcClient + Clone + 'static>(
+    rpc: &C,
+    peer: &tl_enums::InputPeer,
+    video: VideoUpload,
+    base_cfg: LiveUploadConfig,
+    cancel: &CancelToken,
+    mut on_step: impl FnMut(UploadStep),
+) -> Result<PreparedUploadMedia, UploadError>
+where
+    C::Error: std::fmt::Display,
+{
+    let mut track_upload = |prev: &mut u64, progress: UploadProgress| {
+        if progress.uploaded > *prev {
+            let delta = progress.uploaded - *prev;
+            *prev = progress.uploaded;
+            on_step(UploadStep::Sent(delta));
+        }
+    };
+    let VideoUpload {
+        source,
+        file_name,
+        mime_type,
+        width,
+        height,
+        duration_secs,
+        start_secs,
+        supports_streaming,
+        nosound,
+        nosound_video,
+        animated,
+        round_message,
+        thumb_bytes,
+        cover_bytes,
+        spoiler,
+        ttl_seconds,
+    } = video;
+    let mut cfg = base_cfg;
+    cfg.is_photo = false;
+    let mut uploaded_files = Vec::new();
+    let thumb = if let Some(tb) = thumb_bytes
+        && !tb.is_empty()
+    {
+        let mut tcfg = base_cfg;
+        tcfg.is_photo = true;
+        tcfg.explicit_file_id = None;
+        let mut prev = 0u64;
+        let res = upload_file_bytes_async(rpc, "thumb.jpg", Arc::new(tb), tcfg, cancel, |p| {
+            track_upload(&mut prev, p)
+        })
+        .await?;
+        let f = res.input_file.clone();
+        uploaded_files.push(res);
+        Some(f)
+    } else {
+        None
+    };
+    let video_cover = if let Some(cover_bytes) = cover_bytes
+        && !cover_bytes.is_empty()
+    {
+        let mut ccfg = base_cfg;
+        ccfg.is_photo = true;
+        ccfg.explicit_file_id = None;
+        let mut prev = 0u64;
+        let cover_res =
+            upload_file_bytes_async(rpc, "cover.jpg", Arc::new(cover_bytes), ccfg, cancel, |p| {
+                track_upload(&mut prev, p)
+            })
+            .await?;
+        let cover_input_file = cover_res.input_file.clone();
+        uploaded_files.push(cover_res);
+        let upload_cover_req = tl_fns::messages::UploadMedia {
+            business_connection_id: None,
+            peer: peer.clone(),
+            media: tl_enums::InputMedia::UploadedPhoto(tl_types::InputMediaUploadedPhoto {
+                spoiler: false,
+                live_photo: false,
+                file: cover_input_file,
+                stickers: None,
+                ttl_seconds: None,
+                video: None,
+            }),
+        };
+        let uploaded_cover_media =
+            with_rpc_timeout(UPLOAD_PART_RPC_TIMEOUT, rpc.invoke(&upload_cover_req))
+                .await
+                .map_err(UploadError::Rpc)?;
+        match uploaded_cover_media {
+            tl_enums::MessageMedia::Photo(p) => match p.photo {
+                Some(tl_enums::Photo::Photo(photo)) => {
+                    Some(tl_enums::InputPhoto::InputPhoto(tl_types::InputPhoto {
+                        id: photo.id,
+                        access_hash: photo.access_hash,
+                        file_reference: photo.file_reference,
+                    }))
+                }
+                _ => {
+                    return Err(UploadError::Rpc(
+                        "messages.uploadMedia returned empty video cover photo".to_owned(),
+                    ));
+                }
+            },
+            other => {
+                return Err(UploadError::Rpc(format!(
+                    "messages.uploadMedia returned unexpected video cover media: {other:?}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let effective_name = if file_name.is_empty() {
+        "video.mp4".to_owned()
+    } else {
+        file_name
+    };
+    let mut prev = 0u64;
+    let main_upload = upload_source_async(rpc, effective_name.clone(), source, cfg, cancel, |p| {
+        track_upload(&mut prev, p)
+    })
+    .await?;
+    let effective_mime = if mime_type.is_empty() {
+        "video/mp4".to_owned()
+    } else {
+        mime_type
+    };
+    let mut attributes = vec![
+        tl_enums::DocumentAttribute::Filename(tl_types::DocumentAttributeFilename {
+            file_name: effective_name,
+        }),
+        tl_enums::DocumentAttribute::Video(tl_types::DocumentAttributeVideo {
+            round_message,
+            supports_streaming,
+            nosound,
+            duration: duration_secs.max(0.0),
+            w: width.max(1),
+            h: height.max(1),
+            preload_prefix_size: None,
+            video_start_ts: (start_secs > 0.0).then_some(start_secs),
+            video_codec: None,
+        }),
+    ];
+    if animated {
+        attributes.push(tl_enums::DocumentAttribute::Animated);
+    }
+    let input_media =
+        tl_enums::InputMedia::UploadedDocument(tl_types::InputMediaUploadedDocument {
+            nosound_video,
+            force_file: false,
+            spoiler,
+            file: main_upload.input_file.clone(),
+            thumb,
+            mime_type: effective_mime,
+            attributes,
+            stickers: None,
+            video_cover,
+            video_timestamp: None,
+            ttl_seconds,
+        });
+    uploaded_files.push(main_upload);
+    Ok(PreparedUploadMedia {
+        input_media,
+        uploaded_files,
+    })
 }
 
 /// A place, a venue or a live location, as `messages.sendMedia` takes it.
@@ -1786,32 +1963,161 @@ fn fallback_sent_history_message(
     })
 }
 
-fn resolve_bytes_for_attachment(
+fn staged_bytes(live: &LiveSession, key: &str) -> Option<Vec<u8>> {
+    let state = upload_state_for(live);
+    let guard = state.lock().ok()?;
+    guard
+        .staged_media_bytes
+        .get(key)
+        .filter(|bytes| !bytes.is_empty())
+        .cloned()
+}
+
+/// The bytes of an attachment: staged ones, the file at that path, or `fallback`. A file is not
+/// read here, this runs on the UI thread.
+fn resolve_source_for_attachment(
     live: &LiveSession,
     key_or_path: &str,
     fallback: Option<&[u8]>,
-) -> Result<Vec<u8>, String> {
+) -> Result<FileSource, String> {
     if !key_or_path.is_empty() {
-        if let Ok(state) = upload_state_for(live).lock()
-            && let Some(staged) = state.staged_media_bytes.get(key_or_path)
-            && !staged.is_empty()
-        {
-            return Ok(staged.clone());
+        if let Some(staged) = staged_bytes(live, key_or_path) {
+            return Ok(staged.into());
         }
         let p = Path::new(key_or_path);
         if p.is_file() {
-            return std::fs::read(p)
-                .map_err(|e| format!("failed to read media file '{}': {e}", p.display()));
+            return FileSource::file(p).map_err(|e| format!("failed to read the media file: {e}"));
         }
     }
     if let Some(fb) = fallback
         && !fb.is_empty()
+        // The preview is no replacement for a file that is gone.
+        && !Path::new(key_or_path).is_absolute()
     {
-        return Ok(fb.to_vec());
+        return Ok(fb.to_vec().into());
     }
     Err(format!(
         "no file bytes available for attachment '{key_or_path}'"
     ))
+}
+
+/// How the photos and documents of one message are read.
+struct FilesOnDisk<'a> {
+    contents: &'a [OutgoingContent],
+    side_limit: u32,
+    spoiler: bool,
+    ttl_seconds: Option<i32>,
+}
+
+impl FilesOnDisk<'_> {
+    /// The bytes that go out under the name `path` instead of the file.
+    fn content(&self, path: &str) -> Option<FileSource> {
+        let content = self.contents.iter().find(|content| content.path == path)?;
+        Some(Arc::clone(&content.bytes).into())
+    }
+
+    fn photo(
+        &self,
+        live: &LiveSession,
+        path: &str,
+        thumb: Option<&[u8]>,
+        default_name: &str,
+    ) -> Result<OutgoingMedia, String> {
+        let content = self.content(path);
+        let file_name = file_basename(path, default_name);
+        // Staged bytes are sent as they are.
+        let staged = content.is_none() && staged_bytes(live, path).is_some();
+        let on_disk = content.is_some() || (!staged && Path::new(path).is_file());
+        let source = match content {
+            Some(content) => content,
+            None => resolve_source_for_attachment(live, path, thumb)?,
+        };
+        if on_disk {
+            return Ok(OutgoingMedia::LocalFile(Box::new(LocalFile {
+                source,
+                mime_type: guess_mime_from_filename(&file_name).to_owned(),
+                file_name,
+                kind: LocalFileKind::Photo {
+                    side_limit: self.side_limit,
+                    ttl_seconds: self.ttl_seconds,
+                    spoiler: self.spoiler,
+                },
+            })));
+        }
+        Ok(OutgoingMedia::Photo {
+            bytes: source,
+            file_name,
+            spoiler: self.spoiler,
+            ttl_seconds: self.ttl_seconds,
+        })
+    }
+
+    fn document(
+        &self,
+        live: &LiveSession,
+        doc: &DocumentAttachment,
+        videos: &mut Vec<OutgoingVideo>,
+    ) -> Result<OutgoingMedia, String> {
+        if videos.iter().any(|video| video.path == doc.file_name)
+            && let Some(local) = local_video(live, &doc.file_name, videos, false)
+        {
+            return Ok(OutgoingMedia::LocalVideo(Box::new(LocalVideo {
+                as_file: true,
+                ..local
+            })));
+        }
+        let source = match self.content(&doc.file_name) {
+            Some(content) => content,
+            None => resolve_source_for_attachment(live, &doc.file_name, None)?,
+        };
+        let file_name = file_basename(&doc.file_name, "file.bin");
+        if doc.mime_type.starts_with("audio/") && Path::new(&doc.file_name).is_file() {
+            return Ok(OutgoingMedia::LocalFile(Box::new(LocalFile {
+                source,
+                file_name,
+                mime_type: doc.mime_type.clone(),
+                kind: LocalFileKind::Song,
+            })));
+        }
+        Ok(OutgoingMedia::Document {
+            bytes: source,
+            file_name,
+            mime_type: doc.mime_type.clone(),
+            thumb_bytes: None,
+            force_file: true,
+            spoiler: false,
+        })
+    }
+}
+
+/// The video at `path` when it is a file on the disk: it is read in the background. `None` for
+/// staged bytes, which are sent as described.
+fn local_video(
+    live: &LiveSession,
+    path: &str,
+    videos: &mut Vec<OutgoingVideo>,
+    spoiler: bool,
+) -> Option<LocalVideo> {
+    if staged_bytes(live, path).is_some() || !Path::new(path).is_file() {
+        return None;
+    }
+    let size = std::fs::metadata(path).ok()?.len();
+    let video = match videos.iter().position(|v| v.path == path) {
+        Some(at) => videos.remove(at),
+        None => OutgoingVideo {
+            path: path.to_owned(),
+            ..OutgoingVideo::default()
+        },
+    };
+    Some(LocalVideo {
+        video,
+        size,
+        in_album: false,
+        as_file: false,
+        spoiler,
+        ttl_seconds: None,
+        temp_dir: live.account_temp_dir().map(|dir| dir.join("video_edit")),
+    })
 }
 
 fn file_basename(path_or_name: &str, default_name: &str) -> String {
@@ -1908,6 +2214,41 @@ impl LiveSession {
         self.queue_ready_media(peer_id, media, shown, update_stickersets_order, options)
     }
 
+    /// The chat that media with these options goes to (the discussion group for comments), and the
+    /// `reply_to` that puts it into its topic, comments or direct messages.
+    fn media_destination(
+        &self,
+        peer_id: PeerId,
+        options: &SendMediaOptions,
+    ) -> (PeerId, Option<tl_enums::InputReplyTo>) {
+        let quote = options.reply_quote.clone();
+        match options.thread {
+            None | Some(ThreadKey::Main(_)) => {
+                let reply = options.reply_to.map(|id| make_input_reply_to(id, quote));
+                (peer_id, reply)
+            }
+            Some(ThreadKey::SavedSublist {
+                peer_id: chat,
+                sublist_peer_id,
+            }) if to_data_peer(chat) != read_session_sync(self, Session::self_peer_id) => {
+                let reply = resolve_input_peer_sync(self, sublist_peer_id).map(|person| {
+                    tl_enums::InputReplyTo::MonoForum(tl_types::InputReplyToMonoForum {
+                        monoforum_peer_id: person,
+                    })
+                });
+                (chat, reply)
+            }
+            thread => {
+                let quote = quote.map(|text| ReplyQuote {
+                    text,
+                    entities: Vec::new(),
+                    offset_utf16: 0,
+                });
+                self.resolve_thread_send_target(peer_id, thread, options.reply_to, quote.as_ref())
+            }
+        }
+    }
+
     /// Sends media the server needs no upload for.
     fn queue_ready_media(
         &self,
@@ -1917,13 +2258,12 @@ impl LiveSession {
         update_stickersets_order: bool,
         options: SendMediaOptions,
     ) -> Result<HistoryMessage, String> {
+        let (target, reply) = self.media_destination(peer_id, &options);
         self.queue_media(MediaSend {
             kind: SubmitKind::Media,
-            target: peer_id,
-            place: section_place(peer_id, None, options.schedule_date),
-            reply: options
-                .reply_to
-                .map(|mid| make_input_reply_to(mid, options.reply_quote.clone())),
+            target,
+            place: section_place(peer_id, options.thread, options.schedule_date),
+            reply,
             media: MediaSource::Ready(Box::new(media)),
             shown,
             options,
@@ -1954,12 +2294,12 @@ impl LiveSession {
         let send_res = block_on_runtime(self.runtime().tokio_handle(), send.request);
 
         match send_res {
-            Ok(updates) => {
+            Ok(SentMedia { updates, seed }) => {
                 finish_tracked_upload(&send.state, send.upload_id, None);
                 let new_ids = self.apply_updates_to_session(&updates);
                 let msg_id = new_ids.last().copied().unwrap_or(DataMsgId(0));
-                if let Some(bytes) = send.seed_bytes {
-                    crate::sent_media_cache::seed(self, to_data_peer(peer_id), msg_id, &bytes);
+                if let Some(file) = seed {
+                    crate::sent_media_cache::seed(self, to_data_peer(peer_id), msg_id, &file);
                 }
                 Ok(fallback_sent_history_message(
                     self,
@@ -2033,15 +2373,8 @@ impl LiveSession {
         pending.media = Some(shown.clone());
 
         let live = self.clone();
-        let handle = self.runtime().tokio_handle().clone();
-        // Taken here, on the caller's thread, so the queue order is the order of the sends.
-        let mut in_flight = self.sends.begin_media_send();
-        drop(self.runtime().tokio_handle().spawn_blocking(move || {
-            let previous = in_flight.previous();
-            let outcome = block_on_runtime(&handle, async move {
-                previous.await;
-                send.request.await
-            });
+        let request = send.request;
+        let finish = move |outcome: Result<SentMedia, String>| {
             let cancelled = send.cancel.is_cancelled();
             finish_tracked_upload(
                 &send.state,
@@ -2049,10 +2382,10 @@ impl LiveSession {
                 outcome.as_ref().err().map(String::as_str),
             );
             let resolution = match outcome {
-                Ok(updates) => {
+                Ok(SentMedia { updates, seed }) => {
                     let sent_id = live.apply_updates_to_session(&updates).last().copied();
-                    if let (Some(id), Some(bytes)) = (sent_id, send.seed_bytes.as_deref()) {
-                        crate::sent_media_cache::seed(&live, data_peer, id, bytes);
+                    if let (Some(id), Some(file)) = (sent_id, seed) {
+                        crate::sent_media_cache::seed(&live, data_peer, id, &file);
                     }
                     // A server message that did not replace the local one through
                     // `updateMessageID` still replaces it on screen.
@@ -2115,7 +2448,19 @@ impl LiveSession {
             live.sends.push_resolution(resolution);
             live.bridge_state().mark_views_changed();
             live.bridge_state().notify_ui();
-        }));
+        };
+        // Taken here, on the caller's thread, so the queue order is the order of the sends. A send that
+        // waits for its turn holds no thread: there are 512, and reading the files needs one too.
+        let mut in_flight = self.sends.begin_media_send();
+        self.runtime().tokio_handle().spawn(async move {
+            in_flight.previous().await;
+            let outcome = request.await;
+            let done = tokio::task::spawn_blocking(move || finish(outcome));
+            if done.await.is_err() {
+                warn!("a sent file was not put into its chat");
+            }
+            drop(in_flight);
+        });
         self.bridge_state().notify_ui();
         Ok(pending)
     }
@@ -2144,21 +2489,19 @@ impl LiveSession {
         options: &SendMediaOptions,
         cancel: CancelToken,
     ) -> Result<PreparedMediaSend, String> {
-        let input_peer = resolve_input_peer_sync(self, peer_id)
+        let (target, reply_to) = self.media_destination(peer_id, options);
+        let input_peer = resolve_input_peer_sync(self, target)
             .ok_or_else(|| "Peer not found in session.".to_owned())?;
         let send_as = options
             .send_as
             .and_then(|pid| resolve_input_peer_sync(self, pid));
         let entities = read_session_sync(self, |s| ui_text_to_tl_entities(&options.caption, s));
-        let reply_to = options
-            .reply_to
-            .map(|mid| make_input_reply_to(mid, options.reply_quote.clone()));
 
         let state_arc = upload_state_for(self);
         let total_bytes = media.total_upload_bytes();
         let display_name = media.display_name();
-        // TGB-2998: kept to seed the media cache under the document the server returns.
-        let seed_bytes = crate::sent_media_cache::seedable_bytes(&media);
+        // TGB-2998: the document seeds the media cache under the one the server returns.
+        let seeds = crate::sent_media_cache::seeds(&media);
         let (upload_id, random_id) = {
             let mut guard = state_arc
                 .lock()
@@ -2204,17 +2547,8 @@ impl LiveSession {
         let request = Box::pin(async move {
             let cancel = request_cancel;
             let prepared =
-                upload_outgoing_media_async(&rpc, &input_peer, media, cfg, &cancel, |delta| {
-                    if let Ok(mut guard) = state_for_progress.lock()
-                        && let Some(entry) = guard.active_uploads.get_mut(&upload_id)
-                    {
-                        entry.status.uploaded_bytes = entry
-                            .status
-                            .uploaded_bytes
-                            .saturating_add(delta)
-                            .min(entry.status.total_bytes);
-                    }
-                    bridge.notify_ui();
+                upload_outgoing_media_async(&rpc, &input_peer, media, cfg, &cancel, |step| {
+                    show_upload_step(&state_for_progress, upload_id, &step, &bridge);
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -2243,14 +2577,19 @@ impl LiveSession {
                 suggested_post: None,
             };
             let refs: Vec<&UploadedFileResult> = prepared.uploaded_files.iter().collect();
-            invoke_with_upload_retry(&rpc, &req, &refs, cfg, &cancel).await
+            let updates = invoke_with_upload_retry(&rpc, &req, &refs, cfg, &cancel).await?;
+            // The main file is the last one, after its thumbnail and cover.
+            let seed = prepared.uploaded_files.last().map(|f| f.source.clone());
+            Ok(SentMedia {
+                updates,
+                seed: seed.filter(|_| seeds),
+            })
         });
         Ok(PreparedMediaSend {
             state: state_arc,
             upload_id,
             random_id,
             cancel,
-            seed_bytes,
             request,
         })
     }
@@ -2376,17 +2715,12 @@ impl LiveSession {
                         item.media,
                         cfg,
                         &cancel,
-                        |delta| {
-                            if let Ok(mut guard) = state_for_progress.lock()
-                                && let Some(entry) = guard.active_uploads.get_mut(&upload_id)
-                            {
-                                entry.status.uploaded_bytes = entry
-                                    .status
-                                    .uploaded_bytes
-                                    .saturating_add(delta)
-                                    .min(entry.status.total_bytes);
+                        |step| match step {
+                            // The bar counts the whole album, not this file.
+                            UploadStep::Total(_) => {}
+                            step => {
+                                show_upload_step(&state_for_progress, upload_id, &step, &bridge)
                             }
-                            bridge.notify_ui();
                         },
                     )
                     .await
@@ -2553,6 +2887,11 @@ impl LiveSession {
 // Delegation entry points called by `live/session.rs`
 // ============================================================================
 
+/// Whether the message belongs into a list of its own and not into the chat.
+fn in_section(options: &SendMediaOptions) -> bool {
+    !matches!(options.thread, None | Some(ThreadKey::Main(_)))
+}
+
 /// Sends one uploaded attachment from the compose box without waiting: with a pending bubble
 /// (TGB-3033), or for a scheduled send into the scheduled section (TGB-3130).
 fn send_single_media(
@@ -2562,11 +2901,29 @@ fn send_single_media(
     media: OutgoingMedia,
     opts: SendMediaOptions,
 ) -> Result<HistoryMessage, String> {
-    if opts.schedule_date.is_some() {
+    if in_section(&opts) {
+        let item = album_queue::QueuedAlbumItem {
+            media,
+            caption: None,
+            shown,
+        };
+        live.send_album_queued(peer_id, vec![item], opts)
+    } else if opts.schedule_date.is_some() {
         live.send_scheduled_media_queued(peer_id, media, opts, shown)
     } else {
         live.send_uploaded_media_queued(peer_id, media, opts, shown)
     }
+}
+
+/// What a pending message shows: the name of the file, not where it is on this computer.
+fn without_folder(mut media: HistoryMedia) -> HistoryMedia {
+    if let HistoryMedia::Document(DocumentAttachment { file_name, .. })
+    | HistoryMedia::Photo(PhotoAttachment { file_name, .. })
+    | HistoryMedia::Video(VideoAttachment { file_name, .. }) = &mut media
+    {
+        *file_name = file_basename(file_name, "");
+    }
+    media
 }
 
 /// Handles `HistoryBackend::send_message_extended` when `request.media.is_some()`.
@@ -2595,58 +2952,74 @@ pub(super) fn send_history_media_extended(
         schedule_date: request.schedule_date,
         send_as: request.send_as,
         effect_id: request.effect_id,
-        invert_media: false,
+        invert_media: request.caption_above,
         clear_draft: request.clear_draft,
+        thread: request.thread_key,
     };
+    let files = FilesOnDisk {
+        contents: &request.contents,
+        side_limit: tg_chat::media_prepare::photo_side_limit(request.large_photos) as u32,
+        spoiler: request.spoiler,
+        ttl_seconds: request.ttl_seconds,
+    };
+    let mut videos = request.videos;
+    if !request.more_files.is_empty() {
+        let mut items = Vec::with_capacity(request.more_files.len() + 1);
+        for shown in std::iter::once(media).chain(request.more_files) {
+            let HistoryMedia::Document(doc) = &shown else {
+                return Err("Only files can be grouped with files.".to_owned());
+            };
+            items.push(album_queue::QueuedAlbumItem {
+                media: files.document(live, doc, &mut videos)?,
+                caption: None,
+                shown: without_folder(shown),
+            });
+        }
+        return live.send_album_queued(peer_id, items, opts);
+    }
 
     let req_ttl_seconds = request.ttl_seconds;
     let req_spoiler = request.spoiler;
+    let spoilers = request.spoilers;
     let req_round_video_path = request.round_video_path.clone();
-    let req_video_cover_jpeg = request.video_cover_jpeg;
     let req_voice_ogg = request.voice_ogg.filter(|bytes| !bytes.is_empty());
-    let shown = media.clone();
+    let shown = without_folder(media.clone());
 
     match media {
         HistoryMedia::Photo(photo) => {
-            let bytes = resolve_bytes_for_attachment(
-                live,
-                &photo.file_name,
-                photo.stripped_thumb.as_deref(),
-            )?;
-            let name = file_basename(&photo.file_name, "photo.jpg");
-            send_single_media(
-                shown,
-                live,
-                peer_id,
-                OutgoingMedia::Photo {
-                    bytes,
-                    file_name: name,
-                    spoiler: req_spoiler,
-                    ttl_seconds: req_ttl_seconds,
-                },
-                opts,
-            )
+            let thumb = photo.stripped_thumb.as_deref();
+            let media = files.photo(live, &photo.file_name, thumb, "photo.jpg")?;
+            send_single_media(shown, live, peer_id, media, opts)
         }
         HistoryMedia::Document(doc) => {
-            let bytes = resolve_bytes_for_attachment(live, &doc.file_name, None)?;
-            let name = file_basename(&doc.file_name, "file.bin");
-            send_single_media(
-                shown,
-                live,
-                peer_id,
-                OutgoingMedia::Document {
-                    bytes,
-                    file_name: name,
-                    mime_type: doc.mime_type,
-                    thumb_bytes: None,
-                    force_file: true,
-                    spoiler: false,
-                },
-                opts,
-            )
+            let media = files.document(live, &doc, &mut videos)?;
+            send_single_media(shown, live, peer_id, media, opts)
         }
         HistoryMedia::Video(video) => {
-            let bytes = resolve_bytes_for_attachment(live, &video.file_name, None)?;
+            if guess_mime_from_filename(&video.file_name) == "image/gif" {
+                let outgoing = OutgoingMedia::Gif {
+                    bytes: resolve_source_for_attachment(live, &video.file_name, None)?,
+                    file_name: file_basename(&video.file_name, "animation.gif"),
+                    mime_type: "image/gif".to_owned(),
+                    width: video.width,
+                    height: video.height,
+                    duration_secs: None,
+                    thumb_bytes: None,
+                    spoiler: req_spoiler,
+                    ttl_seconds: req_ttl_seconds,
+                };
+                return send_single_media(shown, live, peer_id, outgoing, opts);
+            }
+            if let Some(mut local) = local_video(live, &video.file_name, &mut videos, req_spoiler) {
+                local.ttl_seconds = req_ttl_seconds;
+                if video.is_gif {
+                    local.video.as_gif = Some(true);
+                }
+                let outgoing = OutgoingMedia::LocalVideo(Box::new(local));
+                return send_single_media(shown, live, peer_id, outgoing, opts);
+            }
+            let cover = videos.pop().and_then(|v| v.cover_jpeg);
+            let bytes = resolve_source_for_attachment(live, &video.file_name, None)?;
             let name = file_basename(
                 &video.file_name,
                 if video.is_gif {
@@ -2679,7 +3052,7 @@ pub(super) fn send_history_media_extended(
                     nosound: false,
                     round_message: false,
                     thumb_bytes: video.stripped_thumb,
-                    video_cover_bytes: req_video_cover_jpeg,
+                    video_cover_bytes: cover,
                     spoiler: req_spoiler,
                     ttl_seconds: req_ttl_seconds,
                 }
@@ -2691,7 +3064,8 @@ pub(super) fn send_history_media_extended(
             // bytes staged under "voice.ogg" remain the fallback for programmatic sends.
             let bytes = match req_voice_ogg {
                 Some(bytes) => bytes,
-                None => resolve_bytes_for_attachment(live, "voice.ogg", None)?,
+                None => staged_bytes(live, "voice.ogg")
+                    .ok_or("no file bytes available for attachment 'voice.ogg'")?,
             };
             send_single_media(
                 shown,
@@ -2710,7 +3084,9 @@ pub(super) fn send_history_media_extended(
             let fallback =
                 (!sticker.lottie_json.is_empty()).then_some(sticker.lottie_json.as_bytes());
             let key = format!("sticker_{}", sticker.sticker_id);
-            let bytes = resolve_bytes_for_attachment(live, &key, fallback)?;
+            let bytes = staged_bytes(live, &key)
+                .or_else(|| fallback.map(<[u8]>::to_vec))
+                .ok_or_else(|| format!("no file bytes available for attachment '{key}'"))?;
             let is_lottie = !sticker.lottie_json.is_empty();
             send_single_media(
                 shown,
@@ -2740,7 +3116,7 @@ pub(super) fn send_history_media_extended(
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("round_video.mp4");
-            let bytes = resolve_bytes_for_attachment(live, source_key, None)?;
+            let bytes = resolve_source_for_attachment(live, source_key, None)?;
             send_single_media(
                 shown,
                 live,
@@ -2766,13 +3142,19 @@ pub(super) fn send_history_media_extended(
         HistoryMedia::Album(album_items) => {
             let mut upload_items = Vec::with_capacity(album_items.len());
             for item in album_items {
-                let bytes = resolve_bytes_for_attachment(
-                    live,
-                    &item.label,
-                    item.stripped_thumb.as_deref(),
-                )?;
+                let spoiler = req_spoiler || spoilers.contains(&item.label);
+                let is_video = item.video_duration_secs.is_some();
+                let local = is_video
+                    .then(|| local_video(live, &item.label, &mut videos, spoiler))
+                    .flatten();
+                // The preview is no replacement for a video that is gone.
+                let thumb = item.stripped_thumb.as_deref().filter(|_| !is_video);
+                let bytes = match files.content(&item.label) {
+                    Some(content) => content,
+                    None => resolve_source_for_attachment(live, &item.label, thumb)?,
+                };
                 let name = file_basename(&item.label, "album_item.jpg");
-                let size_bytes = bytes.len() as u64;
+                let size_bytes = bytes.size();
                 let shown = match item.video_duration_secs {
                     Some(duration_secs) => {
                         HistoryMedia::Video(tg_app_core::history::backend::VideoAttachment {
@@ -2795,7 +3177,12 @@ pub(super) fn send_history_media_extended(
                         size_bytes,
                     }),
                 };
-                let media = if let Some(dur) = item.video_duration_secs {
+                let media = if let Some(local) = local {
+                    OutgoingMedia::LocalVideo(Box::new(LocalVideo {
+                        in_album: true,
+                        ..local
+                    }))
+                } else if let Some(dur) = item.video_duration_secs {
                     OutgoingMedia::Video {
                         bytes,
                         file_name: name,
@@ -2808,21 +3195,18 @@ pub(super) fn send_history_media_extended(
                         round_message: false,
                         thumb_bytes: item.stripped_thumb,
                         video_cover_bytes: None,
-                        spoiler: req_spoiler,
+                        spoiler,
                         ttl_seconds: None,
                     }
                 } else {
-                    OutgoingMedia::Photo {
-                        bytes,
-                        file_name: name,
-                        spoiler: req_spoiler,
-                        ttl_seconds: None,
-                    }
+                    let thumb = item.stripped_thumb.as_deref();
+                    let files = FilesOnDisk { spoiler, ..files };
+                    files.photo(live, &item.label, thumb, "album_item.jpg")?
                 };
                 upload_items.push(album_queue::QueuedAlbumItem {
                     media,
                     caption: None,
-                    shown,
+                    shown: without_folder(shown),
                 });
             }
             live.send_album_queued(peer_id, upload_items, opts)

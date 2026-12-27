@@ -15,8 +15,10 @@ use egui::{
 };
 use tg_text::TextWithEntities;
 
+use crate::history::attach_desk::AttachButton;
 use crate::history::backend::{HistoryBackend, HistoryMessage, Layer233ExtrasBackend};
 use crate::history::compose::{DraftSaveDue, DraftSaveScheduler, SAVE_DRAFT_TIMEOUT_MS};
+use crate::history::file_places::section_field_id;
 use crate::history::theme::HistoryColors;
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::pending_sends::RefusedSend;
@@ -653,6 +655,8 @@ pub struct MonoforumSectionWidget {
     pub search_query: String,
     /// Compose text input inside an open monoforum sublist.
     pub compose_text: String,
+    /// Brings files in.
+    pub attach: AttachButton,
     /// Active suggested-post offer attached to the outgoing compose message.
     pub pending_suggest: Option<SuggestOptions>,
     /// Open price/time modal for configuring a suggested post.
@@ -710,6 +714,12 @@ impl MonoforumSectionWidget {
         self.stored = self.field_draft();
         self.seen.clone_from(&self.stored);
         self.save_timer.reset();
+    }
+
+    /// The text of the field went out as the caption of files.
+    pub(crate) fn field_sent(&mut self) {
+        self.compose_text.clear();
+        self.sent = true;
     }
 
     /// Takes a refused message, or refused new terms of a post, back; `false` when something else
@@ -1017,11 +1027,20 @@ impl MonoforumSectionWidget {
                             now_unix,
                         ));
                     }
+                    self.attach.show(ui, colors);
                     ui.add(
                         TextEdit::singleline(&mut self.compose_text)
-                            .id(Id::unique("tg_monoforum_compose_input"))
+                            .id(section_field_id(
+                                Some(ThreadKey::SavedSublist {
+                                    peer_id: monoforum_peer_id,
+                                    sublist_peer_id,
+                                }),
+                                false,
+                            ))
                             .hint_text("Write a direct message or suggested post...")
-                            .desired_width((compose_rect.width() - 210.0).max(100.0)),
+                            .desired_width(
+                                (compose_rect.width() - 210.0 - self.attach.width()).max(100.0),
+                            ),
                     );
                     if ui.button("Send").clicked() {
                         let trimmed = self.compose_text.trim().to_owned();

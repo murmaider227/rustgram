@@ -94,7 +94,7 @@ impl GroupSettingsDialog {
         backend: &mut dyn CallsBackend,
         snapshot: &GroupCallSnapshot,
         palette: &CallPalette,
-        now_ms: u64,
+        _now_ms: u64,
     ) {
         if !self.open {
             return;
@@ -238,9 +238,7 @@ impl GroupSettingsDialog {
 
                     // Live 44-bar microphone level meter (`groupCallLevelMeter`).
                     ui.add_space(4.0);
-                    let mic_level = (snapshot.local_audio_level
-                        + 0.12 * ((now_ms as f32 * 0.009).sin().abs()))
-                    .clamp(0.05, 1.0);
+                    let mic_level = snapshot.local_audio_level.clamp(0.0, 1.0);
                     paint_level_meter(ui, mic_level, palette);
                     ui.add_space(6.0);
 
@@ -354,10 +352,16 @@ impl GroupSettingsDialog {
 
                     // Invite link sharing & member invitation (`ShareInviteLinkBox`, `calls_group_invite_controller.cpp`).
                     section_heading(ui, strings::INVITE_LINK_HEADING, palette);
-                    ui.checkbox(
-                        &mut self.share_speaker_link,
-                        tr::lng_group_call_share_speaker(),
-                    );
+                    if ui
+                        .checkbox(
+                            &mut self.share_speaker_link,
+                            tr::lng_group_call_share_speaker(),
+                        )
+                        .changed()
+                    {
+                        // The exported link was for the other choice.
+                        self.exported_link = None;
+                    }
                     let default_link =
                         if self.share_speaker_link && !snapshot.invite_link_speaker.is_empty() {
                             snapshot.invite_link_speaker.as_str()
@@ -387,7 +391,10 @@ impl GroupSettingsDialog {
                         } else {
                             tr::lng_group_call_copy_listener_link()
                         };
-                        if ui.button(copy_label).clicked() {
+                        if ui
+                            .add_enabled(!link.is_empty(), egui::Button::new(copy_label))
+                            .clicked()
+                        {
                             ctx.copy_text(link.to_owned());
                             self.copied_feedback = Some(tr::lng_create_channel_link_copied());
                             self.export_error = None;

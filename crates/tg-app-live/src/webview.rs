@@ -2007,6 +2007,14 @@ impl WebViewBackend for LiveSession {
         self.wv_invoke_rpc(tl_fns::bots::CanSendMessage { bot })
     }
 
+    fn share_phone_with_bot(&mut self, bot_id: u64) -> Result<bool, WebViewBackendError> {
+        let bot =
+            tg_bots::stand_in::PeerId(tg_app_core::stand_in::types::PeerId::from_user(bot_id).0);
+        tg_app_core::bots::backend::BotsBackend::share_phone(self, bot, None)
+            .map(|_| true)
+            .map_err(|message| WebViewBackendError::new("PHONE_NOT_SENT", message))
+    }
+
     fn allow_send_message(&mut self, bot_id: u64) -> Result<bool, WebViewBackendError> {
         // Port of `WebViewInstance::botAllowWriteAccess` (`bot_attach_web_view.cpp:1901-1910`).
         let bot = self.wv_input_user(bot_id)?;

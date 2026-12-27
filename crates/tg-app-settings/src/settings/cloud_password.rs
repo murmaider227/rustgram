@@ -14,7 +14,6 @@ use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
 use super::backend::SettingsBackend;
-use super::mock::MOCK_EMAIL_CONFIRM_CODE;
 use super::strings;
 use super::widgets::{
     SettingsIconKind, settings_card, settings_divider, settings_row, subsection_title,
@@ -476,10 +475,8 @@ pub fn render_cloud_password_section(
                                     wizard.verified_current = wizard.new_password.clone();
                                     wizard.error = None;
                                     wizard.step = CloudPasswordStep::EmailConfirm;
-                                    toast = Some(format!(
-                                        "{} ({MOCK_EMAIL_CONFIRM_CODE})",
-                                        tr::lng_cloud_password_waiting_code(email_trimmed)
-                                    ));
+                                    toast =
+                                        Some(tr::lng_cloud_password_waiting_code(email_trimmed));
                                 }
                                 Err(e) => wizard.error = Some(e.to_string()),
                             }
@@ -535,9 +532,8 @@ pub fn render_cloud_password_section(
             subsection_title(ui, &tr::lng_cloud_password_confirm(), colors);
             settings_card(ui, colors, |ui| {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{} ({MOCK_EMAIL_CONFIRM_CODE})",
-                        tr::lng_cloud_password_waiting_code(&state.unconfirmed_email_pattern)
+                    egui::RichText::new(tr::lng_cloud_password_waiting_code(
+                        &state.unconfirmed_email_pattern,
                     ))
                     .font(font_id_from_style(st::normal_font))
                     .color(colors.color("windowSubTextFg")),

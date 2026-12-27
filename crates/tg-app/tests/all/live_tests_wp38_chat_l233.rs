@@ -229,7 +229,12 @@ fn make_live_session() -> (LiveSession, FakeRpcClient, PeerId, PeerId) {
     )
 }
 
-fn make_tl_message(id: i32, peer_uid: i64, from_uid: i64, text: &str) -> tl_types::Message {
+pub(super) fn make_tl_message(
+    id: i32,
+    peer_uid: i64,
+    from_uid: i64,
+    text: &str,
+) -> tl_types::Message {
     tl_types::Message {
         out: false,
         mentioned: false,

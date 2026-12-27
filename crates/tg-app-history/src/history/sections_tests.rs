@@ -117,7 +117,7 @@ fn schedule_calendar_math_and_box_validation() {
         "Jordan Patel",
     );
     assert_eq!(
-        box_st.selected.to_unix_utc() as i32,
+        box_st.selected.to_unix_local() as i32,
         EXT_BASE_UNIX + DEFAULT_SCHEDULE_OFFSET_SECS
     );
     assert!(box_st.confirm_timestamp().is_ok());
@@ -764,4 +764,40 @@ fn message_actions_copy_with_entities_shift_range_forward_options_translate_repo
         )
         .is_ok()
     );
+}
+
+/// Sets the local time zone of this thread back when the test ends.
+struct Zone;
+
+impl Zone {
+    fn set(hours: i32) -> Self {
+        tg_history::datetime::set_utc_offset_override(Some(hours * 3600));
+        Self
+    }
+}
+
+impl Drop for Zone {
+    fn drop(&mut self) {
+        tg_history::datetime::set_utc_offset_override(None);
+    }
+}
+
+#[test]
+fn scheduled_times_are_local() {
+    let _zone = Zone::set(3);
+    let now = EXT_BASE_UNIX;
+    let utc = ScheduleDateTime::from_unix_utc(i64::from(now));
+    let local = ScheduleDateTime::from_unix_local(i64::from(now));
+    assert_eq!(local.hour, (utc.hour + 3) % 24);
+    assert_eq!(local.to_unix_local(), i64::from(now));
+    assert!(format_schedule_badge(now).ends_with(&local.format_display()));
+
+    // The box shows the local time and sends the moment that was meant.
+    let at = now + 7200;
+    let mut state = ScheduleBoxState::for_reschedule(MsgId(1), at, now, false, "");
+    assert_eq!(
+        state.selected,
+        ScheduleDateTime::from_unix_local(i64::from(at))
+    );
+    assert_eq!(state.confirm_timestamp(), Ok(ScheduleTarget::Timestamp(at)));
 }

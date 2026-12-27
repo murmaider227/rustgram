@@ -1192,7 +1192,6 @@ impl BotsDemoScreen {
                 if req.requires_password {
                     self.active_modal = Some(BotModalBox::CallbackPassword {
                         request: req,
-                        button_text: act.button.text,
                         password_input: String::new(),
                         error: None,
                     });

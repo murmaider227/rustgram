@@ -4019,15 +4019,19 @@ pub(super) fn settings_sticker_sets(live: &LiveSession) -> Vec<StickerSetInfo> {
 }
 
 /// Live implementation of [`tg_app_core::settings::backend::SettingsBackend::set_sticker_set_archived`].
-pub(super) fn settings_set_sticker_set_archived(live: &mut LiveSession, id: u64, archived: bool) {
+pub(super) fn settings_set_sticker_set_archived(
+    live: &mut LiveSession,
+    id: u64,
+    archived: bool,
+) -> Result<(), String> {
     let set_id = StickerSetId(id);
     let input = {
         let Ok(g) = live.ch_state().inner.lock() else {
-            return;
+            return Err("Sticker store is busy.".to_owned());
         };
         match build_input_sticker_set(&g.store, set_id) {
             Some(i) => i,
-            None => return,
+            None => return Err("Sticker set not found.".to_owned()),
         }
     };
 
@@ -4076,17 +4080,23 @@ pub(super) fn settings_set_sticker_set_archived(live: &mut LiveSession, id: u64,
                 }
             }
             live.bridge_state().notify_ui();
+            Ok(())
         }
-        Ok(false) => {}
+        Ok(false) => Err("The server refused.".to_owned()),
         Err(err) => {
             debug!(set_id = id, archived, error = %err, "messages.toggleStickerSets failed");
+            Err(err)
         }
     }
 }
 
 /// Live implementation of [`tg_app_core::settings::backend::SettingsBackend::remove_sticker_set`].
-pub(super) fn settings_remove_sticker_set(live: &mut LiveSession, id: u64) {
-    let _ = ChatHelpersBackend::remove_sticker_set(live, StickerSetId(id));
+pub(super) fn settings_remove_sticker_set(live: &mut LiveSession, id: u64) -> Result<(), String> {
+    if ChatHelpersBackend::remove_sticker_set(live, StickerSetId(id)) {
+        Ok(())
+    } else {
+        Err("messages.uninstallStickerSet failed".to_owned())
+    }
 }
 
 // =============================================================================

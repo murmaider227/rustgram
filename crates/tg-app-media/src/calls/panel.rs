@@ -313,14 +313,18 @@ impl CallPanelState {
                 );
             }
 
-            paint_avatar(
-                &painter,
-                photo_center,
-                photo_radius,
-                call.peer.avatar_color,
-                &call.peer.initials,
-                photo_radius * 0.70,
-            );
+            // The peer's photo (`Calls::Userpic`), else the coloured circle with the initials.
+            let photo_rect = Rect::from_center_size(photo_center, Vec2::splat(photo_radius * 2.0));
+            if !tg_ui::userpic_images::paint_userpic_image(&painter, photo_rect, call.peer.id.0) {
+                paint_avatar(
+                    &painter,
+                    photo_center,
+                    photo_radius,
+                    call.peer.avatar_color,
+                    &call.peer.initials,
+                    photo_radius * 0.70,
+                );
+            }
 
             // Remote muted badge on userpic (`calls_userpic.cpp`).
             if call.remote_audio_state == RemoteAudioState::Muted && !call.rating_requested {
@@ -1187,5 +1191,62 @@ fn move_towards(current: f32, target: f32, max_delta: f32) -> f32 {
         current + max_delta
     } else {
         current - max_delta
+    }
+}
+
+#[cfg(test)]
+mod tests_photo {
+    use std::sync::Arc;
+
+    use tg_ui::userpic_images::{UserpicImage, UserpicImageSource, install_userpic_source};
+
+    use super::*;
+    use crate::calls::mock::MockCallsBackend;
+
+    struct OnePhoto(i64);
+
+    impl UserpicImageSource for OnePhoto {
+        fn userpic(&self, peer_id: i64) -> Option<Arc<UserpicImage>> {
+            (peer_id == self.0).then(|| {
+                Arc::new(UserpicImage {
+                    photo_id: 1,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![200, 40, 40, 255],
+                })
+            })
+        }
+    }
+
+    /// Whether the call window writes the peer's initials.
+    fn shows_initials(ctx: &egui::Context) -> bool {
+        let mut backend = MockCallsBackend::new();
+        backend.setup_demo_active_call(MockCallsBackend::PEER_AUDIO_LAB, 60, 100_000);
+        let call = backend.active_call().cloned().expect("a call is running");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 540.0));
+            CallPanelState::default().paint_panel_contents(
+                ui,
+                rect,
+                &call,
+                &mut backend,
+                &CallPalette::tdesktop(),
+                0.0,
+                100_000,
+            );
+        });
+        out.textures_delta.clear();
+        out.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == call.peer.initials)
+        })
+    }
+
+    #[test]
+    fn the_call_window_shows_the_peers_photo_instead_of_the_initials() {
+        let ctx = egui::Context::default();
+        assert!(shows_initials(&ctx), "no photo is loaded");
+        let peer = MockCallsBackend::PEER_AUDIO_LAB.0;
+        install_userpic_source(&ctx, Arc::new(OnePhoto(peer)));
+        assert!(!shows_initials(&ctx), "the photo is loaded");
     }
 }

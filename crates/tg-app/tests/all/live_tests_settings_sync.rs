@@ -475,7 +475,9 @@ fn global_privacy_default_ttl_and_sensitive_content_sync() {
     h.fake
         .enqueue_ok(tl_fns::account::SetContentSettings::CONSTRUCTOR_ID, &true);
 
-    h.live.set_global_privacy(updated.clone());
+    h.live
+        .set_global_privacy(updated.clone())
+        .expect("accepted");
     assert_eq!(h.live.global_privacy(), updated);
 
     let calls = h.fake.recorded_calls();

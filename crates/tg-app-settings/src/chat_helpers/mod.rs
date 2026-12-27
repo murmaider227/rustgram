@@ -304,6 +304,26 @@ mod tests {
     }
 
     #[test]
+    fn the_suggestion_settings_are_followed() {
+        let mut backend = MockChatHelpersBackend::new();
+        let mut ac = FieldAutocompleteView::new();
+        for shown in [true, false] {
+            ac.apply_core_settings(&tg_core::CoreSettings {
+                suggest_emoji: shown,
+                suggest_stickers_by_emoji: shown,
+                ..tg_core::CoreSettings::default()
+            });
+            ac.update_from_input("Hello :smi", 10, false, &mut backend);
+            assert_eq!(matches!(ac.rows(), AutocompleteRows::Emoji { .. }), shown);
+            ac.update_from_input("⭐", "⭐".len(), false, &mut backend);
+            assert_eq!(
+                matches!(ac.rows(), AutocompleteRows::Stickers { .. }),
+                shown
+            );
+        }
+    }
+
+    #[test]
     fn field_autocomplete_handles_mentions_hashtags_commands_emoji_and_stickers() {
         let mut backend = MockChatHelpersBackend::new();
         let mut ac = FieldAutocompleteView::new();

@@ -163,6 +163,8 @@ struct PaymentsLiveState {
     pending_transfer_recipient: Option<String>,
     boosts_channel_peer: Option<PeerId>,
     giveaway_target: Option<(PeerId, MsgId)>,
+    paid_media_target: Option<(PeerId, MsgId)>,
+    gift_recipient: Option<PeerId>,
     passport_request: Option<FormRequest>,
     passport_controller: Option<PassportController>,
     /// Cached `help.getPassportConfig` country-to-language map (`passport_form_controller.cpp`).
@@ -289,6 +291,38 @@ where
     })
 }
 
+/// Pays `invoice` with `payments.sendStarsForm` and applies the answer: it holds the unlocked post
+/// or the sent gift, which the server does not send again.
+fn pay_with_stars(
+    live: &LiveSession,
+    form_id: i64,
+    invoice: tl_enums::InputInvoice,
+) -> Result<(), String> {
+    let result = invoke_rpc(live, tl_fns::payments::SendStarsForm { form_id, invoice })?;
+    match PaymentForm::apply_payment_result_tl(result) {
+        PaymentResultOutcome::Finished(updates) => {
+            let _ = live.apply_updates_to_session(&updates);
+            Ok(())
+        }
+        PaymentResultOutcome::VerificationNeeded { .. } => {
+            Err("The payment needs a verification that is not supported.".to_owned())
+        }
+    }
+}
+
+/// The channel the Boosts screen was opened for; an error when the session does not know it, so that
+/// no channel with the same title takes its place.
+fn known_boosts_channel(live: &LiveSession) -> Result<Option<DataPeerId>, String> {
+    let Some(channel) = with_payments_state(live, |st| st.boosts_channel_peer) else {
+        return Ok(None);
+    };
+    let channel = to_data_peer(channel);
+    if read_session(live, |s| s.peer(channel).is_none()) {
+        return Err(NO_CHANNEL.to_owned());
+    }
+    Ok(Some(channel))
+}
+
 /// Parses an invoice string into a TL [`tl_enums::InputInvoice`].
 ///
 /// Supported formats:
@@ -386,6 +420,9 @@ fn saved_gift_to_input(
         }),
     }
 }
+
+/// Boosts and giveaways belong to a channel that was chosen, never to the first one known.
+pub(crate) const NO_CHANNEL: &str = "Choose a channel or group first.";
 
 fn resolve_peer_by_name(
     live: &LiveSession,
@@ -738,6 +775,25 @@ fn resolve_user_for_stars_gift(
 // -----------------------------------------------------------------------------
 
 impl PaymentsBackend for LiveSession {
+    fn is_demo(&self) -> bool {
+        false
+    }
+
+    fn set_paid_media_target(&mut self, peer_id: PeerId, msg_id: MsgId) {
+        with_payments_state(self, |st| st.paid_media_target = Some((peer_id, msg_id)));
+    }
+
+    fn set_boosts_target(&mut self, peer_id: PeerId, giveaway: Option<MsgId>) {
+        self.set_boosts_channel_peer(peer_id);
+        with_payments_state(self, |st| {
+            st.giveaway_target = giveaway.map(|msg_id| (peer_id, msg_id));
+        });
+    }
+
+    fn set_gift_recipient(&mut self, peer_id: Option<PeerId>) {
+        with_payments_state(self, |st| st.gift_recipient = peer_id);
+    }
+
     fn load_checkout_form(&self, invoice_id: &str) -> Result<CheckoutBundle, String> {
         let trimmed = invoice_id.trim();
         // Support `receipt:<peer_id>:<msg_id>` directly for viewing paid receipts.
@@ -1016,17 +1072,17 @@ impl PaymentsBackend for LiveSession {
                 },
             )?
         } else {
-            // Select saved credentials if `credentials_title` matches one of them and no new
-            // credentials are active.
-            if form.payment_method.new_credentials.is_empty()
-                && !credentials_title.is_empty()
-                && let Some(idx) = form
-                    .payment_method
-                    .saved_credentials
-                    .iter()
-                    .position(|c| c.title == credentials_title || c.id == credentials_title)
-            {
-                form.payment_method.saved_credentials_index = idx;
+            // `Form::chooseSavedMethod`: the saved card with this id pays, also after a new one was
+            // entered; a title can only mean a saved card while there is no new one.
+            let methods = &mut form.payment_method;
+            let is_new = !methods.new_credentials.is_empty();
+            let saved = methods.saved_credentials.iter().position(|card| {
+                card.id == credentials_title || (!is_new && card.title == credentials_title)
+            });
+            if let Some(index) = saved.filter(|_| !credentials_title.is_empty()) {
+                methods.saved_credentials_index = index;
+            } else if is_new {
+                methods.saved_credentials_index = methods.saved_credentials.len();
             }
             form.trust_bot();
             match form
@@ -1247,24 +1303,48 @@ impl PaymentsBackend for LiveSession {
         }
     }
 
-    fn confirm_paid_media(&mut self, media_id: u64, _stars: i64) -> Result<CreditsAmount, String> {
-        let invoice = parse_input_invoice(self, &format!("paid_media_{media_id}"))?;
+    fn confirm_paid_media(&mut self, _media_id: u64, stars: i64) -> Result<CreditsAmount, String> {
+        // `Payments::CheckoutProcess::Start(item)`: the invoice is the message with the media.
+        let (peer_id, msg_id) = with_payments_state(self, |st| st.paid_media_target)
+            .ok_or_else(|| "No paid post to unlock.".to_owned())?;
+        let invoice = parse_input_invoice(
+            self,
+            &format!("msg:{}:{}", to_data_peer(peer_id).0, msg_id.0),
+        )?;
         let tl_form = invoke_rpc(
             self,
             PaymentForm::build_get_payment_form_request(invoice.clone(), None),
         )?;
-        let form_id = match &tl_form {
-            tl_enums::payments::PaymentForm::Stars(f) => f.form_id,
-            tl_enums::payments::PaymentForm::PaymentForm(f) => f.form_id,
-            tl_enums::payments::PaymentForm::StarGift(f) => f.form_id,
+        let tl_enums::payments::PaymentForm::Stars(form) = tl_form else {
+            return Err("This post can't be unlocked with Stars.".to_owned());
         };
-        let _res = invoke_rpc(self, tl_fns::payments::SendStarsForm { form_id, invoice })?;
+        let form_id = form.form_id;
+        let tl_enums::Invoice::Invoice(asked) = form.invoice;
+        let price: i64 = asked
+            .prices
+            .iter()
+            .map(|tl_enums::LabeledPrice::LabeledPrice(part)| part.amount)
+            .sum();
+        if price > stars {
+            return Err(format!(
+                "The price has changed: this post costs {price} Stars now."
+            ));
+        }
+        pay_with_stars(self, form_id, invoice)?;
+        // The Stars are spent: a balance that does not load must not look like a failed payment.
         let self_pid = read_session(self, Session::self_peer_id);
         let status = invoke_rpc(
             self,
             build_get_stars_status(tl_enums::InputPeer::Self_, false),
-        )?;
-        let balance = stars_status_from_tl(&status, self_pid, now_unix_i32()).balance;
+        );
+        let balance = match status {
+            Ok(status) => stars_status_from_tl(&status, self_pid, now_unix_i32()).balance,
+            Err(error) => {
+                debug!(%error, "payments.getStarsStatus after a payment failed");
+                let before = with_payments_state(self, |st| st.cached_stars_balance);
+                CreditsAmount::stars((before.unwrap_or(0) - price).max(0))
+            }
+        };
         record_self_stars_balance(self, balance);
         self.bridge_state().notify_ui();
         Ok(balance)
@@ -1414,17 +1494,19 @@ impl PaymentsBackend for LiveSession {
         });
 
         // The gift box shows your own name and userpic ("Buy a Gift"), not "Saved Messages".
+        let recipient_pid =
+            with_payments_state(self, |st| st.gift_recipient).map_or(self_pid, to_data_peer);
         let default_recipient = read_session(self, |s| {
-            s.peer(s.self_peer_id())
+            s.peer(recipient_pid)
                 .map(|p| p.name().to_owned())
                 .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| peer_display_title(s, s.self_peer_id()))
+                .unwrap_or_else(|| peer_display_title(s, recipient_pid))
         });
         Ok(StarGiftsBundle {
             balance,
             default_recipient,
-            recipient_peer_id: self_pid.0,
-            recipient_is_self: true,
+            recipient_peer_id: recipient_pid.0,
+            recipient_is_self: recipient_pid == self_pid,
             catalog,
             received,
         })
@@ -1438,7 +1520,18 @@ impl PaymentsBackend for LiveSession {
         hide_name: bool,
         include_upgrade: bool,
     ) -> Result<String, String> {
-        let recipient_peer = resolve_peer_by_name(self, recipient)?;
+        // The person the box was opened for goes by id: another contact can have the same name.
+        let opened_for = with_payments_state(self, |st| st.gift_recipient).and_then(|peer_id| {
+            read_session(self, |s| {
+                let pid = to_data_peer(peer_id);
+                let same = s.peer(pid)?.name().eq_ignore_ascii_case(recipient.trim());
+                same.then(|| input_peer_for(s, pid))
+            })
+        });
+        let recipient_peer = match opened_for {
+            Some(peer) => peer,
+            None => resolve_peer_by_name(self, recipient)?,
+        };
         let msg_tl = (!message.trim().is_empty()).then(|| {
             tl_enums::TextWithEntities::TextWithEntities(tl_types::TextWithEntities {
                 text: message.trim().to_owned(),
@@ -1464,7 +1557,7 @@ impl PaymentsBackend for LiveSession {
             tl_enums::payments::PaymentForm::Stars(f) => f.form_id,
             tl_enums::payments::PaymentForm::PaymentForm(f) => f.form_id,
         };
-        let _res = invoke_rpc(self, tl_fns::payments::SendStarsForm { form_id, invoice })?;
+        pay_with_stars(self, form_id, invoice)?;
         self.bridge_state().notify_ui();
         Ok(format!("Sent Star Gift #{gift_id} (form #{form_id})."))
     }
@@ -1709,30 +1802,18 @@ impl PaymentsBackend for LiveSession {
     }
 
     fn load_boosts_giveaway(&self) -> Result<BoostsGiveawayBundle, String> {
-        let configured_channel = with_payments_state(self, |st| st.boosts_channel_peer);
+        let configured_channel = known_boosts_channel(self)?;
         let (target_pid, channel_title, is_group, input_peer) = read_session(self, |s| {
             let pid = configured_channel
-                .map(to_data_peer)
-                .filter(|&p| s.peer(p).is_some())
-                .or_else(|| {
-                    known_peer_ids(s)
-                        .into_iter()
-                        .find(|&p| s.peer(p).is_some_and(|peer| peer.as_channel().is_some()))
-                })
-                .unwrap_or_else(|| s.self_peer_id());
+                .filter(|&p| s.peer(p).is_some_and(|peer| peer.as_channel().is_some()))?;
             let title = peer_display_title(s, pid);
             let is_grp = s
                 .peer(pid)
                 .and_then(|p| p.as_channel())
                 .is_some_and(|ch| ch.is_megagroup());
-            let ip = input_peer_for(s, pid);
-            let ip = if matches!(ip, tl_enums::InputPeer::Empty) {
-                tl_enums::InputPeer::Self_
-            } else {
-                ip
-            };
-            (pid, title, is_grp, ip)
-        });
+            Some((pid, title, is_grp, input_peer_for(s, pid)))
+        })
+        .ok_or_else(|| NO_CHANNEL.to_owned())?;
 
         let status_tl = invoke_rpc(
             self,
@@ -1844,34 +1925,24 @@ impl PaymentsBackend for LiveSession {
         if slots.is_empty() {
             return Err("Select at least one boost slot to apply.".to_owned());
         }
-        let configured_channel = with_payments_state(self, |st| st.boosts_channel_peer);
+        let configured_channel = known_boosts_channel(self)?;
         let input_peer = read_session(self, |s| {
-            let pid = configured_channel
-                .map(to_data_peer)
-                .filter(|&p| s.peer(p).is_some())
-                .or_else(|| {
-                    let trimmed = channel_title.trim();
-                    known_peer_ids(s).into_iter().find(|&p| {
-                        s.peer(p).is_some_and(|peer| {
-                            peer.as_channel().is_some()
-                                && (trimmed.is_empty()
-                                    || peer_display_title(s, p).eq_ignore_ascii_case(trimmed))
-                        })
-                    })
-                })
-                .or_else(|| {
-                    known_peer_ids(s)
-                        .into_iter()
-                        .find(|&p| s.peer(p).is_some_and(|peer| peer.as_channel().is_some()))
-                })
-                .unwrap_or_else(|| s.self_peer_id());
-            let ip = input_peer_for(s, pid);
-            if matches!(ip, tl_enums::InputPeer::Empty) {
-                tl_enums::InputPeer::Self_
-            } else {
-                ip
-            }
-        });
+            let is_channel =
+                |p: DataPeerId| s.peer(p).is_some_and(|peer| peer.as_channel().is_some());
+            let title = channel_title.trim();
+            let pid = configured_channel.filter(|&p| is_channel(p)).or_else(|| {
+                // Only a title that names one channel: a boost cannot be taken back for days.
+                let mut named = known_peer_ids(s).into_iter().filter(|&p| {
+                    !title.is_empty()
+                        && is_channel(p)
+                        && peer_display_title(s, p).eq_ignore_ascii_case(title)
+                });
+                let first = named.next();
+                first.filter(|_| named.next().is_none())
+            })?;
+            Some(input_peer_for(s, pid))
+        })
+        .ok_or_else(|| NO_CHANNEL.to_owned())?;
         let my_tl = invoke_rpc(self, build_apply_boost(input_peer, Some(slots.to_vec())))?;
         let tl_enums::premium::MyBoosts::MyBoosts(ref inner) = my_tl;
         write_session(self, |s| {

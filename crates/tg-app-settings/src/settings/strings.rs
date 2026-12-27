@@ -9,7 +9,6 @@ pub const CHAT_FOLDERS_TITLE: &str = "Chat Folders";
 pub const SEND_A_GIFT_TITLE: &str = "Send a Gift";
 /// Privacy row title as 7.4.6 shows it (bundled `lng_settings_birthday_privacy` = "Date of Birth").
 pub const BIRTHDAY_PRIVACY_TITLE: &str = "Birthday";
-pub const FEATURES_URL_TOAST: &str = "Telegram Features: https://telegram.org/tour";
 
 /// Search field placeholder on Main Settings.
 pub const SEARCH_SETTINGS_PLACEHOLDER: &str = "Search settings...";
@@ -22,11 +21,9 @@ pub const SEARCH_NO_MATCHES: &str = "No matching settings found.";
 pub const PHONE_NUMBER_HIDDEN: &str = "Phone number hidden";
 pub const PHONE_COPIED_TOAST: &str = "Phone number copied to clipboard";
 pub const PROFILE_QR_TOOLTIP: &str = "Profile QR Code";
-pub const PROFILE_QR_SCAN_HINT: &str = "Scan this QR code to open your profile link.";
 pub const PREMIUM_TITLE: &str = "Telegram Premium";
 pub const PREMIUM_SUBTITLE: &str = "Unlock higher limits, faster downloads, and exclusive features";
 pub const PREMIUM_OPEN_TOAST: &str = "Opening Telegram Premium";
-pub const FAQ_URL_TOAST: &str = "FAQ: https://telegram.org/faq";
 
 /// Search index entries (title, section breadcrumb).
 pub const SEARCH_ENTRY_ACCOUNT_TITLE: &str = "Edit Name, Username & Bio";
@@ -323,8 +320,6 @@ pub const DEBUG_RUN_BTN: &str = "Run";
 pub const DEBUG_LAYOUT_DIAGNOSTICS: &str = "Adaptive Layout Diagnostics";
 
 /// Calls / Speakers & Camera Rustgram copy.
-pub const CALLS_TEST_MIC: &str = "Test Microphone";
-pub const CALLS_STOP_MIC_TEST: &str = "Stop Microphone Test";
 pub const CALLS_REFRESH_DEVICES: &str = "Refresh Devices";
 pub const CALLS_VOICE_VIDEO_TITLE: &str = "Voice and video calls";
 pub const CALLS_SAME_AS_ABOVE: &str = "Same devices as in settings above";

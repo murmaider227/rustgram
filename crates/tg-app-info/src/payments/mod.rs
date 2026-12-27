@@ -249,6 +249,9 @@ impl PaymentsScreenHost {
         bundle: crate::payments::backend::CheckoutBundle,
     ) -> CheckoutView {
         let mut view = CheckoutView::new(bundle);
+        if !self.payments_backend.is_demo() {
+            view = view.for_real_payment(current_month());
+        }
         if let Some(ref mut factory) = self.verification_host_factory {
             view.set_verification_host(factory());
         }
@@ -605,6 +608,7 @@ impl PaymentsScreenHost {
             let synthetic_id = ((peer_id.0 as u64).wrapping_mul(31))
                 .wrapping_add(msg_id.0.max(0) as u64)
                 .max(1);
+            self.payments_backend.set_paid_media_target(peer_id, msg_id);
             sv.sample_paid_media.media_id = synthetic_id;
             sv.sample_paid_media.cost.stars_amount = stars_amount.max(1);
             if let Some(t) = title
@@ -624,7 +628,11 @@ impl PaymentsScreenHost {
         slug: Option<&str>,
     ) -> Result<(), String> {
         let Some(raw) = slug.map(str::trim).filter(|s| !s.is_empty()) else {
-            self.select_screen(screen);
+            if screen == PaymentsScreen::StarGifts {
+                self.open_gifts_for(None);
+            } else {
+                self.select_screen(screen);
+            }
             return Ok(());
         };
         match screen {
@@ -651,7 +659,26 @@ impl PaymentsScreenHost {
                     self.open_passport(raw)
                 }
             }
-            PaymentsScreen::StarGifts => self.open_unique_gift_slug(raw),
+            PaymentsScreen::StarGifts => {
+                if let Some(id) = raw.strip_prefix("peer:").and_then(|id| id.parse().ok()) {
+                    self.open_gifts_for(Some(PeerId(id)));
+                    Ok(())
+                } else {
+                    self.open_unique_gift_slug(raw)
+                }
+            }
+            PaymentsScreen::BoostsGiveaways => {
+                // `giveaway:<channel>:<message>` from a giveaway card.
+                let mut parts = raw.trim_start_matches("giveaway:").split(':');
+                if let Some(channel) = parts.next().and_then(|id| id.parse().ok()) {
+                    let giveaway = parts.next().and_then(|id| id.parse().ok()).map(MsgId);
+                    self.payments_backend
+                        .set_boosts_target(PeerId(channel), giveaway);
+                    self.boosts_view = None;
+                }
+                self.select_screen(PaymentsScreen::BoostsGiveaways);
+                Ok(())
+            }
             PaymentsScreen::Affiliate => {
                 self.starref_view = Some(StarRefView::for_peer(raw));
                 self.select_screen(PaymentsScreen::Affiliate);
@@ -684,6 +711,13 @@ impl PaymentsScreenHost {
                 Ok(())
             }
         }
+    }
+
+    /// The Star Gifts screen with `recipient` filled in; `None` is a gift to yourself.
+    fn open_gifts_for(&mut self, recipient: Option<PeerId>) {
+        self.payments_backend.set_gift_recipient(recipient);
+        self.gifts_view = None;
+        self.select_screen(PaymentsScreen::StarGifts);
     }
 
     fn ensure_loaded(&mut self, screen: PaymentsScreen) {
@@ -998,7 +1032,7 @@ impl PaymentsScreenHost {
                                 pending_toast = view.show_with_payments_backend(
                                     ui,
                                     self.payments_backend.as_mut(),
-                                    1_763_760_000,
+                                    now_unix(),
                                     palette,
                                 );
                             }
@@ -1228,6 +1262,20 @@ mod tests_tgb2892;
 
 #[cfg(test)]
 mod tests_link_decode;
+
+fn current_month() -> tg_payments::card::YearMonth {
+    let days = i64::from(now_unix()) / 86_400;
+    let (year, month, _) = tg_app_core::history::sections_model::civil_from_days(days);
+    tg_payments::card::YearMonth::new(year.unsigned_abs(), month)
+}
+
+fn now_unix() -> i32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|now| i32::try_from(now.as_secs()).ok())
+        .unwrap_or(i32::MAX)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1605,5 +1653,61 @@ mod tests {
             std::fs::write(docs_dir.join("payments_passport.png"), &passport_png)
                 .expect("write payments_passport.png");
         }
+    }
+
+    #[test]
+    fn an_invoice_in_stars_asks_for_no_card() {
+        let mut view = real_checkout().for_real_payment(YearMonth::new(2027, 1));
+        view.form.invoice.currency = "XTR".to_owned();
+        view.form.payment_method.saved_credentials.clear();
+        view.form.accept_terms();
+        let _ = view.try_submit(&mut MockPaymentsBackend::new());
+        assert_eq!(view.sub_view, CheckoutSubView::Summary);
+        assert_eq!(view.modal, Some(CheckoutModal::BotTrust));
+    }
+
+    fn real_checkout() -> CheckoutView {
+        let bundle = MockPaymentsBackend::new()
+            .load_checkout_form(SAMPLE_INVOICE_ID)
+            .unwrap();
+        CheckoutView::new(bundle)
+    }
+
+    #[test]
+    fn a_real_card_form_sends_no_country_and_saves_no_card_by_itself() {
+        let mut view = real_checkout();
+        let native = &mut view.form.payment_method.native_details;
+        native.default_country = "DE".to_owned();
+        let view = view.for_real_payment(YearMonth::new(2027, 1));
+        assert_eq!(view.card_form.address_country, "DE");
+        assert!(!view.card_form.save_card);
+    }
+
+    #[test]
+    fn a_real_payment_is_not_called_a_test_and_has_the_date_of_today() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut view = real_checkout().for_real_payment(YearMonth::new(2027, 1));
+        view.modal = Some(CheckoutModal::BotTrust);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(700.0, 1600.0))
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, (view, backend): &mut (CheckoutView, MockPaymentsBackend)| {
+                    view.show(ui, backend, &Palette::day());
+                },
+                (view, MockPaymentsBackend::new()),
+            );
+        harness.step();
+        assert!(harness.query_by_label_contains("Do you trust").is_some());
+        assert!(harness.query_by_label_contains("test payment").is_none());
+
+        // The bank sends the person back after 3-D Secure.
+        harness
+            .state_mut()
+            .0
+            .complete_verification("tg://resolve?domain=shop");
+        let paid = harness.state().0.form.invoice.receipt.date;
+        assert!((paid - now_unix()).abs() < 120, "the receipt says {paid}");
     }
 }

@@ -557,7 +557,7 @@ pub fn show_bot_info_header(
 /// Event emitted by [`show_attach_menu_bots_popup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachMenuPopupEvent {
-    /// Standard attachment action (`"Photo or Video"`, `"File"`, `"Poll"`, `"Location"`).
+    /// Standard attachment action, by its label (`"Photo or Video"`, `"File"`, `"Poll"`, ...).
     StandardAttach(&'static str),
     /// User clicked an active attach-menu bot to open its Mini App.
     LaunchBot(AttachMenuBot),
@@ -627,6 +627,9 @@ pub fn show_attach_menu_bots_popup(
             ("File", "DOC", Color32::from_rgb(0x52, 0x88, 0xC1)),
             ("Poll", "BAR", Color32::from_rgb(0xF5, 0xA6, 0x23)),
             ("Checklist", "CHK", Color32::from_rgb(0x2E, 0xA6, 0x52)),
+            ("Article", "ART", Color32::from_rgb(0x7C, 0x5C, 0xFA)),
+            ("Location", "MAP", Color32::from_rgb(0x2E, 0xB3, 0x98)),
+            ("Contact", "TEL", Color32::from_rgb(0xE0, 0x5B, 0x9E)),
             ("Music", "MUS", Color32::from_rgb(0x9B, 0x59, 0xB6)),
         ] {
             if attach_menu_row(ui, width, label, tag, col, None, palette).clicked() {

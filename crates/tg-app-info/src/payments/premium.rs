@@ -1054,7 +1054,7 @@ fn show_giveaway_card(
                         gw.info.winners_count,
                         gw.info.activated_count,
                         if gw.info.credits > 0 {
-                            format!("  •  You won {} Stars (demo)!", gw.info.credits)
+                            format!("  •  You won {} Stars!", gw.info.credits)
                         } else {
                             String::new()
                         }

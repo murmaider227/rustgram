@@ -221,8 +221,14 @@ impl TypingThrottle {
 }
 
 /// Actions emitted by [`ComposeControls::show`] and [`ComposeControls::show_extended`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ComposeEvent {
+    /// "Mute" / "Unmute" under a chat the person cannot write to (`HistoryWidget::toggleMuteUnmute`).
+    ToggleMute,
+    /// The button that is there while messages are scheduled (`HistoryWidget::_scheduled`).
+    OpenScheduled,
+    /// "Join Channel" / "Join Group" (`HistoryWidget::joinChannel`).
+    JoinChat,
     /// Submit a new message (simple path).
     SendMessage {
         /// Parsed text + entities (`tg_text`).
@@ -262,6 +268,10 @@ pub enum ComposeEvent {
     },
     /// Attach file button clicked (opens Attach Files box).
     AttachClicked,
+    /// "Photo or Video" in the attach menu.
+    AttachPhotoOrVideo,
+    /// "File" in the attach menu.
+    AttachFile,
     /// Open the Rich Document Editor window (`iv/editor/*`).
     OpenRichEditor,
     /// Open Create Poll / Quiz modal box.
@@ -412,6 +422,15 @@ pub struct ComposeControls {
     pub send_menu_open: bool,
     /// True while Attach menu (Files / Poll / Location / Contact) is open.
     pub attach_menu_open: bool,
+    /// Files can come in: the attach button opens the file dialog, and its menu opens when the
+    /// pointer stays on it (`_attachBotsMenu`).
+    pub takes_files: bool,
+    /// A box is open over the field: arrow keys are for the box.
+    pub covered: bool,
+    /// Where the attach button is.
+    pub attach_button: Rect,
+    /// Since when the pointer is on the attach button.
+    attach_hover: Option<f64>,
     /// Internal clipboard buffer preserving `tg-text` entities on rich copy/paste.
     pub copied_rich_buffer: Option<CopiedRichText>,
     /// Legacy flag kept synced with `voice_recorder.is_active()`.
@@ -423,15 +442,37 @@ pub struct ComposeControls {
     /// True while a `HistoryWidget`-managed bot popup (commands, inline results, attach bots)
     /// is visible above the compose bar, so `MainWidget`'s `FieldAutocompleteView` defers to it.
     pub bot_popup_active: bool,
+    /// A shortcut pressed this frame, run where the field is drawn.
+    pub pending_shortcut: Option<ComposeShortcut>,
     /// The field text painted this frame, when all of it is visible.
     last_field_text: Option<SendingFieldText>,
     /// The field text of the message sent this frame (`PrepareTextSending`).
     sent_field_text: Option<SendingFieldText>,
 }
 
+/// A keyboard shortcut of `core/shortcuts.cpp` that acts on the message field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeShortcut {
+    /// `message`: send what is in the field.
+    Send,
+    /// `message_silently`: send it without sound.
+    SendSilent,
+    /// `message_scheduled`: choose when to send it.
+    Schedule,
+    /// `show_rich_editor`.
+    RichEditor,
+    /// `toggle_webpage_preview`: drop or bring back the link preview.
+    ToggleLinkPreview,
+    /// `record_voice`: start a locked recording.
+    RecordVoice,
+    /// `record_round`.
+    RecordRound,
+}
+
 impl Default for ComposeControls {
     fn default() -> Self {
         Self {
+            pending_shortcut: None,
             last_field_text: None,
             sent_field_text: None,
             text: String::new(),
@@ -460,6 +501,10 @@ impl Default for ComposeControls {
             silent_mode: false,
             send_menu_open: false,
             attach_menu_open: false,
+            takes_files: false,
+            covered: false,
+            attach_button: Rect::NOTHING,
+            attach_hover: None,
             copied_rich_buffer: None,
             recording_voice: false,
             recording_started_at: 0.0,
@@ -468,6 +513,9 @@ impl Default for ComposeControls {
         }
     }
 }
+
+/// How long the pointer stays on the attach button before the menu opens, in seconds.
+const ATTACH_MENU_DELAY: f64 = 0.3;
 
 impl ComposeControls {
     /// Creates default compose controls.
@@ -621,7 +669,7 @@ impl ComposeControls {
         }
     }
 
-    fn field_text(&self) -> TextWithEntities {
+    pub(crate) fn field_text(&self) -> TextWithEntities {
         if self.text != self.rich_edit.text {
             TextWithEntities::simple(self.text.clone())
         } else {
@@ -815,7 +863,12 @@ impl ComposeControls {
             ttl_seconds: None,
             spoiler: false,
             round_video_path: None,
-            video_cover_jpeg: None,
+            videos: Vec::new(),
+            contents: Vec::new(),
+            more_files: Vec::new(),
+            large_photos: false,
+            spoilers: Vec::new(),
+            caption_above: false,
             voice_ogg: None,
             clear_draft: true,
         }
@@ -1017,11 +1070,26 @@ impl ComposeControls {
 
         // Read-only broadcast channel bottom bar ("MUTE" / "UNMUTE").
         if !can_send {
-            let label = if muted {
-                "UNMUTE CHANNEL"
-            } else {
-                "MUTE CHANNEL"
+            let info = backend.and_then(|be| be.peer_info(peer_id));
+            let channel = info
+                .as_ref()
+                .is_none_or(|info| matches!(info.summary.kind, PeerKind::Channel));
+            let outside = backend
+                .and_then(|be| be.peer_menu_caps(peer_id))
+                .is_some_and(|caps| !caps.am_in);
+            let label = match (outside, channel, muted) {
+                (true, true, _) => tg_lang::tr::lng_profile_join_channel().to_uppercase(),
+                (true, false, _) => tg_lang::tr::lng_profile_join_group().to_uppercase(),
+                (false, true, true) => "UNMUTE CHANNEL".to_owned(),
+                (false, true, false) => "MUTE CHANNEL".to_owned(),
+                (false, false, true) => tg_lang::tr::lng_channel_unmute().to_uppercase(),
+                (false, false, false) => tg_lang::tr::lng_channel_mute().to_uppercase(),
             };
+            let button = ui.interact(rect, Id::unique("tg_compose_mute_join"), Sense::click());
+            button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+            if button.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -1029,6 +1097,13 @@ impl ComposeControls {
                 FontId::proportional(13.0),
                 colors.active_text_fg,
             );
+            if button.clicked() {
+                events.push(if outside {
+                    ComposeEvent::JoinChat
+                } else {
+                    ComposeEvent::ToggleMute
+                });
+            }
             return events;
         }
 
@@ -1262,10 +1337,33 @@ impl ComposeControls {
                 attach_fg,
             );
         }
-        if attach_resp
-            .on_hover_text("Attach media, poll, location, contact, or Mini App bot")
-            .clicked()
-        {
+        self.attach_button = attach_rect;
+        let attach_resp = if self.takes_files {
+            attach_resp
+        } else {
+            attach_resp.on_hover_text("Attach media, poll, location, contact, or Mini App bot")
+        };
+        let mut toggle_menu = attach_resp.clicked();
+        if self.takes_files {
+            let now = ui.input(|i| i.time);
+            let since = attach_resp
+                .hovered()
+                .then(|| self.attach_hover.unwrap_or(now));
+            self.attach_hover = since;
+            let stayed = since.is_some_and(|since| now - since >= ATTACH_MENU_DELAY);
+            if since.is_some() && !stayed {
+                ui.ctx()
+                    .request_repaint_after_secs(ATTACH_MENU_DELAY as f32);
+            }
+            toggle_menu = !attach_highlighted && (stayed || attach_resp.secondary_clicked());
+            if attach_resp.clicked() {
+                toggle_menu = attach_highlighted;
+                // The dialog comes instead of the menu.
+                self.attach_hover = Some(f64::INFINITY);
+                events.push(ComposeEvent::AttachClicked);
+            }
+        }
+        if toggle_menu {
             if use_bot_attach {
                 self.attach_menu_open = false;
                 events.push(ComposeEvent::ToggleBotAttachMenu);
@@ -1325,6 +1423,29 @@ impl ComposeControls {
                 events.push(ComposeEvent::ToggleReplyKeyboard);
             }
             right_edge = kb_btn_rect.left() - 4.0;
+        }
+        // `HistoryWidget::refreshScheduledToggle`: only while there are scheduled messages.
+        if can_send && backend.is_some_and(|be| be.scheduled_count(peer_id) > 0) {
+            let rect = Rect::from_center_size(
+                Pos2::new(right_edge - 18.0, input_bar.bottom() - 24.0),
+                Vec2::new(36.0, 46.0),
+            );
+            let resp = ui
+                .interact(rect, Id::unique("tg_compose_scheduled"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let label = tg_lang::tr::lng_scheduled_messages();
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+            if resp.hovered() {
+                ui.painter()
+                    .circle_filled(rect.center(), 16.0, colors.bar_bg_over);
+            }
+            let icon = tg_ui::tg_style::st::history_scheduled_toggle.icon;
+            let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(24.0));
+            tg_app_core::ui_icons::paint_style_own(ui.painter(), icon_rect, icon);
+            if resp.on_hover_text(&label).clicked() {
+                events.push(ComposeEvent::OpenScheduled);
+            }
+            right_edge = rect.left() - 4.0;
         }
         if slow_mode_remaining_secs > 0 {
             let sm_rect = Rect::from_center_size(
@@ -1462,6 +1583,7 @@ impl ComposeControls {
             // History navigation shortcuts: Up arrow (empty field -> edit last outgoing),
             // Ctrl+Up / Ctrl+Down -> reply to previous / next message.
             if (was_focused || self.text.is_empty())
+                && !self.covered
                 && self.link_dialog.is_none()
                 && let Some(nav) = detect_compose_history_shortcut(
                     ui.ctx(),
@@ -1794,6 +1916,53 @@ impl ComposeControls {
             }
         }
 
+        if let Some(shortcut) = self.pending_shortcut.take() {
+            let editing = matches!(self.mode, ComposeMode::Edit { .. });
+            let idle = !has_sendable_content
+                && !editing
+                && !self.voice_recorder.is_active()
+                && !self.round_video_recorder.active;
+            match shortcut {
+                ComposeShortcut::Send | ComposeShortcut::SendSilent if has_sendable_content => {
+                    if slow_mode_remaining_secs > 0 && !editing {
+                        events.push(ComposeEvent::SlowModeBlocked(slow_mode_remaining_secs));
+                    } else {
+                        submit_now = true;
+                        if shortcut == ComposeShortcut::SendSilent {
+                            submit_silent_override = Some(true);
+                        }
+                    }
+                }
+                ComposeShortcut::Schedule if has_sendable_content && !editing => {
+                    events.push(ComposeEvent::OpenScheduleBox);
+                }
+                ComposeShortcut::RichEditor if !editing => {
+                    events.push(ComposeEvent::OpenRichEditor);
+                }
+                ComposeShortcut::ToggleLinkPreview => {
+                    if self.link_preview.is_disabled() {
+                        self.link_preview.re_enable_preview();
+                    } else {
+                        self.link_preview.disabled_url = Some(String::new());
+                    }
+                }
+                ComposeShortcut::RecordVoice if idle => {
+                    if self.voice_recorder.start_locked(now_secs).is_ok() {
+                        self.recording_voice = true;
+                        self.recording_started_at = now_secs;
+                        events.push(ComposeEvent::SendTyping(TypingAction::RecordingVoice));
+                    } else {
+                        events.push(ComposeEvent::VoiceCaptureUnavailable);
+                    }
+                }
+                ComposeShortcut::RecordRound if idle => {
+                    self.round_video_recorder.start(now_secs, true);
+                    events.push(ComposeEvent::SendTyping(TypingAction::UploadingMedia));
+                }
+                _ => {}
+            }
+        }
+
         // Right-click Send Context Menu (`menu_send.cpp`)
         if self.send_menu_open
             && let Some(silent_ov) = self.paint_send_menu(
@@ -1897,6 +2066,16 @@ impl ComposeControls {
         }
     }
 
+    /// A menu that came with the pointer goes with it.
+    pub(crate) fn left_attach_menu(&self, ui: &Ui, menu: Rect) -> bool {
+        let area = menu.union(self.attach_button).expand(14.0);
+        self.takes_files
+            && ui
+                .ctx()
+                .pointer_latest_pos()
+                .is_some_and(|pos| !area.contains(pos))
+    }
+
     fn paint_attach_menu(
         &mut self,
         ui: &mut Ui,
@@ -1906,7 +2085,7 @@ impl ComposeControls {
     ) {
         let pos = Pos2::new(anchor.x, (anchor.y - 204.0).max(8.0));
         let mut close = false;
-        egui::Area::new(Id::unique("tg_compose_attach_menu"))
+        let menu = egui::Area::new(Id::unique("tg_compose_attach_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
@@ -1922,16 +2101,31 @@ impl ComposeControls {
                         let icon_col = colors.sub_text_fg;
                         let text_col = colors.text_fg;
                         let hover_bg = colors.bar_bg_over;
-                        if style_icon_menu_row(
-                            ui,
-                            st::history_attach.icon,
-                            icon_col,
-                            "Photo, Video or File...",
-                            text_col,
-                            hover_bg,
-                        ) {
-                            events.push(ComposeEvent::AttachClicked);
-                            close = true;
+                        let ways = if self.takes_files {
+                            vec![
+                                (
+                                    st::menu_icon_photo,
+                                    tg_lang::tr::lng_attach_photo_or_video(),
+                                    ComposeEvent::AttachPhotoOrVideo,
+                                ),
+                                (
+                                    st::menu_icon_file,
+                                    tg_lang::tr::lng_attach_file(),
+                                    ComposeEvent::AttachFile,
+                                ),
+                            ]
+                        } else {
+                            vec![(
+                                st::history_attach.icon,
+                                "Photo, Video or File...".to_owned(),
+                                ComposeEvent::AttachClicked,
+                            )]
+                        };
+                        for (icon, label, event) in ways {
+                            if style_icon_menu_row(ui, icon, icon_col, &label, text_col, hover_bg) {
+                                events.push(event);
+                                close = true;
+                            }
                         }
                         if style_icon_menu_row(
                             ui,
@@ -2058,7 +2252,10 @@ impl ComposeControls {
                         }
                     });
             });
-        if close || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+        if close
+            || ui.ctx().input(|i| i.key_pressed(Key::Escape))
+            || self.left_attach_menu(ui, menu.response.rect)
+        {
             self.attach_menu_open = false;
         }
     }

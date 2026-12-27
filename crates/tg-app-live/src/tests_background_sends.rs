@@ -793,7 +793,8 @@ fn the_viewer_deletes_and_forwards_the_message_it_shows() {
     let shown = MediaRef::new(user().0, 41, MediaItemId(77));
     assert_eq!(live.get_item(shown).map(|item| item.msg_id), Some(41));
     live.forward_item_to(shown, saved().0).expect("forward");
-    let _ = live.delete_item(shown);
+    HistoryBackend::delete_messages(&mut live, user(), &[MsgId(shown.msg_id)], true)
+        .expect("delete");
     assert!(wait_until(|| {
         !rpc.calls::<tl_fns::messages::ForwardMessages>().is_empty()
             && !rpc.calls::<tl_fns::messages::DeleteMessages>().is_empty()

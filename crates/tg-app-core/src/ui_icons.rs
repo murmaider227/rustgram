@@ -33,6 +33,11 @@ pub fn paint_style_tinted(painter: &Painter, rect: Rect, icon: Icon, color: Colo
     paint_style_icon(painter, rect, icon, &DefaultPaletteResolver, Some(color))
 }
 
+/// Paints a `tg_style::Icon` in the colors of its style centered inside `rect`.
+pub fn paint_style_own(painter: &Painter, rect: Rect, icon: Icon) -> bool {
+    paint_style_icon(painter, rect, icon, &DefaultPaletteResolver, None)
+}
+
 /// Paints a crisp 2-segment checkmark centered at `center` inside a `size × size` box.
 pub fn paint_check(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let r = size * 0.42;

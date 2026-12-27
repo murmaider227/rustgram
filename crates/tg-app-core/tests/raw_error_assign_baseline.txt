@@ -24,7 +24,6 @@ tg-app-info/src/boxes/emoji_userpic.rs 3
 tg-app-info/src/boxes/invite_links.rs 6
 tg-app-info/src/boxes/join_requests.rs 5
 tg-app-info/src/boxes/managed_bot.rs 4
-tg-app-info/src/boxes/mod.rs 1
 tg-app-info/src/boxes/moderate_messages.rs 1
 tg-app-info/src/boxes/ownership_transfer.rs 1
 tg-app-info/src/boxes/peer_color.rs 1

@@ -245,6 +245,11 @@ pub trait WebViewBackend {
         Ok(false)
     }
 
+    /// Sends the own contact to the bot (`WebViewInstance::botSharePhone`). `Ok(false)`: not sent.
+    fn share_phone_with_bot(&mut self, _bot_id: u64) -> Result<bool, WebViewBackendError> {
+        Ok(false)
+    }
+
     /// Grants permission for a bot to message the current user (`bots.allowSendMessage`)
     /// and applies returned `Updates`.
     ///

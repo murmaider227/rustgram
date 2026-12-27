@@ -944,3 +944,237 @@ fn live_wp55_passport_config_and_full_srp_save_accept_roundtrip() {
         1
     );
 }
+
+fn payment_form_with_saved_card() -> tl_enums::payments::PaymentForm {
+    tl_enums::payments::PaymentForm::PaymentForm(tl_types::payments::PaymentForm {
+        can_save_credentials: true,
+        password_missing: false,
+        form_id: 77,
+        bot_id: 100_003,
+        title: "Bundle".to_owned(),
+        description: "Audio".to_owned(),
+        photo: None,
+        invoice: tl_enums::Invoice::Invoice(tl_types::Invoice {
+            test: true,
+            name_requested: false,
+            phone_requested: false,
+            email_requested: false,
+            shipping_address_requested: false,
+            flexible: false,
+            phone_to_provider: false,
+            email_to_provider: false,
+            recurring: false,
+            currency: "USD".to_owned(),
+            prices: vec![tl_enums::LabeledPrice::LabeledPrice(
+                tl_types::LabeledPrice {
+                    label: "Bundle".to_owned(),
+                    amount: 1_999,
+                },
+            )],
+            max_tip_amount: None,
+            suggested_tip_amounts: None,
+            terms_url: None,
+            subscription_period: None,
+        }),
+        provider_id: 100_003,
+        url: "https://checkout.example.test/pay".to_owned(),
+        native_provider: Some("stripe".to_owned()),
+        native_params: Some(tl_enums::DataJSON::DataJSON(tl_types::DataJSON {
+            data: r#"{"publishable_key":"pk_test","need_country":false,"need_zip":false}"#
+                .to_owned(),
+        })),
+        additional_methods: None,
+        saved_info: None,
+        saved_credentials: Some(vec![tl_enums::PaymentSavedCredentials::Card(
+            tl_types::PaymentSavedCredentialsCard {
+                id: "saved-1".to_owned(),
+                title: "Mastercard *4444".to_owned(),
+            },
+        )]),
+        users: Vec::new(),
+    })
+}
+
+struct FakeStripe;
+
+impl tg_payments::providers::HttpClient for FakeStripe {
+    fn send(
+        &self,
+        _req: &tg_payments::providers::HttpRequest,
+    ) -> Result<tg_payments::providers::HttpResponse, tg_payments::providers::HttpTransportError>
+    {
+        Ok(tg_payments::providers::HttpResponse {
+            status_code: 200,
+            body: br#"{"id":"tok_new","livemode":false,"created":1750000000,"card":{"id":"card_1","last4":"4242","brand":"Visa","exp_month":12,"exp_year":2030}}"#.to_vec(),
+        })
+    }
+}
+
+#[test]
+fn the_saved_card_chosen_after_a_new_one_is_the_card_that_pays() {
+    let (_runtime, rpc, mut live) = make_live_session();
+    live.set_payment_http_client(Arc::new(FakeStripe));
+    rpc.enqueue_ok(
+        tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID,
+        &payment_form_with_saved_card(),
+    );
+    live.load_checkout_form("slug").expect("form");
+    let new_card = tg_payments::card::UncheckedCardDetails {
+        number: "4242 4242 4242 4242".to_owned(),
+        cvc: "123".to_owned(),
+        expire_year: 2030,
+        expire_month: 12,
+        ..Default::default()
+    };
+    let new_card = live.tokenize_test_card(&new_card, false).expect("token");
+
+    rpc.enqueue_ok(
+        tl_fns::account::GetPassword::CONSTRUCTOR_ID,
+        &sample_password_tl(b"secret-2fa", 77, false),
+    );
+    rpc.enqueue_ok(
+        tl_fns::account::GetTmpPassword::CONSTRUCTOR_ID,
+        &tl_enums::account::TmpPassword::TmpPassword(tl_types::account::TmpPassword {
+            tmp_password: vec![0xDE, 0xAD],
+            valid_until: now_secs() + 600,
+        }),
+    );
+    live.verify_tmp_password("secret-2fa").expect("password");
+
+    // The person changes their mind: "Saved Card: Mastercard *4444", then back to the new one.
+    for (chosen, saved) in [("saved-1", true), (new_card.title.as_str(), false)] {
+        let _ = live.submit_payment_form("slug", 77, None, 0, chosen, false);
+        let sent = rpc.recorded_of(tl_fns::payments::SendPaymentForm::CONSTRUCTOR_ID);
+        let sent = tl_fns::payments::SendPaymentForm::from_bytes(sent.last().expect("a payment"))
+            .expect("decode");
+        assert_eq!(
+            matches!(
+                sent.credentials,
+                tl_enums::InputPaymentCredentials::Saved(_)
+            ),
+            saved,
+            "chosen {chosen}, sent {:?}",
+            sent.credentials
+        );
+    }
+}
+
+fn stars_form(stars: i64) -> tl_enums::payments::PaymentForm {
+    tl_enums::payments::PaymentForm::Stars(tl_types::payments::PaymentFormStars {
+        form_id: 4_242,
+        bot_id: 100_003,
+        title: "Paid photo".to_owned(),
+        description: String::new(),
+        photo: None,
+        invoice: tl_enums::Invoice::Invoice(tl_types::Invoice {
+            test: false,
+            name_requested: false,
+            phone_requested: false,
+            email_requested: false,
+            shipping_address_requested: false,
+            flexible: false,
+            phone_to_provider: false,
+            email_to_provider: false,
+            recurring: false,
+            currency: "XTR".to_owned(),
+            prices: vec![tl_enums::LabeledPrice::LabeledPrice(
+                tl_types::LabeledPrice {
+                    label: "Paid photo".to_owned(),
+                    amount: stars,
+                },
+            )],
+            max_tip_amount: None,
+            suggested_tip_amounts: None,
+            terms_url: None,
+            subscription_period: None,
+        }),
+        users: Vec::new(),
+    })
+}
+
+fn news_channel() -> tg_app_core::stand_in::types::PeerId {
+    tg_app_core::stand_in::types::PeerId::from_channel(200_001)
+}
+
+#[test]
+fn a_paid_post_never_costs_more_than_the_button_said() {
+    let (_runtime, rpc, mut live) = make_live_session();
+    rpc.enqueue_ok(
+        tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID,
+        &stars_form(500),
+    );
+    live.set_paid_media_target(news_channel(), tg_app_core::stand_in::types::MsgId(5));
+    assert!(live.confirm_paid_media(1, 50).is_err());
+    assert!(
+        rpc.recorded_of(tl_fns::payments::SendStarsForm::CONSTRUCTOR_ID)
+            .is_empty(),
+        "500 Stars were paid for a button that said 50"
+    );
+}
+
+#[test]
+fn a_paid_post_opens_and_is_called_paid_even_when_the_balance_does_not_load() {
+    let (runtime, rpc, mut live) = make_live_session();
+    rpc.enqueue_ok(
+        tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID,
+        &stars_form(50),
+    );
+    // What the server changed with the payment comes in the answer and is not sent again.
+    rpc.enqueue_ok(
+        tl_fns::payments::SendStarsForm::CONSTRUCTOR_ID,
+        &tl_enums::payments::PaymentResult::PaymentResult(tl_types::payments::PaymentResult {
+            updates: tl_enums::Updates::Updates(tl_types::Updates {
+                updates: Vec::new(),
+                users: vec![tl_enums::User::User(synthetic_user(
+                    100_002,
+                    "Seen in the answer",
+                    "friend_user",
+                    false,
+                ))],
+                chats: Vec::new(),
+                date: 1_765_000_000,
+                seq: 0,
+            }),
+        }),
+    );
+    live.set_paid_media_target(news_channel(), tg_app_core::stand_in::types::MsgId(5));
+    let paid = live.confirm_paid_media(1, 50);
+    let name = runtime.tokio_handle().block_on(async {
+        let s = runtime.session().read().await;
+        s.peer(DataPeerId::from_user(DataUserId(100_002)))
+            .map(|p| p.name().to_owned())
+    });
+    assert_eq!(name.as_deref(), Some("Seen in the answer"));
+    assert!(paid.is_ok(), "the Stars are spent, but it says {paid:?}");
+}
+
+#[test]
+fn a_boost_is_never_spent_on_another_channel() {
+    let (_runtime, rpc, mut live) = make_live_session();
+    let unknown = tg_app_core::stand_in::types::PeerId::from_channel(987_654);
+    live.set_boosts_target(unknown, None);
+    assert!(live.load_boosts_giveaway().is_err());
+    assert!(live.apply_channel_boost("Elsewhere", &[1]).is_err());
+    for ctor in [
+        tl_fns::premium::GetBoostsStatus::CONSTRUCTOR_ID,
+        tl_fns::premium::ApplyBoost::CONSTRUCTOR_ID,
+    ] {
+        assert!(
+            rpc.recorded_of(ctor).is_empty(),
+            "asked for a guessed channel"
+        );
+    }
+}
+
+#[test]
+fn join_under_a_basic_group_joins_no_channel_with_the_same_number() {
+    use tg_app_core::history::backend::HistoryBackend;
+
+    let (_runtime, rpc, mut live) = make_live_session();
+    let group = tg_app_core::stand_in::types::PeerId::from_chat(200_001);
+    assert!(HistoryBackend::join_chat(&mut live, group).is_err());
+    assert!(
+        rpc.recorded_of(tl_fns::channels::JoinChannel::CONSTRUCTOR_ID)
+            .is_empty()
+    );
+}

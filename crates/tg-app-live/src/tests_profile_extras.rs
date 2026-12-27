@@ -678,6 +678,50 @@ fn live_saved_music_get_and_save_rpcs() {
 }
 
 #[test]
+fn a_chosen_photo_is_uploaded_for_yourself_and_for_a_channel() {
+    let mut h = ProfileExtrasHarness::start();
+    h.rpc
+        .enqueue_ok(tl_fns::upload::SaveFilePart::CONSTRUCTOR_ID, &true);
+    h.rpc.enqueue_ok(
+        tl_fns::photos::UploadProfilePhoto::CONSTRUCTOR_ID,
+        &tl_enums::photos::Photo::Photo(tl_types::photos::Photo {
+            photo: tl_enums::Photo::Empty(tl_types::PhotoEmpty { id: 1 }),
+            users: Vec::new(),
+        }),
+    );
+    h.live
+        .set_peer_photo(ProfileExtrasHarness::self_peer(), vec![1, 2, 3])
+        .expect("own photo");
+    h.rpc
+        .enqueue_ok(tl_fns::upload::SaveFilePart::CONSTRUCTOR_ID, &true);
+    h.rpc.enqueue_ok(
+        tl_fns::channels::EditPhoto::CONSTRUCTOR_ID,
+        &empty_updates(),
+    );
+    h.live
+        .set_peer_photo(ProfileExtrasHarness::channel_peer(), vec![1, 2, 3])
+        .expect("channel photo");
+
+    let calls = h.rpc.recorded_calls();
+    let find = |id| {
+        let (_, bytes) = calls.iter().find(|(c, _)| *c == id).expect("the request");
+        bytes.clone()
+    };
+    let own = tl_fns::photos::UploadProfilePhoto::from_bytes(&find(
+        tl_fns::photos::UploadProfilePhoto::CONSTRUCTOR_ID,
+    ))
+    .expect("decode");
+    assert!(own.file.is_some());
+    let channel =
+        tl_fns::channels::EditPhoto::from_bytes(&find(tl_fns::channels::EditPhoto::CONSTRUCTOR_ID))
+            .expect("decode");
+    assert!(matches!(
+        channel.photo,
+        tl_enums::InputChatPhoto::InputChatUploadedPhoto(p) if p.file.is_some()
+    ));
+}
+
+#[test]
 fn live_emoji_userpic_upload_user_channel_and_chat_rpcs() {
     let mut h = ProfileExtrasHarness::start();
     let req = EmojiUserpicRequest {
@@ -965,4 +1009,74 @@ fn live_bot_custom_verification_and_business_bot_bar_rpcs() {
         .toggle_business_bot_paused(contact, true)
         .expect_err("rpc error propagates");
     assert!(err.contains("BOT_BUSINESS_MISSING"));
+}
+
+#[test]
+fn the_reactions_box_starts_with_what_the_channel_allows() {
+    let h = ProfileExtrasHarness::start();
+    let ch = ProfileExtrasHarness::channel_peer();
+    h.live.write_session(|s| {
+        let Some(tg_data::Peer::Channel(channel)) = s.peer_mut(crate::convert::to_data_peer(ch))
+        else {
+            panic!("channel");
+        };
+        channel.common.loaded_status = tg_data::LoadedStatus::Full;
+        channel.allowed_reactions = tg_data::AllowedReactions {
+            some: vec![tg_data::ReactionId::Emoji("👍".to_owned())],
+            max_count: 3,
+            kind: tg_data::AllowedReactionsType::Some,
+            paid_enabled: true,
+        };
+    });
+    let shown = h.live.peer_available_reactions(ch);
+    assert_eq!(
+        shown.mode,
+        ChatAvailableReactionsMode::Some {
+            emojis: vec!["👍".to_owned()],
+            custom_emoji_ids: Vec::new(),
+        }
+    );
+    assert_eq!((shown.reactions_limit, shown.paid_enabled), (Some(3), true));
+}
+
+#[test]
+fn the_reactions_box_does_not_open_with_invented_settings() {
+    let h = ProfileExtrasHarness::start();
+    let ch = ProfileExtrasHarness::channel_peer();
+    // `channels.getFullChannel` is refused: what the channel allows is not known.
+    assert!(h.live.load_peer_reactions(ch).is_err());
+}
+
+#[test]
+fn the_reactions_box_shows_what_another_admin_changed_after_you() {
+    let mut h = ProfileExtrasHarness::start();
+    let ch = ProfileExtrasHarness::channel_peer();
+    h.rpc.enqueue_ok(
+        tl_fns::messages::SetChatAvailableReactions::CONSTRUCTOR_ID,
+        &empty_updates(),
+    );
+    let all = PeerReactionsConfig {
+        mode: ChatAvailableReactionsMode::All { allow_custom: true },
+        reactions_limit: Some(11),
+        paid_enabled: true,
+        available_standard: default_standard_reactions(),
+    };
+    h.live.set_peer_available_reactions(ch, all).expect("save");
+    // The full info of the channel comes again after another admin allowed no reactions.
+    h.live.write_session(|s| {
+        let Some(tg_data::Peer::Channel(channel)) = s.peer_mut(crate::convert::to_data_peer(ch))
+        else {
+            panic!("channel");
+        };
+        channel.common.loaded_status = tg_data::LoadedStatus::Full;
+        channel.allowed_reactions = tg_data::AllowedReactions {
+            some: Vec::new(),
+            max_count: 3,
+            kind: tg_data::AllowedReactionsType::Some,
+            paid_enabled: false,
+        };
+    });
+    let shown = h.live.peer_available_reactions(ch);
+    assert_eq!(shown.mode, ChatAvailableReactionsMode::None);
+    assert!(!shown.paid_enabled);
 }

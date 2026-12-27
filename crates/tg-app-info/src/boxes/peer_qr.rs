@@ -216,8 +216,9 @@ impl PeerQrBoxState {
     /// Constructs a QR card for `peer`, resolving the best shareable link.
     #[must_use]
     pub fn from_profile(peer: &PeerProfile) -> Self {
-        let can_export_contact_token =
-            matches!(peer.kind, InfoPeerKind::User | InfoPeerKind::SavedMessages);
+        // `contacts.exportContactToken` and the free message codes are links to *this* account:
+        // on another person's card they would lead the scanner to the wrong person.
+        let can_export_contact_token = peer.kind == InfoPeerKind::SavedMessages;
         let (link, display_handle) = if let Some(u) = peer.primary_username() {
             (format!("https://t.me/{u}"), format!("@{u}"))
         } else if let Some(ref inv) = peer.invite_link {

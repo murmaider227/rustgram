@@ -787,3 +787,7 @@ fn a_save_that_ends_after_its_article_was_sent_does_not_leave_a_draft() {
     }));
     assert!(live.load_article_draft(user()).is_none());
 }
+
+#[path = "tests_section_files.rs"]
+#[cfg(test)]
+mod tests_section_files;

@@ -142,6 +142,20 @@ pub fn error_type_toast(site: &str, raw: &str) -> UserFacingError {
         .map_or(UserFacingError::Silent, |name| toast(name.to_owned()))
 }
 
+/// What to tell instead of a success text when the server refused: the error type as tdesktop's
+/// common handlers show it, or that the server did not answer. Never empty.
+#[must_use]
+pub fn refused_text(site: &str, raw: &str) -> String {
+    let failure = ApiFailure::parse(site, raw);
+    if failure.is_flood() {
+        return tr::lng_flood_error();
+    }
+    failure.error_type().map_or_else(
+        || tg_lang::hardcoded::server_error().to_owned(),
+        str::to_owned,
+    )
+}
+
 /// A request whose tdesktop `.fail()` handler shows nothing (or that has no handler).
 #[must_use]
 pub fn silent(site: &str, raw: &str) -> UserFacingError {

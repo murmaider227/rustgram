@@ -89,7 +89,7 @@ fn write_session<R: Send>(live: &LiveSession, f: impl FnOnce(&mut Session) -> R 
     })
 }
 
-fn invoke_rpc<R>(live: &LiveSession, req: R) -> Result<R::Return, String>
+pub(crate) fn invoke_rpc<R>(live: &LiveSession, req: R) -> Result<R::Return, String>
 where
     R: RemoteCall + Send + Sync + 'static,
     R::Return: Send + 'static,
@@ -366,6 +366,47 @@ pub(crate) fn peer_profile_balance(
     (info.ton_nanos > 0 || info.stars_balance > 0).then_some(info)
 }
 
+/// Loads the full info of `peer_id` into the session (`users.getFullUser`,
+/// `messages.getFullChat` or `channels.getFullChannel`).
+pub(crate) fn load_full_peer(live: &LiveSession, peer_id: PeerId) {
+    let data_peer = to_data_peer(peer_id);
+    if let Some(uid) = data_peer.to_user() {
+        let input_user = read_session(live, |s| input_user_for(s, uid));
+        if !matches!(input_user, tl_enums::InputUser::Empty)
+            && let Ok(tl_enums::users::UserFull::UserFull(uf)) =
+                invoke_rpc(live, tl_fns::users::GetFullUser { id: input_user })
+        {
+            write_session(live, |s| {
+                apply_tl_users_and_chats(s, &uf.users, &uf.chats);
+                apply_tl_user_full(s, &uf.full_user);
+            });
+        }
+    } else if let Some(cid) = data_peer.to_chat() {
+        if let Ok(tl_enums::messages::ChatFull::ChatFull(cf)) = invoke_rpc(
+            live,
+            tl_fns::messages::GetFullChat {
+                chat_id: cid.to_tl(),
+            },
+        ) {
+            write_session(live, |s| {
+                apply_tl_users_and_chats(s, &cf.users, &cf.chats);
+                apply_tl_chat_full(s, &cf.full_chat);
+            });
+        }
+    } else if let Some(chid) = data_peer.to_channel() {
+        let channel = read_session(live, |s| input_channel_for(s, chid));
+        if !matches!(channel, tl_enums::InputChannel::Empty)
+            && let Ok(tl_enums::messages::ChatFull::ChatFull(cf)) =
+                invoke_rpc(live, tl_fns::channels::GetFullChannel { channel })
+        {
+            write_session(live, |s| {
+                apply_tl_users_and_chats(s, &cf.users, &cf.chats);
+                apply_tl_chat_full(s, &cf.full_chat);
+            });
+        }
+    }
+}
+
 /// Validates that a [`ProfilePhotoRef`] carries a real non-zero server photo ID and
 /// access hash (never a bogus placeholder fabricated from `peer_id` with `access_hash == 0`).
 pub(crate) fn validate_profile_photo_ref(photo: &ProfilePhotoRef) -> Result<(), String> {
@@ -440,41 +481,7 @@ pub(crate) fn active_profile_photo_ref(
             st.fetched_photo_full_peers.insert((peer_id, photo_id))
         })
     {
-        if let Some(uid) = data_peer.to_user() {
-            let input_user = read_session(live, |s| input_user_for(s, uid));
-            if !matches!(input_user, tl_enums::InputUser::Empty)
-                && let Ok(tl_enums::users::UserFull::UserFull(uf)) =
-                    invoke_rpc(live, tl_fns::users::GetFullUser { id: input_user })
-            {
-                write_session(live, |s| {
-                    apply_tl_users_and_chats(s, &uf.users, &uf.chats);
-                    apply_tl_user_full(s, &uf.full_user);
-                });
-            }
-        } else if let Some(cid) = data_peer.to_chat() {
-            if let Ok(tl_enums::messages::ChatFull::ChatFull(cf)) = invoke_rpc(
-                live,
-                tl_fns::messages::GetFullChat {
-                    chat_id: cid.to_tl(),
-                },
-            ) {
-                write_session(live, |s| {
-                    apply_tl_users_and_chats(s, &cf.users, &cf.chats);
-                    apply_tl_chat_full(s, &cf.full_chat);
-                });
-            }
-        } else if let Some(chid) = data_peer.to_channel() {
-            let channel = read_session(live, |s| input_channel_for(s, chid));
-            if !matches!(channel, tl_enums::InputChannel::Empty)
-                && let Ok(tl_enums::messages::ChatFull::ChatFull(cf)) =
-                    invoke_rpc(live, tl_fns::channels::GetFullChannel { channel })
-            {
-                write_session(live, |s| {
-                    apply_tl_users_and_chats(s, &cf.users, &cf.chats);
-                    apply_tl_chat_full(s, &cf.full_chat);
-                });
-            }
-        }
+        load_full_peer(live, peer_id);
     }
 
     let (after_full, after_status, after_photo_id) = read_session(live, |s| {

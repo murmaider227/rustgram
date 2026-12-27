@@ -110,6 +110,11 @@ impl ToastManager {
         self.toasts.clear();
     }
 
+    /// The text of the toast that came last.
+    pub fn last_text(&self) -> Option<&str> {
+        self.toasts.last().map(|t| t.config.text.text.as_str())
+    }
+
     /// Number of currently live toasts.
     pub fn active_count(&self) -> usize {
         self.toasts.len()

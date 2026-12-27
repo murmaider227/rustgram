@@ -101,10 +101,10 @@ The people and messages are invented; the photos are in the public domain ([cred
 | Area | Works | Not finished |
 |---|---|---|
 | **Account** | Phone, code, QR and passkey login, two-step verification, several accounts, sessions, privacy, passcode | |
-| **Chats** | Folders, archive, pins, unread counters, search, drafts, Saved Messages, scheduled messages | |
+| **Chats** | Folders, archive, contacts, pins, unread counters, search, drafts, Saved Messages, scheduled messages | |
 | **Topics, comments, channel direct messages** | Reading and sending text | Photos and files are not shown there yet |
 | **Messages** | Formatting, replies, forwards, edits, reactions, polls, checklists, translation, rich messages, view-once media | |
-| **Files** | Viewing photos and videos, music, streaming | Sending, opening and saving other files comes with the next release |
+| **Files** | Sending with the file dialog, drag and drop or paste; opening, saving, a list of downloads | |
 | **Media** | Photos, videos, albums, voice and round messages, stickers, animated emoji, GIFs, streaming | |
 | **Groups and channels** | Admin rights, permissions, invite links, join requests, statistics, stories | |
 | **Calls** | One-to-one and group voice calls, screen sharing on Windows | Video of the other side |

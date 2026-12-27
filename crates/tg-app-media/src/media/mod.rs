@@ -56,6 +56,7 @@ pub use mock::{
 pub use ocr_selection::{OcrOverlayState, OcrPosition, OcrSelection, OcrSpan};
 pub use overlay::{
     GalleryNavigator, MediaOverlayWidget, OverlayEvent, SEEK_STEP_LONG_MS, SEEK_STEP_SHORT_MS,
+    choose_save_path,
 };
 pub use pip::{
     PIP_BORDER_SKIP, PIP_BORDER_SNAP_AREA, PIP_DEFAULT_SIZE, PIP_MINIMAL_SIZE, PipAttachments,

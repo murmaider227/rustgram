@@ -89,12 +89,10 @@ pub fn ffmpeg_runtime_available() -> bool {
 }
 
 fn path_to_cstring(path: &Path) -> Result<CString> {
-    let s = path.to_str().ok_or_else(|| {
-        VideoError::InvalidArgument(format!("non-UTF-8 path: {}", path.display()))
-    })?;
-    CString::new(s).map_err(|_| {
-        VideoError::InvalidArgument(format!("path contains NUL byte: {}", path.display()))
-    })
+    let s = path
+        .to_str()
+        .ok_or_else(|| VideoError::InvalidArgument("non-UTF-8 path".to_owned()))?;
+    CString::new(s).map_err(|_| VideoError::InvalidArgument("path contains NUL byte".to_owned()))
 }
 
 fn extract_err_string(buf: &[c_char]) -> String {

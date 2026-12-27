@@ -46,6 +46,7 @@ impl DownloadsSection {
         ui: &mut Ui,
         entries: &[DownloadEntry],
         search_query: &mut String,
+        can_pause: bool,
         colors: &dyn Colors,
     ) -> Option<DownloadsAction> {
         let mut action = None;
@@ -150,7 +151,7 @@ impl DownloadsSection {
                 });
                 ui.add_space(2.0);
             }
-            if let Some(row_act) = download_row(ui, entry, colors) {
+            if let Some(row_act) = download_row(ui, entry, can_pause, colors) {
                 action = Some(row_act);
             }
         }
@@ -163,6 +164,7 @@ impl DownloadsSection {
 fn download_row(
     ui: &mut Ui,
     entry: &DownloadEntry,
+    can_pause: bool,
     colors: &dyn Colors,
 ) -> Option<DownloadsAction> {
     let mut action = None;
@@ -240,7 +242,7 @@ fn download_row(
 
     let mut content_right = del_rect.min.x - 6.0;
     let pause_label = match entry.status {
-        DownloadStatus::Downloading { .. } => Some("Pause"),
+        DownloadStatus::Downloading { .. } => can_pause.then_some("Pause"),
         DownloadStatus::Paused { .. } => Some("Resume"),
         DownloadStatus::Failed { .. } => Some("Retry"),
         DownloadStatus::Completed => None,

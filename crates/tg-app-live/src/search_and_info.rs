@@ -630,6 +630,8 @@ struct SearchAndInfoState {
     public_posts_flood: Option<PostsSearchFloodInfo>,
     global_media: HashMap<GlobalMediaCacheKey, GlobalMediaCacheEntry>,
     contacts_loaded: bool,
+    /// `contacts.getContacts` is under way for the contact list.
+    contacts_requested: bool,
     contacts: Vec<ContactAttachment>,
     venues: HashMap<String, Vec<VenueItem>>,
 }
@@ -3751,6 +3753,28 @@ pub(super) fn global_media(
         next_cursor: None,
         has_more,
     }
+}
+
+/// Asks for the contacts on a thread of its own, one request at a time.
+pub(super) fn request_contacts(live: &LiveSession) {
+    if with_state(live, |st| {
+        std::mem::replace(&mut st.contacts_requested, true)
+    }) {
+        return;
+    }
+    let live = live.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = live.load_contacts_live() {
+            debug!(%error, "contacts.getContacts failed; the known contacts stay");
+        }
+        with_state(&live, |st| st.contacts_requested = false);
+        live.bridge_state().notify_ui();
+    });
+}
+
+/// Whether [`request_contacts`] waits for its answer.
+pub(super) fn contacts_loading(live: &LiveSession) -> bool {
+    with_state(live, |st| st.contacts_requested)
 }
 
 /// Hook for [`tg_app_core::history::backend::HistoryBackend::contacts`].

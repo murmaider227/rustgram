@@ -833,16 +833,21 @@ impl GroupCallPanelState {
         } else {
             tr::lng_settings_call_camera()
         };
-        if paint_dock_button(
-            ui,
-            painter,
-            cam_pos,
-            21.0,
-            cam_bg,
-            &cam_lbl,
-            palette,
-            |p, c| paint_camera_icon(p, c, 20.0, Color32::WHITE, !snapshot.camera_active),
-        ) {
+        // The live engine neither sends nor receives video in a group call: no button that would
+        // tell the others "video on" over an empty picture.
+        let video = backend.supports_group_video();
+        if video
+            && paint_dock_button(
+                ui,
+                painter,
+                cam_pos,
+                21.0,
+                cam_bg,
+                &cam_lbl,
+                palette,
+                |p, c| paint_camera_icon(p, c, 20.0, Color32::WHITE, !snapshot.camera_active),
+            )
+        {
             backend.toggle_group_camera(now_ms);
         }
 
@@ -858,16 +863,18 @@ impl GroupCallPanelState {
         } else {
             tr::lng_group_call_screen()
         };
-        if paint_dock_button(
-            ui,
-            painter,
-            scr_pos,
-            21.0,
-            scr_bg,
-            &scr_lbl,
-            palette,
-            |p, c| paint_screen_share_icon(p, c, 19.0, Color32::WHITE),
-        ) {
+        if video
+            && paint_dock_button(
+                ui,
+                painter,
+                scr_pos,
+                21.0,
+                scr_bg,
+                &scr_lbl,
+                palette,
+                |p, c| paint_screen_share_icon(p, c, 19.0, Color32::WHITE),
+            )
+        {
             if snapshot.screen_share_active {
                 backend.toggle_group_screen_share(now_ms);
             } else {

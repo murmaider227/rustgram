@@ -2,7 +2,7 @@
 //!
 //! Port origin: `Telegram/SourceFiles/settings/sections/settings_calls.cpp`.
 
-use egui::{CornerRadius, Rect, Sense, Ui, Vec2};
+use egui::Ui;
 use tg_audio::{DEFAULT_DEVICE_ID, DeviceInfo, DeviceManager, DeviceType};
 use tg_core::CoreSettings;
 use tg_lang::tr;
@@ -41,8 +41,6 @@ pub struct CallsSettingsState {
     pub initialized: bool,
     /// Currently open device selection picker.
     pub open_picker: Option<DevicePickerTarget>,
-    /// Whether the microphone level test indicator is active.
-    pub testing_mic: bool,
 }
 
 impl Default for CallsSettingsState {
@@ -50,19 +48,12 @@ impl Default for CallsSettingsState {
         Self {
             playback_devices: Vec::new(),
             capture_devices: Vec::new(),
-            camera_devices: vec![
-                (
-                    DEFAULT_DEVICE_ID.to_owned(),
-                    strings::CALLS_DEFAULT_CAMERA.to_owned(),
-                ),
-                (
-                    "cam-integrated".to_owned(),
-                    "Integrated Webcam (HD)".to_owned(),
-                ),
-            ],
+            camera_devices: vec![(
+                DEFAULT_DEVICE_ID.to_owned(),
+                strings::CALLS_DEFAULT_CAMERA.to_owned(),
+            )],
             initialized: false,
             open_picker: None,
-            testing_mic: false,
         }
     }
 }
@@ -94,6 +85,7 @@ pub fn render_calls_section(
     ui: &mut Ui,
     state: &mut CallsSettingsState,
     core: &mut CoreSettings,
+    signed_in: bool,
     colors: &dyn Colors,
 ) -> Option<String> {
     let mut toast = None;
@@ -126,6 +118,7 @@ pub fn render_calls_section(
             ui,
             &state.playback_devices,
             &mut core.playback_device_id,
+            "",
             colors,
         );
     }
@@ -156,27 +149,14 @@ pub fn render_calls_section(
             ui,
             &state.capture_devices,
             &mut core.capture_device_id,
+            "",
             colors,
         );
     }
 
-    // Animated Microphone Level Meter (`Ui::LevelMeter` in `settings_calls.cpp`).
-    render_mic_level_meter(ui, state.testing_mic, colors);
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.add_space(pad_x);
-        let btn_text = if state.testing_mic {
-            strings::CALLS_STOP_MIC_TEST
-        } else {
-            strings::CALLS_TEST_MIC
-        };
-        if RoundButton::new(btn_text, RoundButtonStyle::default_light(colors))
-            .show(ui)
-            .clicked()
-        {
-            state.testing_mic = !state.testing_mic;
-        }
-        ui.add_space(8.0);
         if RoundButton::new(
             strings::CALLS_REFRESH_DEVICES,
             RoundButtonStyle::default_light(colors),
@@ -243,6 +223,7 @@ pub fn render_calls_section(
                 ui,
                 &state.playback_devices,
                 &mut core.call_playback_device_id,
+                DEFAULT_DEVICE_ID,
                 colors,
             );
         }
@@ -270,6 +251,7 @@ pub fn render_calls_section(
                 ui,
                 &state.capture_devices,
                 &mut core.call_capture_device_id,
+                DEFAULT_DEVICE_ID,
                 colors,
             );
         }
@@ -289,15 +271,19 @@ pub fn render_calls_section(
         colors,
     );
 
-    settings_toggle_row(
-        ui,
-        strings::CALLS_AUDIO_DUCKING,
-        None,
-        None,
-        &mut core.call_audio_ducking_enabled,
-        true,
-        colors,
-    );
+    // Ducking and the group call switches are read by nobody yet: not shown to a signed-in account
+    // (the panel of a group call has its own noise suppression and push-to-talk).
+    if !signed_in {
+        settings_toggle_row(
+            ui,
+            strings::CALLS_AUDIO_DUCKING,
+            None,
+            None,
+            &mut core.call_audio_ducking_enabled,
+            true,
+            colors,
+        );
+    }
 
     settings_divider(ui, None, colors);
 
@@ -349,6 +335,10 @@ pub fn render_calls_section(
         });
     }
 
+    if signed_in {
+        ui.add_space(16.0);
+        return toast;
+    }
     settings_divider(ui, None, colors);
 
     // 5. Group Calls / Voice Chats (Push-to-Talk & Noise Suppression).
@@ -402,10 +392,13 @@ fn toggle_picker(slot: &mut Option<DevicePickerTarget>, target: DevicePickerTarg
     }
 }
 
+/// `default_id` is what "Default" saves: for the devices of calls an empty id means "the same as
+/// above", so there it is [`DEFAULT_DEVICE_ID`].
 fn render_audio_device_picker(
     ui: &mut Ui,
     devices: &[DeviceInfo],
     saved_id: &mut String,
+    default_id: &str,
     colors: &dyn Colors,
 ) {
     ui.add_space(4.0);
@@ -436,7 +429,7 @@ fn render_audio_device_picker(
         for (idx, (id, label)) in options.iter().enumerate() {
             if settings_radio_row(ui, &mut selected, idx, label, true, colors).changed() {
                 *saved_id = if id == DEFAULT_DEVICE_ID {
-                    String::new()
+                    default_id.to_owned()
                 } else {
                     id.clone()
                 };
@@ -477,37 +470,6 @@ fn render_volume_slider(ui: &mut Ui, label: &str, volume_pct: &mut i32, colors: 
             .changed()
         {
             *volume_pct = (norm * 200.0).round().clamp(0.0, 200.0) as i32;
-        }
-    });
-}
-
-fn render_mic_level_meter(ui: &mut Ui, testing: bool, colors: &dyn Colors) {
-    let pad_x = settings_row_pad_x();
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_space(pad_x);
-        let avail = (ui.available_width() - pad_x).max(160.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail, 8.0), Sense::hover());
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(4),
-            colors.color("sliderBgInactive"),
-        );
-        let level = if testing {
-            let t = ui.ctx().input(|i| i.time);
-            ui.ctx().request_repaint();
-            ((t * 3.7).sin() * 0.35 + 0.45).clamp(0.08, 0.92) as f32
-        } else {
-            0.0
-        };
-        if level > 0.01 {
-            let active =
-                Rect::from_min_size(rect.min, Vec2::new(rect.width() * level, rect.height()));
-            ui.painter().rect_filled(
-                active,
-                CornerRadius::same(4),
-                colors.color("sliderBgActive"),
-            );
         }
     });
 }

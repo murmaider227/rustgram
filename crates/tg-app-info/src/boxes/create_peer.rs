@@ -57,6 +57,10 @@ pub struct CreateGroupBoxState {
     pub name: String,
     /// Whether a custom photo has been chosen/cropped.
     pub has_custom_photo: bool,
+    /// The cropped JPEG, uploaded once the chat is created.
+    pub photo: Option<Vec<u8>>,
+    /// Why the photo was not set although the chat was created.
+    pub photo_error: Option<String>,
     /// Selected index into [`AUTO_DELETE_TTL_PRESETS`] (`0` = Off).
     pub auto_delete_preset_idx: usize,
     /// Member picker state used in Step 2.
@@ -81,6 +85,8 @@ impl CreateGroupBoxState {
             step: CreateGroupStep::Details,
             name: String::new(),
             has_custom_photo: false,
+            photo: None,
+            photo_error: None,
             auto_delete_preset_idx: 0,
             member_picker: PeerListBoxState::new(
                 tr::lng_profile_add_participant(),
@@ -131,6 +137,12 @@ impl CreateGroupBoxState {
         };
         match backend.create_group(req) {
             Ok(id) => {
+                // `GroupInfoBox::createDone`: the photo goes up once the chat exists.
+                if let Some(jpeg) = self.photo.take() {
+                    self.photo_error = backend.start_peer_photo(id, jpeg).err().and_then(|err| {
+                        tg_app_core::user_error::error_type_toast("photo upload", &err).into_text()
+                    });
+                }
                 self.error = None;
                 Ok(id)
             }
@@ -355,6 +367,10 @@ pub struct CreateChannelBoxState {
     pub description: String,
     /// Whether a custom photo has been cropped.
     pub has_custom_photo: bool,
+    /// The cropped JPEG, uploaded once the chat is created.
+    pub photo: Option<Vec<u8>>,
+    /// Why the photo was not set although the chat was created.
+    pub photo_error: Option<String>,
     /// Public or private channel.
     pub visibility: ChannelVisibility,
     /// Public handle without `@`.
@@ -363,8 +379,6 @@ pub struct CreateChannelBoxState {
     pub username_status: UsernameAvailability,
     /// Restrict saving/forwarding content (`noforwards`).
     pub no_forwards: bool,
-    /// Synthetic private invite link preview.
-    pub invite_link_preview: String,
     /// Validation error text.
     pub error: Option<String>,
 }
@@ -384,11 +398,12 @@ impl CreateChannelBoxState {
             name: String::new(),
             description: String::new(),
             has_custom_photo: false,
+            photo: None,
+            photo_error: None,
             visibility: ChannelVisibility::Public,
             username: String::new(),
             username_status: UsernameAvailability::Empty,
             no_forwards: false,
-            invite_link_preview: "https://t.me/+NewChannelPrivateLink".to_owned(),
             error: None,
         }
     }
@@ -447,6 +462,12 @@ impl CreateChannelBoxState {
         };
         match backend.create_channel(req) {
             Ok(id) => {
+                // `GroupInfoBox::createDone`: the photo goes up once the chat exists.
+                if let Some(jpeg) = self.photo.take() {
+                    self.photo_error = backend.start_peer_photo(id, jpeg).err().and_then(|err| {
+                        tg_app_core::user_error::error_type_toast("photo upload", &err).into_text()
+                    });
+                }
                 self.error = None;
                 Ok(id)
             }
@@ -629,9 +650,9 @@ impl CreateChannelBoxState {
                         ui.painter().text(
                             Pos2::new(rect.min.x + 12.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            &self.invite_link_preview,
+                            strings::PRIVATE_LINK_LATER,
                             font_id_from_style(st::normal_font),
-                            colors.color("windowActiveTextFg"),
+                            colors.color("windowSubTextFg"),
                         );
                     }
                 }

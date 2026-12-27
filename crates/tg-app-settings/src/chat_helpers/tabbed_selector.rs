@@ -124,6 +124,8 @@ pub enum ChatHelpersEvent {
 /// Composite tabbed selector widget containing Emoji, Stickers, and GIFs views.
 #[derive(Debug)]
 pub struct TabbedSelector {
+    /// See [`TabbedSelector::set_emoji_only`].
+    emoji_only: bool,
     active_tab: SelectorTab,
     indicator_from: f32,
     indicator_to: f32,
@@ -146,6 +148,7 @@ impl TabbedSelector {
     pub fn new() -> Self {
         Self {
             active_tab: SelectorTab::Emoji,
+            emoji_only: false,
             indicator_from: 0.0,
             indicator_to: 0.0,
             slide_start_time: None,
@@ -153,6 +156,14 @@ impl TabbedSelector {
             emoji_list: EmojiListWidget::new(),
             stickers_list: StickersListWidget::new(),
             gifs_list: GifsListWidget::new(),
+        }
+    }
+
+    /// Only emoji and no tabs, for a caption (`TabbedSelector::Mode::EmojiOnly`).
+    pub fn set_emoji_only(&mut self, emoji_only: bool) {
+        self.emoji_only = emoji_only;
+        if emoji_only && self.active_tab != SelectorTab::Emoji {
+            self.set_tab_immediate(SelectorTab::Emoji);
         }
     }
 
@@ -252,12 +263,13 @@ impl TabbedSelector {
         let now = ctx.input(|i| i.time);
 
         // Tab shortcuts: Alt+1/2/3 or Ctrl+Tab
+        let tabs = !self.emoji_only;
         let (alt_1, alt_2, alt_3, ctrl_tab, shift_down) = ctx.input(|i| {
             (
-                i.modifiers.alt && i.key_pressed(Key::Num1),
-                i.modifiers.alt && i.key_pressed(Key::Num2),
-                i.modifiers.alt && i.key_pressed(Key::Num3),
-                i.modifiers.ctrl && i.key_pressed(Key::Tab),
+                tabs && i.modifiers.alt && i.key_pressed(Key::Num1),
+                tabs && i.modifiers.alt && i.key_pressed(Key::Num2),
+                tabs && i.modifiers.alt && i.key_pressed(Key::Num3),
+                tabs && i.modifiers.ctrl && i.key_pressed(Key::Tab),
                 i.modifiers.shift,
             )
         });
@@ -324,9 +336,15 @@ impl TabbedSelector {
         let now = ui.input(|i| i.time);
 
         // 1. Top tab bar (`SELECTOR_TAB_BAR_HEIGHT`).
-        let tab_bar_rect =
-            Rect::from_min_size(rect.min, Vec2::new(rect.width(), SELECTOR_TAB_BAR_HEIGHT));
-        self.paint_tab_bar(ui, tab_bar_rect, now, palette);
+        let tabs_height = if self.emoji_only {
+            0.0
+        } else {
+            SELECTOR_TAB_BAR_HEIGHT
+        };
+        let tab_bar_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), tabs_height));
+        if !self.emoji_only {
+            self.paint_tab_bar(ui, tab_bar_rect, now, palette);
+        }
 
         // 2. Content area with horizontal slide offset during tab transitions.
         let p = self.slide_progress(now);

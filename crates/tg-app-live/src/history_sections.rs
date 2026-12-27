@@ -1731,21 +1731,29 @@ impl LiveSession {
         let rpc = self.runtime().rpc().clone();
         let session_arc = Arc::clone(self.runtime().session());
         let outcome = block_on_runtime(self.runtime().tokio_handle(), async move {
-            let fut = async move {
-                let mut session = session_arc.write().await;
-                tg_api::scheduled::get_scheduled_history(
-                    &rpc,
-                    &mut session,
-                    data_peer,
-                    now_ms,
-                    force,
-                )
-                .await
+            use tg_api::scheduled::{ScheduledHistoryOutcome, apply_scheduled_history};
+            // The session is free while the server thinks: the window reads it in every frame.
+            let request = tg_api::scheduled::scheduled_history_request(
+                &*session_arc.read().await,
+                data_peer,
+                now_ms,
+                force,
+            );
+            let Some(request) = request else {
+                return Ok(ScheduledHistoryOutcome::Skipped);
             };
-            match tokio::time::timeout(SECTIONS_RPC_TIMEOUT, fut).await {
-                Ok(Ok(outcome)) => Ok(outcome),
-                Ok(Err(err)) => Err(err.to_string()),
-                Err(_) => Err("RPC timed out".to_owned()),
+            let answer =
+                with_rpc_timeout(SECTIONS_RPC_TIMEOUT, async { rpc.invoke(&request).await }).await;
+            let mut session = session_arc.write().await;
+            match answer {
+                Ok(answer) => apply_scheduled_history(&mut session, data_peer, &answer, now_ms)
+                    .map_err(|err| err.to_string()),
+                Err(err) => {
+                    session
+                        .scheduled_messages_mut()
+                        .clear_request_state(data_peer);
+                    Err(err)
+                }
             }
         })?;
         self.sync_scheduled_messages_cache(peer_id);
@@ -1813,6 +1821,33 @@ impl LiveSession {
                 .collect(),
             None => all,
         }
+    }
+
+    /// How many messages are scheduled for `peer_id`, for the button in the chat
+    /// (`ScheduledMessages::count`). The first question asks the server in the background.
+    pub(crate) fn scheduled_count_live(&self, peer_id: PeerId) -> usize {
+        let state = sections_state_for(self);
+        let (known, first) = state.lock().map_or((0, false), |mut g| {
+            (
+                g.scheduled_messages.get(&peer_id).map_or(0, Vec::len),
+                g.scheduled_loaded.insert(peer_id),
+            )
+        });
+        if first {
+            let live = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("scheduled messages".to_owned())
+                .spawn(move || {
+                    match live.refresh_scheduled_messages(peer_id, now_unix_ms(), false) {
+                        Ok(_) => live.bridge_state().notify_ui(),
+                        Err(err) => debug!(peer = peer_id.0, error = %err, "scheduled messages"),
+                    }
+                });
+            if let Err(err) = spawned {
+                debug!(error = %err, "scheduled messages were not asked for");
+            }
+        }
+        known + self.pending_scheduled(peer_id).len()
     }
 
     fn cached_scheduled(&self, peer_id: PeerId, msg_id: MsgId) -> Option<HistoryMessage> {
@@ -3266,7 +3301,7 @@ impl LiveSession {
         })
     }
 
-    fn resolve_thread_send_target(
+    pub(crate) fn resolve_thread_send_target(
         &self,
         peer_id: PeerId,
         thread_key: Option<ThreadKey>,

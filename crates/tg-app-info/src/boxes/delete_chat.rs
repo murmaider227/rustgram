@@ -329,7 +329,10 @@ pub fn before_delete_conversation<B>(
     B: DialogsBackend + InfoBackend + ?Sized,
 {
     if block_bot && !InfoBackend::peer_profile(backend, peer_id).is_some_and(|p| p.is_blocked) {
-        InfoBackend::toggle_block_user(backend, peer_id);
+        // `blockedPeers().block`: the chat goes whether or not the block did.
+        if let Err(err) = InfoBackend::toggle_block_user(backend, peer_id) {
+            tracing::warn!("the bot was not blocked: {err}");
+        }
     }
     if remove_from_folders {
         backend.remove_peer_from_all_folders(peer_id);

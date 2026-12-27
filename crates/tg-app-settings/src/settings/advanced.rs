@@ -676,6 +676,8 @@ pub struct AdvancedOutput {
     pub open_full_export: bool,
     /// User clicked Experimental settings (`SettingsSection::Experimental`).
     pub open_experimental: bool,
+    /// User clicked "Downloads".
+    pub open_downloads: bool,
     /// Toast message to display.
     pub toast: Option<String>,
 }
@@ -870,7 +872,7 @@ pub fn render_advanced_section(
     )
     .clicked()
     {
-        out.toast = Some(tr::lng_downloads_section());
+        out.open_downloads = true;
     }
 
     settings_toggle_row(
@@ -1247,24 +1249,27 @@ pub fn render_advanced_section(
         ui.add_space(4.0);
     }
 
-    settings_toggle_row(
-        ui,
-        strings::HARDWARE_VIDEO_DECODING,
-        None,
-        None,
-        &mut core.hardware_accelerated_video,
-        true,
-        colors,
-    );
-    settings_toggle_row(
-        ui,
-        strings::DISABLE_OPENGL,
-        None,
-        None,
-        &mut core.disable_opengl,
-        true,
-        colors,
-    );
+    // Read by nobody yet: not shown to a signed-in account.
+    if !backend.is_signed_in_account() {
+        settings_toggle_row(
+            ui,
+            strings::HARDWARE_VIDEO_DECODING,
+            None,
+            None,
+            &mut core.hardware_accelerated_video,
+            true,
+            colors,
+        );
+        settings_toggle_row(
+            ui,
+            strings::DISABLE_OPENGL,
+            None,
+            None,
+            &mut core.disable_opengl,
+            true,
+            colors,
+        );
+    }
 
     ui.add_space(SECTION_SKIP);
     settings_divider(ui, None, colors);
@@ -1398,42 +1403,46 @@ pub fn render_advanced_section(
         settings_divider(ui, None, colors);
     }
 
-    let exp_lbl = tr::lng_settings_experimental();
-    if settings_row(
-        ui,
-        &exp_lbl,
-        Some(strings::EXPERIMENTAL_DEBUG_SUBTITLE),
-        None,
-        Some(SettingsIconKind::Debug),
-        false,
-        true,
-        colors,
-    )
-    .clicked()
-    {
-        out.open_experimental = true;
-    }
+    // None of the experimental options is read by the app yet and most debug codes only answer with
+    // a text, so a signed-in account does not see either row.
+    if !backend.is_signed_in_account() {
+        let exp_lbl = tr::lng_settings_experimental();
+        if settings_row(
+            ui,
+            &exp_lbl,
+            Some(strings::EXPERIMENTAL_DEBUG_SUBTITLE),
+            None,
+            Some(SettingsIconKind::Debug),
+            false,
+            true,
+            colors,
+        )
+        .clicked()
+        {
+            out.open_experimental = true;
+        }
 
-    if settings_row(
-        ui,
-        "Debug tools & secret codes",
-        None,
-        None,
-        None,
-        false,
-        true,
-        colors,
-    )
-    .clicked()
-    {
-        toggle_panel(&mut state.panel, AdvancedSubPanel::DebugTools);
-    }
+        if settings_row(
+            ui,
+            "Debug tools & secret codes",
+            None,
+            None,
+            None,
+            false,
+            true,
+            colors,
+        )
+        .clicked()
+        {
+            toggle_panel(&mut state.panel, AdvancedSubPanel::DebugTools);
+        }
 
-    if state.panel == AdvancedSubPanel::DebugTools {
-        ui.add_space(4.0);
-        render_debug_tools(
-            ui, state, core, global, debug_opts, layout, colors, &mut out,
-        );
+        if state.panel == AdvancedSubPanel::DebugTools {
+            ui.add_space(4.0);
+            render_debug_tools(
+                ui, state, core, global, debug_opts, layout, colors, &mut out,
+            );
+        }
     }
 
     ui.add_space(16.0);
@@ -1752,14 +1761,16 @@ pub(super) fn render_proxy_editor(
             proxy_dirty = true;
         }
         let mut use_for_calls = core.proxy.use_proxy_for_calls();
-        if settings_checkbox_row(
-            ui,
-            &mut use_for_calls,
-            strings::PROXY_USE_FOR_CALLS,
-            true,
-            colors,
-        )
-        .changed()
+        // Calls do not go through the proxy yet.
+        if !backend.is_signed_in_account()
+            && settings_checkbox_row(
+                ui,
+                &mut use_for_calls,
+                strings::PROXY_USE_FOR_CALLS,
+                true,
+                colors,
+            )
+            .changed()
         {
             core.proxy.set_use_proxy_for_calls(use_for_calls);
             proxy_dirty = true;
@@ -2252,7 +2263,11 @@ fn render_auto_download_editor(
         );
         ui.add_space(6.0);
 
-        for kind in AutoDownloadType::ALL {
+        // Only photos are downloaded on their own so far (`auto_download_gate.rs`): a signed-in
+        // account does not see the other kinds.
+        let signed_in = backend.is_signed_in_account();
+        let shown = |kind: &AutoDownloadType| !signed_in || *kind == AutoDownloadType::Photo;
+        for kind in AutoDownloadType::ALL.into_iter().filter(shown) {
             let cur_bytes = ad.bytes_limit(source, kind);
             let mut enabled = cur_bytes > 0;
             ui.horizontal(|ui| {

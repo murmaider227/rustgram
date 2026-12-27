@@ -1502,6 +1502,7 @@ fn compute_session_id(user_id: UserId, is_test_mode: bool) -> u64 {
 #[cfg(test)]
 mod sec2b_host_tests {
     use super::*;
+    use crate::media::backend::MediaBackend as _;
     use crate::media::backend::MediaItemId;
     use crate::notifications::manager::NotificationSystem;
     use crate::notifications::settings::{NotificationPreferences, NotifySettingsStore};
@@ -1654,6 +1655,14 @@ mod sec2b_host_tests {
             .expect("open photo in media overlay");
         ctrl.media_overlay_mut()
             .save_current_item(&live, 1_000, &mut events);
+        // The file is written in the background.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while events.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            for done in live.take_finished_transfers() {
+                events.extend(ctrl.media_overlay_mut().file_done(&done, 1_000));
+            }
+        }
 
         let saved_path = events
             .iter()

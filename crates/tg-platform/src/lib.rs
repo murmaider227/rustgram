@@ -39,6 +39,7 @@ pub mod geolocation;
 pub mod linux;
 pub mod notifications;
 pub mod ocr;
+pub mod pointer;
 pub mod registration;
 pub mod screenshot_protection;
 pub mod session_end;

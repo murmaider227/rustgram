@@ -34,10 +34,6 @@ pub struct VideoEditorOutcome {
     pub file_index: usize,
     /// Collected non-destructive video edits (trim, quality, mute/GIF, cover, transforms).
     pub modifications: VideoModifications,
-    /// Optional exported MP4 file path if an export was run to disk.
-    pub exported_path: Option<PathBuf>,
-    /// Optional cover-frame JPEG thumbnail bytes.
-    pub cover_jpeg: Option<Vec<u8>>,
     /// Versioned [`SceneDraft`] capturing overlays, crop/enhance, and multi-clip timeline state.
     pub scene_draft: Option<SceneDraft>,
 }
@@ -52,8 +48,6 @@ enum DragTarget {
 
 static ACTIVE_VIDEO_EDITOR_TEMP_DIR: std::sync::Mutex<Option<PathBuf>> =
     std::sync::Mutex::new(None);
-static NEXT_VIDEO_EDIT_EXPORT_SEQ: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
 
 /// Configures the active account's temporary directory for video editor FFmpeg exports
 /// (e.g. `<tdata>/temp_<dataName>/video_edit`) so exported temp MP4s never land in `%TEMP%`.
@@ -629,42 +623,13 @@ impl VideoEditorModalState {
             .map(|parent| parent.join("tmp_exports"))
     }
 
-    /// Runs an FFmpeg export to a temporary MP4 file under the account temp directory if a real
-    /// source file is attached; otherwise returns the collected [`VideoModifications`] immediately.
+    /// The edits to apply. The video itself is converted in the background when it is sent, as
+    /// `Uploader` does it, so "Apply" does not hold the window.
     pub fn finalize_outcome(&mut self) -> VideoEditorOutcome {
-        let mods = self.model.collect();
-        let mut exported_path = None;
-        let mut cover_jpeg = None;
-        if self.model.source_path.is_some()
-            && tg_editor::video::is_ffmpeg_available()
-            && let Some(out_dir) = self.resolve_export_temp_dir()
-        {
-            let _ = std::fs::create_dir_all(&out_dir);
-            let seq = NEXT_VIDEO_EDIT_EXPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let out_path = out_dir.join(format!(
-                "video_edit_{}_{}_{}.mp4",
-                self.file_index,
-                mods.from_ms.max(0),
-                seq
-            ));
-            match self.model.export_to(&out_path, true) {
-                Ok(res) => {
-                    exported_path = Some(res.output_path);
-                    cover_jpeg = res.cover_jpeg;
-                    self.status_message = None;
-                }
-                Err(err) => {
-                    self.status_message = Some(format!("Export warning: {err}"));
-                }
-            }
-        }
-        let scene_draft = Some(self.build_scene_draft());
         VideoEditorOutcome {
             file_index: self.file_index,
-            modifications: mods,
-            exported_path,
-            cover_jpeg,
-            scene_draft,
+            modifications: self.model.collect(),
+            scene_draft: Some(self.build_scene_draft()),
         }
     }
 

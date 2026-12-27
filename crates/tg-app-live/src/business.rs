@@ -61,6 +61,10 @@ struct BusinessLiveState {
     intro_stickers_meta: HashMap<u64, (i64, Vec<u8>)>,
     /// Cached business chat links.
     chat_links: Vec<BusinessChatLink>,
+    /// The quick replies for `/` in a chat, as of the last look at the session.
+    own_quick_replies: Vec<QuickReplyShortcut>,
+    /// Whether the quick replies for `/` in a chat were asked for in this run.
+    quick_replies_requested: bool,
     /// Monotonic counter for `random_id` generation.
     random_seq: u64,
 }
@@ -670,9 +674,54 @@ impl LiveSession {
             sc.messages.sort_by_key(|m| m.id);
         }
         with_business_state(self, |st| {
+            // A new shortcut is known only here until its first message exists
+            // (`ShortcutMessages::updateShortcuts` keeps what the server does not name).
+            for (id, local) in std::mem::take(&mut st.shortcuts) {
+                let on_server = |sc: &QuickReplyShortcut| sc.name.eq_ignore_ascii_case(&local.name);
+                if id < 0 && !map.values().any(on_server) {
+                    map.insert(id, local);
+                }
+            }
             st.shortcuts = map.clone();
         });
         Ok(map)
+    }
+
+    /// Quick replies that exist on the server, for `/` in a chat. The first call loads them in the
+    /// background (only Premium accounts can have any).
+    #[must_use]
+    pub fn cached_quick_replies(&self) -> Vec<QuickReplyShortcut> {
+        // From the session, where the updates of the other devices go. While it is busy the last
+        // answer stays; a reply that is not loaded completely is not offered.
+        let own = self.runtime().session().try_read().ok().map(|session| {
+            let counts = session.shortcut_messages().shortcuts();
+            collect_shortcuts_from_session(&session)
+                .into_values()
+                .filter(|sc| {
+                    let count = counts.get(&sc.id).map_or(0, |known| known.count.max(1));
+                    sc.id > 0 && sc.messages.len() >= count as usize
+                })
+                .collect::<Vec<_>>()
+        });
+        let (ready, load) = with_business_state(self, |st| {
+            if let Some(own) = own {
+                st.own_quick_replies = own;
+            }
+            let ready = st.own_quick_replies.clone();
+            let load = ready.is_empty() && !st.quick_replies_requested;
+            (ready, load)
+        });
+        if load && tg_app_core::chat_helpers::backend::ChatHelpersBackend::is_premium(self) {
+            with_business_state(self, |st| st.quick_replies_requested = true);
+            let live = self.handle();
+            std::thread::spawn(move || {
+                if let Err(error) = live.load_quick_replies() {
+                    tracing::debug!(%error, "messages.getQuickReplies failed");
+                }
+                live.bridge_state().notify_ui();
+            });
+        }
+        ready
     }
 
     /// Fetches all messages belonging to `shortcut_id` via
@@ -1423,6 +1472,13 @@ impl BusinessBackend for LiveSession {
                 },
             )?;
         }
+        write_session(self, |s| {
+            let store = s.shortcut_messages_mut();
+            if let Some(mut known) = store.shortcuts().get(&shortcut_id).cloned() {
+                known.name = cleaned.to_owned();
+                store.apply_new_quick_reply(known);
+            }
+        });
         let updated = with_business_state(self, |st| {
             if let Some(sc) = st.shortcuts.get_mut(&shortcut_id) {
                 sc.name = cleaned.to_owned();
@@ -1448,6 +1504,10 @@ impl BusinessBackend for LiveSession {
                 tl_fns::messages::DeleteQuickReplyShortcut { shortcut_id },
             )?;
         }
+        write_session(self, |s| {
+            s.shortcut_messages_mut()
+                .apply_delete_quick_reply(shortcut_id);
+        });
         with_business_state(self, |st| {
             st.shortcuts.remove(&shortcut_id);
         });

@@ -93,7 +93,7 @@ pub const PIN_LABEL: &str = "Pin";
 pub const UNPIN_LABEL: &str = "Unpin";
 
 /// Synthetic demo slide header for screen-share video tiles.
-pub const SCREEN_TILE_DEMO_HEADER: &str = "Rustgram Call Architecture — Live Screen";
+pub const VIDEO_NOT_SHOWN: &str = "Video is not shown yet";
 
 /// Suffix appended to a screen-share video tile owner name.
 pub const SCREEN_SUFFIX: &str = "(Screen)";

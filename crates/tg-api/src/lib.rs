@@ -33,6 +33,14 @@ pub mod stickers;
 pub mod types;
 pub mod updates;
 
+/// Makes a large future on the heap. In an unoptimized build `future.await` keeps several copies of the whole
+/// future in the frame of the caller, and `Box::pin(future)` still one; the tokio workers have 2 MB of
+/// stack. Here the frame that makes it is gone before the future runs.
+#[inline(never)]
+pub fn on_heap<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 pub use account::{
     AUTHORIZATION_AUTOCONFIRM_FALLBACK_SECS, AccountSettingsManager, AuthorizationEntry,
     AuthorizationsManager, CloudPasswordManager, CloudPasswordRandom, ContentSettingsState,

@@ -672,13 +672,16 @@ macro_rules! forward_settings_backend {
             &mut self,
             key: tg_app::settings::backend::PrivacyKey,
             rule: tg_app::settings::backend::PrivacyRule,
-        ) {
+        ) -> Result<(), String> {
             self.inner.set_privacy_rule(key, rule)
         }
         fn global_privacy(&self) -> tg_app::settings::backend::GlobalPrivacySettings {
             self.inner.global_privacy()
         }
-        fn set_global_privacy(&mut self, s: tg_app::settings::backend::GlobalPrivacySettings) {
+        fn set_global_privacy(
+            &mut self,
+            s: tg_app::settings::backend::GlobalPrivacySettings,
+        ) -> Result<(), String> {
             self.inner.set_global_privacy(s)
         }
         fn account_ttl_days(&self) -> i32 {
@@ -711,10 +714,10 @@ macro_rules! forward_settings_backend {
         fn blocked_users(&self) -> Vec<tg_app::settings::backend::PeerRef> {
             self.inner.blocked_users()
         }
-        fn block_peer(&mut self, peer_id: i64) {
+        fn block_peer(&mut self, peer_id: i64) -> Result<(), String> {
             self.inner.block_peer(peer_id)
         }
-        fn unblock_peer(&mut self, peer_id: i64) {
+        fn unblock_peer(&mut self, peer_id: i64) -> Result<(), String> {
             self.inner.unblock_peer(peer_id)
         }
         fn cloud_password_state(&self) -> tg_app::settings::backend::CloudPasswordState {
@@ -793,10 +796,10 @@ macro_rules! forward_settings_backend {
         fn sticker_sets(&self) -> Vec<tg_app::settings::backend::StickerSetInfo> {
             self.inner.sticker_sets()
         }
-        fn set_sticker_set_archived(&mut self, id: u64, archived: bool) {
+        fn set_sticker_set_archived(&mut self, id: u64, archived: bool) -> Result<(), String> {
             self.inner.set_sticker_set_archived(id, archived)
         }
-        fn remove_sticker_set(&mut self, id: u64) {
+        fn remove_sticker_set(&mut self, id: u64) -> Result<(), String> {
             self.inner.remove_sticker_set(id)
         }
         fn folders(&self) -> Vec<tg_app::settings::backend::ChatFolder> {

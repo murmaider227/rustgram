@@ -15,7 +15,7 @@
 //!    `MediaOverlayWidget::sync_screenshot_protection(hwnd)`,
 //!    `LiveSession::attach_proxy_tdata_path`, and `LiveSession::set_media_cache_dir`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -79,6 +79,8 @@ pub(super) struct WiringFakeRpc {
     main_dc: Arc<Mutex<DcId>>,
     responses: Arc<Mutex<VecDeque<QueuedResp>>>,
     invoked_ctors: Arc<Mutex<Vec<u32>>>,
+    last_requests: Arc<Mutex<HashMap<u32, Vec<u8>>>>,
+    held: Arc<Mutex<Vec<u32>>>,
     updates_tx: broadcast::Sender<tl_enums::Updates>,
 }
 
@@ -89,6 +91,8 @@ impl WiringFakeRpc {
             main_dc: Arc::new(Mutex::new(main_dc)),
             responses: Arc::new(Mutex::new(VecDeque::new())),
             invoked_ctors: Arc::new(Mutex::new(Vec::new())),
+            last_requests: Arc::default(),
+            held: Arc::default(),
             updates_tx,
         }
     }
@@ -98,6 +102,37 @@ impl WiringFakeRpc {
             .lock()
             .expect("lock responses")
             .push_back((ctor, Ok(resp.to_bytes())));
+    }
+
+    /// Lets the next request `ctor` be refused by the server with `error`.
+    pub(super) fn enqueue_error(&self, ctor: u32, error: &str) {
+        self.responses.lock().expect("lock responses").push_back((
+            ctor,
+            Err(InvocationError::Rpc(tg_api::RpcError {
+                code: 400,
+                name: error.to_owned(),
+                value: None,
+            })),
+        ));
+    }
+
+    /// While held, the server is silent about requests `ctor`.
+    pub(super) fn hold(&self, ctor: u32, held: bool) {
+        let mut all = self.held.lock().expect("lock held");
+        all.retain(|&c| c != ctor);
+        if held {
+            all.push(ctor);
+        }
+    }
+
+    /// The last request of type `R`.
+    pub(super) fn last_request<R: Identifiable + Deserializable>(&self) -> Option<R> {
+        let requests = self.last_requests.lock().expect("lock requests");
+        let bytes = requests.get(&R::CONSTRUCTOR_ID)?;
+        // Generated request bodies are read back without their constructor id.
+        R::from_bytes(&bytes[4..])
+            .or_else(|_| R::from_bytes(bytes))
+            .ok()
     }
 
     pub(super) fn invoked_count(&self, ctor: u32) -> usize {
@@ -126,7 +161,14 @@ impl RpcClient for WiringFakeRpc {
         let bytes = req.to_bytes();
         let ctor = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         self.invoked_ctors.lock().expect("lock ctors").push(ctor);
+        self.last_requests
+            .lock()
+            .expect("lock requests")
+            .insert(ctor, bytes);
 
+        while self.held.lock().expect("lock held").contains(&ctor) {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
         let next = {
             let mut q = self.responses.lock().expect("lock responses");
             q.iter()
@@ -151,7 +193,12 @@ impl RpcClient for WiringFakeRpc {
     }
 }
 
-fn synthetic_user(id: i64, first_name: &str, username: &str, is_self: bool) -> tl_types::User {
+pub(super) fn synthetic_user(
+    id: i64,
+    first_name: &str,
+    username: &str,
+    is_self: bool,
+) -> tl_types::User {
     tl_types::User {
         self_: is_self,
         contact: !is_self,

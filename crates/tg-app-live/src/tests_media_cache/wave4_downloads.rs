@@ -181,3 +181,104 @@ fn a_cancelled_photo_download_stays_not_loaded_until_it_is_started_again() {
         other => panic!("expected the photo bytes, got {other:?}"),
     }
 }
+
+#[test]
+fn a_download_that_breaks_off_is_not_saved_as_a_finished_file() {
+    let (dir, fake, live, peer_id) = start_live_session();
+    let whole: Vec<u8> = (0..200_000_u32).map(|i| i as u8).collect();
+    let broken = Arc::new(AtomicBool::new(true));
+    {
+        let (whole, broken) = (whole.clone(), Arc::clone(&broken));
+        fake.set_dynamic_handler(Arc::new(move |_dc, ctor, bytes| {
+            (ctor == tl_fns::upload::GetFile::CONSTRUCTOR_ID).then(|| {
+                let request = tl_fns::upload::GetFile::from_bytes(bytes).expect("getFile");
+                let from = (request.offset as usize).min(whole.len());
+                let to = (from + request.limit as usize).min(whole.len());
+                let to = if broken.load(Ordering::SeqCst) {
+                    to.min(1_000)
+                } else {
+                    to
+                };
+                Ok(file_answer(&whole[from..to.max(from)]))
+            })
+        }));
+    }
+    let report = DocumentData {
+        id: DocumentId(21_900),
+        access_hash: 5,
+        dc_id: 2,
+        mime_type: "application/pdf".to_owned(),
+        file_name: "report.pdf".to_owned(),
+        size: whole.len() as i64,
+        kind: DocumentKind::File,
+        ..DocumentData::default()
+    };
+    insert_message_into_live(
+        &live,
+        make_regular_msg(
+            peer_id,
+            390,
+            MessageMedia::Document(Box::new(report)),
+            MessageFlags::empty(),
+        ),
+    );
+    let item = tg_app_core::media::backend::MediaRef::new(
+        peer_id.0,
+        390,
+        tg_app_core::media::backend::MediaItemId(21_900),
+    );
+    use tg_app_core::media::backend::MediaBackend;
+    let target = dir.path().join("report.pdf");
+    let saved = MediaBackend::save_to_disk(&live, item, &target);
+    assert!(saved.is_err(), "1000 of 200000 bytes were saved: {saved:?}");
+    assert!(!target.exists());
+
+    // The next try gets the whole file: the broken one was not kept in the cache.
+    broken.store(false, Ordering::SeqCst);
+    let saved = MediaBackend::save_to_disk(&live, item, &target).expect("save");
+    assert_eq!(std::fs::read(saved).expect("file"), whole);
+}
+
+#[test]
+fn a_replaced_file_is_complete_and_no_broken_copy_of_the_cache_is_used() {
+    use tg_app_core::media::backend::{MediaBackend, MediaItemId, MediaRef};
+    use tg_app_core::media::transfers::FileTarget;
+
+    let (dir, fake, live, peer_id) = start_live_session();
+    let whole = vec![7_u8; 5_000];
+    {
+        let whole = whole.clone();
+        fake.set_dynamic_handler(Arc::new(move |_dc, ctor, _bytes| {
+            (ctor == tl_fns::upload::GetFile::CONSTRUCTOR_ID).then(|| Ok(file_answer(&whole)))
+        }));
+    }
+    let report = DocumentData {
+        id: DocumentId(21_901),
+        access_hash: 5,
+        dc_id: 2,
+        mime_type: "application/pdf".to_owned(),
+        file_name: "report.pdf".to_owned(),
+        size: whole.len() as i64,
+        kind: DocumentKind::File,
+        ..DocumentData::default()
+    };
+    let media = MessageMedia::Document(Box::new(report));
+    insert_message_into_live(
+        &live,
+        make_regular_msg(peer_id, 391, media, MessageFlags::empty()),
+    );
+    let key = crate::media_cache::document_cache_key(2, 21_901);
+    let tag = tg_storage::cache::media_cache::MediaCacheTag::Document;
+    live.media_cache()
+        .put_blob(&key, tag, &whole[..100])
+        .expect("cache");
+
+    let path = dir.path().join("chosen.pdf");
+    std::fs::write(&path, b"the old one").expect("write");
+    let item = MediaRef::new(peer_id.0, 391, MediaItemId(21_901));
+    let refused = live.start_file_transfer(item, FileTarget::chosen(&path));
+    assert!(refused.is_none(), "{refused:?}");
+    assert!(wait_until(|| !live.take_finished_transfers().is_empty()));
+    assert!(std::fs::read(&path).expect("file") == whole);
+    assert!(!dir.path().join("chosen (1).pdf").exists());
+}

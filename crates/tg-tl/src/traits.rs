@@ -37,6 +37,16 @@ pub trait Deserializable: Sized {
     }
 }
 
+/// Reads one variant of a boxed type. Out of line: without optimization the frame of the enum's
+/// `deserialize` had room for every variant at once, more than a megabyte for `Update`.
+#[inline(never)]
+pub fn deserialize_variant<T: Deserializable, E>(
+    buf: &mut Cursor<'_>,
+    wrap: fn(T) -> E,
+) -> Result<E, DeserializeError> {
+    T::deserialize(buf).map(wrap)
+}
+
 /// Trait providing the 32-bit TL constructor ID for bare types and RPC functions.
 pub trait Identifiable {
     /// 32-bit TL constructor/function ID (CRC32 of normalized TL definition).

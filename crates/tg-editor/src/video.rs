@@ -35,7 +35,7 @@ pub use common::{
 pub use export::{
     MultiClipExportOptions, MultiClipExportPlan, MultiClipInputSpec, OverlayFilterSpec,
     VideoExportResult, build_multi_clip_export_plan, export_video, extract_cover_frame,
-    extract_timeline_thumbnails, is_ffmpeg_available, probe_video_source,
+    extract_timeline_thumbnails, is_ffmpeg_available, probe_video_source, video_encode_config,
 };
 pub use quality::{
     QUALITY_LEVEL_SIDES, VideoQualityLevel, VideoQualitySelection, video_quality_label,

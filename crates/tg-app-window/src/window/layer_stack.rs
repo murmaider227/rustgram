@@ -221,14 +221,15 @@ impl LayerStack {
         )
     }
 
-    /// Shows a transient toast notification for 3 seconds.
+    /// Shows a transient toast notification for 3 seconds, a long one until it is read.
     pub fn show_toast(&mut self, text: impl Into<String>) {
         let Some(text) = tg_app_core::user_error::visible_toast_text(text.into()) else {
             return;
         };
+        let seconds = tg_app_core::ui_toast::seconds(&text).max(3.0);
         self.toast = Some(Toast {
             text,
-            expires_at: tg_app_core::clock::now() + Duration::from_secs(3),
+            expires_at: tg_app_core::clock::now() + Duration::from_secs_f64(seconds),
         });
     }
 
@@ -340,6 +341,8 @@ impl LayerStack {
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(16, 10))
                             .show(ui, |ui| {
+                                let window = ctx.content_rect().width();
+                                ui.set_max_width(tg_app_core::ui_toast::max_text_width(window));
                                 ui.label(
                                     RichText::new(&toast.text)
                                         .size(13.0)

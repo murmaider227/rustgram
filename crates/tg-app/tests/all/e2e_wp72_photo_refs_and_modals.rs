@@ -292,9 +292,6 @@ fn wp72_media_viewer_attached_stickers_photo_and_video_kittest() {
             fn forward_item(&self, _item: MediaRef) -> anyhow::Result<()> {
                 Ok(())
             }
-            fn delete_item(&self, _item: MediaRef) -> anyhow::Result<()> {
-                Ok(())
-            }
             fn show_in_chat(&self, _peer_id: i64, _msg_id: i32) {}
             fn open_in_external_app(&self, _item: MediaRef) -> anyhow::Result<PathBuf> {
                 Ok(PathBuf::from("clip.mp4"))
@@ -439,10 +436,12 @@ fn wp72_peer_qr_export_no_paid_messages_token_kittest() {
     let ctx = h.ctx.clone();
     {
         let st = h.state_mut();
-        let peer = st
+        let mut peer = st
             .session
             .peer_profile(session_peers::USER_MIRA)
             .expect("mira profile");
+        // Free message codes belong to the own card.
+        peer.kind = tg_app::info::InfoPeerKind::SavedMessages;
         let qr = PeerQrBoxState::from_profile_with_backend(&peer, &st.session);
         assert_eq!(qr.free_code_mode, FreeMessagesCodeMode::Fee);
         assert_eq!(qr.link, "https://t.me/mira_vance");

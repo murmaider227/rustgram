@@ -271,6 +271,18 @@ impl BusinessScreenHost {
         if let Ok(fresh) = self.backend.load_overview() {
             self.quick_replies_view
                 .sync_shortcuts(fresh.shortcuts.clone());
+            // `Greeting::save` and `AwayMessage::save` look the shortcut up by its name: its id
+            // changes with the first message.
+            for (name, id) in [
+                ("hello", &mut self.greeting_view.settings.shortcut_id),
+                ("away", &mut self.away_view.settings.shortcut_id),
+            ] {
+                if !fresh.shortcuts.contains_key(id)
+                    && let Some(found) = quick_replies::shortcut_id_by_name(&fresh.shortcuts, name)
+                {
+                    *id = found;
+                }
+            }
             self.snapshot = fresh;
         }
     }
@@ -868,6 +880,43 @@ mod tests {
         format_day_time, is_full_open, join_intervals, match_slash_quick_replies,
         parse_bot_username_query, remove_day_intervals, replace_day_intervals, valid_shortcut_name,
     };
+
+    #[test]
+    fn the_open_shortcut_and_the_greeting_follow_the_id_of_the_first_message() {
+        use crate::business::model::{QuickReplyMessage, QuickReplyShortcut};
+        let shortcut = |id, messages| QuickReplyShortcut {
+            id,
+            name: "hello".to_owned(),
+            messages,
+        };
+        let map = |sc: QuickReplyShortcut| std::collections::BTreeMap::from([(sc.id, sc)]);
+        let mut view = QuickRepliesView::new(map(shortcut(-1, Vec::new())));
+        view.open_shortcut(-1);
+        view.sync_shortcuts(map(shortcut(-1, Vec::new())));
+        assert_eq!(view.active_shortcut_id, Some(-1));
+        let first = QuickReplyMessage {
+            id: 5,
+            text: "Welcome".to_owned(),
+            attachment: QuickReplyAttachment::None,
+            time_label: String::new(),
+        };
+        let real = map(shortcut(8, vec![first]));
+        assert_eq!(quick_replies::shortcut_id_by_name(&real, "Hello"), Some(8));
+        view.sync_shortcuts(real);
+        assert_eq!(view.active_shortcut_id, Some(8), "the editor closed");
+        view.sync_shortcuts(std::collections::BTreeMap::new());
+        assert_eq!(view.active_shortcut_id, None);
+
+        // The greeting and the away message know only the id from before the first message.
+        let mut host =
+            BusinessScreenHost::try_new(Box::new(MockBusinessBackend::new())).expect("host");
+        host.greeting_view.settings.shortcut_id = -1;
+        host.away_view.settings.shortcut_id = -2;
+        host.refresh_snapshot();
+        let id = |name| quick_replies::shortcut_id_by_name(&host.snapshot.shortcuts, name);
+        assert_eq!(Some(host.greeting_view.settings.shortcut_id), id("hello"));
+        assert_eq!(Some(host.away_view.settings.shortcut_id), id("away"));
+    }
 
     #[test]
     fn working_intervals_sort_merge_and_week_tail_wrap() {
@@ -1495,5 +1544,33 @@ mod tests {
             std::fs::write(docs_dir.join("business_premium.png"), &premium_png)
                 .expect("write business_premium.png");
         }
+    }
+
+    #[test]
+    fn a_business_without_a_place_on_the_map_is_not_put_in_portland() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(520.0, 700.0))
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, (view, backend): &mut (LocationView, MockBusinessBackend)| {
+                    view.show(ui, backend, &Palette::day());
+                },
+                (
+                    LocationView::new(BusinessLocation {
+                        address: "Main street 1".to_owned(),
+                        point: None,
+                    }),
+                    MockBusinessBackend::new(),
+                ),
+            );
+        harness.step();
+        if let Some(switch) = harness.query_by_label_contains("Set Location on Map") {
+            switch.click();
+        }
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().0.location.point, None);
     }
 }

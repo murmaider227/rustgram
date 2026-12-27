@@ -20,6 +20,15 @@ pub use crate::boxes::confirm_phone::{
 pub enum ConfirmTag {
     /// Generic confirmation with caller-chosen key.
     Custom(String),
+    /// Confirmed downloading a file again that broke off.
+    RetryDownload {
+        /// The message and its media.
+        item: tg_app_core::media::backend::MediaRef,
+        /// What the file is for.
+        target: tg_app_core::media::transfers::FileTarget,
+    },
+    /// Confirmed deleting a finished download of the list, with its file.
+    DeleteDownload(u64),
     /// Confirmed declining Terms of Service.
     DeclineTerms,
     /// Confirmed leaving or deleting a peer.

@@ -537,7 +537,8 @@ fn wp51_live_video_cover_upload_populates_input_media_video_cover() {
             OutgoingMedia::Video {
                 bytes: vec![
                     0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2',
-                ],
+                ]
+                .into(),
                 file_name: "demo_clip.mp4".to_owned(),
                 mime_type: "video/mp4".to_owned(),
                 duration_secs: 12.0,
@@ -785,8 +786,10 @@ fn wp51_ui_video_cover_picker_flow_kittest() {
     settle_layout(&mut h);
     step_frames(&mut h, 3);
 
-    // Click "Cover" on the video row to open `VideoCoverPickerState`.
-    h.get_by_label("Cover").click();
+    // Choose "Edit Cover" in the menu of the video to open `VideoCoverPickerState`.
+    h.get_by_label("Options of demo_clip.mp4").click();
+    step_frames(&mut h, 3);
+    h.get_by_label("Edit Cover").click();
     step_frames(&mut h, 3);
 
     {

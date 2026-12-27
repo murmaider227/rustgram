@@ -521,7 +521,7 @@ impl PassportView {
                     Vec2::new(ui.available_width().max(200.0), 32.0),
                     TextEdit::singleline(&mut self.password_input)
                         .password(true)
-                        .hint_text("Enter password (demo: demo1234)"),
+                        .hint_text("Enter password"),
                 );
                 if !self.password_hint.is_empty() {
                     ui.add_space(4.0);

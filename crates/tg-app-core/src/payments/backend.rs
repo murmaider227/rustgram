@@ -4,6 +4,7 @@
 //! Port origin: `payments/payments_checkout_process.h`, `payments/payments_form.h`,
 //! `api/api_credits.h`, `api/api_premium.h`, `passport/passport_form_controller.h`.
 
+use crate::stand_in::types::{MsgId, PeerId};
 use tg_data::TimeId;
 use tg_passport::types::{
     FileType, FormRequest, PassportConfig, PassportFile, PassportForm, ValueMap, ValueType,
@@ -304,6 +305,20 @@ pub struct BoostsGiveawayBundle {
 /// Implementations in `tg-app` MUST NOT initiate real payments or contact external payment
 /// providers.
 pub trait PaymentsBackend: Send {
+    /// `true` for the offline demo: its screens fill in test cards and offer sample boxes.
+    fn is_demo(&self) -> bool {
+        true
+    }
+
+    /// The post whose paid photos or videos [`Self::confirm_paid_media`] unlocks.
+    fn set_paid_media_target(&mut self, _peer_id: PeerId, _msg_id: MsgId) {}
+
+    /// The channel (and the giveaway in it) that [`Self::load_boosts_giveaway`] loads.
+    fn set_boosts_target(&mut self, _peer_id: PeerId, _giveaway: Option<MsgId>) {}
+
+    /// Who gets the gift bought on the Star Gifts screen; `None` is yourself.
+    fn set_gift_recipient(&mut self, _peer_id: Option<PeerId>) {}
+
     /// Loads a checkout invoice form by identifier.
     fn load_checkout_form(&self, invoice_id: &str) -> Result<CheckoutBundle, String>;
 

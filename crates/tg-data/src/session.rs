@@ -461,6 +461,19 @@ impl Session {
         self.photos.insert(photo.id, photo);
     }
 
+    /// The people in your contacts, with a chat or without one, in the order of their ids.
+    #[must_use]
+    pub fn contacts(&self) -> Vec<&User> {
+        let mut contacts: Vec<&User> = self
+            .peers
+            .values()
+            .filter_map(Peer::as_user)
+            .filter(|user| user.is_contact() && !user.is_self())
+            .collect();
+        contacts.sort_by_key(|user| user.common.id);
+        contacts
+    }
+
     /// Looks up cached [`PhotoData`] by `PhotoId` (`Data::Session::photo` in `data/data_session.cpp`).
     #[must_use]
     pub fn photo(&self, id: PhotoId) -> Option<&PhotoData> {

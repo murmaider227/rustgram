@@ -68,6 +68,10 @@ pub struct StoryViewerOverlay {
     toast_text: Option<(String, i64)>,
     edit_story_requested: Option<FullStoryId>,
     premium_requested: bool,
+    /// A link, place or post clicked in the story, for the window to open.
+    link_requested: Option<String>,
+    /// Text for the clipboard, put there at the end of the frame.
+    copy_requested: Option<String>,
     update_app_requested: bool,
     sibling_slide_offset: f32,
     last_shown_peer: Option<PeerId>,
@@ -99,6 +103,8 @@ impl StoryViewerOverlay {
             toast_text: None,
             edit_story_requested: None,
             premium_requested: false,
+            link_requested: None,
+            copy_requested: None,
             update_app_requested: false,
             sibling_slide_offset: 0.0,
             last_shown_peer: None,
@@ -151,6 +157,11 @@ impl StoryViewerOverlay {
     /// Stealth Mode box when the account lacks Premium).
     pub const fn take_premium_request(&mut self) -> bool {
         std::mem::replace(&mut self.premium_requested, false)
+    }
+
+    /// Consumes a link, place or channel post clicked in the story.
+    pub fn take_link_request(&mut self) -> Option<String> {
+        self.link_requested.take()
     }
 
     /// Consumes a pending request to check for application updates (`Core::UpdateApplication`
@@ -597,6 +608,9 @@ impl StoryViewerOverlay {
             );
             let keep_open =
                 self.handle_modal_outcome(outcome, &modal, store, backend, now_secs, now_ms);
+            if let Some(text) = self.copy_requested.take() {
+                ctx.copy_text(text);
+            }
             if keep_open {
                 self.modal = Some(modal);
             } else {
@@ -1137,19 +1151,20 @@ impl StoryViewerOverlay {
                 self.controller.send_reaction(store, Some(reaction));
                 self.show_toast(format!("Reacted {glyph} to story"), now_ms);
             }
-            StoryAreaHit::Location { point, title } => {
-                let name = if title.is_empty() {
-                    format!("{:.4}, {:.4}", point.lat, point.lon)
-                } else {
-                    format!("{title} ({:.4}, {:.4})", point.lat, point.lon)
-                };
-                self.show_toast(format!("Location: {name}"), now_ms);
+            StoryAreaHit::Location { point, .. } => {
+                self.link_requested = Some(format!(
+                    "https://maps.google.com/maps?q={},{}",
+                    point.lat, point.lon
+                ));
             }
-            StoryAreaHit::Url { url } => {
-                self.show_toast(format!("Link: {url}"), now_ms);
-            }
+            StoryAreaHit::Url { url } => self.link_requested = Some(url),
             StoryAreaHit::ChannelPost { item_id } => {
-                self.show_toast(format!("Open channel post #{}", item_id.msg.0), now_ms);
+                self.link_requested = item_id.peer.to_channel().map(|channel| {
+                    format!(
+                        "tg://privatepost?channel={}&post={}",
+                        channel.0, item_id.msg.0
+                    )
+                });
             }
         }
     }
@@ -1428,17 +1443,19 @@ impl StoryViewerOverlay {
                             };
                             if ui.button(save_label).clicked() {
                                 let next = !story.in_profile;
-                                let _ = self.controller.toggle_in_profile_requested(
-                                    store, next, cfg, now_secs, now_ms,
-                                );
-                                self.show_toast(
-                                    if next {
-                                        "Saved to profile"
-                                    } else {
-                                        "Removed from profile"
-                                    },
-                                    now_ms,
-                                );
+                                if self
+                                    .controller
+                                    .toggle_in_profile_requested(store, next, cfg, now_secs, now_ms)
+                                {
+                                    self.show_toast(
+                                        if next {
+                                            "Saved to profile"
+                                        } else {
+                                            "Removed from profile"
+                                        },
+                                        now_ms,
+                                    );
+                                }
                                 close_menu = true;
                             }
                             if story.in_profile {
@@ -2050,13 +2067,23 @@ impl StoryViewerOverlay {
             }
             StoryModalOutcome::CopyStoryLink(story_id) => {
                 if let Some(link) = backend.export_story_link(story_id) {
+                    self.copy_requested = Some(link.clone());
                     self.show_toast(format!("Link copied: {link}"), now_ms);
                 }
                 false
             }
             StoryModalOutcome::SubmitReport { story_id, reason } => {
-                let _ = backend.report_story(story_id, &reason);
-                self.show_toast(format!("Story reported ({reason})"), now_ms);
+                match backend.report_story(story_id, &reason) {
+                    Ok(_) => self.show_toast(format!("Story reported ({reason})"), now_ms),
+                    Err(err) => {
+                        if let Some(text) =
+                            tg_app_core::user_error::error_type_toast("stories.report", &err)
+                                .into_text()
+                        {
+                            self.show_toast(text, now_ms);
+                        }
+                    }
+                }
                 false
             }
             StoryModalOutcome::ConfirmDelete(_story_id) => {

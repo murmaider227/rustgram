@@ -17,6 +17,9 @@ use tg_app_media::media::mock::MockMediaBackend;
 #[derive(Default)]
 pub(super) struct DemoPhotoBytes {
     bytes: Mutex<HashMap<MediaItemId, Option<Arc<[u8]>>>>,
+    /// Photos of the showcase session (`showcase.rs`), read from disk by the screenshot test.
+    #[cfg(test)]
+    pub(super) showcase: std::sync::OnceLock<HashMap<MediaItemId, Arc<[u8]>>>,
 }
 
 impl DemoPhotoBytes {
@@ -32,11 +35,23 @@ impl DemoPhotoBytes {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(media_id)
-            .or_insert_with(|| base.load_bytes(media_id).ok().map(Arc::from))
+            .or_insert_with(|| {
+                #[cfg(test)]
+                if let Some(bytes) = self.showcase_photo(media_id) {
+                    return Some(bytes);
+                }
+                base.load_bytes(media_id).ok().map(Arc::from)
+            })
             .clone()?;
         Some(InlineMediaDescriptor {
             photo_load: Some(PhotoLoadState::Ready { bytes }),
             ..InlineMediaDescriptor::default()
         })
+    }
+
+    /// The showcase photo `media_id`, when this is the showcase session.
+    #[cfg(test)]
+    pub(super) fn showcase_photo(&self, media_id: MediaItemId) -> Option<Arc<[u8]>> {
+        self.showcase.get()?.get(&media_id).cloned()
     }
 }

@@ -70,8 +70,13 @@ pub mod voice_view;
 pub use tg_app_info::boxes::welcome_messages;
 
 mod article_drafts;
+pub mod attach_desk;
+pub mod attach_files;
+mod attach_look;
 mod draft_sync;
 mod edit_drafts;
+pub mod file_entry;
+mod file_places;
 #[cfg(test)]
 mod inline_media_tests;
 #[cfg(test)]
@@ -96,15 +101,21 @@ mod tests_alpha2_slice_media;
 #[cfg(test)]
 mod tests_article_bar;
 #[cfg(test)]
+mod tests_attach_files;
+#[cfg(test)]
 mod tests_bubble_layout_snap;
 #[cfg(test)]
 mod tests_chat_search;
 #[cfg(test)]
 mod tests_chat_search_snap;
 #[cfg(test)]
+mod tests_dead_ends;
+#[cfg(test)]
 mod tests_emoji_status_snap;
 #[cfg(test)]
 mod tests_field_kept;
+#[cfg(test)]
+mod tests_file_entry;
 #[cfg(test)]
 mod tests_hostile_entities;
 #[cfg(test)]
@@ -139,6 +150,10 @@ mod tests_scroll_bottom;
 mod tests_scroll_paging;
 #[cfg(test)]
 mod tests_sec3a;
+#[cfg(test)]
+mod tests_send_box;
+#[cfg(test)]
+mod tests_shortcuts;
 #[cfg(test)]
 mod tests_spoiler_snap;
 #[cfg(test)]
@@ -199,7 +214,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Stroke, Ui, Vec2};
+use egui::{CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 
 use tg_bots::callback::{
     AcceptUrlAuthDecision, BotButtonAction, CallbackAnswerAction, CallbackAnswerCache,
@@ -230,10 +245,9 @@ use crate::business::model::{
 };
 use crate::business::premium::{PremiumLimitsView, PremiumSettingsAction};
 use crate::history::backend::{
-    AlbumItem, DocumentAttachment, HistoryBackend, HistoryMedia, HistoryMessage, HistoryPeerInfo,
+    DocumentAttachment, HistoryBackend, HistoryMedia, HistoryMessage, HistoryPeerInfo,
     PhotoAttachment, PinnedMessageSummary, SendMessageExtended, SendMessageRequest,
-    TranscribeToggleOutcome, VideoAttachment, VoiceAttachment, to_bot_full, to_bot_peer,
-    to_bot_peer_kind,
+    TranscribeToggleOutcome, VoiceAttachment, to_bot_full, to_bot_peer, to_bot_peer_kind,
 };
 use crate::history::bars::{
     BOT_START_BAR_HEIGHT, BUSINESS_BOT_BAR_HEIGHT, BusinessBotBarEvent, CONTACT_STATUS_HEIGHT,
@@ -245,16 +259,17 @@ use crate::history::bars::{
 };
 use crate::history::compose::{ComposeBotChrome, ComposeControls, ComposeEvent, SendShortcut};
 use crate::history::compose_boxes::{
-    AddPollOptionAction, AddPollOptionBoxState, AttachFilesAction, AttachFilesBoxState,
-    BlockFromRepliesAction, BlockFromRepliesBoxState, CreatePollBoxAction, CreatePollBoxState,
-    DeleteConfirmAction, DeleteConfirmBoxState, LocationPickerAction, LocationPickerBoxState,
-    PhotoEditorModalState, ReportMessageAction, ReportMessageBoxState, ScheduleBoxAction,
-    ScheduleBoxMode, ScheduleBoxState, ShareContactAction, ShareContactBoxState,
+    AddPollOptionAction, AddPollOptionBoxState, AttachFilesBoxState, BlockFromRepliesAction,
+    BlockFromRepliesBoxState, CreatePollBoxAction, CreatePollBoxState, DeleteConfirmAction,
+    DeleteConfirmBoxState, LocationPickerAction, LocationPickerBoxState, PhotoEditorModalState,
+    ReportMessageAction, ReportMessageBoxState, ScheduleBoxAction, ScheduleBoxMode,
+    ScheduleBoxState, ShareContactAction, ShareContactBoxState,
 };
 use crate::history::compose_extras::{
     InlineBotQueryHook, ReactionsPickerAction, ReactionsPickerState, TRANSLATE_BAR_HEIGHT,
     TranslateBarAction, TranslateBarState, detect_chat_language,
 };
+use crate::history::file_entry::FilePlace;
 use crate::history::inner::{HistoryInnerWidget, InnerEvent};
 use crate::history::mock::MockHistoryStore;
 use crate::history::read_gate::{BackendReadGate, Gated};
@@ -264,7 +279,7 @@ use crate::history::sections_ui::{
     AdminLogSectionWidget, DEFAULT_SECTION_NOW_UNIX, ForumTopicHistoryWidget, ForumTopicsWidget,
     HistorySectionAction, HistorySectionKind, PinnedSectionWidget, RepliesSectionWidget,
     SavedSublistsWidget, ScheduledSectionWidget, SelfForwardsTaggerAction, SelfForwardsTaggerState,
-    SubsectionTabsWidget,
+    SubsectionTabsWidget, section_now_unix,
 };
 use crate::history::theme::HistoryColors;
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
@@ -339,6 +354,24 @@ pub type EmojiPanelCallback = Box<dyn FnMut(PeerId) + Send>;
 /// Events emitted by [`HistoryWidget`] to the parent shell (`MainWidget`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryAction {
+    /// "Save As..." of the message menu: ask for a place and save the file there.
+    SaveFileAs {
+        /// Chat of the message.
+        peer_id: PeerId,
+        /// The message.
+        msg_id: MsgId,
+        /// Suggested file name.
+        file_name: String,
+    },
+    /// A click on a file: download it and open it with the program of the system.
+    OpenFile {
+        /// Chat of the message.
+        peer_id: PeerId,
+        /// The message.
+        msg_id: MsgId,
+        /// Name of the file.
+        file_name: String,
+    },
     /// User clicked the top-left Back button.
     Back,
     /// User clicked the third-column info button (`TopBarWidget::toggleInfoSection`).
@@ -538,6 +571,12 @@ pub struct HistoryWidget {
     location_box: Option<LocationPickerBoxState>,
     contact_box: Option<ShareContactBoxState>,
     attach_box: Option<AttachFilesBoxState>,
+    /// Dialog, drag and drop and clipboard, and what goes with the box they open.
+    desk: attach_desk::FileDesk,
+    files_frame: file_entry::EntryFrame,
+    files_blocked: bool,
+    /// Edits and clipboard pictures of stashed files, by chat.
+    stashed_work: HashMap<PeerId, compose_stash::StashedWork>,
     delete_box: Option<DeleteConfirmBoxState>,
     report_box: Option<ReportMessageBoxState>,
     block_from_replies_box: Option<BlockFromRepliesBoxState>,
@@ -557,6 +596,8 @@ pub struct HistoryWidget {
     join_requests_box: Option<JoinRequestsBoxState>,
     reactions_picker: ReactionsPickerState,
     translate_bar: TranslateBarState,
+    /// Settings > "Translate Entire Chats".
+    translate_chats: bool,
     who_reacted_modal: Option<ReactionsListWidget>,
     seen_by_modal: Option<read_receipts::SeenByModalWidget>,
     unread_things: unread_things::HistoryUnreadThingsWidget,
@@ -650,6 +691,8 @@ pub struct HistoryWidget {
     // WP-38: Compose stash hint/menu & interactive emoji coordinator
     stash_hint: compose_stash::StashHintManager,
     stash_menu_open: bool,
+    /// "Stash message" pressed on keys of the user's own choice this frame.
+    pub stash_requested: bool,
     last_compose_text_for_hint: String,
     emoji_coordinator: emoji_interactions::EmojiInteractionCoordinator,
     geo_provider: Option<std::sync::Arc<dyn tg_platform::geolocation::GeoLocationProvider>>,
@@ -760,6 +803,10 @@ impl HistoryWidget {
             location_box: None,
             contact_box: None,
             attach_box: None,
+            desk: attach_desk::FileDesk::default(),
+            files_frame: file_entry::EntryFrame::default(),
+            files_blocked: false,
+            stashed_work: HashMap::new(),
             delete_box: None,
             report_box: None,
             block_from_replies_box: None,
@@ -775,6 +822,7 @@ impl HistoryWidget {
             join_requests_box: None,
             reactions_picker: ReactionsPickerState::new(),
             translate_bar: TranslateBarState::default(),
+            translate_chats: true,
             who_reacted_modal: None,
             seen_by_modal: None,
             unread_things: unread_things::HistoryUnreadThingsWidget::new(),
@@ -841,6 +889,7 @@ impl HistoryWidget {
             welcome_messages_active: false,
             stash_hint: compose_stash::StashHintManager::new(),
             stash_menu_open: false,
+            stash_requested: false,
             last_compose_text_for_hint: String::new(),
             emoji_coordinator: emoji_interactions::EmojiInteractionCoordinator::new(),
             geo_provider: None,
@@ -914,7 +963,7 @@ impl HistoryWidget {
         self.stash_menu_open = false;
         backend.set_compose_stash(key, current);
         if let Some(restored) = existing {
-            self.apply_compose_stash(restored);
+            self.apply_compose_stash(peer_id, restored);
             self.show_toast("Restored stashed draft", now_secs);
         } else {
             self.compose.text.clear();
@@ -1065,7 +1114,7 @@ impl HistoryWidget {
         stash.has_content().then_some(stash)
     }
 
-    fn apply_compose_stash(&mut self, stash: compose_stash::ComposeStash) {
+    fn apply_compose_stash(&mut self, peer_id: PeerId, stash: compose_stash::ComposeStash) {
         let has_files = stash.has_files();
         let stashed_files = stash.files;
         let caption_text = stash.draft.text.text.clone();
@@ -1087,7 +1136,11 @@ impl HistoryWidget {
             );
             attach.ttl_preset = MediaTtlPreset::from_ttl_seconds(stash.files_ttl_seconds);
             attach.video_drafts_dir = self.video_drafts_dir.clone();
+            if let Some(work) = self.stashed_work.remove(&peer_id) {
+                work.give_back(&mut attach);
+            }
             self.attach_box = Some(attach);
+            self.desk.restored(FilePlace::chat(peer_id));
         }
         if let Some(reply_id) = stash.draft.reply_to {
             let author = stash.reply_author.unwrap_or_else(|| "Message".to_owned());
@@ -1445,6 +1498,16 @@ impl HistoryWidget {
     /// Closes the active Send Files modal ([`AttachFilesBoxState`]), if open.
     pub fn close_attach_box(&mut self) {
         self.attach_box = None;
+    }
+
+    /// The box that picks a place to send (`ChooseAndSendLocation`).
+    fn open_location_box(&mut self, backend: &dyn HistoryBackend) {
+        let country_iso2 = backend.default_location_country_iso2();
+        self.location_box = Some(
+            LocationPickerBoxState::new(backend.nearby_venues())
+                .with_geo_provider(self.active_geo_provider())
+                .with_initial_country(country_iso2.as_deref()),
+        );
     }
 
     /// Opens the Create Checklist modal (`EditTodoListBox`).
@@ -2018,6 +2081,10 @@ impl HistoryWidget {
 
     /// Inserts an emoji or sticker text snippet from `chat_helpers` into the active compose field.
     pub fn insert_emoji_from_panel(&mut self, emoji: &str, now_ms: u64) {
+        if let Some(attach) = &mut self.attach_box {
+            attach.insert_into_caption(emoji);
+            return;
+        }
         self.compose.insert_text(emoji, now_ms);
     }
 
@@ -2253,6 +2320,67 @@ impl HistoryWidget {
         self.draft_sync.saved(self.compose.current_rich_draft());
     }
 
+    /// Puts the files of the box aside (`SendFilesBox::stash`).
+    fn stash_box_files(
+        &mut self,
+        peer_id: PeerId,
+        backend: &mut dyn HistoryBackend,
+        now_secs: f64,
+    ) {
+        let Some(mut box_state) = self.attach_box.take() else {
+            return;
+        };
+        let stash_key = compose_stash::ComposeStashKey::main(peer_id);
+        let work = compose_stash::StashedWork::of(&box_state);
+        match compose_stash::take_stash_from_box(&mut box_state) {
+            Ok(mut stashed) => {
+                self.desk.close();
+                // Match `StashManager::takeFromBox`: carry active composer
+                // reply/forward into the stash, clear composer, store stash,
+                // close the box, and restore any previously stashed draft.
+                if let Some(current) = self.take_current_compose_for_stash() {
+                    if stashed.draft.reply_to.is_none() {
+                        stashed.draft.reply_to = current.draft.reply_to;
+                        stashed.draft.reply_quote = current.draft.reply_quote;
+                        stashed.reply_author = current.reply_author;
+                        stashed.reply_preview = current.reply_preview;
+                    }
+                    if stashed.forward.is_none() {
+                        stashed.forward = current.forward;
+                    }
+                }
+                let previous = backend.compose_stash(stash_key);
+                let before = self.stashed_work.insert(peer_id, work);
+                self.stash_hint.mark_used();
+                self.stash_menu_open = false;
+                self.compose.text.clear();
+                self.compose.rich_edit.clear();
+                self.compose.cancel_mode();
+                backend.save_rich_draft(ThreadKey::Main(peer_id), None);
+                self.draft_sync.saved(self.compose.current_rich_draft());
+                backend.set_compose_stash(stash_key, Some(stashed));
+                if let Some(prev) = previous {
+                    let now_stashed = before.map(|b| self.stashed_work.insert(peer_id, b));
+                    self.apply_compose_stash(peer_id, prev);
+                    if let Some(Some(work)) = now_stashed {
+                        self.stashed_work.insert(peer_id, work);
+                    }
+                    backend.save_rich_draft(
+                        ThreadKey::Main(peer_id),
+                        self.compose.current_rich_draft(),
+                    );
+                    self.draft_sync.saved(self.compose.current_rich_draft());
+                }
+                self.last_compose_text_for_hint = self.compose.text.clone();
+                self.show_toast("Files stashed (Ctrl+S to restore)", now_secs);
+            }
+            Err(err) => {
+                self.attach_box = Some(box_state);
+                self.show_toast(err, now_secs);
+            }
+        }
+    }
+
     /// Sends files, places and contacts as the reply that is open, and closes the reply bar once
     /// something went out. Returns whether everything was sent; a refusal is shown to the user.
     fn send_attachments(
@@ -2300,8 +2428,12 @@ impl HistoryWidget {
     /// audio speed/volume, and send-shortcut preferences.
     pub fn apply_core_settings(&mut self, settings: &tg_core::settings::CoreSettings) {
         self.inner.apply_core_settings(settings);
+        self.translate_chats = settings.translate_chat_enabled;
         self.pull_next_channel
             .set_enabled(settings.pull_to_next_channel);
+        self.compose
+            .spellchecker
+            .set_enabled(settings.spellchecker_enabled);
         let ps = if settings.power_saving_force_all && !settings.ignore_battery_saving {
             tg_core::settings::PowerSavingFlags::ALL
         } else {
@@ -2384,6 +2516,12 @@ impl HistoryWidget {
         self.compose
             .set_business_quick_replies(enabled, shortcuts.clone());
         self.business_quick_replies_override = Some((enabled, shortcuts));
+    }
+
+    /// The open "Schedule message" / "Set reminder" box.
+    #[must_use]
+    pub const fn schedule_box(&self) -> Option<&ScheduleBoxState> {
+        self.schedule_box.as_ref()
     }
 
     /// Sets whether Telegram Premium limits are active (`2048` caption chars / `400` saved GIFs).
@@ -2630,11 +2768,14 @@ impl HistoryWidget {
                 .and_then(|now| i32::try_from(now).ok())
                 .unwrap_or(DEFAULT_SECTION_NOW_UNIX + now_secs.floor() as i32);
             self.monoforum_section.sync_field_owner(mf_peer, backend);
+            let place = self.direct_place(mf_peer);
+            self.begin_files(ui, rect, place, backend, now_secs);
             self.give_back_to_direct_messages(mf_peer, mf_admin, now_unix, backend, now_secs);
             let event = backend.as_layer233_extras_mut().and_then(|ex| {
                 self.monoforum_section
                     .show(ui, rect, mf_peer, mf_title, mf_admin, now_unix, &colors, ex)
             });
+            self.end_files(ui, place, &colors, backend, now_secs);
             if let Some(wait) = self
                 .monoforum_section
                 .save_field_when_due(backend, now_ms_u64)
@@ -2661,6 +2802,8 @@ impl HistoryWidget {
         }
         if let Some(section) = self.active_section {
             self.give_back_to_section(section, backend, now_secs);
+            let place = Self::section_place(section);
+            self.begin_files(ui, rect, place, backend, now_secs);
             let sec_action = match section {
                 HistorySectionKind::Main(_) => {
                     self.active_section = None;
@@ -2711,6 +2854,7 @@ impl HistoryWidget {
                     self.admin_log.show(ui, rect, sp, backend, &colors)
                 }
             };
+            self.end_files(ui, place, &colors, backend, now_secs);
             if let Some(sa) = sec_action {
                 match sa {
                     HistorySectionAction::Back => self.active_section = None,
@@ -2816,6 +2960,7 @@ impl HistoryWidget {
             // loads they wait: the page includes them.
             self.sync_live_history_updates(peer_id, &peer_info, backend, ui.ctx());
         }
+        self.begin_files(ui, rect, Some(FilePlace::chat(peer_id)), backend, now_secs);
         self.give_back_to_chat(peer_id, backend, now_secs);
         self.sync_open_chat_draft(peer_id, backend, now_ms_u64);
         self.restore_forward_bar(peer_id, backend, now_secs);
@@ -3075,7 +3220,7 @@ impl HistoryWidget {
                         self.delete_box = Some(self.delete_box_for(
                             ids,
                             &peer_info,
-                            bot_snapshot.is_some(),
+                            delete_box::is_bot_chat(bot_snapshot.as_ref()),
                             backend.current_unix_time().unwrap_or_else(|| {
                                 i64::from(DEFAULT_SECTION_NOW_UNIX) + now_secs.floor() as i64
                             }),
@@ -3214,8 +3359,13 @@ impl HistoryWidget {
                     }
                     ContactStatusEvent::ToggleBlock => {
                         self.contact_status_report_confirm_peer = None;
-                        backend.toggle_block_peer(peer_id);
-                        self.show_toast("Updated block status", now_secs);
+                        let told = match backend.toggle_block_peer(peer_id) {
+                            Ok(_) => "Updated block status".to_owned(),
+                            Err(err) => {
+                                tg_app_core::user_error::refused_text("contacts.block", &err)
+                            }
+                        };
+                        self.show_toast(told, now_secs);
                     }
                     ContactStatusEvent::ReportSpam => {
                         self.contact_status_report_confirm_peer = Some(peer_id);
@@ -3253,9 +3403,10 @@ impl HistoryWidget {
         let peer_tr_disabled = backend.peer_translations_disabled(peer_id);
         let do_not_translate = backend.do_not_translate_languages();
         let target_lang = backend.target_translation_language();
-        if self
-            .translate_bar
-            .should_show(detected_lang, peer_tr_disabled, &do_not_translate)
+        if self.translate_chats
+            && self
+                .translate_bar
+                .should_show(detected_lang, peer_tr_disabled, &do_not_translate)
         {
             let tr_rect = Rect::from_min_size(
                 Pos2::new(rect.left(), list_top),
@@ -3837,7 +3988,7 @@ impl HistoryWidget {
                     egui::Key::S,
                 ))
             });
-        if ctrl_s_pressed {
+        if std::mem::take(&mut self.stash_requested) || ctrl_s_pressed {
             let _ = self.exchange_compose_stash(peer_id, backend, now_secs);
         }
         let stash_bottom_offset = unread_things::HistoryUnreadThingsWidget::stack_top_offset(
@@ -3861,15 +4012,27 @@ impl HistoryWidget {
                 }
                 compose_stash::StashMenuAction::Delete => {
                     backend.set_compose_stash(stash_key, None);
+                    self.stashed_work.remove(&peer_id);
                     self.show_toast("Stashed draft deleted", now_secs);
                 }
                 compose_stash::StashMenuAction::Send
                 | compose_stash::StashMenuAction::SendSilent => {
-                    let silent = matches!(stash_act, compose_stash::StashMenuAction::SendSilent);
-                    let left = self.send_compose_stash(
-                        peer_id, &peer_info, stashed, silent, backend, now_secs,
-                    );
-                    backend.set_compose_stash(stash_key, left);
+                    if self
+                        .stashed_work
+                        .get(&peer_id)
+                        .is_some_and(|work| stashed.has_files() && work.is_needed())
+                    {
+                        // Edited files go through the box, which knows the edits.
+                        let _ = self.exchange_compose_stash(peer_id, backend, now_secs);
+                        self.show_toast("Check the files and press Send.", now_secs);
+                    } else {
+                        let silent =
+                            matches!(stash_act, compose_stash::StashMenuAction::SendSilent);
+                        let left = self.send_compose_stash(
+                            peer_id, &peer_info, stashed, silent, backend, now_secs,
+                        );
+                        backend.set_compose_stash(stash_key, left);
+                    }
                 }
                 compose_stash::StashMenuAction::Schedule => {
                     let _ = self.exchange_compose_stash(peer_id, backend, now_secs);
@@ -3908,6 +4071,9 @@ impl HistoryWidget {
         if let Some((enabled, ref shortcuts)) = self.business_quick_replies_override {
             self.compose
                 .set_business_quick_replies(enabled, shortcuts.clone());
+        } else if let Some(shortcuts) = backend.business_quick_replies() {
+            self.compose
+                .set_business_quick_replies(!shortcuts.is_empty(), shortcuts);
         } else {
             let (is_business, shortcuts) = AppBusinessHost::quick_replies_snapshot(ui.ctx());
             self.compose
@@ -3930,6 +4096,7 @@ impl HistoryWidget {
             use_rich_inline_results: has_bots_backend,
             palette,
         };
+        self.compose.covered = self.attach_box.is_some();
         let compose_events = if self.search_open {
             let members = || backend.chat_mention_candidates(peer_id);
             let can_choose_from =
@@ -4010,6 +4177,8 @@ impl HistoryWidget {
                 Some(bot_chrome),
             )
         };
+        // Pressed while something else covers the field: it must not wait for the next chat.
+        self.compose.pending_shortcut = None;
         if is_broadcast_channel {
             // `PullToNextChannel::HintOverlay` covers everything below the list.
             let below_list = Rect::from_min_max(
@@ -4150,7 +4319,23 @@ impl HistoryWidget {
                     now_secs,
                 ),
                 ComposeEvent::AttachClicked => {
-                    self.open_attach_box(slow_mode.seconds > 0);
+                    self.attach_pressed(
+                        FilePlace::chat(peer_id),
+                        None,
+                        &*backend,
+                        ui.ctx(),
+                        now_secs,
+                    );
+                }
+                ComposeEvent::AttachPhotoOrVideo | ComposeEvent::AttachFile => {
+                    let as_photos = matches!(cev, ComposeEvent::AttachPhotoOrVideo);
+                    self.attach_pressed(
+                        FilePlace::chat(peer_id),
+                        Some(as_photos),
+                        &*backend,
+                        ui.ctx(),
+                        now_secs,
+                    );
                 }
                 ComposeEvent::OpenRichEditor => {
                     self.close_article(backend);
@@ -4186,12 +4371,7 @@ impl HistoryWidget {
                     action = Some(HistoryAction::OpenMusicAttach(peer_id));
                 }
                 ComposeEvent::OpenLocationPicker => {
-                    let provider = self.active_geo_provider();
-                    let country_iso2 = backend.default_location_country_iso2();
-                    let picker = LocationPickerBoxState::new(backend.nearby_venues())
-                        .with_geo_provider(provider)
-                        .with_initial_country(country_iso2.as_deref());
-                    self.location_box = Some(picker);
+                    self.open_location_box(&*backend);
                 }
                 ComposeEvent::OpenShareContact => {
                     self.contact_box = Some(ShareContactBoxState::new(backend.contacts()));
@@ -4204,7 +4384,7 @@ impl HistoryWidget {
                     };
                     self.schedule_box = Some(ScheduleBoxState::new(
                         mode,
-                        DEFAULT_SECTION_NOW_UNIX,
+                        section_now_unix(backend),
                         can_send_when_online,
                         peer_info.summary.title.clone(),
                     ));
@@ -4327,7 +4507,26 @@ impl HistoryWidget {
                         now_secs,
                     );
                 }
+                ComposeEvent::ToggleMute => {
+                    let _ = backend.toggle_mute(peer_id);
+                }
+                ComposeEvent::JoinChat => match backend.join_chat(peer_id) {
+                    Ok(()) => self.reload_active_peer(backend),
+                    Err(err) => self.show_send_failure(&err, peer_info.summary.kind, now_secs),
+                },
                 ComposeEvent::SendQuickReply(shortcut) => {
+                    if let Some(sent) = backend.send_own_quick_reply(peer_id, &shortcut) {
+                        match sent {
+                            Ok(()) => {
+                                backend.record_slow_mode_send(peer_id, now_unix_i64);
+                                self.reload_active_peer(backend);
+                            }
+                            Err(err) => {
+                                self.show_send_failure(&err, peer_info.summary.kind, now_secs);
+                            }
+                        }
+                        continue;
+                    }
                     let count = self.send_quick_reply_shortcut(
                         peer_id,
                         peer_info.summary.kind,
@@ -4366,6 +4565,12 @@ impl HistoryWidget {
                         });
                     }
                 },
+                ComposeEvent::OpenScheduled => {
+                    self.open_section(HistorySectionKind::Scheduled {
+                        peer_id,
+                        topic_root_id: None,
+                    });
+                }
                 ComposeEvent::ToggleReplyKeyboard => {
                     self.reply_keyboard.toggle_visible();
                 }
@@ -4441,7 +4646,6 @@ impl HistoryWidget {
                 bot_peer_kind,
                 bot_snapshot.as_ref(),
                 &bot_commands,
-                slow_mode.seconds > 0,
                 backend,
                 palette,
                 now_secs,
@@ -4914,12 +5118,35 @@ impl HistoryWidget {
                     return None;
                 }
                 if req.requires_password {
-                    self.bot_modal = Some(BotModalBox::CallbackPassword {
-                        request: req,
-                        button_text: act.button.text,
-                        password_input: String::new(),
-                        error: None,
-                    });
+                    let tried = backend
+                        .as_bots_backend_mut()?
+                        .try_callback_without_password(&req);
+                    let err = match tried {
+                        Ok(answer) => {
+                            return self.apply_bot_callback_answer(
+                                &req,
+                                &answer,
+                                bot_id,
+                                &bot_name,
+                                bot_verified,
+                                bot_trusted_for_game,
+                                now_secs,
+                            );
+                        }
+                        Err(err) => err,
+                    };
+                    self.bot_modal =
+                        Some(match tg_app_core::user_error::bot_password_blocked(&err) {
+                            Some((title, message)) => BotModalBox::CallbackAlert {
+                                bot_name: title,
+                                message,
+                            },
+                            None => BotModalBox::CallbackPassword {
+                                request: req,
+                                password_input: String::new(),
+                                error: None,
+                            },
+                        });
                     return None;
                 }
                 let cache_key = CallbackCacheKey {
@@ -5037,12 +5264,7 @@ impl HistoryWidget {
                 Some(HistoryAction::Toast(format!("Copied: {text}")))
             }
             BotButtonAction::OpenUserProfile { user_id } => {
-                let name = backend.as_bots_backend().map_or_else(
-                    || format!("User #{}", user_id.0),
-                    |b| b.resolve_user_name(user_id),
-                );
-                self.show_toast(format!("Profile: {name}"), now_secs);
-                None
+                Some(HistoryAction::OpenPeerProfile(PeerId::from_user(user_id.0)))
             }
             BotButtonAction::OpenCheckout { item_id } => {
                 let msg_id = MsgId(item_id.msg.0);
@@ -5207,7 +5429,6 @@ impl HistoryWidget {
         bot_peer_kind: tg_bots::stand_in::PeerKind,
         bot_snapshot: Option<&BotChatSnapshot>,
         bot_commands: &[tg_bots::commands::BotCommand],
-        slow_mode_active: bool,
         backend: &mut dyn HistoryBackend,
         palette: &Palette,
         now_secs: f64,
@@ -5327,10 +5548,11 @@ impl HistoryWidget {
                     InlineResultsEvent::SwitchPm { bot_id, button } => {
                         self.inline_results.visible = false;
                         match button {
-                            SwitchPmButton::StartPm {
-                                text, start_param, ..
-                            } => {
-                                self.show_toast(format!("{text} (/start {start_param})"), now_secs);
+                            // `SwitchPmHandler`: the bot's chat with its START button.
+                            SwitchPmButton::StartPm { start_param, .. } => {
+                                let bot = PeerId::from_user(bot_id.0);
+                                self.set_bot_start_token(bot, start_param);
+                                out_action = Some(HistoryAction::OpenNextUnreadChannel(bot));
                             }
                             SwitchPmButton::WebView { text, url } => {
                                 self.show_toast(format!("Opening {text}..."), now_secs);
@@ -5421,13 +5643,13 @@ impl HistoryWidget {
                 return None;
             }
             if let Some(store) = backend.as_bots_backend().map(|b| b.load_attach_menu()) {
-                let pop_h = 310.0_f32.min((list_rect.height() - 16.0).max(160.0));
+                let pop_h = 412.0_f32.min((list_rect.height() - 16.0).max(160.0));
                 let pop_pos = Pos2::new(
                     list_rect.left() + 12.0,
                     (compose_rect.top() - pop_h - 6.0).max(list_rect.top() + 8.0),
                 );
                 let mut attach_ev = None;
-                egui::Area::new(egui::Id::unique(("tg_hist_bot_attach", peer_id.0)))
+                let menu = egui::Area::new(egui::Id::unique(("tg_hist_bot_attach", peer_id.0)))
                     .order(egui::Order::Foreground)
                     .fixed_pos(pop_pos)
                     .show(ui.ctx(), |ui| {
@@ -5439,6 +5661,9 @@ impl HistoryWidget {
                             palette,
                         );
                     });
+                if self.compose.left_attach_menu(ui, menu.response.rect) {
+                    self.bot_attach_open = false;
+                }
                 if let Some(ev) = attach_ev {
                     match ev {
                         AttachMenuPopupEvent::StandardAttach(kind) => {
@@ -5450,11 +5675,26 @@ impl HistoryWidget {
                                 "Checklist" => {
                                     self.open_create_todo_box();
                                 }
+                                "Article" => {
+                                    self.close_article(backend);
+                                    self.open_article(peer_id, &*backend);
+                                }
+                                "Location" => self.open_location_box(&*backend),
+                                "Contact" => {
+                                    self.contact_box =
+                                        Some(ShareContactBoxState::new(backend.contacts()));
+                                }
                                 "Music" => {
                                     out_action = Some(HistoryAction::OpenMusicAttach(peer_id));
                                 }
                                 _ => {
-                                    self.open_attach_box(slow_mode_active);
+                                    self.attach_pressed(
+                                        FilePlace::chat(peer_id),
+                                        Some(kind == "Photo or Video"),
+                                        &*backend,
+                                        ui.ctx(),
+                                        now_secs,
+                                    );
                                 }
                             }
                         }
@@ -5542,7 +5782,6 @@ impl HistoryWidget {
             return None;
         };
 
-        let now_ms_u64 = (now_secs * 1000.0).max(0.0) as u64;
         match outcome {
             BotModalOutcome::Closed => {
                 self.pending_game_url_bot = None;
@@ -5624,10 +5863,31 @@ impl HistoryWidget {
                     }
                 }
             }
-            BotModalOutcome::CallbackPasswordSubmitted { request, .. } => self
-                .execute_bot_callback_now(
-                    &request, peer_id, "Bot", false, false, backend, now_secs, now_ms_u64,
-                ),
+            BotModalOutcome::CallbackPasswordSubmitted { request, password } => {
+                let sent = backend
+                    .as_bots_backend_mut()?
+                    .send_callback_query_with_password(&request, &password);
+                match sent {
+                    Ok(answer) => {
+                        let title = backend
+                            .peer_info(peer_id)
+                            .map(|info| info.summary.title)
+                            .unwrap_or_default();
+                        self.apply_bot_callback_answer(
+                            &request, &answer, peer_id, &title, false, false, now_secs,
+                        )
+                    }
+                    Err(err) => {
+                        // The box stays with the reason (`PasscodeBox::setPasswordFail`).
+                        self.bot_modal = Some(BotModalBox::CallbackPassword {
+                            request,
+                            password_input: String::new(),
+                            error: Some(tg_app_core::user_error::bot_password_failed(&err)),
+                        });
+                        None
+                    }
+                }
+            }
             BotModalOutcome::SharePhoneConfirmed(item_id) => {
                 let ok = backend
                     .as_bots_backend_mut()
@@ -5851,7 +6111,7 @@ impl HistoryWidget {
                     self.delete_box = Some(self.delete_box_for(
                         msg_ids,
                         peer_info,
-                        bot_snapshot.is_some(),
+                        delete_box::is_bot_chat(bot_snapshot),
                         backend.current_unix_time().unwrap_or_else(|| {
                             i64::from(DEFAULT_SECTION_NOW_UNIX) + now_secs.floor() as i64
                         }),
@@ -5976,8 +6236,22 @@ impl HistoryWidget {
                         album_index,
                     });
                 }
-                InnerEvent::SaveAs { file_name, .. } => {
-                    self.show_toast(format!("Save As: {file_name}"), now_secs);
+                InnerEvent::OpenPeer(peer) => {
+                    out_action = Some(HistoryAction::OpenPeerProfile(peer));
+                }
+                InnerEvent::SaveAs { msg_id, file_name } => {
+                    out_action = Some(HistoryAction::SaveFileAs {
+                        peer_id,
+                        msg_id,
+                        file_name,
+                    });
+                }
+                InnerEvent::OpenFile { msg_id, file_name } => {
+                    out_action = Some(HistoryAction::OpenFile {
+                        peer_id,
+                        msg_id,
+                        file_name,
+                    });
                 }
                 InnerEvent::SaveGif(msg_id) => {
                     if self.try_save_gif(msg_id, now_secs)
@@ -6952,174 +7226,13 @@ impl HistoryWidget {
             self.contact_box = None;
         }
 
-        if let Some(ref mut box_state) = self.attach_box
-            && let Some(ev) = box_state.show(ui, colors)
-        {
-            match ev {
-                AttachFilesAction::Send(sub) => {
-                    if !self.check_caption_length_limit(&sub.caption) {
-                        // Opened PremiumLimitsView(CaptionLength); keep attach box open.
-                    } else if sub.ttl_seconds.is_some() && !sub.can_have_timer() {
-                        // The box stays: nothing goes out without the timer that was chosen.
-                        self.show_toast(
-                            "Only photos and videos can have a timer. Send them as photos, \
-                             or turn the timer off.",
-                            now_secs,
-                        );
-                    } else {
-                        let mut caption_pending = (!sub.caption.is_empty()).then(|| {
-                            crate::history::text_bridge::parse_compose_markdown(&sub.caption)
-                        });
-                        let mut requests = Vec::new();
-                        for group in sub.groups {
-                            if group.files.len() > 1
-                                && group.album_type == tg_chat::media_prepare::AlbumType::PhotoVideo
-                                // With a timer every file is a message of its own.
-                                && sub.ttl_seconds.is_none()
-                            {
-                                let items = group
-                                    .files
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, f)| AlbumItem {
-                                        msg_id: MsgId(9800 + i as i32),
-                                        width: f.shown_dimensions.width.max(320),
-                                        height: f.shown_dimensions.height.max(240),
-                                        stripped_thumb: None,
-                                        fallback_rgb: ([0x4A, 0x8F, 0xC4], [0x2A, 0x50, 0x7A]),
-                                        video_duration_secs: None,
-                                        label: f.path.clone(),
-                                    })
-                                    .collect();
-                                let req = SendMessageExtended {
-                                    text: caption_pending.take().unwrap_or_default(),
-                                    media: Some(HistoryMedia::Album(items)),
-                                    spoiler: sub.spoiler,
-                                    ..SendMessageExtended::default()
-                                };
-                                requests.push(req);
-                            } else {
-                                for file in group.files {
-                                    let media = if sub.way.send_images_as_photos()
-                                        && file.file_type
-                                            == tg_chat::media_prepare::PreparedFileType::Photo
-                                    {
-                                        HistoryMedia::Photo(PhotoAttachment {
-                                            width: file.shown_dimensions.width.max(320),
-                                            height: file.shown_dimensions.height.max(240),
-                                            stripped_thumb: None,
-                                            fallback_rgb: ([0x4E, 0x90, 0xC8], [0x26, 0x4D, 0x73]),
-                                            file_name: file.path.clone(),
-                                            size_bytes: file.size.max(0) as u64,
-                                        })
-                                    } else if file.file_type
-                                        == tg_chat::media_prepare::PreparedFileType::Video
-                                        || file.mime.starts_with("video/")
-                                    {
-                                        let vmods = sub.edited_videos.get(&file.path);
-                                        let dur_secs = vmods.map_or(12, |m| {
-                                            if m.till_ms > m.from_ms {
-                                                ((m.till_ms - m.from_ms) / 1000).max(1) as u32
-                                            } else {
-                                                12
-                                            }
-                                        });
-                                        HistoryMedia::Video(VideoAttachment {
-                                            width: file.shown_dimensions.width.max(320),
-                                            height: file.shown_dimensions.height.max(180),
-                                            duration_secs: dur_secs,
-                                            size_bytes: file.size.max(0) as u64,
-                                            is_gif: vmods.is_some_and(|m| m.gif),
-                                            stripped_thumb: None,
-                                            fallback_rgb: ([0x3D, 0x6E, 0x9E], [0x1D, 0x35, 0x52]),
-                                            file_name: file.path.clone(),
-                                        })
-                                    } else {
-                                        HistoryMedia::Document(DocumentAttachment {
-                                            file_name: file.path.clone(),
-                                            size_bytes: file.size.max(0) as u64,
-                                            mime_type: file.mime.clone(),
-                                            thumb_rgb: None,
-                                        })
-                                    };
-                                    let video_cover_jpeg =
-                                        sub.video_covers.get(&file.path).cloned();
-                                    let req = SendMessageExtended {
-                                        text: caption_pending.take().unwrap_or_default(),
-                                        media: Some(media),
-                                        ttl_seconds: sub.ttl_seconds,
-                                        spoiler: sub.spoiler,
-                                        video_cover_jpeg,
-                                        ..SendMessageExtended::default()
-                                    };
-                                    requests.push(req);
-                                }
-                            }
-                        }
-                        self.attach_box = None;
-                        if self.send_attachments(
-                            peer_id,
-                            requests,
-                            backend,
-                            peer_info.summary.kind,
-                            now_secs,
-                        ) {
-                            self.show_toast("Files sent", now_secs);
-                        }
-                    }
-                }
-                AttachFilesAction::StashFiles => {
-                    let stash_key = compose_stash::ComposeStashKey::main(peer_id);
-                    match compose_stash::take_stash_from_box(box_state) {
-                        Ok(mut stashed) => {
-                            // Match `StashManager::takeFromBox`: carry active composer
-                            // reply/forward into the stash, clear composer, store stash,
-                            // close the box, and restore any previously stashed draft.
-                            if let Some(current) = self.take_current_compose_for_stash() {
-                                if stashed.draft.reply_to.is_none() {
-                                    stashed.draft.reply_to = current.draft.reply_to;
-                                    stashed.draft.reply_quote = current.draft.reply_quote;
-                                    stashed.reply_author = current.reply_author;
-                                    stashed.reply_preview = current.reply_preview;
-                                }
-                                if stashed.forward.is_none() {
-                                    stashed.forward = current.forward;
-                                }
-                            }
-                            let previous = backend.compose_stash(stash_key);
-                            self.stash_hint.mark_used();
-                            self.stash_menu_open = false;
-                            self.compose.text.clear();
-                            self.compose.rich_edit.clear();
-                            self.compose.cancel_mode();
-                            backend.save_rich_draft(ThreadKey::Main(peer_id), None);
-                            self.draft_sync.saved(self.compose.current_rich_draft());
-                            backend.set_compose_stash(stash_key, Some(stashed));
-                            self.attach_box = None;
-                            if let Some(prev) = previous {
-                                self.apply_compose_stash(prev);
-                                backend.save_rich_draft(
-                                    ThreadKey::Main(peer_id),
-                                    self.compose.current_rich_draft(),
-                                );
-                                self.draft_sync.saved(self.compose.current_rich_draft());
-                            }
-                            self.last_compose_text_for_hint = self.compose.text.clone();
-                            self.show_toast("Files stashed (Ctrl+S to restore)", now_secs);
-                        }
-                        Err(err) => {
-                            self.show_toast(err, now_secs);
-                        }
-                    }
-                }
-                AttachFilesAction::CaptionLimitExceeded { .. } => {
-                    self.open_premium_limits(PremiumLimitKind::CaptionLength);
-                }
-                AttachFilesAction::Cancelled => {
-                    self.attach_box = None;
-                }
-            }
-        }
+        self.end_files(
+            ui,
+            Some(FilePlace::chat(peer_id)),
+            colors,
+            backend,
+            now_secs,
+        );
 
         if let Some(ref mut box_state) = self.delete_box
             && let Some(ev) = box_state.show(ui, colors)
@@ -7297,7 +7410,7 @@ impl HistoryWidget {
             && let Some(ev) = box_state.show(ui, colors)
         {
             if let sponsored::AboutSponsoredBoxAction::OpenAdsPlatform(url) = ev {
-                self.show_toast(format!("Opening {url}"), now_secs);
+                out_action = Some(HistoryAction::OpenLink(url));
             }
             self.about_sponsored_box = None;
         }
@@ -7597,7 +7710,7 @@ impl HistoryWidget {
                     self.who_reacted_modal = Some(modal);
                 }
                 Some(ReactionsListAction::OpenPeer(target_peer)) => {
-                    self.show_toast(format!("Peer #{}", target_peer.bare()), now_secs);
+                    out_action = Some(HistoryAction::OpenPeerProfile(target_peer));
                 }
                 Some(ReactionsListAction::TogglePaidPrivacy(privacy)) => {
                     if let Some(ch) = backend.as_chat_helpers_backend_mut() {
@@ -7805,7 +7918,7 @@ impl HistoryWidget {
                     self.poll_voters_modal = Some(modal);
                 }
                 Some(PollVotersAction::OpenPeer(target_peer)) => {
-                    self.show_toast(format!("Voter #{}", target_peer.bare()), now_secs);
+                    out_action = Some(HistoryAction::OpenPeerProfile(target_peer));
                 }
                 Some(PollVotersAction::ReloadResults) => {
                     match backend.reload_poll_results(modal.peer_id, modal.msg_id) {
@@ -7969,7 +8082,8 @@ impl HistoryWidget {
         let Some(message) = tg_app_core::user_error::visible_toast_text(message.into()) else {
             return;
         };
-        self.status_toast = Some((message, now_secs + 2.6));
+        let until = now_secs + tg_app_core::ui_toast::seconds(&message);
+        self.status_toast = Some((message, until));
     }
 
     fn paint_status_toast(&mut self, ui: &mut Ui, list_rect: Rect, now_secs: f64) {
@@ -7980,27 +8094,10 @@ impl HistoryWidget {
             self.status_toast = None;
             return;
         }
-        let galley =
-            ui.painter()
-                .layout_no_wrap(text.clone(), FontId::proportional(12.5), Color32::WHITE);
-        let size = Vec2::new(galley.size().x + 24.0, galley.size().y + 12.0);
-        let pill = Rect::from_center_size(
-            Pos2::new(list_rect.center().x, list_rect.bottom() - 26.0),
-            size,
-        );
-        ui.painter().rect_filled(
-            pill,
-            CornerRadius::same(14),
-            Color32::from_rgba_unmultiplied(28, 32, 36, 224),
-        );
-        ui.painter().galley(
-            Pos2::new(
-                pill.center().x - galley.size().x * 0.5,
-                pill.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            Color32::WHITE,
-        );
+        // Over an open box too: its notes are about the box.
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tg_chat_note"));
+        let painter = ui.ctx().layer_painter(layer).with_clip_rect(list_rect);
+        tg_app_core::ui_toast::paint(&painter, list_rect, text);
         ui.ctx().request_repaint();
     }
 

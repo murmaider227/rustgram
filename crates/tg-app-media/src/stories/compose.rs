@@ -14,11 +14,8 @@ use egui::{
     Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Margin, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
 };
-use tg_data::peer::GeoPoint;
 use tg_data::{FullStoryId, PeerId, ReactionId, TimeId};
-use tg_stories::{
-    Story, StoryArea, StoryLocation, StoryPrivacy, SuggestedReaction, UrlArea, WeatherArea,
-};
+use tg_stories::{Story, StoryArea, StoryPrivacy, SuggestedReaction, UrlArea, WeatherArea};
 use tg_text::{EntityInText, EntityType, TextWithEntities as UiText};
 
 use crate::stories::backend::{
@@ -28,7 +25,6 @@ use crate::stories::backend::{
 };
 use crate::stories::layout::format_story_timestamp;
 use crate::stories::media_loader::decode_photo_via_tg_media;
-use crate::stories::mock::{GradientPreset, generate_gradient_story_png};
 use crate::stories::strip::paint_avatar_circle;
 
 /// Standard story caption length limit for non-Premium accounts (`200` UTF-16 code units).
@@ -1112,8 +1108,6 @@ pub enum MediaAreaEditorKind {
     Reaction,
     /// Clickable URL sticker (`MediaAreaUrl`).
     Link,
-    /// Geo/venue location sticker (`MediaAreaVenue` / `MediaAreaGeoPoint`).
-    Location,
     /// Weather sticker (`MediaAreaWeather`).
     Weather,
 }
@@ -1181,14 +1175,6 @@ pub struct SendStoryBox {
     pub draft_reaction_flipped: bool,
     /// Draft URL input for attaching a URL area.
     pub draft_url: String,
-    /// Draft location title.
-    pub draft_location_title: String,
-    /// Draft location city.
-    pub draft_location_city: String,
-    /// Draft location latitude.
-    pub draft_location_lat: f64,
-    /// Draft location longitude.
-    pub draft_location_lon: f64,
     /// Draft weather emoji.
     pub draft_weather_emoji: String,
     /// Draft weather ARGB color.
@@ -1234,10 +1220,6 @@ impl SendStoryBox {
             draft_reaction_dark: false,
             draft_reaction_flipped: false,
             draft_url: String::new(),
-            draft_location_title: String::new(),
-            draft_location_city: String::new(),
-            draft_location_lat: 47.6062,
-            draft_location_lon: -122.3321,
             draft_weather_emoji: COMPOSER_WEATHER_PRESETS[0].0.to_owned(),
             draft_weather_color: COMPOSER_WEATHER_PRESETS[0].1,
             draft_weather_celsius: 22.0,
@@ -1307,28 +1289,6 @@ impl SendStoryBox {
         let loaded = load_story_media_from_path(path)?;
         self.set_media(loaded);
         Ok(())
-    }
-
-    /// Attaches a procedurally generated sample story photo PNG (useful for quick local preview
-    /// and headless UI tests).
-    pub fn attach_sample_photo(&mut self) {
-        let png = generate_gradient_story_png(
-            360,
-            640,
-            GradientPreset {
-                top: [0x14, 0x28, 0x50],
-                mid: [0x2A, 0x6F, 0x97],
-                bottom: [0x61, 0xA5, 0xC2],
-                accent: [0xFF, 0xD1, 0x66],
-                orb_x: 0.7,
-                orb_y: 0.3,
-                stripes: true,
-            },
-        );
-        self.set_media(StoryUploadMedia::Photo {
-            bytes: png,
-            file_name: "sample_story.png".to_owned(),
-        });
     }
 
     /// Applies a formatting [`EntityType`] span across the entire current caption text
@@ -1806,9 +1766,6 @@ impl SendStoryBox {
                             {
                                 self.error_message = Some(err);
                             }
-                            if ui.button("Sample Photo").clicked() {
-                                self.attach_sample_photo();
-                            }
                             if ui
                                 .add_enabled(self.media.is_some(), egui::Button::new("Clear"))
                                 .clicked()
@@ -2105,7 +2062,6 @@ impl SendStoryBox {
                         for (tab, label) in [
                             (MediaAreaEditorKind::Reaction, "Reaction"),
                             (MediaAreaEditorKind::Link, "Link"),
-                            (MediaAreaEditorKind::Location, "Location"),
                             (MediaAreaEditorKind::Weather, "Weather"),
                         ] {
                             let active = self.area_tab == tab;
@@ -2186,50 +2142,6 @@ impl SendStoryBox {
                                         );
                                         self.areas.url_areas.push(UrlArea { area, url });
                                         self.draft_url.clear();
-                                    }
-                                }
-                            });
-                        }
-                        MediaAreaEditorKind::Location => {
-                            ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    Vec2::new(130.0, 24.0),
-                                    TextEdit::singleline(&mut self.draft_location_title)
-                                        .background_color(Color32::from_rgb(0x12, 0x18, 0x1F))
-                                        .text_color(Color32::WHITE)
-                                        .hint_text("Place title"),
-                                );
-                                ui.add_sized(
-                                    Vec2::new(110.0, 24.0),
-                                    TextEdit::singleline(&mut self.draft_location_city)
-                                        .background_color(Color32::from_rgb(0x12, 0x18, 0x1F))
-                                        .text_color(Color32::WHITE)
-                                        .hint_text("City"),
-                                );
-                                if ui.button("Add Location").clicked() {
-                                    let title = self.draft_location_title.trim().to_owned();
-                                    if !title.is_empty() {
-                                        let area = StoryArea::from_tl_coords(
-                                            f64::from(self.draft_area_x_pct),
-                                            f64::from(self.draft_area_y_pct),
-                                            52.0,
-                                            8.5,
-                                            0.0,
-                                            Some(14.0),
-                                        );
-                                        self.areas.locations.push(StoryLocation {
-                                            area,
-                                            point: GeoPoint {
-                                                lat: self.draft_location_lat,
-                                                lon: self.draft_location_lon,
-                                                accuracy_radius: Some(50),
-                                            },
-                                            title,
-                                            city: self.draft_location_city.trim().to_owned(),
-                                            ..StoryLocation::default()
-                                        });
-                                        self.draft_location_title.clear();
-                                        self.draft_location_city.clear();
                                     }
                                 }
                             });

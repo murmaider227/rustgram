@@ -714,28 +714,6 @@ impl ChatbotsView {
                     if resp.changed() {
                         self.search_result = backend.search_business_bots(&self.username_query);
                     }
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new("Try:")
-                                .size(11.0)
-                                .color(palette.window_sub_text_fg),
-                        );
-                        for sample in ["@DeskAssistBot", "@BookingFlowBot", "@BasicPingBot"] {
-                            if pill_button(
-                                ui,
-                                sample,
-                                palette.window_bg_over,
-                                palette.window_active_text_fg,
-                                Some(palette.divider),
-                            )
-                            .clicked()
-                            {
-                                self.username_query = sample.to_owned();
-                                self.search_result = backend.search_business_bots(sample);
-                            }
-                        }
-                    });
                     ui.add_space(8.0);
 
                     match self.search_result.state {

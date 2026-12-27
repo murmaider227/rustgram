@@ -135,6 +135,7 @@ pub struct FieldAutocompleteView {
     dismissed_query: Option<String>,
     visible_since: Option<f64>,
     features: ComposeFeatures,
+    suggest_emoji: bool,
     sticker_cache: StickerMediaCache,
 }
 
@@ -154,6 +155,7 @@ impl FieldAutocompleteView {
             dismissed_query: None,
             visible_since: None,
             features: ComposeFeatures::default(),
+            suggest_emoji: true,
             sticker_cache: StickerMediaCache::new(),
         }
     }
@@ -161,6 +163,12 @@ impl FieldAutocompleteView {
     /// Overrides the [`ComposeFeatures`] flags controlling which autocomplete triggers are active.
     pub fn set_features(&mut self, features: ComposeFeatures) {
         self.features = features;
+    }
+
+    /// Settings > "Suggest emoji replacements" and "Suggest popular stickers by emoji".
+    pub fn apply_core_settings(&mut self, settings: &tg_core::CoreSettings) {
+        self.suggest_emoji = settings.suggest_emoji;
+        self.features.suggest_stickers_by_emoji = settings.suggest_stickers_by_emoji;
     }
 
     /// Returns the currently active [`AutocompleteRows`].
@@ -292,6 +300,7 @@ impl FieldAutocompleteView {
                         return AutocompleteRows::BotCommands { query: q, rows };
                     }
                 }
+                AutocompleteKind::EmojiKeyword if !self.suggest_emoji => {}
                 AutocompleteKind::EmojiKeyword => {
                     let cfg = EmojiSuggestionConfig::default();
                     if let Some(eq) =
@@ -307,6 +316,9 @@ impl FieldAutocompleteView {
             }
         }
 
+        if !self.suggest_emoji {
+            return AutocompleteRows::None;
+        }
         // 3. Also check exact first-word emoji suggestion (e.g. typing `"fire"` as the sole word).
         let cfg = EmojiSuggestionConfig::default();
         if let Some(eq) = parse_emoji_suggestion_query(text, cursor_byte, 0, has_selection, cfg) {

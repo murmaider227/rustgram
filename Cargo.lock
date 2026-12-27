@@ -5982,6 +5982,7 @@ dependencies = [
  "image",
  "png 0.18.1",
  "qrcode",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
@@ -6550,6 +6551,7 @@ dependencies = [
  "webpki-roots",
  "windows",
  "windows-core",
+ "x11rb",
  "zbus",
 ]
 

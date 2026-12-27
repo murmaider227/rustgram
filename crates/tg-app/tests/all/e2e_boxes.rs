@@ -135,21 +135,31 @@ fn box_add_contact_flow() {
 
     let contacts_before = InfoBackend::contacts(harness.state().controller.mock_session()).len();
 
-    // Open Main Menu -> click "Contacts" (row 2 after separator, opens AddContactBox).
+    // Open Main Menu -> click "Contacts" (row 2 after separator, opens the list of contacts), then
+    // "Add Contact" below the list.
     open_main_menu(&mut harness);
     click_at(&mut harness, main_menu_item_pos(2));
+    let add = tg_lang::tr::lng_profile_add_contact();
+    wait_until(
+        &mut harness,
+        DEFAULT_MAX_FRAMES,
+        "the list of contacts must have a button for a new one",
+        |h| !h.state().controller.is_animating() && h.query_by_label(&add).is_some(),
+    );
+    harness.get_by_label(&add).click();
+    harness.step();
 
     let modal_center = WORKSPACE_SIZE * 0.5;
     wait_until(
         &mut harness,
         DEFAULT_MAX_FRAMES,
-        "AddContactBox must expose 3 settled TextInputs (first, last, phone)",
+        "AddContactBox must expose 3 settled TextInputs (first, last, phone) over the search field",
         |h| {
             !h.state().controller.is_animating()
                 && h.query_all_by_role(egui::accesskit::Role::TextInput)
                     .filter(|n| (n.rect().center().x - modal_center.x).abs() < 260.0)
                     .count()
-                    >= 3
+                    >= 4
         },
     );
     harness.step();
@@ -166,9 +176,10 @@ fn box_add_contact_flow() {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let first_rect = modal_inputs[0].rect();
-    let last_rect = modal_inputs[1].rect();
-    let phone_rect = modal_inputs[2].rect();
+    // The first one is the search field of the list below.
+    let first_rect = modal_inputs[1].rect();
+    let last_rect = modal_inputs[2].rect();
+    let phone_rect = modal_inputs[3].rect();
 
     click_at(&mut harness, first_rect.center());
     type_text(&mut harness, "Casey");

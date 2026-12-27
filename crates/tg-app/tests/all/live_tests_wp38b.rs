@@ -382,7 +382,10 @@ fn wp38b_send_files_box_stash_files_button_moves_files_and_closes_box() {
     fake.enqueue_ok(tl_fns::messages::SaveDraft::CONSTRUCTOR_ID, &true);
     fake.enqueue_ok(tl_fns::messages::SaveDraft::CONSTRUCTOR_ID, &true);
     // Locate and click the "Stash files" button inside the live SendFilesBox modal.
-    harness.get_by_label("Stash files").click();
+    harness.get_by_label("Send options").click();
+    harness.step();
+    harness.step();
+    harness.get_by_label("Stash files Ctrl+S").click();
     harness.step();
     harness.step();
 

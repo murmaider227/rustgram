@@ -10,6 +10,7 @@ pub mod clip;
 pub mod encode;
 pub mod error;
 pub mod ffmpeg;
+pub mod prepare;
 pub mod streaming;
 pub mod thumbnail;
 pub mod types;
@@ -28,6 +29,9 @@ pub use ffmpeg::{
     CustomIoSource, DecodedMediaFrame, FfmpegMedia, FfmpegOpenOptions, FfmpegVersions,
     FileIoSource, FrameGenerator, GeneratedFrame, HwAccelKind, MediaStreamInfo, MemoryIoSource,
     ffmpeg_build_id, ffmpeg_versions,
+};
+pub use prepare::{
+    PreparedVideo, VideoThumb, is_mime_sent_as_video, is_video_file, prepare_video, video_thumb_at,
 };
 pub use streaming::{
     AudioSink, BUFFER_FOR_MS, BinlogSliceCache, CacheKey, DEFAULT_FRAME_QUEUE_CAPACITY,

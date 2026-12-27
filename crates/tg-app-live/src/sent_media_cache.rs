@@ -15,26 +15,31 @@ use tg_storage::cache::media_cache::MediaCacheTag;
 use crate::media::document_to_location;
 use crate::media_cache::{MAX_INLINE_AUTO_DOWNLOAD_BYTES, document_cache_key};
 use crate::session::LiveSession;
-use crate::upload::OutgoingMedia;
+use crate::upload::{FileSource, OutgoingMedia};
 
-/// The main file of `media` when it is a document small enough for the media cache (a larger
-/// one is streamed, never read from the cache whole). Copied before the upload consumes it.
-pub(crate) fn seedable_bytes(media: &OutgoingMedia) -> Option<Vec<u8>> {
-    let bytes = match media {
-        OutgoingMedia::Document { bytes, .. }
-        | OutgoingMedia::Video { bytes, .. }
-        | OutgoingMedia::Voice { bytes, .. }
-        | OutgoingMedia::Audio { bytes, .. }
-        | OutgoingMedia::Gif { bytes, .. } => bytes,
-        _ => return None,
-    };
-    let fits = !bytes.is_empty() && bytes.len() as u64 <= MAX_INLINE_AUTO_DOWNLOAD_BYTES;
-    fits.then(|| bytes.clone())
+/// Whether `media` may be a document, whose bytes are the ones the client downloads later.
+pub(crate) const fn seeds(media: &OutgoingMedia) -> bool {
+    matches!(
+        media,
+        OutgoingMedia::Document { .. }
+            | OutgoingMedia::Video { .. }
+            | OutgoingMedia::LocalFile(_)
+            | OutgoingMedia::LocalVideo(_)
+            | OutgoingMedia::Voice { .. }
+            | OutgoingMedia::Audio { .. }
+            | OutgoingMedia::Gif { .. }
+    )
 }
 
-/// Stores `bytes` as the file of the document in the sent message `msg_id`, if the server's
-/// document has exactly that size (anything else is not the file that was uploaded).
-pub(crate) fn seed(live: &LiveSession, peer: DataPeerId, msg_id: DataMsgId, bytes: &[u8]) {
+/// Stores `file` as the file of the document in the sent message `msg_id`, if the server's
+/// document has exactly that size (anything else is not the file that was uploaded) and it is
+/// small enough for the media cache (a larger one is streamed, never read from the cache whole).
+/// Reads the file: call it off the UI thread.
+pub(crate) fn seed(live: &LiveSession, peer: DataPeerId, msg_id: DataMsgId, file: &FileSource) {
+    let size = file.size();
+    if size == 0 || size > MAX_INLINE_AUTO_DOWNLOAD_BYTES {
+        return;
+    }
     let doc =
         live.read_session(
             |s| match s.message(DataFullMsgId::new(peer, msg_id))?.media()? {
@@ -45,7 +50,7 @@ pub(crate) fn seed(live: &LiveSession, peer: DataPeerId, msg_id: DataMsgId, byte
     let Some(doc) = doc else {
         return;
     };
-    if usize::try_from(doc.size).ok() != Some(bytes.len()) {
+    if u64::try_from(doc.size).ok() != Some(size) {
         return;
     }
     let tag = match doc.kind {
@@ -58,8 +63,15 @@ pub(crate) fn seed(live: &LiveSession, peer: DataPeerId, msg_id: DataMsgId, byte
         _ => MediaCacheTag::Document,
     };
     live.media_cache().keep_ttl_document_off_disk(&doc);
+    let bytes = match file.read_blocking(0, size as usize) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!("sent document not cached: {err}");
+            return;
+        }
+    };
     let key = document_cache_key(document_to_location(&doc).dc_id, doc.id.0);
-    if let Err(err) = live.media_cache().put_blob(&key, tag, bytes) {
+    if let Err(err) = live.media_cache().put_blob(&key, tag, &bytes) {
         tracing::warn!("sent document not cached: {err}");
     }
 }

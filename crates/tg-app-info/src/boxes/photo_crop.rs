@@ -89,6 +89,46 @@ impl PhotoCropBoxState {
         })
     }
 
+    /// Asks for an image file and opens it for cropping (`PhotoEditor::PrepareProfilePhotoFromFile`,
+    /// `EditorType::Avatar`). `None` when the person cancels the file dialog.
+    #[must_use]
+    pub fn choose_file(title: impl Into<String>) -> Option<Result<Self, String>> {
+        let path = rfd::FileDialog::new()
+            .set_title(tr::lng_choose_image())
+            .add_filter("Image files", &["jpg", "jpeg", "png", "webp", "gif", "bmp"])
+            .pick_file()?;
+        Some(Self::from_file(title, &path))
+    }
+
+    /// Opens the image file `path` for cropping.
+    pub fn from_file(title: impl Into<String>, path: &std::path::Path) -> Result<Self, String> {
+        use image::ImageDecoder;
+        let image = image::ImageReader::open(path)
+            .and_then(image::ImageReader::with_guessed_format)
+            .ok()
+            .and_then(|reader| {
+                // Phones store the picture as the sensor saw it and note how to turn it.
+                let mut decoder = reader.into_decoder().ok()?;
+                let orientation = decoder.orientation().ok()?;
+                let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+                image.apply_orientation(orientation);
+                Some(image)
+            })
+            .ok_or_else(tr::lng_bad_photo)?;
+        Self::for_profile_photo(title, &image.to_rgba8(), CropType::Ellipse)
+            .map_err(|_| tr::lng_bad_photo())
+    }
+
+    /// The cropped photo as the JPEG file to upload (`Api::PeerPhoto::upload`, quality 87).
+    pub fn finalize_jpeg(&mut self) -> Result<Vec<u8>, String> {
+        let image = self.finalize().map_err(|err| err.to_string())?;
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 87)
+            .encode_image(&image::DynamicImage::ImageRgba8(image).to_rgb8())
+            .map_err(|err| err.to_string())?;
+        Ok(jpeg)
+    }
+
     /// Creates a profile photo crop box preloaded with a clean synthetic sample gradient image
     /// (useful for offline demos and unit tests without real photos).
     #[must_use]

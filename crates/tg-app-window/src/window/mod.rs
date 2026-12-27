@@ -3,6 +3,7 @@
 pub mod adaptive;
 pub mod chat_preview;
 mod chat_window_drafts;
+mod chat_window_files;
 pub mod connecting_widget;
 pub mod controller;
 pub mod deep_links;
@@ -24,6 +25,10 @@ pub mod security_policy;
 pub mod session_controller;
 pub mod shortcuts_wiring;
 #[cfg(test)]
+mod showcase_shots;
+#[cfg(test)]
 mod tests_info_layer;
+#[cfg(test)]
+mod tests_notes;
 #[cfg(test)]
 mod tests_w8_screens;

@@ -50,10 +50,13 @@ pub(super) struct FailingBackend {
     pub(super) updates: Vec<HistoryLiveUpdate>,
     transcribe: Option<TranscribeToggleOutcome>,
     /// Requests of `send_message_extended`, the refused ones too.
-    requests: Vec<SendMessageExtended>,
+    pub(super) requests: Vec<SendMessageExtended>,
     /// Which of them is refused, counted from 1.
-    refuse_send: Option<usize>,
+    pub(super) refuse_send: Option<usize>,
     refuse_forward: bool,
+    pub(super) rights: tg_app_core::history::file_sending::FileSendRights,
+    pub(super) slow: tg_app_core::history::sections_model::SlowModeState,
+    stashes: super::compose_stash::ComposeStashStore,
 }
 
 impl HistoryBackend for FailingBackend {
@@ -85,6 +88,55 @@ impl HistoryBackend for FailingBackend {
         request: SendMessageRequest,
     ) -> Result<HistoryMessage, String> {
         self.inner.send_message(peer_id, request)
+    }
+    fn file_send_rights(
+        &self,
+        _peer_id: PeerId,
+        _thread: Option<ThreadKey>,
+    ) -> tg_app_core::history::file_sending::FileSendRights {
+        self.rights.clone()
+    }
+    fn slow_mode_state(
+        &self,
+        _peer_id: PeerId,
+    ) -> tg_app_core::history::sections_model::SlowModeState {
+        self.slow
+    }
+    fn compose_stash(
+        &self,
+        key: super::compose_stash::ComposeStashKey,
+    ) -> Option<super::compose_stash::ComposeStash> {
+        self.stashes.get(key).cloned()
+    }
+    fn set_compose_stash(
+        &mut self,
+        key: super::compose_stash::ComposeStashKey,
+        stash: Option<super::compose_stash::ComposeStash>,
+    ) {
+        self.stashes.set(key, stash);
+    }
+    fn record_slow_mode_send(&mut self, _peer_id: PeerId, now_unix: i64) {
+        self.slow.next_send_unix = now_unix + i64::from(self.slow.seconds);
+    }
+    fn scheduled_messages(
+        &self,
+        peer_id: PeerId,
+        topic_root_id: Option<MsgId>,
+    ) -> Vec<HistoryMessage> {
+        self.inner.scheduled_messages(peer_id, topic_root_id)
+    }
+    fn replies_root_and_comments(
+        &self,
+        peer_id: PeerId,
+        root_msg_id: MsgId,
+    ) -> Option<(HistoryMessage, Vec<HistoryMessage>)> {
+        self.inner.replies_root_and_comments(peer_id, root_msg_id)
+    }
+    fn saved_sublists(
+        &self,
+        peer_id: PeerId,
+    ) -> Vec<tg_app_core::history::sections_model::SavedSublist> {
+        self.inner.saved_sublists(peer_id)
     }
     fn send_message_extended(
         &mut self,
@@ -307,8 +359,8 @@ impl HistoryBackend for FailingBackend {
     fn add_contact(&mut self, peer_id: PeerId) {
         self.inner.add_contact(peer_id);
     }
-    fn toggle_block_peer(&mut self, peer_id: PeerId) {
-        self.inner.toggle_block_peer(peer_id);
+    fn toggle_block_peer(&mut self, peer_id: PeerId) -> Result<bool, String> {
+        self.inner.toggle_block_peer(peer_id)
     }
     fn toggle_mute(&mut self, peer_id: PeerId) -> bool {
         self.inner.toggle_mute(peer_id)
@@ -740,7 +792,7 @@ fn stashed_files_keep_their_timer() {
     files.ttl_preset = MediaTtlPreset::Seconds(10);
     let stash = super::compose_stash::take_stash_from_box(&mut files).expect("stash");
     let mut widget = HistoryWidget::new();
-    widget.apply_compose_stash(stash.clone());
+    widget.apply_compose_stash(peer, stash.clone());
     let restored = widget.attach_box().expect("the box is back");
     assert_eq!(restored.ttl_preset, MediaTtlPreset::Seconds(10));
 

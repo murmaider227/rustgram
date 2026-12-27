@@ -800,7 +800,7 @@ fn emit_enum(
             let path = type_struct_path(&config.module_prefix, ctor);
             let _ = writeln!(
                 out,
-                "{indent}            0x{:08x} => Ok(Self::{variant}(<{path} as crate::Deserializable>::deserialize(__buf)?)),",
+                "{indent}            0x{:08x} => crate::deserialize_variant::<{path}, Self>(__buf, Self::{variant}),",
                 ctor.id
             );
         } else {

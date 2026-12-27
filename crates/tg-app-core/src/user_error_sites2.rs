@@ -4,7 +4,7 @@
 
 use tg_lang::tr;
 
-use super::{ApiFailure, LimitBoxKind, UserFacingError, error_type_toast, silent};
+use super::{ApiFailure, LimitBoxKind, UserFacingError, error_type_toast, refused_text, silent};
 
 fn toast(text: String) -> UserFacingError {
     UserFacingError::Toast(text)
@@ -37,6 +37,40 @@ pub fn location_unavailable(raw: &str) -> UserFacingError {
 #[must_use]
 pub fn bot_callback(raw: &str) -> UserFacingError {
     silent("messages.getBotCallbackAnswer", raw)
+}
+
+/// Why a bot button that needs the cloud password cannot be used at all (`PrePasswordErrorBox` and
+/// `TransferPasswordError`, `boxes/passcode_box.cpp`): title and text of the box. `None` when the
+/// password is to be asked for.
+#[must_use]
+pub fn bot_password_blocked(raw: &str) -> Option<(String, String)> {
+    let failure = ApiFailure::parse("messages.getBotCallbackAnswer", raw);
+    let error = failure.error_type()?;
+    let later = error.starts_with("PASSWORD_TOO_FRESH_") || error.starts_with("SESSION_TOO_FRESH_");
+    if !later && error != "PASSWORD_MISSING" {
+        return None;
+    }
+    let mut lines = vec![
+        tr::lng_bots_password_confirm_check_about(),
+        tr::lng_rights_transfer_check_password(),
+        tr::lng_rights_transfer_check_session(),
+    ];
+    if later {
+        lines.push(tr::lng_rights_transfer_check_later());
+    }
+    let text = lines.join("\n\n").replace("**", "");
+    Some((tr::lng_rights_transfer_check(), text))
+}
+
+/// Why the cloud password for a bot button did not do (`PasscodeBox::handleCustomCheckError`).
+/// Unlike tdesktop, which leaves the box without a word, any other error shows its type.
+#[must_use]
+pub fn bot_password_failed(raw: &str) -> String {
+    let failure = ApiFailure::parse("messages.getBotCallbackAnswer", raw);
+    match failure.error_type() {
+        Some("PASSWORD_HASH_INVALID" | "SRP_PASSWORD_CHANGED") => tr::lng_cloud_password_wrong(),
+        _ => refused_text("messages.getBotCallbackAnswer", raw),
+    }
 }
 
 /// `messages.acceptUrlAuth` from a login-URL button (`boxes/url_auth_box.cpp:428-430`): no

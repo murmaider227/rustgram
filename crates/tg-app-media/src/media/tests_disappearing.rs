@@ -98,9 +98,6 @@ impl MediaBackend for OnceBackend {
     fn forward_item(&self, _item: MediaRef) -> anyhow::Result<()> {
         panic!("protected media must not be forwarded")
     }
-    fn delete_item(&self, _item: MediaRef) -> anyhow::Result<()> {
-        Ok(())
-    }
     fn show_in_chat(&self, _peer_id: i64, _msg_id: i32) {}
     fn open_in_external_app(&self, _item: MediaRef) -> anyhow::Result<PathBuf> {
         panic!("protected media must not be opened outside")

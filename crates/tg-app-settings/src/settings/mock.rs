@@ -845,20 +845,22 @@ impl SettingsBackend for MockSettingsBackend {
         self.privacy.get(&key).cloned().unwrap_or_default()
     }
 
-    fn set_privacy_rule(&mut self, key: PrivacyKey, mut rule: PrivacyRule) {
+    fn set_privacy_rule(&mut self, key: PrivacyKey, mut rule: PrivacyRule) -> Result<(), String> {
         if !key.allows_nobody() && rule.option == PrivacyOption::Nobody {
             rule.option = PrivacyOption::Contacts;
         }
         rule.normalize();
         self.privacy.insert(key, rule);
+        Ok(())
     }
 
     fn global_privacy(&self) -> GlobalPrivacySettings {
         self.global_privacy.clone()
     }
 
-    fn set_global_privacy(&mut self, settings: GlobalPrivacySettings) {
+    fn set_global_privacy(&mut self, settings: GlobalPrivacySettings) -> Result<(), String> {
         self.global_privacy = settings;
+        Ok(())
     }
 
     fn account_ttl_days(&self) -> i32 {
@@ -921,14 +923,16 @@ impl SettingsBackend for MockSettingsBackend {
             .collect()
     }
 
-    fn block_peer(&mut self, peer_id: i64) {
+    fn block_peer(&mut self, peer_id: i64) -> Result<(), String> {
         if !self.blocked_ids.contains(&peer_id) {
             self.blocked_ids.push(peer_id);
         }
+        Ok(())
     }
 
-    fn unblock_peer(&mut self, peer_id: i64) {
+    fn unblock_peer(&mut self, peer_id: i64) -> Result<(), String> {
         self.blocked_ids.retain(|&id| id != peer_id);
+        Ok(())
     }
 
     fn cloud_password_state(&self) -> CloudPasswordState {
@@ -1044,14 +1048,16 @@ impl SettingsBackend for MockSettingsBackend {
         self.sticker_sets.clone()
     }
 
-    fn set_sticker_set_archived(&mut self, id: u64, archived: bool) {
+    fn set_sticker_set_archived(&mut self, id: u64, archived: bool) -> Result<(), String> {
         if let Some(set) = self.sticker_sets.iter_mut().find(|s| s.id == id) {
             set.archived = archived;
         }
+        Ok(())
     }
 
-    fn remove_sticker_set(&mut self, id: u64) {
+    fn remove_sticker_set(&mut self, id: u64) -> Result<(), String> {
         self.sticker_sets.retain(|s| s.id != id);
+        Ok(())
     }
 
     fn folders(&self) -> Vec<ChatFolder> {
@@ -1396,7 +1402,7 @@ impl SettingsBackend for MockSettingsBackend {
         };
         let removed = self.web_authorizations.remove(pos);
         if block_bot {
-            self.block_peer(removed.bot_id);
+            self.block_peer(removed.bot_id)?;
         }
         Ok(true)
     }

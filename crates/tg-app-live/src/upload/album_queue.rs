@@ -24,11 +24,13 @@
 //! failed `messages.sendMultiMedia` fails it.
 //!
 //! A scheduled send (album or single file) belongs in the scheduled section, not the history:
-//! it stores no local message, runs in the same queue, and the server's
-//! `updateNewScheduledMessage` puts it in that section. A failed upload stays in the uploads
-//! bar, marked failed.
+//! it waits there ([`crate::section_sends`]) and runs in the same queue. What was not sent is named
+//! after the next start.
+
+use tg_app_core::history::pending_sends::SendPlace;
 
 use super::*;
+use crate::background_sends::SectionRequest;
 
 /// One file of an album sent through [`LiveSession::send_album_queued`].
 pub(crate) struct QueuedAlbumItem {
@@ -92,28 +94,23 @@ impl LiveSession {
         if items.is_empty() {
             return Err("Album must contain at least one item.".to_owned());
         }
+        let section = section_place(peer_id, options.thread, options.schedule_date);
         // A single file is not an album (`apiwrap.cpp:5660`).
-        if items.len() == 1 {
+        if items.len() == 1 && section.is_none() {
             let item = items.remove(0);
             let mut single = options;
             if let Some(caption) = item.caption {
                 single.caption = caption;
             }
-            return if single.schedule_date.is_some() {
-                self.send_scheduled_media_queued(peer_id, item.media, single, item.shown)
-            } else {
-                self.send_uploaded_media_queued(peer_id, item.media, single, item.shown)
-            };
+            return self.send_uploaded_media_queued(peer_id, item.media, single, item.shown);
         }
 
-        let input_peer = resolve_input_peer_sync(self, peer_id)
+        let (target, reply_to) = self.media_destination(peer_id, &options);
+        let input_peer = resolve_input_peer_sync(self, target)
             .ok_or_else(|| "Peer not found in session.".to_owned())?;
         let send_as = options
             .send_as
             .and_then(|pid| resolve_input_peer_sync(self, pid));
-        let reply_to = options
-            .reply_to
-            .map(|mid| make_input_reply_to(mid, options.reply_quote.clone()));
 
         // `SendingAlbum`: the album caption goes on the first file unless files have their own.
         let has_per_item_caption = items.iter().any(|i| i.caption.is_some());
@@ -188,33 +185,6 @@ impl LiveSession {
                 shown,
             })
             .collect();
-        let scheduled = options.schedule_date.is_some();
-        let returned = if scheduled {
-            let first = &locals[0];
-            let mut placeholder = fallback_sent_history_message(
-                self,
-                peer_id,
-                first.local_id,
-                &first.caption,
-                Some(first.shown.clone()),
-                options.silent,
-                options.schedule_date,
-            );
-            placeholder.is_sending = true;
-            placeholder
-        } else {
-            match self.store_album_locals(data_peer, &locals, &options) {
-                Some(pending) => pending,
-                None => {
-                    for job in &jobs {
-                        finish_tracked_upload(&state, job.upload_id, Some("not stored"));
-                    }
-                    return Err("sent album was not stored in session".to_owned());
-                }
-            }
-        };
-        self.bridge_state().notify_ui();
-
         let request = AlbumRequest {
             input_peer,
             reply_to,
@@ -225,46 +195,114 @@ impl LiveSession {
             schedule_date: options.schedule_date,
             effect: options.effect_id.map(|id| id as i64),
         };
+        if let Some(place) = section {
+            return self.queue_section_files(target, place, &options, locals, jobs, request);
+        }
+        let returned = match self.store_album_locals(data_peer, &locals, &options) {
+            Some(pending) => pending,
+            None => {
+                for job in &jobs {
+                    finish_tracked_upload(&state, job.upload_id, Some("not stored"));
+                }
+                return Err("sent album was not stored in session".to_owned());
+            }
+        };
+        self.bridge_state().notify_ui();
+
         let live = self.clone();
-        let handle = self.runtime().tokio_handle().clone();
         let rpc = self.runtime().rpc().clone();
         let cfg = effective_upload_config(self);
         let bridge = Arc::clone(self.bridge_state());
         let effect_id = options.effect_id;
         let silent = options.silent;
-        // Taken here, on the caller's thread, so the queue order is the order of the sends.
-        let mut in_flight = self.sends.begin_media_send();
-        drop(self.runtime().tokio_handle().spawn_blocking(move || {
-            let previous = in_flight.previous();
-            let upload_ids: Vec<u64> = jobs.iter().map(|job| job.upload_id).collect();
-            let progress_state = Arc::clone(&state);
-            let run = block_on_runtime(&handle, async move {
-                previous.await;
-                upload_and_send_album(&rpc, request, jobs, cfg, &progress_state, &bridge).await
-            });
-            for (i, upload_id) in upload_ids.iter().enumerate() {
-                let error = match &run.result {
-                    _ if run.cancelled[i] => Some("upload cancelled"),
-                    Err(err) => Some(err.as_str()),
-                    Ok(_) => None,
-                };
-                finish_tracked_upload(&state, *upload_id, error);
-            }
-            if scheduled {
-                if let Ok(Some(updates)) = &run.result {
-                    live.apply_updates_to_session(updates);
-                }
-            } else {
-                live.resolve_album(data_peer, peer_id, &locals, &run, silent, effect_id);
-            }
+        let upload_ids: Vec<u64> = jobs.iter().map(|job| job.upload_id).collect();
+        let progress_state = Arc::clone(&state);
+        let finish = move |run: AlbumRun| {
+            finish_uploads(&state, &upload_ids, &run);
+            live.resolve_album(data_peer, peer_id, &locals, &run, silent, effect_id);
             live.bridge_state().mark_views_changed();
             live.bridge_state().notify_ui();
-        }));
+        };
+        // Taken here, on the caller's thread, so the queue order is the order of the sends. An album that
+        // waits for its turn holds no thread: there are 512, and reading the files needs one too.
+        let mut in_flight = self.sends.begin_media_send();
+        self.runtime().tokio_handle().spawn(async move {
+            in_flight.previous().await;
+            let run = upload_and_send_album(&rpc, request, jobs, cfg, &progress_state, &bridge);
+            let run = run.await;
+            let done = tokio::task::spawn_blocking(move || finish(run));
+            if done.await.is_err() {
+                warn!("a sent album was not put into its chat");
+            }
+            drop(in_flight);
+        });
         Ok(returned)
     }
 
-    /// Sends one scheduled file in the media queue without waiting; it stores no local message
-    /// (its place is the scheduled section, which the server's update fills).
+    /// Sends files into a topic, comments, direct messages or their scheduled messages: the pending
+    /// messages wait in [`crate::section_sends`], the uploads run in line with the others.
+    fn queue_section_files(
+        &self,
+        target: PeerId,
+        place: SendPlace,
+        options: &SendMediaOptions,
+        locals: Vec<LocalItem>,
+        jobs: Vec<ItemJob>,
+        request: AlbumRequest,
+    ) -> Result<HistoryMessage, String> {
+        let random_ids: Vec<i64> = locals.iter().map(|local| local.random_id).collect();
+        let messages: Vec<HistoryMessage> = locals
+            .into_iter()
+            .map(|local| {
+                let mut pending = fallback_sent_history_message(
+                    self,
+                    target,
+                    local.local_id,
+                    &local.caption,
+                    Some(local.shown),
+                    options.silent,
+                    options.schedule_date,
+                );
+                pending.is_sending = true;
+                pending
+            })
+            .collect();
+        let runtime = Arc::clone(self.runtime());
+        let rpc = runtime.rpc().clone();
+        let cfg = effective_upload_config(self);
+        let state = upload_state_for(self);
+        let bridge = Arc::clone(self.bridge_state());
+        // Taken here, on the caller's thread, so the queue order is the order of the sends.
+        let mut in_flight = self.sends.begin_media_send();
+        let turn = self.submits.turns.outside();
+        let answer = async move {
+            in_flight.previous().await;
+            let upload_ids: Vec<u64> = jobs.iter().map(|job| job.upload_id).collect();
+            let run = upload_and_send_album(&rpc, request, jobs, cfg, &state, &bridge).await;
+            finish_uploads(&state, &upload_ids, &run);
+            drop(in_flight);
+            // Without an answer every file was cancelled: the pending messages just go.
+            let answer = run
+                .result
+                .map(|updates| updates.unwrap_or_else(nothing_new));
+            take_answer(&runtime, &answer).await;
+            (turn, answer)
+        };
+        let section = SectionRequest {
+            kind: SubmitKind::Media,
+            place,
+            target,
+            messages,
+            random_ids,
+            schedule_date: options.schedule_date,
+        };
+        self.queue_section_request(section, answer)
+            .into_iter()
+            .next()
+            .ok_or_else(|| "Album must contain at least one item.".to_owned())
+    }
+
+    /// Sends one scheduled file in the media queue without waiting; it is shown in the scheduled section.
     pub(crate) fn send_scheduled_media_queued(
         &self,
         peer_id: PeerId,
@@ -272,8 +310,10 @@ impl LiveSession {
         options: SendMediaOptions,
         shown: HistoryMedia,
     ) -> Result<HistoryMessage, String> {
+        let place = section_place(peer_id, options.thread, options.schedule_date)
+            .ok_or("the message has no time")?;
         let send = self.prepare_media_send(peer_id, media, &options, CancelToken::new())?;
-        let mut placeholder = fallback_sent_history_message(
+        let mut pending = fallback_sent_history_message(
             self,
             peer_id,
             self.sends.next_local_id(),
@@ -282,29 +322,35 @@ impl LiveSession {
             options.silent,
             options.schedule_date,
         );
-        placeholder.is_sending = true;
-        let live = self.clone();
-        let handle = self.runtime().tokio_handle().clone();
+        pending.is_sending = true;
+        let section = SectionRequest {
+            kind: SubmitKind::Media,
+            place,
+            target: peer_id,
+            messages: vec![pending],
+            random_ids: vec![send.random_id],
+            schedule_date: options.schedule_date,
+        };
+        let runtime = Arc::clone(self.runtime());
         let mut in_flight = self.sends.begin_media_send();
-        drop(self.runtime().tokio_handle().spawn_blocking(move || {
-            let previous = in_flight.previous();
-            let outcome = block_on_runtime(&handle, async move {
-                previous.await;
-                send.request.await
-            });
-            finish_tracked_upload(
-                &send.state,
-                send.upload_id,
-                outcome.as_ref().err().map(String::as_str),
-            );
-            if let Ok(updates) = &outcome {
-                live.apply_updates_to_session(updates);
-            }
-            live.bridge_state().mark_views_changed();
-            live.bridge_state().notify_ui();
-        }));
-        self.bridge_state().notify_ui();
-        Ok(placeholder)
+        let turn = self.submits.turns.outside();
+        let answer = async move {
+            in_flight.previous().await;
+            let outcome = send.request.await;
+            let error = outcome.as_ref().err().map(String::as_str);
+            finish_tracked_upload(&send.state, send.upload_id, error);
+            drop(in_flight);
+            let answer = match outcome {
+                Err(_) if send.cancel.is_cancelled() => Ok(nothing_new()),
+                outcome => outcome.map(|sent| sent.updates),
+            };
+            take_answer(&runtime, &answer).await;
+            (turn, answer)
+        };
+        self.queue_section_request(section, answer)
+            .into_iter()
+            .next()
+            .ok_or_else(|| "the file was not queued".to_owned())
     }
 
     /// Stores the local message of every file (one session write) and returns the first one as
@@ -508,6 +554,42 @@ impl LiveSession {
     }
 }
 
+/// The answer for files that were all cancelled.
+fn nothing_new() -> tl_enums::Updates {
+    tl_enums::Updates::Updates(tl_types::Updates {
+        updates: Vec::new(),
+        users: Vec::new(),
+        chats: Vec::new(),
+        date: now_unix_i32(),
+        seq: 0,
+    })
+}
+
+/// Puts the messages of `answer` into the session, as the runtime does it for its own requests: without
+/// them a sent file could not be opened, saved or forwarded.
+async fn take_answer(
+    runtime: &tg_session::SessionRuntime<crate::ErasedRpcClient>,
+    answer: &Result<tl_enums::Updates, String>,
+) {
+    if let Ok(updates) = answer
+        && let Err(err) = runtime.apply_updates(updates.clone()).await
+    {
+        debug!(error = %err, "the answer to a sent file was not applied");
+    }
+}
+
+/// Takes the files of an album out of the uploads bar, the ones that did not go stay there.
+fn finish_uploads(state: &Mutex<UploadLiveState>, upload_ids: &[u64], run: &AlbumRun) {
+    for (upload_id, &cancelled) in upload_ids.iter().zip(&run.cancelled) {
+        let error = match &run.result {
+            _ if cancelled => Some("upload cancelled"),
+            Err(err) => Some(err.as_str()),
+            Ok(_) => None,
+        };
+        finish_tracked_upload(state, *upload_id, error);
+    }
+}
+
 /// Uploads the files in order (`upload.saveFilePart` + `messages.uploadMedia`), then sends what
 /// is left of the album (`sendAlbumIfReady`).
 async fn upload_and_send_album<C: RpcClient + Clone + 'static>(
@@ -646,17 +728,8 @@ where
         caption: (message, entities),
     } = job;
     let spoiler = media.is_spoiler();
-    let prepared = upload_outgoing_media_async(rpc, input_peer, media, cfg, &cancel, |delta| {
-        if let Ok(mut guard) = state.lock()
-            && let Some(entry) = guard.active_uploads.get_mut(&upload_id)
-        {
-            entry.status.uploaded_bytes = entry
-                .status
-                .uploaded_bytes
-                .saturating_add(delta)
-                .min(entry.status.total_bytes);
-        }
-        bridge.notify_ui();
+    let prepared = upload_outgoing_media_async(rpc, input_peer, media, cfg, &cancel, |step| {
+        show_upload_step(state, upload_id, &step, bridge);
     })
     .await
     .map_err(|e| e.to_string())?;

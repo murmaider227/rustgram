@@ -9,6 +9,9 @@
 //! `Telegram/SourceFiles/history/view/controls/history_view_compose_stash.{h,cpp}`, and
 //! `Telegram/SourceFiles/history/view/controls/history_view_compose_stash_hint.{h,cpp}`.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use egui::accesskit::Role;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2,
@@ -16,6 +19,7 @@ use egui::{
 };
 
 use crate::history::backend::{DocumentAttachment, HistoryMedia, PhotoAttachment, VideoAttachment};
+use crate::history::compose_boxes::AttachFilesBoxState;
 use crate::history::rich_compose::RichThreadDraft;
 use crate::history::theme::HistoryColors;
 
@@ -94,6 +98,60 @@ pub fn take_stash_from_box(
     })
 }
 
+/// What the person did with files that are stashed, and pictures that are not on the disk.
+#[derive(Debug, Clone, Default)]
+pub struct StashedWork {
+    edited_jpegs: HashMap<String, Vec<u8>>,
+    edited_videos: HashMap<String, tg_editor::video::VideoModifications>,
+    video_covers: HashMap<String, Vec<u8>>,
+    scene_drafts: HashMap<String, tg_editor::SceneDraft>,
+    contents: HashMap<String, Arc<Vec<u8>>>,
+    way: tg_chat::media_prepare::SendFilesWay,
+    spoilers: std::collections::HashSet<String>,
+    caption_above: bool,
+}
+
+impl StashedWork {
+    /// The work in `files`.
+    #[must_use]
+    pub fn of(files: &AttachFilesBoxState) -> Self {
+        Self {
+            edited_jpegs: files.edited_jpegs.clone(),
+            edited_videos: files.edited_videos.clone(),
+            video_covers: files.video_covers.clone(),
+            scene_drafts: files.scene_drafts.clone(),
+            contents: files.contents.clone(),
+            way: files.way,
+            spoilers: files.spoilers.clone(),
+            caption_above: files.caption_above,
+        }
+    }
+
+    /// Whether the files alone do not say what is to be sent.
+    #[must_use]
+    pub fn is_needed(&self) -> bool {
+        !self.edited_jpegs.is_empty()
+            || !self.edited_videos.is_empty()
+            || !self.video_covers.is_empty()
+            || !self.contents.is_empty()
+            || self.caption_above
+            || self.way != tg_chat::media_prepare::SendFilesWay::new()
+    }
+
+    /// Puts it into the box that was opened with the stashed files.
+    pub fn give_back(self, files: &mut AttachFilesBoxState) {
+        files.edited_jpegs = self.edited_jpegs;
+        files.edited_videos = self.edited_videos;
+        files.video_covers = self.video_covers;
+        files.scene_drafts = self.scene_drafts;
+        files.contents = self.contents;
+        files.way = self.way;
+        files.spoilers = self.spoilers;
+        files.caption_above = self.caption_above;
+        files.reprepare();
+    }
+}
+
 /// The attachment a stashed file is sent as. Uploads read the file from `file_name`, so it is the
 /// path, as in the send files box.
 pub(crate) fn stashed_file_media(file: &StashedFile) -> HistoryMedia {
@@ -111,7 +169,8 @@ pub(crate) fn stashed_file_media(file: &StashedFile) -> HistoryMedia {
         HistoryMedia::Video(VideoAttachment {
             width: 1280,
             height: 720,
-            duration_secs: 12,
+            // Not read yet: the upload does that.
+            duration_secs: 0,
             size_bytes: file.size_bytes,
             is_gif: false,
             stripped_thumb: None,

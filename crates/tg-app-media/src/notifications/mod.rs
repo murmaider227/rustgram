@@ -81,6 +81,8 @@ pub struct AppNotifyTrayHost {
     close_behavior: tg_core::settings::CloseBehavior,
     pending_account_switches: Vec<i32>,
     account_unread_entries: Option<Vec<AccountUnreadEntry>>,
+    /// The tray menu switched the notifications and the settings do not have it yet.
+    toggled_from_tray: bool,
 }
 
 impl Default for AppNotifyTrayHost {
@@ -138,6 +140,7 @@ impl AppNotifyTrayHost {
             close_behavior: tg_core::settings::CloseBehavior::Quit,
             pending_account_switches: Vec::new(),
             account_unread_entries: None,
+            toggled_from_tray: false,
         }
     }
 
@@ -170,6 +173,7 @@ impl AppNotifyTrayHost {
             close_behavior: tg_core::settings::CloseBehavior::Quit,
             pending_account_switches: Vec::new(),
             account_unread_entries: None,
+            toggled_from_tray: false,
         }
     }
 
@@ -204,6 +208,7 @@ impl AppNotifyTrayHost {
             close_behavior: tg_core::settings::CloseBehavior::Quit,
             pending_account_switches: Vec::new(),
             account_unread_entries: None,
+            toggled_from_tray: false,
         }
     }
 
@@ -321,6 +326,20 @@ impl AppNotifyTrayHost {
             .set_work_mode(work_mode, &prefs_snapshot, now_unix);
         self.tray.set_monochrome(core.tray_icon_monochrome);
         self.close_behavior = core.close_behavior;
+    }
+
+    /// Writes what "Disable notifications" of the tray menu changed into `core`
+    /// (`Tray::toggleSoundNotifications` works on the settings themselves). Returns whether it
+    /// did.
+    pub fn save_tray_toggle(&mut self, core: &mut tg_core::CoreSettings) -> bool {
+        if !std::mem::take(&mut self.toggled_from_tray) {
+            return false;
+        }
+        let prefs = self.system.preferences();
+        core.desktop_notify = prefs.desktop_notify;
+        core.sound_notify = prefs.sound_notify;
+        core.flash_bounce_notify = prefs.flash_bounce_notify;
+        true
     }
 
     /// Handles a close request of the main window (`MainWindow::closeEvent`, TGB-3122): hides
@@ -444,6 +463,7 @@ impl AppNotifyTrayHost {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 }
                 TrayAction::ToggleNotifications => {
+                    self.toggled_from_tray = true;
                     self.system
                         .notify_settings_changed(ChangeType::DesktopEnabled, now_ms);
                 }

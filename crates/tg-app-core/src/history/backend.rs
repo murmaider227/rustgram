@@ -31,6 +31,7 @@ use crate::core_types::dto::todo::{
     format_todo_completions_service,
 };
 
+use crate::history::file_sending::{FileSendRights, OutgoingContent};
 pub use crate::history::pending_sends::{
     BackgroundFailure, EditDraft, EditStart, FinishedSubmit, ForwardDraft, LocalField, RefusedSend,
     SendPlace, SubmitKind,
@@ -1278,9 +1279,26 @@ pub struct SendMessageRequest {
     pub silent: bool,
 }
 
+/// A video on the disk that a message sends, as the send files box prepared it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OutgoingVideo {
+    /// Path of the file: `VideoAttachment::file_name`, or `AlbumItem::label` in an album.
+    pub path: String,
+    /// What the file is. `None`: it was not read yet, the backend reads it before the upload.
+    pub prepared: Option<std::sync::Arc<tg_video::PreparedVideo>>,
+    /// The edits (trim, crop, size, sound). `None`: the file goes out as it is.
+    pub edit: Option<tg_video::VideoEncodeConfig>,
+    /// Send it as a GIF. `None`: if it has no sound.
+    pub as_gif: Option<bool>,
+    /// The frame of the file that is shown before it plays, chosen in the editor.
+    pub cover_ms: i64,
+    /// JPEG image to show instead (`InputMediaUploadedDocument::video_cover`).
+    pub cover_jpeg: Option<Vec<u8>>,
+}
+
 /// Extended outgoing message payload covering scheduling, reply quotes, send-as peer,
 /// message effects, link preview editing, inline bot attribution, media, and thread routing.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SendMessageExtended {
     /// Parsed message text with entities.
     pub text: TextWithEntities,
@@ -1313,9 +1331,18 @@ pub struct SendMessageExtended {
     pub spoiler: bool,
     /// Optional local captured MP4 path for a round video message.
     pub round_video_path: Option<String>,
-    /// Optional custom JPEG cover image bytes for a video attachment
-    /// (`InputMediaUploadedDocument::video_cover`).
-    pub video_cover_jpeg: Option<Vec<u8>>,
+    /// The videos on the disk among `media`, with their edits and covers.
+    pub videos: Vec<OutgoingVideo>,
+    /// Bytes for files of `media` and `more_files` that are not read from the disk.
+    pub contents: Vec<OutgoingContent>,
+    /// The other files of the album that begins with `media` (documents or music).
+    pub more_files: Vec<HistoryMedia>,
+    /// Photos keep up to 2560 px on the longer side instead of 1280 (`sendLargePhotos`).
+    pub large_photos: bool,
+    /// Files of an album (their paths) under a spoiler, when `spoiler` is not set for all of them.
+    pub spoilers: Vec<String>,
+    /// The caption goes above the media (`invert_media`).
+    pub caption_above: bool,
     /// Encoded OGG/Opus bytes of a just-recorded voice message (`HistoryMedia::Voice`),
     /// the `result.bytes` tdesktop hands to `ApiWrap::sendVoiceMessage`.
     pub voice_ogg: Option<Vec<u8>>,
@@ -1426,6 +1453,27 @@ pub enum HistoryLiveUpdate {
     /// A local message that holds no typed text (a forward, a poll, a place) was not sent; it stays
     /// in the list. A [`FinishedSubmit`] says why.
     LocalMessageNotSent(MsgId),
+}
+
+/// What `HistoryItem::canDeleteForEveryone` needs to know about one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteItem {
+    /// Sent by us (`HistoryItem::out`).
+    pub outgoing: bool,
+    /// Unix send time.
+    pub date_unix: i32,
+    /// A channel post (`HistoryItem::isPost`).
+    pub is_post: bool,
+}
+
+impl From<&HistoryMessage> for DeleteItem {
+    fn from(msg: &HistoryMessage) -> Self {
+        Self {
+            outgoing: msg.outgoing,
+            date_unix: msg.date_unix,
+            is_post: msg.is_post,
+        }
+    }
 }
 
 /// Extended peer metadata consumed by the history top bar and status banners.
@@ -1714,6 +1762,16 @@ pub trait HistoryBackend: Send {
         let _ = local_ids;
     }
 
+    /// What the delete box asks about a message outside the message list, e.g. the one of the media
+    /// viewer. `None` when it is not loaded.
+    fn delete_item_of(&self, peer_id: PeerId, msg_id: MsgId) -> Option<DeleteItem> {
+        self.load_slice_around(peer_id, msg_id, 1, 1)
+            .messages
+            .iter()
+            .find(|msg| msg.id == msg_id)
+            .map(DeleteItem::from)
+    }
+
     /// Deletes one or more messages from `peer_id`.
     fn delete_messages(
         &mut self,
@@ -1776,7 +1834,7 @@ pub trait HistoryBackend: Send {
     fn add_contact(&mut self, peer_id: PeerId);
 
     /// Toggles block status for `peer_id`.
-    fn toggle_block_peer(&mut self, peer_id: PeerId);
+    fn toggle_block_peer(&mut self, peer_id: PeerId) -> Result<bool, String>;
 
     /// Toggles mute status for `peer_id`, returning the new muted flag.
     fn toggle_mute(&mut self, peer_id: PeerId) -> bool;
@@ -1829,6 +1887,11 @@ pub trait HistoryBackend: Send {
         _topic_root_id: Option<MsgId>,
     ) -> Vec<HistoryMessage> {
         Vec::new()
+    }
+
+    /// How many messages are scheduled for `peer_id`; asked in every frame, never waits.
+    fn scheduled_count(&self, peer_id: PeerId) -> usize {
+        self.scheduled_messages(peer_id, None).len()
     }
 
     /// Immediately dispatches a scheduled message into the regular history.
@@ -2017,6 +2080,11 @@ pub trait HistoryBackend: Send {
         Ok(())
     }
 
+    /// What kinds of files can be sent to `peer_id`, in `thread` if it is given.
+    fn file_send_rights(&self, _peer_id: PeerId, _thread: Option<ThreadKey>) -> FileSendRights {
+        FileSendRights::default()
+    }
+
     /// Returns slow mode configuration and active cooldown for `peer_id`.
     fn slow_mode_state(&self, _peer_id: PeerId) -> SlowModeState {
         SlowModeState::default()
@@ -2024,6 +2092,28 @@ pub trait HistoryBackend: Send {
 
     /// Records a sent message timestamp against `peer_id`'s slow mode timer.
     fn record_slow_mode_send(&mut self, _peer_id: PeerId, _now_unix: i64) {}
+
+    /// Joins the group or channel (`channels.joinChannel`, `ApiWrap::joinChannel`).
+    fn join_chat(&mut self, _peer_id: PeerId) -> Result<(), String> {
+        Err("Joining is not supported by this backend.".to_owned())
+    }
+
+    /// The account's own quick replies for `/` in a private chat, as far as they are loaded
+    /// (`Data::ShortcutMessages::shortcuts`). `None`: a backend without an account, where the
+    /// demo's Business screen has them.
+    fn business_quick_replies(&self) -> Option<Vec<crate::business::model::QuickReplyShortcut>> {
+        None
+    }
+
+    /// Sends a quick reply of the account with everything attached to it
+    /// (`messages.sendQuickReplyMessages`). `None`: see [`Self::business_quick_replies`].
+    fn send_own_quick_reply(
+        &mut self,
+        _peer_id: PeerId,
+        _shortcut: &crate::business::model::QuickReplyShortcut,
+    ) -> Option<Result<(), String>> {
+        None
+    }
 
     /// Returns the backend's authoritative current Unix timestamp in seconds (`None` lets the UI
     /// use its deterministic mock clock for offline/demo tests).

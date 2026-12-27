@@ -589,7 +589,8 @@ fn set_global_privacy_always_sends_paid_stars_zero_and_retries_on_premium_requir
         archive_and_mute_new: true,
         noncontact_peers_paid_stars: Some(0),
         ..GlobalPrivacySettings::default()
-    });
+    })
+    .expect("accepted");
     let calls = rpc.recorded_calls();
     assert_eq!(calls.len(), 1);
     let req = tl_fns::account::SetGlobalPrivacySettings::from_bytes(&calls[0].1).expect("decode");
@@ -626,7 +627,8 @@ fn set_global_privacy_always_sends_paid_stars_zero_and_retries_on_premium_requir
         new_noncontact_peers_require_premium: true,
         noncontact_peers_paid_stars: Some(75),
         ..GlobalPrivacySettings::default()
-    });
+    })
+    .expect("accepted");
 
     let calls = rpc.recorded_calls();
     assert_eq!(

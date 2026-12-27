@@ -84,6 +84,7 @@ use tg_app_core::info::values::UsernameAvailability;
 use tg_app_core::media::backend::{
     AudioTrackMetadata, MediaBackend, MediaItem as ViewerMediaItem, MediaItemId, MediaRef,
 };
+use tg_app_core::media::transfers::{FileTarget, FinishedTransfer, Started, Transfer};
 use tg_app_core::notifications::backend::{IncomingNotifyEvent, NotifyBackend, NotifyPeerInfo};
 use tg_app_core::notifications::settings::{NotifySettingsStore, UnreadBadgeState};
 use tg_app_core::settings::backend::{
@@ -387,6 +388,12 @@ pub struct LiveSession {
     pub(crate) kept_sends: crate::kept_sends::KeptSends,
     /// Last answers of per-frame UI reads, served while the session is being written (TGB-2932).
     pub(crate) ui_reads: crate::ui_reads::UiReadCache,
+    /// Photos of the profiles that were opened in the viewer.
+    pub(crate) profile_photos: crate::profile_photos::ProfilePhotos,
+    /// Files saved, opened or uploaded in the background.
+    pub(crate) transfers: crate::transfers::Transfers,
+    /// The upload this handle works for (only in the thread of a transfer).
+    pub(crate) upload_watch: Option<crate::transfers::Watch>,
     /// Account id stamped on this session's notifications (`session->uniqueId()`).
     session_id: u64,
 }
@@ -421,6 +428,9 @@ impl Clone for LiveSession {
             local_fields: self.local_fields.clone(),
             kept_sends: self.kept_sends.clone(),
             ui_reads: self.ui_reads.clone(),
+            profile_photos: self.profile_photos.clone(),
+            transfers: self.transfers.clone(),
+            upload_watch: self.upload_watch.clone(),
             session_id: self.session_id,
         }
     }
@@ -468,6 +478,9 @@ impl LiveSession {
             local_fields: crate::local_fields::LocalFields::default(),
             kept_sends: crate::kept_sends::KeptSends::default(),
             ui_reads: crate::ui_reads::UiReadCache::default(),
+            profile_photos: crate::profile_photos::ProfilePhotos::default(),
+            transfers: crate::transfers::Transfers::default(),
+            upload_watch: None,
             session_id,
         };
         live.refresh_cached_views();
@@ -577,7 +590,7 @@ impl LiveSession {
         None
     }
 
-    fn require_external_open_temp_dir(&self) -> anyhow::Result<PathBuf> {
+    pub(crate) fn require_external_open_temp_dir(&self) -> anyhow::Result<PathBuf> {
         self.external_open_temp_dir().ok_or_else(|| {
             anyhow!("no account folder is attached yet, so the file cannot be opened externally")
         })
@@ -586,6 +599,7 @@ impl LiveSession {
     /// Removes unlocked temporary files inside this account's external-open temp directory
     /// without failing when an external viewer still holds a file handle open.
     pub fn cleanup_account_temp_files(&self) {
+        self.cancel_transfers();
         let Some(dir) = self.external_open_temp_dir() else {
             return;
         };
@@ -607,6 +621,87 @@ impl LiveSession {
     #[must_use]
     pub fn handle(&self) -> LiveSessionHandle {
         self.clone()
+    }
+
+    /// Changes the pinned chats of a folder with `messages.updateDialogFilter`.
+    fn edit_folder_pins(
+        &self,
+        filter_id: FilterId,
+        edit: impl FnOnce(&mut Vec<tg_data::PeerId>) + Send,
+    ) -> bool {
+        let Some((filter, mut tl_filter, all_known)) = self.read_session(|s| {
+            let mut filter = s.filters().get(filter_id.0)?.clone();
+            edit(&mut filter.pinned);
+            let tl_filter = data_filter_to_tl(&filter, s);
+            let mut chats = filter
+                .always
+                .iter()
+                .chain(&filter.never)
+                .chain(&filter.pinned);
+            let all_known = chats.all(|&peer| s.peer(peer).is_some());
+            Some((filter, tl_filter, all_known))
+        }) else {
+            return false;
+        };
+        // Chats that are not loaded yet have no access hash here, and the request replaces the
+        // whole folder: take their addresses from the folder of the server.
+        if !all_known && !self.fill_folder_peers(filter.id, &mut tl_filter) {
+            return false;
+        }
+        let req = tl_fns::messages::UpdateDialogFilter {
+            id: filter.id,
+            filter: Some(tl_filter),
+        };
+        if let Err(error) = self.invoke_rpc(req) {
+            warn!(%error, "messages.updateDialogFilter failed");
+            return false;
+        }
+        self.write_session(|s| s.set_filter(filter));
+        self.bridge.state().notify_ui();
+        true
+    }
+
+    /// Replaces the chats of `folder` with those of the server's copy of it, as far as it has them.
+    fn fill_folder_peers(&self, filter_id: i32, folder: &mut tl_enums::DialogFilter) -> bool {
+        let answer = match self.invoke_rpc(tl_fns::messages::GetDialogFilters {}) {
+            Ok(tl_enums::messages::DialogFilters::DialogFilters(answer)) => answer,
+            Err(error) => {
+                warn!(%error, "messages.getDialogFilters failed");
+                return false;
+            }
+        };
+        let lists = |folder: &tl_enums::DialogFilter| match folder {
+            tl_enums::DialogFilter::DialogFilter(f) if f.id == filter_id => {
+                [&f.pinned_peers[..], &f.include_peers, &f.exclude_peers].concat()
+            }
+            tl_enums::DialogFilter::Chatlist(f) if f.id == filter_id => {
+                [&f.pinned_peers[..], &f.include_peers].concat()
+            }
+            _ => Vec::new(),
+        };
+        let on_server: Vec<tl_enums::InputPeer> = answer.filters.iter().flat_map(lists).collect();
+        let address = crate::chatlists::tl_input_peer_to_data_peer;
+        let fill = |peers: &mut Vec<tl_enums::InputPeer>| {
+            for peer in peers {
+                let id = address(peer);
+                if let Some(known) = on_server.iter().find(|p| id.is_some() && address(p) == id) {
+                    *peer = known.clone();
+                }
+            }
+        };
+        match folder {
+            tl_enums::DialogFilter::DialogFilter(f) => {
+                fill(&mut f.pinned_peers);
+                fill(&mut f.include_peers);
+                fill(&mut f.exclude_peers);
+            }
+            tl_enums::DialogFilter::Chatlist(f) => {
+                fill(&mut f.pinned_peers);
+                fill(&mut f.include_peers);
+            }
+            tl_enums::DialogFilter::Default => {}
+        }
+        true
     }
 
     /// Returns the underlying [`SessionRuntime`].
@@ -1306,12 +1401,12 @@ impl LiveSession {
 
     /// Where the file `id` is, with a message to ask for it again. Every message that has it gives
     /// the same file; whatever is about the message itself goes by [`MediaRef`].
-    fn resolve_media_by_id(
+    pub(crate) fn resolve_media_by_id(
         &self,
         id: MediaItemId,
     ) -> Option<(DataPeerId, DataMsgId, ResolvedMediaLocation)> {
         // The media index (TGB-2938) instead of a walk over every chat's messages.
-        self.read_session(|session| {
+        let of_message = self.read_session(|session| {
             let mut messages = session.messages_with_media(id.0);
             // The server knows nothing of a message that is still being sent.
             messages.sort_by_key(|full_id| !full_id.msg.is_server());
@@ -1328,11 +1423,15 @@ impl LiveSession {
                 }
                 message_media_to_location(media).map(|loc| (full_id.peer, msg.id, loc))
             })
+        });
+        of_message.or_else(|| {
+            self.profile_photo_location(id)
+                .map(|(owner, loc)| (owner, DataMsgId(0), loc))
         })
     }
 
     /// Media with a self-destruct timer leaves the program in no way.
-    fn refuse_timed_media(&self, item: MediaRef) -> anyhow::Result<()> {
+    pub(crate) fn refuse_timed_media(&self, item: MediaRef) -> anyhow::Result<()> {
         if self.disappearing_media(item).is_some() {
             return Err(anyhow!("Media with a timer can't be saved or copied."));
         }
@@ -1341,7 +1440,7 @@ impl LiveSession {
 
     /// Keeps the files of `id` out of the disk cache when it is view-once or timed media.
     /// Returns whether it is.
-    fn keep_ttl_item_off_disk(&self, id: MediaItemId) -> bool {
+    pub(crate) fn keep_ttl_item_off_disk(&self, id: MediaItemId) -> bool {
         let media = self.read_session(|session| {
             session
                 .messages_with_media(id.0)
@@ -1403,14 +1502,14 @@ impl LiveSession {
         new_muted
     }
 
-    fn toggle_peer_block_rpc(&self, peer_id: PeerId) -> bool {
+    fn toggle_peer_block_rpc(&self, peer_id: PeerId) -> Result<bool, String> {
         let data_peer = to_data_peer(peer_id);
         let was_blocked = self.read_session(|s| {
             s.peer(data_peer)
                 .is_some_and(|p| p.common().block_status == BlockStatus::Blocked)
         });
         let Some(input_peer) = self.input_peer(peer_id) else {
-            return was_blocked;
+            return Err("Peer not found.".to_owned());
         };
         let rpc_res = if was_blocked {
             self.invoke_rpc(tl_fns::contacts::Unblock {
@@ -1425,7 +1524,7 @@ impl LiveSession {
         };
         if let Err(err) = rpc_res {
             warn!(peer = peer_id.0, error = %err, "contacts.block/unblock failed");
-            return was_blocked;
+            return Err(err);
         }
         let new_blocked = !was_blocked;
         self.write_session(|s| {
@@ -1441,7 +1540,7 @@ impl LiveSession {
             c.invalidate_blocked_users();
         }
         self.bridge.state().notify_ui();
-        new_blocked
+        Ok(new_blocked)
     }
 
     /// Requests the privacy rules of `keys` that were not requested yet (`Api::UserPrivacy::reload`),
@@ -1672,6 +1771,7 @@ fn updates_contain_pin_for(updates: &tl_enums::Updates, msg_id: i32) -> bool {
     }
 }
 
+/// The folder as `messages.updateDialogFilter` takes it (`ChatFilter::tl`).
 pub(crate) fn data_filter_to_tl(filter: &ChatFilter, session: &Session) -> tl_enums::DialogFilter {
     let to_peers = |ids: &[DataPeerId]| -> Vec<tl_enums::InputPeer> {
         ids.iter()
@@ -1679,8 +1779,29 @@ pub(crate) fn data_filter_to_tl(filter: &ChatFilter, session: &Session) -> tl_en
             .filter(|p| !matches!(p, tl_enums::InputPeer::Empty))
             .collect()
     };
-    let always_vec: Vec<DataPeerId> = filter.always.iter().copied().collect();
+    let always_vec: Vec<DataPeerId> = filter
+        .always
+        .iter()
+        .copied()
+        .filter(|peer| !filter.pinned.contains(peer))
+        .collect();
     let never_vec: Vec<DataPeerId> = filter.never.iter().copied().collect();
+    let title = tl_enums::TextWithEntities::TextWithEntities(tl_types::TextWithEntities {
+        text: filter.title.text.clone(),
+        entities: tg_api::convert::entities_to_tl_for_sending(&filter.title.entities, session),
+    });
+    if filter.is_chatlist() {
+        return tl_enums::DialogFilter::Chatlist(tl_types::DialogFilterChatlist {
+            has_my_invites: false,
+            title_noanimate: filter.static_title(),
+            id: filter.id,
+            title,
+            emoticon: (!filter.icon_emoji.is_empty()).then(|| filter.icon_emoji.clone()),
+            color: filter.color_index.map(i32::from),
+            pinned_peers: to_peers(&filter.pinned),
+            include_peers: to_peers(&always_vec),
+        });
+    }
     tl_enums::DialogFilter::DialogFilter(tl_types::DialogFilter {
         contacts: filter.flags.contains(ChatFilterFlags::CONTACTS),
         non_contacts: filter.flags.contains(ChatFilterFlags::NON_CONTACTS),
@@ -1690,12 +1811,9 @@ pub(crate) fn data_filter_to_tl(filter: &ChatFilter, session: &Session) -> tl_en
         exclude_muted: filter.flags.contains(ChatFilterFlags::NO_MUTED),
         exclude_read: filter.flags.contains(ChatFilterFlags::NO_READ),
         exclude_archived: filter.flags.contains(ChatFilterFlags::NO_ARCHIVED),
-        title_noanimate: false,
+        title_noanimate: filter.static_title(),
         id: filter.id,
-        title: tl_enums::TextWithEntities::TextWithEntities(tl_types::TextWithEntities {
-            text: filter.title.text.clone(),
-            entities: Vec::new(),
-        }),
+        title,
         emoticon: (!filter.icon_emoji.is_empty()).then(|| filter.icon_emoji.clone()),
         color: filter.color_index.map(i32::from),
         pinned_peers: to_peers(&filter.pinned),
@@ -2298,6 +2416,20 @@ impl DialogsBackend for LiveSession {
             ),
         });
         let new_pinned = !currently_pinned;
+        if filter_id != 0 {
+            // `Data::ChatFilters`: the pins of a folder are part of the folder itself.
+            let updated = self.edit_folder_pins(FilterId(filter_id), |pinned| {
+                pinned.retain(|&p| p != data_peer);
+                if new_pinned {
+                    pinned.insert(0, data_peer);
+                }
+            });
+            return if updated {
+                new_pinned
+            } else {
+                currently_pinned
+            };
+        }
         let Some(input_peer) = self.input_peer(peer_id) else {
             return currently_pinned;
         };
@@ -2326,6 +2458,28 @@ impl DialogsBackend for LiveSession {
     ) -> bool {
         if from_index == to_index {
             return false;
+        }
+        if let DialogListQuery::Filter(fid) = list
+            && fid != FilterId::ALL
+        {
+            // The indices count the rows on screen; a pinned chat that is not loaded has none.
+            let Some((from, to)) = self.read_session(|s| {
+                let rows = s.filter_dialogs(fid.0)?;
+                let pinned = &s.filters().get(fid.0)?.pinned;
+                let place = |row: usize| {
+                    let row = rows.get(row)?;
+                    pinned
+                        .iter()
+                        .position(|&peer| DialogKey::History(peer) == *row)
+                };
+                Some((place(from_index)?, place(to_index)?))
+            }) else {
+                return false;
+            };
+            return self.edit_folder_pins(fid, |pinned| {
+                let peer = pinned.remove(from);
+                pinned.insert(to, peer);
+            });
         }
         let archived = matches!(list, DialogListQuery::Archive);
         let folder_id = if archived {
@@ -3492,6 +3646,22 @@ impl HistoryBackend for LiveSession {
         crate::search_and_info::search_results_calendar(self, peer_id, year, month)
     }
 
+    fn delete_item_of(
+        &self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+    ) -> Option<tg_app_core::history::backend::DeleteItem> {
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        self.read_session(|s| {
+            let msg = s.message(id)?;
+            Some(tg_app_core::history::backend::DeleteItem {
+                outgoing: msg.is_outgoing(),
+                date_unix: msg.date,
+                is_post: msg.is_post(),
+            })
+        })
+    }
+
     fn delete_messages(
         &mut self,
         peer_id: PeerId,
@@ -3753,8 +3923,8 @@ impl HistoryBackend for LiveSession {
         self.dismiss_contact_status(peer_id);
     }
 
-    fn toggle_block_peer(&mut self, peer_id: PeerId) {
-        let _ = self.toggle_peer_block_rpc(peer_id);
+    fn toggle_block_peer(&mut self, peer_id: PeerId) -> Result<bool, String> {
+        self.toggle_peer_block_rpc(peer_id)
     }
 
     fn toggle_mute(&mut self, peer_id: PeerId) -> bool {
@@ -4059,6 +4229,10 @@ impl HistoryBackend for LiveSession {
         self.scheduled_messages_live(peer_id, topic_root_id)
     }
 
+    fn scheduled_count(&self, peer_id: PeerId) -> usize {
+        self.scheduled_count_live(peer_id)
+    }
+
     fn send_scheduled_now(
         &mut self,
         peer_id: PeerId,
@@ -4210,12 +4384,44 @@ impl HistoryBackend for LiveSession {
         self.save_default_send_as_live(peer_id, send_as)
     }
 
+    fn file_send_rights(
+        &self,
+        peer_id: PeerId,
+        thread: Option<ThreadKey>,
+    ) -> tg_app_core::history::file_sending::FileSendRights {
+        self.file_send_rights_live(peer_id, thread)
+    }
+
     fn slow_mode_state(&self, peer_id: PeerId) -> SlowModeState {
         self.slow_mode_state_live(peer_id)
     }
 
     fn record_slow_mode_send(&mut self, peer_id: PeerId, now_unix: i64) {
         self.record_slow_mode_send_live(peer_id, now_unix);
+    }
+
+    fn join_chat(&mut self, peer_id: PeerId) -> Result<(), String> {
+        // A basic group can only be joined by an invitation; its number can be a channel's too.
+        if to_data_peer(peer_id).to_channel().is_none() {
+            return Err("You can only be added to this group by its members.".to_owned());
+        }
+        tg_app_core::webview::backend::WebViewBackend::join_channel(self, peer_id.bare() as i64)
+            .map_err(|e| e.message)
+    }
+
+    fn business_quick_replies(
+        &self,
+    ) -> Option<Vec<tg_app_core::business::model::QuickReplyShortcut>> {
+        Some(self.cached_quick_replies())
+    }
+
+    fn send_own_quick_reply(
+        &mut self,
+        peer_id: PeerId,
+        shortcut: &tg_app_core::business::model::QuickReplyShortcut,
+    ) -> Option<Result<(), String>> {
+        let ids: Vec<i32> = shortcut.messages.iter().map(|m| m.id).collect();
+        Some(self.send_quick_reply_messages(peer_id, shortcut.id, &ids))
     }
 
     fn current_unix_time(&self) -> Option<i64> {
@@ -4859,19 +5065,39 @@ impl InfoBackend for LiveSession {
         })
     }
 
+    fn open_profile_photo(&mut self, peer_id: PeerId) -> Option<MediaRef> {
+        self.open_profile_photo_live(peer_id)
+    }
+
+    fn contacts_by_last_seen(&self) -> Vec<InfoPeerProfile> {
+        let now = now_unix_i32();
+        let mut contacts = <Self as InfoBackend>::contacts(self);
+        self.read_session(|s| {
+            contacts.sort_by_cached_key(|peer| {
+                let seen = s
+                    .peer(to_data_peer(peer.id))
+                    .and_then(|p| p.as_user())
+                    .map_or(-1, |user| user.sort_by_online_value(now));
+                std::cmp::Reverse(seen)
+            });
+        });
+        contacts
+    }
+
+    fn request_contacts(&mut self) {
+        crate::search_and_info::request_contacts(self);
+    }
+
+    fn contacts_loading(&self) -> bool {
+        crate::search_and_info::contacts_loading(self)
+    }
+
     fn contacts(&self) -> Vec<InfoPeerProfile> {
         let now = now_unix_i32();
         self.read_session(|s| {
-            let self_id = s.self_peer_id();
-            known_peer_ids(s)
+            s.contacts()
                 .into_iter()
-                .filter(|&pid| {
-                    pid != self_id
-                        && s.peer(pid)
-                            .and_then(|p| p.as_user())
-                            .is_some_and(|u| u.is_contact())
-                })
-                .filter_map(|pid| peer_to_info_profile(s, pid, now))
+                .filter_map(|user| peer_to_info_profile(s, user.common.id, now))
                 .collect()
         })
     }
@@ -4926,7 +5152,7 @@ impl InfoBackend for LiveSession {
         self.toggle_peer_mute_rpc(peer_id)
     }
 
-    fn toggle_block_user(&mut self, peer_id: PeerId) -> bool {
+    fn toggle_block_user(&mut self, peer_id: PeerId) -> Result<bool, String> {
         self.toggle_peer_block_rpc(peer_id)
     }
 
@@ -5279,6 +5505,10 @@ impl InfoBackend for LiveSession {
         crate::admin::downloads_list(self, query)
     }
 
+    fn downloads_can_pause(&self) -> bool {
+        false
+    }
+
     fn toggle_download_pause(&mut self, download_id: u64) -> Result<(), String> {
         crate::admin::toggle_download_pause(self, download_id)
     }
@@ -5393,6 +5623,33 @@ impl InfoBackend for LiveSession {
         req: tg_app_core::info::backend::EmojiUserpicRequest,
     ) -> Result<(), String> {
         crate::profile_extras::upload_emoji_userpic(self, peer_id, req)
+    }
+
+    fn set_peer_photo(&mut self, peer_id: PeerId, jpeg: Vec<u8>) -> Result<(), String> {
+        crate::settings_sync::set_peer_photo(self, peer_id, jpeg)
+    }
+
+    fn load_peer_reactions(
+        &self,
+        peer_id: PeerId,
+    ) -> Result<tg_app_core::info::backend::PeerReactionsConfig, String> {
+        crate::profile_extras::load_peer_reactions(self, peer_id)
+    }
+
+    fn start_peer_photo(&mut self, peer_id: PeerId, jpeg: Vec<u8>) -> Result<Started, String> {
+        self.start_photo(crate::transfers::PhotoJob::Peer(peer_id, jpeg), "");
+        Ok(Started::Running)
+    }
+
+    fn start_contact_photo(
+        &mut self,
+        peer_id: PeerId,
+        request: tg_app_core::core_types::dto::contacts_extras::ContactProfilePhotoUpload,
+        done_text: &str,
+    ) -> Result<Started, String> {
+        let job = crate::transfers::PhotoJob::Contact(peer_id, request);
+        self.start_photo(job, done_text);
+        Ok(Started::Running)
     }
 
     fn peer_available_reactions(
@@ -5954,6 +6211,10 @@ impl InfoBackend for LiveSession {
 // ============================================================================
 
 impl SettingsBackend for LiveSession {
+    fn is_signed_in_account(&self) -> bool {
+        true
+    }
+
     fn dictionary_cloud_source(
         &self,
     ) -> Option<Box<dyn tg_app_core::core_types::dto::dictionaries::DictionaryCloudSource + Send>>
@@ -6074,6 +6335,15 @@ impl SettingsBackend for LiveSession {
         crate::settings_sync::upload_profile_photo_live(self, request)
     }
 
+    fn start_profile_photo(
+        &mut self,
+        request: ProfilePhotoUpload,
+        done_text: &str,
+    ) -> Result<Started, String> {
+        self.start_photo(crate::transfers::PhotoJob::Profile(request), done_text);
+        Ok(Started::Running)
+    }
+
     fn set_phone_hidden(&mut self, hidden: bool) {
         if let Ok(mut c) = self.cache.lock() {
             c.phone_hidden = hidden;
@@ -6115,7 +6385,7 @@ impl SettingsBackend for LiveSession {
             .unwrap_or_default()
     }
 
-    fn set_privacy_rule(&mut self, key: PrivacyKey, mut rule: PrivacyRule) {
+    fn set_privacy_rule(&mut self, key: PrivacyKey, mut rule: PrivacyRule) -> Result<(), String> {
         rule.normalize();
         let tl_rules = self.read_session(|s| privacy_rule_to_tl(&rule, s));
         let req = tl_fns::account::SetPrivacy {
@@ -6140,9 +6410,11 @@ impl SettingsBackend for LiveSession {
                         crate::contacts_extras::maybe_refresh_contact_statuses(self, now_ms, true);
                 }
                 self.bridge.state().notify_ui();
+                Ok(())
             }
             Err(err) => {
                 warn!(?key, error = %err, "account.setPrivacy failed");
+                Err(err)
             }
         }
     }
@@ -6151,8 +6423,8 @@ impl SettingsBackend for LiveSession {
         crate::settings_sync::fetch_global_privacy_live(self)
     }
 
-    fn set_global_privacy(&mut self, settings: GlobalPrivacySettings) {
-        crate::settings_sync::save_global_privacy_live(self, settings);
+    fn set_global_privacy(&mut self, settings: GlobalPrivacySettings) -> Result<(), String> {
+        crate::settings_sync::save_global_privacy_live(self, settings)
     }
 
     fn account_ttl_days(&self) -> i32 {
@@ -6395,26 +6667,28 @@ impl SettingsBackend for LiveSession {
             .unwrap_or_default()
     }
 
-    fn block_peer(&mut self, peer_id: i64) {
+    fn block_peer(&mut self, peer_id: i64) -> Result<(), String> {
         let pid = PeerId(peer_id);
         let is_blocked = self.read_session(|s| {
             s.peer(to_data_peer(pid))
                 .is_some_and(|p| p.common().block_status == BlockStatus::Blocked)
         });
         if !is_blocked {
-            let _ = self.toggle_peer_block_rpc(pid);
+            self.toggle_peer_block_rpc(pid)?;
         }
+        Ok(())
     }
 
-    fn unblock_peer(&mut self, peer_id: i64) {
+    fn unblock_peer(&mut self, peer_id: i64) -> Result<(), String> {
         let pid = PeerId(peer_id);
         let is_blocked = self.read_session(|s| {
             s.peer(to_data_peer(pid))
                 .is_some_and(|p| p.common().block_status == BlockStatus::Blocked)
         });
         if is_blocked {
-            let _ = self.toggle_peer_block_rpc(pid);
+            self.toggle_peer_block_rpc(pid)?;
         }
+        Ok(())
     }
 
     fn cloud_password_state(&self) -> CloudPasswordState {
@@ -6595,12 +6869,12 @@ impl SettingsBackend for LiveSession {
         crate::chat_helpers::settings_sticker_sets(self)
     }
 
-    fn set_sticker_set_archived(&mut self, id: u64, archived: bool) {
-        crate::chat_helpers::settings_set_sticker_set_archived(self, id, archived);
+    fn set_sticker_set_archived(&mut self, id: u64, archived: bool) -> Result<(), String> {
+        crate::chat_helpers::settings_set_sticker_set_archived(self, id, archived)
     }
 
-    fn remove_sticker_set(&mut self, id: u64) {
-        crate::chat_helpers::settings_remove_sticker_set(self, id);
+    fn remove_sticker_set(&mut self, id: u64) -> Result<(), String> {
+        crate::chat_helpers::settings_remove_sticker_set(self, id)
     }
 
     fn folders(&self) -> Vec<SettingsChatFolder> {
@@ -6940,6 +7214,47 @@ impl SettingsBackend for LiveSession {
 // 6. media::backend::MediaBackend
 // ============================================================================
 
+/// Where the media cache keeps the file at `resolved`.
+pub(crate) fn blob_key(
+    resolved: &ResolvedMediaLocation,
+) -> (
+    Option<String>,
+    tg_storage::cache::media_cache::MediaCacheTag,
+) {
+    match &resolved.location {
+        tl_enums::InputFileLocation::InputPhotoFileLocation(loc) => (
+            Some(photo_cache_key(
+                resolved.dc_id,
+                loc.id as u64,
+                &loc.thumb_size,
+            )),
+            tg_storage::cache::media_cache::MediaCacheTag::Photo,
+        ),
+        tl_enums::InputFileLocation::InputDocumentFileLocation(loc) => (
+            Some(if loc.thumb_size.is_empty() {
+                document_cache_key(resolved.dc_id, loc.id as u64)
+            } else {
+                document_thumb_cache_key(resolved.dc_id, loc.id as u64, &loc.thumb_size)
+            }),
+            tg_storage::cache::media_cache::MediaCacheTag::Document,
+        ),
+        _ => (None, tg_storage::cache::media_cache::MediaCacheTag::Other),
+    }
+}
+
+/// Whether `bytes` are all of the file at `resolved`. The size of a whole document is exact: less is
+/// a download that broke off.
+pub(crate) fn is_whole(resolved: &ResolvedMediaLocation, bytes: &[u8]) -> bool {
+    match &resolved.location {
+        tl_enums::InputFileLocation::InputDocumentFileLocation(loc)
+            if loc.thumb_size.is_empty() =>
+        {
+            bytes.len() as u64 >= resolved.size
+        }
+        _ => true,
+    }
+}
+
 /// The message `item` is in.
 fn message_of(item: MediaRef) -> DataFullMsgId {
     DataFullMsgId::new(DataPeerId(item.peer_id), DataMsgId(i64::from(item.msg_id)))
@@ -6947,13 +7262,20 @@ fn message_of(item: MediaRef) -> DataFullMsgId {
 
 impl MediaBackend for LiveSession {
     fn get_item(&self, item: MediaRef) -> Option<ViewerMediaItem> {
+        if item.msg_id == 0 {
+            return self.profile_photo_item(item);
+        }
         self.read_session(|s| {
             message_to_viewer_media_item(s, s.message(message_of(item))?)
                 .filter(|found| found.id == item.id)
         })
     }
 
-    fn siblings_in_chat(&self, peer_id: i64, _item_id: MediaItemId) -> Vec<ViewerMediaItem> {
+    fn siblings_in_chat(&self, peer_id: i64, item_id: MediaItemId) -> Vec<ViewerMediaItem> {
+        let photos = self.profile_photo_siblings(peer_id, item_id);
+        if !photos.is_empty() {
+            return photos;
+        }
         let data_peer = DataPeerId(peer_id);
         self.read_session(|s| {
             // Self-destructing media is never a neighbour (`MediaPhoto::sharedMediaTypes`): it
@@ -6978,27 +7300,10 @@ impl MediaBackend for LiveSession {
         let (peer_id, msg_id, resolved) = self
             .resolve_media_by_id(id)
             .ok_or_else(|| anyhow!("media item {} is not loaded in session", id.0))?;
-        let (cache_key, tag) = match &resolved.location {
-            tl_enums::InputFileLocation::InputPhotoFileLocation(loc) => (
-                Some(photo_cache_key(
-                    resolved.dc_id,
-                    loc.id as u64,
-                    &loc.thumb_size,
-                )),
-                tg_storage::cache::media_cache::MediaCacheTag::Photo,
-            ),
-            tl_enums::InputFileLocation::InputDocumentFileLocation(loc) => (
-                Some(if loc.thumb_size.is_empty() {
-                    document_cache_key(resolved.dc_id, loc.id as u64)
-                } else {
-                    document_thumb_cache_key(resolved.dc_id, loc.id as u64, &loc.thumb_size)
-                }),
-                tg_storage::cache::media_cache::MediaCacheTag::Document,
-            ),
-            _ => (None, tg_storage::cache::media_cache::MediaCacheTag::Other),
-        };
+        let (cache_key, tag) = blob_key(&resolved);
         if let Some(ref key) = cache_key
             && let Some(cached) = self.media_cache.get_blob(key)
+            && is_whole(&resolved, &cached)
         {
             return Ok(cached);
         }
@@ -7006,23 +7311,31 @@ impl MediaBackend for LiveSession {
         // often opened long after it came.
         let origin = tg_media::transfer::FileOrigin {
             peer_id: Some(peer_id.0),
-            msg_id: Some(msg_id.0 as i32),
+            msg_id: (msg_id.0 != 0).then_some(msg_id.0 as i32),
             sticker_set_id: None,
         };
         let rpc = self.runtime.rpc().clone();
         let session = Arc::clone(self.runtime.session());
+        let location = resolved.location.clone();
         let bytes = block_on_runtime(self.runtime.tokio_handle(), async move {
             crate::media::download_file_bytes_with_refresh_async(
                 &rpc,
                 &session,
                 origin,
                 resolved.dc_id,
-                resolved.location,
+                location,
                 (resolved.size > 0).then_some(resolved.size),
                 |_, _| {},
             )
             .await
         })?;
+        if !is_whole(&resolved, &bytes) {
+            return Err(anyhow!(
+                "the download broke off after {} of {} bytes",
+                bytes.len(),
+                resolved.size
+            ));
+        }
         if let Some(ref key) = cache_key {
             let _ = self.media_cache.put_blob(key, tag, &bytes);
         }
@@ -7035,7 +7348,7 @@ impl MediaBackend for LiveSession {
             .ok_or_else(|| anyhow!("media item {} is not loaded in session", id.0))?;
         let origin = tg_media::transfer::FileOrigin {
             peer_id: Some(peer_id.0),
-            msg_id: Some(msg_id.0 as i32),
+            msg_id: (msg_id.0 != 0).then_some(msg_id.0 as i32),
             sticker_set_id: None,
         };
         let mut loader = TelegramRangeLoader::new(
@@ -7060,6 +7373,23 @@ impl MediaBackend for LiveSession {
         Ok(saved)
     }
 
+    fn start_file_transfer(&self, item: MediaRef, target: FileTarget) -> Option<FinishedTransfer> {
+        self.start_file_transfer_live(item, target)
+    }
+
+    fn transfers(&self) -> Vec<Transfer> {
+        self.transfers.running()
+    }
+
+    fn cancel_transfer(&self, id: u64) {
+        self.cancel_transfer_live(id);
+        self.bridge.state().notify_ui();
+    }
+
+    fn take_finished_transfers(&self) -> Vec<FinishedTransfer> {
+        self.transfers.take_finished()
+    }
+
     fn copy_item(&self, item: MediaRef) -> anyhow::Result<()> {
         self.refuse_timed_media(item)?;
         crate::upload::copy_media_item_to_clipboard(self, item)
@@ -7071,20 +7401,6 @@ impl MediaBackend for LiveSession {
 
     fn forward_item_to(&self, item: MediaRef, to_peer: i64) -> anyhow::Result<()> {
         crate::upload::forward_media_item(self, item, Some(PeerId(to_peer)))
-    }
-
-    fn delete_item(&self, item: MediaRef) -> anyhow::Result<()> {
-        if self.get_item(item).is_none() {
-            return Err(anyhow!("media item {} is not loaded in session", item.id.0));
-        }
-        let mut handle = self.clone();
-        HistoryBackend::delete_messages(
-            &mut handle,
-            PeerId(item.peer_id),
-            &[MsgId(item.msg_id)],
-            true,
-        )
-        .map_err(|e| anyhow!("{e}"))
     }
 
     fn show_in_chat(&self, peer_id: i64, msg_id: i32) {

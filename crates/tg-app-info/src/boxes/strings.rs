@@ -126,3 +126,9 @@ pub const TOAST_TTL_UPDATED: &str = "Auto-delete timer updated";
 pub const TOAST_DISCUSSION_UPDATED: &str = "Discussion group updated";
 pub const TOAST_DELETED: &str = "Deleted";
 pub const TOAST_USERNAME_SAVED: &str = "Username saved";
+
+/// The reactions box stays closed: saving a guess would replace the real settings.
+pub const REACTIONS_NOT_LOADED: &str = "The reactions of this chat did not load. Try again.";
+
+/// Under "Private" of a new channel: the server makes the invite link with the channel.
+pub const PRIVATE_LINK_LATER: &str = "The invite link is ready once the channel is created.";

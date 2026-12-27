@@ -215,6 +215,9 @@ pub struct ThemesStudio {
     panel_visuals: Option<(u64, egui::Visuals)>,
 }
 
+/// The chat the offline demo applies wallpapers and chat themes to.
+const DEMO_PEER: (i64, &str) = (1001, "Eva Summer");
+
 impl Default for ThemesStudio {
     fn default() -> Self {
         Self::new()
@@ -227,10 +230,11 @@ impl ThemesStudio {
     pub fn new() -> Self {
         let theme_manager = ThemeManager::new();
         let editor = ThemeEditorState::from_theme_manager(&theme_manager);
-        let bg_picker = BackgroundPickerState::new(false, Some((1001, "Eva Summer".to_owned())));
+        let bg_picker =
+            BackgroundPickerState::new(false, Some((DEMO_PEER.0, DEMO_PEER.1.to_owned())));
         let handed_generation = theme_manager.generation();
-        let chat_theme_picker = ChooseChatThemeState::new(1001, "Eva Summer");
-        let share_theme_picker = ShareThemePickerState::new(1001, "Eva Summer");
+        let chat_theme_picker = ChooseChatThemeState::new(DEMO_PEER.0, DEMO_PEER.1);
+        let share_theme_picker = ShareThemePickerState::new(DEMO_PEER.0, DEMO_PEER.1);
         Self {
             active_tab: ThemesTab::Editor,
             theme_manager,
@@ -296,6 +300,13 @@ impl ThemesStudio {
         self.cloud_chat_themes_hash = 0;
         self.editor.cloud_save.cloud_connected = true;
         self.bg_picker.preview.cloud_synced = true;
+        // The chat the demo previews with does not exist in an account. Chat themes and "Apply
+        // for ..." come back with `set_target_peer`.
+        if self.chat_theme_picker.peer_id == DEMO_PEER.0 {
+            self.bg_picker.preview.target_peer = None;
+            self.chat_theme_picker.peer_id = 0;
+            self.share_theme_picker.peer_id = 0;
+        }
         self.chat_theme_picker.reset_cloud_state();
         self.share_theme_picker.reset_cloud_state();
     }
@@ -779,6 +790,11 @@ impl ThemesStudio {
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = if narrow { 12.0 } else { 16.0 };
                                 for &tab in ThemesTab::ALL {
+                                    if tab == ThemesTab::ChatThemes
+                                        && self.chat_theme_picker.peer_id == 0
+                                    {
+                                        continue;
+                                    }
                                     let selected = self.active_tab == tab;
                                     let col = if selected { active_text } else { sub_fg };
                                     let tab_label = if narrow {

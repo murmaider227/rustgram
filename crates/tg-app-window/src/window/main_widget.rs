@@ -52,6 +52,24 @@ use tg_app_settings::themes::chat_background::{BackgroundConfig, ChatBackground}
 /// High-level actions forwarded from [`MainWidget`] to [`crate::window::controller::WindowController`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainWidgetAction {
+    /// "Save As..." of the message menu: ask for a place and save the file there.
+    SaveFileAs {
+        /// Chat of the message.
+        peer_id: PeerId,
+        /// The message.
+        msg_id: MsgId,
+        /// Suggested file name.
+        file_name: String,
+    },
+    /// A click on a file: download it and open it with the program of the system.
+    OpenFile {
+        /// Chat of the message.
+        peer_id: PeerId,
+        /// The message.
+        msg_id: MsgId,
+        /// Name of the file.
+        file_name: String,
+    },
     /// Open the hamburger main menu drawer.
     OpenMainMenu,
     /// Open a chat in a separate window (`SessionController::showInNewWindow`).
@@ -302,6 +320,8 @@ pub struct MainWidget {
     info_as_layer: bool,
     /// Whether this frame docks the tabbed selector as a third column (`TabbedSection`).
     tabbed_docked: bool,
+    /// The emoji panel was opened from the send files box.
+    panel_for_files: bool,
     /// Screen rect of the docked tabbed selector column in the last frame.
     docked_tabbed_rect: Option<Rect>,
     /// Forward requested from the message menu, turned into [`MainWidgetAction::OpenForwardBox`].
@@ -360,6 +380,7 @@ impl MainWidget {
             settings_layer_menu_open: false,
             info_as_layer: false,
             tabbed_docked: false,
+            panel_for_files: false,
             docked_tabbed_rect: None,
             pending_forward: None,
         }
@@ -469,6 +490,7 @@ impl MainWidget {
     /// [`DialogsPanel::apply_core_settings`] and remembers the applied snapshot.
     pub fn apply_core_settings(&mut self, settings: &CoreSettings) {
         self.history.apply_core_settings(settings);
+        self.autocomplete.apply_core_settings(settings);
         let pause_effects = settings
             .power_saving
             .contains(PowerSavingFlags::CHAT_EFFECTS)
@@ -512,6 +534,7 @@ impl MainWidget {
         let effective = ctrl.core_settings.clone();
         if self.last_applied_core_settings.as_ref() != Some(&effective) {
             self.history.apply_core_settings(&effective);
+            self.autocomplete.apply_core_settings(&effective);
             let pause_effects = effective
                 .power_saving
                 .contains(PowerSavingFlags::CHAT_EFFECTS)
@@ -766,6 +789,10 @@ impl MainWidget {
         }
         if self.tabbed_panel.is_open() {
             self.tabbed_panel.hide_animated(now_secs);
+            return true;
+        }
+        // The send files box takes Escape itself; the chat behind it stays.
+        if self.history.is_attach_box_open() {
             return true;
         }
         if self.autocomplete.is_visible() {
@@ -1452,11 +1479,6 @@ impl MainWidget {
                         session.show_peer_history(pid, SectionShow::clear_stack(), mid);
                         self.last_jumped_msg = None;
                     }
-                    AudioPlayerBarEvent::TogglePlaylist => {
-                        actions.push(MainWidgetAction::Toast(
-                            "Audio playlist active in top player bar".to_owned(),
-                        ));
-                    }
                 }
             }
             content_top = bar_rect.bottom();
@@ -1651,6 +1673,15 @@ impl MainWidget {
                 SettingsAction::OpenEditSelfColor => {
                     actions.push(MainWidgetAction::OpenEditSelfColor);
                 }
+                SettingsAction::OpenLink(url) => actions.push(MainWidgetAction::OpenLink(url)),
+                SettingsAction::OpenProfileQr => {
+                    let me = HistoryBackend::self_peer(session_backend).0;
+                    actions.push(MainWidgetAction::InfoEvent(InfoWrapEvent::OpenPeerQr(me)));
+                }
+                SettingsAction::OpenDownloads => {
+                    let me = HistoryBackend::self_peer(session_backend).0;
+                    session.show_downloads(me);
+                }
                 SettingsAction::ToggleTopPeers(enabled) => {
                     let _ = tg_app_info::dialogs::backend::DialogsBackend::toggle_top_peers(
                         session_backend,
@@ -1769,6 +1800,11 @@ impl MainWidget {
             self.history.set_next_unread_channel(next_unread_channel);
         }
 
+        if session_backend.is_live_session() {
+            self.history.set_is_premium(
+                tg_app_core::chat_helpers::backend::ChatHelpersBackend::is_premium(session_backend),
+            );
+        }
         let mode_before = self.history.compose_mut().mode.clone();
         let emitted = self.history.show_with_backend(
             ui,
@@ -1836,6 +1872,24 @@ impl MainWidget {
                 HistoryAction::OpenLink(url) => {
                     actions.push(MainWidgetAction::OpenLink(url));
                 }
+                HistoryAction::SaveFileAs {
+                    peer_id,
+                    msg_id,
+                    file_name,
+                } => actions.push(MainWidgetAction::SaveFileAs {
+                    peer_id,
+                    msg_id,
+                    file_name,
+                }),
+                HistoryAction::OpenFile {
+                    peer_id,
+                    msg_id,
+                    file_name,
+                } => actions.push(MainWidgetAction::OpenFile {
+                    peer_id,
+                    msg_id,
+                    file_name,
+                }),
                 HistoryAction::OpenHiddenLink { url, force_confirm } => {
                     actions.push(MainWidgetAction::OpenHiddenLink { url, force_confirm });
                 }
@@ -2089,18 +2143,54 @@ impl MainWidget {
             }
         }
 
+        // The emoji button of the send files box (`SendFilesBox::setupEmojiPanel`).
+        let files_button = self.history.files_emoji_button();
+        if self.history.take_files_emoji_pressed() {
+            if self.panel_for_files {
+                self.tabbed_panel.toggle_animated(now_secs);
+            } else {
+                self.panel_for_files = true;
+                self.tabbed_docked = false;
+                self.tabbed_panel
+                    .set_active_tab(tg_app_settings::chat_helpers::SelectorTab::Emoji);
+                self.tabbed_panel.show_animated(now_secs);
+            }
+        }
+        if self.panel_for_files && files_button.is_none() {
+            self.panel_for_files = false;
+            self.tabbed_panel.hide_fast();
+        }
+        self.tabbed_panel
+            .selector_mut()
+            .set_emoji_only(self.panel_for_files);
+        self.history
+            .set_files_emoji_panel_open(self.panel_for_files && self.tabbed_panel.is_open());
+        // `updateEmojiPanelGeometry`: the right end is three buttons from its left one.
+        let anchor = files_button.map_or(compose_rect, |button| {
+            Rect::from_min_size(button.min, Vec2::new(3.0 * button.width(), button.height()))
+        });
+
         // 2. Floating Emoji / Stickers / GIFs tabbed panel anchored above compose bar (the docked
         //    third-column mode renders in `render_docked_tabbed_panel`).
         if self.tabbed_panel.is_rendered() && !self.tabbed_docked {
             let mut panel_events = Vec::new();
             let _ = self.tabbed_panel.show(
                 ctx,
-                compose_rect,
+                anchor,
                 session_backend,
                 &mut self.emoji_cache,
                 palette,
                 |ev| panel_events.push(ev),
             );
+            if self.panel_for_files {
+                // `TabbedSelector::Mode::EmojiOnly`.
+                panel_events.retain(|ev| matches!(ev, ChatHelpersEvent::EmojiChosen { .. }));
+                // The box was clicked last, so it would be over the panel.
+                ctx.move_to_top(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    Id::unique("tg_tabbed_panel_area"),
+                ));
+            }
             self.handle_tabbed_panel_events(
                 panel_events,
                 peer_id,
@@ -2237,6 +2327,7 @@ impl MainWidget {
                 Some(_) => false,
             };
         let eligible = history_shown
+            && !self.panel_for_files
             && third_w <= 0.0
             && body_w >= minimal_three_column_width(dialogs_w > 0.0) as f32
             && body_w - dialogs_w - TABBED_DOCK_WIDTH >= COLUMN_MIN_WIDTH_MAIN as f32;

@@ -344,7 +344,7 @@ pub fn format_suggested_post_approval_service(
         parts.push(format!("for {price}"));
     }
     if let Some(ts) = schedule_date.filter(|&d| d > 0) {
-        let dt = ScheduleDateTime::from_unix_utc(i64::from(ts));
+        let dt = ScheduleDateTime::from_unix_local(i64::from(ts));
         parts.push(format!(
             "({:04}-{:02}-{:02} {:02}:{:02})",
             dt.year, dt.month, dt.day, dt.hour, dt.minute
@@ -374,7 +374,7 @@ pub fn format_suggested_post_refund_service(payer_initiated: bool) -> String {
 pub fn format_suggest_schedule_date(schedule_date: Option<i32>) -> String {
     match schedule_date.filter(|&ts| ts > 0) {
         Some(ts) => {
-            let dt = ScheduleDateTime::from_unix_utc(i64::from(ts));
+            let dt = ScheduleDateTime::from_unix_local(i64::from(ts));
             format!(
                 "{:04}-{:02}-{:02} {:02}:{:02}",
                 dt.year, dt.month, dt.day, dt.hour, dt.minute

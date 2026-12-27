@@ -69,6 +69,8 @@ pub enum ProfileAction {
     OpenAddMembers,
     /// Open the Add Contact box.
     OpenAddContact,
+    /// "ADD TO CONTACTS": add this person.
+    AddToContacts(PeerId),
     /// Open the Share / Forward box for this peer.
     OpenSharePeer,
     /// Open the Linked Discussion group profile or picker.
@@ -197,6 +199,7 @@ impl ProfileActionsView {
                             entity: phone.clone(),
                         });
                     } else {
+                        ui.ctx().copy_text(phone.clone());
                         action = Some(ProfileAction::CopyValue {
                             label: strings::PHONE_NUMBER_LABEL.to_owned(),
                             value: phone.clone(),
@@ -270,6 +273,7 @@ impl ProfileActionsView {
                             entity: primary.to_owned(),
                         });
                     } else {
+                        ui.ctx().copy_text(format_username_link(primary));
                         action = Some(ProfileAction::CopyValue {
                             label: if is_peer_link {
                                 tr::lng_info_link_label()
@@ -305,6 +309,7 @@ impl ProfileActionsView {
             } else if let Some(invite) = peer.invite_link.as_ref().filter(|_| peer.is_public) {
                 let invite_lbl = tr::lng_create_group_invite_link();
                 if info_value_row(ui, invite, &invite_lbl, true, colors) {
+                    ui.ctx().copy_text(invite.clone());
                     action = Some(ProfileAction::CopyValue {
                         label: invite_lbl,
                         value: invite.clone(),
@@ -355,7 +360,7 @@ impl ProfileActionsView {
             && !peer.is_contact
             && main_button(ui, &tr::lng_info_add_as_contact().to_uppercase(), colors)
         {
-            action = Some(ProfileAction::OpenAddContact);
+            action = Some(ProfileAction::AddToContacts(peer.id));
         }
         let _ = (in_third_column, has_active_photo_ref);
 

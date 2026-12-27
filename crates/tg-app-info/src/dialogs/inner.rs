@@ -73,7 +73,16 @@ where
     B: DialogsBackend + tg_app_core::info::backend::InfoBackend + ?Sized,
 {
     let item = DialogsBackend::dialog_by_peer(backend, peer_id);
-    let blocked = tg_app_core::info::backend::InfoBackend::toggle_block_user(backend, peer_id);
+    let blocked = match tg_app_core::info::backend::InfoBackend::toggle_block_user(backend, peer_id)
+    {
+        Ok(blocked) => blocked,
+        Err(err) => {
+            return Some(tg_app_core::user_error::refused_text(
+                "contacts.block",
+                &err,
+            ));
+        }
+    };
     let user = item.filter(|i| i.kind == DialogPeerKind::User)?;
     let short_name = user.title.split_whitespace().next().unwrap_or(&user.title);
     blocked.then(|| tg_lang::tr::lng_new_contact_block_done(short_name))

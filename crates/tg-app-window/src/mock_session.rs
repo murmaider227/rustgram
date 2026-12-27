@@ -11,6 +11,8 @@ mod bench_data;
 mod demo_photos;
 mod peer_menu_caps;
 #[cfg(test)]
+pub(crate) mod showcase;
+#[cfg(test)]
 mod tests_demo_photos;
 mod versioned_state;
 
@@ -4122,7 +4124,7 @@ impl HistoryBackend for SharedSessionHandle {
         Ok(true)
     }
 
-    fn toggle_block_peer(&mut self, peer_id: PeerId) {
+    fn toggle_block_peer(&mut self, peer_id: PeerId) -> Result<bool, String> {
         if let Ok(mut st) = self.state.lock()
             && let Some(p) = st.peer_mut(peer_id)
         {
@@ -4132,7 +4134,9 @@ impl HistoryBackend for SharedSessionHandle {
             } else {
                 None
             };
+            return Ok(p.is_blocked);
         }
+        Err("Peer not found.".to_owned())
     }
 
     fn toggle_mute(&mut self, peer_id: PeerId) -> bool {
@@ -5363,8 +5367,8 @@ impl HistoryBackend for MockSession {
     fn hide_peer_settings_bar(&mut self, peer_id: PeerId) -> Result<bool, String> {
         self.handle.hide_peer_settings_bar(peer_id)
     }
-    fn toggle_block_peer(&mut self, peer_id: PeerId) {
-        self.handle.toggle_block_peer(peer_id);
+    fn toggle_block_peer(&mut self, peer_id: PeerId) -> Result<bool, String> {
+        self.handle.toggle_block_peer(peer_id)
     }
     fn toggle_mute(&mut self, peer_id: PeerId) -> bool {
         self.handle.toggle_mute(peer_id)
@@ -7357,6 +7361,15 @@ impl InfoBackend for SharedSessionHandle {
     }
 
     /// Demo `messages.searchGlobal`: the shared media of every chat, newest chats first.
+    #[cfg(test)]
+    fn shared_media_thumb(
+        &self,
+        peer_id: PeerId,
+        msg_id: i32,
+    ) -> tg_app_info::info::backend::SharedMediaThumb {
+        self.showcase_thumb(peer_id, MsgId(msg_id))
+    }
+
     fn global_media(
         &self,
         tab: SharedMediaTab,
@@ -7389,15 +7402,14 @@ impl InfoBackend for SharedSessionHandle {
         self.toggle_mute_dialog(peer_id)
     }
 
-    fn toggle_block_user(&mut self, peer_id: PeerId) -> bool {
-        let Ok(mut st) = self.state.lock() else {
-            return false;
-        };
-        if let Some(p) = st.peer_mut(peer_id) {
+    fn toggle_block_user(&mut self, peer_id: PeerId) -> Result<bool, String> {
+        if let Ok(mut st) = self.state.lock()
+            && let Some(p) = st.peer_mut(peer_id)
+        {
             p.is_blocked = !p.is_blocked;
-            return p.is_blocked;
+            return Ok(p.is_blocked);
         }
-        false
+        Err("Peer not found.".to_owned())
     }
 
     fn add_contact(
@@ -8540,6 +8552,10 @@ impl InfoBackend for SharedSessionHandle {
         st.profile_extras.upload_emoji_userpic(peer_id, req)
     }
 
+    fn set_peer_photo(&mut self, _peer_id: PeerId, _jpeg: Vec<u8>) -> Result<(), String> {
+        Ok(())
+    }
+
     fn peer_available_reactions(&self, peer_id: PeerId) -> PeerReactionsConfig {
         self.state
             .lock()
@@ -9309,6 +9325,14 @@ impl InfoBackend for MockSession {
     ) -> Vec<InfoMediaItem> {
         self.handle.shared_media(peer_id, tab, query)
     }
+    #[cfg(test)]
+    fn shared_media_thumb(
+        &self,
+        peer_id: PeerId,
+        msg_id: i32,
+    ) -> tg_app_info::info::backend::SharedMediaThumb {
+        self.handle.shared_media_thumb(peer_id, msg_id)
+    }
     fn global_media(
         &self,
         tab: SharedMediaTab,
@@ -9320,7 +9344,7 @@ impl InfoBackend for MockSession {
     fn toggle_notifications(&mut self, peer_id: PeerId) -> bool {
         self.handle.toggle_notifications(peer_id)
     }
-    fn toggle_block_user(&mut self, peer_id: PeerId) -> bool {
+    fn toggle_block_user(&mut self, peer_id: PeerId) -> Result<bool, String> {
         self.handle.toggle_block_user(peer_id)
     }
     fn add_contact(
@@ -9668,6 +9692,9 @@ impl InfoBackend for MockSession {
         req: EmojiUserpicRequest,
     ) -> Result<(), String> {
         self.handle.upload_emoji_userpic(peer_id, req)
+    }
+    fn set_peer_photo(&mut self, peer_id: PeerId, jpeg: Vec<u8>) -> Result<(), String> {
+        self.handle.set_peer_photo(peer_id, jpeg)
     }
     fn peer_available_reactions(&self, peer_id: PeerId) -> PeerReactionsConfig {
         self.handle.peer_available_reactions(peer_id)
@@ -10135,10 +10162,12 @@ impl SettingsBackend for SharedSessionHandle {
             .unwrap_or_default()
     }
 
-    fn set_privacy_rule(&mut self, key: PrivacyKey, rule: PrivacyRule) {
-        if let Ok(mut st) = self.state.lock() {
-            st.settings_store.set_privacy_rule(key, rule);
-        }
+    fn set_privacy_rule(&mut self, key: PrivacyKey, rule: PrivacyRule) -> Result<(), String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?;
+        st.settings_store.set_privacy_rule(key, rule)
     }
 
     fn global_privacy(&self) -> GlobalPrivacySettings {
@@ -10148,10 +10177,12 @@ impl SettingsBackend for SharedSessionHandle {
             .unwrap_or_default()
     }
 
-    fn set_global_privacy(&mut self, settings: GlobalPrivacySettings) {
-        if let Ok(mut st) = self.state.lock() {
-            st.settings_store.set_global_privacy(settings);
-        }
+    fn set_global_privacy(&mut self, settings: GlobalPrivacySettings) -> Result<(), String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?;
+        st.settings_store.set_global_privacy(settings)
     }
 
     fn account_ttl_days(&self) -> i32 {
@@ -10229,20 +10260,22 @@ impl SettingsBackend for SharedSessionHandle {
             .unwrap_or_default()
     }
 
-    fn block_peer(&mut self, peer_id: i64) {
+    fn block_peer(&mut self, peer_id: i64) -> Result<(), String> {
         if let Ok(mut st) = self.state.lock()
             && let Some(p) = st.peer_mut(PeerId(peer_id))
         {
             p.is_blocked = true;
         }
+        Ok(())
     }
 
-    fn unblock_peer(&mut self, peer_id: i64) {
+    fn unblock_peer(&mut self, peer_id: i64) -> Result<(), String> {
         if let Ok(mut st) = self.state.lock()
             && let Some(p) = st.peer_mut(PeerId(peer_id))
         {
             p.is_blocked = false;
         }
+        Ok(())
     }
 
     fn cloud_password_state(&self) -> CloudPasswordState {
@@ -10359,16 +10392,20 @@ impl SettingsBackend for SharedSessionHandle {
             .unwrap_or_default()
     }
 
-    fn set_sticker_set_archived(&mut self, id: u64, archived: bool) {
-        if let Ok(mut st) = self.state.lock() {
-            st.settings_store.set_sticker_set_archived(id, archived);
-        }
+    fn set_sticker_set_archived(&mut self, id: u64, archived: bool) -> Result<(), String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?;
+        st.settings_store.set_sticker_set_archived(id, archived)
     }
 
-    fn remove_sticker_set(&mut self, id: u64) {
-        if let Ok(mut st) = self.state.lock() {
-            st.settings_store.remove_sticker_set(id);
-        }
+    fn remove_sticker_set(&mut self, id: u64) -> Result<(), String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?;
+        st.settings_store.remove_sticker_set(id)
     }
 
     fn folders(&self) -> Vec<SettingsChatFolder> {
@@ -10737,14 +10774,14 @@ impl SettingsBackend for MockSession {
     fn privacy_rule(&self, key: PrivacyKey) -> PrivacyRule {
         self.handle.privacy_rule(key)
     }
-    fn set_privacy_rule(&mut self, key: PrivacyKey, rule: PrivacyRule) {
-        self.handle.set_privacy_rule(key, rule);
+    fn set_privacy_rule(&mut self, key: PrivacyKey, rule: PrivacyRule) -> Result<(), String> {
+        self.handle.set_privacy_rule(key, rule)
     }
     fn global_privacy(&self) -> GlobalPrivacySettings {
         self.handle.global_privacy()
     }
-    fn set_global_privacy(&mut self, settings: GlobalPrivacySettings) {
-        self.handle.set_global_privacy(settings);
+    fn set_global_privacy(&mut self, settings: GlobalPrivacySettings) -> Result<(), String> {
+        self.handle.set_global_privacy(settings)
     }
     fn account_ttl_days(&self) -> i32 {
         self.handle.account_ttl_days()
@@ -10783,11 +10820,11 @@ impl SettingsBackend for MockSession {
     fn blocked_users(&self) -> Vec<PeerRef> {
         self.handle.blocked_users()
     }
-    fn block_peer(&mut self, peer_id: i64) {
-        self.handle.block_peer(peer_id);
+    fn block_peer(&mut self, peer_id: i64) -> Result<(), String> {
+        self.handle.block_peer(peer_id)
     }
-    fn unblock_peer(&mut self, peer_id: i64) {
-        self.handle.unblock_peer(peer_id);
+    fn unblock_peer(&mut self, peer_id: i64) -> Result<(), String> {
+        self.handle.unblock_peer(peer_id)
     }
     fn cloud_password_state(&self) -> CloudPasswordState {
         self.handle.cloud_password_state()
@@ -10844,11 +10881,11 @@ impl SettingsBackend for MockSession {
     fn sticker_sets(&self) -> Vec<StickerSetInfo> {
         self.handle.sticker_sets()
     }
-    fn set_sticker_set_archived(&mut self, id: u64, archived: bool) {
-        self.handle.set_sticker_set_archived(id, archived);
+    fn set_sticker_set_archived(&mut self, id: u64, archived: bool) -> Result<(), String> {
+        self.handle.set_sticker_set_archived(id, archived)
     }
-    fn remove_sticker_set(&mut self, id: u64) {
-        self.handle.remove_sticker_set(id);
+    fn remove_sticker_set(&mut self, id: u64) -> Result<(), String> {
+        self.handle.remove_sticker_set(id)
     }
     fn folders(&self) -> Vec<SettingsChatFolder> {
         SettingsBackend::folders(&self.handle)
@@ -11025,6 +11062,10 @@ impl MediaBackend for SharedSessionHandle {
     }
 
     fn load_bytes(&self, id: MediaItemId) -> anyhow::Result<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(bytes) = self.demo_photos.showcase_photo(id) {
+            return Ok(bytes.to_vec());
+        }
         self.media_base.load_bytes(id)
     }
 
@@ -11042,13 +11083,6 @@ impl MediaBackend for SharedSessionHandle {
 
     fn forward_item(&self, id: MediaRef) -> anyhow::Result<()> {
         self.media_base.forward_item(id)
-    }
-
-    fn delete_item(&self, id: MediaRef) -> anyhow::Result<()> {
-        if let Ok(mut st) = self.state.lock() {
-            st.media_items.retain(|it| it.id != id.id);
-        }
-        self.media_base.delete_item(id)
     }
 
     fn show_in_chat(&self, peer_id: i64, msg_id: i32) {
@@ -11099,9 +11133,6 @@ impl MediaBackend for MockSession {
     }
     fn forward_item(&self, id: MediaRef) -> anyhow::Result<()> {
         self.handle.forward_item(id)
-    }
-    fn delete_item(&self, id: MediaRef) -> anyhow::Result<()> {
-        self.handle.delete_item(id)
     }
     fn show_in_chat(&self, peer_id: i64, msg_id: i32) {
         self.handle.show_in_chat(peer_id, msg_id);

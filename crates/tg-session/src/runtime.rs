@@ -25,7 +25,7 @@ use tg_api::{
     DialogsLoader, DialogsPageResult, DraftManager, FlushedRead, HistorySlice, InvocationError,
     Invoker, LoadDirection, MessageSender, PendingMessage, PresenceUpdateResult,
     ReadHistoryManager, RpcClient, SendMessageOutcome, SendOptions, SendProgressKind,
-    SendProgressManager, SendProgressUpdate, TypingPeerInfo, UpdateEvent, UpdatesHandler,
+    SendProgressManager, SendProgressUpdate, TypingPeerInfo, UpdateEvent, UpdatesHandler, on_heap,
 };
 use tg_data::{
     ChangeEvent, ChannelId, DialogKey, FolderId, FullMsgId, Message, MessageFlags,
@@ -1817,20 +1817,22 @@ type SelfRefreshFuture = Pin<
 >;
 
 impl<C: RpcClient + Clone + 'static> SessionActor<C> {
+    /// The futures of the commands and answers are made on the heap: this frame would have room for all of
+    /// them at once.
     async fn run(mut self) {
         self.persister = self
             .config
             .updates_state_store
             .clone()
             .map(UpdatesStatePersister::spawn);
-        self.run_startup().await;
+        on_heap(|| self.run_startup()).await;
 
         let mut tick = tokio::time::interval(self.config.tick_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             if self.dialog_entries.is_none() {
-                self.start_dialog_entries_request().await;
+                on_heap(|| self.start_dialog_entries_request()).await;
             }
             let next_updates_deadline = self.updates.next_deadline().map(|deadline_ms| {
                 tokio::time::Instant::from_std(self.started_at + Duration::from_millis(deadline_ms))
@@ -1841,14 +1843,14 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     match cmd {
                         None => break,
                         Some(SessionCommand::Shutdown { reply }) => {
-                            self.drain_requests_before_shutdown().await;
+                            on_heap(|| self.drain_requests_before_shutdown()).await;
                             self.answer_before_shutdown().await;
-                            let _ = self.flush_before_shutdown().await;
+                            let _ = on_heap(|| self.flush_before_shutdown()).await;
                             let _ = reply.send(());
                             break;
                         }
                         Some(other) => {
-                            self.handle_command(other).await;
+                            on_heap(|| self.handle_command(other)).await;
                         }
                     }
                 }
@@ -1936,25 +1938,25 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                     self.after_updates().await;
                 }
                 _ = sleep_until_optional(next_updates_deadline), if next_updates_deadline.is_some() => {
-                    self.handle_updates_deadline().await;
+                    on_heap(|| self.handle_updates_deadline()).await;
                 }
                 _ = tick.tick() => {
-                    self.handle_tick().await;
+                    on_heap(|| self.handle_tick()).await;
                 }
                 done = self.in_flight.join_next_with_id(), if !self.in_flight.is_empty() => {
                     if let Some(done) = done {
-                        self.on_request_done(done).await;
+                        on_heap(|| self.on_request_done(done)).await;
                     }
                 }
                 done = self.updates_requests.join_next_with_id(), if !self.updates_requests.is_empty() => {
                     if let Some(done) = done {
-                        self.on_updates_request_done(done).await;
+                        on_heap(|| self.on_updates_request_done(done)).await;
                     }
                 }
                 done = poll_optional(&mut self.mutation_task), if self.mutation_task.is_some() => {
                     self.mutation_task = None;
                     if let Some(done) = done {
-                        self.on_mutation_done(done).await;
+                        on_heap(|| self.on_mutation_done(done)).await;
                     }
                 }
                 _ = sleep_until_optional(persist_deadline), if persist_deadline.is_some() => {
@@ -1966,7 +1968,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 }
                 entries = poll_optional(&mut self.dialog_entries), if self.dialog_entries.is_some() => {
                     self.dialog_entries = None;
-                    self.apply_dialog_entries(entries).await;
+                    on_heap(|| self.apply_dialog_entries(entries)).await;
                 }
             }
         }
@@ -3080,28 +3082,25 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         match done {
             MutationDone::SendChunk(result) => {
                 if let Some(send) = self.active_send.take() {
-                    self.on_send_chunk_done(send, result).await;
+                    on_heap(|| self.on_send_chunk_done(send, result)).await;
                 }
             }
             MutationDone::Edit {
                 peer_channel,
                 result,
                 reply,
-            } => self.on_edit_done(peer_channel, result, reply).await,
+            } => on_heap(|| self.on_edit_done(peer_channel, result, reply)).await,
             MutationDone::Request {
                 sent_random_id,
                 result,
                 reply,
-            } => {
-                self.on_request_answered(sent_random_id, result, reply)
-                    .await
-            }
+            } => on_heap(|| self.on_request_answered(sent_random_id, result, reply)).await,
             MutationDone::Delete {
                 peer_id,
                 ids,
                 result,
                 reply,
-            } => self.on_delete_done(peer_id, ids, result, reply).await,
+            } => on_heap(|| self.on_delete_done(peer_id, ids, result, reply)).await,
         }
         self.start_next_mutation().await;
     }

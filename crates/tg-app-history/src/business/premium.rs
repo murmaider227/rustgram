@@ -115,7 +115,7 @@ impl PremiumSettingsView {
             Color32::WHITE,
         );
         let subtitle = if snapshot.is_premium {
-            "Your Telegram Premium subscription is active (demo preview)."
+            "Your Telegram Premium subscription is active."
         } else {
             "Go beyond the limits and unlock dozens of exclusive features."
         };
@@ -133,24 +133,6 @@ impl PremiumSettingsView {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     subsection_title(ui, "Subscription Tiers", palette);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let toggle_lbl = if snapshot.is_premium {
-                            "Simulate Free Tier"
-                        } else {
-                            "Simulate Premium Active"
-                        };
-                        if pill_button(
-                            ui,
-                            toggle_lbl,
-                            palette.window_bg_over,
-                            PREMIUM_PURPLE,
-                            Some(with_alpha(PREMIUM_PURPLE, 0.4)),
-                        )
-                        .clicked()
-                        {
-                            action = Some(PremiumSettingsAction::SetPremium(!snapshot.is_premium));
-                        }
-                    });
                 });
                 ui.add_space(6.0);
 
@@ -540,11 +522,7 @@ impl PremiumLimitsView {
         Frame::NONE
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
-                subsection_title(
-                    ui,
-                    "Exceeded-Limit Boxes (boxes/premium_limits_box.cpp)",
-                    palette,
-                );
+                subsection_title(ui, "Limits", palette);
                 ui.add_space(6.0);
 
                 ui.horizontal_wrapped(|ui| {
@@ -601,19 +579,6 @@ impl PremiumLimitsView {
                                     .size(16.0)
                                     .strong()
                                     .color(palette.window_bold_fg),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "ref: double_limits__{}",
-                                            kind.ref_addition()
-                                        ))
-                                        .size(10.5)
-                                        .color(palette.window_sub_text_fg),
-                                    );
-                                },
                             );
                         });
 
@@ -779,7 +744,7 @@ impl PremiumLimitsView {
                             let mut revoke_id = None;
                             if snapshot.public_link_channels.is_empty() {
                                 ui.label(
-                                    egui::RichText::new("All sample public links revoked.")
+                                    egui::RichText::new("No public links.")
                                         .size(12.0)
                                         .color(SUCCESS_GREEN),
                                 );

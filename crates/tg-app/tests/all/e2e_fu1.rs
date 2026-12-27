@@ -207,10 +207,9 @@ fn fu1_item1_profile_data_paths_and_fake_export_dialog_e2e() {
     let mut h = build_wgpu_harness(state, Vec2::new(1280.0, 820.0));
     settle_layout(&mut h);
     step_frames(&mut h, 3);
-    h.get_all_by_label("Edit")
-        .last()
-        .expect("video Edit button")
-        .click();
+    h.get_by_label("Options of profile_clip.mp4").click();
+    step_frames(&mut h, 3);
+    h.get_by_label("Edit Video").click();
     step_frames(&mut h, 4);
 
     let draft_path = {

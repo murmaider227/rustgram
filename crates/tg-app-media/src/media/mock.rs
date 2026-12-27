@@ -48,8 +48,6 @@ pub enum MockActionLog {
     Copied(MediaItemId),
     /// Item forward was requested.
     Forwarded(MediaItemId),
-    /// Item delete was requested.
-    Deleted(MediaItemId),
     /// Jump to message in chat was requested.
     ShowInChat {
         /// Target chat peer ID.
@@ -536,15 +534,6 @@ impl MediaBackend for MockMediaBackend {
     fn forward_item(&self, MediaRef { id, .. }: MediaRef) -> anyhow::Result<()> {
         if let Ok(mut guard) = self.state.lock() {
             guard.actions.push(MockActionLog::Forwarded(id));
-        }
-        Ok(())
-    }
-
-    fn delete_item(&self, MediaRef { id, .. }: MediaRef) -> anyhow::Result<()> {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.items.retain(|i| i.id != id);
-            guard.data.remove(&id);
-            guard.actions.push(MockActionLog::Deleted(id));
         }
         Ok(())
     }

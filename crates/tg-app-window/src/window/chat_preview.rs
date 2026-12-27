@@ -728,6 +728,7 @@ pub struct SavedWindowsManager {
     pub(super) closed: VecDeque<SavedChatWindow>,
     pub(super) fields: super::chat_window_drafts::WindowFields,
     pub(super) doubt: bool,
+    pub(super) files: super::chat_window_files::WindowFiles,
     restore_on_launch: bool,
 }
 
@@ -844,8 +845,10 @@ impl SavedWindowsManager {
     {
         let mut actions = Vec::new();
         let mut closed_peers = Vec::new();
+        let colors = tg_app_history::history::theme::HistoryColors::from_palette(palette);
 
         for win in &mut self.open {
+            let desk = self.files.of(win);
             let peer_id = PeerId(win.peer_id);
             let viewport_id = win.viewport_id();
             let builder = ViewportBuilder::default()
@@ -859,6 +862,7 @@ impl SavedWindowsManager {
                     closed_peers.push(peer_id);
                     return;
                 }
+                desk.begin(vp_ui, win);
 
                 egui::Panel::top(("sep_chat_header", win.peer_id))
                     .frame(
@@ -893,8 +897,11 @@ impl SavedWindowsManager {
                     )
                     .show(vp_ui, |ui| {
                         ui.horizontal(|ui| {
+                            desk.button.show(ui, &colors);
+                            let field = super::chat_window_files::field_id(win);
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut win.draft_text)
+                                    .id(field)
                                     .hint_text("Write a message...")
                                     .desired_width((ui.available_width() - 64.0).max(120.0)),
                             );
@@ -947,6 +954,7 @@ impl SavedWindowsManager {
                                 }
                             });
                     });
+                desk.end(vp_ui, win, &colors);
             });
         }
 
@@ -1431,6 +1439,8 @@ pub struct WindowShellExtras {
     pub restore: RestoreWindowsHost,
     /// Messages sent from separate windows this frame.
     pub outgoing: Vec<(PeerId, String)>,
+    /// "Mark Read" or "Mute" / "Unmute" clicked in the chat preview this frame.
+    pub preview_request: Option<ChatPreviewAction>,
 }
 
 impl WindowShellExtras {
@@ -1532,9 +1542,10 @@ impl WindowShellExtras {
                     self.saved_windows
                         .open_window(SavedChatWindow::new(peer, title));
                 }
-                ChatPreviewAction::MarkRead(_)
-                | ChatPreviewAction::ToggleMute(_)
-                | ChatPreviewAction::Closed => {}
+                ChatPreviewAction::MarkRead(_) | ChatPreviewAction::ToggleMute(_) => {
+                    self.preview_request = Some(act);
+                }
+                ChatPreviewAction::Closed => {}
             }
         }
 

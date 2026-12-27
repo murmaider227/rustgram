@@ -67,7 +67,9 @@ use tg_app_core::calls::backend::{
     to_calls_peer_id,
 };
 use tg_app_core::core_types::misc::default_stars_colorings;
-use tg_app_core::core_types::screen_picker::{ScreenShareSource, enumerate_screen_sources};
+use tg_app_core::core_types::screen_picker::{
+    ScreenShareSource, ScreenSourceKind, enumerate_screen_sources,
+};
 use tg_app_core::stand_in::types::{PeerId, PeerKind};
 
 /// Maximum chunk size for `upload.getFile(inputGroupCallStream)` (`calls_group_call.cpp:3221`).
@@ -440,6 +442,8 @@ struct LiveCallsController {
     join_as_cache: HashMap<PeerId, Vec<JoinAsCandidate>>,
 
     audio_settings: CallAudioSettings,
+    /// Output and input volume of 1:1 calls in percent.
+    volumes_pct: (i32, i32),
     input_devices: Vec<AudioDeviceOption>,
     output_devices: Vec<AudioDeviceOption>,
     camera_devices: Vec<CameraDeviceInfo>,
@@ -467,6 +471,15 @@ impl Drop for LiveCallsController {
 }
 
 impl LiveCallsController {
+    /// `Call::setAudioVolume` for both directions, for the call that runs.
+    fn apply_call_volumes(&self) {
+        if let Some(engine) = self.call_engine.as_ref() {
+            let (output, input) = self.volumes_pct;
+            engine.set_output_volume(output as f32 / 100.0);
+            engine.set_input_volume(input as f32 / 100.0);
+        }
+    }
+
     fn new(runtime: Arc<SessionRuntime<ErasedRpcClient>>, bridge: &Arc<LiveRuntimeBridge>) -> Self {
         let self_uid = read_session_sync(&runtime, |s| s.self_peer_id().bare());
         let instance = CallsInstance::new(
@@ -542,6 +555,7 @@ impl LiveCallsController {
             known_group_calls: HashMap::new(),
             join_as_cache: HashMap::new(),
             audio_settings,
+            volumes_pct: (100, 100),
             input_devices,
             output_devices,
             camera_devices,
@@ -1757,6 +1771,7 @@ impl LiveCallsController {
                             CallMediaEngine::set_muted(&mut engine, true);
                         }
                         self.call_engine = Some(engine);
+                        self.apply_call_volumes();
                     }
                     Err(err) => {
                         self.toast_queue
@@ -5041,7 +5056,15 @@ impl CallsBackend for LiveSession {
     }
 
     fn screen_share_sources(&self) -> Vec<ScreenShareSource> {
-        enumerate_screen_sources()
+        // The capture works on whole monitors: a window in this list would share everything else
+        // on its screen too.
+        let mut sources = enumerate_screen_sources();
+        sources.retain(|source| source.kind == ScreenSourceKind::Display);
+        sources
+    }
+
+    fn supports_group_video(&self) -> bool {
+        false
     }
 
     fn start_call_screen_share_with_source(&mut self, source: &ScreenShareSource) {
@@ -5584,6 +5607,17 @@ impl CallsBackend for LiveSession {
             if let Some(group) = c.active_group.as_ref() {
                 group.engine.set_audio_devices(&input_id, &output_id);
             }
+        });
+    }
+
+    fn call_volumes(&mut self) -> (i32, i32) {
+        self.calls.with_ctrl(|c| c.volumes_pct)
+    }
+
+    fn set_call_volumes(&mut self, output_pct: i32, input_pct: i32) {
+        self.calls.with_ctrl(|c| {
+            c.volumes_pct = (output_pct.clamp(0, 200), input_pct.clamp(0, 200));
+            c.apply_call_volumes();
         });
     }
 

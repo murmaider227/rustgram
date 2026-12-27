@@ -160,6 +160,8 @@ pub struct VideoStreamViewer {
     muted: bool,
     quality: VideoStreamQuality,
     comments_shown: bool,
+    /// Comments can be read and sent (not in a live session yet).
+    comments_available: bool,
     can_manage: bool,
     viewer_count: u32,
     donors: Vec<VideoStreamDonor>,
@@ -198,6 +200,7 @@ impl VideoStreamViewer {
             muted: false,
             quality: VideoStreamQuality::Full,
             comments_shown: true,
+            comments_available: true,
             can_manage: false,
             viewer_count: 0,
             donors: Vec::new(),
@@ -247,6 +250,12 @@ impl VideoStreamViewer {
         if self.volume > 0.0 {
             self.muted = false;
         }
+    }
+
+    /// Takes the comments, their field and their button away.
+    pub fn set_comments_unavailable(&mut self) {
+        self.comments_available = false;
+        self.comments_shown = false;
     }
 
     /// Toggles whether live stream comments are shown (`VideoStream::toggleCommentsOn`).
@@ -624,63 +633,70 @@ impl VideoStreamViewer {
             actions.push(VideoStreamAction::RequestQuality(self.quality));
         }
 
-        let comm_label = if self.comments_shown {
-            if is_narrow { "Chat" } else { "Chat On" }
-        } else {
-            "Chat Off"
-        };
-        let comm_w = if is_narrow && self.comments_shown {
-            46.0
-        } else {
-            64.0
-        };
-        let comm_rect = Rect::from_min_size(
-            Pos2::new(btn_right - comm_w, top_bar.top()),
-            Vec2::new(comm_w, 26.0),
-        );
-        btn_right = comm_rect.left() - btn_gap;
-        let comm_resp = ui.interact(
-            comm_rect,
-            Id::unique(("tg_vstream_comments_toggle", self.descriptor.call_id)),
-            Sense::click(),
-        );
-        comm_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                true,
-                if self.comments_shown {
-                    "Hide live comments"
-                } else {
-                    "Show live comments"
-                },
-            )
-        });
-        if comm_resp.hovered() {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-        }
-        painter.rect_filled(
-            comm_rect,
-            CornerRadius::same(13),
-            Color32::from_rgba_unmultiplied(0, 0, 0, if comm_resp.hovered() { 205 } else { 145 }),
-        );
-        if comm_resp.has_focus() {
-            painter.rect_stroke(
+        if self.comments_available {
+            let comm_label = if self.comments_shown {
+                if is_narrow { "Chat" } else { "Chat On" }
+            } else {
+                "Chat Off"
+            };
+            let comm_w = if is_narrow && self.comments_shown {
+                46.0
+            } else {
+                64.0
+            };
+            let comm_rect = Rect::from_min_size(
+                Pos2::new(btn_right - comm_w, top_bar.top()),
+                Vec2::new(comm_w, 26.0),
+            );
+            btn_right = comm_rect.left() - btn_gap;
+            let comm_resp = ui.interact(
+                comm_rect,
+                Id::unique(("tg_vstream_comments_toggle", self.descriptor.call_id)),
+                Sense::click(),
+            );
+            comm_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    if self.comments_shown {
+                        "Hide live comments"
+                    } else {
+                        "Show live comments"
+                    },
+                )
+            });
+            if comm_resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            painter.rect_filled(
                 comm_rect,
                 CornerRadius::same(13),
-                Stroke::new(1.5, Color32::WHITE),
-                StrokeKind::Outside,
+                Color32::from_rgba_unmultiplied(
+                    0,
+                    0,
+                    0,
+                    if comm_resp.hovered() { 205 } else { 145 },
+                ),
             );
-        }
-        painter.text(
-            comm_rect.center(),
-            Align2::CENTER_CENTER,
-            comm_label,
-            FontId::proportional(11.0),
-            Color32::WHITE,
-        );
-        if comm_resp.clicked() {
-            self.comments_shown = !self.comments_shown;
-            actions.push(VideoStreamAction::ToggleComments(self.comments_shown));
+            if comm_resp.has_focus() {
+                painter.rect_stroke(
+                    comm_rect,
+                    CornerRadius::same(13),
+                    Stroke::new(1.5, Color32::WHITE),
+                    StrokeKind::Outside,
+                );
+            }
+            painter.text(
+                comm_rect.center(),
+                Align2::CENTER_CENTER,
+                comm_label,
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+            if comm_resp.clicked() {
+                self.comments_shown = !self.comments_shown;
+                actions.push(VideoStreamAction::ToggleComments(self.comments_shown));
+            }
         }
 
         let vol_label = if self.muted || self.volume <= 0.01 {

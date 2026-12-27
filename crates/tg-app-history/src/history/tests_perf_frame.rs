@@ -372,7 +372,9 @@ impl HistoryBackend for CountingBackend {
 
     fn add_contact(&mut self, _peer_id: PeerId) {}
 
-    fn toggle_block_peer(&mut self, _peer_id: PeerId) {}
+    fn toggle_block_peer(&mut self, _peer_id: PeerId) -> Result<bool, String> {
+        Ok(false)
+    }
 
     fn toggle_mute(&mut self, _peer_id: PeerId) -> bool {
         false

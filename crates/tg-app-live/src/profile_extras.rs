@@ -602,19 +602,112 @@ pub fn upload_emoji_userpic(
 // 5. Per-Chat Available Reactions (`messages.setChatAvailableReactions`)
 // =============================================================================
 
-/// Returns cached or default reactions configuration for `peer_id`.
+/// [`load_peer_reactions`], or what a new group allows when they are not known.
 pub fn peer_available_reactions(live: &LiveSession, peer_id: PeerId) -> PeerReactionsConfig {
-    with_extras_state(live, |st| {
-        st.reactions
-            .get(&peer_id)
-            .cloned()
-            .unwrap_or_else(|| PeerReactionsConfig {
-                mode: ChatAvailableReactionsMode::All { allow_custom: true },
-                reactions_limit: Some(11),
-                paid_enabled: false,
-                available_standard: default_standard_reactions(),
-            })
+    load_peer_reactions(live, peer_id).unwrap_or_else(|_| PeerReactionsConfig {
+        mode: ChatAvailableReactionsMode::All { allow_custom: true },
+        reactions_limit: Some(11),
+        paid_enabled: false,
+        available_standard: default_standard_reactions(),
     })
+}
+
+/// The reactions the group or channel allows now, from its full info.
+pub fn load_peer_reactions(
+    live: &LiveSession,
+    peer_id: PeerId,
+) -> Result<PeerReactionsConfig, String> {
+    let data_peer = to_data_peer(peer_id);
+    let read = || {
+        read_session(live, |s| {
+            let peer = s.peer(data_peer)?;
+            if peer.common().loaded_status < tg_data::LoadedStatus::Full {
+                return None;
+            }
+            match peer {
+                Peer::Chat(chat) => Some(chat.allowed_reactions.clone()),
+                Peer::Channel(channel) => Some(channel.allowed_reactions.clone()),
+                Peer::User(_) => None,
+            }
+        })
+    };
+    let mut allowed = read();
+    // What was saved here counts only until the full info is there: another admin can change it.
+    if allowed.is_none()
+        && let Some(saved) = with_extras_state(live, |st| st.reactions.get(&peer_id).cloned())
+    {
+        return Ok(saved);
+    }
+    allowed = allowed.or_else(|| {
+        crate::profile_info_extras::load_full_peer(live, peer_id);
+        read()
+    });
+    let available_standard = default_standard_reactions();
+    let Some(allowed) = allowed else {
+        return Err("The full info of the chat did not load.".to_owned());
+    };
+    let mode = match allowed.kind {
+        tg_data::AllowedReactionsType::All => {
+            ChatAvailableReactionsMode::All { allow_custom: true }
+        }
+        tg_data::AllowedReactionsType::Default => ChatAvailableReactionsMode::All {
+            allow_custom: false,
+        },
+        tg_data::AllowedReactionsType::Some if allowed.some.is_empty() => {
+            ChatAvailableReactionsMode::None
+        }
+        tg_data::AllowedReactionsType::Some => {
+            let (mut emojis, mut custom_emoji_ids) = (Vec::new(), Vec::new());
+            for reaction in &allowed.some {
+                match reaction {
+                    tg_data::ReactionId::Emoji(emoji) => emojis.push(emoji.clone()),
+                    tg_data::ReactionId::Custom(id) => custom_emoji_ids.push(id.0 as i64),
+                    tg_data::ReactionId::Paid => {}
+                }
+            }
+            ChatAvailableReactionsMode::Some {
+                emojis,
+                custom_emoji_ids,
+            }
+        }
+    };
+    Ok(PeerReactionsConfig {
+        mode,
+        reactions_limit: (allowed.max_count > 0).then_some(allowed.max_count),
+        paid_enabled: allowed.paid_enabled,
+        available_standard,
+    })
+}
+
+fn allowed_reactions_of(config: &PeerReactionsConfig) -> tg_data::AllowedReactions {
+    let (kind, some) = match &config.mode {
+        ChatAvailableReactionsMode::None => (tg_data::AllowedReactionsType::Some, Vec::new()),
+        ChatAvailableReactionsMode::All { allow_custom: true } => {
+            (tg_data::AllowedReactionsType::All, Vec::new())
+        }
+        ChatAvailableReactionsMode::All { .. } => {
+            (tg_data::AllowedReactionsType::Default, Vec::new())
+        }
+        ChatAvailableReactionsMode::Some {
+            emojis,
+            custom_emoji_ids,
+        } => {
+            let standard = emojis.iter().cloned().map(tg_data::ReactionId::Emoji);
+            let custom = custom_emoji_ids
+                .iter()
+                .map(|&id| tg_data::ReactionId::Custom(tg_data::DocumentId(id as u64)));
+            (
+                tg_data::AllowedReactionsType::Some,
+                standard.chain(custom).collect(),
+            )
+        }
+    };
+    tg_data::AllowedReactions {
+        some,
+        max_count: config.reactions_limit.unwrap_or(0),
+        kind,
+        paid_enabled: config.paid_enabled,
+    }
 }
 
 /// Saves allowed reactions for `peer_id` via `messages.setChatAvailableReactions`.
@@ -658,7 +751,15 @@ pub fn set_peer_available_reactions(
         reactions_limit: config.reactions_limit,
         paid_enabled: Some(config.paid_enabled),
     };
-    let _ = invoke_rpc(live, req)?;
+    let updates = invoke_rpc(live, req)?;
+    let _ = live.apply_updates_to_session(&updates);
+    // `ChannelData::setAllowedReactions`.
+    let allowed = allowed_reactions_of(&config);
+    live.write_session(|s| match s.peer_mut(to_data_peer(peer_id)) {
+        Some(Peer::Chat(chat)) => chat.allowed_reactions = allowed,
+        Some(Peer::Channel(channel)) => channel.allowed_reactions = allowed,
+        _ => {}
+    });
     with_extras_state(live, |st| {
         st.reactions.insert(peer_id, config);
     });

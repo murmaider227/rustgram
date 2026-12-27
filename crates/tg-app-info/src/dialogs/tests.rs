@@ -709,3 +709,45 @@ fn capture_dialogs_for_mode(mode: ThemeMode, out_path: PathBuf) {
         "screenshot callback did not complete"
     );
 }
+
+#[test]
+fn search_hint_is_centered_in_the_search_field() {
+    let ctx = egui::Context::default();
+    tg_ui::fonts::register_tdesktop_fonts(&ctx);
+    let mut store = MockDialogsStore::new();
+    let mut panel = DialogsPanel::new();
+    let palette = Palette::for_mode(ThemeMode::Day);
+    let mut shapes = Vec::new();
+    for _ in 0..2 {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let column = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 600.0));
+            ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
+                panel.show_column(
+                    ui,
+                    &mut store,
+                    PeerId::ZERO,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &palette,
+                    &EnglishStrings,
+                );
+            });
+        });
+        output.textures_delta.clear();
+        shapes = std::mem::take(&mut output.shapes);
+    }
+    let field = panel.search_field_rect().expect("search field");
+    let hint = shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == tg_lang::tr::lng_dlg_filter() => {
+                Some(Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("search hint");
+    let off = hint.center().y - field.center().y;
+    assert!(off.abs() <= 1.0, "the hint is {off} points off the middle");
+}

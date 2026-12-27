@@ -17,6 +17,7 @@ use super::backend::{
     ACCOUNT_TTL_OPTIONS, GLOBAL_TTL_OPTIONS_SECS, PrivacyKey, PrivacyOption, PrivacyRule,
     SettingsBackend, SettingsRead,
 };
+use super::refused;
 use super::strings;
 use super::widgets::{
     SETTINGS_LIST_SKIP, SettingsIconKind, settings_card, settings_checkbox_row, settings_divider,
@@ -502,7 +503,10 @@ pub fn render_privacy_section(
     }
 
     if global_changed {
-        backend.set_global_privacy(global_priv);
+        out.toast = refused(
+            "account.setGlobalPrivacySettings",
+            backend.set_global_privacy(global_priv),
+        );
     }
 
     settings_divider(ui, None, colors);
@@ -779,8 +783,9 @@ fn render_privacy_editor(
                 .show(ui)
                 .clicked()
                 {
-                    backend.set_privacy_rule(*key, draft.clone());
-                    out.toast = Some(format!("{} updated", key.localized_title()));
+                    let done = backend.set_privacy_rule(*key, draft.clone());
+                    out.toast = refused("account.setPrivacy", done)
+                        .or_else(|| Some(format!("{} updated", key.localized_title())));
                     close = true;
                 }
                 ui.add_space(8.0);
@@ -817,8 +822,9 @@ fn render_privacy_editor(
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button(&unblock_lbl).clicked() {
-                                backend.unblock_peer(peer.id);
-                                out.toast = Some(format!("{unblock_lbl}: {}", peer.name));
+                                let done = backend.unblock_peer(peer.id);
+                                out.toast = refused("contacts.unblock", done)
+                                    .or_else(|| Some(format!("{unblock_lbl}: {}", peer.name)));
                             }
                         });
                     });
@@ -844,8 +850,9 @@ fn render_privacy_editor(
                             .small_button(format!("{block_verb} {}", peer.name))
                             .clicked()
                         {
-                            backend.block_peer(peer.id);
-                            out.toast = Some(format!("{block_verb}: {}", peer.name));
+                            let done = backend.block_peer(peer.id);
+                            out.toast = refused("contacts.block", done)
+                                .or_else(|| Some(format!("{block_verb}: {}", peer.name)));
                         }
                     }
                 });
@@ -930,12 +937,14 @@ fn render_privacy_editor(
                 {
                     let mut gp = backend.global_privacy();
                     gp.global_ttl_seconds = *selected_secs;
-                    backend.set_global_privacy(gp);
-                    out.toast = Some(format!(
-                        "{}: {}",
-                        strings::AUTO_DELETE_MESSAGES_TITLE,
-                        format_global_ttl(*selected_secs)
-                    ));
+                    let done = backend.set_global_privacy(gp);
+                    out.toast = refused("messages.setDefaultHistoryTTL", done).or_else(|| {
+                        Some(format!(
+                            "{}: {}",
+                            strings::AUTO_DELETE_MESSAGES_TITLE,
+                            format_global_ttl(*selected_secs)
+                        ))
+                    });
                     close = true;
                 }
                 ui.add_space(8.0);

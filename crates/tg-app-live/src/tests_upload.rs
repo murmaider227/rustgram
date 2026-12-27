@@ -313,6 +313,11 @@ struct UploadTestHarness {
 
 impl UploadTestHarness {
     fn start() -> Self {
+        Self::start_on(None)
+    }
+
+    /// Runs on `handle` instead of a runtime of its own.
+    fn start_on(handle: Option<tokio::runtime::Handle>) -> Self {
         let self_uid = 810_001i64;
         let bob_uid = 810_002i64;
         let carol_uid = 810_003i64;
@@ -333,14 +338,13 @@ impl UploadTestHarness {
             fetch_self_user_on_start: true,
             ..SessionRuntimeConfig::default()
         };
-        let runtime = Arc::new(
-            SessionRuntime::start(
-                DataUserId::from_tl(self_uid),
-                crate::ErasedRpcClient::new(fake.clone()),
-                cfg,
-            )
-            .expect("start runtime"),
-        );
+        let user = DataUserId::from_tl(self_uid);
+        let rpc = crate::ErasedRpcClient::new(fake.clone());
+        let runtime = match handle {
+            Some(handle) => SessionRuntime::start_on(user, rpc, handle, cfg),
+            None => SessionRuntime::start(user, rpc, cfg),
+        };
+        let runtime = Arc::new(runtime.expect("start runtime"));
         runtime
             .tokio_handle()
             .block_on(async { tokio::time::timeout(TEST_TIMEOUT, runtime.wait_ready()).await })
@@ -630,7 +634,7 @@ fn uploader_retries_flood_wait_and_file_part_missing_and_honors_cancellation() {
         .send_uploaded_media(
             h.bob_peer,
             OutgoingMedia::Photo {
-                bytes: payload,
+                bytes: payload.into(),
                 file_name: "retry_photo.jpg".to_owned(),
                 spoiler: false,
                 ttl_seconds: None,
@@ -779,7 +783,7 @@ fn send_media_supports_all_media_kinds_caption_entities_reply_silent_and_schedul
         .send_uploaded_media(
             h.bob_peer,
             OutgoingMedia::Video {
-                bytes: synth_bytes(2048, 0x20),
+                bytes: synth_bytes(2048, 0x20).into(),
                 file_name: "clip.mp4".to_owned(),
                 mime_type: "video/mp4".to_owned(),
                 width: 1280,
@@ -816,7 +820,7 @@ fn send_media_supports_all_media_kinds_caption_entities_reply_silent_and_schedul
         .send_uploaded_media(
             h.bob_peer,
             OutgoingMedia::Audio {
-                bytes: synth_bytes(1024, 0x40),
+                bytes: synth_bytes(1024, 0x40).into(),
                 file_name: "track.mp3".to_owned(),
                 mime_type: "audio/mpeg".to_owned(),
                 duration_secs: 215,
@@ -849,7 +853,7 @@ fn send_media_supports_all_media_kinds_caption_entities_reply_silent_and_schedul
         .send_uploaded_media(
             h.bob_peer,
             OutgoingMedia::Gif {
-                bytes: synth_bytes(1024, 0x60),
+                bytes: synth_bytes(1024, 0x60).into(),
                 file_name: "loop.mp4".to_owned(),
                 mime_type: "video/mp4".to_owned(),
                 width: 320,
@@ -1079,7 +1083,7 @@ fn album_upload_uses_upload_media_then_send_multi_media_with_caption_entities() 
             vec![
                 AlbumUploadItem {
                     media: OutgoingMedia::Photo {
-                        bytes: encode_test_png(4, 4),
+                        bytes: encode_test_png(4, 4).into(),
                         file_name: "p1.png".to_owned(),
                         spoiler: true,
                         ttl_seconds: None,
@@ -1088,7 +1092,7 @@ fn album_upload_uses_upload_media_then_send_multi_media_with_caption_entities() 
                 },
                 AlbumUploadItem {
                     media: OutgoingMedia::Video {
-                        bytes: synth_bytes(2048, 0x99),
+                        bytes: synth_bytes(2048, 0x99).into(),
                         file_name: "v2.mp4".to_owned(),
                         mime_type: "video/mp4".to_owned(),
                         width: 640,
@@ -1974,6 +1978,14 @@ mod tests_media_send_pending;
 #[path = "tests_album_send_pending.rs"]
 #[cfg(test)]
 mod tests_album_send_pending;
+
+#[path = "tests_stack.rs"]
+#[cfg(test)]
+mod tests_stack;
+
+#[path = "tests_video_send.rs"]
+#[cfg(test)]
+mod tests_video_send;
 
 #[test]
 fn a_video_sent_as_gif_keeps_its_self_destruct_timer() {

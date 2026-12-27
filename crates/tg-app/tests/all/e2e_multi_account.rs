@@ -41,6 +41,7 @@ use tg_app::notifications::manager::NotificationSystem;
 use tg_app::notifications::settings::{
     NotificationPreferences, NotifySettingsStore, UnreadBadgeResult,
 };
+use tg_app::session_api::AppSession;
 use tg_app::stand_in::settings::ShellSettings;
 use tg_app::stand_in::types::{MsgId, PeerId};
 use tg_app::tray::MockTrayPlatform;
@@ -1066,5 +1067,95 @@ fn multi_account_tdata_persistence_roundtrip_across_restart() {
         assert_ne!(after_logout, 1);
         assert_eq!(reopened.accounts_authed_count(), 2);
         reopened.shutdown();
+    }
+}
+
+/// "Disable notifications" of the tray menu is a setting: it was gone at the next start, and the
+/// next change in Settings switched the notifications on again.
+#[test]
+fn disabling_notifications_in_the_tray_is_saved() {
+    use tg_app::live::host::save_tray_toggle;
+    use tg_app::tray::menu_id;
+    use tg_platform::tray::TrayEvent;
+
+    init_headless_env();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let account = start_fake_account(
+        700_011,
+        "Alice",
+        "One",
+        "alice_tray",
+        "+10000001011",
+        false,
+        710_011,
+        "Dan",
+        0,
+        false,
+    );
+    let tray = Arc::new(Mutex::new(MockTrayPlatform::default()));
+    let mut host = MultiAccountWorkspaceHost::new_headless_with_tray(
+        ShellSettings::default(),
+        temp_dir.path().join("settings.json"),
+        NotificationSystem::headless(
+            NotificationPreferences::default(),
+            NotifySettingsStore::default(),
+            temp_dir.path().join("notify_cache"),
+        ),
+        Box::new(Arc::clone(&tray)),
+    );
+    host.add_account(
+        0,
+        DataUserId::from_tl(account.user_id),
+        false,
+        false,
+        Arc::clone(&account.runtime),
+        None,
+        true,
+        false,
+    );
+    let settings_backend = host
+        .active_workspace()
+        .expect("workspace")
+        .live_session()
+        .create_settings_backend();
+    host.active_workspace_mut()
+        .expect("workspace")
+        .controller_mut()
+        .main_widget_mut()
+        .open_settings_section(
+            tg_app::settings::SettingsSection::Main,
+            settings_backend,
+            tg_theme::EmbeddedType::DayBlue,
+            None,
+        );
+    let mut harness = HarnessBuilder::default()
+        .with_size(Vec2::new(1000.0, 700.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_context_setup(|ctx| {
+            register_tdesktop_fonts(ctx);
+        })
+        .build_ui_state(
+            |ui, host: &mut MultiAccountWorkspaceHost| {
+                let ctx = ui.ctx().clone();
+                let _ = host.show(&ctx, ui);
+            },
+            host,
+        );
+    harness.step();
+    let saved = |harness: &mut Harness<'static, MultiAccountWorkspaceHost>| {
+        save_tray_toggle(harness.state_mut());
+        let workspace = harness.state().active_workspace().expect("workspace");
+        let settings = workspace.controller().main_widget().settings();
+        let core = &settings.expect("settings").core_settings;
+        (core.desktop_notify, core.sound_notify)
+    };
+    assert_eq!(saved(&mut harness), (true, true));
+    for expected in [(false, false), (true, true)] {
+        tray.lock()
+            .expect("tray")
+            .push_event(TrayEvent::MenuItem(menu_id::TOGGLE_NOTIFICATIONS));
+        harness.step();
+        assert_eq!(saved(&mut harness), expected);
     }
 }

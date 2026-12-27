@@ -26,7 +26,6 @@ tg-app-settings/src/themes/editor.rs|Failed to save color: {e}
 # Local editors and parsers.
 tg-app-history/src/history/video_editor.rs|Split failed: {err}
 tg-app-history/src/history/video_editor.rs|Overlay timing: {err}
-tg-app-history/src/history/video_editor.rs|Export warning: {err}
 tg-app-history/src/history/video_editor.rs|Draft save error: {err}
 tg-app-history/src/history/video_editor.rs|Draft restore error: {err}
 tg-app-media/src/webview/rich_editor.rs|Formula error: {err}

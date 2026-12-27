@@ -636,7 +636,7 @@ impl ScheduleTarget {
     }
 }
 
-/// Pure civil date + time (UTC) for the Schedule Box calendar picker.
+/// Pure civil date + time for the Schedule Box calendar picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScheduleDateTime {
     /// Full Gregorian year (e.g. `2026`).
@@ -674,6 +674,22 @@ impl ScheduleDateTime {
     pub fn to_unix_utc(self) -> i64 {
         let days = days_from_civil(self.year, self.month, self.day);
         days * 86_400 + i64::from(self.hour) * 3600 + i64::from(self.minute) * 60
+    }
+
+    /// The local date and time of `unix_secs` (`base::unixtime::parse`).
+    #[must_use]
+    pub fn from_unix_local(unix_secs: i64) -> Self {
+        let offset = tg_history::datetime::local_utc_offset_secs(unix_secs);
+        Self::from_unix_utc(unix_secs + i64::from(offset))
+    }
+
+    /// The moment of this local date and time (`base::unixtime::serialize`).
+    #[must_use]
+    pub fn to_unix_local(self) -> i64 {
+        let offset = |at| i64::from(tg_history::datetime::local_utc_offset_secs(at));
+        let civil = self.to_unix_utc();
+        // The offset belongs to the moment itself, which can lie beyond a clock change.
+        civil - offset(civil - offset(civil))
     }
 
     /// Formats a friendly date/time label (e.g. `"Nov 22, 2026 at 14:30"`).
@@ -813,7 +829,7 @@ pub fn format_schedule_badge(schedule_date: i32) -> String {
     if schedule_date == SCHEDULED_UNTIL_ONLINE_TIMESTAMP {
         "Send when online".to_owned()
     } else {
-        let dt = ScheduleDateTime::from_unix_utc(i64::from(schedule_date));
+        let dt = ScheduleDateTime::from_unix_local(i64::from(schedule_date));
         format!("Scheduled for {}", dt.format_display())
     }
 }

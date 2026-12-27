@@ -66,7 +66,6 @@ struct LiveBotsState {
     attach_menu: AttachMenuStore,
     attach_menu_loaded: bool,
     menu_button_overrides: HashMap<u64, BotMenuButton>,
-    pending_callback_password: Option<String>,
     next_random_id: u64,
 }
 
@@ -77,7 +76,6 @@ impl LiveBotsState {
             attach_menu: AttachMenuStore::new(),
             attach_menu_loaded: false,
             menu_button_overrides: HashMap::new(),
-            pending_callback_password: None,
             next_random_id: 1,
         }
     }
@@ -229,16 +227,6 @@ impl LiveSession {
         let state = bots_state_for_session(self.runtime().session());
         if let Ok(mut guard) = state.lock() {
             guard.active_bot_peer = Some(peer_id);
-        }
-    }
-
-    /// Stages a 2FA cloud password to be consumed by the next
-    /// `CallbackQueryRequest { requires_password: true, .. }` sent via
-    /// [`BotsBackend::send_callback_query`].
-    pub fn set_pending_callback_password(&self, password: Option<String>) {
-        let state = bots_state_for_session(self.runtime().session());
-        if let Ok(mut guard) = state.lock() {
-            guard.pending_callback_password = password;
         }
     }
 
@@ -859,15 +847,7 @@ impl BotsBackend for LiveSession {
         }
 
         let password = if request.requires_password {
-            let staged = bots_state_for_session(self.runtime().session())
-                .lock()
-                .ok()
-                .and_then(|mut s| s.pending_callback_password.take());
-            if let Some(pwd) = staged {
-                Some(self.compute_srp_password_check(&pwd)?)
-            } else {
-                Some(tl_enums::InputCheckPasswordSRP::InputCheckPasswordEmpty)
-            }
+            Some(tl_enums::InputCheckPasswordSRP::InputCheckPasswordEmpty)
         } else {
             None
         };
@@ -887,6 +867,21 @@ impl BotsBackend for LiveSession {
             password,
         })?;
         Ok(callback_answer_from_tl(&resp))
+    }
+
+    fn try_callback_without_password(
+        &mut self,
+        request: &CallbackQueryRequest,
+    ) -> Result<CallbackAnswerInput, String> {
+        self.send_callback_query(request)
+    }
+
+    fn send_callback_query_with_password(
+        &mut self,
+        request: &CallbackQueryRequest,
+        password: &str,
+    ) -> Result<CallbackAnswerInput, String> {
+        Self::send_callback_query_with_password(self, request, password)
     }
 
     fn request_url_auth(&mut self, source: &UrlAuthSource) -> Result<UrlAuthResultInput, String> {

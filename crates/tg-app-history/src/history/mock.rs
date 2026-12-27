@@ -1901,13 +1901,16 @@ impl HistoryBackend for MockHistoryStore {
         Ok(true)
     }
 
-    fn toggle_block_peer(&mut self, peer_id: PeerId) {
-        if let Some(info) = self.peers.get_mut(&peer_id) {
-            info.contact_status = match info.contact_status {
-                Some(ContactStatusBanner::Blocked) => None,
-                _ => Some(ContactStatusBanner::Blocked),
-            };
-        }
+    fn toggle_block_peer(&mut self, peer_id: PeerId) -> Result<bool, String> {
+        let info = self
+            .peers
+            .get_mut(&peer_id)
+            .ok_or_else(|| "Peer not found.".to_owned())?;
+        info.contact_status = match info.contact_status {
+            Some(ContactStatusBanner::Blocked) => None,
+            _ => Some(ContactStatusBanner::Blocked),
+        };
+        Ok(info.contact_status.is_some())
     }
 
     fn toggle_mute(&mut self, peer_id: PeerId) -> bool {
@@ -3107,8 +3110,8 @@ impl HistoryBackend for MockHistoryBackendAdapter {
         MOCK_HISTORY_STORE.with(|s| s.borrow_mut().hide_peer_settings_bar(peer_id))
     }
 
-    fn toggle_block_peer(&mut self, peer_id: PeerId) {
-        MOCK_HISTORY_STORE.with(|s| s.borrow_mut().toggle_block_peer(peer_id));
+    fn toggle_block_peer(&mut self, peer_id: PeerId) -> Result<bool, String> {
+        MOCK_HISTORY_STORE.with(|s| s.borrow_mut().toggle_block_peer(peer_id))
     }
 
     fn toggle_mute(&mut self, peer_id: PeerId) -> bool {

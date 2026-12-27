@@ -791,13 +791,15 @@ fn live_session_peer_info_and_settings_rpcs() {
             users: Vec::new(),
         }),
     );
-    h.live.set_privacy_rule(
-        PrivacyKey::LastSeen,
-        PrivacyRule {
-            option: PrivacyOption::Nobody,
-            ..PrivacyRule::default()
-        },
-    );
+    h.live
+        .set_privacy_rule(
+            PrivacyKey::LastSeen,
+            PrivacyRule {
+                option: PrivacyOption::Nobody,
+                ..PrivacyRule::default()
+            },
+        )
+        .expect("accepted");
     assert_eq!(
         h.live.privacy_rule(PrivacyKey::LastSeen).option,
         PrivacyOption::Nobody
@@ -2706,6 +2708,20 @@ fn live_session_payments_stars_gifts_promo_giveaway_rpcs() {
             disallowed_country: None,
         }),
     );
+    // The channel the boosts are for is chosen, not guessed.
+    let channel = tg_data::ChannelId(710_009);
+    let session = Arc::clone(h.live.runtime().session());
+    h.live.runtime().tokio_handle().block_on(async move {
+        let mut news = tg_data::Channel::new(channel);
+        news.flags = tg_data::ChannelFlags::BROADCAST;
+        news.access_hash = 1;
+        session.write().await.upsert_peer(
+            tg_data::Peer::Channel(Box::new(news)),
+            tg_data::PeerUpdateFlags::empty(),
+        );
+    });
+    h.live
+        .set_boosts_channel_peer(PeerId::from_channel(channel.0));
     let boosts = h.live.load_boosts_giveaway().expect("load_boosts_giveaway");
     assert_eq!(boosts.boost_status.overview.level, 3);
     assert_eq!(boosts.boost_status.overview.boost_count, 14);

@@ -57,10 +57,11 @@ pub fn render_sessions_section(
     subsection_title(ui, &tr::lng_sessions_header(), colors);
     if let Some(cur) = current {
         let mut display = cur.clone();
-        if !core.custom_device_model.is_empty() {
+        if !core.custom_device_model.is_empty() && !backend.is_signed_in_account() {
             display.device_model = core.custom_device_model.clone();
         }
-        if render_session_row(ui, &display, true, colors) {
+        // The name does not reach the server yet: a signed-in account cannot change it.
+        if render_session_row(ui, &display, true, colors) && !backend.is_signed_in_account() {
             state.rename_open = !state.rename_open;
             state.rename_draft = core.custom_device_model.clone();
         }
@@ -151,10 +152,10 @@ pub fn render_sessions_section(
                 .show(ui)
                 .clicked()
                 {
-                    let n = backend.terminate_all_other_sessions();
+                    // The devices leave the list when the server confirms; tdesktop tells nothing.
+                    backend.terminate_all_other_sessions();
                     state.confirm_terminate_all = false;
                     state.selected_hash = None;
-                    toast = Some(format!("{}: {n}", tr::lng_settings_reset_button()));
                 }
                 ui.add_space(8.0);
                 if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
@@ -257,11 +258,6 @@ pub fn render_sessions_section(
                 });
                 if terminate_clicked && backend.terminate_session(session.hash) {
                     state.selected_hash = None;
-                    toast = Some(format!(
-                        "{}: {}",
-                        tr::lng_settings_reset_button(),
-                        session.device_model
-                    ));
                 }
                 ui.add_space(4.0);
             }

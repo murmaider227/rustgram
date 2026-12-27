@@ -464,6 +464,8 @@ pub enum PreparedListError {
     Directory,
     /// File does not exist, is unreadable, or has size `<= 0`.
     EmptyFile,
+    /// The file is there, but may not be opened (no rights, or a program holds it).
+    Unreadable,
     /// File exceeds `FILE_SIZE_LIMIT` (non-Premium) or `FILE_SIZE_PREMIUM_LIMIT` (Premium).
     TooLargeFile,
 }

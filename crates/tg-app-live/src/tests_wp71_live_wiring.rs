@@ -1146,7 +1146,8 @@ fn wp71_contact_statuses_periodic_reconnect_and_privacy_hooks_trigger_get_status
         tl_fns::contacts::GetStatuses::CONSTRUCTOR_ID,
         &status_reply(1_750_001_200),
     );
-    SettingsBackend::set_privacy_rule(&mut live, PrivacyKey::LastSeen, PrivacyRule::default());
+    SettingsBackend::set_privacy_rule(&mut live, PrivacyKey::LastSeen, PrivacyRule::default())
+        .expect("accepted");
     assert_eq!(
         rpc.recorded_of(tl_fns::contacts::GetStatuses::CONSTRUCTOR_ID)
             .len(),

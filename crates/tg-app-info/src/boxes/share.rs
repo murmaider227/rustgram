@@ -138,11 +138,19 @@ impl ShareBoxState {
             self.error = Some(msg.clone());
             return Err(msg);
         }
+        // `ShareBox` with a link: the message is the link, then the comment on its own line.
+        // (A `tg://msg_url` link already has its URL in the comment field.)
+        let text = match self.share_link.as_deref() {
+            Some(link) if !self.comment.split_whitespace().any(|word| word == link) => {
+                format!("{link}\n{}", self.comment.trim())
+            }
+            _ => self.comment.clone(),
+        };
         match backend.forward_messages(
             self.from_peer,
             &self.selected,
             &self.message_ids,
-            &self.comment,
+            text.trim(),
         ) {
             Ok(n) => {
                 self.error = None;

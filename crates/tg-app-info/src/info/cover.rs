@@ -238,6 +238,14 @@ impl ProfileCover {
             ui.make_persistent_id(("info_cover_avatar", peer.id.0)),
             Sense::click(),
         );
+        av_resp.widget_info(|| {
+            let label = if peer.can_edit {
+                strings::COVER_EDIT_OVERLAY.to_owned()
+            } else {
+                tg_lang::tr::lng_profile_open_photo()
+            };
+            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+        });
         if av_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }

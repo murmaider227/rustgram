@@ -681,7 +681,6 @@ fn paint_video_tile(
     let radius = CornerRadius::same(10);
     let is_screen = tile.endpoint.kind == VideoEndpointType::Screen;
 
-    // Rich synthetic camera/screen background so demo tiles are immediately legible without a webcam.
     let base_a = if is_screen {
         Color32::from_rgb(0x16, 0x24, 0x36)
     } else {
@@ -707,63 +706,8 @@ fn paint_video_tile(
             FontId::proportional(14.0),
             palette.group_video_text_fg,
         );
-    } else if is_screen {
-        // Synthetic code/slides presentation preview for screen-share tiles.
-        let card = rect.shrink2(Vec2::new(rect.width() * 0.08, rect.height() * 0.14));
-        painter.rect_filled(
-            card,
-            CornerRadius::same(8),
-            Color32::from_rgba_unmultiplied(12, 18, 26, 210),
-        );
-        painter.rect_stroke(
-            card,
-            CornerRadius::same(8),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 180, 255, 65)),
-            egui::StrokeKind::Inside,
-        );
-        // Header dots + synthetic slide/architecture bars.
-        let header_y = card.top() + 14.0;
-        for (i, c) in [
-            Color32::from_rgb(0xED, 0x6A, 0x5E),
-            Color32::from_rgb(0xF4, 0xBF, 0x4F),
-            Color32::from_rgb(0x61, 0xC5, 0x54),
-        ]
-        .iter()
-        .enumerate()
-        {
-            painter.circle_filled(
-                Pos2::new(card.left() + 14.0 + (i as f32) * 12.0, header_y),
-                3.5,
-                *c,
-            );
-        }
-        painter.text(
-            Pos2::new(card.left() + 56.0, header_y),
-            Align2::LEFT_CENTER,
-            strings::SCREEN_TILE_DEMO_HEADER,
-            FontId::proportional(11.0),
-            Color32::from_rgb(0xA6, 0xC4, 0xE0),
-        );
-        let line_top = card.top() + 34.0;
-        let line_widths = [0.72_f32, 0.56, 0.84, 0.45, 0.68];
-        for (i, frac) in line_widths.iter().enumerate() {
-            let y = line_top + (i as f32) * 16.0;
-            if y + 8.0 > card.bottom() - 12.0 {
-                break;
-            }
-            let bar = Rect::from_min_size(
-                Pos2::new(card.left() + 16.0, y),
-                Vec2::new((card.width() - 32.0) * *frac, 8.0),
-            );
-            let accent = if i == 0 {
-                palette.group_active_fg
-            } else {
-                Color32::from_rgba_unmultiplied(180, 210, 240, 55)
-            };
-            painter.rect_filled(bar, CornerRadius::same(4), accent);
-        }
     } else {
-        // Synthetic camera feed glow + centered avatar with subtle speaking ring.
+        // No decoded picture reaches this tile yet: who it is, and that the video is not shown.
         let glow_r = rect.height().min(rect.width()) * 0.38;
         let pulse = 1.0 + 0.04 * ((now_ms as f32 * 0.004).sin());
         painter.circle_filled(
@@ -779,6 +723,13 @@ fn paint_video_tile(
             member.peer.avatar_color,
             &member.peer.initials,
             avatar_r * 0.72,
+        );
+        painter.text(
+            Pos2::new(rect.center().x, rect.center().y + avatar_r + 4.0),
+            Align2::CENTER_CENTER,
+            strings::VIDEO_NOT_SHOWN,
+            FontId::proportional(12.0),
+            palette.group_video_text_fg,
         );
     }
 

@@ -158,12 +158,33 @@ pub struct BotEarnBundle {
     pub affiliate_allowed: bool,
 }
 
+/// What the statistics are about: decides which screens exist for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsPeerKind {
+    /// A broadcast channel: statistics, boosts, monetization.
+    Channel,
+    /// A supergroup: statistics and boosts.
+    Supergroup,
+    /// A bot: its earnings.
+    Bot,
+    /// Nothing of all this.
+    Other,
+}
+
+/// The error of a screen that does not exist for the chosen chat.
+pub const STATS_NOT_AVAILABLE: &str = "There are no statistics of this kind for this chat.";
+
 /// Data provider abstraction for all statistics, boosts, and monetization views.
 ///
 /// Decouples the `egui` statistics UI from live MTProto / `tg-api` transport so
 /// screens can be exercised against [`crate::statistics::mock::MockStatsBackend`]
 /// or wired to real Telegram API requests later.
 pub trait StatsBackend: Send + Sync {
+    /// The kind of the chosen chat; `None` offers every screen (the demo).
+    fn stats_peer_kind(&self) -> Option<StatsPeerKind> {
+        None
+    }
+
     /// Loads broadcast channel statistics and recent posts/stories.
     fn channel_statistics(&self) -> Result<ChannelStatsBundle, String>;
 

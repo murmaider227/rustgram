@@ -161,6 +161,36 @@ impl SavedWindowsManager {
         }
     }
 
+    /// Files went out from the window of `peer_id`: with them the reply of its draft, and the text
+    /// if it was the caption.
+    pub(super) fn files_sent(
+        &mut self,
+        peer_id: i64,
+        with_text: bool,
+        backend: &mut dyn HistoryBackend,
+    ) {
+        let Some(window) = self.open.iter_mut().find(|w| w.peer_id == peer_id) else {
+            return;
+        };
+        let field = self.fields.0.entry(peer_id).or_default();
+        if with_text {
+            window.draft_text.clear();
+            backend.forget_sent_draft(thread(window));
+            field.stored = None;
+            field.shown.clear();
+            field.seen.clear();
+            field.timer.reset();
+        } else if field.stored.as_ref().is_some_and(|d| d.reply_to.is_some()) {
+            // Saves the text again, without the reply.
+            field.stored = None;
+            field.shown.clear();
+            field.save(window, backend);
+            if window.draft_text.is_empty() {
+                backend.save_rich_draft(thread(window), None);
+            }
+        }
+    }
+
     /// Sends `text` from the window of `peer_id`. A refused text goes back into the field.
     pub fn send_from_window(
         &mut self,

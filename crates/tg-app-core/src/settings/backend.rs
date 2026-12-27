@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 
 use tg_lang::{LangPackLanguageInfo, tr};
 
+use crate::media::transfers::Started;
+
 /// Maximum character length of a non-premium Telegram bio (`kMaxBioLength`).
 pub const MAX_BIO_LEN: usize = 70;
 /// Maximum character length of a chat folder title (`kMaxFilterTitleLength`).
@@ -1884,6 +1886,11 @@ pub enum SettingsRead {
 /// settings go through this trait, implemented by [`super::mock::MockSettingsBackend`]
 /// until live `tg-api` integration is wired.
 pub trait SettingsBackend: Send {
+    /// `true` for a signed-in account, `false` for the offline demo.
+    fn is_signed_in_account(&self) -> bool {
+        false
+    }
+
     /// Returns the cloud Hunspell dictionary source for `Settings -> Advanced -> Manage
     /// dictionaries` (`DictManifestLoader` / `DictLoader` in `spellchecker_common.cpp`).
     ///
@@ -1920,6 +1927,16 @@ pub trait SettingsBackend: Send {
         self.update_profile_photo(color, label);
         Ok(0)
     }
+
+    /// [`Self::upload_profile_photo`] without waiting for the upload; `done_text` is what to tell
+    /// when it is there.
+    fn start_profile_photo(
+        &mut self,
+        request: ProfilePhotoUpload,
+        _done_text: &str,
+    ) -> Result<Started, String> {
+        self.upload_profile_photo(request).map(|_| Started::Done)
+    }
     /// Toggles phone number spoiler visibility in the settings header.
     fn set_phone_hidden(&mut self, hidden: bool);
 
@@ -1931,12 +1948,12 @@ pub trait SettingsBackend: Send {
     /// Returns the privacy rule for `key`.
     fn privacy_rule(&self, key: PrivacyKey) -> PrivacyRule;
     /// Saves an updated privacy rule for `key`.
-    fn set_privacy_rule(&mut self, key: PrivacyKey, rule: PrivacyRule);
+    fn set_privacy_rule(&mut self, key: PrivacyKey, rule: PrivacyRule) -> Result<(), String>;
 
     /// Returns global privacy settings.
     fn global_privacy(&self) -> GlobalPrivacySettings;
     /// Updates global privacy settings.
-    fn set_global_privacy(&mut self, settings: GlobalPrivacySettings);
+    fn set_global_privacy(&mut self, settings: GlobalPrivacySettings) -> Result<(), String>;
 
     /// Returns account self-destruction TTL in days.
     fn account_ttl_days(&self) -> i32;
@@ -1976,9 +1993,9 @@ pub trait SettingsBackend: Send {
     /// Returns currently blocked users.
     fn blocked_users(&self) -> Vec<PeerRef>;
     /// Blocks a peer by ID.
-    fn block_peer(&mut self, peer_id: i64);
+    fn block_peer(&mut self, peer_id: i64) -> Result<(), String>;
     /// Unblocks a peer by ID.
-    fn unblock_peer(&mut self, peer_id: i64);
+    fn unblock_peer(&mut self, peer_id: i64) -> Result<(), String>;
 
     /// Returns current 2FA cloud password state.
     fn cloud_password_state(&self) -> CloudPasswordState;
@@ -2049,9 +2066,9 @@ pub trait SettingsBackend: Send {
     /// Returns installed and archived sticker/emoji sets.
     fn sticker_sets(&self) -> Vec<StickerSetInfo>;
     /// Archives or unarchives a sticker/emoji set by ID.
-    fn set_sticker_set_archived(&mut self, id: u64, archived: bool);
+    fn set_sticker_set_archived(&mut self, id: u64, archived: bool) -> Result<(), String>;
     /// Removes a sticker/emoji set by ID.
-    fn remove_sticker_set(&mut self, id: u64);
+    fn remove_sticker_set(&mut self, id: u64) -> Result<(), String>;
 
     /// Downloads and activates desktop emoji set `set_id` via
     /// [`crate::core_types::emoji_sets::EmojiSetsManager::load_and_switch_to`]

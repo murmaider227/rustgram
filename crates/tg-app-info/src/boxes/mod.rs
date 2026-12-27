@@ -18,9 +18,12 @@ pub mod community;
 pub mod compose_ai;
 pub mod confirm;
 pub mod confirm_phone;
+pub mod contacts;
 pub mod create_peer;
 pub mod delete_chat;
 pub mod delete_messages;
+#[cfg(test)]
+mod tests_dead_ends;
 pub use tg_app_core::core_types::dto::dictionaries;
 pub mod edit_peer;
 pub mod edit_peer_extras;
@@ -89,6 +92,7 @@ use crate::boxes::compose_ai::{AiComposeTone, PreviewAiToneBoxState};
 use crate::boxes::confirm::{
     ConfirmBoxState, ConfirmPhoneBodyAction, ConfirmPhoneCodeBoxState, ConfirmTag,
 };
+use crate::boxes::contacts::ContactsBoxState;
 use crate::boxes::create_peer::{
     CreateChannelBoxState, CreateChannelStep, CreateGroupBoxState, CreateGroupStep,
     CreatePeerBodyAction,
@@ -143,6 +147,8 @@ pub enum BoxKind {
     SelectTone(crate::boxes::mute::SelectToneBoxState),
     /// Phone confirmation verification code dialog (`Ui::ConfirmPhoneBox` / `tg://confirmphone`).
     ConfirmPhoneCode(ConfirmPhoneCodeBoxState),
+    /// The list of contacts (`PrepareContactsBox`).
+    Contacts(ContactsBoxState),
     /// Add Contact dialog (`AddContactBox`).
     AddContact(AddContactBoxState),
     /// 2-step Create Group wizard (`GroupInfoBox` -> `AddParticipantsBox`).
@@ -274,6 +280,7 @@ impl BoxKind {
             Self::MuteFor(s) => s.to_modal(id),
             Self::SelectTone(s) => s.to_modal(id),
             Self::ConfirmPhoneCode(s) => s.to_modal(id),
+            Self::Contacts(s) => s.to_modal(id),
             Self::AddContact(s) => s.to_modal(id),
             Self::CreateGroup(s) => s.to_modal(id),
             Self::CreateChannel(s) => s.to_modal(id),
@@ -360,14 +367,10 @@ pub enum BoxEvent {
         /// `true` for "No sound".
         silent: bool,
     },
-    /// A photo crop completed with final pixel dimensions `(width, height)`.
+    /// A cropped photo was uploaded, or kept for the group or channel being created.
     PhotoCropped {
         /// Optional target peer id.
         target_peer: Option<PeerId>,
-        /// Output width in pixels.
-        width: u32,
-        /// Output height in pixels.
-        height: u32,
     },
     /// Confirmation dialog accepted.
     Confirmed(ConfirmTag, bool),
@@ -489,6 +492,8 @@ pub enum BoxEvent {
         /// User's accept/decline decision and optional permissions.
         choice: tg_bots::callback::UrlAuthUserChoice,
     },
+    /// A chat was chosen in [`BoxKind::Contacts`].
+    OpenPeerHistory(PeerId),
     /// User clicked View Profile inside [`BoxKind::PhoneAction`].
     OpenPeerProfile(PeerId),
     /// User clicked an external link (e.g. bank app URL inside [`BoxKind::BankCardAction`]).
@@ -657,6 +662,13 @@ impl BoxHost {
         self.stack.pop();
         if self.stack.is_empty() {
             self.was_shown = false;
+        }
+    }
+
+    /// Closes every box, as opening a chat does (`hideSettingsAndLayer`).
+    pub fn close_all(&mut self, ctx: &egui::Context, colors: &dyn Colors) {
+        while !self.stack.is_empty() {
+            self.pop(ctx, colors);
         }
     }
 
@@ -865,6 +877,7 @@ impl BoxHost {
                                         | BoxKind::Share(_)
                                         | BoxKind::Language(_)
                                         | BoxKind::TermsOfService(_)
+                                        | BoxKind::Contacts(_)
                                         | BoxKind::EditInviteLinks(_)
                                         | BoxKind::JoinRequests(_)
                                         | BoxKind::EditPeerColor(_)
@@ -1051,7 +1064,7 @@ impl BoxHost {
             if let Some(proxy_box) = route_proxy_link(&url) {
                 deferred_push = Some(proxy_box);
             } else {
-                events.push(BoxEvent::Toast(format!("Link: {url}")));
+                events.push(BoxEvent::OpenExternalUrl(url));
             }
         }
 
@@ -1115,7 +1128,7 @@ impl BoxHost {
 
         let mut should_pop = false;
         let mut should_refresh_modal = false;
-        let mut mark_parent_photo = false;
+        let mut parent_photo: Option<Option<Vec<u8>>> = None;
 
         match &mut top.kind {
             BoxKind::Confirm(s) if action_id == "confirm" => {
@@ -1164,6 +1177,9 @@ impl BoxHost {
                     });
                 }
             }
+            BoxKind::Contacts(_) if action_id == "add" => {
+                *deferred_push = Some(BoxKind::AddContact(AddContactBoxState::new()));
+            }
             BoxKind::AddContact(s) if action_id == "create" => {
                 if let Ok(new_id) = s.submit(backend) {
                     events.push(BoxEvent::PeerCreated(new_id));
@@ -1184,7 +1200,11 @@ impl BoxHost {
                 (CreateGroupStep::AddMembers, "create") => {
                     if let Ok(gid) = s.submit(backend) {
                         events.push(BoxEvent::PeerCreated(gid));
-                        events.push(BoxEvent::Toast(strings::TOAST_GROUP_CREATED.to_owned()));
+                        events.push(BoxEvent::Toast(
+                            s.photo_error
+                                .take()
+                                .unwrap_or_else(|| strings::TOAST_GROUP_CREATED.to_owned()),
+                        ));
                         should_pop = true;
                     }
                 }
@@ -1203,7 +1223,11 @@ impl BoxHost {
                 (CreateChannelStep::ChannelType, "save") => {
                     if let Ok(cid) = s.submit(backend) {
                         events.push(BoxEvent::PeerCreated(cid));
-                        events.push(BoxEvent::Toast(strings::TOAST_CHANNEL_CREATED.to_owned()));
+                        events.push(BoxEvent::Toast(
+                            s.photo_error
+                                .take()
+                                .unwrap_or_else(|| strings::TOAST_CHANNEL_CREATED.to_owned()),
+                        ));
                         should_pop = true;
                     }
                 }
@@ -1328,6 +1352,7 @@ impl BoxHost {
             BoxKind::Share(s) => {
                 if action_id == "copy_link" {
                     if let Some(ref link) = s.share_link {
+                        ctx.copy_text(link.clone());
                         events.push(BoxEvent::Toast(format!(
                             "{} {link}",
                             tr::lng_username_copied()
@@ -1444,25 +1469,28 @@ impl BoxHost {
                 if action_id == "reset" {
                     state.reset();
                 } else if action_id == "save" {
-                    let tp = *target_peer;
-                    match state.finalize() {
-                        Ok(img) => {
+                    let saved =
+                        state.finalize_jpeg().and_then(|jpeg| match *target_peer {
+                            Some(peer) => backend
+                                .start_peer_photo(peer, jpeg)
+                                .map(|_| None)
+                                .map_err(|err| {
+                                    tg_app_core::user_error::error_type_toast("photo upload", &err)
+                                        .into_text()
+                                        .unwrap_or_else(tr::lng_attach_failed)
+                                }),
+                            // The group or channel is not created yet: its box keeps the photo.
+                            None => Ok(Some(jpeg)),
+                        });
+                    match saved {
+                        Ok(kept) => {
                             events.push(BoxEvent::PhotoCropped {
-                                target_peer: tp,
-                                width: img.width(),
-                                height: img.height(),
+                                target_peer: *target_peer,
                             });
-                            events.push(BoxEvent::Toast(format!(
-                                "Photo cropped ({}×{})",
-                                img.width(),
-                                img.height()
-                            )));
-                            mark_parent_photo = true;
+                            parent_photo = Some(kept);
                             should_pop = true;
                         }
-                        Err(err) => {
-                            state.error = Some(err.to_string());
-                        }
+                        Err(err) => state.error = Some(err), // local error: mapped above
                     }
                 }
             }
@@ -1615,6 +1643,7 @@ impl BoxHost {
             BoxKind::PeerQr(s) => {
                 if action_id == "copy_qr_link" {
                     let link = s.link.clone();
+                    ctx.copy_text(link.clone());
                     s.status_message = Some(format!("Link copied: {link}"));
                     events.push(BoxEvent::Toast(format!("QR link copied: {link}")));
                 } else if action_id == "share_qr" {
@@ -1626,6 +1655,7 @@ impl BoxHost {
             }
             BoxKind::CollectibleInfo(s) if action_id == "copy_collectible" => {
                 let copy = s.info.copy_text.clone();
+                ctx.copy_text(copy.clone());
                 s.status_message = Some(format!("Copied: {copy}"));
                 events.push(BoxEvent::Toast(format!("Copied: {copy}")));
             }
@@ -1634,7 +1664,7 @@ impl BoxHost {
                 if s.submit(backend).is_ok() {
                     events.push(BoxEvent::PeerUpdated(pid));
                     events.push(BoxEvent::Toast("Emoji avatar updated".to_owned()));
-                    mark_parent_photo = true;
+                    parent_photo = Some(None);
                     should_pop = true;
                 }
             }
@@ -1688,6 +1718,7 @@ impl BoxHost {
                     should_refresh_modal = true;
                 }
                 "copy_link" => {
+                    ctx.copy_text(s.share_url());
                     events.push(BoxEvent::Toast(format!(
                         "{} {}",
                         tr::lng_username_copied(),
@@ -1901,10 +1932,18 @@ impl BoxHost {
 
         if should_pop {
             self.pop(ctx, colors);
-            if mark_parent_photo && let Some(parent) = self.stack.last_mut() {
+            if let Some(photo) = parent_photo
+                && let Some(parent) = self.stack.last_mut()
+            {
                 match &mut parent.kind {
-                    BoxKind::CreateGroup(g) => g.has_custom_photo = true,
-                    BoxKind::CreateChannel(c) => c.has_custom_photo = true,
+                    BoxKind::CreateGroup(g) => {
+                        g.has_custom_photo = true;
+                        g.photo = photo;
+                    }
+                    BoxKind::CreateChannel(c) => {
+                        c.has_custom_photo = true;
+                        c.photo = photo;
+                    }
                     BoxKind::EditPeerInfo(e) => e.has_custom_photo = true,
                     _ => {}
                 }
@@ -1956,27 +1995,21 @@ fn render_box_kind_body(
                 }
             }
         }
+        BoxKind::Contacts(s) => {
+            if let Some(peer_id) = s.show_body(ui, backend, colors) {
+                body_events.push(BoxEvent::OpenPeerHistory(peer_id));
+            }
+        }
         BoxKind::AddContact(s) => s.show_body(ui, colors),
         BoxKind::CreateGroup(s) => {
             if let Some(CreatePeerBodyAction::OpenPhotoCrop) = s.show_body(ui, contacts, colors) {
-                *deferred_push = Some(BoxKind::PhotoCrop {
-                    state: Box::new(PhotoCropBoxState::sample_profile_photo(
-                        strings::CROP_GROUP_PHOTO_TITLE,
-                        [0x5C, 0xAF, 0xFA],
-                    )),
-                    target_peer: None,
-                });
+                *deferred_push = photo_crop_box(strings::CROP_GROUP_PHOTO_TITLE, None, body_events);
             }
         }
         BoxKind::CreateChannel(s) => {
             if let Some(CreatePeerBodyAction::OpenPhotoCrop) = s.show_body(ui, backend, colors) {
-                *deferred_push = Some(BoxKind::PhotoCrop {
-                    state: Box::new(PhotoCropBoxState::sample_profile_photo(
-                        strings::CROP_CHANNEL_PHOTO_TITLE,
-                        [0x9A, 0xD1, 0x64],
-                    )),
-                    target_peer: None,
-                });
+                *deferred_push =
+                    photo_crop_box(strings::CROP_CHANNEL_PHOTO_TITLE, None, body_events);
             }
         }
         BoxKind::EditPeerInfo(s) => {
@@ -1984,13 +2017,11 @@ fn render_box_kind_body(
             if let Some(sub) = s.show_body(ui, peer_snap.as_ref(), backend, colors) {
                 match sub {
                     EditPeerSubAction::OpenPhotoCrop => {
-                        *deferred_push = Some(BoxKind::PhotoCrop {
-                            state: Box::new(PhotoCropBoxState::sample_profile_photo(
-                                strings::CROP_UPDATE_PHOTO_TITLE,
-                                [0x5C, 0xAF, 0xFA],
-                            )),
-                            target_peer: Some(s.peer_id),
-                        });
+                        *deferred_push = photo_crop_box(
+                            strings::CROP_UPDATE_PHOTO_TITLE,
+                            Some(s.peer_id),
+                            body_events,
+                        );
                     }
                     EditPeerSubAction::OpenPermissions => {
                         if let Some(p) = peer_snap {
@@ -2061,10 +2092,21 @@ fn render_box_kind_body(
                         let is_channel = peer_snap
                             .as_ref()
                             .map_or(s.kind.is_channel(), |p| p.kind.is_channel());
-                        let cfg = backend.peer_available_reactions(s.peer_id);
-                        *deferred_push = Some(BoxKind::EditPeerReactions(
-                            EditPeerReactionsBoxState::new(s.peer_id, title, is_channel, cfg),
-                        ));
+                        match backend.load_peer_reactions(s.peer_id) {
+                            Ok(cfg) => {
+                                *deferred_push = Some(BoxKind::EditPeerReactions(
+                                    EditPeerReactionsBoxState::new(
+                                        s.peer_id, title, is_channel, cfg,
+                                    ),
+                                ));
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "reactions of the chat did not load");
+                                body_events.push(BoxEvent::Toast(
+                                    strings::REACTIONS_NOT_LOADED.to_owned(),
+                                ));
+                            }
+                        }
                     }
                     EditPeerSubAction::OpenLinkedDiscussion => {
                         let current = peer_snap
@@ -2307,6 +2349,7 @@ fn render_box_kind_body(
             if let Some(act) = s.show_body(ui, backend, colors) {
                 match act {
                     UsernameListAction::CopiedLink(link) => {
+                        ui.ctx().copy_text(link.clone());
                         body_events.push(BoxEvent::Toast(format!(
                             "{} {link}",
                             tr::lng_username_copied()
@@ -2399,6 +2442,7 @@ fn render_box_kind_body(
             if let Some(act) = s.show_body(ui, colors) {
                 match act {
                     PeerQrBodyAction::CopyLink(link) => {
+                        ui.ctx().copy_text(link.clone());
                         body_events.push(BoxEvent::Toast(format!("QR link copied: {link}")));
                     }
                     PeerQrBodyAction::ShareLink(link) => {
@@ -2471,6 +2515,7 @@ fn render_box_kind_body(
                 match act {
                     CollectibleInfoBodyAction::CopyEntity(text)
                     | CollectibleInfoBodyAction::CopyPrimary(text) => {
+                        ui.ctx().copy_text(text.clone());
                         body_events.push(BoxEvent::Toast(format!("Copied: {text}")));
                     }
                     CollectibleInfoBodyAction::OpenFragmentUrl(url) => {
@@ -2700,5 +2745,24 @@ fn render_box_kind_body(
             }
         }
         BoxKind::BotStartConfirm(s) => s.show_body(ui, colors),
+    }
+}
+
+/// The crop box over an image file the person chooses; `target_peer` is `None` for a group or
+/// channel that is not created yet.
+fn photo_crop_box(
+    title: &str,
+    target_peer: Option<PeerId>,
+    events: &mut Vec<BoxEvent>,
+) -> Option<BoxKind> {
+    match PhotoCropBoxState::choose_file(title)? {
+        Ok(state) => Some(BoxKind::PhotoCrop {
+            state: Box::new(state),
+            target_peer,
+        }),
+        Err(err) => {
+            events.push(BoxEvent::Toast(err));
+            None
+        }
     }
 }

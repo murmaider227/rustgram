@@ -82,6 +82,7 @@ mod live_tests_cable_tunnel;
 mod live_tests_calls_e2e;
 mod live_tests_chat_import;
 mod live_tests_compose_extras;
+mod live_tests_dead_ends;
 mod live_tests_deep_links;
 mod live_tests_export_themes;
 mod live_tests_langpack;

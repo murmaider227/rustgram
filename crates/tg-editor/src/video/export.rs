@@ -173,30 +173,28 @@ pub fn extract_cover_frame(
     Ok(apply(&raw, &geom))
 }
 
-/// Exports an edited video clip to `output_path` through `tg-video`'s FFmpeg C shim,
-/// applying trim `[from_ms, till_ms]`, quality downscaling, crop/rotate/flip, audio mute/volume,
-/// and optional cover-frame JPEG extraction.
-pub fn export_video(
-    input_path: &Path,
-    output_path: &Path,
+/// The settings of the encoder for `mods` on a video of `dimensions` with `fps` frames per second
+/// (`Editor::ComposeVideoSource`).
+#[must_use]
+pub fn video_encode_config(
+    dimensions: Size,
+    fps: f64,
     mods: &VideoModifications,
     data: &VideoEditorData,
-    include_cover_jpeg: bool,
-) -> Result<VideoExportResult, EditorError> {
-    let source = probe_video_source(input_path)?;
-    let target = transcoded_size(source.dimensions, mods);
+) -> VideoEncodeConfig {
+    let target = transcoded_size(dimensions, mods);
     let (crop_x, crop_y, crop_w, crop_h) = match mods.geometry.crop {
         Some(c) if !c.is_empty() => (c.x, c.y, c.width, c.height),
         _ => (0, 0, 0, 0),
     };
     let strip_audio = mods.strips_audio(data);
-    let out_fps = if data.fps_limit > 1.0 && data.fps_limit < source.fps {
+    let out_fps = if data.fps_limit > 1.0 && data.fps_limit < fps {
         data.fps_limit
     } else {
-        source.fps
+        fps
     };
 
-    let cfg = VideoEncodeConfig {
+    VideoEncodeConfig {
         from_ms: mods.from_ms.max(0),
         till_ms: mods.till_ms.max(0),
         target_width: target.width,
@@ -211,7 +209,22 @@ pub fn export_video(
         audio_volume: if strip_audio { 0.0 } else { mods.audio_volume },
         fps_limit: data.fps_limit,
         video_bitrate: target_video_bitrate(target, out_fps),
-    };
+    }
+}
+
+/// Exports an edited video clip to `output_path` through `tg-video`'s FFmpeg C shim,
+/// applying trim `[from_ms, till_ms]`, quality downscaling, crop/rotate/flip, audio mute/volume,
+/// and optional cover-frame JPEG extraction.
+pub fn export_video(
+    input_path: &Path,
+    output_path: &Path,
+    mods: &VideoModifications,
+    data: &VideoEditorData,
+    include_cover_jpeg: bool,
+) -> Result<VideoExportResult, EditorError> {
+    let source = probe_video_source(input_path)?;
+    let target = transcoded_size(source.dimensions, mods);
+    let cfg = video_encode_config(source.dimensions, source.fps, mods, data);
 
     let encoded = transcode_video_file(input_path, output_path, &cfg)
         .map_err(|e| EditorError::VideoExport(e.to_string()))?;

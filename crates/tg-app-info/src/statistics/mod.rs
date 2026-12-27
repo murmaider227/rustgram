@@ -31,7 +31,7 @@ use tg_ui::tg_style::{Icon as StyleIcon, st};
 use tg_ui::tg_theme::{EmbeddedType, Palette as ThemePalette};
 use tg_ui::theme::ThemeManager;
 
-use crate::statistics::backend::StatsBackend;
+use crate::statistics::backend::{STATS_NOT_AVAILABLE, StatsBackend, StatsPeerKind};
 use crate::statistics::boosts::BoostsView;
 use crate::statistics::chart_widget::{to_color32, to_color32_alpha};
 use crate::statistics::earn::{BotEarnView, ChannelEarnView};
@@ -103,6 +103,21 @@ pub enum StatisticsScreen {
 }
 
 impl StatisticsScreen {
+    /// Whether a chat of `kind` has this screen (`Filler::addViewStatistics`,
+    /// `window/window_peer_menu.cpp`); without a kind every screen is offered.
+    #[must_use]
+    pub const fn fits(self, kind: Option<StatsPeerKind>) -> bool {
+        let Some(kind) = kind else { return true };
+        match self {
+            Self::Channel => matches!(kind, StatsPeerKind::Channel),
+            Self::Supergroup => matches!(kind, StatsPeerKind::Supergroup),
+            Self::Boosts | Self::ChannelEarn | Self::Message(_) | Self::Story(_) => {
+                matches!(kind, StatsPeerKind::Channel | StatsPeerKind::Supergroup)
+            }
+            Self::BotEarn => matches!(kind, StatsPeerKind::Bot),
+        }
+    }
+
     /// Human-readable title displayed in the top navigation bar.
     #[must_use]
     pub fn title(self) -> String {
@@ -556,6 +571,9 @@ impl StatisticsScreenHost {
                             (StatisticsScreen::BotEarn, tr::lng_bot_earn_title()),
                         ];
                         for (screen, label) in tabs {
+                            if !screen.fits(self.backend.stats_peer_kind()) {
+                                continue;
+                            }
                             let is_selected = self.active_screen == screen
                                 || (screen == StatisticsScreen::Channel
                                     && matches!(
@@ -612,9 +630,22 @@ impl StatisticsScreenHost {
         let mut pending_toast: Option<String> = None;
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
-            // A failed stats load shows nothing; the loading state stays
-            // (`info_statistics_inner_widget.cpp:656-665`).
-            if self.load_error.is_some() {
+            // A person who opened a screen that this chat does not have, or whose request was
+            // refused, is told so instead of waiting for ever.
+            if let Some(err) = self.load_error.as_deref() {
+                let told = if err == STATS_NOT_AVAILABLE {
+                    err.to_owned()
+                } else {
+                    tg_app_core::user_error::refused_text("stats", err)
+                };
+                ui.add_space(48.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(told)
+                            .size(13.0)
+                            .color(to_color32(palette.window_sub_text_fg)),
+                    );
+                });
                 return;
             }
 

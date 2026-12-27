@@ -29,18 +29,16 @@ use tg_app_core::stand_in::theme::Palette;
 pub struct LocationView {
     /// Draft location address and optional coordinates.
     pub location: BusinessLocation,
-    /// Cached last map coordinates so toggling map off/on restores a convenient pin.
-    last_point: GeoPoint,
+    /// The place on the map before the switch was turned off. Without one there is no switch: no
+    /// map to choose a place on is ported, and a made-up one would be published.
+    last_point: Option<GeoPoint>,
 }
 
 impl LocationView {
     /// Creates a [`LocationView`] from the saved `location`.
     #[must_use]
     pub fn new(location: BusinessLocation) -> Self {
-        let last_point = location.point.unwrap_or(GeoPoint {
-            lat: 45.5231,
-            lon: -122.6765,
-        });
+        let last_point = location.point;
         Self {
             location,
             last_point,
@@ -76,50 +74,6 @@ impl LocationView {
                         .desired_width(ui.available_width())
                         .hint_text("Enter your business address"),
                 );
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Presets:")
-                            .size(11.5)
-                            .color(palette.window_sub_text_fg),
-                    );
-                    let presets = [
-                        (
-                            "Studio HQ",
-                            "420 Cedar Workshop Ave, Suite 3B, Portland, OR",
-                            45.5231,
-                            -122.6765,
-                        ),
-                        (
-                            "Midtown Loft",
-                            "118 Mercer St, Floor 4, New York, NY",
-                            40.7235,
-                            -73.9997,
-                        ),
-                        (
-                            "Harbor Lab",
-                            "75 Pier Walk, Unit 12, Seattle, WA",
-                            47.6062,
-                            -122.3321,
-                        ),
-                    ];
-                    for (name, addr, lat, lon) in presets {
-                        if pill_button(
-                            ui,
-                            name,
-                            palette.window_bg_over,
-                            palette.window_active_text_fg,
-                            Some(palette.divider),
-                        )
-                        .clicked()
-                        {
-                            self.location.address = addr.to_owned();
-                            let pt = GeoPoint { lat, lon };
-                            self.location.point = Some(pt);
-                            self.last_point = pt;
-                        }
-                    }
-                });
             });
 
         section_divider(ui, palette);
@@ -128,20 +82,19 @@ impl LocationView {
             .inner_margin(Margin::symmetric(16, 6))
             .show(ui, |ui| {
                 let mut map_enabled = self.location.point.is_some();
-                if settings_toggle_row(
-                    ui,
-                    "Set Location on Map",
-                    Some("Click anywhere on the map preview below to reposition the pin."),
-                    &mut map_enabled,
-                    palette,
-                ) {
+                if self.last_point.is_some()
+                    && settings_toggle_row(
+                        ui,
+                        "Set Location on Map",
+                        Some("Click anywhere on the map preview below to reposition the pin."),
+                        &mut map_enabled,
+                        palette,
+                    )
+                {
                     if map_enabled {
-                        self.location.point = Some(self.last_point);
+                        self.location.point = self.last_point;
                     } else {
-                        if let Some(pt) = self.location.point {
-                            self.last_point = pt;
-                        }
-                        self.location.point = None;
+                        self.last_point = self.location.point.take();
                     }
                 }
 
@@ -163,7 +116,7 @@ impl LocationView {
                         pt.lat = pt.lat.clamp(-85.0, 85.0);
                         pt.lon = pt.lon.clamp(-180.0, 180.0);
                         self.location.point = Some(pt);
-                        self.last_point = pt;
+                        self.last_point = Some(pt);
                     }
                     paint_stylized_map_preview(ui.painter(), map_rect, pt);
                     ui.add_space(4.0);

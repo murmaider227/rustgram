@@ -237,7 +237,11 @@ impl CardFormState {
         &mut self,
         native: &NativeMethodDetails,
     ) -> Result<UncheckedCardDetails, (CardField, String)> {
-        let details = self.to_unchecked();
+        let mut details = self.to_unchecked();
+        if !native.need_country {
+            // Not on screen, so nothing to send to the payment provider.
+            details.address_country.clear();
+        }
         match validate_card_details(&details, native, self.threshold) {
             Ok(()) => {
                 self.submit_error = None;
@@ -395,6 +399,8 @@ pub struct CheckoutView {
     pub verification_host_error: Option<String>,
     /// Whether the demo should route submit through the 3-D Secure verification URL step.
     pub demo_require_3ds: bool,
+    /// Offline demo: test cards, the 3-D Secure switch and "Reset" are offered.
+    demo: bool,
     /// Provider name shown in verification webview footer.
     pub verification_provider: String,
     /// Receipt reference ID after payment succeeds.
@@ -432,9 +438,23 @@ impl CheckoutView {
             verification_current_url: initial_url,
             verification_host_error: None,
             demo_require_3ds: bundle.requires_3ds_demo,
+            demo: true,
             verification_provider,
             receipt_id: None,
         }
+    }
+
+    /// Turns the view into the checkout of a real invoice: an empty card form and no demo controls.
+    #[must_use]
+    pub fn for_real_payment(mut self, today: YearMonth) -> Self {
+        self.demo = false;
+        let country = &self.form.payment_method.native_details.default_country;
+        self.card_form = CardFormState {
+            // Off, as in Telegram Desktop: storing a card is the person's choice.
+            save_card: false,
+            ..CardFormState::new(country, today)
+        };
+        self
     }
 
     /// Attaches an injectable [`PaymentVerificationHost`] (e.g. [`TgWebViewVerificationHost`]
@@ -535,7 +555,9 @@ impl CheckoutView {
             self.open_edit_info();
             return Some("Please complete the required shipping/contact info.".to_owned());
         }
-        if !self.form.payment_method.has_selected_method() {
+        // Stars come from the balance (`payments.sendStarsForm`), not from a card.
+        let in_stars = self.form.invoice.currency == "XTR";
+        if !in_stars && !self.form.payment_method.has_selected_method() {
             self.open_card_form();
             return None;
         }
@@ -557,13 +579,17 @@ impl CheckoutView {
 
         let ship_id = (!self.form.shipping_options.selected_id.is_empty())
             .then_some(self.form.shipping_options.selected_id.as_str());
-        let cred_title = self.selected_payment_method_label();
+        // A saved card goes by its id: a new card or another saved one can have the same title.
+        let card = match self.form.payment_method.selected_saved() {
+            Some(saved) => saved.id.clone(),
+            None => self.selected_payment_method_label(),
+        };
         match backend.submit_payment_form(
             &self.invoice_id,
             self.form.details.form_id,
             ship_id,
             self.form.invoice.tips_selected,
-            &cred_title,
+            &card,
             self.demo_require_3ds,
         ) {
             Ok(PaymentSubmitOutcome::Paid {
@@ -573,7 +599,13 @@ impl CheckoutView {
                 receipt_id,
             }) => {
                 self.finish_payment(date, total_amount, currency, receipt_id);
-                Some("Test payment completed (offline demo).".to_owned())
+                Some(if self.demo {
+                    "Test payment completed (offline demo).".to_owned()
+                } else {
+                    let amount = self.format_amount(self.total_amount(), false);
+                    let title = self.form.invoice.cover.title.clone();
+                    tg_lang::tr::lng_payments_success(&amount, &title).replace("**", "")
+                })
             }
             Ok(PaymentSubmitOutcome::VerificationNeeded { url, provider }) => {
                 self.begin_verification(url, provider)
@@ -670,7 +702,12 @@ impl CheckoutView {
         } else {
             format!("3DS-VERIFIED-{}", self.form.details.form_id)
         };
-        self.finish_payment(1_763_760_000, total, currency, receipt_ref);
+        let date = if self.demo {
+            1_763_760_000
+        } else {
+            super::now_unix()
+        };
+        self.finish_payment(date, total, currency, receipt_ref);
         self.sub_view = CheckoutSubView::Summary;
         "3-D Secure verification completed.".to_owned()
     }
@@ -1074,7 +1111,7 @@ impl CheckoutView {
                     self.open_edit_info();
                 }
 
-                if !is_receipt {
+                if !is_receipt && self.demo {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.checkbox(
@@ -1089,7 +1126,9 @@ impl CheckoutView {
                 ui.add_space(10.0);
 
                 // Bottom action bar (`Pay $XX.XX` + `Add New Card` shortcut)
-                if is_receipt {
+                if is_receipt && !self.demo {
+                    // A paid invoice has no action.
+                } else if is_receipt {
                     if primary_button(
                         ui,
                         "Reset Demo Invoice",
@@ -1395,6 +1434,7 @@ impl CheckoutView {
                 ui.add_space(8.0);
 
                 // Safety banner + documented test card quick-fill presets
+                if self.demo {
                 Frame::NONE
                     .fill(with_alpha(palette.window_bg_active, 0.08))
                     .corner_radius(CornerRadius::same(8))
@@ -1453,6 +1493,7 @@ impl CheckoutView {
                             }
                         });
                     });
+                }
 
                 ui.add_space(12.0);
 
@@ -1699,9 +1740,11 @@ impl CheckoutView {
                             let title = creds.title.clone();
                             self.form.set_payment_credentials(creds);
                             self.sub_view = CheckoutSubView::Summary;
-                            toast = Some(format!(
-                                "Test card {title} tokenized locally (no network request)."
-                            ));
+                            if self.demo {
+                                toast = Some(format!(
+                                    "Test card {title} tokenized locally (no network request)."
+                                ));
+                            }
                         }
                         Err(err) => {
                             self.card_form.submit_error = Some((CardField::Number, err));
@@ -2191,8 +2234,10 @@ impl CheckoutView {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "Do you trust {} to process your test payment through {}?",
-                            self.form.invoice.cover.seller, self.form.invoice.provider
+                            "Do you trust {} to process your {} through {}?",
+                            self.form.invoice.cover.seller,
+                            if self.demo { "test payment" } else { "payment" },
+                            self.form.invoice.provider
                         ))
                         .size(12.0)
                         .color(palette.window_fg),
@@ -2239,7 +2284,11 @@ impl CheckoutView {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "Enter your Two-Step Verification password to pay with your saved card (demo password: \"demo1234\").",
+                            if self.demo {
+                                "Enter your Two-Step Verification password to pay with your saved card (demo password: \"demo1234\")."
+                            } else {
+                                "Enter your Two-Step Verification password to pay with your saved card."
+                            },
                         )
                         .size(12.0)
                         .color(palette.window_sub_text_fg),

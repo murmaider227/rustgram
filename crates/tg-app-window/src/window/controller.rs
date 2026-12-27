@@ -15,6 +15,7 @@ use egui::{Ui, ViewportCommand};
 use tg_theme::{Color as ThemeColor, EmbeddedType};
 use tg_ui::theme::ThemeManager;
 
+use super::chat_window_files::WindowNote;
 use crate::mock_session::{MockSession, SharedSessionHandle, session_peers};
 use crate::window::chat_preview::WindowShellExtras;
 use crate::window::connecting_widget::{ConnectionIndicator, ConnectionWidgetAction};
@@ -31,16 +32,19 @@ use crate::window::security_policy::{
     classify_launch_warning, evaluate_external_link,
 };
 use crate::window::session_controller::SessionController;
+use tg_app_core::media::transfers::FileTarget;
 use tg_app_core::session_api::AppSession;
 use tg_app_core::stand_in::backend::Backend;
 use tg_app_core::stand_in::settings::{ShellSettings, WindowPosition};
 use tg_app_core::stand_in::strings::{Strings, TgLangStrings};
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{AuthUser, FilterId, MsgId, PeerId};
-use tg_app_history::history::backend::HistoryMedia;
+use tg_app_history::history::backend::{HistoryBackend, HistoryMedia};
+use tg_app_history::history::delete_box::{DeleteConfirmAction, DeleteConfirmBoxState};
 use tg_app_info::boxes::about::AboutBoxState;
 use tg_app_info::boxes::add_contact::AddContactBoxState;
 use tg_app_info::boxes::confirm::ConfirmTag;
+use tg_app_info::boxes::contacts::ContactsBoxState;
 use tg_app_info::boxes::create_peer::{CreateChannelBoxState, CreateGroupBoxState};
 use tg_app_info::boxes::delete_messages::DeleteMessagesBoxState;
 use tg_app_info::boxes::edit_peer::{
@@ -133,6 +137,8 @@ pub struct WindowController {
     main_menu: MainMenu,
     connection_indicator: ConnectionIndicator,
     media_overlay: MediaOverlayWidget,
+    /// The delete box of a photo or video the media viewer showed, with its chat.
+    viewer_delete: Option<(PeerId, DeleteConfirmBoxState)>,
     media_fullscreen: crate::window::media_fullscreen::MediaViewerFullscreen,
     pip_window: Option<PipWindow>,
     round_float: RoundVideoFloat,
@@ -259,6 +265,7 @@ impl WindowController {
             main_menu,
             connection_indicator: ConnectionIndicator::new(tg_app_core::clock::now()),
             media_overlay: MediaOverlayWidget::new(),
+            viewer_delete: None,
             media_fullscreen: crate::window::media_fullscreen::MediaViewerFullscreen::default(),
             pip_window: None,
             round_float: RoundVideoFloat::new(1280, 800),
@@ -767,6 +774,18 @@ impl WindowController {
         self.layer_stack.show_toast(message);
     }
 
+    /// The connection pill or a bare `tg://proxy` link (`ProxiesBoxController::Show`): a live
+    /// session gets the proxy list with its editor, the demo the connection simulator.
+    pub fn open_proxy_settings(&mut self) {
+        if self.session_backend.is_live_session()
+            && let Some(session) = self.session.as_mut()
+        {
+            session.show_settings(SettingsPage::Connection);
+        } else {
+            self.layer_stack.show_box(ModalBox::ProxySettings);
+        }
+    }
+
     /// Opens Settings directly (`-tosettings` CLI flag).
     pub fn open_settings(&mut self) {
         if self.is_passcode_locked() {
@@ -881,6 +900,17 @@ impl WindowController {
             .save_drafts(&mut *self.session_backend);
     }
 
+    /// Connects every chat view to the file dialog, drag and drop and the clipboard.
+    pub fn set_file_sources(
+        &mut self,
+        sources: Option<std::sync::Arc<dyn tg_app_history::history::file_entry::FileSources>>,
+    ) {
+        self.main_widget
+            .history_mut()
+            .set_file_sources(sources.clone());
+        self.shell_extras.saved_windows.set_file_sources(sources);
+    }
+
     /// Keeps the text in the separate chat windows, and sends what was sent from them.
     fn sync_separate_windows(&mut self, ctx: &egui::Context) {
         let now_ms = u64::try_from(self.elapsed_ms()).unwrap_or_default();
@@ -907,6 +937,25 @@ impl WindowController {
             .sync_drafts(&mut *self.session_backend, now_ms)
         {
             ctx.request_repaint_after(wait);
+        }
+        if !self.shell_extras.saved_windows.open_windows().is_empty() {
+            let now_unix = tg_app_history::history::backend::HistoryBackend::current_unix_time(
+                &*self.session_backend,
+            )
+            .unwrap_or(now_ms as i64 / 1000);
+            let is_premium = self.main_widget.history().is_premium();
+            let notes = self.shell_extras.saved_windows.sync_files(
+                &mut *self.session_backend,
+                is_premium,
+                now_unix,
+                ctx,
+            );
+            for note in notes {
+                match note {
+                    WindowNote::Text(text) => self.show_toast(text),
+                    WindowNote::Error(error) => self.show_user_error(error),
+                }
+            }
         }
         if self.shell_extras.saved_windows.take_doubt() {
             self.show_toast(tg_app_core::user_error::DRAFT_MAY_BE_SENT);
@@ -985,6 +1034,7 @@ impl WindowController {
             self.box_host.pop_immediate();
         }
         self.media_overlay.close();
+        self.viewer_delete = None;
         self.apply_disappearing_events();
         self.main_widget
             .history_mut()
@@ -1362,6 +1412,7 @@ impl WindowController {
                 self.media_overlay.close();
                 self.box_host.push_immediate(*kind, &self.theme_manager);
             }
+            DeepLinkOutcome::ShowModal(ModalBox::ProxySettings) => self.open_proxy_settings(),
             DeepLinkOutcome::ShowModal(modal) => {
                 self.layer_stack.show_box(modal);
             }
@@ -1526,6 +1577,26 @@ impl WindowController {
             state: tg_app_media::media::SponsoredForVideoState::default(),
         };
         let _ = self.media_overlay.attach_video_sponsored(data, now_ms);
+    }
+
+    /// The file of a message, or the usual text when it is not loaded.
+    fn message_file(&mut self, peer_id: PeerId, msg_id: MsgId) -> Option<MediaRef> {
+        let id = self
+            .session_backend
+            .resolve_media_item_id(peer_id, msg_id, None);
+        if id.is_none() {
+            self.layer_stack
+                .show_toast("Unable to open media: item not loaded yet");
+        }
+        id.map(|id| MediaRef::new(peer_id.0, msg_id.0, id))
+    }
+
+    /// Downloads the file of a message to `path` (`DocumentSaveClickHandler::Save`).
+    pub fn save_message_file(&mut self, peer_id: PeerId, msg_id: MsgId, path: &std::path::Path) {
+        let Some(item) = self.message_file(peer_id, msg_id) else {
+            return;
+        };
+        self.start_transfer(item, FileTarget::chosen(path));
     }
 
     /// Opens a shared media item clicked inside the Info/Profile panel.
@@ -2078,6 +2149,7 @@ impl WindowController {
                     let chat_covered = !self.box_host.is_empty()
                         || self.layer_stack.is_layer_shown()
                         || self.media_overlay.is_open()
+                        || self.viewer_delete.is_some()
                         || self.main_widget.info_shown_as_layer()
                         || matches!(
                             session.main_section(),
@@ -2092,6 +2164,9 @@ impl WindowController {
                                 chat_covered,
                             ),
                         );
+                    self.main_widget
+                        .history_mut()
+                        .set_files_blocked(chat_covered);
                     let emitted = self.main_widget.show_with_stories(
                         ui,
                         session,
@@ -2257,6 +2332,10 @@ impl WindowController {
             );
         }
         if self.media_overlay.is_open() {
+            if let Some(settings) = self.main_widget.settings() {
+                self.media_overlay
+                    .set_ask_save_path(settings.core_settings.ask_download_path);
+            }
             self.media_overlay.set_video_sound_output(Some(video_sound));
             let ov_events =
                 self.media_overlay
@@ -2264,6 +2343,10 @@ impl WindowController {
             for ev in ov_events {
                 self.handle_overlay_event(ev, &ctx);
             }
+        }
+        self.show_viewer_delete_box(ui, &palette);
+        if !locked && self.session_backend.current_user().is_some() {
+            self.sync_transfers(&ctx, screen_rect, &palette);
         }
         self.apply_disappearing_events();
         self.media_overlay
@@ -2338,6 +2421,7 @@ impl WindowController {
             {
                 session.show_peer_history(peer, SectionShow::clear_stack(), MsgId::SHOW_AT_END);
             }
+            self.apply_chat_preview_request();
             let chat_open = self
                 .session
                 .as_ref()
@@ -2365,6 +2449,20 @@ impl WindowController {
                 >= SAVE_WINDOW_POSITION_TIMEOUT
         {
             self.flush_settings();
+        }
+    }
+
+    /// "Mark Read" and "Mute" / "Unmute" of the chat preview.
+    fn apply_chat_preview_request(&mut self) {
+        use crate::window::chat_preview::ChatPreviewAction;
+        match self.shell_extras.preview_request.take() {
+            Some(ChatPreviewAction::MarkRead(peer)) => {
+                Backend::mark_read(&mut *self.session_backend, peer);
+            }
+            Some(ChatPreviewAction::ToggleMute(peer)) => {
+                let _ = Backend::toggle_mute(&mut *self.session_backend, peer);
+            }
+            _ => {}
         }
     }
 
@@ -2413,7 +2511,8 @@ impl WindowController {
     }
 
     pub(crate) fn execute_escape_command(&mut self, ctx: &egui::Context) {
-        if self.media_overlay.is_open() || !self.box_host.is_empty() {
+        if self.media_overlay.is_open() || !self.box_host.is_empty() || self.viewer_delete.is_some()
+        {
             return;
         }
         if self.layer_stack.close_top_by_back() {
@@ -2433,7 +2532,9 @@ impl WindowController {
     }
 
     pub(crate) fn has_blocking_modal_open(&self) -> bool {
-        !self.box_host.is_empty() || self.layer_stack.is_layer_shown()
+        !self.box_host.is_empty()
+            || self.layer_stack.is_layer_shown()
+            || self.viewer_delete.is_some()
     }
 
     pub(crate) fn execute_back_navigation(&mut self) {
@@ -2461,6 +2562,10 @@ impl WindowController {
         now_ms: i64,
     ) {
         self.dispatch_dialogs_shortcut(shortcut, ctx, now_ms);
+    }
+
+    pub(super) fn push_box(&mut self, kind: BoxKind) {
+        self.box_host.push_immediate(kind, &self.theme_manager);
     }
 
     pub(crate) fn push_box_kind(&mut self, ctx: &egui::Context, kind: BoxKind) {
@@ -2545,9 +2650,7 @@ impl WindowController {
     fn handle_main_widget_action(&mut self, act: MainWidgetAction, ctx: &egui::Context) {
         match act {
             MainWidgetAction::OpenMainMenu => self.layer_stack.open_main_menu(),
-            MainWidgetAction::OpenProxySettings => {
-                self.layer_stack.show_box(ModalBox::ProxySettings);
-            }
+            MainWidgetAction::OpenProxySettings => self.open_proxy_settings(),
             MainWidgetAction::RetryConnection => {
                 self.session_backend.retry_connection();
                 if self.session_backend.is_live_session() {
@@ -2561,10 +2664,12 @@ impl WindowController {
                 self.choose_embedded_theme(kind, accent);
             }
             MainWidgetAction::ApplyLanguage(code) => {
-                let _ = InfoBackend::set_language(&mut *self.session_backend, &code);
+                let done = InfoBackend::set_language(&mut *self.session_backend, &code);
                 self.strings.refresh();
-                self.layer_stack
-                    .show_toast(format!("Language switched to '{code}'"));
+                self.layer_stack.show_toast(match done {
+                    Ok(()) => format!("Language switched to '{code}'"),
+                    Err(err) => tg_app_core::user_error::refused_text("langpack.getLangPack", &err),
+                });
             }
             MainWidgetAction::PeerUnavailable { reason, was_open } => {
                 if was_open {
@@ -2627,6 +2732,26 @@ impl WindowController {
                 }
             }
             MainWidgetAction::OpenLink(url) => self.open_link(&url),
+            MainWidgetAction::OpenFile {
+                peer_id,
+                msg_id,
+                file_name,
+            } => {
+                if let Some(item) = self.message_file(peer_id, msg_id) {
+                    self.request_open_external_item(item, &file_name);
+                }
+            }
+            MainWidgetAction::SaveFileAs {
+                peer_id,
+                msg_id,
+                file_name,
+            } => {
+                let folder = self.media_overlay.save_directory().to_path_buf();
+                let _ = std::fs::create_dir_all(&folder);
+                if let Some(path) = tg_app_media::media::choose_save_path(&folder, &file_name) {
+                    self.save_message_file(peer_id, msg_id, &path);
+                }
+            }
             MainWidgetAction::OpenHiddenLink { url, force_confirm } => {
                 self.open_link_inner(&url, true, force_confirm);
             }
@@ -2761,6 +2886,11 @@ impl WindowController {
                     },
                     now_ms,
                 );
+                if self.session_backend.is_live_session()
+                    && let Some(stream) = self.media_overlay.video_stream_mut()
+                {
+                    stream.set_comments_unavailable();
+                }
             }
             MainWidgetAction::Toast(msg) => {
                 self.layer_stack.show_toast(msg);
@@ -2815,12 +2945,42 @@ impl WindowController {
             InfoWrapEvent::StartCall { peer_id, video } => {
                 self.pending_start_call = Some((peer_id, video));
             }
-            InfoWrapEvent::OpenSendGift(_) => {
+            InfoWrapEvent::OpenSendGift(peer_id) => {
                 self.pending_overlay_requests
                     .push(DeepLinkOverlayRequest::OpenPayments {
                         screen: tg_app_info::payments::PaymentsScreen::StarGifts,
-                        slug: None,
+                        slug: Some(format!("peer:{}", peer_id.0)),
                     });
+            }
+            // `Info::Downloads::Widget`, `lng_downloads_delete_sure_one`.
+            InfoWrapEvent::AskDeleteDownload(id) => {
+                let text = format!(
+                    "{}\n\n{}",
+                    tg_lang::tr::lng_downloads_delete_sure_one(),
+                    tg_lang::tr::lng_downloads_delete_in_cloud_one()
+                );
+                let tag = ConfirmTag::DeleteDownload(id);
+                let mut question = tg_app_info::boxes::confirm::ConfirmBoxState::new(
+                    "",
+                    text,
+                    tg_lang::tr::lng_box_delete(),
+                    tag,
+                );
+                question.is_attention = true;
+                self.push_box(BoxKind::Confirm(question));
+            }
+            InfoWrapEvent::OpenProfilePhoto(peer_id) => {
+                if let Some(photo) = self.session_backend.open_profile_photo(peer_id) {
+                    let now_ms = self.elapsed_ms();
+                    if let Err(err) =
+                        self.media_overlay
+                            .open_message_item(&*self.session_backend, photo, now_ms)
+                    {
+                        self.show_user_error(tg_app_core::user_error::open_media(&format!(
+                            "{err:#}"
+                        )));
+                    }
+                }
             }
             InfoWrapEvent::OpenMedia {
                 peer_id,
@@ -2925,6 +3085,12 @@ impl WindowController {
                         .with_excluded(existing),
                     ),
                     &self.theme_manager,
+                );
+            }
+            InfoWrapEvent::AddToContacts(peer_id) => {
+                tg_app_core::history::backend::HistoryBackend::add_contact(
+                    &mut *self.session_backend,
+                    peer_id,
                 );
             }
             InfoWrapEvent::OpenAddContact => {
@@ -3038,17 +3204,19 @@ impl WindowController {
                 }
             }
             InfoWrapEvent::OpenPhotoCrop(pid) => {
-                self.box_host.push(
-                    ctx,
-                    BoxKind::PhotoCrop {
-                        state: Box::new(PhotoCropBoxState::sample_profile_photo(
-                            "Update Profile Photo",
-                            [0x40, 0xA7, 0xE3],
-                        )),
-                        target_peer: Some(pid),
-                    },
-                    &self.theme_manager,
-                );
+                match PhotoCropBoxState::choose_file("Update Profile Photo") {
+                    Some(Ok(state)) => self.box_host.push(
+                        ctx,
+                        BoxKind::PhotoCrop {
+                            state: Box::new(state),
+                            target_peer: Some(pid),
+                        },
+                        &self.theme_manager,
+                    ),
+                    // local error: the chosen file is not a picture (`lng_bad_photo`)
+                    Some(Err(err)) => self.show_toast(err), // local error: see above
+                    None => {}
+                }
             }
             InfoWrapEvent::OpenAutoDelete(pid) => {
                 let ttl = InfoBackend::peer_profile(&*self.session_backend, pid)
@@ -3157,7 +3325,14 @@ impl WindowController {
             }
             InfoWrapEvent::OpenPeerReactions(pid) => {
                 if let Some(peer) = InfoBackend::peer_profile(&*self.session_backend, pid) {
-                    let cfg = self.session_backend.peer_available_reactions(pid);
+                    let cfg = match self.session_backend.load_peer_reactions(pid) {
+                        Ok(cfg) => cfg,
+                        Err(error) => {
+                            tracing::debug!(%error, "reactions of the chat did not load");
+                            self.show_toast(tg_app_info::boxes::strings::REACTIONS_NOT_LOADED);
+                            return;
+                        }
+                    };
                     self.box_host.push(
                         ctx,
                         BoxKind::EditPeerReactions(
@@ -3184,10 +3359,11 @@ impl WindowController {
                 );
             }
             InfoWrapEvent::OpenProfileStory { peer_id, story_id } => {
-                self.layer_stack.show_toast(format!(
-                    "Opening story #{story_id} for peer {}",
-                    peer_id.bare()
-                ));
+                self.pending_overlay_requests
+                    .push(DeepLinkOverlayRequest::OpenStory {
+                        peer_id,
+                        story_id: Some(story_id),
+                    });
             }
             InfoWrapEvent::OpenCollectibleInfo { peer_id, entity } => {
                 match InfoBackend::get_collectible_info(&*self.session_backend, peer_id, &entity) {
@@ -3242,14 +3418,22 @@ impl WindowController {
                     &self.theme_manager,
                 );
             }
-            InfoWrapEvent::OpenBalanceDetails { peer_id: _, kind } => {
-                let label = match kind {
-                    tg_app_info::info::balance_pill::BalancePillClick::Ton => "TON profile balance",
-                    tg_app_info::info::balance_pill::BalancePillClick::Stars => {
-                        "Telegram Stars balance"
-                    }
-                };
-                self.layer_stack.show_toast(format!("Opening {label}"));
+            // Your own balance opens the Stars screen (as `tg://stars` and `tg://ton` do), a
+            // channel's balance its monetization page.
+            InfoWrapEvent::OpenBalanceDetails { peer_id, kind: _ } => {
+                let self_peer = tg_app_core::history::backend::HistoryBackend::self_peer(
+                    &*self.session_backend,
+                )
+                .0;
+                if peer_id == self_peer {
+                    self.pending_overlay_requests
+                        .push(DeepLinkOverlayRequest::OpenPayments {
+                            screen: tg_app_info::payments::PaymentsScreen::Stars,
+                            slug: None,
+                        });
+                } else if let Some(session) = self.session.as_mut() {
+                    session.show_statistics(peer_id, StatisticsScreen::ChannelEarn);
+                }
             }
             InfoWrapEvent::OpenAttachedStickers { media, media_label } => {
                 self.open_attached_stickers_modal(ctx, &media, &media_label);
@@ -3304,7 +3488,8 @@ impl WindowController {
     fn handle_box_event(&mut self, ev: BoxEvent, ctx: &egui::Context) {
         match ev {
             BoxEvent::Toast(msg) => self.layer_stack.show_toast(msg),
-            BoxEvent::PeerCreated(pid) => {
+            BoxEvent::PeerCreated(pid) | BoxEvent::OpenPeerHistory(pid) => {
+                self.box_host.close_all(ctx, &self.theme_manager);
                 if let Some(session) = self.session.as_mut() {
                     session.show_peer_history(
                         pid,
@@ -3439,6 +3624,12 @@ impl WindowController {
                     .show_toast(format!("Language switched to '{code}'"));
             }
             BoxEvent::Confirmed(tag, _) => match tag {
+                ConfirmTag::RetryDownload { item, target } => self.start_transfer(item, target),
+                ConfirmTag::DeleteDownload(id) => {
+                    if let Err(err) = self.session_backend.cancel_or_delete_download(id, true) {
+                        tracing::warn!("the download was gone already: {err}");
+                    }
+                }
                 ConfirmTag::ApplyProxy(proxy) => {
                     let result = if let Some(settings) = self.main_widget.settings_mut() {
                         if let Some(existing) =
@@ -3825,13 +4016,7 @@ impl WindowController {
                         settings.core_settings.ip_reveal_warning = false;
                     }
                 }
-                match self.session_backend.open_in_external_app_confirmed(item) {
-                    Ok(path) => {
-                        self.layer_stack
-                            .show_toast(format!("Opening {}", path.display()));
-                    }
-                    Err(err) => self.show_user_error(tg_app_core::user_error::open_media(&format!("{err:#}"))),
-                }
+                self.start_transfer(item, FileTarget::Open { confirmed: true });
             }
         }
     }
@@ -3860,13 +4045,39 @@ impl WindowController {
             );
             return;
         }
-        match self.session_backend.open_in_external_app_confirmed(item) {
-            Ok(path) => {
-                self.layer_stack
-                    .show_toast(format!("Opening {}", path.display()));
-            }
-            Err(err) => {
-                self.show_user_error(tg_app_core::user_error::open_media(&format!("{err:#}")))
+        self.start_transfer(item, FileTarget::Open { confirmed: true });
+    }
+
+    /// The box [`OverlayEvent::Delete`] opened (`DeleteMessagesBox`, `deleteAndClear`).
+    fn show_viewer_delete_box(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let Some((peer_id, state)) = self.viewer_delete.as_mut() else {
+            return;
+        };
+        let peer_id = *peer_id;
+        let colors = tg_app_history::history::theme::HistoryColors::from_palette(palette);
+        let Some(action) = state.show(ui, &colors) else {
+            return;
+        };
+        self.viewer_delete = None;
+        if let DeleteConfirmAction::Confirm {
+            msg_ids,
+            revoke_for_everyone,
+        } = action
+        {
+            match HistoryBackend::delete_messages(
+                &mut *self.session_backend,
+                peer_id,
+                &msg_ids,
+                revoke_for_everyone,
+            ) {
+                Ok(()) => self
+                    .main_widget
+                    .notify_external_message(peer_id, &*self.session_backend),
+                Err(err) => self.show_user_error(tg_app_core::user_error::delete_messages(
+                    &err,
+                    msg_ids.len(),
+                    false,
+                )),
             }
         }
     }
@@ -3901,7 +4112,25 @@ impl WindowController {
                     &self.theme_manager,
                 );
             }
-            OverlayEvent::Deleted(_) => self.layer_stack.show_toast("Media deleted"),
+            OverlayEvent::Delete(item) => {
+                let now_unix = HistoryBackend::current_unix_time(&*self.session_backend)
+                    .unwrap_or_else(tg_app_info::dialogs::mute_label::unix_now);
+                let peer_id = PeerId(item.peer_id);
+                self.viewer_delete = DeleteConfirmBoxState::for_message_of(
+                    &*self.session_backend,
+                    peer_id,
+                    MsgId(item.msg_id),
+                    now_unix,
+                )
+                .map(|state| (peer_id, state));
+            }
+            OverlayEvent::SaveAs { item, file_name } => {
+                let folder = self.media_overlay.save_directory().to_path_buf();
+                let _ = std::fs::create_dir_all(&folder);
+                if let Some(path) = tg_app_media::media::choose_save_path(&folder, &file_name) {
+                    self.start_transfer(item, FileTarget::chosen(&path));
+                }
+            }
             OverlayEvent::Saved(path) => {
                 self.layer_stack
                     .show_toast(format!("Saved to {}", path.display()));
@@ -3976,14 +4205,20 @@ impl WindowController {
                     self.open_link(tg_app_history::history::sponsored::ADS_PLATFORM_URL);
                 }
                 tg_app_media::media::PlaybackSponsoredEvent::Report { random_id } => {
-                    if let Some(ex) =
-                        tg_app_history::history::backend::HistoryBackend::as_layer233_extras_mut(
-                            &mut *self.session_backend,
-                        )
-                    {
-                        let _ = ex.report_sponsored_message(&random_id, &[]);
+                    use tg_app_core::core_types::dto::sponsored::SponsoredReportOutcome;
+                    let told = HistoryBackend::as_layer233_extras_mut(&mut *self.session_backend)
+                        .map(|ex| match ex.report_sponsored_message(&random_id, &[]) {
+                            // Nothing is reported yet: the server asks what is wrong with the ad.
+                            Ok(SponsoredReportOutcome::ChooseOption { title, .. }) => title,
+                            Ok(_) => "Sponsored message reported".to_owned(),
+                            Err(err) => tg_app_core::user_error::refused_text(
+                                "messages.reportSponsoredMessage",
+                                &err,
+                            ),
+                        });
+                    if let Some(told) = told {
+                        self.layer_stack.show_toast(told);
                     }
-                    self.layer_stack.show_toast("Sponsored message reported");
                 }
                 tg_app_media::media::PlaybackSponsoredEvent::Closed { .. } => {}
             },
@@ -4065,7 +4300,7 @@ impl WindowController {
                 self.layer_stack.close_main_menu();
                 self.box_host.push(
                     ctx,
-                    BoxKind::AddContact(AddContactBoxState::new()),
+                    BoxKind::Contacts(ContactsBoxState::default()),
                     &self.theme_manager,
                 );
             }
@@ -4232,6 +4467,8 @@ impl WindowController {
 mod forced_logout;
 #[path = "theme_apply.rs"]
 mod theme_apply;
+#[path = "transfer_bar.rs"]
+mod transfer_bar;
 #[path = "user_errors.rs"]
 pub mod user_errors;
 #[cfg(test)]
@@ -4262,6 +4499,11 @@ mod tests_sec2a;
 #[path = "controller_tests_restricted.rs"]
 #[cfg(test)]
 mod tests_restricted;
+
+#[cfg(test)]
+#[path = "controller_tests_dead_ends.rs"]
+#[cfg(test)]
+mod tests_dead_ends;
 
 #[cfg(test)]
 #[path = "controller_tests_3186.rs"]

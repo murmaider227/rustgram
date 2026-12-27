@@ -5,15 +5,14 @@
 //! `Telegram/SourceFiles/settings/settings_search.cpp`, and
 //! `Telegram/SourceFiles/settings/sections/settings_premium.cpp` (placeholder row only).
 
-use egui::{Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Align2, CursorIcon, Id, Pos2, Rect, Sense, Ui, Vec2};
 use tg_core::{CoreSettings, GlobalConfig};
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
-use tg_ui::stand_in::{Colors, InputFieldStyle, RoundButtonStyle};
+use tg_ui::stand_in::{Colors, InputFieldStyle};
 use tg_ui::tg_style::st;
 use tg_ui::theme::resolve_color_ref;
 use tg_ui::userpic::EmptyUserpic;
-use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
 use super::SettingsSection;
@@ -23,8 +22,8 @@ use super::recent_searches::RecentSettingsSearches;
 use super::scale::{ScaleChange, render_scale_controls};
 use super::strings;
 use super::widgets::{
-    SETTINGS_LIST_SKIP, SettingsIconKind, paint_tinted_icon, settings_card, settings_divider,
-    settings_row, settings_row_pad_x, settings_section_divider, subsection_title,
+    SETTINGS_LIST_SKIP, SettingsIconKind, paint_tinted_icon, settings_divider, settings_row,
+    settings_row_pad_x, settings_section_divider, subsection_title,
 };
 
 /// Indexed settings search entry mirroring `Settings::SearchEntry` (`settings_search.cpp`).
@@ -242,6 +241,10 @@ pub struct MainPageOutput {
     pub open_payments: Option<tg_app_core::core_types::window_types::PaymentsScreen>,
     /// Open the Telegram Business overlay.
     pub open_business: bool,
+    /// Open a link of the Help section.
+    pub open_link: Option<String>,
+    /// Show the QR code of the own profile.
+    pub open_profile_qr: bool,
     /// Toast message to show (e.g. username/phone copied).
     pub toast: Option<String>,
     /// A new interface scale that needs tdesktop's "Restart now?" prompt before it is saved.
@@ -253,7 +256,6 @@ pub struct MainPageOutput {
 pub fn render_main_settings_page(
     ui: &mut Ui,
     search_query: &mut String,
-    qr_open: &mut bool,
     global: &mut GlobalConfig,
     active_language_name: &str,
     backend: &dyn SettingsBackend,
@@ -265,7 +267,6 @@ pub fn render_main_settings_page(
     render_main_settings_page_with_extras(
         ui,
         search_query,
-        qr_open,
         global,
         &mut core,
         &mut faq,
@@ -283,7 +284,6 @@ pub fn render_main_settings_page(
 pub fn render_main_settings_page_with_extras(
     ui: &mut Ui,
     search_query: &mut String,
-    qr_open: &mut bool,
     global: &mut GlobalConfig,
     core: &mut CoreSettings,
     faq_suggestions: &mut FaqSuggestionsState,
@@ -399,7 +399,7 @@ pub fn render_main_settings_page_with_extras(
                     )
                     .clicked()
                     {
-                        out.toast = Some(format!("FAQ: {}", faq.url));
+                        out.open_link = Some(faq.url.clone());
                     }
                 }
             }
@@ -544,7 +544,7 @@ pub fn render_main_settings_page_with_extras(
             Some(colors.color("windowActiveTextFg")),
         );
         if qr_resp.on_hover_text(strings::PROFILE_QR_TOOLTIP).clicked() {
-            *qr_open = !*qr_open;
+            out.open_profile_qr = true;
         }
 
         let text_left = cover_rect.left() + name_left;
@@ -613,47 +613,6 @@ pub fn render_main_settings_page_with_extras(
                 out.toast = Some(tr::lng_username_copied());
             }
         }
-    }
-
-    if *qr_open {
-        ui.add_space(4.0);
-        settings_card(ui, colors, |ui| {
-            ui.horizontal(|ui| {
-                let (box_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-                ui.painter().rect_filled(
-                    box_rect,
-                    CornerRadius::same(st::settings_icon_radius.scaled().clamp(2, 16) as u8),
-                    Color32::WHITE,
-                );
-                paint_tinted_icon(
-                    ui.painter(),
-                    box_rect.shrink(6.0),
-                    st::menu_icon_qr_code,
-                    colors,
-                    Some(Color32::BLACK),
-                );
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("@{}", profile.username))
-                            .font(font_id_from_style(st::semibold_font))
-                            .color(colors.color("windowBoldFg")),
-                    );
-                    ui.label(
-                        egui::RichText::new(strings::PROFILE_QR_SCAN_HINT)
-                            .font(font_id_from_style(st::normal_font))
-                            .color(colors.color("windowSubTextFg")),
-                    );
-                    ui.add_space(4.0);
-                    if RoundButton::new(&tr::lng_close(), RoundButtonStyle::default_light(colors))
-                        .show(ui)
-                        .clicked()
-                    {
-                        *qr_open = false;
-                    }
-                });
-            });
-        });
     }
 
     settings_section_divider(ui, colors);
@@ -809,7 +768,8 @@ pub fn render_main_settings_page_with_extras(
 
     section_break(ui, colors);
 
-    // 6. Help section (`BuildHelpSection`): FAQ (with the keys legend button), Features, Ask.
+    // 6. Help section (`BuildHelpSection`): FAQ, Features, Ask. The keys legend button of the FAQ
+    // row is left out: its box is not ported.
     let faq_label = tr::lng_settings_faq();
     let faq_resp = settings_row(
         ui,
@@ -821,32 +781,8 @@ pub fn render_main_settings_page_with_extras(
         false,
         colors,
     );
-    let legend_rect = Rect::from_center_size(
-        Pos2::new(
-            faq_resp.rect.right() - pad_x - 8.0,
-            faq_resp.rect.center().y,
-        ),
-        Vec2::splat(28.0),
-    );
-    let legend_resp = ui.interact(
-        legend_rect,
-        ui.scope_id().with("faq_keys_legend"),
-        Sense::click(),
-    );
-    paint_tinted_icon(
-        ui.painter(),
-        legend_rect,
-        st::settings_faq_keys_legend_icon,
-        colors,
-        None,
-    );
-    if legend_resp
-        .on_hover_text(tr::lng_keys_legend_title())
-        .clicked()
-    {
-        out.toast = Some(tr::lng_keys_legend_title());
-    } else if faq_resp.clicked() {
-        out.toast = Some(strings::FAQ_URL_TOAST.to_owned());
+    if faq_resp.clicked() {
+        out.open_link = Some("tg://settings/faq".to_owned());
     }
     if settings_row(
         ui,
@@ -860,7 +796,7 @@ pub fn render_main_settings_page_with_extras(
     )
     .clicked()
     {
-        out.toast = Some(strings::FEATURES_URL_TOAST.to_owned());
+        out.open_link = Some("tg://settings/features".to_owned());
     }
     if settings_row(
         ui,
@@ -874,7 +810,7 @@ pub fn render_main_settings_page_with_extras(
     )
     .clicked()
     {
-        out.toast = Some(tr::lng_settings_ask_sure());
+        out.open_link = Some("tg://settings/ask-question".to_owned());
     }
     ui.add_space(SETTINGS_LIST_SKIP);
 

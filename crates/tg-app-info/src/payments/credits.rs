@@ -211,6 +211,7 @@ impl StarsView {
                     );
                 });
 
+                if backend.is_demo() {
                 ui.add_space(12.0);
                 // Quick confirmation box launchers (Paid Media & Paid Reaction)
                 ui.horizontal_wrapped(|ui| {
@@ -242,6 +243,7 @@ impl StarsView {
                         self.open_paid_reaction_box();
                     }
                 });
+                }
             });
 
         // Active modal box rendered prominently near the top so it is visible in screenshots too.
@@ -714,7 +716,7 @@ impl StarsView {
                                             self.refresh_from_backend(backend);
                                             close = true;
                                             toast = Some(format!(
-                                                "Unlocked paid media for {} Stars (demo).",
+                                                "Unlocked paid media for {} Stars.",
                                                 pm.cost.stars_amount
                                             ));
                                         }

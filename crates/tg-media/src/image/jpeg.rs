@@ -123,6 +123,66 @@ impl<'a> Iterator for Segments<'a> {
     }
 }
 
+/// Whether a segment is needed to show the picture: Exif and XMP (place, time, camera), IPTC, comments and
+/// embedded previews are not.
+fn belongs_to_picture(marker: u8, payload: &[u8]) -> bool {
+    match marker {
+        0xE0 => payload.starts_with(b"JFIF\0"),
+        0xE2 => payload.starts_with(b"ICC_PROFILE\0"),
+        0xEE => payload.starts_with(b"Adobe"),
+        0xE1..=0xEF | 0xFE => false,
+        _ => true,
+    }
+}
+
+/// The JPEG `bytes` with nothing but the picture: no metadata, nothing behind its end. The pixels are not
+/// encoded again. `None` if the file is not built as expected.
+#[must_use]
+pub fn without_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend(bytes.get(..2).filter(|start| *start == [0xFF, 0xD8])?);
+    let mut pos = 2;
+    loop {
+        if *bytes.get(pos)? != 0xFF {
+            return None;
+        }
+        // Fill bytes before the marker.
+        while *bytes.get(pos)? == 0xFF {
+            pos += 1;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        match marker {
+            0xD9 => {
+                out.extend([0xFF, 0xD9]);
+                return Some(out);
+            }
+            0x00 | 0x01 | 0xD0..=0xD8 => return None,
+            _ => {}
+        }
+        let len = usize::from(u16::from_be_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]));
+        let payload = bytes.get(pos + 2..pos + len)?;
+        if belongs_to_picture(marker, payload) {
+            out.extend([0xFF, marker]);
+            out.extend(&bytes[pos..pos + len]);
+        }
+        pos += len;
+        if marker == 0xDA {
+            // The coded picture goes on until a marker that is neither escaped nor a restart.
+            let start = pos;
+            loop {
+                pos += bytes.get(pos..)?.iter().position(|&byte| byte == 0xFF)?;
+                match *bytes.get(pos + 1)? {
+                    0x00 | 0xD0..=0xD7 => pos += 2,
+                    0xFF => pos += 1,
+                    _ => break,
+                }
+            }
+            out.extend(&bytes[start..pos]);
+        }
+    }
+}
+
 /// Parses JPEG header markers to extract frame dimensions, progressive flag, and EXIF orientation.
 #[must_use]
 pub fn jpeg_frame_info(bytes: &[u8]) -> Option<JpegFrameInfo> {

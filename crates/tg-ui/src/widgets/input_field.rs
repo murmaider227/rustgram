@@ -52,6 +52,7 @@ pub struct InputField<'a> {
     error: bool,
     max_length: Option<usize>,
     width: Option<f32>,
+    lines: Option<usize>,
 }
 
 impl<'a> InputField<'a> {
@@ -72,6 +73,7 @@ impl<'a> InputField<'a> {
             error: false,
             max_length: None,
             width: None,
+            lines: None,
         }
     }
 
@@ -109,6 +111,12 @@ impl<'a> InputField<'a> {
     /// Override field width (defaults to `ui.available_width()`).
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// The number of lines `text` takes, when the caller has laid it out; it is estimated otherwise.
+    pub fn lines(mut self, lines: usize) -> Self {
+        self.lines = Some(lines);
         self
     }
 
@@ -157,7 +165,9 @@ impl<'a> InputField<'a> {
             InputFieldMode::SingleLine => 1,
             InputFieldMode::MultiLine => {
                 let inner_w = (width - self.style.text_margins.horizontal()).max(20.0);
-                estimate_wrapped_lines(self.text, inner_w, self.style.style.font.size)
+                self.lines.unwrap_or_else(|| {
+                    estimate_wrapped_lines(self.text, inner_w, self.style.style.font.size)
+                })
             }
         };
         let desired_h = (self.style.text_margins.vertical() + line_count as f32 * line_h)

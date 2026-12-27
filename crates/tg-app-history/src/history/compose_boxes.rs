@@ -20,8 +20,8 @@ use egui::{
     Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use tg_chat::media_prepare::{
-    AlbumType, CandidateFile, PreparedGroup, PreparedList, ProbedMedia, SendFilesWay,
-    divide_by_groups, photo_side_limit, prepare_media_list,
+    CandidateFile, PreparedGroup, PreparedList, ProbedMedia, SendFilesWay, divide_by_groups,
+    prepare_media_list,
 };
 use tg_chat::send_options::default_schedule_time;
 use tg_editor::video::VideoModifications;
@@ -34,6 +34,8 @@ use tg_editor::{
 };
 use tg_platform::geolocation::{GeoLocation, GeoLocationProvider, GeolocationStatus};
 
+use crate::history::attach_files::{FileChecks, ListedFiles, PreparedPicture, gone, name_of};
+use crate::history::attach_look::BoxLook;
 use crate::history::video_cover::{VideoCoverPickerOutcome, VideoCoverPickerState};
 use crate::history::video_editor::VideoEditorModalState;
 use tg_app_info::boxes::self_destruct::MediaTtlPreset;
@@ -112,7 +114,7 @@ impl ScheduleBoxState {
         recipient_name: impl Into<String>,
     ) -> Self {
         let initial_ts = default_schedule_time(now_unix);
-        let dt = ScheduleDateTime::from_unix_utc(i64::from(initial_ts));
+        let dt = ScheduleDateTime::from_unix_local(i64::from(initial_ts));
         Self {
             mode,
             now_unix,
@@ -141,7 +143,7 @@ impl ScheduleBoxState {
         } else {
             current_ts
         };
-        let dt = ScheduleDateTime::from_unix_utc(i64::from(ts));
+        let dt = ScheduleDateTime::from_unix_local(i64::from(ts));
         Self {
             mode: ScheduleBoxMode::Reschedule(msg_id),
             now_unix,
@@ -176,7 +178,7 @@ impl ScheduleBoxState {
 
     /// Validates and builds the current [`ScheduleTarget::Timestamp`].
     pub fn confirm_timestamp(&mut self) -> Result<ScheduleTarget, String> {
-        let ts = self.selected.to_unix_utc() as i32;
+        let ts = self.selected.to_unix_local() as i32;
         let target = ScheduleTarget::Timestamp(ts);
         match validate_schedule_target(target, self.now_unix) {
             Ok(()) => {
@@ -229,13 +231,14 @@ impl ScheduleBoxState {
                         let ts = if offset_secs > 0 {
                             state.now_unix + offset_secs
                         } else {
-                            let mut d =
-                                ScheduleDateTime::from_unix_utc(i64::from(state.now_unix) + 86_400);
+                            let mut d = ScheduleDateTime::from_unix_local(
+                                i64::from(state.now_unix) + 86_400,
+                            );
                             d.hour = 9;
                             d.minute = 0;
-                            d.to_unix_utc() as i32
+                            d.to_unix_local() as i32
                         };
-                        let dt = ScheduleDateTime::from_unix_utc(i64::from(ts));
+                        let dt = ScheduleDateTime::from_unix_local(i64::from(ts));
                         state.selected = dt;
                         state.view_year = dt.year;
                         state.view_month = dt.month;
@@ -304,7 +307,7 @@ impl ScheduleBoxState {
             // Calendar weekday header + days grid
             let cell_w = 40.0;
             let cell_h = 30.0;
-            let today = ScheduleDateTime::from_unix_utc(i64::from(state.now_unix));
+            let today = ScheduleDateTime::from_unix_local(i64::from(state.now_unix));
             egui::Grid::new("tg_schedule_calendar_grid")
                 .spacing(Vec2::new(4.0, 4.0))
                 .show(ui, |ui| {
@@ -381,7 +384,7 @@ impl ScheduleBoxState {
             // Time picker row (Hour : Minute with steppers)
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Time (UTC):")
+                    egui::RichText::new("Time:")
                         .size(13.0)
                         .color(colors.text_fg),
                 );
@@ -2351,6 +2354,10 @@ pub struct AttachFilesSubmission {
     pub caption: String,
     /// True if spoiler cover is enabled.
     pub spoiler: bool,
+    /// Files (their paths) with a spoiler of their own.
+    pub spoilers: std::collections::HashSet<String>,
+    /// The caption goes above the media.
+    pub caption_above: bool,
     /// Optional self-destruct / view-once TTL in seconds (`i32::MAX` = View Once).
     pub ttl_seconds: Option<i32>,
     /// Per-file JPEG bytes produced by `tg-editor` for edited photos.
@@ -2360,6 +2367,16 @@ pub struct AttachFilesSubmission {
     /// Per-file custom JPEG cover bytes selected via [`VideoCoverPickerState`] or video editor
     /// (`InputMediaUploadedDocument::video_cover`).
     pub video_covers: HashMap<String, Vec<u8>>,
+    /// Bytes of files that are not on the disk (a picture from the clipboard).
+    pub contents: HashMap<String, Arc<Vec<u8>>>,
+    /// The pictures as their files say they are.
+    pub prepared_pictures: HashMap<String, PreparedPicture>,
+    /// The videos as their files say they are.
+    pub prepared_videos: HashMap<String, Arc<tg_video::PreparedVideo>>,
+    /// "Send without sound" was chosen.
+    pub silent: bool,
+    /// "Schedule message" was chosen: the time is asked for next.
+    pub schedule: bool,
 }
 
 impl AttachFilesSubmission {
@@ -2370,9 +2387,11 @@ impl AttachFilesSubmission {
             .iter()
             .flat_map(|group| &group.files)
             .all(|file| match file.file_type {
-                tg_chat::media_prepare::PreparedFileType::Photo => self.way.send_images_as_photos(),
-                tg_chat::media_prepare::PreparedFileType::Video => true,
-                _ => file.mime.starts_with("video/"),
+                tg_chat::media_prepare::PreparedFileType::Photo
+                | tg_chat::media_prepare::PreparedFileType::Video => {
+                    self.way.send_images_as_photos()
+                }
+                _ => false,
             })
     }
 }
@@ -2381,7 +2400,7 @@ impl AttachFilesSubmission {
 #[derive(Debug, Clone)]
 pub enum AttachFilesAction {
     /// Send the prepared media groups.
-    Send(AttachFilesSubmission),
+    Send(Box<AttachFilesSubmission>),
     /// Stash the box's files and caption into the chat's `ComposeStash`
     /// (`SendFilesBox::stash` -> `ComposeStash::take_from_box`).
     StashFiles,
@@ -2392,6 +2411,13 @@ pub enum AttachFilesAction {
         /// Active limit (`1024` free / `2048` Premium).
         limit: usize,
     },
+    /// "Add": open the file dialog for more files.
+    AddFiles,
+    /// "Replace attachment": open the file dialog for a file instead of the one at this path.
+    Replace(String),
+    /// These files (their names) were there when they were chosen and are gone now; the box goes on
+    /// without them.
+    FilesGone(Vec<String>),
     /// User cancelled.
     Cancelled,
 }
@@ -2499,6 +2525,45 @@ impl PhotoEditorModalState {
         }
     }
 
+    /// Opens the photo editor for a picture of the send files box.
+    #[must_use]
+    pub fn open_for_picture(
+        file_index: usize,
+        file_name: impl Into<String>,
+        source_image: image::RgbaImage,
+    ) -> Self {
+        let width = source_image.width().max(1);
+        let height = source_image.height().max(1);
+        Self {
+            file_index,
+            file_name: file_name.into(),
+            source_image,
+            width,
+            height,
+            mods: PhotoModifications::default(),
+            crop_preset: CropPreset::Original,
+            enhance_strength: 0.0,
+            brush_tool: BrushTool::Pen,
+            brush_color: [0xFF, 0x52, 0x52, 0xFF],
+            paint_scene: PaintScene::from_size(EditorSize::new(width as i32, height as i32)),
+            text_overlay_draft: String::new(),
+            text_overlay_style: TextStyle::SemiTransparent,
+            selected_shape: ShapeType::Arrow,
+            shape_filled: false,
+            location_draft: "Central Plaza".to_owned(),
+            weather_celsius: 22.0,
+            draw_to_reply: None,
+            active_stroke: None,
+            preview_tex: None,
+            dirty: true,
+        }
+    }
+
+    /// How much larger the picture is than the sample one the sizes of text and brush are made for.
+    fn scale(&self) -> f64 {
+        (f64::from(self.height) / 160.0).max(1.0)
+    }
+
     /// Opens the photo editor in Draw-to-Reply mode (`history_view_draw_to_reply.cpp`).
     #[must_use]
     pub fn for_draw_to_reply(request: DrawToReplyRequest, source_image: image::RgbaImage) -> Self {
@@ -2540,7 +2605,7 @@ impl PhotoEditorModalState {
         let item = TextItem::new(
             trimmed,
             tg_editor::Color::rgba(r, g, b, a),
-            (f64::from(self.height) * 0.14).clamp(14.0, 36.0),
+            (f64::from(self.height) * 0.14).clamp(14.0, 36.0 * self.scale()),
             self.text_overlay_style,
             TextTypeface::Default,
             TextAlignment::Center,
@@ -2801,7 +2866,7 @@ impl PhotoEditorModalState {
                     self.paint_scene.add_stroke(BrushStroke {
                         tool: self.brush_tool,
                         color: tg_editor::Color::rgba(r, g, b, a),
-                        size: 8.0,
+                        size: 8.0 * self.scale(),
                         points: pts,
                     });
                     self.dirty = true;
@@ -2994,7 +3059,8 @@ impl PhotoEditorModalState {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if paint_primary_button(ui, "Apply Edit", colors)
-                        && let Ok(jpeg) = self.export_edited_jpeg(false)
+                        // Files are made smaller when they are sent, if high quality is not chosen.
+                        && let Ok(jpeg) = self.export_edited_jpeg(self.draw_to_reply.is_none())
                     {
                         outcome = Some(Some(jpeg));
                     }
@@ -3024,8 +3090,18 @@ pub struct AttachFilesBoxState {
     pub slowmode: bool,
     /// Whether the current user has Premium limits.
     pub is_premium: bool,
-    /// Spoiler toggle.
+    /// Everything is under a spoiler.
     pub spoiler: bool,
+    /// Files (their paths) with a spoiler of their own.
+    pub spoilers: std::collections::HashSet<String>,
+    /// The caption goes above the media (`_invertCaption`).
+    pub caption_above: bool,
+    /// Photos and videos can have a timer here: a chat with one person (`canSetTtl`).
+    pub timer_allowed: bool,
+    /// The time is asked for after "Send" (the scheduled messages).
+    pub asks_time: bool,
+    /// The window has an emoji panel for the caption.
+    pub has_emoji_panel: bool,
     /// Self-destruct / view-once media TTL preset (`Off`, `ViewOnce`, `5s..=60s`).
     pub ttl_preset: MediaTtlPreset,
     /// Caption text.
@@ -3049,6 +3125,29 @@ pub struct AttachFilesBoxState {
     pub active_video_editor: Option<VideoEditorModalState>,
     /// Active custom video cover frame picker modal when choosing a cover for one video item.
     pub active_cover_picker: Option<VideoCoverPickerState>,
+    /// The videos, read in the background.
+    pub checks: FileChecks,
+    /// Bytes of files that are not on the disk (a picture from the clipboard), by path.
+    pub contents: HashMap<String, Arc<Vec<u8>>>,
+    /// Sample data can be added instead of files (demo mode and tests).
+    pub samples: bool,
+    /// The caption field has the focus.
+    pub caption_focused: bool,
+    /// It was on screen: the caption has the focus from the next frame on.
+    pub shown: bool,
+    /// Enter was pressed over the box, wherever the focus was.
+    pub(super) entered: bool,
+    /// "Send" was pressed while files were still being read (`_whenReadySend`).
+    send_when_ready: bool,
+    /// Chosen in the menu of the "Send" button.
+    pub(super) send_silent: bool,
+    pub(super) send_later: bool,
+    /// The files are looked at once more before they go: one may be gone.
+    last_look: Option<PlatformCall<Vec<String>>>,
+    /// The picture for the photo editor.
+    pub(super) opening_photo: Option<(usize, String, PlatformCall<Option<image::RgbaImage>>)>,
+    /// What the box looks like: textures, menus, a tile that is dragged.
+    pub look: BoxLook,
 }
 
 impl Default for AttachFilesBoxState {
@@ -3068,6 +3167,11 @@ impl AttachFilesBoxState {
             slowmode,
             is_premium,
             spoiler: false,
+            spoilers: std::collections::HashSet::new(),
+            caption_above: false,
+            timer_allowed: true,
+            asks_time: false,
+            has_emoji_panel: false,
             ttl_preset: MediaTtlPreset::Off,
             caption: String::new(),
             last_errors: Vec::new(),
@@ -3079,10 +3183,70 @@ impl AttachFilesBoxState {
             active_editor: None,
             active_video_editor: None,
             active_cover_picker: None,
+            checks: FileChecks::default(),
+            contents: HashMap::new(),
+            samples: true,
+            caption_focused: false,
+            shown: false,
+            entered: false,
+            send_when_ready: false,
+            send_silent: false,
+            send_later: false,
+            last_look: None,
+            opening_photo: None,
+            look: BoxLook::default(),
         };
         state.add_sample_photo("workspace_overview.jpg", 2560, 1440, 1_420_000);
         state.add_sample_photo("architecture_diagram.png", 1920, 1080, 980_000);
         state
+    }
+
+    /// Opens the box with chosen files.
+    #[must_use]
+    pub fn with_files(listed: ListedFiles, slowmode: bool, is_premium: bool) -> Self {
+        let mut state = Self::from_stashed_files(&[], "", slowmode, is_premium);
+        state.add_files(listed);
+        state
+    }
+
+    /// Adds chosen files at the end.
+    pub fn add_files(&mut self, listed: ListedFiles) {
+        self.candidates.extend(listed.files);
+        self.reprepare();
+    }
+
+    /// Adds a picture that has no file, as PNG.
+    pub fn add_picture(&mut self, png: Arc<Vec<u8>>, ctx: &egui::Context) {
+        let name = (1..)
+            .map(|n| match n {
+                1 => "image.png".to_owned(),
+                n => format!("image_{n}.png"),
+            })
+            .find(|name| !self.contents.contains_key(name))
+            .unwrap_or_default();
+        self.candidates.push(CandidateFile {
+            path: name.clone(),
+            is_local: true,
+            is_dir: false,
+            is_readable_file: true,
+            size: png.len() as i64,
+            mime: "image/png".to_owned(),
+            probe: ProbedMedia::Image {
+                dimensions: tg_chat::Size::new(320, 240),
+                animated: false,
+            },
+        });
+        self.checks.read_bytes(&name, Arc::clone(&png), ctx);
+        self.contents.insert(name, png);
+        self.reprepare();
+    }
+
+    /// The first `count` files went out: the box goes on with the others.
+    pub(crate) fn drop_sent(&mut self, count: usize) {
+        for _ in 0..count {
+            self.remove_item(0);
+        }
+        self.caption.clear();
     }
 
     /// Reconstructs an Attach Files box from previously stashed [`crate::history::compose_stash::StashedFile`]
@@ -3101,6 +3265,11 @@ impl AttachFilesBoxState {
             slowmode,
             is_premium,
             spoiler: false,
+            spoilers: std::collections::HashSet::new(),
+            caption_above: false,
+            timer_allowed: true,
+            asks_time: false,
+            has_emoji_panel: false,
             ttl_preset: MediaTtlPreset::Off,
             caption: caption.to_owned(),
             last_errors: Vec::new(),
@@ -3112,6 +3281,18 @@ impl AttachFilesBoxState {
             active_editor: None,
             active_video_editor: None,
             active_cover_picker: None,
+            checks: FileChecks::default(),
+            contents: HashMap::new(),
+            samples: false,
+            caption_focused: false,
+            shown: false,
+            entered: false,
+            send_when_ready: false,
+            send_silent: false,
+            send_later: false,
+            last_look: None,
+            opening_photo: None,
+            look: BoxLook::default(),
         };
         for sf in files {
             let path = sf.path.clone().unwrap_or_else(|| sf.name.clone());
@@ -3172,16 +3353,23 @@ impl AttachFilesBoxState {
         {
             return AttachFilesAction::CaptionLimitExceeded { length: len, limit };
         }
-        AttachFilesAction::Send(AttachFilesSubmission {
+        AttachFilesAction::Send(Box::new(AttachFilesSubmission {
             groups: self.grouped_batches(),
             way: self.way,
             caption: trimmed.to_owned(),
             spoiler: self.spoiler,
+            spoilers: self.spoilers.clone(),
+            caption_above: self.caption_above && self.can_move_caption(),
             ttl_seconds: self.ttl_preset.to_ttl_seconds(),
             edited_jpegs: self.edited_jpegs.clone(),
             edited_videos: self.edited_videos.clone(),
             video_covers: self.video_covers.clone(),
-        })
+            contents: self.contents.clone(),
+            prepared_pictures: self.checks.pictures(),
+            prepared_videos: self.checks.videos(),
+            silent: self.send_silent,
+            schedule: self.send_later,
+        }))
     }
 
     /// Adds a sample photo candidate and re-runs `tg_chat::media_prepare::prepare_media_list`.
@@ -3243,9 +3431,17 @@ impl AttachFilesBoxState {
     pub fn remove_item(&mut self, index: usize) {
         if index < self.candidates.len() {
             let removed = self.candidates.remove(index);
-            self.edited_jpegs.remove(&removed.path);
-            self.edited_videos.remove(&removed.path);
-            self.video_covers.remove(&removed.path);
+            // The same file may be there twice: the other one keeps its edits.
+            if !self.candidates.iter().any(|f| f.path == removed.path) {
+                self.edited_jpegs.remove(&removed.path);
+                self.edited_videos.remove(&removed.path);
+                self.video_covers.remove(&removed.path);
+                self.scene_drafts.remove(&removed.path);
+                self.contents.remove(&removed.path);
+                self.spoilers.remove(&removed.path);
+                self.look.forget(&removed.path);
+                self.checks.forget(&removed.path);
+            }
             self.reprepare();
         }
     }
@@ -3278,8 +3474,164 @@ impl AttachFilesBoxState {
         divide_by_groups(self.prepared.files.clone(), self.way, self.slowmode)
     }
 
+    /// Whether the caption can go above the media (`canMoveCaptionInCurrentSendWay`).
+    #[must_use]
+    pub fn can_move_caption(&self) -> bool {
+        let compress = self.way.send_images_as_photos();
+        let album = self.prepared.files.len() > 1 && self.way.group_files();
+        let media = self.prepared.files.iter().all(|f| {
+            matches!(
+                f.file_type,
+                tg_chat::media_prepare::PreparedFileType::Photo
+                    | tg_chat::media_prepare::PreparedFileType::Video
+            )
+        });
+        compress && media && self.prepared.can_move_caption(album, compress)
+    }
+
+    /// What the box would hold with `new` instead of the file at `path`.
+    pub(crate) fn list_with(&self, path: &str, new: &CandidateFile) -> Option<PreparedList> {
+        let at = self.candidates.iter().position(|f| f.path == path)?;
+        let mut files = self.candidates.clone();
+        files[at] = new.clone();
+        let large = self.way.send_large_photos();
+        let (mut list, _) = prepare_media_list(files, self.is_premium, large, false);
+        list.files.extend(list.files_to_process.drain(..));
+        Some(list)
+    }
+
+    /// Puts `new` where the file at `path` was, without its edits.
+    pub(crate) fn replace(&mut self, path: &str, new: CandidateFile) {
+        if let Some(at) = self.candidates.iter().position(|f| f.path == path) {
+            self.remove_item(at);
+            self.candidates.insert(at, new);
+            self.reprepare();
+        }
+    }
+
+    /// Moves a file of an album, as it was dragged (`AlbumPreview::finishDrag`).
+    pub fn move_item(&mut self, from: usize, to: usize) {
+        if from < self.candidates.len() && to < self.candidates.len() && from != to {
+            let file = self.candidates.remove(from);
+            self.candidates.insert(to, file);
+            self.reprepare();
+        }
+    }
+
+    /// "Send": at once for sample data; files are read to the end first, and looked at once more.
+    pub(super) fn press_send(&mut self, ctx: &egui::Context) -> Option<AttachFilesAction> {
+        self.send_when_ready = true;
+        self.go_on_sending(ctx)
+    }
+
+    fn go_on_sending(&mut self, ctx: &egui::Context) -> Option<AttachFilesAction> {
+        if !self.send_when_ready || self.checks.is_reading() {
+            return None;
+        }
+        if self.last_look.is_none() {
+            let on_disk: Vec<(String, i64)> = self
+                .candidates
+                .iter()
+                .filter(|f| self.checks.is_real(&f.path) && !self.contents.contains_key(&f.path))
+                // An edited photo does not need its file any more.
+                .filter(|f| !self.edited_jpegs.contains_key(&f.path))
+                .map(|f| (f.path.clone(), f.size))
+                .collect();
+            self.last_look = Some(if on_disk.is_empty() {
+                PlatformCall::ready(Vec::new())
+            } else {
+                PlatformCall::spawn("attach-look", Some(ctx.clone()), move || gone(&on_disk))
+            });
+        }
+        let missing = match self.last_look.as_ref()?.poll() {
+            PlatformCallState::Pending => {
+                ctx.request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL);
+                return None;
+            }
+            PlatformCallState::Done(missing) => missing,
+            PlatformCallState::Lost => Vec::new(),
+        };
+        self.last_look = None;
+        self.send_when_ready = false;
+        if missing.is_empty() {
+            return (!self.prepared.files.is_empty()).then(|| self.build_action_for_send());
+        }
+        while let Some(at) = self
+            .candidates
+            .iter()
+            .position(|f| missing.contains(&f.path))
+        {
+            self.remove_item(at);
+        }
+        let names = missing.iter().map(|path| name_of(path).to_owned());
+        Some(AttachFilesAction::FilesGone(names.collect()))
+    }
+
+    /// Opens the photo editor once its picture is there.
+    fn open_read_photo(&mut self) {
+        let Some((idx, name, call)) = &self.opening_photo else {
+            return;
+        };
+        let picture = match call.poll() {
+            PlatformCallState::Pending => return,
+            PlatformCallState::Done(picture) => picture,
+            PlatformCallState::Lost => None,
+        };
+        let there = self.candidates.get(*idx).is_some_and(|f| f.path == *name);
+        if let Some(picture) = picture.filter(|_| there) {
+            let mut editor = PhotoEditorModalState::open_for_picture(*idx, name.clone(), picture);
+            if let Some(draft) = self.scene_drafts.get(name) {
+                let _ = editor.apply_scene_draft(draft);
+            }
+            self.active_editor = Some(editor);
+        }
+        self.opening_photo = None;
+    }
+
+    /// Takes Enter for "Send" (`SendFilesBox::keyPressEvent`): neither a button of the box nor the field
+    /// under it may have it. Call before anything else is shown.
+    pub fn take_enter(&mut self, ctx: &egui::Context) {
+        let editing = self.active_editor.is_some()
+            || self.active_video_editor.is_some()
+            || self.active_cover_picker.is_some()
+            // Enter chooses in an open menu.
+            || self.look.menu_open();
+        if editing {
+            return;
+        }
+        ctx.input_mut(|i| {
+            i.events.retain(|event| {
+                let enter = matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                        if !modifiers.shift
+                );
+                self.entered |= enter;
+                !enter
+            });
+        });
+    }
+
     /// Renders the Attach Files modal (and nested `tg-editor` photo or video editor when open).
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<AttachFilesAction> {
+        self.take_enter(ui.ctx());
+        let entered = std::mem::take(&mut self.entered);
+        let (edited, contents) = (&self.edited_jpegs, &self.contents);
+        // Files that were put aside come back with their edits.
+        let instead = |path: &str| {
+            let edited = edited.get(path).map(|jpeg| Arc::new(jpeg.clone()));
+            edited.or_else(|| contents.get(path).cloned())
+        };
+        if self
+            .checks
+            .update(&mut self.candidates, instead, &self.edited_videos, ui.ctx())
+        {
+            self.reprepare();
+        }
+        if let Some(action) = self.go_on_sending(ui.ctx()) {
+            return Some(action);
+        }
+        self.open_read_photo();
         if let Some(ref mut editor) = self.active_editor {
             if let Some(result) = editor.show(ui, colors) {
                 let idx = editor.file_index;
@@ -3287,6 +3639,11 @@ impl AttachFilesBoxState {
                 if let Some(jpeg) = result
                     && let Some(cand) = self.candidates.get(idx)
                 {
+                    if self.checks.is_real(&cand.path) {
+                        let bytes = Arc::new(jpeg.clone());
+                        self.checks.read_bytes(&cand.path, bytes, ui.ctx());
+                        self.look.forget(&cand.path);
+                    }
                     self.edited_jpegs.insert(cand.path.clone(), jpeg);
                     self.scene_drafts.insert(cand.path.clone(), draft);
                 }
@@ -3308,9 +3665,6 @@ impl AttachFilesBoxState {
                     {
                         *modified_as_gif = is_gif;
                     }
-                    if let Some(cover_jpeg) = outcome.cover_jpeg {
-                        self.video_covers.insert(cand.path.clone(), cover_jpeg);
-                    }
                     self.edited_videos
                         .insert(cand.path.clone(), outcome.modifications);
                     if let Some(draft) = outcome.scene_draft {
@@ -3330,9 +3684,11 @@ impl AttachFilesBoxState {
                         cover_jpeg,
                         ..
                     } => {
+                        self.look.forget(&file_path);
                         self.video_covers.insert(file_path, cover_jpeg);
                     }
                     VideoCoverPickerOutcome::Cleared { file_path, .. } => {
+                        self.look.forget(&file_path);
                         self.video_covers.remove(&file_path);
                     }
                     VideoCoverPickerOutcome::Cancelled => {}
@@ -3342,411 +3698,7 @@ impl AttachFilesBoxState {
             return None;
         }
 
-        let mut action = None;
-        show_modal_shell(ui, "tg_attach_files_modal", 436.0, colors, |ui| {
-            let groups = self.grouped_batches();
-            let header = if groups.len() == 1 && groups[0].album_type != AlbumType::None {
-                format!("Send as Album ({} items)", self.prepared.files.len())
-            } else {
-                format!("Send {} File(s)", self.prepared.files.len())
-            };
-            ui.label(
-                egui::RichText::new(header)
-                    .strong()
-                    .size(16.0)
-                    .color(colors.bold_fg),
-            );
-            ui.add_space(4.0);
-
-            // Add sample items buttons
-            ui.horizontal(|ui| {
-                if ui.small_button("+ Add Photo").clicked() {
-                    let n = self.candidates.len() + 1;
-                    self.add_sample_photo(&format!("photo_{n}.jpg"), 1920, 1280, 1_150_000);
-                }
-                if ui.small_button("+ Add Video").clicked() {
-                    let n = self.candidates.len() + 1;
-                    self.add_sample_video(&format!("clip_{n}.mp4"), 1280, 720, 2_450_000);
-                }
-                if ui.small_button("+ Add PDF").clicked() {
-                    let n = self.candidates.len() + 1;
-                    self.add_sample_document(&format!("notes_{n}.pdf"), "application/pdf", 340_000);
-                }
-            });
-            ui.add_space(6.0);
-
-            // File items list with Edit Photo / Edit Video / Cover (`tg-editor`) & Remove controls
-            let mut remove_idx = None;
-            let mut edit_photo_idx = None;
-            let mut edit_video_idx = None;
-            let mut edit_cover_idx = None;
-            let side_limit = photo_side_limit(self.way.send_large_photos());
-            ScrollArea::vertical()
-                .id_salt("tg_attach_files_scroll")
-                .max_height(180.0)
-                .show(ui, |ui| {
-                    for (idx, file) in self.prepared.files.iter().enumerate() {
-                        let is_photo = matches!(
-                            file.file_type,
-                            tg_chat::media_prepare::PreparedFileType::Photo
-                        );
-                        let is_video = matches!(
-                            file.file_type,
-                            tg_chat::media_prepare::PreparedFileType::Video
-                        ) || file.mime.starts_with("video/");
-                        let photo_edited = self.edited_jpegs.contains_key(&file.path);
-                        let video_edited = self.edited_videos.get(&file.path);
-                        let has_custom_cover = self.video_covers.contains_key(&file.path);
-                        let dim_str = if is_photo {
-                            format!(
-                                "{}×{} (max {}px){}",
-                                file.shown_dimensions.width,
-                                file.shown_dimensions.height,
-                                side_limit,
-                                if photo_edited { " · Edited" } else { "" }
-                            )
-                        } else if is_video {
-                            let mut suffix = match video_edited {
-                                Some(mods) if mods.gif => " · GIF".to_owned(),
-                                Some(mods) if mods.muted => " · Muted".to_owned(),
-                                Some(_) => " · Edited".to_owned(),
-                                None => String::new(),
-                            };
-                            if has_custom_cover {
-                                suffix.push_str(" · Cover");
-                            }
-                            format!(
-                                "{}×{} · {}{}",
-                                file.shown_dimensions.width.max(320),
-                                file.shown_dimensions.height.max(180),
-                                crate::history::media::format_file_size(file.size.max(0) as u64),
-                                suffix
-                            )
-                        } else {
-                            crate::history::media::format_file_size(file.size.max(0) as u64)
-                        };
-                        let badge_label = if is_photo {
-                            "IMG"
-                        } else if is_video {
-                            "VID"
-                        } else {
-                            "FILE"
-                        };
-                        let badge_bg = if is_photo {
-                            colors.accent.gamma_multiply(0.16)
-                        } else if is_video {
-                            Color32::from_rgba_unmultiplied(0x8B, 0x5C, 0xF6, 40)
-                        } else {
-                            colors.bar_bg_over
-                        };
-                        let badge_fg = if is_photo {
-                            colors.active_text_fg
-                        } else if is_video {
-                            Color32::from_rgb(0x7C, 0x3A, 0xED)
-                        } else {
-                            colors.sub_text_fg
-                        };
-                        let row_w = ui.available_width();
-                        let has_edit = is_photo || is_video;
-                        let controls_w = if is_video {
-                            136.0
-                        } else if has_edit {
-                            74.0
-                        } else {
-                            30.0
-                        };
-                        let info_w = (row_w - controls_w - 8.0).max(110.0);
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(info_w, 30.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    let (br, _) = ui
-                                        .allocate_exact_size(Vec2::new(34.0, 20.0), Sense::hover());
-                                    ui.painter()
-                                        .rect_filled(br, CornerRadius::same(4), badge_bg);
-                                    ui.painter().text(
-                                        br.center(),
-                                        Align2::CENTER_CENTER,
-                                        badge_label,
-                                        FontId::proportional(9.5),
-                                        badge_fg,
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&file.path)
-                                                    .size(12.5)
-                                                    .color(colors.bold_fg),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(dim_str)
-                                                    .size(10.5)
-                                                    .color(colors.sub_text_fg),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                },
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("×").on_hover_text("Remove file").clicked()
-                                    {
-                                        remove_idx = Some(idx);
-                                    }
-                                    if is_photo && ui.small_button("Edit").clicked() {
-                                        edit_photo_idx = Some((idx, file.path.clone()));
-                                    } else if is_video {
-                                        if ui.small_button("Edit").clicked() {
-                                            edit_video_idx = Some((
-                                                idx,
-                                                file.path.clone(),
-                                                file.shown_dimensions.width.max(1280),
-                                                file.shown_dimensions.height.max(720),
-                                                file.size.max(0) as u64,
-                                            ));
-                                        }
-                                        let cover_btn = if has_custom_cover {
-                                            tg_app_core::ui_icons::icon_label_button(
-                                                ui,
-                                                "Cover",
-                                                true,
-                                                |p, c, s, _col| {
-                                                    tg_app_core::ui_icons::paint_select_check(
-                                                        p,
-                                                        c,
-                                                        s,
-                                                        colors.active_text_fg,
-                                                    );
-                                                },
-                                            )
-                                        } else {
-                                            ui.small_button("Cover")
-                                        }
-                                        .on_hover_text(tg_lang::tr::lng_choose_cover());
-                                        if cover_btn.clicked() {
-                                            edit_cover_idx = Some((
-                                                idx,
-                                                file.path.clone(),
-                                                file.shown_dimensions.width.max(1280),
-                                                file.shown_dimensions.height.max(720),
-                                            ));
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(2.0);
-                    }
-                });
-
-            if let Some(idx) = remove_idx {
-                self.remove_item(idx);
-            }
-            if let Some((idx, name)) = edit_photo_idx {
-                let mut editor = PhotoEditorModalState::open_for_file(
-                    idx,
-                    name.clone(),
-                    (idx as u8).wrapping_mul(37),
-                );
-                if let Some(draft) = self.scene_drafts.get(&name) {
-                    let _ = editor.apply_scene_draft(draft);
-                }
-                self.active_editor = Some(editor);
-            }
-            if let Some((idx, name, w, h, sz)) = edit_video_idx {
-                let existing = self.edited_videos.get(&name).cloned();
-                let mut editor = VideoEditorModalState::open_for_file(
-                    idx,
-                    name.clone(),
-                    w,
-                    h,
-                    12_000,
-                    sz,
-                    existing,
-                    (idx as u8).wrapping_mul(53),
-                );
-                if let Some(ref drafts_dir) = self.video_drafts_dir {
-                    let draft_path = VideoEditorModalState::default_draft_path(drafts_dir, &name);
-                    editor.draft_path = Some(draft_path.clone());
-                    if !self.scene_drafts.contains_key(&name) && draft_path.is_file() {
-                        let _ = editor.load_draft_from_path(&draft_path);
-                    }
-                }
-                if let Some(draft) = self.scene_drafts.get(&name) {
-                    let _ = editor.apply_scene_draft(draft);
-                }
-                self.active_video_editor = Some(editor);
-            }
-            if let Some((idx, name, w, h)) = edit_cover_idx {
-                let existing = self.video_covers.get(&name).cloned();
-                self.active_cover_picker = Some(VideoCoverPickerState::open_for_video(
-                    idx,
-                    name,
-                    w,
-                    h,
-                    12_000,
-                    existing,
-                    (idx as u8).wrapping_mul(71),
-                ));
-            }
-
-            ui.add_space(6.0);
-            ui.separator();
-
-            // `tg-chat::media_prepare` checkboxes
-            let compress_opt = self
-                .prepared
-                .has_send_images_as_photos_option(self.slowmode);
-            if compress_opt {
-                let mut compress = self.way.send_images_as_photos();
-                if ui.checkbox(&mut compress, "Compress images").changed() {
-                    self.way.set_send_images_as_photos(compress);
-                    self.reprepare();
-                }
-            }
-            if self.prepared.has_group_option(self.slowmode) {
-                let mut group = self.way.group_files();
-                if ui.checkbox(&mut group, "Group items into album").changed() {
-                    self.way.set_group_files(group);
-                }
-            }
-            if self
-                .prepared
-                .has_send_large_photos_option(self.way.send_images_as_photos())
-            {
-                let mut hd = self.way.send_large_photos();
-                if ui
-                    .checkbox(&mut hd, "Send in High Quality (2560px)")
-                    .changed()
-                {
-                    self.way.set_send_large_photos(hd);
-                    self.reprepare();
-                }
-            }
-            if self
-                .prepared
-                .has_spoiler_menu(self.way.send_images_as_photos())
-            {
-                ui.checkbox(&mut self.spoiler, "Hide with Spoiler");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("Self-Destruct:")
-                            .size(12.0)
-                            .color(colors.sub_text_fg),
-                    );
-                    for &preset in MediaTtlPreset::ALL {
-                        if ui
-                            .selectable_label(self.ttl_preset == preset, preset.label())
-                            .clicked()
-                        {
-                            self.ttl_preset = preset;
-                        }
-                    }
-                });
-            }
-
-            ui.add_space(6.0);
-            if self
-                .prepared
-                .can_add_caption(self.way.send_images_as_photos())
-            {
-                ui.add(
-                    TextEdit::singleline(&mut self.caption)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Add a caption..."),
-                );
-                let caption_len = self.caption.trim().chars().count();
-                let limit = self.caption_limit();
-                if caption_len > limit {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Caption too long ({caption_len}/{limit})"
-                            ))
-                            .size(11.0)
-                            .color(colors.attention_fg),
-                        );
-                        if ui.small_button("Increase limit").clicked() {
-                            action = Some(AttachFilesAction::CaptionLimitExceeded {
-                                length: caption_len,
-                                limit,
-                            });
-                        }
-                    });
-                } else if caption_len + 128 >= limit {
-                    ui.label(
-                        egui::RichText::new(format!("{caption_len}/{limit} characters"))
-                            .size(11.0)
-                            .color(colors.sub_text_fg),
-                    );
-                }
-            }
-
-            // Grouping preview line
-            let batches = self.grouped_batches();
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "Dispatch plan: {} batch(es) · {}",
-                    batches.len(),
-                    batches
-                        .iter()
-                        .map(|g| format!("{:?}({})", g.album_type, g.files.len()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-                .size(11.0)
-                .color(colors.sub_text_fg),
-            );
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if !self.prepared.files.is_empty()
-                    && paint_secondary_button(
-                        ui,
-                        "Stash files",
-                        colors,
-                        Some(&tg_lang::tr::lng_stash_hint("Ctrl+S")),
-                    )
-                {
-                    action = Some(AttachFilesAction::StashFiles);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.prepared.files.is_empty()
-                        && paint_primary_button(ui, &tg_lang::tr::lng_send_button(), colors)
-                    {
-                        action = Some(self.build_action_for_send());
-                    }
-                    ui.add_space(8.0);
-                    if paint_secondary_button(ui, &tg_lang::tr::lng_cancel(), colors, None) {
-                        action = Some(AttachFilesAction::Cancelled);
-                    }
-                });
-            });
-        });
-
-        if !self.prepared.files.is_empty()
-            && action.is_none()
-            && ui.ctx().input_mut(|i| {
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    egui::Key::S,
-                ))
-            })
-        {
-            action = Some(AttachFilesAction::StashFiles);
-        }
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
-            action = Some(AttachFilesAction::Cancelled);
-        }
-        action
+        self.show_files(ui, colors, entered)
     }
 }
 
@@ -4053,6 +4005,10 @@ fn apply_modal_visuals(ui: &mut Ui, colors: &HistoryColors) {
 }
 
 fn paint_primary_button(ui: &mut Ui, label: &str, colors: &HistoryColors) -> bool {
+    primary_button(ui, label, colors).clicked()
+}
+
+fn primary_button(ui: &mut Ui, label: &str, colors: &HistoryColors) -> egui::Response {
     let galley =
         ui.painter()
             .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), Color32::WHITE);
@@ -4086,7 +4042,7 @@ fn paint_primary_button(ui: &mut Ui, label: &str, colors: &HistoryColors) -> boo
         galley,
         Color32::WHITE,
     );
-    resp.clicked()
+    resp
 }
 
 fn paint_secondary_button(

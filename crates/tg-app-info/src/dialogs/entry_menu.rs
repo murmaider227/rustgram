@@ -28,6 +28,8 @@ pub struct EntryMenuItem {
     pub attention: bool,
     /// Nested rows shown in a submenu to the right of this row.
     pub submenu: Vec<EntryMenuRow>,
+    /// `mediaPlayerMenuCheck` at the right end (`Menu::AddCheckedAction`).
+    pub checked: bool,
 }
 
 /// A row in an [`EntryMenu`].
@@ -52,6 +54,7 @@ impl EntryMenuRow {
             icon,
             attention: false,
             submenu: Vec::new(),
+            checked: false,
         })
     }
 
@@ -64,6 +67,7 @@ impl EntryMenuRow {
             icon,
             attention: true,
             submenu: Vec::new(),
+            checked: false,
         })
     }
 
@@ -81,7 +85,25 @@ impl EntryMenuRow {
             icon,
             attention: false,
             submenu,
+            checked: false,
         })
+    }
+
+    /// Builds a row with a check mark when `on` (`Menu::AddCheckedAction`).
+    #[must_use]
+    pub fn checked(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        icon: Option<Icon>,
+        on: bool,
+    ) -> Self {
+        match Self::action(id, label, icon) {
+            Self::Item(item) => Self::Item(EntryMenuItem {
+                checked: on,
+                ..item
+            }),
+            row => row,
+        }
     }
 
     /// Visible label of an item row, without its shortcut (`None` for separators).
@@ -148,6 +170,14 @@ pub fn split_shortcut(label: &str) -> (&str, Option<&str>) {
     }
 }
 
+fn check_size() -> Vec2 {
+    st::media_player_menu_check
+        .scaled_size()
+        .map_or(Vec2::new(14.0, 10.0), |size| {
+            Vec2::new(size.width as f32, size.height as f32)
+        })
+}
+
 /// Width of `menuIconSubmenuArrow` (24 px at 100%).
 fn submenu_arrow_width() -> f32 {
     st::menu_icon_submenu_arrow
@@ -185,6 +215,8 @@ fn measure(ctx: &egui::Context, rows: &[EntryMenuRow], style: &PopupMenuStyle) -
                 // `itemRightSkip + font->width(shortcut)` for rows with a shortcut.
                 let arrow = if !item.submenu.is_empty() {
                     menu.item_right_skip + submenu_arrow_width()
+                } else if item.checked {
+                    menu.item_right_skip + check_size().x
                 } else if let Some(shortcut) = shortcut {
                     menu.item_right_skip
                         + painter
@@ -357,6 +389,18 @@ fn paint_rows(
                                 Some(menu.item_fg),
                             );
                         } else {
+                            if item.checked {
+                                let size = check_size();
+                                let left = item_rect.max.x - menu.item_padding.right - size.x;
+                                let top = item_rect.center().y - size.y * 0.5;
+                                paint_style_icon(
+                                    &painter,
+                                    Rect::from_min_size(Pos2::new(left, top), size),
+                                    st::media_player_menu_check,
+                                    colors,
+                                    None,
+                                );
+                            }
                             if let Some(shortcut) = shortcut {
                                 // `p.drawTextRight(itemPadding.right(), ...)` in
                                 // `itemFgShortcut` / `itemFgShortcutOver`.

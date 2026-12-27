@@ -112,6 +112,16 @@ pub async fn upload_file_bytes_async<C: RpcClient>(
     file_name: &str,
     bytes: &[u8],
 ) -> Result<tl_enums::InputFile, String> {
+    upload_watched(rpc, file_name, bytes, None).await
+}
+
+/// [`upload_file_bytes_async`] that tells `watch` how far it is and stops when it is cancelled.
+async fn upload_watched<C: RpcClient>(
+    rpc: &C,
+    file_name: &str,
+    bytes: &[u8],
+    watch: Option<&crate::transfers::Watch>,
+) -> Result<tl_enums::InputFile, String> {
     if bytes.is_empty() {
         return Err("Cannot upload an empty file.".to_owned());
     }
@@ -126,6 +136,9 @@ pub async fn upload_file_bytes_async<C: RpcClient>(
     let is_big = bytes.len() > BIG_FILE_THRESHOLD;
 
     for (idx, chunk) in bytes.chunks(UPLOAD_PART_SIZE).enumerate() {
+        if let Some(watch) = watch {
+            watch.step((idx * UPLOAD_PART_SIZE) as u64, bytes.len() as u64)?;
+        }
         let part_idx = idx as i32;
         if is_big {
             let req = tl_fns::upload::SaveBigFilePart {
@@ -165,6 +178,9 @@ pub async fn upload_file_bytes_async<C: RpcClient>(
         }
     }
 
+    if let Some(watch) = watch {
+        watch.step(bytes.len() as u64, bytes.len() as u64)?;
+    }
     if is_big {
         Ok(tl_enums::InputFile::Big(tl_types::InputFileBig {
             id: file_id,
@@ -190,8 +206,9 @@ pub fn upload_file_bytes(
     let rpc = live.runtime.rpc().clone();
     let name = file_name.to_owned();
     let data = bytes.to_vec();
+    let watch = live.upload_watch.clone();
     block_on_runtime(live.runtime.tokio_handle(), async move {
-        upload_file_bytes_async(&rpc, &name, &data).await
+        upload_watched(&rpc, &name, &data, watch.as_ref()).await
     })
 }
 
@@ -250,6 +267,52 @@ pub fn upload_profile_photo_live(
     live.refresh_cached_views();
     live.bridge.state().notify_ui();
     Ok(photo_id)
+}
+
+/// Sets the photo of your profile, a bot of yours, a group or a channel to a JPEG file
+/// (`Api::PeerPhoto::upload` and `ready`, `api/api_peer_photo.cpp`).
+pub fn set_peer_photo(
+    live: &mut LiveSession,
+    peer_id: PeerId,
+    jpeg: Vec<u8>,
+) -> Result<(), String> {
+    const NAME: &str = "photo.jpg";
+    let data_peer = crate::convert::to_data_peer(peer_id);
+    let Some(user_id) = data_peer.to_user() else {
+        let file = upload_file_bytes(live, NAME, &jpeg)?;
+        return live.edit_chat_photo(
+            peer_id,
+            tl_enums::InputChatPhoto::InputChatUploadedPhoto(tl_types::InputChatUploadedPhoto {
+                file: Some(file),
+                video: None,
+                video_start_ts: None,
+                video_emoji_markup: None,
+            }),
+        );
+    };
+    let (is_self, bot) = live.read_session(|s| {
+        (
+            s.self_peer_id() == data_peer,
+            tg_api::convert::input_user_for(s, user_id),
+        )
+    });
+    if is_self {
+        let request = ProfilePhotoUpload::static_photo(NAME, jpeg, false);
+        return upload_profile_photo_live(live, request).map(|_| ());
+    }
+    let file = upload_file_bytes(live, NAME, &jpeg)?;
+    let tl_enums::photos::Photo::Photo(resp) =
+        live.invoke_rpc(tl_fns::photos::UploadProfilePhoto {
+            fallback: false,
+            bot: Some(bot),
+            file: Some(file),
+            video: None,
+            video_start_ts: None,
+            video_emoji_markup: None,
+        })?;
+    live.write_session(|s| apply_tl_users_and_chats(s, &resp.users, &[]));
+    live.bridge.state().notify_ui();
+    Ok(())
 }
 
 /// Implements [`tg_app_core::settings::backend::SettingsBackend::update_profile_photo`] in live mode.
@@ -728,7 +791,10 @@ pub fn fetch_global_privacy_live(live: &LiveSession) -> GlobalPrivacySettings {
 
 /// Saves changed global privacy fields across `account.setGlobalPrivacySettings`,
 /// `messages.setDefaultHistoryTTL`, and `account.setContentSettings`.
-pub fn save_global_privacy_live(live: &mut LiveSession, settings: GlobalPrivacySettings) {
+pub fn save_global_privacy_live(
+    live: &mut LiveSession,
+    settings: GlobalPrivacySettings,
+) -> Result<(), String> {
     let (was_loaded, prev, extra) = live
         .cache
         .lock()
@@ -768,6 +834,7 @@ pub fn save_global_privacy_live(live: &mut LiveSession, settings: GlobalPrivacyS
         settings.clone()
     };
 
+    let mut refused = None;
     if gp_changed {
         // Use `tg_api::account::AccountSettingsManager::set_global_privacy_settings`
         // (`api/api_global_privacy.cpp:217-296`): always sends `noncontact_peers_paid_stars`
@@ -843,9 +910,11 @@ pub fn save_global_privacy_live(live: &mut LiveSession, settings: GlobalPrivacyS
             }
             Ok(Err(err)) => {
                 warn!(error = %err, "account.setGlobalPrivacySettings failed");
+                refused = Some(err.to_string());
             }
             Err(_) => {
                 warn!("account.setGlobalPrivacySettings timed out");
+                refused = Some("timed out".to_owned());
             }
         }
     }
@@ -858,6 +927,7 @@ pub fn save_global_privacy_live(live: &mut LiveSession, settings: GlobalPrivacyS
             }
             Err(err) => {
                 warn!(period, error = %err, "messages.setDefaultHistoryTTL failed");
+                refused = Some(err);
             }
         }
     }
@@ -877,6 +947,7 @@ pub fn save_global_privacy_live(live: &mut LiveSession, settings: GlobalPrivacyS
                 }
                 Err(err) => {
                     warn!(enabled, error = %err, "account.setContentSettings failed");
+                    refused = Some(err);
                 }
             }
         }
@@ -887,6 +958,7 @@ pub fn save_global_privacy_live(live: &mut LiveSession, settings: GlobalPrivacyS
         c.global_privacy = effective;
     }
     live.bridge.state().notify_ui();
+    refused.map_or(Ok(()), Err)
 }
 
 // ============================================================================

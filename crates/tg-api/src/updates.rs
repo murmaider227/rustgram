@@ -45,6 +45,7 @@ use crate::convert::{
 };
 use crate::error::ApiError;
 use crate::invoker::Invoker;
+use crate::on_heap;
 use crate::rpc::InvocationError;
 
 /// Re-exported `tg_data` timing, persistence & limit types/constants for callers.
@@ -897,6 +898,18 @@ impl UpdatesHandler {
         sent_random_id: Option<i64>,
         now_ms: u64,
     ) -> Result<(), ApiError> {
+        let updates = Box::new(updates);
+        on_heap(move || self.apply_batch(invoker, session, updates, sent_random_id, now_ms)).await
+    }
+
+    async fn apply_batch<I: Invoker, A: SessionAccess>(
+        &mut self,
+        invoker: &I,
+        session: &mut A,
+        updates: Box<tl_enums::Updates>,
+        sent_random_id: Option<i64>,
+        now_ms: u64,
+    ) -> Result<(), ApiError> {
         // While requesting getDifference, force-logout notifications and group call participant /
         // E2E chain block updates must still be applied immediately (`api/api_updates.cpp:904-909,
         // 957-977`, `Updates::mtpUpdateReceived` / `Updates::applyGroupCallParticipantUpdates`).
@@ -904,14 +917,14 @@ impl UpdatesHandler {
             let session = session.get().await;
             self.extract_force_logouts_and_group_call_updates(session, &updates);
             if self.is_background() {
-                self.hold_updates(session, updates, sent_random_id, now_ms);
+                self.hold_updates(session, *updates, sent_random_id, now_ms);
             }
             return Ok(());
         }
         self.start_batch();
         self.date_before = self.machine.date();
 
-        match updates {
+        match *updates {
             tl_enums::Updates::TooLong => {
                 let actions = self.machine.on_updates_too_long(now_ms);
                 self.process_actions(invoker, session, actions, now_ms)
@@ -948,8 +961,10 @@ impl UpdatesHandler {
                     .await?;
             }
             tl_enums::Updates::UpdateShort(s) => {
-                self.route_single_update(invoker, session, s.update, Some(s.date), now_ms)
-                    .await?;
+                on_heap(|| {
+                    self.route_single_update(invoker, session, s.update, Some(s.date), now_ms)
+                })
+                .await?;
                 // A difference this update asked for starts from the date before it.
                 if !self.machine.requesting_difference() {
                     self.machine.advance_date(s.date);

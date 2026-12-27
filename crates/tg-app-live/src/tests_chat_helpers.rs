@@ -1325,7 +1325,7 @@ fn test_settings_backend_sticker_sets_archive_and_remove() {
 
     // Archive active set -> messages.toggleStickerSets
     fake.enqueue_ok(tl_fns::messages::ToggleStickerSets::CONSTRUCTOR_ID, &true);
-    SettingsBackend::set_sticker_set_archived(&mut live, active_id as u64, true);
+    SettingsBackend::set_sticker_set_archived(&mut live, active_id as u64, true).expect("accepted");
     let after_archive = SettingsBackend::sticker_sets(&live);
     assert!(
         after_archive
@@ -1337,7 +1337,7 @@ fn test_settings_backend_sticker_sets_archive_and_remove() {
 
     // Remove archived set -> messages.uninstallStickerSet
     fake.enqueue_ok(tl_fns::messages::UninstallStickerSet::CONSTRUCTOR_ID, &true);
-    SettingsBackend::remove_sticker_set(&mut live, archived_id as u64);
+    SettingsBackend::remove_sticker_set(&mut live, archived_id as u64).expect("accepted");
     let after_remove = SettingsBackend::sticker_sets(&live);
     assert!(!after_remove.iter().any(|s| s.id == archived_id as u64));
 }
