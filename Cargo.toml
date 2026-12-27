@@ -2,7 +2,8 @@
 resolver = "3"
 members = ["crates/*", "tools/walk/peer"]
 # A package of its own for crates.io, with its own Cargo.lock.
-exclude = ["packaging/crates-io/rustgram-desktop"]
+# vendor/: repaired copies of crates of others, see their README.md.
+exclude = ["packaging/crates-io/rustgram-desktop", "vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -157,3 +158,6 @@ zune-jpeg.opt-level = 2
 [profile.release]
 lto = "thin"
 codegen-units = 4
+
+[patch.crates-io]
+zbus = { path = "vendor/zbus" }

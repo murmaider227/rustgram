@@ -3093,7 +3093,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-platform/src/geolocation.rs` (450): Native Windows geolocation via WinRT `Windows.Devices.Geolocation.Geolocator`, behind a testable … tdesktop: `core/current_geo_location.h`, `platform/platform_current_geo_location.h`, +1
 - `crates/tg-platform/src/lib.rs` (62): `tg-platform`: Windows and Linux platform integration for Rustgram (no-op fallbacks elsewhere).
 - `crates/tg-platform/src/linux/desktop.rs` (270): `.desktop` files: start at login and the `tg://` / `tonsite://` handlers. tdesktop: `platform/linux/specific_linux.cpp`
-- `crates/tg-platform/src/linux/mod.rs` (7): Linux versions of the platform services (X11 and Wayland desktops).
+- `crates/tg-platform/src/linux/mod.rs` (9): Linux versions of the platform services (X11 and Wayland desktops).
 - `crates/tg-platform/src/linux/notifications.rs` (320): Desktop notifications over D-Bus (`org.freedesktop.Notifications`). tdesktop: `platform/linux/notifications_manager_linux.cpp`
 - `crates/tg-platform/src/linux/single_instance.rs` (280): Single-instance lock and activation IPC over a lock file and a Unix socket. tdesktop: `core/sandbox.cpp`
 - `crates/tg-platform/src/linux/system.rs` (220): System facts and "open with the default program" on Linux. tdesktop: `lib_base/base/platform/linux/base_info_linux.cpp`, `base_file_utilities_linux.cpp`
