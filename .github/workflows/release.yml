@@ -30,6 +30,7 @@ permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
 
 jobs:
@@ -100,7 +101,11 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -Vv
 
       - name: Install system libraries
         run: |
@@ -108,7 +113,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
 
       - name: Setup FFmpeg shared development build
-        uses: ./.github/actions/setup-ffmpeg
+        uses: $/.github/actions/setup-ffmpeg
 
       - name: Build release binaries
         env:
@@ -265,7 +270,11 @@ jobs:
           Add-Content -Path $env:GITHUB_OUTPUT -Value "path=$path"
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -Vv
 
       - name: Cache Cargo registry and build artifacts
         # Only release runs save this key, and tag refs cannot read pull-request caches (pinned v2).
@@ -290,7 +299,7 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $isccDir
 
       - name: Setup FFmpeg shared development build
-        uses: ./.github/actions/setup-ffmpeg
+        uses: $/.github/actions/setup-ffmpeg
 
       - name: Require the updater public key
         shell: pwsh
@@ -449,19 +458,12 @@ jobs:
 
       - name: Create Draft GitHub Release
         if: steps.meta.outputs.publish == 'true'
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Rustgram ${{ steps.meta.outputs.tag }}
-          draft: true
-          prerelease: ${{ steps.meta.outputs.prerelease }}
-          body_path: ${{ steps.notes.outputs.path }}
-          generate_release_notes: false
-          fail_on_unmatched_files: true
-          files: |
-            dist/Rustgram-Setup-${{ steps.meta.outputs.version }}-win-x64.exe
-            dist/rustgram-${{ steps.meta.outputs.version }}-win-x64-portable.zip
-            dist/rustgram-${{ steps.meta.outputs.version }}-win-x64.tupdate
-            dist/rustgram-${{ steps.meta.outputs.version }}-linux-x64.tar.gz
-            dist/rustgram-${{ steps.meta.outputs.version }}-linux-amd64.deb
-            dist/SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          NOTES: ${{ steps.notes.outputs.path }}
+        shell: bash
+        run: bash tools/draft_release.sh

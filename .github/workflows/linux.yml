@@ -14,6 +14,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
   # The tg-app* crates build at opt-level 0; their test threads overflow the default 2 MB stack.
   RUST_MIN_STACK: "16777216"
@@ -34,9 +35,11 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: rustfmt, clippy
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --component rustfmt --component clippy
+          rustup default stable
+          rustc -Vv
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -49,7 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config xvfb xdg-utils mesa-vulkan-drivers dbus
 
       - name: Setup FFmpeg shared development build
-        uses: ./.github/actions/setup-ffmpeg
+        uses: $/.github/actions/setup-ffmpeg
 
       # Format, clippy with every warning denied on all targets, and all tests, in one compiler pass. It starts its
       # own display and session bus for the tests.
@@ -68,7 +71,11 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -Vv
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -81,7 +88,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
 
       - name: Setup FFmpeg shared development build
-        uses: ./.github/actions/setup-ffmpeg
+        uses: $/.github/actions/setup-ffmpeg
 
       - name: Build release binaries
         env:

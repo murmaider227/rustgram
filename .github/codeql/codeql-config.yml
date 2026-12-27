@@ -1,0 +1,4 @@
+name: Rustgram
+# Tests hold made-up passwords, keys and salts. Each of them was reported as a critical finding and hid the real ones.
+paths-ignore:
+  - "**/tests/**"
