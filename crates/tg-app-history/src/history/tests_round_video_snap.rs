@@ -107,12 +107,11 @@ pub(crate) fn round_post(peer: PeerId, id: i32, duration_secs: u32, views: u32) 
 
 /// Generates a 3 s 384x384 H.264 + AAC test clip (`testsrc2` + sine), `None` without ffmpeg.
 pub(crate) fn generated_round_mp4(tag: &str) -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("rustgram_round_video_{tag}"));
-    let path = dir.join("round.mp4");
+    // Two runs of the tests at once would share a fixed name.
+    let dir = tempfile::Builder::new().prefix(tag).tempdir().ok()?;
+    let path = dir.path().join("round.mp4");
     tg_app_media::media::mock::generate_test_mp4(&path, 384, 384, 3, true).ok()?;
-    let bytes = std::fs::read(&path).ok();
-    let _ = std::fs::remove_dir_all(&dir);
-    bytes
+    std::fs::read(&path).ok()
 }
 
 /// A small JPEG thumbnail standing in for a round video's document thumbnail.

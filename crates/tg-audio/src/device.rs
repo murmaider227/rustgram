@@ -219,11 +219,27 @@ pub struct DeviceManager {
     capture: Mutex<DeviceResolver>,
 }
 
+/// cpal keeps one device enumerator for the whole process, but starts COM only for the thread that asks. Once
+/// the last such thread ended, Windows unloads COM, and the next question to the enumerator is an access
+/// violation. This holds COM until the process ends.
+#[cfg(windows)]
+fn keep_com_loaded() {
+    static HELD: std::sync::Once = std::sync::Once::new();
+    HELD.call_once(|| {
+        // SAFETY: the call has no preconditions; the count is never given back on purpose.
+        if let Err(err) = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() } {
+            tracing::warn!(%err, "COM is not held for the audio devices");
+        }
+    });
+}
+
 impl DeviceManager {
     /// Creates a new [`DeviceManager`] using the platform's default `cpal` host
     /// (WASAPI on Windows) and following OS default playback & capture devices.
     #[must_use]
     pub fn new() -> Self {
+        #[cfg(windows)]
+        keep_com_loaded();
         let host = cpal::default_host();
         let manager = Self {
             host,

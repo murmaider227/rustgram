@@ -13,7 +13,7 @@ How to look something up:
 3. A missing or wrong description is fixed in the code: edit the file's `//!` doc, then regenerate.
    A feature missing from the index goes into `tools/codemap/features.toml` (how: see its header).
 
-Totals: 48 crates, 1821 Rust files, about 1.3M lines; 14 files without a module doc; 147 of 643 tg-app* source files name no Telegram Desktop file.
+Totals: 48 crates, 1823 Rust files, about 1.3M lines; 14 files without a module doc; 147 of 643 tg-app* source files name no Telegram Desktop file.
 
 Contents: [Feature index](#feature-index) · [Crates](#crates) · [tg-app* crates file by file](#tg-app-crates-file-by-file) · [Other crates file by file](#other-crates-file-by-file) · [Largest files and split points](#largest-files-and-split-points) · [Undocumented files](#undocumented-files)
 
@@ -963,7 +963,7 @@ Cargo.toml: Audio playback, mixing, Opus voice recording, waveform computation, 
 
 ARCHITECTURE.md: Audio mixer + cpal output, Ogg Opus voice recording and playback, music player playlists, waveforms, devices (tdesktop: `media/audio/`, `media/player/`)
 
-18 source files, 6 test files, about 9.8k lines.
+18 source files, 7 test files, about 9.9k lines.
 
 ### tg-bots
 
@@ -1113,7 +1113,7 @@ ARCHITECTURE.md: Auth key creation (DH handshake), encrypted sessions, msg_id/se
 
 ARCHITECTURE.md: Windows integration: tray, toast notifications, taskbar badge/overlay, single instance + activation, `tg://` handler registration, autostart, idle detection, dark mode, spellchecker (ISpellChecker), window flashing (tdesktop: `platform/win/`, `lib_base/base/platform/win`, `lib_spellcheck`)
 
-35 source files, 2 test files, about 29k lines. Module directories (source files): `src/bin/` (1), `src/linux/` (6); outside them: 28.
+35 source files, 3 test files, about 29k lines. Module directories (source files): `src/bin/` (1), `src/linux/` (6); outside them: 28.
 
 ### tg-session
 
@@ -2657,7 +2657,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-audio/src/background_stream.rs` (180): An `AudioStream` decoded on its own thread, for audio whose bytes arrive over the network.
 - `crates/tg-audio/src/capture.rs` (650): Voice message recording: 48 kHz mono Opus in Ogg, 32 kbps, level metering, fade-in/fade-out, skip window, max … tdesktop: `media/audio/media_audio_capture.cpp`, `media/audio/media_audio_capture_common.h`, +1
 - `crates/tg-audio/src/decoder.rs` (460): Unified audio decoder supporting Ogg Opus (via `opus-pure`) and MP3, FLAC, AAC, WAV, Vorbis, ALAC, ADPCM … tdesktop: `media/audio/media_audio_ffmpeg_loader.cpp`, `media/audio/media_audio_loader.cpp`, +1
-- `crates/tg-audio/src/device.rs` (410): Audio device enumeration, resolution, and default-device following. tdesktop: `lib_webrtc/webrtc/webrtc_device_common.h`, `webrtc_device_resolver.cpp`, +1
+- `crates/tg-audio/src/device.rs` (420): Audio device enumeration, resolution, and default-device following. tdesktop: `lib_webrtc/webrtc/webrtc_device_common.h`, `webrtc_device_resolver.cpp`, +1
 - `crates/tg-audio/src/dsp.rs` (520): Digital signal processing primitives: resampling, channel conversion, and pitch-preserving time stretching … tdesktop: `media/audio/media_audio_ffmpeg_loader.cpp`
 - `crates/tg-audio/src/error.rs` (54): Error types for `tg-audio`.
 - `crates/tg-audio/src/external.rs` (280): PCM fed from outside the mixer: the sound of a streamed video.
@@ -2675,6 +2675,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-audio/examples/play.rs` (110) [example]: CLI example demonstrating playback of `.ogg` (Opus/Vorbis), `.mp3`, `.flac`, `.wav`, or `.aac`/`.m4a` files …
 - `crates/tg-audio/tests/audio_tests.rs` (1.1k) [test]: Comprehensive unit and integration tests for `tg-audio`. tdesktop: `media_audio_capture.cpp`, `media_audio.h`, +1
 - `crates/tg-audio/tests/background_stream.rs` (130) [test]: TGB-3000: `BackgroundAudioStream` decodes on its own thread, so the mixer never waits for bytes that are …
+- `crates/tg-audio/tests/device_threads.rs` (17) [test]: A program of its own: any other test that holds COM would hide the fault.
 - `crates/tg-audio/tests/mixer_allocations.rs` (140) [test]: Heap allocations the mixer makes per decoded chunk (TGB-3068).
 - `crates/tg-audio/tests/resampler_chunking.rs` (45) [test]: The resampler keeps its 3-frame history in place (TGB-3068 removed a per-call allocation); the output must …
 - `crates/tg-audio/tests/wave6_parser_tests.rs` (130) [test]: Wave 6 (TGB-3064): untrusted voice files and waveforms must never panic.
@@ -3118,6 +3119,7 @@ One line per file: lines, the first paragraph of the module doc (shortened), the
 - `crates/tg-platform/src/windows_hello.rs` (440): Windows Hello biometric / PIN user consent verification via WinRT … tdesktop: `lib_base/base/system_unlock.h`, `lib_base/base/platform/win/base_system_unlock_win.cpp`
 - `crates/tg-platform/build.rs` (300) [build]: Build script for `tg-platform`.
 - `crates/tg-platform/examples/demo.rs` (200) [example]: Interactive demo for `tg-platform`: prints Windows system info, creates a tray icon with an unread counter & …
+- `crates/tg-platform/src/linux/bus_message_tests.rs` (49) [test]: RUSTSEC-2026-0724: a D-Bus message with an unknown header field or flag is read, not an error that ends the …
 - `crates/tg-platform/src/linux/notifications_bus_tests.rs` (130) [test]: Runs the notifications against a server of our own on a private session bus …
 - `crates/tg-platform/tests/platform_services.rs` (570) [test]: Fake-only integration tests for WP-48 platform services: - caBLE BLE proximity scanner & FIDO2/Google EID … tdesktop: `cable_core.h`
 
