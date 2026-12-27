@@ -4,88 +4,116 @@
 
 # Rustgram
 
-**A Telegram desktop client written entirely in Rust.**
+**An unofficial Telegram desktop client for Windows and Linux, written entirely in Rust.**
 
-From the MTProto protocol and its encryption up to every screen of the interface — no TDLib, no Qt, no C++.
+Its own MTProto protocol, encryption, sync and interface. No TDLib, no Qt, no C++.
 
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-![Platform: Windows and Linux](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20%7C%20Linux%20(experimental)-0078D6)
-![Rust](https://img.shields.io/badge/Rust-2024%20edition-orange)
-![API layer](https://img.shields.io/badge/Telegram%20API-layer%20237-2CA5E0)
-![Status](https://img.shields.io/badge/status-pre--release-yellow)
+[**Download**](https://github.com/murmaider227/rustgram/releases) · [Supported systems](#supported-systems) · [What works](#what-works) · [Privacy](docs/PRIVACY.md)
+
+[![Latest release](https://img.shields.io/github/v/release/murmaider227/rustgram?include_prereleases&label=release)](https://github.com/murmaider227/rustgram/releases)
 [![CI](https://github.com/murmaider227/rustgram/actions/workflows/ci.yml/badge.svg)](https://github.com/murmaider227/rustgram/actions/workflows/ci.yml)
 [![Coverage](https://codecov.io/gh/murmaider227/rustgram/graph/badge.svg)](https://codecov.io/gh/murmaider227/rustgram)
+[![crates.io](https://img.shields.io/crates/v/rustgram-desktop?label=crates.io)](https://crates.io/crates/rustgram-desktop)
+[![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
-<img src="assets/screenshots/main.png" alt="Rustgram main window" width="860">
+<img src="assets/screenshots/hero.webp" alt="Rustgram in the day and the night theme" width="960">
 
 </div>
 
----
+> **Alpha.** Rustgram is under active development. Use it beside the official app, not instead of it, and read
+> [what works](#what-works) before you sign in with your main account.
 
-## What is Rustgram?
+## Why Rustgram
 
-Rustgram is a full Telegram client for Windows, with a first experimental build for Linux, written from scratch in
-Rust as a faithful port of
-[Telegram Desktop](https://github.com/telegramdesktop/tdesktop). To our knowledge it is the first
-complete Telegram client in which **everything is Rust**: the MTProto 2.0 network protocol, the
-cryptography, the update and sync engine, local storage and the entire user interface.
+- **Rust all the way down.** Other Telegram apps in Rust put an interface on [TDLib](https://github.com/tdlib/td),
+  Telegram's C++ library. Rustgram speaks the Telegram protocol itself.
+- **Feels like Telegram Desktop.** It is a port of [Telegram Desktop](https://github.com/telegramdesktop/tdesktop): the
+  same layout, shortcuts, themes and behaviour, and it reads and writes the same `tdata` format.
+- **Fast and light.** In our measurements it opens its window in half the time of Telegram Desktop 7.4.6 and takes less
+  than half the memory ([numbers and method](#performance)).
+- **Made to keep your messages.** Text you typed or sent without a connection is back after a restart, and the window
+  does not freeze while the server is slow.
+- **Checked in the open.** About 3,900 tests run on Windows and Linux for every change, and every release file carries a
+  proof that GitHub built it from this repository.
 
-Other Rust Telegram apps wrap [TDLib](https://github.com/tdlib/td), Telegram's C++ library, and
-only add a UI on top. Rustgram does not: it speaks the Telegram protocol itself, and its behaviour is
-checked line by line against Telegram Desktop.
+## Supported systems
 
-> **Status: pre-release.** Rustgram is under active development and not yet ready for daily use.
-> Read [Project status](#project-status) before you try it with a real account.
+| System | State | How to install |
+|---|---|---|
+| **Windows 11 and 10**, 64-bit (x64) | Main platform | Installer or portable `.zip` from [Releases](https://github.com/murmaider227/rustgram/releases), or [Scoop](#install) |
+| **Ubuntu 22.04+, Debian 12+, Linux Mint 21+**, x64 | Experimental | `.deb` package |
+| **Other Linux**, x64, glibc 2.35 or newer | Experimental | Portable `.tar.gz` |
+| **macOS** | Not yet | |
+| **ARM** (Windows or Linux) | Not yet | |
 
-[Install](#install) · [Code signing policy](#code-signing-policy) · [Privacy](docs/PRIVACY.md)
-
-## Highlights
-
-- **Pure Rust, top to bottom.** MTProto 2.0 with perfect forward secrecy, AES-IGE / AES-CTR,
-  RSA and Diffie-Hellman key exchange, SRP two-step verification, obfuscated transports and
-  MTProxy, all implemented in Rust.
-- **A port, not a reimagining.** Every subsystem follows the matching Telegram Desktop source: the
-  same requests, flags, paging, caching rules and update handling, so the client behaves like the
-  official one.
-- **Native interface.** Built with [egui](https://github.com/emilk/egui), with Telegram Desktop's
-  sizes, colours, icons and animations ported from its style files. Day and night themes, custom
-  themes and chat wallpapers.
-- **Compatible local data.** Reads and writes Telegram Desktop's `tdata` format.
-- **Tested against Telegram.** Over 2,000 tests, including protocol conformance suites that replay
-  scripted MTProto sessions byte for byte, and live runs against Telegram's official test servers.
-- **Fast and light.** Starts faster and uses less than half the memory of Telegram Desktop 7.4.6 in our
-  measurements ([Performance](#performance)).
-- **About a million lines of Rust** across some 1,200 source files.
+On Linux, Mini Apps, Instant View and screen sharing do not work yet, and Rustgram does not update itself. It has been
+tried on X11; Wayland still needs testers.
 
 ## Install
 
-Rustgram is pre-release software. All files are on the [releases page](https://github.com/murmaider227/rustgram/releases).
+**Windows:** run `Rustgram-Setup-<version>-win-x64.exe` from the [releases page](https://github.com/murmaider227/rustgram/releases),
+or unpack the portable `.zip` anywhere. With [Scoop](https://scoop.sh):
 
-| System | How |
-|---|---|
-| **Windows 10 / 11, x64** | The installer `Rustgram-Setup-<version>-win-x64.exe`, or the portable `.zip` |
-| **Windows, with [Scoop](https://scoop.sh)** | `scoop bucket add rustgram https://github.com/rustgram-app/scoop-rustgram`, then `scoop install rustgram` |
-| **Debian 12+, Ubuntu 22.04+, x64** | `sudo apt install ./rustgram-<version>-linux-amd64.deb` |
-| **Other Linux, x64** | Unpack `rustgram-<version>-linux-x64.tar.gz` and run `rustgram/rustgram` (needs glibc 2.35 or newer) |
+```powershell
+scoop bucket add rustgram https://github.com/rustgram-app/scoop-rustgram
+scoop install rustgram
+```
 
-The Linux build is experimental: Mini Apps, Instant View and screen sharing do not work there yet, it does not update
-itself, and Wayland has not been tested.
+**Debian, Ubuntu, Mint:**
 
-## Features
+```sh
+sudo apt install ./rustgram-<version>-linux-amd64.deb
+```
 
-| Area | Implemented |
-|---|---|
-| **Account** | Phone, code, QR and passkey login, two-step verification, multiple accounts, sessions, privacy, passcode lock |
-| **Chats** | Folders, archive, pinning, unread counters, forum topics, Saved Messages, scheduled messages, drafts, search |
-| **Messages** | Formatting, replies, forwards, edits, reactions, polls, read receipts, translation, AI summaries, rich messages |
-| **Media** | Photos, videos, albums, files, voice and round video messages, stickers, animated emoji, GIFs, streaming playback |
-| **Groups & channels** | Admin rights, permissions, invite links, join requests, admin log, statistics, boosts, stories |
-| **Calls** | One-to-one and group voice/video calls, scheduled group calls, live streams |
-| **Bots** | Keyboards, inline mode, Mini Apps, payments, Telegram Business features |
-| **More** | Telegram Stars and gifts, Premium features, TON wallet, Instant View, data export, notifications, tray, auto-update |
+**Other Linux:** unpack `rustgram-<version>-linux-x64.tar.gz` and run `rustgram/rustgram`.
 
-Implemented means the code and its tests exist; most of it has not yet been used day to day on
-Telegram's production servers.
+**With Cargo** (Windows and Linux; downloads the finished build, checks it and starts it):
+
+```sh
+cargo install rustgram-desktop
+rustgram-desktop
+```
+
+The installer is not signed with a Windows certificate yet, so SmartScreen may warn. See
+[how to check a download](#code-signing-policy).
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/main.webp" alt="A group with photos and a voice message"></td>
+    <td width="50%"><img src="assets/screenshots/night.webp" alt="A chat in the night theme"></td>
+  </tr>
+  <tr>
+    <td><img src="assets/screenshots/channel.webp" alt="A channel with its profile"></td>
+    <td><img src="assets/screenshots/media_viewer.webp" alt="The media viewer"></td>
+  </tr>
+  <tr>
+    <td><img src="assets/screenshots/panel.webp" alt="A poll and the emoji panel"></td>
+    <td><img src="assets/screenshots/call.webp" alt="A call"></td>
+  </tr>
+</table>
+
+The people and messages are invented; the photos are in the public domain ([credits](assets/showcase/CREDITS.md)).
+
+## What works
+
+| Area | Works | Not finished |
+|---|---|---|
+| **Account** | Phone, code, QR and passkey login, two-step verification, several accounts, sessions, privacy, passcode | |
+| **Chats** | Folders, archive, pins, unread counters, search, drafts, Saved Messages, scheduled messages | |
+| **Topics, comments, channel direct messages** | Reading and sending text | Photos and files are not shown there yet |
+| **Messages** | Formatting, replies, forwards, edits, reactions, polls, checklists, translation, rich messages, view-once media | |
+| **Files** | Viewing photos and videos, music, streaming | Sending, opening and saving other files comes with the next release |
+| **Media** | Photos, videos, albums, voice and round messages, stickers, animated emoji, GIFs, streaming | |
+| **Groups and channels** | Admin rights, permissions, invite links, join requests, statistics, stories | |
+| **Calls** | One-to-one and group voice calls, screen sharing on Windows | Video of the other side |
+| **Bots** | Keyboards, inline mode, payments, Mini Apps on Windows | Downloads and some requests of Mini Apps |
+| **System** | Notifications with reply, tray, themes, data export, updates on Windows | Chosen wallpaper is forgotten at restart |
+
+"Works" means that it is built, tested and leads somewhere when you click it. Most of it has been tried on Telegram's test
+servers, not yet for months of daily use. The notes of each [release](https://github.com/murmaider227/rustgram/releases)
+list the known faults. Found another one? Please [open an issue](https://github.com/murmaider227/rustgram/issues).
 
 ## Performance
 
@@ -108,15 +136,6 @@ connects to the production servers, which these test runs do not use.
 
 The test account has two chats, so scrolling and memory with many chats were not measured against
 Telegram Desktop yet.
-
-## Project status
-
-| | |
-|---|---|
-| **Feature parity** | about 94% of Telegram Desktop's features by our own code audit (an estimate, not a measurement) |
-| **Platform** | Windows 10/11 x64; Linux x64 as an experimental build |
-| **Tested on live servers** | QR login, sync, Saved Messages, groups, channels, file transfer and reconnects on Telegram's test servers, plus two-account messaging: live delivery, read receipts, typing, reactions and files |
-| **Not done yet** | long-running use on production servers, signed release builds, macOS, Mini Apps, Instant View and screen sharing on Linux |
 
 ## Building
 
@@ -160,7 +179,7 @@ Telegram's [test servers](https://core.telegram.org/api/auth#test-accounts).
 
 ## Architecture
 
-The workspace is split into about 40 crates that mirror Telegram Desktop's own modules:
+About 1.2 million lines of Rust in 48 crates that mirror Telegram Desktop's own modules:
 
 ```
 tg-tl-gen ─▶ tg-tl ─┐
@@ -178,21 +197,6 @@ tg-theme · tg-style ─▶ tg-ui ──────┘
 | Interface | `tg-style`, `tg-theme`, `tg-ui`, and the `tg-app-*` crates |
 
 More detail is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-## Screenshots
-
-<table>
-  <tr>
-    <td><img src="assets/screenshots/settings.png" alt="Settings"></td>
-    <td><img src="assets/screenshots/profile.png" alt="Profile"></td>
-  </tr>
-  <tr>
-    <td><img src="assets/screenshots/media_viewer.png" alt="Media viewer"></td>
-    <td><img src="assets/screenshots/emoji_panel.png" alt="Emoji panel"></td>
-  </tr>
-</table>
-
-All names and messages in the screenshots are sample data.
 
 ## Code signing policy
 
