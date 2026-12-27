@@ -11,7 +11,7 @@
 #![allow(dead_code)]
 
 use std::sync::{Arc, Mutex, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, ViewportId};
 use egui_kittest::kittest::Queryable;
@@ -346,18 +346,26 @@ pub fn run_until<S>(
     false
 }
 
-/// Steps until `predicate(harness)` returns `true` (up to `max_frames`), panicking with `context`
-/// if the condition is not satisfied within the budget.
+/// Steps until `predicate(harness)` returns `true`, panicking with `context` when it does not.
+///
+/// `max_frames` frames pass quickly; what the background does takes real time. On a busy machine ten
+/// frames were over before a request went out, so more frames follow for some seconds.
 #[track_caller]
 pub fn wait_until<S>(
     harness: &mut Harness<'_, S>,
     max_frames: usize,
     context: &str,
-    predicate: impl FnMut(&mut Harness<'_, S>) -> bool,
+    mut predicate: impl FnMut(&mut Harness<'_, S>) -> bool,
 ) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut met = run_until(harness, max_frames, &mut predicate);
+    while !met && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+        met = run_until(harness, 1, &mut predicate);
+    }
     assert!(
-        run_until(harness, max_frames, predicate),
-        "condition not met within {max_frames} frames: {context}"
+        met,
+        "condition not met within {max_frames} frames and 10 s: {context}"
     );
 }
 

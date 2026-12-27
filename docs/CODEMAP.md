@@ -13,7 +13,7 @@ How to look something up:
 3. A missing or wrong description is fixed in the code: edit the file's `//!` doc, then regenerate.
    A feature missing from the index goes into `tools/codemap/features.toml` (how: see its header).
 
-Totals: 48 crates, 1874 Rust files, about 1.3M lines; 14 files without a module doc; 162 of 675 tg-app* source files name no Telegram Desktop file.
+Totals: 48 crates, 1872 Rust files, about 1.3M lines; 14 files without a module doc; 160 of 673 tg-app* source files name no Telegram Desktop file.
 
 Contents: [Feature index](#feature-index) · [Crates](#crates) · [tg-app* crates file by file](#tg-app-crates-file-by-file) · [Other crates file by file](#other-crates-file-by-file) · [Largest files and split points](#largest-files-and-split-points) · [Undocumented files](#undocumented-files)
 
@@ -204,7 +204,7 @@ Terms: `forward`. tdesktop: `api/api_suggest_post.cpp`, `data/data_forum_topic.c
 
 Terms: `delete messages`, `delete box`, `delete`. tdesktop: `boxes/delete_messages_box.cpp`, `apiwrap.cpp`, `data/data_histories.cpp`, `data/data_peer.cpp`, `boxes/moderate_messages_box.cpp`.
 
-- `delete_messages()` defined in `crates/tg-api/src/messaging.rs`, `crates/tg-app-core/src/history/backend.rs`, `crates/tg-app-core/src/info/backend.rs`, `crates/tg-app-core/src/user_error_sites.rs`, `crates/tg-app-history/src/history/mock.rs`, `crates/tg-app-info/src/info/mock.rs` (+5); called from `crates/tg-api/src/updates.rs`, `crates/tg-app-core/src/user_error_sites3.rs`, `crates/tg-app-history/src/history/mod.rs`, `crates/tg-app-history/src/history/submitted.rs`, `crates/tg-app-history/src/history/unsent.rs`, `crates/tg-app-info/src/boxes/delete_messages.rs` (+12)
+- `delete_messages()` defined in `crates/tg-api/src/messaging.rs`, `crates/tg-app-core/src/history/backend.rs`, `crates/tg-app-core/src/info/backend.rs`, `crates/tg-app-core/src/user_error_sites.rs`, `crates/tg-app-history/src/history/mock.rs`, `crates/tg-app-info/src/info/mock.rs` (+5); called from `crates/tg-api/src/updates.rs`, `crates/tg-app-core/src/user_error_sites3.rs`, `crates/tg-app-history/src/history/mod.rs`, `crates/tg-app-history/src/history/submitted.rs`, `crates/tg-app-history/src/history/unsent.rs`, `crates/tg-app-info/src/boxes/delete_messages.rs` (+10)
 - `crates/tg-app-info/src/boxes/delete_messages.rs` (520): Delete Messages and Delete/Leave Chat confirmation box with "Delete for everyone" option.
 - `crates/tg-app-history/src/history/delete_box.rs` (740): Delete Messages confirmation box (`boxes/delete_messages_box.cpp`, `DeleteMessagesBox` for selected messages …
 - `crates/tg-app-live/src/background_deletes.rs` (110): Deletions that do not hold up the window: the messages go from the screen at once and the request enters the …
@@ -931,7 +931,7 @@ ARCHITECTURE.md: Layer-1 modal boxes, peer info/profile panes, dialogs list & se
 
 ARCHITECTURE.md: Layer-1 live MTProto/RPC session backend (`LiveSession`, `LiveRuntimeBridge`, RPC adapters for all 16 `*Backend` traits; depends only on `tg-app-core`) (tdesktop: `main/main_session`, `apiwrap.*`)
 
-139 source files, 97 test files, about 190k lines. Module directories (source files): `src/media_cache/` (4), `src/tests_media_cache/` (4), `src/upload/` (4); outside them: 127.
+137 source files, 97 test files, about 180k lines. Module directories (source files): `src/media_cache/` (4), `src/tests_media_cache/` (4), `src/upload/` (4); outside them: 125.
 
 ### tg-app-media
 
@@ -1494,8 +1494,6 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 | `crates/tg-app-live/src/chat_helpers.rs` | 4.6k | Live implementation of `ChatHelpersBackend`, `SettingsBackend` sticker-set management, and `HistoryBackend::chat_mention_candidates` on `LiveSession`. | `LiveDocumentMeta`, `LiveChatHelpersInner`, `LiveChatHelpersState`, `impl ChatHelpersBackend`, `hash_init()`, `hash_update_u64()` | `data/stickers/data_stickers.cpp`, `data/stickers/data_custom_emoji.cpp`, `api/api_hash.cpp`, +4 |
 | `crates/tg-app-live/src/chat_import.rs` | 230 | Live Telegram chat history import RPC workflow (`messages.checkHistoryImport`, `messages.checkHistoryImportPeer`, `messages.initHistoryImport`, `messages.uploadImportedMedia`, and … | `check_history_import()`, `check_history_import_peer()`, `init_history_import()` | — |
 | `crates/tg-app-live/src/chat_l233.rs` | 770 | Live Layer-233 chat coordination for WP-38: - Streamed bot drafts (`history_streamed_drafts`: `sendMessageTextDraftAction`, `sendMessageRichMessageDraftAction` … | `attach_chat_l233_listener()`, `apply_updates_for_live_session()`, `apply_updates_for_live_session_at()` | `history/history_streamed_drafts.cpp`, `chat_helpers/emoji_interactions.cpp`, `api/api_read_metrics.cpp`, +1 |
-| `crates/tg-app-live/src/chat_list_actions.rs` | 790 | Mute, archive, pins of chats, read and unread, clearing and deleting chats, blocking: shown at once, sent in the background (`crate::chat_actions`). | `Removal`, `changed()`, `mute_until()`, `toggle_muted()`, `set_chat_sound()` | — |
-| `crates/tg-app-live/src/chat_list_actions.rs` | 790 | Mute, archive, pins of chats, read and unread, clearing and deleting chats, blocking: shown at once, sent in the background (`crate::chat_actions`). | `Removal`, `changed()`, `mute_until()`, `toggle_muted()`, `set_chat_sound()` | — |
 | `crates/tg-app-live/src/chat_list_actions.rs` | 790 | Mute, archive, pins of chats, read and unread, clearing and deleting chats, blocking: shown at once, sent in the background (`crate::chat_actions`). | `Removal`, `changed()`, `mute_until()`, `toggle_muted()`, `set_chat_sound()` | — |
 | `crates/tg-app-live/src/chat_search.rs` | 40 | In-chat message search for the history search bar (`HistoryView::ComposeSearch` -> `Api::MessagesSearch`, `api/api_messages_search.cpp`): `messages.search` pages newest first … | `chat_search_page()` | `api/api_messages_search.cpp` |
 | `crates/tg-app-live/src/chatlists.rs` | 850 | Live Telegram suggested chat folders (`messages.getSuggestedDialogFilters`) and shareable folder links (`chatlists.*`) for `LiveSession`. | `ExportedChatlistLink`, `ChatlistInviteInfo`, `ChatlistUpdatesInfo`, `extract_chatlist_slug()`, `invalidate_cache()`, `tl_input_peer_to_data_peer()` | `data/data_chat_filters.cpp`, `boxes/filters/edit_filter_links.cpp`, `boxes/filters/edit_filter_chats_list.cpp` |
@@ -2643,7 +2641,7 @@ One table per directory. *What it is* is the first paragraph of the module doc (
 - `crates/tg-app/tests/all/main.rs` (120): Unified integration test binary for `tg-app`.
 - `crates/tg-app/tests/all/sec_b_wallet_tonconnect.rs` (740): Security review #1 (SEC-B) live wallet & TON Connect regression tests: - B3: TON Connect approval swap …
 - `crates/tg-app/tests/all/send_wait.rs` (78): Waiting for a background text send in live tests (TGB-2931): `send_message` returns the pending local message …
-- `crates/tg-app/tests/common/mod.rs` (550): Shared headless `egui_kittest` harness helpers for end-to-end UI tests.
+- `crates/tg-app/tests/common/mod.rs` (560): Shared headless `egui_kittest` harness helpers for end-to-end UI tests.
 - `crates/tg-app/tests/e2e_tgb3187_startup_update.rs` (430): TGB-3187 end-to-end: the built app installs a ready update at startup, like tdesktop …
 
 ## Other crates file by file
