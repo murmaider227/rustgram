@@ -374,8 +374,9 @@ fn the_page_of_a_second_login_is_locked_when_nobody_is_there() {
         mgr.complete_login(0, &user).expect("login");
         mgr.set_local_passcode_with_kdf(None, b"2468", KDF)
             .expect("a passcode");
-        // A frame asks the system how long nobody was here: a build server is always alone. Only
-        // the two times given below may lock.
+        // A frame asks the system how long nobody was here, and a build server is always alone:
+        // only the two times given below may lock. The windows hand their setting on, so it is
+        // off there too.
         mgr.core_settings_mut().auto_lock = 0;
     });
     let verifier = make_passcode_verifier(&run.manager);
@@ -388,7 +389,7 @@ fn the_page_of_a_second_login_is_locked_when_nobody_is_there() {
             .settings_mut()
             .expect("settings")
             .core_settings
-            .auto_lock = 60;
+            .auto_lock = 0;
     }
     let mut app = adding_an_account(run, dir.path());
     frame(&mut app, &ctx);
