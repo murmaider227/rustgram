@@ -5,18 +5,26 @@
 //! `Telegram/SourceFiles/settings/sections/settings_websites.cpp`.
 
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Ui, Vec2};
+use tg_app_core::user_error;
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::stand_in::{Colors, RoundButtonStyle};
 use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::RoundButton;
 
-use super::backend::{SettingsBackend, WebAuthorization};
+use super::backend::{SettingsBackend, SettingsQueue, SettingsRead, WebAuthorization};
 use super::strings;
 use super::widgets::{
     settings_card, settings_checkbox_row, settings_divider, settings_row, settings_row_pad_x,
     subsection_title,
 };
+use super::work::{self, Page, PageWork, Task, asking_button};
+
+const DISCONNECT_ALL: Task = ("disconnect all", 0);
+
+const fn disconnect_one(hash: u64) -> Task {
+    ("disconnect", hash.cast_signed())
+}
 
 /// Persistent UI state for the Connected Websites settings section.
 #[derive(Debug, Clone, Default)]
@@ -27,6 +35,73 @@ pub struct WebsitesState {
     pub confirm_disconnect_one: Option<(u64, bool)>,
     /// Whether the "Disconnect all websites" confirmation card is visible.
     pub confirm_disconnect_all: bool,
+    work: PageWork<Self>,
+}
+
+impl Page for WebsitesState {
+    fn work(&mut self) -> &mut PageWork<Self> {
+        &mut self.work
+    }
+
+    /// The questions of this page have no line for an error: it is a note.
+    fn show_error(&mut self, _task: Task, _error: String) {}
+}
+
+impl WebsitesState {
+    fn disconnect_all(&mut self, backend: &mut dyn SettingsBackend) {
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Sessions,
+            DISCONNECT_ALL,
+            |backend| backend.disconnect_all_websites(),
+            |state, answer, is_open| match answer {
+                Ok(count) => {
+                    if is_open {
+                        state.confirm_disconnect_all = false;
+                    }
+                    state.selected_hash = None;
+                    state.confirm_disconnect_one = None;
+                    let done = strings::WEBSITES_DISCONNECTED_ALL_TOAST;
+                    Some(format!("{done} ({count})"))
+                }
+                Err(raw) => Some(user_error::toast_error("websites", &raw)),
+            },
+        );
+    }
+
+    fn disconnect(
+        &mut self,
+        site: &WebAuthorization,
+        block_bot: bool,
+        backend: &mut dyn SettingsBackend,
+    ) {
+        let (hash, domain) = (site.hash, site.domain.clone());
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Sessions,
+            disconnect_one(hash),
+            move |backend| backend.disconnect_website(hash, block_bot),
+            move |state, answer, _| match answer {
+                Ok(false) => Some(user_error::no_answer_text()),
+                Ok(true) => {
+                    if state
+                        .confirm_disconnect_one
+                        .is_some_and(|(of, _)| of == hash)
+                    {
+                        state.confirm_disconnect_one = None;
+                    }
+                    if state.selected_hash == Some(hash) {
+                        state.selected_hash = None;
+                    }
+                    let done = strings::WEBSITE_DISCONNECTED_TOAST;
+                    Some(format!("{done}: {domain}"))
+                }
+                Err(raw) => Some(user_error::toast_error("websites", &raw)),
+            },
+        );
+    }
 }
 
 /// Renders the Connected Websites settings section (`settings_websites.cpp`).
@@ -38,11 +113,12 @@ pub fn render_websites_section(
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
 ) -> Option<String> {
-    let mut toast = None;
     let pad_x = settings_row_pad_x();
 
     let mut websites = backend.web_authorizations();
     websites.sort_by_key(|a| std::cmp::Reverse(a.date_active));
+    let mut disconnect_all = false;
+    let mut disconnect = None;
 
     if websites.is_empty() {
         state.selected_hash = None;
@@ -52,13 +128,16 @@ pub fn render_websites_section(
         ui.horizontal(|ui| {
             ui.add_space(pad_x);
             ui.label(
-                egui::RichText::new(tr::lng_settings_logged_in_description())
-                    .font(font_id_from_style(st::normal_font))
-                    .color(colors.color("windowSubTextFg")),
+                egui::RichText::new(
+                    work::missing(backend, SettingsRead::Websites)
+                        .unwrap_or_else(tr::lng_settings_logged_in_description),
+                )
+                .font(font_id_from_style(st::normal_font))
+                .color(colors.color("windowSubTextFg")),
             );
         });
         ui.add_space(16.0);
-        return None;
+        return work::take_note(state, backend);
     }
 
     // 1. Disconnect all websites button + explanatory divider.
@@ -96,33 +175,22 @@ pub fn render_websites_section(
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if RoundButton::new(
+                if asking_button(
+                    ui,
                     &tr::lng_settings_disconnect(),
                     RoundButtonStyle::attention_box(colors),
-                )
-                .show(ui)
-                .clicked()
-                {
-                    match backend.disconnect_all_websites() {
-                        Ok(count) => {
-                            state.confirm_disconnect_all = false;
-                            state.selected_hash = None;
-                            state.confirm_disconnect_one = None;
-                            toast = Some(format!(
-                                "{} ({count})",
-                                strings::WEBSITES_DISCONNECTED_ALL_TOAST
-                            ));
-                        }
-                        Err(err) => {
-                            toast = Some(tg_app_core::user_error::toast_error("websites", &err));
-                        }
-                    }
+                    state.work.is_busy(DISCONNECT_ALL),
+                    true,
+                    colors,
+                ) {
+                    disconnect_all = true;
                 }
                 ui.add_space(8.0);
                 if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
                     .show(ui)
                     .clicked()
                 {
+                    state.work.forget(DISCONNECT_ALL);
                     state.confirm_disconnect_all = false;
                 }
             });
@@ -223,36 +291,22 @@ pub fn render_websites_section(
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if RoundButton::new(
+                    if asking_button(
+                        ui,
                         &tr::lng_settings_disconnect(),
                         RoundButtonStyle::attention_box(colors),
-                    )
-                    .show(ui)
-                    .clicked()
-                    {
-                        match backend.disconnect_website(site.hash, block_bot) {
-                            Ok(_) => {
-                                state.confirm_disconnect_one = None;
-                                if state.selected_hash == Some(site.hash) {
-                                    state.selected_hash = None;
-                                }
-                                toast = Some(format!(
-                                    "{}: {}",
-                                    strings::WEBSITE_DISCONNECTED_TOAST,
-                                    site.domain
-                                ));
-                            }
-                            Err(err) => {
-                                toast =
-                                    Some(tg_app_core::user_error::toast_error("websites", &err));
-                            }
-                        }
+                        state.work.is_busy(disconnect_one(site.hash)),
+                        true,
+                        colors,
+                    ) {
+                        disconnect = Some((site.clone(), block_bot));
                     }
                     ui.add_space(8.0);
                     if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
                         .show(ui)
                         .clicked()
                     {
+                        state.work.forget(disconnect_one(site.hash));
                         state.confirm_disconnect_one = None;
                     }
                 });
@@ -262,7 +316,13 @@ pub fn render_websites_section(
     }
 
     ui.add_space(16.0);
-    toast
+    if disconnect_all {
+        state.disconnect_all(backend);
+    }
+    if let Some((site, block_bot)) = disconnect {
+        state.disconnect(&site, block_bot, backend);
+    }
+    work::take_note(state, backend)
 }
 
 fn render_info_kv(ui: &mut Ui, label: &str, value: &str, colors: &dyn Colors) {

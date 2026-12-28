@@ -172,3 +172,34 @@ fn a5_location_settings_open_once_when_the_os_blocks_location() {
     let _ = page.send("web_app_open_location_settings");
     assert_eq!(page.settings_opened(), 1);
 }
+
+#[test]
+fn a_yes_for_the_location_is_not_a_yes_for_another_site() {
+    let mut page = Page::new(located());
+    let mut launch = sample_launch(93, PAGE);
+    launch.same_origin = false;
+    page.win = MiniAppWindow::new(launch);
+    page.win.set_geo_provider(Arc::new(located()));
+    let _ = page.send("web_app_request_location");
+    assert!(page.win.promote_next_modal_headless());
+    let _ = page
+        .win
+        .resolve_active_modal("allow", &mut page.backend, &page.opener, Instant::now());
+    assert!(
+        page.win
+            .wait_pending_location(std::time::Duration::from_secs(5))
+    );
+    let answers = page.win.posted_raw_events().len();
+    let mut other = page_message("web_app_request_location");
+    other.source_url = "https://partner.example/".to_owned();
+    let _ = page.win.handle_web_message(
+        &other,
+        &TgPalette::default(),
+        &mut page.backend,
+        &page.opener,
+        &NoopClipboard,
+        Instant::now(),
+    );
+    assert!(page.win.location_access().is_none(), "asked again");
+    assert_eq!(page.win.posted_raw_events().len(), answers);
+}

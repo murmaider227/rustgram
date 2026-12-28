@@ -62,14 +62,15 @@ use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
 use tg_app_core::calls::backend::{
     ActiveCallSnapshot, AudioDeviceOption, BackendSoundEvent, CallAudioSettings, CallPeerInfo,
-    CallsBackend, GroupCallMessageView, GroupCallSnapshot, GroupMemberView, GroupStarsDonorView,
-    JoinAsCandidate, RecentCallDirection, RecentCallEntry, RtmpStreamInfo, from_calls_peer_id,
-    to_calls_peer_id,
+    CallsBackend, CallsJob, GroupCallMessageView, GroupCallSnapshot, GroupMemberView,
+    GroupStarsDonorView, JoinAsCandidate, RecentCallDirection, RecentCallEntry, RtmpStreamInfo,
+    from_calls_peer_id, to_calls_peer_id,
 };
 use tg_app_core::core_types::misc::default_stars_colorings;
 use tg_app_core::core_types::screen_picker::{
     ScreenShareSource, ScreenSourceKind, enumerate_screen_sources,
 };
+use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::stand_in::types::{PeerId, PeerKind};
 
 /// Maximum chunk size for `upload.getFile(inputGroupCallStream)` (`calls_group_call.cpp:3221`).
@@ -440,6 +441,8 @@ struct LiveCallsController {
     active_group: Option<LiveActiveGroup>,
     known_group_calls: HashMap<PeerId, KnownGroupCall>,
     join_as_cache: HashMap<PeerId, Vec<JoinAsCandidate>>,
+    /// Clicks on the reminder of a planned call the server has not answered.
+    clicked_reminders: Vec<(tl_enums::InputGroupCall, bool)>,
 
     audio_settings: CallAudioSettings,
     /// Output and input volume of 1:1 calls in percent.
@@ -554,6 +557,7 @@ impl LiveCallsController {
             active_group: None,
             known_group_calls: HashMap::new(),
             join_as_cache: HashMap::new(),
+            clicked_reminders: Vec::new(),
             audio_settings,
             volumes_pct: (100, 100),
             input_devices,
@@ -4196,89 +4200,104 @@ impl LiveCallsController {
         self.poll_group_media_events(now_ms);
         self.refresh_group_snapshot();
     }
+}
 
-    fn join_as_candidates(&mut self, group_peer_id: PeerId) -> Vec<JoinAsCandidate> {
-        if let Some(cached) = self.join_as_cache.get(&group_peer_id) {
+/// As whom one can join the calls of a group (`phone.getGroupCallJoinAs`). The calls are not locked
+/// while the server is asked: the window looks at them in every frame.
+fn join_as_candidates(
+    calls: &Mutex<LiveCallsController>,
+    group_peer_id: PeerId,
+) -> Vec<JoinAsCandidate> {
+    let lock = || {
+        calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let runtime = {
+        let known = lock();
+        if let Some(cached) = known.join_as_cache.get(&group_peer_id) {
             return cached.clone();
         }
-        let default_self = read_session_sync(&self.runtime, |s| {
-            let self_pid = s.self_peer_id();
-            JoinAsCandidate {
-                peer: peer_to_call_info(s, self_pid),
-                is_personal: true,
-                subtitle: "Personal account".to_owned(),
-            }
-        });
-
-        let input_peer = read_session_sync(&self.runtime, |s| {
-            input_peer_for(s, to_data_peer(group_peer_id))
-        });
-        if matches!(input_peer, tl_enums::InputPeer::Empty) {
-            return vec![default_self];
+        Arc::clone(&known.runtime)
+    };
+    let default_self = read_session_sync(&runtime, |s| {
+        let self_pid = s.self_peer_id();
+        JoinAsCandidate {
+            peer: peer_to_call_info(s, self_pid),
+            is_personal: true,
+            subtitle: "Personal account".to_owned(),
         }
+    });
 
-        let rpc = self.runtime.rpc().clone();
-        let res = block_on_runtime(self.runtime.tokio_handle(), async move {
-            with_rpc_timeout(JOIN_AS_RPC_TIMEOUT, async move {
-                rpc.invoke(&tl_fns::phone::GetGroupCallJoinAs { peer: input_peer })
-                    .await
-            })
-            .await
-        });
+    let input_peer =
+        read_session_sync(&runtime, |s| input_peer_for(s, to_data_peer(group_peer_id)));
+    if matches!(input_peer, tl_enums::InputPeer::Empty) {
+        return vec![default_self];
+    }
 
-        let candidates = match res {
-            Ok(tl_enums::phone::JoinAsPeers::JoinAsPeers(resp)) => {
-                if !resp.users.is_empty() || !resp.chats.is_empty() {
-                    write_session_sync(&self.runtime, |s| {
-                        apply_tl_users_and_chats(s, &resp.users, &resp.chats);
+    let rpc = runtime.rpc().clone();
+    let res = block_on_runtime(runtime.tokio_handle(), async move {
+        with_rpc_timeout(JOIN_AS_RPC_TIMEOUT, async move {
+            rpc.invoke(&tl_fns::phone::GetGroupCallJoinAs { peer: input_peer })
+                .await
+        })
+        .await
+    });
+
+    let candidates = match res {
+        Ok(tl_enums::phone::JoinAsPeers::JoinAsPeers(resp)) => {
+            if !resp.users.is_empty() || !resp.chats.is_empty() {
+                write_session_sync(&runtime, |s| {
+                    apply_tl_users_and_chats(s, &resp.users, &resp.chats);
+                });
+            }
+            read_session_sync(&runtime, |s| {
+                let self_pid = s.self_peer_id();
+                let mut out = Vec::with_capacity(resp.peers.len());
+                for p in &resp.peers {
+                    let calls_pid = tg_calls::tl_conv::peer_from_tl(p);
+                    let app_pid = from_calls_peer_id(calls_pid);
+                    let data_pid = to_data_peer(app_pid);
+                    let info = peer_to_call_info(s, data_pid);
+                    let is_personal = data_pid == self_pid;
+                    let subtitle = if is_personal {
+                        "Personal account".to_owned()
+                    } else if info.is_broadcast {
+                        format!("{} subscribers", info.members_count)
+                    } else {
+                        format!("{} members", info.members_count)
+                    };
+                    out.push(JoinAsCandidate {
+                        peer: info,
+                        is_personal,
+                        subtitle,
                     });
                 }
-                read_session_sync(&self.runtime, |s| {
-                    let self_pid = s.self_peer_id();
-                    let mut out = Vec::with_capacity(resp.peers.len());
-                    for p in &resp.peers {
-                        let calls_pid = tg_calls::tl_conv::peer_from_tl(p);
-                        let app_pid = from_calls_peer_id(calls_pid);
-                        let data_pid = to_data_peer(app_pid);
-                        let info = peer_to_call_info(s, data_pid);
-                        let is_personal = data_pid == self_pid;
-                        let subtitle = if is_personal {
-                            "Personal account".to_owned()
-                        } else if info.is_broadcast {
-                            format!("{} subscribers", info.members_count)
-                        } else {
-                            format!("{} members", info.members_count)
-                        };
-                        out.push(JoinAsCandidate {
-                            peer: info,
-                            is_personal,
-                            subtitle,
-                        });
-                    }
-                    if out.is_empty() {
-                        out.push(default_self.clone());
-                    }
-                    out
-                })
-            }
-            // Joining as somebody else than the user meant shows who they are, so there is no
-            // fallback to the personal account (`ChooseJoinAsProcess::start`), and nothing is
-            // remembered: the next try asks the server again.
-            Err(err) => {
-                if let Some(text) = tg_app_core::user_error::error_type_toast(
-                    "phone.getGroupCallJoinAs",
-                    &err.to_string(),
-                )
-                .into_text()
-                {
-                    self.toast_queue.push(text);
+                if out.is_empty() {
+                    out.push(default_self.clone());
                 }
-                return Vec::new();
+                out
+            })
+        }
+        // Joining as somebody else than the user meant shows who they are, so there is no
+        // fallback to the personal account (`ChooseJoinAsProcess::start`), and nothing is
+        // remembered: the next try asks the server again.
+        Err(err) => {
+            if let Some(text) = tg_app_core::user_error::error_type_toast(
+                "phone.getGroupCallJoinAs",
+                &err.to_string(),
+            )
+            .into_text()
+            {
+                lock().toast_queue.push(text);
             }
-        };
-        self.join_as_cache.insert(group_peer_id, candidates.clone());
-        candidates
-    }
+            return Vec::new();
+        }
+    };
+    lock()
+        .join_as_cache
+        .insert(group_peer_id, candidates.clone());
+    candidates
 }
 
 // =============================================================================
@@ -4628,7 +4647,44 @@ impl LiveSession {
 // CallsBackend Implementation for LiveSession
 // =============================================================================
 
+/// The queue of what call windows ask for. No chat has this number.
+const CALLS_QUEUE: PeerId = PeerId(i64::MIN + 100);
+
+impl LiveSession {
+    /// Does something about the current call later; a note says when it was not done.
+    fn do_call_action(
+        &self,
+        action: ChatAction,
+        work: impl FnOnce(&mut Self) -> Result<(), String> + Send + 'static,
+    ) {
+        self.do_later(CALLS_QUEUE, action, work);
+    }
+
+    /// The call this device is in.
+    fn input_group_call(&mut self) -> Option<tl_enums::InputGroupCall> {
+        self.calls.with_ctrl(|c| {
+            let group = c.active_group.as_ref()?;
+            (!group.session.id().is_zero()).then(|| {
+                tl_enums::InputGroupCall::InputGroupCall(tl_types::InputGroupCall {
+                    id: group.session.id().to_tl(),
+                    access_hash: group.session.access_hash(),
+                })
+            })
+        })
+    }
+}
+
 impl CallsBackend for LiveSession {
+    fn calls_account(&self) -> u64 {
+        self.box_work.number()
+    }
+
+    fn run_calls_work(&self, job: CallsJob) -> Option<CallsJob> {
+        let mut live = self.clone();
+        self.run_box_work(Some(CALLS_QUEUE), Box::new(move |_| job(&mut live)));
+        None
+    }
+
     fn tick(&mut self, now_ms: u64) {
         self.calls.with_ctrl(|c| c.tick(now_ms));
     }
@@ -5226,19 +5282,10 @@ impl CallsBackend for LiveSession {
 
     fn export_group_call_invite(&mut self, can_self_unmute: bool) -> Result<String, String> {
         // Port of `calls_group_settings.cpp:938-974` (`phone.exportGroupCallInvite`).
-        let input_call = self.calls.with_ctrl(|c| {
-            c.active_group.as_ref().and_then(|g| {
-                (!g.session.id().is_zero()).then(|| {
-                    tl_enums::InputGroupCall::InputGroupCall(tl_types::InputGroupCall {
-                        id: g.session.id().to_tl(),
-                        access_hash: g.session.access_hash(),
-                    })
-                })
-            })
-        });
-        let Some(call) = input_call else {
+        let Some(call) = self.input_group_call() else {
             return Err("No active group call to export an invite link for.".to_owned());
         };
+        let asked = call.clone();
         let rpc = self.runtime().rpc().clone();
         let handle = self.runtime().tokio_handle().clone();
         let tl_enums::phone::ExportedGroupCallInvite::ExportedGroupCallInvite(resp) =
@@ -5253,6 +5300,10 @@ impl CallsBackend for LiveSession {
                 .await
             })?;
         let link = resp.link;
+        if self.input_group_call() != Some(asked) {
+            // Another call by now: the link is not of this one.
+            return Ok(link);
+        }
         self.calls.with_ctrl(|c| {
             if let Some(group) = c.active_group.as_mut() {
                 if can_self_unmute {
@@ -5269,17 +5320,7 @@ impl CallsBackend for LiveSession {
     fn invite_to_group_call(&mut self, user_ids: &[PeerId]) -> Result<Vec<PeerId>, String> {
         // Port of `GroupCall::inviteUsers` (`calls_group_call.cpp:53, 4086-4155`),
         // chunking requests into slices of `MAX_INVITE_PER_SLICE` (10) `InputUser`s.
-        let input_call = self.calls.with_ctrl(|c| {
-            c.active_group.as_ref().and_then(|g| {
-                (!g.session.id().is_zero()).then(|| {
-                    tl_enums::InputGroupCall::InputGroupCall(tl_types::InputGroupCall {
-                        id: g.session.id().to_tl(),
-                        access_hash: g.session.access_hash(),
-                    })
-                })
-            })
-        });
-        let Some(call) = input_call else {
+        let Some(call) = self.input_group_call() else {
             return Err("No active group call to invite users to.".to_owned());
         };
         if user_ids.is_empty() {
@@ -5351,6 +5392,13 @@ impl CallsBackend for LiveSession {
         join_as: PeerId,
     ) -> Result<bool, String> {
         // Port of `GroupCall::saveDefaultJoinAs` (`calls_group_call.cpp:1586-1592`).
+        if !crate::box_work::may_wait() {
+            self.do_call_action(ChatAction::JoinCallAs, move |live| {
+                live.save_default_group_call_join_as(group_peer_id, join_as)
+                    .map(drop)
+            });
+            return Ok(true);
+        }
         let (peer_tl, join_as_tl) = read_session_sync(self.runtime(), |s| {
             (
                 input_peer_for(s, to_data_peer(group_peer_id)),
@@ -5379,17 +5427,21 @@ impl CallsBackend for LiveSession {
 
     fn start_scheduled_group_call(&mut self) -> Result<(), String> {
         // Port of `GroupCall::startScheduledNow` (`calls_group_call.cpp:2262-2271`).
-        let input_call = self.calls.with_ctrl(|c| {
-            c.active_group.as_ref().and_then(|g| {
-                (!g.session.id().is_zero()).then(|| {
-                    tl_enums::InputGroupCall::InputGroupCall(tl_types::InputGroupCall {
-                        id: g.session.id().to_tl(),
-                        access_hash: g.session.access_hash(),
-                    })
-                })
-            })
-        });
-        let Some(call) = input_call else {
+        if !crate::box_work::may_wait() {
+            let Some(clicked) = self.input_group_call() else {
+                return Err("No active scheduled group call to start.".to_owned());
+            };
+            self.do_call_action(ChatAction::StartCall, move |live| {
+                // It was started by the click before, or this device left it.
+                let waits = live.active_group_call_schedule_date().is_some();
+                if !waits || live.input_group_call() != Some(clicked) {
+                    return Ok(());
+                }
+                live.start_scheduled_group_call()
+            });
+            return Ok(());
+        }
+        let Some(call) = self.input_group_call() else {
             return Err("No active scheduled group call to start.".to_owned());
         };
         let rpc = self.runtime().rpc().clone();
@@ -5411,17 +5463,30 @@ impl CallsBackend for LiveSession {
 
     fn toggle_group_call_start_subscription(&mut self, subscribed: bool) -> Result<(), String> {
         // Port of `GroupCall::toggleScheduleStartSubscribed` (`calls_group_call.cpp:2273-2283`).
-        let input_call = self.calls.with_ctrl(|c| {
-            c.active_group.as_ref().and_then(|g| {
-                (!g.session.id().is_zero()).then(|| {
-                    tl_enums::InputGroupCall::InputGroupCall(tl_types::InputGroupCall {
-                        id: g.session.id().to_tl(),
-                        access_hash: g.session.access_hash(),
-                    })
-                })
-            })
-        });
-        let Some(call) = input_call else {
+        if !crate::box_work::may_wait() {
+            let Some(clicked) = self.input_group_call() else {
+                return Err("No active scheduled group call to toggle subscription for.".to_owned());
+            };
+            let mark = (clicked.clone(), subscribed);
+            self.calls
+                .with_ctrl(|c| c.clicked_reminders.push(mark.clone()));
+            self.do_call_action(ChatAction::CallReminder, move |live| {
+                let answer = if live.input_group_call() == Some(clicked) {
+                    live.toggle_group_call_start_subscription(subscribed)
+                } else {
+                    Ok(())
+                };
+                live.calls.with_ctrl(|c| {
+                    if let Some(at) = c.clicked_reminders.iter().position(|m| *m == mark) {
+                        c.clicked_reminders.remove(at);
+                    }
+                });
+                answer
+            });
+            self.bridge_state().notify_ui();
+            return Ok(());
+        }
+        let Some(call) = self.input_group_call() else {
             return Err("No active scheduled group call to toggle subscription for.".to_owned());
         };
         let rpc = self.runtime().rpc().clone();
@@ -5502,9 +5567,16 @@ impl CallsBackend for LiveSession {
             .lock()
             .ok()
             .and_then(|c| {
-                c.active_group
-                    .as_ref()
-                    .map(|g| g.session.schedule_start_subscribed())
+                let group = c.active_group.as_ref()?;
+                let id = group.session.id().to_tl();
+                // The last click counts until the server answered it.
+                let clicked = c.clicked_reminders.iter().rev().find(|(call, _)| {
+                    matches!(call, tl_enums::InputGroupCall::InputGroupCall(call) if call.id == id)
+                });
+                Some(clicked.map_or_else(
+                    || group.session.schedule_start_subscribed(),
+                    |(_, subscribed)| *subscribed,
+                ))
             })
             .unwrap_or(false)
     }
@@ -5688,11 +5760,7 @@ impl CallsBackend for LiveSession {
     }
 
     fn join_as_candidates(&self, group_peer_id: PeerId) -> Vec<JoinAsCandidate> {
-        self.calls
-            .inner
-            .lock()
-            .map(|mut c| c.join_as_candidates(group_peer_id))
-            .unwrap_or_default()
+        join_as_candidates(&self.calls.inner, group_peer_id)
     }
 
     fn drain_sound_events(&mut self) -> Vec<BackendSoundEvent> {
@@ -5749,7 +5817,8 @@ pub(crate) fn parse_recent_calls_from_messages(
         };
 
         let dt = unix_to_local_datetime(svc.date);
-        let days_ago = (now_unix.saturating_sub(svc.date)).max(0) as u32 / 86_400;
+        let today = unix_to_local_datetime(now_unix).date;
+        let days_ago = u32::try_from(dt.date.days_to(today)).unwrap_or(0);
         let duration_secs = pc.duration.filter(|&d| d > 0).map(i64::from);
 
         out.push(RecentCallEntry {

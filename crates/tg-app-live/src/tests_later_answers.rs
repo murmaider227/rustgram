@@ -187,7 +187,10 @@ fn questions() -> Vec<LinkQuestion> {
         LinkQuestion::Theme("night".to_owned()),
         LinkQuestion::WallPaper("sky".to_owned()),
         LinkQuestion::Folder("work".to_owned()),
-        LinkQuestion::ContactToken("token".to_owned()),
+        LinkQuestion::ContactToken("token".to_owned(), None),
+        LinkQuestion::FreeMessages(PeerId(PEER_ID), "free".to_owned()),
+        LinkQuestion::PhoneCode("hash".to_owned()),
+        LinkQuestion::ConfirmPhone("hash".to_owned(), "12345".to_owned()),
     ]
 }
 
@@ -207,7 +210,12 @@ fn open(live: &mut LiveSession, question: &LinkQuestion) -> Result<(), String> {
         LinkQuestion::Theme(slug) => live.resolve_cloud_theme(slug).map(drop),
         LinkQuestion::WallPaper(slug) => live.resolve_wallpaper(slug).map(drop),
         LinkQuestion::Folder(slug) => live.check_chatlist_invite(slug).map(drop),
-        LinkQuestion::ContactToken(token) => live.import_contact_token(token).map(drop),
+        LinkQuestion::PhoneCode(hash) => live.send_confirm_phone_code(hash).map(drop),
+        LinkQuestion::ConfirmPhone(hash, code) => live.confirm_phone_code(hash, code).map(drop),
+        LinkQuestion::ContactToken(token, _) => live.import_contact_token(token).map(drop),
+        LinkQuestion::FreeMessages(peer, token) => {
+            live.import_no_paid_messages_token(*peer, token).map(drop)
+        }
     }
 }
 

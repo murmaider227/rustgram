@@ -501,6 +501,7 @@ impl TestHarness {
 
 #[test]
 fn wp53_views_batching_and_extended_media_refresh() {
+    let _background = crate::window_waits::as_background();
     let mut h = TestHarness::new();
     let chan_data = to_data_peer(h.channel_peer);
 

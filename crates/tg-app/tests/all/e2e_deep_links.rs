@@ -612,7 +612,10 @@ fn e2e_deep_links_resolve_invite_preview_share_settings_and_instant_view() {
         .workspace
         .controller_mut()
         .open_link(iv_url);
-    step_n(&mut harness, 4);
+    crate::send_wait::wait_screen(&mut harness, "the page", |harness| {
+        let host = harness.state_mut().workspace.webview_host_mut();
+        host.instant_view().is_some()
+    });
     assert!(
         harness
             .state_mut()
@@ -659,6 +662,16 @@ fn e2e_deep_links_resolve_invite_preview_share_settings_and_instant_view() {
         .workspace
         .controller_mut()
         .open_link("tg://setlanguage?lang=pirate");
+    // The question comes with the answer of the server.
+    for _ in 0..500 {
+        step_n(&mut harness, 1);
+        let controller = harness.state_mut().workspace.controller_mut();
+        let settings = controller.main_widget_mut().settings_mut();
+        if settings.is_some_and(|s| s.language.pending_prompt.is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     step_n(&mut harness, 4);
     let settings_ctrl = harness
         .state_mut()
@@ -826,10 +839,10 @@ fn e2e_deep_links_resolve_invite_preview_share_settings_and_instant_view() {
         "clicking Send in ShareBox must close ShareBox"
     );
     assert_eq!(
-        harness
+        crate::common::reaches(1, || harness
             .state()
             .fake
-            .invoked_count(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID),
+            .invoked_count(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID)),
         1,
         "confirming ShareBox from media overlay Forward must call MediaBackend::forward_item_to"
     );

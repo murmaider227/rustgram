@@ -5,8 +5,7 @@
 //! and `Telegram/SourceFiles/window/window_main_menu.style`.
 
 use egui::{
-    Area, Color32, CursorIcon, Frame, Id, Key, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder,
-    Vec2,
+    Area, Color32, CursorIcon, Frame, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::icons::paint_style_icon;
@@ -340,6 +339,11 @@ impl MainMenu {
             .filter(|a| !a.is_active && !a.unread_muted)
             .fold(0u32, |acc, item| acc.saturating_add(item.unread_count));
 
+        let over = tg_ui::over::Over::page(ctx, "tg_main_menu");
+        let bot_menu_open = self
+            .bot_menu
+            .as_ref()
+            .is_some_and(|(_, state)| state.is_open());
         // Backdrop scrim covering everything to the right of the drawer.
         Area::new(Id::unique("tg_main_menu_backdrop"))
             .order(Order::Middle)
@@ -347,16 +351,12 @@ impl MainMenu {
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter().rect_filled(rect, 0.0, palette.layer_backdrop);
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     action = Some(MainMenuAction::Close);
                 }
             });
 
-        let bot_menu_open = self
-            .bot_menu
-            .as_ref()
-            .is_some_and(|(_, state)| state.is_open());
-        if !bot_menu_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if over.back() {
             action = Some(MainMenuAction::Close);
         }
 

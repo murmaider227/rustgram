@@ -4,8 +4,6 @@
 //! - `Telegram/SourceFiles/info/profile/info_profile_birthday_effect.h` & `.cpp`
 //! - `Telegram/SourceFiles/ui/effects/fireworks_animation.h` & `.cpp`
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use tg_ui::fonts::family_semibold;
 use tg_ui::tg_style::st;
@@ -46,32 +44,19 @@ pub const CONFETTI_PALETTE: [Color32; 6] = [
     Color32::from_rgb(0x6C, 0xB8, 0x59),
 ];
 
-/// Returns today's calendar `(year, month, day)` in UTC from `SystemTime::now()`.
-///
-/// Uses Howard Hinnant's civil-from-days algorithm with zero external dependencies.
+/// Today's `(year, month, day)` here: a birthday begins at the local midnight
+/// (`Data::IsBirthdayToday`).
 #[must_use]
-pub fn current_utc_ymd() -> (u16, u8, u8) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    ymd_from_unix_secs(secs)
+pub fn current_local_ymd() -> (u16, u8, u8) {
+    ymd_from_unix_secs(tg_app_core::dates::now_unix())
 }
 
-/// Converts a Unix timestamp in seconds into `(year, month, day)` (`month: 1..=12`, `day: 1..=31`).
+/// The local `(year, month, day)` of a Unix timestamp (`month: 1..=12`, `day: 1..=31`).
 #[must_use]
 pub fn ymd_from_unix_secs(secs: i64) -> (u16, u8, u8) {
-    let z = secs.div_euclid(86_400) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = (y + i64::from(m <= 2)).clamp(1, i64::from(u16::MAX)) as u16;
-    (year, m as u8, d as u8)
+    let date = tg_app_core::dates::local_date(secs);
+    let year = u16::try_from(date.year.max(1)).unwrap_or(u16::MAX);
+    (year, date.month, date.day)
 }
 
 /// Returns `true` when `birthday` matches the given `(month, day)`.
@@ -539,7 +524,11 @@ mod tests {
         };
         assert_eq!(birthday_age(no_year, 2026), 0);
         // 2026-11-24 00:00:00 UTC
-        assert_eq!(ymd_from_unix_secs(1_795_478_400), (2026, 11, 24));
+        // The local midnight, whatever the zone of the machine is.
+        let offset = tg_history::datetime::local_utc_offset_secs(1_795_478_400);
+        let midnight = 1_795_478_400 - i64::from(offset);
+        assert_eq!(ymd_from_unix_secs(midnight), (2026, 11, 24));
+        assert_eq!(ymd_from_unix_secs(midnight - 1), (2026, 11, 23));
     }
 
     #[test]

@@ -561,6 +561,39 @@ pub struct SavedStarGift {
 }
 
 impl SavedStarGift {
+    /// Names this copy: two gifts of one kind have the same [`StarGift::id`]
+    /// (`Data::SavedStarGiftId`).
+    #[must_use]
+    pub fn copy_key(&self) -> u64 {
+        // Marks a number that is not the id of a gift.
+        const COPY: u64 = 1 << 63;
+        match self.manage_id {
+            _ if self.info.unique.is_some() => self.info.id,
+            Some(SavedStarGiftId::User(msg)) => COPY | msg.0 as u64,
+            Some(SavedStarGiftId::Chat { saved_id, .. }) => COPY | (1 << 62) | saved_id,
+            Some(SavedStarGiftId::Slug) | None => self.info.id,
+        }
+    }
+
+    /// Whether `key` is this copy, or its kind.
+    #[must_use]
+    pub fn is_called(&self, key: u64) -> bool {
+        self.copy_key() == key || self.info.id == key
+    }
+
+    /// Whether `key` means this copy; the id of the kind does when it is the only one in `among`.
+    #[must_use]
+    pub fn find_copy<'a>(
+        mut among: impl Iterator<Item = &'a Self> + Clone,
+        key: u64,
+    ) -> Option<&'a Self> {
+        if let Some(copy) = among.clone().find(|gift| gift.copy_key() == key) {
+            return Some(copy);
+        }
+        let only = among.find(|gift| gift.info.id == key)?;
+        among.all(|gift| gift.info.id != key).then_some(only)
+    }
+
     /// Computes the current [`StarGiftLifecycleState`] for this saved gift.
     pub fn lifecycle_state(&self) -> StarGiftLifecycleState {
         if self.refunded {

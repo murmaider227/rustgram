@@ -872,6 +872,10 @@ impl AudioPlayerBar {
         let active_fg = colors.color_or("mediaPlayerActiveFg", MEDIA_PLAYER_ACTIVE_FG);
         let inactive_fg = colors.color_or("mediaPlayerInactiveFg", MEDIA_PLAYER_INACTIVE_FG);
         let popup_pos = Pos2::new(anchor.center().x - 16.0, anchor.max.y + 4.0);
+        let over = tg_ui::over::Over::strip(ctx, "mp_vol_dropdown");
+        if over.back() {
+            self.volume_popup_open = false;
+        }
         Area::new(Id::unique("mp_vol_dropdown"))
             .order(Order::Foreground)
             .fixed_pos(popup_pos)
@@ -911,6 +915,10 @@ impl AudioPlayerBar {
         let divider = colors.color_or("menuSeparatorFg", egui::Color32::GRAY);
         let presets = [0.5_f64, 1.0, 1.5, 1.7, 2.0, 2.5];
         let popup_pos = Pos2::new(anchor.max.x - 74.0, anchor.max.y + 4.0);
+        let over = tg_ui::over::Over::strip(ctx, "mp_speed_dropdown");
+        if over.back() {
+            self.speed_popup_open = false;
+        }
         Area::new(Id::unique("mp_speed_dropdown"))
             .order(Order::Foreground)
             .fixed_pos(popup_pos)

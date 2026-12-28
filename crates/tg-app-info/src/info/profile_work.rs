@@ -11,7 +11,7 @@ use tg_app_core::info::later::{Later, Progress};
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::user_error;
 
-use crate::info::wrap_widget::{InfoWrapEvent, InfoWrapWidget};
+use crate::info::wrap_widget::{InfoSection, InfoWrapEvent, InfoWrapWidget};
 
 /// The cards of a profile; one is open at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,9 @@ pub(super) enum Card {
     DeleteContact,
     DeleteOwnPhoto,
     ContactPhoto,
+    AlbumName,
+    DeleteAlbum,
+    AlbumStories,
 }
 
 /// What the profile does with an answer.
@@ -38,6 +41,8 @@ pub(super) struct ProfileWork {
     removing: Vec<(PeerId, PeerId)>,
     /// "Show as one chat" of a community as it was clicked, until the server answered.
     collapsed: Option<(PeerId, bool)>,
+    /// "Notify me about new gifts" of a channel as it was clicked, until the server answered.
+    gift_notes: Option<(PeerId, bool)>,
 }
 
 impl std::fmt::Debug for ProfileWork {
@@ -118,6 +123,11 @@ impl InfoWrapWidget {
             answer => {
                 if is_open {
                     self.clear_inline_drafts();
+                    if card == Card::AlbumStories
+                        && matches!(self.current_section(), InfoSection::AlbumStories { .. })
+                    {
+                        self.go_back();
+                    }
                 }
                 vec![toast("profile", answer)]
             }
@@ -172,9 +182,44 @@ impl InfoWrapWidget {
         self.start(later);
     }
 
+    /// Makes an album and shows it (`InnerWidget::albumAdded`).
+    pub(super) fn ask_new_album(
+        &mut self,
+        backend: &mut dyn InfoBackend,
+        peer: PeerId,
+        name: String,
+    ) {
+        let work = self.work_mut();
+        if work.busy.is_some() {
+            return;
+        }
+        work.last_number += 1;
+        let number = work.last_number;
+        work.busy = Some((Card::AlbumName, number));
+        let later = Later::ask(backend, Some(peer), move |backend| -> End {
+            let answer = backend.create_story_album(peer, &name);
+            Box::new(move |profile| {
+                if let Ok(album) = answer {
+                    profile.own.album = Some(album);
+                    profile.own.new_album = Some(album);
+                }
+                let answer = answer.map(|_| format!("Album \"{name}\" created"));
+                profile.card_saved(Card::AlbumName, number, answer)
+            })
+        });
+        self.start(later);
+    }
+
     /// Whether `card` is being saved.
     pub(super) fn is_card_busy(&self) -> bool {
         self.work.busy.is_some()
+    }
+
+    /// The page with the stories of an album was left while they are saved: the answer is told.
+    pub(super) fn album_stories_closed(&mut self) {
+        if matches!(self.work.busy, Some((Card::AlbumStories, _))) {
+            self.card_closed();
+        }
     }
 
     /// The card was closed.
@@ -209,6 +254,40 @@ impl InfoWrapWidget {
             })
         });
         self.start(later);
+    }
+
+    /// Switches the notifications about new gifts of a channel.
+    pub(super) fn ask_gift_notes(
+        &mut self,
+        backend: &mut dyn InfoBackend,
+        channel: PeerId,
+        enabled: bool,
+    ) {
+        self.work_mut().gift_notes = Some((channel, enabled));
+        let later = Later::ask(backend, Some(channel), move |backend| -> End {
+            let answer = backend.toggle_chat_star_gift_notifications(channel, enabled);
+            let answer = answer.map(|enabled| {
+                if enabled {
+                    tg_lang::tr::lng_peer_gifts_notify_enabled()
+                } else {
+                    "Channel gift notifications disabled".to_owned()
+                }
+            });
+            Box::new(move |profile| {
+                let work = profile.work_mut();
+                if work.gift_notes == Some((channel, enabled)) {
+                    work.gift_notes = None;
+                }
+                vec![toast("gifts", answer)]
+            })
+        });
+        self.start(later);
+    }
+
+    /// The notifications about gifts as they were clicked last.
+    pub(super) fn clicked_gift_notes(&self, channel: PeerId) -> Option<bool> {
+        let (id, enabled) = self.work.gift_notes?;
+        (id == channel).then_some(enabled)
     }
 
     /// "Show as one chat" as it was clicked last.

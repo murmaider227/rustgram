@@ -394,6 +394,37 @@ impl UtcDateTime {
     }
 }
 
+/// The texts of dates in the language and the time zone of the program. This crate knows neither, so
+/// the program gives them ([`set_date_texts`]); without them the dates are English and in UTC.
+#[derive(Debug, Clone, Copy)]
+pub struct DateTexts {
+    /// `Statistic::LangDayMonth`.
+    pub day_month: fn(i64) -> String,
+    /// `Statistic::LangDayMonthYear`.
+    pub day_month_year: fn(i64) -> String,
+    /// `Statistic::LangDetailedDayMonth`.
+    pub detailed: fn(i64) -> String,
+    /// `"HH:MM"` under a chart of hours.
+    pub time: fn(i64) -> String,
+}
+
+static DATE_TEXTS: std::sync::OnceLock<DateTexts> = std::sync::OnceLock::new();
+
+/// Installs the [`DateTexts`] of the program; the first ones stay.
+pub fn set_date_texts(texts: DateTexts) {
+    let _ = DATE_TEXTS.set(texts);
+}
+
+/// `"HH:MM"` under a chart of hours (`Data::StatisticalChart::measure`).
+#[must_use]
+pub fn time_label(seconds: i64) -> String {
+    if let Some(texts) = DATE_TEXTS.get() {
+        return (texts.time)(seconds);
+    }
+    let dt = UtcDateTime::from_unix_seconds(seconds);
+    format!("{:02}:{:02}", dt.hour, dt.minute)
+}
+
 /// Short English month name (`"Jan"`..`"Dec"`).
 #[must_use]
 pub const fn month_short(month: u8) -> &'static str {
@@ -429,30 +460,39 @@ pub const fn weekday_short(weekday: u8) -> &'static str {
     }
 }
 
-/// Formats a UTC timestamp in seconds as `"D Mon YYYY"` (e.g. `"15 Nov 2023"`).
+/// Formats a timestamp in seconds as `"D Mon YYYY"` (e.g. `"15 Nov 2023"`).
 ///
 /// Port of `Statistic::LangDayMonthYear`.
 #[must_use]
 pub fn lang_day_month_year(seconds: i64) -> String {
+    if let Some(texts) = DATE_TEXTS.get() {
+        return (texts.day_month_year)(seconds);
+    }
     let dt = UtcDateTime::from_unix_seconds(seconds);
     format!("{} {} {}", dt.day, month_short(dt.month), dt.year)
 }
 
-/// Formats a UTC timestamp in seconds as `"D Mon"` (e.g. `"15 Nov"`).
+/// Formats a timestamp in seconds as `"D Mon"` (e.g. `"15 Nov"`).
 ///
 /// Port of `Statistic::LangDayMonth`.
 #[must_use]
 pub fn lang_day_month(seconds: i64) -> String {
+    if let Some(texts) = DATE_TEXTS.get() {
+        return (texts.day_month)(seconds);
+    }
     let dt = UtcDateTime::from_unix_seconds(seconds);
     format!("{} {}", dt.day, month_short(dt.month))
 }
 
-/// Formats a UTC timestamp in seconds with weekday and optional time.
+/// Formats a timestamp in seconds with weekday and optional time.
 ///
 /// Port of `Statistic::LangDetailedDayMonth`.
 #[must_use]
 pub fn lang_detailed_day_month(seconds: i64) -> String {
     const ONE_DAY: i64 = 3600 * 24;
+    if let Some(texts) = DATE_TEXTS.get() {
+        return (texts.detailed)(seconds);
+    }
     let dt = UtcDateTime::from_unix_seconds(seconds);
     if dt.hour != 0 || dt.minute != 0 {
         if seconds < ONE_DAY {

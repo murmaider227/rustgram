@@ -9,8 +9,8 @@
 
 use egui::accesskit::Role;
 use egui::{
-    Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Order, Pos2, Rect,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Id, Order, Pos2, Rect, ScrollArea,
+    Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use tg_app_core::core_types::dto::engagement::{
     DEFAULT_CHAT_READ_MARK_SIZE_THRESHOLD, DEFAULT_READ_DATE_EXPIRE_PERIOD_SECS, MessageAuthorInfo,
@@ -31,6 +31,8 @@ use crate::history::theme::HistoryColors;
 
 /// Menu item action IDs emitted by read-receipt and channel-author context-menu rows.
 pub const MENU_ID_SEEN_BY: &str = "wp61_seen_by";
+/// The row while the server is asked; it does nothing.
+pub const MENU_ID_LOADING: &str = "wp61_loading";
 /// Menu item action ID for 1:1 DM `"Read at HH:MM"` / `"read · show when"`.
 pub const MENU_ID_READ_AT: &str = "wp61_read_at";
 /// Menu item action ID for channel `"Sent by {user}"` (`channels.getMessageAuthor`).
@@ -49,92 +51,130 @@ pub struct ContextMenuEngagementInfo {
     pub dm_read_date: Option<OutboxReadDateStatus>,
     /// Channel post author resolved via `channels.getMessageAuthor`, if available.
     pub message_author: Option<MessageAuthorInfo>,
+    /// Who read the message, or when, is still on its way.
+    pub is_loading: bool,
+}
+
+/// What the server knows about a message and its menu shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadQuestion {
+    /// When the other person read it.
+    Date,
+    /// Who of a group read it.
+    Readers,
+    /// Who wrote a post of a channel.
+    Author,
+}
+
+/// What can be asked about `msg` ([`who_read_exists_for_dm`], [`who_read_exists_for_group`]).
+fn question_about(
+    peer: &HistoryPeerInfo,
+    msg: &HistoryMessage,
+    now_unix: i64,
+) -> Option<ReadQuestion> {
+    if msg.is_service() {
+        return None;
+    }
+    // Effective "now": clamp to at least `msg.date_unix + 60` when running against synthetic
+    // fixture timestamps so expiry checks stay deterministic regardless of wall clock.
+    let effective_now = now_unix.max(i64::from(msg.date_unix) + 60);
+    let unseen = !msg.is_read || msg.is_sending;
+    let (question, exists) = match peer.summary.kind {
+        PeerKind::User => {
+            let is_bot = peer.summary.status.eq_ignore_ascii_case("bot");
+            let exists = who_read_exists_for_dm(
+                msg.outgoing,
+                unseen,
+                peer.summary.is_saved_messages,
+                is_bot,
+                false,
+                false,
+                i64::from(msg.date_unix),
+                effective_now,
+                DEFAULT_READ_DATE_EXPIRE_PERIOD_SECS,
+            );
+            (ReadQuestion::Date, exists)
+        }
+        PeerKind::Group => {
+            // Estimate group size conservatively when exact count is not embedded in PeerSummary.
+            let approx_members = parse_member_count_from_status(&peer.summary.status)
+                .unwrap_or(10)
+                .max(1);
+            let exists = who_read_exists_for_group(
+                msg.outgoing,
+                unseen,
+                false,
+                false,
+                approx_members,
+                DEFAULT_CHAT_READ_MARK_SIZE_THRESHOLD,
+                i64::from(msg.date_unix),
+                effective_now,
+                DEFAULT_READ_DATE_EXPIRE_PERIOD_SECS,
+            );
+            (ReadQuestion::Readers, exists)
+        }
+        PeerKind::Channel => (ReadQuestion::Author, msg.is_post),
+    };
+    exists.then_some(question)
 }
 
 impl ContextMenuEngagementInfo {
-    /// Resolves read-receipt and channel-author metadata for `(peer, msg)` once when opening the
-    /// context menu, applying tdesktop's exact [`who_read_exists_for_dm`] /
-    /// [`who_read_exists_for_group`] eligibility gates.
+    /// The rows while the server is asked, and what to ask it on a thread that may wait; `None`
+    /// when there is nothing to ask.
     #[must_use]
-    pub fn resolve(
+    pub fn begin(
         peer: &HistoryPeerInfo,
         msg: &HistoryMessage,
         now_unix: i64,
+    ) -> (
+        Self,
+        Option<impl FnOnce(&dyn HistoryBackend) -> Self + Send + 'static>,
+    ) {
+        let question = question_about(peer, msg, now_unix);
+        let info = Self {
+            peer_id: peer.summary.id,
+            msg_id: msg.id,
+            is_loading: matches!(question, Some(ReadQuestion::Date | ReadQuestion::Readers)),
+            ..Self::default()
+        };
+        let (peer_id, msg_id) = (info.peer_id, info.msg_id);
+        let ask = question
+            .map(|question| move |b: &dyn HistoryBackend| Self::ask(question, peer_id, msg_id, b));
+        (info, ask)
+    }
+
+    /// Asks the server `question`; what it does not tell has no row.
+    fn ask(
+        question: ReadQuestion,
+        peer_id: PeerId,
+        msg_id: MsgId,
         backend: &dyn HistoryBackend,
     ) -> Self {
         let mut info = Self {
-            peer_id: peer.summary.id,
-            msg_id: msg.id,
-            group_readers: None,
-            dm_read_date: None,
-            message_author: None,
+            peer_id,
+            msg_id,
+            ..Self::default()
         };
-
-        if msg.is_service() {
-            return info;
-        }
-
-        // Effective "now": clamp to at least `msg.date_unix + 60` when running against synthetic
-        // fixture timestamps so expiry checks stay deterministic regardless of wall clock.
-        let effective_now = now_unix.max(i64::from(msg.date_unix) + 60);
-        let unseen = !msg.is_read || msg.is_sending;
-
-        match peer.summary.kind {
-            PeerKind::User => {
-                let is_bot = peer.summary.status.eq_ignore_ascii_case("bot");
-                let eligible = who_read_exists_for_dm(
-                    msg.outgoing,
-                    unseen,
-                    peer.summary.is_saved_messages,
-                    is_bot,
-                    false,
-                    false,
-                    i64::from(msg.date_unix),
-                    effective_now,
-                    DEFAULT_READ_DATE_EXPIRE_PERIOD_SECS,
-                );
-                if eligible
-                    && let Ok(status) = backend.get_outbox_read_date(peer.summary.id, msg.id)
-                    && !matches!(
-                        status,
-                        OutboxReadDateStatus::TooOld | OutboxReadDateStatus::Unavailable
-                    )
-                {
-                    info.dm_read_date = Some(status);
-                }
+        match question {
+            ReadQuestion::Date => {
+                info.dm_read_date =
+                    backend
+                        .get_outbox_read_date(peer_id, msg_id)
+                        .ok()
+                        .filter(|status| {
+                            !matches!(
+                                status,
+                                OutboxReadDateStatus::TooOld | OutboxReadDateStatus::Unavailable
+                            )
+                        });
             }
-            PeerKind::Group => {
-                // Estimate group size conservatively when exact count is not embedded in PeerSummary.
-                let approx_members = parse_member_count_from_status(&peer.summary.status)
-                    .unwrap_or(10)
-                    .max(1);
-                let eligible = who_read_exists_for_group(
-                    msg.outgoing,
-                    unseen,
-                    false,
-                    false,
-                    approx_members,
-                    DEFAULT_CHAT_READ_MARK_SIZE_THRESHOLD,
-                    i64::from(msg.date_unix),
-                    effective_now,
-                    DEFAULT_READ_DATE_EXPIRE_PERIOD_SECS,
-                );
-                if eligible
-                    && let Ok(readers) =
-                        backend.get_message_read_participants(peer.summary.id, msg.id)
-                {
-                    info.group_readers = Some(readers);
-                }
+            ReadQuestion::Readers => {
+                info.group_readers = backend.get_message_read_participants(peer_id, msg_id).ok();
             }
-            PeerKind::Channel => {
-                if msg.is_post
-                    && let Ok(author) = backend.get_message_author(peer.summary.id, msg.id)
-                {
-                    info.message_author = Some(author);
-                }
+            ReadQuestion::Author => {
+                info.message_author = backend.get_message_author(peer_id, msg_id).ok();
             }
         }
-
         info
     }
 
@@ -143,6 +183,14 @@ impl ContextMenuEngagementInfo {
     pub fn append_menu_items(&self, items: &mut Vec<MenuItem>, reference_now_unix: i64) {
         let mut added_section = false;
 
+        if self.is_loading {
+            if !items.is_empty() {
+                items.push(MenuItem::Separator);
+            }
+            let label = tr::lng_context_seen_loading();
+            items.push(MenuItem::action(MENU_ID_LOADING, label).disabled());
+            return;
+        }
         if let Some(ref readers) = self.group_readers {
             if !items.is_empty() {
                 items.push(MenuItem::Separator);
@@ -198,39 +246,8 @@ pub fn format_dm_read_date_label(status: OutboxReadDateStatus, reference_now_uni
 /// (`api_who_reacted.cpp`): "today at 11:02", "yesterday at 11:02", or "Nov 21 at 11:02".
 #[must_use]
 pub fn format_read_timestamp(date_unix: i32, reference_now_unix: i64) -> String {
-    use tg_history::datetime::{LocalDateTime, format_time_short};
-    let ts = i64::from(date_unix).max(0);
-    let read = LocalDateTime::from_unix_local(ts);
-    let now = LocalDateTime::from_unix_local(reference_now_unix.max(ts));
-    let time = format_time_short(read);
-    let read_day = read.to_local_epoch_secs().div_euclid(86_400);
-    let now_day = now.to_local_epoch_secs().div_euclid(86_400);
-    if read_day == now_day {
-        tr::lng_mediaview_today(&time)
-    } else if read_day + 1 == now_day {
-        tr::lng_mediaview_yesterday(&time)
-    } else {
-        tr::lng_mediaview_date_time(&day_of_month_short(read.date.month, read.date.day), &time)
-    }
-}
-
-/// `langDayOfMonthShort`: short month name and day (`lng_month_day`).
-fn day_of_month_short(month: u8, day: u8) -> String {
-    let name = match month {
-        1 => tr::lng_month1_small(),
-        2 => tr::lng_month2_small(),
-        3 => tr::lng_month3_small(),
-        4 => tr::lng_month4_small(),
-        5 => tr::lng_month5_small(),
-        6 => tr::lng_month6_small(),
-        7 => tr::lng_month7_small(),
-        8 => tr::lng_month8_small(),
-        9 => tr::lng_month9_small(),
-        10 => tr::lng_month10_small(),
-        11 => tr::lng_month11_small(),
-        _ => tr::lng_month12_small(),
-    };
-    tr::lng_month_day(&name, &day.to_string())
+    let read = i64::from(date_unix).max(0);
+    tg_app_core::dates::read_date_at(read, reference_now_unix.max(read))
 }
 
 fn parse_member_count_from_status(status: &str) -> Option<i32> {
@@ -299,6 +316,10 @@ impl SeenByModalWidget {
 
     fn show_inner(&mut self, ui: &mut Ui, full_rect: Rect, colors: &HistoryColors) -> bool {
         let mut closed = false;
+        let over = tg_ui::over::Over::page(
+            ui.ctx(),
+            ("tg_seen_by_modal", self.peer_id.0, self.msg_id.0),
+        );
 
         // Scrim backdrop
         let backdrop_resp = ui.interact(
@@ -311,7 +332,7 @@ impl SeenByModalWidget {
             CornerRadius::ZERO,
             Color32::from_rgba_unmultiplied(0, 0, 0, 110),
         );
-        if backdrop_resp.clicked() || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+        if over.beside(backdrop_resp.clicked()) || over.back() {
             closed = true;
         }
 
@@ -513,7 +534,7 @@ mod tests {
         assert_eq!(
             format_read_timestamp(base + 3720 - 3 * 86_400, now),
             tr::lng_mediaview_date_time(
-                &day_of_month_short(old.date.month, old.date.day),
+                &tr::lng_month_day(&tr::lng_month11_small(), &old.date.day.to_string()),
                 &local(base + 3720)
             )
         );

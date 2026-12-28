@@ -1027,7 +1027,7 @@ fn admin_log_filters_and_admin_selection() {
         ),
     );
 
-    let admins = live.admin_log_admins(chan_peer);
+    let admins = crate::window_waits::once_loaded(&live, || live.admin_log_admins(chan_peer));
     assert_eq!(admins.len(), 2);
     assert_eq!(admins[0].role, "Founder");
     assert_eq!(admins[1].peer_id, admin_peer);
@@ -1104,7 +1104,8 @@ fn admin_log_filters_and_admin_selection() {
         admin_ids: Some(vec![admin_peer]),
         search_query: "Build".to_owned(),
     };
-    let entries = live.admin_log_entries(chan_peer, &filter);
+    let entries =
+        crate::window_waits::once_loaded(&live, || live.admin_log_entries(chan_peer, &filter));
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].flag, AdminLogFilterFlags::EDIT);
     assert_eq!(entries[0].before_text.as_deref(), Some("old text"));

@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, mpsc};
 
-use egui::{Color32, Context, Key, Pos2, Rect, RichText, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, Context, Pos2, Rect, RichText, TextureHandle, TextureOptions, Vec2};
 use image::RgbaImage;
 use tg_app_core::themes::backend::{
     CloudThemeInstallRequest, CloudThemeRecord, CloudWallPaperRecord, ThemesBackend,
@@ -226,6 +226,7 @@ impl ThemeLinkBox {
         colors: &dyn tg_ui::stand_in::Colors,
     ) -> Option<LinkAction> {
         self.poll(ctx);
+        let over = tg_ui::over::Over::page(ctx, "tg_theme_link_box");
         let mut action = None;
         let screen = ctx.content_rect();
         let area = egui::Area::new(egui::Id::unique("tg_theme_link_box"))
@@ -326,8 +327,8 @@ impl ThemeLinkBox {
                 tr::lng_cancel()
             };
             let close = button(ui, "close", label);
-            let outside = backdrop.clicked() && !body.clicked();
-            if close || outside || ui.input(|i| i.key_pressed(Key::Escape)) {
+            let outside = over.beside(backdrop.clicked() && !body.clicked());
+            if close || outside || over.back() {
                 action = Some(LinkAction::Close);
             } else if apply
                 && let State::Ready(theme, _) =

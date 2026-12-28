@@ -11,15 +11,18 @@ use egui::{
 use tg_lang::tr;
 use tg_stats::{
     ChartPalette, ChartViewType, OverviewBlock, StatisticalGraph, channel_overview_blocks,
-    format_count_decimal, lang_detailed_day_month, message_overview_block,
-    supergroup_overview_block,
+    format_count_decimal, message_overview_block, supergroup_overview_block,
 };
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::tg_style::st;
 
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
+
+use crate::payments::asking::paint_turning;
 use crate::statistics::backend::{
     ChannelStatsBundle, MessageStatsBundle, PeerDisplayInfo, RecentPostPreview, StatsBackend,
-    SupergroupStatsBundle,
+    SupergroupStatsBundle, ask_stats,
 };
 use crate::statistics::chart_widget::{ChartWidgetState, to_color32, to_color32_alpha};
 use crate::statistics::{paint_stats_icon, strings};
@@ -426,7 +429,8 @@ impl ChannelStatsView {
 
                     if self.recent_posts_visible < self.bundle.recent_posts.len() {
                         ui.add_space(6.0);
-                        if render_show_more_button(ui, &tr::lng_stories_show_more(), palette) {
+                        if render_show_more_button(ui, &tr::lng_stories_show_more(), false, palette)
+                        {
                             self.show_more_recent_posts();
                         }
                     }
@@ -530,7 +534,7 @@ fn render_recent_post_row(ui: &mut Ui, post: &RecentPostPreview, palette: &Chart
         FontId::proportional(13.0),
         to_color32(palette.box_text_fg),
     );
-    let date_label = lang_detailed_day_month(post.date_unix);
+    let date_label = tg_app_core::dates::near_date_time(post.date_unix);
     painter.text(
         Pos2::new(text_left, rect.top() + 30.0),
         Align2::LEFT_TOP,
@@ -692,7 +696,7 @@ impl SupergroupStatsView {
                         render_peer_stat_row(ui, &user, &sub, palette);
                     }
                     if self.top_senders_visible < self.bundle.lists.top_senders.len()
-                        && render_show_more_button(ui, &tr::lng_stories_show_more(), palette)
+                        && render_show_more_button(ui, &tr::lng_stories_show_more(), false, palette)
                     {
                         self.top_senders_visible = self.bundle.lists.top_senders.len();
                     }
@@ -761,6 +765,8 @@ impl SupergroupStatsView {
 // Message & Story Statistics Screen
 // ============================================================================
 
+const MORE_FORWARDS: &str = "more forwards";
+
 /// Stateful view for individual Message or Story Statistics.
 #[derive(Debug, Clone)]
 pub struct MessageStatsView {
@@ -768,6 +774,13 @@ pub struct MessageStatsView {
     pub bundle: MessageStatsBundle,
     /// Interactive charts (`Interactions` + `Reactions by emotion`).
     pub charts: Vec<ChartWidgetState>,
+    work: ViewWork<Self>,
+}
+
+impl HasWork for MessageStatsView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
 }
 
 impl MessageStatsView {
@@ -789,7 +802,11 @@ impl MessageStatsView {
             ChartViewType::Bar,
             palette,
         );
-        Self { bundle, charts }
+        Self {
+            bundle,
+            charts,
+            work: ViewWork::default(),
+        }
     }
 
     /// Re-applies theme colors to all charts.
@@ -800,9 +817,10 @@ impl MessageStatsView {
     }
 
     /// Loads the next paginated slice of public forwards via `backend`.
-    pub fn load_more_public_forwards(&mut self, backend: &dyn StatsBackend) {
+    /// Returns what to tell when it did not come.
+    pub fn load_more_public_forwards(&mut self, backend: &dyn StatsBackend) -> Option<String> {
         if self.bundle.public_forwards_next_offset.is_empty() {
-            return;
+            return None;
         }
         let is_story = self.bundle.post.is_story;
         let id = if is_story {
@@ -811,10 +829,25 @@ impl MessageStatsView {
             self.bundle.post.interaction.message_id
         };
         let offset = self.bundle.public_forwards_next_offset.clone();
-        if let Ok((more, next_offset)) = backend.load_more_public_forwards(id, is_story, &offset) {
-            self.bundle.public_forwards.extend(more);
-            self.bundle.public_forwards_next_offset = next_offset;
-        }
+        let from = offset.clone();
+        ask_stats(
+            self,
+            backend,
+            Asks::List,
+            MORE_FORWARDS,
+            move |backend| backend.load_more_public_forwards(id, is_story, &from),
+            move |view, next| {
+                match next {
+                    Ok((more, next)) if view.bundle.public_forwards_next_offset == offset => {
+                        view.bundle.public_forwards.extend(more);
+                        view.bundle.public_forwards_next_offset = next;
+                    }
+                    Ok(_) => {}
+                    Err(raw) => return Some(user_error::toast_error("public forwards", &raw)),
+                }
+                None
+            },
+        )
     }
 
     /// Renders the message or story statistics screen.
@@ -824,7 +857,8 @@ impl MessageStatsView {
         backend: &dyn StatsBackend,
         palette: &ChartPalette,
         now_ms: i64,
-    ) {
+    ) -> Option<String> {
+        let mut toast = None;
         // Post / Story header preview banner.
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(20, 12))
@@ -867,12 +901,15 @@ impl MessageStatsView {
                     }
                     if !self.bundle.public_forwards_next_offset.is_empty() {
                         ui.add_space(6.0);
-                        if render_show_more_button(ui, &tr::lng_stories_show_more(), palette) {
-                            self.load_more_public_forwards(backend);
+                        let label = tr::lng_stories_show_more();
+                        let loads = self.work.is_running(MORE_FORWARDS);
+                        if render_show_more_button(ui, &label, loads, palette) {
+                            toast = self.load_more_public_forwards(backend);
                         }
                     }
                 });
         }
+        toast
     }
 }
 
@@ -912,9 +949,20 @@ fn render_peer_stat_row(ui: &mut Ui, peer: &PeerDisplayInfo, status: &str, palet
 }
 
 /// Renders a Telegram-style `"Show more"` link row (`st::statisticsShowMoreButton`).
-pub fn render_show_more_button(ui: &mut Ui, label: &str, palette: &ChartPalette) -> bool {
+///
+/// While the next page `loads` a circle turns in its place.
+pub fn render_show_more_button(
+    ui: &mut Ui,
+    label: &str,
+    loads: bool,
+    palette: &ChartPalette,
+) -> bool {
     let avail_w = ui.available_width().max(160.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 34.0), Sense::click());
+    if loads {
+        paint_turning(ui, rect.center(), to_color32(palette.window_active_text_fg));
+        return false;
+    }
     let accent = to_color32(palette.window_active_text_fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

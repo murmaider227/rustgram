@@ -31,7 +31,14 @@ use tg_ui::tg_style::{Icon as StyleIcon, st};
 use tg_ui::tg_theme::{EmbeddedType, Palette as ThemePalette};
 use tg_ui::theme::ThemeManager;
 
-use crate::statistics::backend::{STATS_NOT_AVAILABLE, StatsBackend, StatsPeerKind};
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
+
+use crate::payments::asking::paint_turning;
+use crate::statistics::backend::{
+    BoostStatusBundle, BotEarnBundle, ChannelEarnBundle, ChannelStatsBundle, MessageStatsBundle,
+    STATS_NOT_AVAILABLE, StatsBackend, StatsPeerKind, SupergroupStatsBundle, ask_stats,
+};
 use crate::statistics::boosts::BoostsView;
 use crate::statistics::chart_widget::{to_color32, to_color32_alpha};
 use crate::statistics::earn::{BotEarnView, ChannelEarnView};
@@ -134,7 +141,7 @@ impl StatisticsScreen {
 
 /// Multi-screen statistics controller with lazy screen loading, back stack, and toast feedback.
 pub struct StatisticsScreenHost {
-    backend: Box<dyn StatsBackend>,
+    backend: Arc<dyn StatsBackend>,
     started_at: Instant,
     palette: ChartPalette,
     theme_mode: ThemeMode,
@@ -149,6 +156,35 @@ pub struct StatisticsScreenHost {
     pending_open_affiliate_peer: Option<u64>,
     load_error: Option<String>,
     toast_message: Option<(String, i64)>,
+    work: ViewWork<Self>,
+}
+
+/// What the server sends for one screen.
+enum Page {
+    Channel(Box<ChannelStatsBundle>),
+    Supergroup(Box<SupergroupStatsBundle>),
+    Post(MessageStatsBundle),
+    Boosts(BoostStatusBundle),
+    ChannelEarn(Box<ChannelEarnBundle>),
+    BotEarn(BotEarnBundle),
+}
+
+impl HasWork for StatisticsScreenHost {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+
+    fn settle(&mut self) -> Vec<String> {
+        let ends = self.work.take_ends();
+        let mut notes: Vec<String> = ends.into_iter().filter_map(|end| end(self)).collect();
+        notes.extend(self.message_view.iter_mut().flat_map(HasWork::settle));
+        notes.extend(self.boosts_view.iter_mut().flat_map(HasWork::settle));
+        notes.extend(self.channel_earn_view.iter_mut().flat_map(HasWork::settle));
+        if let Some(view) = self.bot_earn_view.as_mut() {
+            notes.extend(view.withdrawal_prompt.settle());
+        }
+        notes
+    }
 }
 
 impl StatisticsScreenHost {
@@ -156,8 +192,8 @@ impl StatisticsScreenHost {
     #[must_use]
     pub fn new(backend: Box<dyn StatsBackend>, theme_mode: ThemeMode) -> Self {
         let palette = chart_palette_for_mode(theme_mode);
-        let mut host = Self {
-            backend,
+        Self {
+            backend: Arc::from(backend),
             started_at: Instant::now(),
             palette,
             theme_mode,
@@ -172,15 +208,16 @@ impl StatisticsScreenHost {
             pending_open_affiliate_peer: None,
             load_error: None,
             toast_message: None,
-        };
-        host.ensure_screen_loaded(StatisticsScreen::Channel);
-        host
+            work: ViewWork::default(),
+        }
     }
 
     /// Creates a host pre-wired to [`MockStatsBackend`].
     #[must_use]
     pub fn with_mock(theme_mode: ThemeMode) -> Self {
-        Self::new(Box::new(MockStatsBackend::new()), theme_mode)
+        let mut host = Self::new(Box::new(MockStatsBackend::new()), theme_mode);
+        host.ensure_screen_loaded(StatisticsScreen::Channel);
+        host
     }
 
     /// Returns the currently displayed [`StatisticsScreen`].
@@ -237,8 +274,17 @@ impl StatisticsScreenHost {
         self.pending_open_affiliate_peer.take()
     }
 
+    /// Nobody looks at the statistics: what was typed there goes, a cloud password above all.
+    pub fn forget(&mut self) {
+        self.work = ViewWork::default();
+        self.channel_earn_view = None;
+        self.bot_earn_view = None;
+    }
+
     /// Clears cached per-peer views and opens `screen` fresh from the backend.
     pub fn open_screen_fresh(&mut self, screen: StatisticsScreen) {
+        // The chat may be another one: what was asked about the last one is not shown.
+        self.work = ViewWork::default();
         self.channel_view = None;
         self.supergroup_view = None;
         self.message_view = None;
@@ -299,92 +345,119 @@ impl StatisticsScreenHost {
         }
     }
 
+    /// Whether `screen` shows its numbers.
+    fn is_loaded(&self, screen: StatisticsScreen) -> bool {
+        match screen {
+            StatisticsScreen::Channel => self.channel_view.is_some(),
+            StatisticsScreen::Supergroup => self.supergroup_view.is_some(),
+            StatisticsScreen::Message(id) => self.message_view.as_ref().is_some_and(|view| {
+                let post = &view.bundle.post;
+                !post.is_story && post.interaction.message_id == id
+            }),
+            StatisticsScreen::Story(id) => self.message_view.as_ref().is_some_and(|view| {
+                let post = &view.bundle.post;
+                post.is_story && post.interaction.story_id == id
+            }),
+            StatisticsScreen::Boosts => self.boosts_view.is_some(),
+            StatisticsScreen::ChannelEarn => self.channel_earn_view.is_some(),
+            StatisticsScreen::BotEarn => self.bot_earn_view.is_some(),
+        }
+    }
+
+    /// A screen that was opened: it is asked for at once, also after a failure.
     fn ensure_screen_loaded(&mut self, screen: StatisticsScreen) {
         self.load_error = None;
-        match screen {
-            StatisticsScreen::Channel => {
-                if self.channel_view.is_none() {
-                    match self.backend.channel_statistics() {
-                        Ok(bundle) => {
-                            self.channel_view = Some(ChannelStatsView::new(bundle, &self.palette));
-                        }
-                        Err(err) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("statistics", &err))
-                        }
-                    }
-                }
-            }
-            StatisticsScreen::Supergroup => {
-                if self.supergroup_view.is_none() {
-                    match self.backend.supergroup_statistics() {
-                        Ok(bundle) => {
-                            self.supergroup_view =
-                                Some(SupergroupStatsView::new(bundle, &self.palette));
-                        }
-                        Err(err) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("statistics", &err))
-                        }
-                    }
-                }
-            }
-            StatisticsScreen::Message(id) => match self.backend.message_statistics(id) {
-                Ok(bundle) => {
-                    self.message_view = Some(MessageStatsView::new(bundle, &self.palette));
-                }
-                Err(err) => {
-                    self.load_error = Some(tg_app_core::user_error::box_error("statistics", &err))
-                }
+        let is_post = matches!(
+            screen,
+            StatisticsScreen::Message(_) | StatisticsScreen::Story(_)
+        );
+        if is_post {
+            self.message_view = None;
+        }
+        let key = format!("{screen:?}");
+        if self.is_loaded(screen) || self.work.is_running(&key) {
+            return;
+        }
+        self.work.retry_now(&key);
+        self.load_screen(screen);
+    }
+
+    fn load_screen(&mut self, screen: StatisticsScreen) {
+        let backend = Arc::clone(&self.backend);
+        let key = format!("{screen:?}");
+        let asked = key.clone();
+        ask_stats(
+            self,
+            backend.as_ref(),
+            Asks::List,
+            &key,
+            move |backend| match screen {
+                StatisticsScreen::Channel => backend
+                    .channel_statistics()
+                    .map(|page| Page::Channel(Box::new(page))),
+                StatisticsScreen::Supergroup => backend
+                    .supergroup_statistics()
+                    .map(|page| Page::Supergroup(Box::new(page))),
+                StatisticsScreen::Message(id) => backend.message_statistics(id).map(Page::Post),
+                StatisticsScreen::Story(id) => backend.story_statistics(id).map(Page::Post),
+                StatisticsScreen::Boosts => backend.boost_status().map(Page::Boosts),
+                StatisticsScreen::ChannelEarn => backend
+                    .channel_earn()
+                    .map(|page| Page::ChannelEarn(Box::new(page))),
+                StatisticsScreen::BotEarn => backend.bot_earn().map(Page::BotEarn),
             },
-            StatisticsScreen::Story(id) => match self.backend.story_statistics(id) {
-                Ok(bundle) => {
-                    self.message_view = Some(MessageStatsView::new(bundle, &self.palette));
+            move |host, page| {
+                host.work
+                    .loaded(&asked, page.as_ref().err().map(String::as_str));
+                let is_shown = host.active_screen == screen;
+                match page {
+                    Ok(page) => {
+                        if is_shown {
+                            host.load_error = None;
+                        }
+                        host.show_page(page, is_shown);
+                    }
+                    Err(raw) if is_shown => {
+                        host.load_error = Some(user_error::box_error("statistics", &raw));
+                    }
+                    Err(_) => {}
                 }
-                Err(err) => {
-                    self.load_error = Some(tg_app_core::user_error::box_error("statistics", &err))
-                }
+                None
             },
-            StatisticsScreen::Boosts => {
-                if self.boosts_view.is_none() {
-                    match self.backend.boost_status() {
-                        Ok(bundle) => {
-                            self.boosts_view = Some(BoostsView::new(bundle));
-                        }
-                        Err(err) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("statistics", &err))
-                        }
-                    }
-                }
+        );
+    }
+
+    fn show_page(&mut self, page: Page, is_shown: bool) {
+        let palette = &self.palette;
+        match page {
+            Page::Channel(page) => self.channel_view = Some(ChannelStatsView::new(*page, palette)),
+            Page::Supergroup(page) => {
+                self.supergroup_view = Some(SupergroupStatsView::new(*page, palette));
             }
-            StatisticsScreen::ChannelEarn => {
-                if self.channel_earn_view.is_none() {
-                    match self.backend.channel_earn() {
-                        Ok(bundle) => {
-                            self.channel_earn_view =
-                                Some(ChannelEarnView::new(bundle, &self.palette));
-                        }
-                        Err(err) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("statistics", &err))
-                        }
-                    }
-                }
+            // One view shows all posts: a late answer must not take the place of another post.
+            Page::Post(page) if is_shown => {
+                self.message_view = Some(MessageStatsView::new(page, palette));
             }
-            StatisticsScreen::BotEarn => {
-                if self.bot_earn_view.is_none() {
-                    match self.backend.bot_earn() {
-                        Ok(bundle) => {
-                            self.bot_earn_view = Some(BotEarnView::new(bundle, &self.palette));
-                        }
-                        Err(err) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("statistics", &err))
-                        }
-                    }
-                }
+            Page::Post(_) => {}
+            Page::Boosts(page) => self.boosts_view = Some(BoostsView::new(page)),
+            Page::ChannelEarn(page) => {
+                self.channel_earn_view = Some(ChannelEarnView::new(*page, palette));
             }
+            Page::BotEarn(page) => self.bot_earn_view = Some(BotEarnView::new(page, palette)),
+        }
+    }
+
+    /// Asks again for a screen that did not come, more and more seldom.
+    fn retry_screen(&mut self, ctx: &Context) {
+        let screen = self.active_screen;
+        if self.is_loaded(screen) || self.load_error.as_deref() == Some(STATS_NOT_AVAILABLE) {
+            return;
+        }
+        let key = format!("{screen:?}");
+        if self.work.may_load(&key) {
+            self.load_screen(screen);
+        } else if let Some(due) = self.work.due_in(&key) {
+            ctx.request_repaint_after(due);
         }
     }
 
@@ -444,6 +517,8 @@ impl StatisticsScreenHost {
         ensure_tdesktop_fonts(ui.ctx());
         let mut closed = false;
         let palette = self.palette;
+        let notes = self.settle();
+        self.retry_screen(ui.ctx());
         let rect = ui.max_rect();
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, to_color32(palette.box_bg));
@@ -655,22 +730,24 @@ impl StatisticsScreenHost {
             // A person who opened a screen that this chat does not have, or whose request was
             // refused, is told so instead of waiting for ever.
             if let Some(err) = self.load_error.as_deref() {
-                let told = if err == STATS_NOT_AVAILABLE {
-                    err.to_owned()
-                } else {
-                    tg_app_core::user_error::refused_text("stats", err)
-                };
                 ui.add_space(48.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        egui::RichText::new(told)
+                        egui::RichText::new(err)
                             .size(13.0)
                             .color(to_color32(palette.window_sub_text_fg)),
                     );
                 });
                 return;
             }
+            if !self.is_loaded(self.active_screen) {
+                let center = Pos2::new(body_rect.center().x, body_rect.top() + 80.0);
+                paint_turning(ui, center, to_color32(palette.window_active_text_fg));
+                return;
+            }
 
+            let backend = Arc::clone(&self.backend);
+            let backend = backend.as_ref();
             ScrollArea::vertical()
                 .id_salt(("tg_statistics_scroll", format!("{:?}", self.active_screen)))
                 .auto_shrink([false, false])
@@ -678,35 +755,32 @@ impl StatisticsScreenHost {
                     match self.active_screen {
                         StatisticsScreen::Channel => {
                             if let Some(ref mut view) = self.channel_view {
-                                pending_nav =
-                                    view.show(ui, self.backend.as_ref(), &palette, now_ms);
+                                pending_nav = view.show(ui, backend, &palette, now_ms);
                             }
                         }
                         StatisticsScreen::Supergroup => {
                             if let Some(ref mut view) = self.supergroup_view {
-                                view.show(ui, self.backend.as_ref(), &palette, now_ms);
+                                view.show(ui, backend, &palette, now_ms);
                             }
                         }
                         StatisticsScreen::Message(_) | StatisticsScreen::Story(_) => {
                             if let Some(ref mut view) = self.message_view {
-                                view.show(ui, self.backend.as_ref(), &palette, now_ms);
+                                pending_toast = view.show(ui, backend, &palette, now_ms);
                             }
                         }
                         StatisticsScreen::Boosts => {
                             if let Some(ref mut view) = self.boosts_view {
-                                pending_toast = view.show(ui, self.backend.as_ref(), &palette);
+                                pending_toast = view.show(ui, backend, &palette);
                             }
                         }
                         StatisticsScreen::ChannelEarn => {
                             if let Some(ref mut view) = self.channel_earn_view {
-                                pending_toast =
-                                    view.show(ui, self.backend.as_ref(), &palette, now_ms);
+                                pending_toast = view.show(ui, backend, &palette, now_ms);
                             }
                         }
                         StatisticsScreen::BotEarn => {
                             if let Some(ref mut view) = self.bot_earn_view {
-                                pending_toast =
-                                    view.show(ui, self.backend.as_ref(), &palette, now_ms);
+                                pending_toast = view.show(ui, backend, &palette, now_ms);
                                 if let Some(pid) = view.take_open_affiliate() {
                                     self.pending_open_affiliate_peer = Some(pid);
                                 }
@@ -727,8 +801,8 @@ impl StatisticsScreenHost {
                 }
             }
         }
-        if let Some(msg) = pending_toast {
-            self.show_toast(msg, now_ms);
+        for note in notes.into_iter().chain(pending_toast) {
+            self.show_toast(note, now_ms);
         }
 
         // Transient bottom toast banner.
@@ -836,11 +910,15 @@ impl AppStatisticsHost {
 
     /// Drives keyboard toggle (`Ctrl+Shift+T`) and renders the floating Statistics drawer when open.
     pub fn update_and_render(ctx: &Context, palette: &Palette, theme_mode: ThemeMode) {
-        let toggle_pressed = ctx.input(|i| {
-            i.modifiers
-                .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
-                && i.key_pressed(Key::T)
-        });
+        // The keys that open it close it too; an open one sees them only while it draws itself.
+        let toggled = || {
+            ctx.input(|i| {
+                i.modifiers
+                    .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
+                    && i.key_pressed(Key::T)
+            })
+        };
+        let toggle_pressed = toggled();
 
         let state_arc: Arc<Mutex<Self>> = ctx.data_mut(|d| {
             d.get_temp_mut_or_insert_with(Id::unique("tg_app_statistics_host"), || {
@@ -864,6 +942,7 @@ impl AppStatisticsHost {
         guard.screen_host.sync_theme(theme_mode);
 
         let screen_rect = ctx.content_rect();
+        let over = tg_ui::over::Over::page(ctx, "tg_statistics_overlay");
         let panel_w = (screen_rect.width() * 0.62).clamp(420.0, 620.0);
         let panel_h = (screen_rect.height() - 48.0).max(400.0);
         let panel_pos = Pos2::new(
@@ -871,7 +950,7 @@ impl AppStatisticsHost {
             screen_rect.top() + 24.0,
         );
 
-        let mut close_requested = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close_requested = toggled();
         egui::Area::new(Id::unique("tg_statistics_overlay_backdrop"))
             .order(Order::Middle)
             .fixed_pos(screen_rect.min)
@@ -879,7 +958,7 @@ impl AppStatisticsHost {
                 let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen_rect, CornerRadius::ZERO, palette.layer_backdrop);
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     close_requested = true;
                 }
             });
@@ -896,6 +975,9 @@ impl AppStatisticsHost {
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
                     if guard.screen_host.show(ui, true) {
+                        close_requested = true;
+                    }
+                    if over.back() && !guard.screen_host.go_back() {
                         close_requested = true;
                     }
                 });
@@ -1119,7 +1201,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_boost_title(&unclaimed, None), "Unclaimed");
-        assert_eq!(format_boost_status(&unclaimed, false), "3 months • 21 Nov");
+        // `langDayOfMonth`, in the zone of the machine.
+        let local = |at: i64| tg_history::datetime::LocalDateTime::from_unix_local(at);
+        let day = local(1_700_524_800).date.day;
+        assert_eq!(
+            format_boost_status(&unclaimed, false),
+            format!("3 months • Nov {day}, 2023")
+        );
 
         let stars_boost = Boost {
             credits: 2_500,
@@ -1129,7 +1217,10 @@ mod tests {
         assert_eq!(format_boost_title(&stars_boost, None), "2500 Stars");
         assert_eq!(
             format_boost_status(&stars_boost, false),
-            "boost expires on 22 Nov"
+            format!(
+                "boost expires on Nov {}, 2023",
+                local(1_700_611_200).date.day
+            )
         );
 
         let prepaid = BoostPrepaidGiveaway {
@@ -1171,9 +1262,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_earn_entry_amount(&incoming_ton), "+6.57 TON");
+        // `FormatDate`, in the zone of the machine.
+        let day = |at: i64| {
+            let at = tg_history::datetime::LocalDateTime::from_unix_local(at);
+            let time = tg_history::datetime::format_time_short(at);
+            format!("Nov {}, 2023, {time}", at.date.day)
+        };
         assert_eq!(
             format_earn_entry_date(&incoming_ton),
-            "24 Nov — 28 Nov 2023"
+            format!("{} — {}", day(1_700_784_000), day(1_701_129_600))
         );
 
         let failed_out = EarnHistoryEntry {

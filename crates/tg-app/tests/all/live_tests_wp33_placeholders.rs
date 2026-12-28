@@ -320,11 +320,12 @@ fn theme_editor_cloud_save_invokes_upload_create_and_update_theme() {
     let mut mgr = ThemeManager::new();
     let mut bg = ChatBackground::new();
     let mut editor = ThemeEditorState::from_theme_manager(&mgr);
+    editor.cloud_save.cloud_connected = true;
     editor.open_cloud_save_dialog(&mgr, 42);
     editor.cloud_save.title = "Aurora Live".to_owned();
     editor.cloud_save.slug = "aurora_theme".to_owned();
 
-    // Click "Save Cloud Theme" inside `ThemeEditorState::show_with_backend` via egui_kittest.
+    // Click "Save Cloud Theme" inside `ThemeEditorState::show` via egui_kittest.
     let saved_cell = Arc::new(Mutex::new(None));
     let saved_out = Arc::clone(&saved_cell);
     let be_for_ui = Arc::clone(&backend);
@@ -333,9 +334,10 @@ fn theme_editor_cloud_save_invokes_upload_create_and_update_theme() {
         .allow_missing_glyphs()
         .with_accessibility_check(false)
         .build_ui(move |ui| {
-            let out = editor.show_with_backend(ui, &mut mgr, &mut bg, Some(be_for_ui.as_ref()));
-            if let Some(rec) = out.saved_cloud_theme {
-                *saved_out.lock().expect("lock saved") = Some(rec);
+            let out = editor.show(ui, &mut mgr, &mut bg);
+            if out.save_cloud_requested {
+                let saved = editor.submit_cloud_save(&mgr, &mut bg, be_for_ui.as_ref());
+                *saved_out.lock().expect("lock saved") = saved.ok();
             }
         });
     harness.run();
@@ -352,13 +354,15 @@ fn theme_editor_cloud_save_invokes_upload_create_and_update_theme() {
     assert_eq!(created.theme.id, 7001);
     assert_eq!(created.theme.slug, "aurora_theme");
     assert_eq!(
-        h.rpc
-            .invoked_count(tl_fns::account::UploadTheme::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || h
+            .rpc
+            .invoked_count(tl_fns::account::UploadTheme::CONSTRUCTOR_ID)),
         1
     );
     assert_eq!(
-        h.rpc
-            .invoked_count(tl_fns::account::CreateTheme::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || h
+            .rpc
+            .invoked_count(tl_fns::account::CreateTheme::CONSTRUCTOR_ID)),
         1
     );
 
@@ -395,8 +399,9 @@ fn theme_editor_cloud_save_invokes_upload_create_and_update_theme() {
         .expect("update cloud theme");
     assert_eq!(updated.theme.title, "Aurora Live v2");
     assert_eq!(
-        h.rpc
-            .invoked_count(tl_fns::account::UpdateTheme::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || h
+            .rpc
+            .invoked_count(tl_fns::account::UpdateTheme::CONSTRUCTOR_ID)),
         1
     );
 }
@@ -519,7 +524,7 @@ fn live_available_effects_catalog_send_and_lottie_playback() {
         &effects_resp,
     );
 
-    let catalog = h.live.available_effects();
+    let catalog = crate::send_wait::once_loaded(&h.live, || h.live.available_effects());
     assert_eq!(catalog.len(), 2);
     assert_eq!(catalog[0].emoji, "🔥");
     assert!(!catalog[0].premium_required);
@@ -554,10 +559,9 @@ fn live_available_effects_catalog_send_and_lottie_playback() {
             bytes: live_lottie_json.as_bytes().to_vec(),
         }),
     );
-    let fetched_json = h
-        .live
-        .effect_lottie_json(99001122334455)
-        .expect("fetched effect Lottie JSON");
+    let read = || h.live.effect_lottie_json(99001122334455);
+    let fetched_json =
+        crate::send_wait::once_loaded(&h.live, read).expect("fetched effect Lottie JSON");
     assert!(fetched_json.contains("\"op\":30"));
 
     // Send a message with the live effect ID and verify `messages.sendMessage` transmits `effect`.
@@ -869,8 +873,9 @@ fn payments_backend_renamed_methods_invoke_live_rpcs() {
         .expect("topup_stars form preview");
     assert!(msg.contains("9012"));
     assert_eq!(
-        h.rpc
-            .invoked_count(tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || h
+            .rpc
+            .invoked_count(tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID)),
         1
     );
 
@@ -899,7 +904,12 @@ fn payments_backend_renamed_methods_invoke_live_rpcs() {
                 email_to_provider: false,
                 recurring: false,
                 currency: "XTR".to_owned(),
-                prices: Vec::new(),
+                prices: vec![tl_enums::LabeledPrice::LabeledPrice(
+                    tl_types::LabeledPrice {
+                        label: "Gift".to_owned(),
+                        amount: 25,
+                    },
+                )],
                 max_tip_amount: None,
                 suggested_tip_amounts: None,
                 terms_url: None,
@@ -919,14 +929,39 @@ fn payments_backend_renamed_methods_invoke_live_rpcs() {
             }),
         }),
     );
+    h.rpc.enqueue_ok(
+        tl_fns::payments::GetStarsTransactions::CONSTRUCTOR_ID,
+        &tl_enums::payments::StarsStatus::StarsStatus(tl_types::payments::StarsStatus {
+            balance: tl_enums::StarsAmount::StarsAmount(tl_types::StarsAmount {
+                amount: 100,
+                nanos: 0,
+            }),
+            subscriptions: None,
+            subscriptions_next_offset: None,
+            subscriptions_missing_balance: None,
+            history: None,
+            next_offset: None,
+            chats: Vec::new(),
+            users: Vec::new(),
+        }),
+    );
     let gift_msg = h
         .live
-        .send_star_gift(5501, "@jordan_demo", "Happy birthday!", false, false)
+        .send_star_gift(&tg_app::payments::backend::GiftOrder {
+            gift_id: 5501,
+            recipient: "@jordan_demo".to_owned(),
+            recipient_id: None,
+            message: "Happy birthday!".to_owned(),
+            hide_name: false,
+            include_upgrade: false,
+            price: 25,
+        })
         .expect("send_star_gift");
     assert!(gift_msg.contains("5501"));
     assert_eq!(
-        h.rpc
-            .invoked_count(tl_fns::payments::SendStarsForm::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || h
+            .rpc
+            .invoked_count(tl_fns::payments::SendStarsForm::CONSTRUCTOR_ID)),
         1
     );
 

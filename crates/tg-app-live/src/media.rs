@@ -22,6 +22,7 @@ use tg_api::convert::{
     apply_tl_existing_message, apply_tl_users_and_chats, input_channel_for, input_peer_for,
     input_user_for,
 };
+use tg_app_core::core_types::drawing_thread;
 use tg_app_core::core_types::erased_rpc::ErasedRpcClient;
 use tg_audio::{
     AudioDataSource, AudioError, AudioInput, AudioMsgId, AudioResult, AudioType, MediaKind,
@@ -82,8 +83,21 @@ where
                     .unwrap_or_else(|_| panic!("live runtime helper thread panicked"))
             }),
         },
+        // Only a test marks a thread.
+        Err(_) if drawing_thread::is_marked() && !waits_for_the_session::<F>() => {
+            handle.block_on(drawing_thread::watched(fut))
+        }
         Err(_) => handle.block_on(fut),
     }
+}
+
+/// Whether `F` is written in one of the functions that wait until the data of the session is free:
+/// that is a moment, and nothing is sent.
+fn waits_for_the_session<F>() -> bool {
+    let name = std::any::type_name::<F>();
+    ["read_session", "write_session"]
+        .iter()
+        .any(|function| name.contains(function))
 }
 
 /// Runs an RPC future with a bounded timeout so sync trait methods never hang forever.
@@ -2670,26 +2684,34 @@ impl PlaylistProvider for LivePlaylistProvider {
         let runtime = self.runtime.as_ref().map(Arc::clone);
         let bridge_state = self.bridge_state.as_ref().map(Arc::clone);
 
-        block_on_runtime(&self.handle, async move {
-            let channel_input = {
-                let mut guard = session.write().await;
-                let is_self = guard.self_peer_id() == context_id.peer;
-                // View-once messages are reported by their own layer once something was heard or
-                // seen (`IsViewOnceRound`, `media/player/media_player_instance.cpp`).
-                let is_incoming_unread = guard.message(context_id).is_some_and(|msg| {
-                    msg.flags.contains(MessageFlags::MEDIA_IS_UNREAD)
-                        && msg.ttl_media_seconds().is_none()
-                        && (!msg.flags.contains(MessageFlags::OUTGOING) || is_self)
-                });
-                if !is_incoming_unread {
-                    return;
-                }
-                let _ = guard.mark_messages_contents_read(Some(context_id.peer), &[context_id.msg]);
-                context_id
-                    .peer
-                    .to_channel()
-                    .map(|ch_id| input_channel_for(&guard, ch_id))
-            };
+        // It counts as heard at once; the server is told in the background.
+        let channel_input = block_on_runtime(&self.handle, async {
+            let mut guard = session.write().await;
+            let is_self = guard.self_peer_id() == context_id.peer;
+            // View-once messages are reported by their own layer once something was heard or
+            // seen (`IsViewOnceRound`, `media/player/media_player_instance.cpp`).
+            let is_incoming_unread = guard.message(context_id).is_some_and(|msg| {
+                msg.flags.contains(MessageFlags::MEDIA_IS_UNREAD)
+                    && msg.ttl_media_seconds().is_none()
+                    && (!msg.flags.contains(MessageFlags::OUTGOING) || is_self)
+            });
+            if !is_incoming_unread {
+                return None;
+            }
+            let _ = guard.mark_messages_contents_read(Some(context_id.peer), &[context_id.msg]);
+            let channel = context_id
+                .peer
+                .to_channel()
+                .map(|ch_id| input_channel_for(&guard, ch_id));
+            Some(channel)
+        });
+        let Some(channel_input) = channel_input else {
+            return;
+        };
+        if let Some(bridge) = &bridge_state {
+            bridge.notify_ui();
+        }
+        self.handle.spawn(async move {
 
             if let Some(runtime) = runtime {
                 let rpc = runtime.rpc().clone();

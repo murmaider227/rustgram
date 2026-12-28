@@ -668,7 +668,7 @@ fn top_reactions_cached_by_hash_not_modified_and_strip_order_respects_favorite_a
     );
 
     // 1. First top_reactions() fetches GetTopReactions(limit=14, hash=0).
-    let top = live.top_reactions();
+    let top = crate::window_waits::once_loaded(&live, || live.top_reactions());
     assert_eq!(top, vec!["🔥", "🎉", "❤️"]);
 
     // 2. Second top_reactions() hits cache (zero extra RPCs).
@@ -685,12 +685,12 @@ fn top_reactions_cached_by_hash_not_modified_and_strip_order_respects_favorite_a
         tl_fns::messages::GetTopReactions::CONSTRUCTOR_ID,
         &tl_enums::messages::Reactions::NotModified,
     );
-    let refreshed = live.refresh_top_reactions_live(true);
+    let refreshed = crate::window_waits::in_background(|| live.refresh_top_reactions_live(true));
     assert_eq!(refreshed, vec!["🔥", "🎉", "❤️"]);
 
     // 4. Reaction strip order: favorite ("👍") rotated to front, then top ("🔥", "🎉", "❤️"),
     //    then remaining active non-premium available ("👎"), excluding premium "🐳".
-    let strip = live.reaction_strip_emojis(None);
+    let strip = crate::window_waits::once_loaded(&live, || live.reaction_strip_emojis(None));
     assert_eq!(strip, vec!["👍", "🔥", "🎉", "❤️", "👎"]);
 
     // 5. Peer with AllowedReactionsType::Some(["🎉", "👎"]) keeps top order before available.
@@ -702,12 +702,12 @@ fn top_reactions_cached_by_hash_not_modified_and_strip_order_respects_favorite_a
         tl_fns::messages::GetTopReactions::CONSTRUCTOR_ID,
         InvocationError::Dropped,
     );
-    let _ = live.refresh_top_reactions_live(true);
+    let _ = crate::window_waits::in_background(|| live.refresh_top_reactions_live(true));
     rpc.enqueue_ok(
         tl_fns::messages::GetTopReactions::CONSTRUCTOR_ID,
         &tl_enums::messages::Reactions::NotModified,
     );
-    let _ = live.refresh_top_reactions_live(true);
+    let _ = crate::window_waits::in_background(|| live.refresh_top_reactions_live(true));
 
     let top_reqs = rpc.recorded_decoded::<tl_fns::messages::GetTopReactions>();
     assert_eq!(top_reqs.len(), 4);

@@ -11,13 +11,15 @@ use tg_payments::starref::{
     format_program_duration,
 };
 
+use crate::payments::asking::{ListClick, Listed, asking_button, asking_pill, change, run_click};
 use crate::payments::credits::format_stars_count;
 use crate::payments::marketplace_backend::{StarGiftsMarketplaceBackend, StarRefOverviewBundle};
 use crate::payments::ui_helpers::{
     PREMIUM_PURPLE, STAR_GOLD, SUCCESS_GREEN, SUCCESS_SURFACE, format_unix_date, pill_button,
-    primary_button, section_divider, subsection_title, thin_divider, with_alpha,
+    section_divider, subsection_title, thin_divider, with_alpha,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::view_work::{HasWork, ViewWork};
 
 /// Active tab inside the Stars Affiliate Program screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,6 +49,48 @@ pub struct StarRefView {
     /// Peer whose affiliate programs are listed (`""` = the signed-in user,
     /// a bot username for `BotStarRef::Join::Make(peer)`).
     pub peer_name: String,
+    /// What the server was asked for.
+    pub work: ViewWork<Self>,
+    /// Something was changed: the list is read again.
+    pub is_stale: bool,
+}
+
+impl HasWork for StarRefView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+impl Listed for StarRefView {
+    const SITE: &'static str = "starref ui";
+    type Page = StarRefOverviewBundle;
+
+    fn question(
+        &self,
+    ) -> impl FnOnce(&dyn StarGiftsMarketplaceBackend) -> Result<Self::Page, String> + Send + 'static
+    {
+        let (peer, sort) = (self.peer_name.clone(), self.sort);
+        move |backend| backend.load_starref_overview(&peer, sort)
+    }
+
+    fn show_page(&mut self, page: Self::Page) {
+        if let Some(ref prog) = page.managed_program
+            && prog.commission_permille > 0
+        {
+            self.draft_commission_permille = prog.commission_permille;
+            self.draft_duration_months = prog.duration_months;
+        }
+        self.bundle = page;
+        self.loaded = true;
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    fn stale(&mut self) -> &mut bool {
+        &mut self.is_stale
+    }
 }
 
 impl Default for StarRefView {
@@ -59,6 +103,8 @@ impl Default for StarRefView {
             draft_duration_months: STARREF_DURATION_DEFAULT_MONTHS,
             loaded: false,
             peer_name: String::new(),
+            work: ViewWork::default(),
+            is_stale: false,
         }
     }
 }
@@ -76,16 +122,23 @@ impl StarRefView {
 
     /// Reloads connected, suggested, and managed bot affiliate state.
     pub fn reload(&mut self, backend: &dyn StarGiftsMarketplaceBackend) -> Result<(), String> {
-        let bundle = backend.load_starref_overview(&self.peer_name, self.sort)?;
-        if let Some(ref prog) = bundle.managed_program
-            && prog.commission_permille > 0
-        {
-            self.draft_commission_permille = prog.commission_permille;
-            self.draft_duration_months = prog.duration_months;
-        }
-        self.bundle = bundle;
-        self.loaded = true;
+        let page = self.question()(backend)?;
+        self.show_page(page);
         Ok(())
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+    }
+
+    /// Asks for the programs in the background.
+    pub fn load_programs(
+        &mut self,
+        backend: &mut dyn StarGiftsMarketplaceBackend,
+    ) -> Option<String> {
+        self.load(backend)
     }
 
     /// Renders the Stars Affiliate Program screen.
@@ -95,12 +148,7 @@ impl StarRefView {
         backend: &mut dyn StarGiftsMarketplaceBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
-        if !self.loaded
-            && let Err(err) = self.reload(backend)
-        {
-            toast = Some(tg_app_core::user_error::toast_error("starref ui", &err));
-        }
+        let mut toast = self.load_first(ui, backend, palette);
 
         Frame::NONE
             .inner_margin(Margin::symmetric(18, 12))
@@ -172,7 +220,7 @@ impl StarRefView {
         backend: &mut dyn StarGiftsMarketplaceBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
+        let mut click: Option<ListClick<Self>> = None;
 
         // Connected affiliate bots
         Frame::NONE
@@ -247,34 +295,35 @@ impl StarRefView {
                                         } else {
                                             palette.attention_fg
                                         };
-                                        if pill_button(ui, lbl, bg, fg, None).clicked() {
-                                            match backend.edit_connected_starref_bot(
-                                                &self.bundle.peer_name,
-                                                &entry.info.url,
-                                                toggle_revoked,
-                                            ) {
-                                                Ok(_) => {
-                                                    toast = Some(if toggle_revoked {
-                                                        format!(
-                                                            "Revoked affiliate link for @{}.",
-                                                            entry.bot_username
+                                        let key = format!("link {}", entry.info.url);
+                                        if asking_pill(ui, &self.work, &key, lbl, (bg, fg), None)
+                                            .clicked()
+                                        {
+                                            let peer = self.peer_name.clone();
+                                            let url = entry.info.url.clone();
+                                            let bot = entry.bot_username.clone();
+                                            click = Some(Box::new(move |view, backend| {
+                                                change(
+                                                    view,
+                                                    backend,
+                                                    &key,
+                                                    move |mp| {
+                                                        mp.edit_connected_starref_bot(
+                                                            &peer,
+                                                            &url,
+                                                            toggle_revoked,
                                                         )
-                                                    } else {
-                                                        format!(
-                                                            "Restored affiliate link for @{}.",
-                                                            entry.bot_username
-                                                        )
-                                                    });
-                                                    let _ = self.reload(backend);
-                                                }
-                                                Err(err) => {
-                                                    toast =
-                                                        Some(tg_app_core::user_error::box_error(
-                                                            "starref ui",
-                                                            &err,
-                                                        ))
-                                                }
-                                            }
+                                                    },
+                                                    move |_, _| {
+                                                        let done = if toggle_revoked {
+                                                            "Revoked"
+                                                        } else {
+                                                            "Restored"
+                                                        };
+                                                        format!("{done} affiliate link for @{bot}.")
+                                                    },
+                                                )
+                                            }));
                                         }
                                     },
                                 );
@@ -318,10 +367,7 @@ impl StarRefView {
                             && !active
                         {
                             self.sort = sort;
-                            if let Err(err) = self.reload(backend) {
-                                toast =
-                                    Some(tg_app_core::user_error::box_error("starref ui", &err));
-                            }
+                            click = Some(Box::new(|view, backend| view.load(backend)));
                         }
                     }
                 });
@@ -363,32 +409,33 @@ impl StarRefView {
                                         .strong()
                                         .color(SUCCESS_GREEN),
                                 );
-                            } else if pill_button(
+                            } else if asking_pill(
                                 ui,
+                                &self.work,
+                                &format!("join {}", sugg.bot_username),
                                 "Join & Get Link",
-                                PREMIUM_PURPLE,
-                                Color32::WHITE,
+                                (PREMIUM_PURPLE, Color32::WHITE),
                                 None,
                             )
                             .clicked()
                             {
-                                match backend
-                                    .connect_starref_bot(&self.bundle.peer_name, &sugg.bot_username)
-                                {
-                                    Ok(conn) => {
-                                        toast = Some(format!(
-                                            "Connected @{}: {}",
-                                            sugg.bot_username, conn.url
-                                        ));
-                                        let _ = self.reload(backend);
-                                    }
-                                    Err(err) => {
-                                        toast = Some(tg_app_core::user_error::toast_error(
-                                            "starref ui",
-                                            &err,
-                                        ))
-                                    }
-                                }
+                                let peer = self.peer_name.clone();
+                                let bot = sugg.bot_username.clone();
+                                // By user name only: a title can belong to anybody.
+                                let bot_peer = format!("@{bot}");
+                                click = Some(Box::new(move |view, backend| {
+                                    let key = format!("join {bot}");
+                                    let name = bot.clone();
+                                    change(
+                                        view,
+                                        backend,
+                                        &key,
+                                        move |mp| mp.connect_starref_bot(&peer, &bot_peer),
+                                        move |_, joined| {
+                                            format!("Connected @{name}: {}", joined.url)
+                                        },
+                                    )
+                                }));
                             }
                         });
                     });
@@ -396,7 +443,7 @@ impl StarRefView {
                 }
             });
 
-        toast
+        run_click(self, backend, click)
     }
 
     fn show_setup_tab(
@@ -405,7 +452,7 @@ impl StarRefView {
         backend: &mut dyn StarGiftsMarketplaceBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
+        let mut click: Option<ListClick<Self>> = None;
         let is_active = self
             .bundle
             .managed_program
@@ -514,62 +561,59 @@ impl StarRefView {
                         } else {
                             "Start Affiliate Program"
                         };
-                        if primary_button(ui, action_lbl, PREMIUM_PURPLE, Color32::WHITE, 36.0)
-                            .clicked()
+                        let colors = (PREMIUM_PURPLE, Color32::WHITE);
+                        if asking_button(
+                            ui, &self.work, "save", action_lbl, colors.0, colors.1, 36.0,
+                        )
+                        .clicked()
                         {
-                            match backend.update_starref_program(
-                                &self.bundle.managed_bot_username,
-                                self.draft_commission_permille,
-                                self.draft_duration_months,
-                            ) {
-                                Ok(updated) => {
-                                    toast = Some(format!(
-                                        "Saved affiliate program: {} for {}.",
-                                        updated.commission_text(),
-                                        updated.duration_text()
-                                    ));
-                                    let _ = self.reload(backend);
-                                }
-                                Err(err) => {
-                                    toast =
-                                        Some(tg_app_core::user_error::box_error("starref ui", &err))
-                                }
-                            }
+                            let bot = self.bundle.managed_bot_username.clone();
+                            let permille = self.draft_commission_permille;
+                            let months = self.draft_duration_months;
+                            click = Some(Box::new(move |view, backend| {
+                                change(
+                                    view,
+                                    backend,
+                                    "save",
+                                    move |mp| mp.update_starref_program(&bot, permille, months),
+                                    |_, updated| {
+                                        format!(
+                                            "Saved affiliate program: {} for {}.",
+                                            updated.commission_text(),
+                                            updated.duration_text()
+                                        )
+                                    },
+                                )
+                            }));
                         }
 
                         if is_active {
                             ui.add_space(6.0);
-                            if pill_button(
+                            if asking_pill(
                                 ui,
+                                &self.work,
+                                "end",
                                 "End Affiliate Program",
-                                with_alpha(palette.attention_fg, 0.14),
-                                palette.attention_fg,
+                                (with_alpha(palette.attention_fg, 0.14), palette.attention_fg),
                                 None,
                             )
                             .clicked()
                             {
-                                match backend.update_starref_program(
-                                    &self.bundle.managed_bot_username,
-                                    0,
-                                    0,
-                                ) {
-                                    Ok(_) => {
-                                        toast =
-                                            Some("Affiliate program scheduled to end.".to_owned());
-                                        let _ = self.reload(backend);
-                                    }
-                                    Err(err) => {
-                                        toast = Some(tg_app_core::user_error::toast_error(
-                                            "starref ui",
-                                            &err,
-                                        ))
-                                    }
-                                }
+                                let bot = self.bundle.managed_bot_username.clone();
+                                click = Some(Box::new(move |view, backend| {
+                                    change(
+                                        view,
+                                        backend,
+                                        "end",
+                                        move |mp| mp.update_starref_program(&bot, 0, 0),
+                                        |_, _| "Affiliate program scheduled to end.".to_owned(),
+                                    )
+                                }));
                             }
                         }
                     });
             });
 
-        toast
+        run_click(self, backend, click)
     }
 }

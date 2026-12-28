@@ -15,7 +15,7 @@ use crate::consts::{
     DIALOGS_SEND_STATE_SKIP, DIALOGS_TOP_BAR_LEFT_PADDING, DIALOGS_UNREAD_HEIGHT,
     DIALOGS_UNREAD_PADDING, FontMetrics,
 };
-use crate::datetime::{LocalDateTime, format_time_short};
+use crate::datetime::{LocalDateTime, format_date_short, format_time_short};
 use crate::geometry::{Margins, Rect};
 
 /// Row style metrics (`DialogRow` struct in `dialogs/dialogs.style:14-27`).
@@ -189,13 +189,7 @@ pub fn format_dialogs_date(last_time: LocalDateTime, now: LocalDateTime, use_24h
             }
         }
         DialogsDateKind::Weekday => last_time.date.weekday().short_name().to_string(),
-        DialogsDateKind::Date => {
-            let yy = last_time.date.year.rem_euclid(100);
-            format!(
-                "{:02}.{:02}.{:02}",
-                last_time.date.day, last_time.date.month, yy
-            )
-        }
+        DialogsDateKind::Date => format_date_short(last_time),
     }
 }
 

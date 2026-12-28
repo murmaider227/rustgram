@@ -9,15 +9,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::history::delete_collapse::{CollapseScroll, Removal};
+use crate::history::read_receipts::ContextMenuEngagementInfo;
 use egui::{
-    Color32, CornerRadius, FontId, Id, Key, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, Ui, Vec2,
+    Color32, CornerRadius, FontId, Id, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, Ui, Vec2,
 };
 use tg_history::consts::{
     FontMetrics, HISTORY_PHOTO_LEFT, HISTORY_UNREAD_BAR_MARGIN, LINE_WIDTH, MSG_MARGIN,
     MSG_MAX_WIDTH, MSG_PADDING, MSG_PHOTO_SIZE, MSG_PHOTO_SKIP,
 };
 use tg_history::{
-    AttachMetadata, BottomInfoInput, CivilDate, DocumentInput, DocumentKind, ElementChatMode,
+    AttachMetadata, BottomInfoInput, DocumentInput, DocumentKind, ElementChatMode,
     ElementHighlighter, FlatSelectionEndpoint, GifInput, GifKind, GroupedMediaInput, GroupedMode,
     HighlightTarget, HistoryList, HistoryListItem, ListSelectionEndpoint, LocalDateTime,
     MediaInput, MessageInput, MessageLayout, MessagePosition, PhotoInput, PollAnswerInput,
@@ -58,6 +59,7 @@ use crate::history::text_bridge::{
 };
 use crate::history::theme::HistoryColors;
 use tg_app_core::history::places::PageAt;
+use tg_app_core::info::later::{Later, Progress};
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{FullMsgId, MsgId, PeerId, PeerKind};
 
@@ -463,6 +465,8 @@ pub struct HistoryInnerWidget {
     layout_cache: HashMap<MsgId, CachedItem>,
     /// Viewport width (integer logical pixels) for which `layout_cache` is valid.
     layout_width: i32,
+    /// The time format for which `layout_cache` is valid.
+    layout_time_format: u64,
     /// Chat layout mode (`Default` vs `Wide`) for which `layout_cache` is valid.
     layout_wide: bool,
     /// Current vertical scroll offset in logical pixels.
@@ -491,6 +495,9 @@ pub struct HistoryInnerWidget {
     pending_scroll_to_unread_bar: bool,
     /// Last measured viewport height.
     last_viewport_h: f32,
+    scroll_date: scroll_date::ScrollDate,
+    /// Nobody else has the keyboard: Ctrl+C and Escape are for what is selected here.
+    pub(crate) has_keys: bool,
     /// Whether the user is scrolled away from the bottom (controls FAB visibility).
     scrolled_up: bool,
     /// What the scroll bar of the last frame was drawn from.
@@ -510,7 +517,9 @@ pub struct HistoryInnerWidget {
     /// Screen position where the context menu was opened.
     context_menu_pos: Pos2,
     /// Cached WP-53/WP-61 read-receipt and channel-author metadata for the open context menu.
-    context_menu_engagement: Option<crate::history::read_receipts::ContextMenuEngagementInfo>,
+    context_menu_engagement: Option<ContextMenuEngagementInfo>,
+    /// The answer about who read the message of the menu.
+    context_menu_waits: Option<Later<ContextMenuEngagementInfo>>,
     /// Frame on which the context menu opened (its own right-click must not close it).
     context_menu_opened_frame: u64,
     /// Anchor message id for Shift+click range selection.
@@ -618,6 +627,7 @@ impl HistoryInnerWidget {
             list: HistoryList::new(),
             highlighter: ElementHighlighter::new(),
             layout_cache: HashMap::new(),
+            layout_time_format: tg_history::time_format::generation(),
             layout_width: 0,
             layout_wide: false,
             scroll_offset_y: 0.0,
@@ -631,6 +641,8 @@ impl HistoryInnerWidget {
             pending_jump_msg: None,
             pending_scroll_to_unread_bar: false,
             last_viewport_h: 600.0,
+            scroll_date: scroll_date::ScrollDate::default(),
+            has_keys: true,
             painted_msg_ids: Vec::new(),
             reactions_read_for: Vec::new(),
             last_inbox_read_sent: MsgId(0),
@@ -647,6 +659,7 @@ impl HistoryInnerWidget {
             context_menu_msg: None,
             context_menu_pos: Pos2::ZERO,
             context_menu_engagement: None,
+            context_menu_waits: None,
             context_menu_opened_frame: 0,
             selection_anchor: None,
             last_frame_laid_out_count: 0,
@@ -2063,6 +2076,22 @@ impl HistoryInnerWidget {
         true
     }
 
+    /// Whether text or messages are selected.
+    pub(crate) fn has_selection(&self) -> bool {
+        !self.list.selection.is_empty()
+    }
+
+    /// How far a page key moves the messages.
+    pub(crate) const fn page_height(&self) -> f32 {
+        self.last_viewport_h
+    }
+
+    /// Moves the messages by `delta` points, down when it is positive.
+    pub(crate) fn scroll_by(&mut self, delta: f32) {
+        let end = (self.list.total_height() as f32 - self.last_viewport_h).max(0.0);
+        self.pending_scroll_y = Some((self.effective_scroll_top() + delta).clamp(0.0, end));
+    }
+
     /// Where the next frame starts drawing: a scroll target already asked for, else the
     /// offset the last frame ended with.
     fn effective_scroll_top(&self) -> f32 {
@@ -2606,6 +2635,13 @@ impl HistoryInnerWidget {
 
         let now_ms = (ui.ctx().input(|i| i.time) * 1000.0).max(0.0) as i64;
         self.last_now_ms = now_ms;
+        // What today is, for the dates between the messages; they are painted again at midnight.
+        let now_unix = backend
+            .current_unix_time()
+            .unwrap_or_else(|| i64::from(crate::history::DEFAULT_SECTION_NOW_UNIX) + now_ms / 1000);
+        let midnight = tg_app_core::dates::secs_to_midnight(now_unix).cast_unsigned();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(midnight));
         self.poll_pending_open(&*backend);
         self.refresh_loading_media(ui.ctx(), &*backend, now_ms);
         self.assets.reply_previews.poll(ui.ctx(), &*backend, now_ms);
@@ -2622,8 +2658,8 @@ impl HistoryInnerWidget {
 
         // Copy shortcut for the text/multi selection (the backend sends `Event::Copy`, not a
         // `C` key, TGB-3016), Escape to clear selection.
-        if !self.list.selection.is_empty() {
-            if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+        if self.has_keys && !self.list.selection.is_empty() {
+            if tg_ui::over::back_here(ui.ctx()) {
                 self.list.selection.clear();
             } else if ui.ctx().input(tg_ui::clipboard::copy_requested)
                 && let Some(toast) = self.selection_copy_restriction(
@@ -2643,8 +2679,10 @@ impl HistoryInnerWidget {
             }
         }
 
-        // Invalidate layout cache if column width or wide-mode changed.
-        if self.layout_width != viewport_w || self.layout_wide != is_chat_wide {
+        // Invalidate layout cache if column width, wide-mode or the time format changed.
+        let format = tg_history::time_format::generation();
+        let formatted = std::mem::replace(&mut self.layout_time_format, format) == format;
+        if self.layout_width != viewport_w || self.layout_wide != is_chat_wide || !formatted {
             if self.layout_width > 0
                 && !self.pending_scroll_to_bottom
                 && self.pending_scroll_y.is_none()
@@ -3156,9 +3194,9 @@ impl HistoryInnerWidget {
                     let mut top_decor_y = row_origin.y;
                     if item.attach_state.display_date {
                         let date_label = if scheduled {
-                            place::scheduled_date_label(msg)
+                            place::scheduled_date_label(msg, now_unix)
                         } else {
-                            format_date_separator(msg.date_unix)
+                            format_date_separator(msg.date_unix, now_unix)
                         };
                         let date_w = ui
                             .painter()
@@ -3176,7 +3214,9 @@ impl HistoryInnerWidget {
                             Pos2::new(row_origin.x + dr.x as f32, top_decor_y + dr.y as f32),
                             Vec2::new(dr.width as f32, dr.height as f32),
                         );
-                        paint_date_separator(ui.painter(), egui_dr, &date_label, colors);
+                        let mut painter = ui.painter().clone();
+                        painter.multiply_opacity(self.date_in_place(row_origin.y, list_rect.top()));
+                        paint_date_separator(&painter, egui_dr, &date_label, colors);
                         top_decor_y += date_badge_height(&fonts) as f32;
                     }
 
@@ -3739,9 +3779,11 @@ impl HistoryInnerWidget {
                                 }
 
                                 // Fact-check bubble footer (`data/components/factchecks.cpp`)
-                                if let Some(ex) = backend
-                                        .as_layer233_extras()
-                                        .filter(|_| !scheduled)
+                                let extras = backend.as_layer233_extras().filter(|_| !scheduled);
+                                if let Some(ex) = extras {
+                                    ex.want_factcheck(self.peer_id, msg.id);
+                                }
+                                if let Some(ex) = extras
                                     && let Some(fc) = ex.cached_factcheck(self.peer_id, msg.id)
                                 {
                                     let expanded = self.expanded_factchecks.contains(&msg.id);
@@ -3865,7 +3907,7 @@ impl HistoryInnerWidget {
                                     row_rect,
                                     has_right_layout,
                                     msg,
-                                    self.corner_reply && !msg.id.is_old_part(),
+                                    self.corner_reply,
                                     self.corner_reaction,
                                     &self.quick_reaction_emoji,
                                     qa_opacity,
@@ -4029,6 +4071,7 @@ impl HistoryInnerWidget {
             self.pending_scroll_to_bottom = true;
             ui.ctx().request_repaint();
         }
+        self.paint_scroll_date(ui, list_rect, now_ms, now_unix, colors, &fonts);
         let total_h = self.list.total_height();
         self.last_scroll_metrics = ScrollMetrics {
             offset: self.scroll_offset_y,
@@ -4113,18 +4156,32 @@ impl HistoryInnerWidget {
             let menu_msg = self
                 .index_of(mid)
                 .and_then(|index| self.messages.get(index));
+            // An answer about the menu that was open before has no place in this one.
+            self.context_menu_waits = None;
             self.context_menu_engagement = menu_msg.filter(|_| !scheduled).map(|m| {
-                crate::history::read_receipts::ContextMenuEngagementInfo::resolve(
-                    peer,
-                    m,
-                    now_unix_secs,
-                    backend,
-                )
+                let (info, ask) = ContextMenuEngagementInfo::begin(peer, m, now_unix_secs);
+                self.context_menu_waits = ask.map(|ask| Later::read_in_chat(&*backend, ask));
+                info
             });
             self.context_menu.open_at(ui.ctx(), pos, &menu_style);
             self.context_menu_opened_frame = ui.ctx().cumulative_frame_nr();
         }
 
+        match self
+            .context_menu_waits
+            .as_ref()
+            .map(|w| w.poll_in_chat(&*backend))
+        {
+            Some(Progress::Done(info)) => {
+                self.context_menu_waits = None;
+                self.context_menu_engagement = Some(info);
+            }
+            Some(Progress::Lost) => {
+                self.context_menu_waits = None;
+                self.context_menu_engagement = None;
+            }
+            Some(Progress::Waiting) | None => {}
+        }
         if let Some(target_id) = self.context_menu_msg
             && let Some(target_msg) = self
                 .index_of(target_id)
@@ -4983,7 +5040,7 @@ fn build_media_input(
 }
 
 fn build_bottom_info_input(msg: &HistoryMessage) -> BottomInfoInput {
-    let mut time_chars = message_time_text(msg).len() as i32;
+    let mut time_chars = message_time_text(msg).chars().count() as i32;
     if msg.edited {
         time_chars += 8;
     }
@@ -6051,6 +6108,7 @@ impl HistoryInnerWidget {
         if !self.context_menu.is_open() {
             return None;
         }
+        let over = tg_ui::over::Over::menu(ctx, ("tg_hist_msg_menu", self.id_salt()));
         let geo = context_menu_geometry(ctx, self.context_menu_pos, items, reactions.len(), style);
         let bounds = if reactions.is_empty() {
             geo.menu
@@ -6079,7 +6137,7 @@ impl HistoryInnerWidget {
                     .interact_pos()
                     .is_some_and(|p| !area.response.rect.contains(p))
         });
-        let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+        let escape = over.back();
         if triggered.is_some()
             || escape
             || (outside_click && ctx.cumulative_frame_nr() > self.context_menu_opened_frame)
@@ -6488,8 +6546,8 @@ pub(super) fn build_context_menu_items(
     items
 }
 
-/// What the old group does not allow any more. It is deactivated, so nothing is written or pinned
-/// there (`CanSendReply`, `PeerData::canPinMessages`), a message of a basic group has no link
+/// What the old group does not allow any more. It is deactivated, so nothing is pinned there
+/// (`PeerData::canPinMessages`); its messages are answered in the supergroup. A message of a basic group has no link
 /// (`HistoryItem::hasDirectLink`), and nobody is moderated in one. Editing one's own message,
 /// reactions, forwarding and deleting stay.
 fn drop_items_of_old_part(items: &mut Vec<MenuItem>, msg: &HistoryMessage) {
@@ -6499,9 +6557,7 @@ fn drop_items_of_old_part(items: &mut Vec<MenuItem>, msg: &HistoryMessage) {
     items.retain(|item| {
         !matches!(item, MenuItem::Action { id, .. } if matches!(
             id.as_str(),
-            "reply"
-                | "reply_quote"
-                | "draw_to_reply"
+            "draw_to_reply"
                 | "pin"
                 | "copy_link"
                 | "moderate"
@@ -6645,11 +6701,11 @@ impl HistoryInnerWidget {
     }
 }
 
-/// Formats a Unix timestamp as a Telegram-style centered date separator (`"November 21"`, `"November 22"`).
+/// The date between messages (`ItemDateText`, `langDayOfMonthFull`): `"November 21"`, and
+/// `"November 21, 2025"` when it is of another year than `now_unix`.
 #[must_use]
-pub fn format_date_separator(unix_secs: i32) -> String {
-    let dt = LocalDateTime::from_unix_local(i64::from(unix_secs));
-    format_civil_date(dt.date)
+pub fn format_date_separator(unix_secs: i32, now_unix: i64) -> String {
+    tg_app_core::dates::day_of_month_full_at(unix_secs, now_unix)
 }
 
 /// Message bottom-info time in the local time zone (`HistoryView::BottomInfo`, `"H:mm"`).
@@ -6665,28 +6721,6 @@ pub fn message_time_text(msg: &HistoryMessage) -> String {
     time
 }
 
-fn format_civil_date(date: CivilDate) -> String {
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let month = MONTHS
-        .get(usize::from(date.month.saturating_sub(1)))
-        .copied()
-        .unwrap_or("Unknown");
-    format!("{month} {}", date.day)
-}
-
 /// Widest bubble content for a `viewport_w` chat (`Message::resizeGetHeight`): the width minus
 /// `st::msgMargin` left/right, minus `st::msgPhotoSkip` when the sender userpic is shown, capped
 /// at `st::msgMaxWidth`.
@@ -6697,6 +6731,9 @@ fn bubble_content_max_width(viewport_w: i32, has_from_photo: bool) -> i32 {
 
 #[path = "inner_drag_select.rs"]
 mod drag_select;
+
+#[path = "inner_scroll_date.rs"]
+mod scroll_date;
 
 #[path = "inner_place.rs"]
 mod place;

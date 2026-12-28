@@ -275,6 +275,7 @@ fn synthetic_tl_forum_topic(
 
 #[test]
 fn forum_topics_and_search_feed_session_runtime_actor_pts() {
+    let _background = crate::window_waits::as_background();
     let (rpc, live) = build_live_session();
     let ch_id = ChannelId(500);
     let forum_peer = PeerId(DataPeerId::from_channel(ch_id).0);

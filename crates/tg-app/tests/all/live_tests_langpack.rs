@@ -505,9 +505,14 @@ fn live_setlanguage_links_open_confirmation_and_apply_unofficial_pack() {
     let mut ctrl = SettingsController::new(Box::new(live.clone()));
 
     // 1. Bare `tg://setlanguage` opens the Language section without a switch prompt.
-    let has_prompt = ctrl
-        .open_set_language_link("tg://setlanguage")
-        .expect("bare setlanguage link");
+    // The page opens at once and asks its question when the server has answered.
+    let open = |ctrl: &mut SettingsController, url: &str| {
+        ctrl.open_set_language_link(url);
+        assert!(live.wait_box_work(Duration::from_secs(10)));
+        ctrl.settle();
+        ctrl.language.pending_prompt.is_some()
+    };
+    let has_prompt = open(&mut ctrl, "tg://setlanguage");
     assert!(!has_prompt);
     assert_eq!(ctrl.current_section(), SettingsSection::Language);
 
@@ -524,9 +529,7 @@ fn live_setlanguage_links_open_confirmation_and_apply_unofficial_pack() {
         1000,
         750,
     ));
-    let has_prompt = ctrl
-        .open_set_language_link("https://t.me/setlanguage/pirate")
-        .expect("t.me setlanguage link");
+    let has_prompt = open(&mut ctrl, "https://t.me/setlanguage/pirate");
     assert!(has_prompt);
     match ctrl.language.pending_prompt.as_ref() {
         Some(LanguagePrompt::ConfirmLinkSwitch { info, body, .. }) => {
@@ -660,10 +663,15 @@ fn live_suggested_language_from_help_get_config_offer_and_decline() {
     live.langpack().dismiss_pending_prompt();
     assert!(live.langpack().pending_prompt().is_none());
 
+    // It is written in the background.
     let mut reloaded = tg_lang::Instance::new();
-    let outcome = reloaded
-        .load_from_tdata_dir(&tdata_dir)
-        .expect("reload after decline");
+    let mut outcome = None;
+    wait_until(Duration::from_secs(10), || {
+        outcome = reloaded
+            .load_from_tdata_dir(&tdata_dir)
+            .expect("reload after decline");
+        outcome.is_some()
+    });
     assert_eq!(outcome, Some(SerializeLoadOutcome::LoadedFromCache));
     assert_eq!(reloaded.id(), "en");
 

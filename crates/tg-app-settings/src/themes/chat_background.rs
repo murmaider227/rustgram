@@ -783,6 +783,18 @@ impl ChatBackground {
         removed
     }
 
+    /// Takes the wallpapers of all chats away.
+    pub(super) fn clear_peers(&mut self) {
+        self.per_peer.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// The wallpaper `peer_id` has of its own.
+    #[must_use]
+    pub fn peer_override(&self, peer_id: i64) -> Option<&BackgroundConfig> {
+        self.per_peer.get(&peer_id)
+    }
+
     /// Returns whether `peer_id` has a custom per-chat wallpaper override.
     #[must_use]
     pub fn has_peer_override(&self, peer_id: i64) -> bool {

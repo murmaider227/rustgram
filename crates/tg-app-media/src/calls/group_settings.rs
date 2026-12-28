@@ -11,6 +11,7 @@ use crate::calls::backend::{CallsBackend, GroupCallSnapshot, RtmpStreamInfo};
 use crate::calls::format::{PTT_DELAY_STEPS, format_ptt_delay, ptt_delay_by_index};
 use crate::calls::strings;
 use crate::calls::theme::CallPalette;
+use tg_app_core::info::later::Loading;
 use tg_app_core::stand_in::types::PeerId;
 
 /// Number of vertical bars in the microphone test meter (`st::groupCallLevelMeter.lineCount`).
@@ -40,6 +41,8 @@ pub struct GroupSettingsDialog {
     pub request_rtmp_box: bool,
     /// Set to `true` when the user clicks "Invite Members..." in settings.
     pub request_invite_box: bool,
+    /// The link on its way: of which chat, for speakers or not.
+    exporting: Loading<(PeerId, bool, Result<String, String>)>,
 }
 
 impl GroupSettingsDialog {
@@ -56,6 +59,7 @@ impl GroupSettingsDialog {
             request_recording_box: false,
             request_rtmp_box: false,
             request_invite_box: false,
+            exporting: Loading::new(),
         }
     }
 
@@ -65,6 +69,46 @@ impl GroupSettingsDialog {
         self.recording_ptt_shortcut = false;
         self.copied_feedback = None;
         self.export_error = None;
+        // It may be of another call.
+        self.exported_link = None;
+    }
+
+    pub(super) fn ask_for_link(
+        &mut self,
+        backend: &mut dyn CallsBackend,
+        peer: PeerId,
+        speaker: bool,
+    ) {
+        self.exporting.ask_calls(backend, move |backend| {
+            (peer, speaker, backend.export_group_call_invite(speaker))
+        });
+    }
+
+    /// The link came. One of another call is not shown here, and one that is not wanted any more
+    /// (the other choice, or a closed window) is not copied: it may let people speak.
+    fn take_link(
+        &mut self,
+        ctx: &egui::Context,
+        backend: &dyn CallsBackend,
+        snapshot: &GroupCallSnapshot,
+    ) {
+        let Some((peer, speaker, answer)) = self.exporting.take_calls(backend) else {
+            return;
+        };
+        if peer != snapshot.group_peer.id || !self.open || speaker != self.share_speaker_link {
+            return;
+        }
+        match answer {
+            Ok(link) => {
+                ctx.copy_text(link.clone());
+                self.copied_feedback = Some(tr::lng_create_channel_link_copied());
+                self.exported_link = Some(link);
+            }
+            Err(err) => {
+                self.export_error =
+                    Some(tg_app_core::user_error::box_error("group settings", &err));
+            }
+        }
     }
 
     /// Formats a captured key combination cleanly (`Ctrl + Shift + V`, `Space`, etc.).
@@ -96,12 +140,15 @@ impl GroupSettingsDialog {
         palette: &CallPalette,
         _now_ms: u64,
     ) {
+        self.take_link(ctx, backend, snapshot);
         if !self.open {
             return;
         }
 
         // Capture a keyboard shortcut when recording Push-to-Talk key binding.
         if self.recording_ptt_shortcut {
+            // Every key is for it, Escape too.
+            let _over = tg_ui::over::Over::menu(ctx, "tg_push_to_talk_recorder");
             let captured = ctx.input(|input| {
                 for ev in &input.events {
                     if let egui::Event::Key {
@@ -399,22 +446,18 @@ impl GroupSettingsDialog {
                             self.copied_feedback = Some(tr::lng_create_channel_link_copied());
                             self.export_error = None;
                         }
-                        if ui.button("Export Link").clicked() {
-                            match backend.export_group_call_invite(self.share_speaker_link) {
-                                Ok(new_link) => {
-                                    ctx.copy_text(new_link.clone());
-                                    self.exported_link = Some(new_link);
-                                    self.copied_feedback =
-                                        Some(tr::lng_create_channel_link_copied());
-                                    self.export_error = None;
-                                }
-                                Err(err) => {
-                                    self.export_error = Some(tg_app_core::user_error::box_error(
-                                        "group settings",
-                                        &err,
-                                    ));
-                                }
-                            }
+                        let waits = self.exporting.is_waiting();
+                        if ui
+                            .add_enabled(!waits, egui::Button::new("Export Link"))
+                            .clicked()
+                        {
+                            let (peer, speaker) = (snapshot.group_peer.id, self.share_speaker_link);
+                            self.export_error = None;
+                            self.ask_for_link(backend, peer, speaker);
+                            self.take_link(ctx, backend, snapshot);
+                        }
+                        if self.exporting.is_waiting() {
+                            ui.spinner();
                         }
                         if ui.button(tr::lng_group_call_invite()).clicked() {
                             self.request_invite_box = true;
@@ -629,15 +672,23 @@ pub struct GroupRtmpDialog {
     pub key_visible: bool,
     /// Transient clipboard confirmation text.
     pub copied_feedback: Option<String>,
+    /// The address on its way: of which chat, and whether it is a new one.
+    loading: Loading<(PeerId, bool, Result<RtmpStreamInfo, String>)>,
 }
 
 impl GroupRtmpDialog {
     /// Opens the RTMP dialog for `peer_id` and immediately fetches the URL/key from `backend`.
     pub fn open_for(&mut self, peer_id: PeerId, backend: &mut dyn CallsBackend) {
         self.open = true;
+        if self.peer_id != Some(peer_id) {
+            // The key of another chat is not shown while this one is asked for.
+            self.info = None;
+            self.loading.stop();
+        }
         self.peer_id = Some(peer_id);
         self.key_visible = false;
         self.copied_feedback = None;
+        self.error = None;
         self.reload(backend, false);
     }
 
@@ -646,7 +697,22 @@ impl GroupRtmpDialog {
         let Some(peer_id) = self.peer_id else {
             return;
         };
-        match backend.request_group_rtmp_url(peer_id, revoke) {
+        self.loading.ask_calls(backend, move |backend| {
+            let answer = backend.request_group_rtmp_url(peer_id, revoke);
+            (peer_id, revoke, answer)
+        });
+        self.settle(backend);
+    }
+
+    /// Takes the address when it came.
+    pub fn settle(&mut self, backend: &dyn CallsBackend) {
+        let Some((peer_id, revoke, answer)) = self.loading.take_calls(backend) else {
+            return;
+        };
+        if self.peer_id != Some(peer_id) {
+            return;
+        }
+        match answer {
             Ok(info) => {
                 self.info = Some(info);
                 self.error = None;
@@ -667,6 +733,7 @@ impl GroupRtmpDialog {
         backend: &mut dyn CallsBackend,
         palette: &CallPalette,
     ) {
+        self.settle(backend);
         if !self.open {
             return;
         }
@@ -702,6 +769,11 @@ impl GroupRtmpDialog {
                             .size(12.0)
                             .color(palette.group_member_muted_icon),
                     );
+                    ui.add_space(8.0);
+                }
+
+                if self.loading.is_waiting() {
+                    ui.spinner();
                     ui.add_space(8.0);
                 }
 
@@ -770,7 +842,11 @@ impl GroupRtmpDialog {
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Revoke Stream Key").clicked() {
+                    let revoke = egui::Button::new("Revoke Stream Key");
+                    if ui
+                        .add_enabled(!self.loading.is_waiting(), revoke)
+                        .clicked()
+                    {
                         do_revoke = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

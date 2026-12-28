@@ -246,8 +246,12 @@ pub enum EditFactCheckBoxAction {
 /// Stateful modal for editing or removing a post's fact-check note (`EditFactcheckBox`).
 #[derive(Debug, Clone)]
 pub struct EditFactCheckBoxState {
+    /// The channel of the post.
+    pub peer_id: tg_app_core::stand_in::types::PeerId,
     /// Target message id.
     pub msg_id: MsgId,
+    /// The server is asked: the button turns.
+    pub asks: Option<u64>,
     /// Original fact-check text before editing.
     pub original_text: String,
     /// Live input buffer.
@@ -259,15 +263,22 @@ pub struct EditFactCheckBoxState {
 }
 
 impl EditFactCheckBoxState {
-    /// Opens an `EditFactCheckBox` for `msg_id` with existing optional text and length limit.
+    /// Opens an `EditFactCheckBox` for `msg_id` of `peer_id` with existing optional text and length limit.
     #[must_use]
-    pub fn new(msg_id: MsgId, current: Option<&FactCheckData>, limit: usize) -> Self {
+    pub fn new(
+        peer_id: tg_app_core::stand_in::types::PeerId,
+        msg_id: MsgId,
+        current: Option<&FactCheckData>,
+        limit: usize,
+    ) -> Self {
         let original = current
             .and_then(|fc| fc.text.as_ref())
             .map(|t| t.text.clone())
             .unwrap_or_default();
         Self {
+            peer_id,
             msg_id,
+            asks: None,
             draft_text: original.clone(),
             original_text: original,
             limit: limit.max(1),
@@ -295,6 +306,7 @@ impl EditFactCheckBoxState {
 
     /// Renders `EditFactCheckBox`.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<EditFactCheckBoxAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_edit_factcheck_box");
         let mut action = None;
         egui::Window::new("Fact-Check")
             .id(Id::unique("tg_edit_factcheck_box"))
@@ -339,6 +351,10 @@ impl EditFactCheckBoxState {
                     if ui.button("Cancel").clicked() {
                         action = Some(EditFactCheckBoxAction::Cancelled);
                     }
+                    if self.asks.is_some() {
+                        super::compose_boxes::show_asking(ui, colors);
+                        return;
+                    }
                     match phase {
                         EditFactCheckPhase::Removed => {
                             if ui
@@ -380,6 +396,9 @@ impl EditFactCheckBoxState {
                 });
             });
 
+        if over.back() {
+            action = Some(EditFactCheckBoxAction::Cancelled);
+        }
         action
     }
 }
@@ -467,8 +486,12 @@ mod tests {
             text: Some(TextWithEntities::simple("Original fact check")),
             hash: 7,
         };
-        let mut box_state =
-            EditFactCheckBoxState::new(MsgId(1), Some(&existing), FACTCHECK_DEFAULT_LENGTH_LIMIT);
+        let mut box_state = EditFactCheckBoxState::new(
+            PeerId::from_channel(3001),
+            MsgId(1),
+            Some(&existing),
+            FACTCHECK_DEFAULT_LENGTH_LIMIT,
+        );
         assert_eq!(box_state.phase(), EditFactCheckPhase::Initial);
 
         box_state.draft_text = "Updated fact check".to_owned();

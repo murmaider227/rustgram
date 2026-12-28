@@ -28,16 +28,21 @@ pub mod screen_picker;
 pub mod strings;
 #[cfg(test)]
 mod tests_sec3a;
+#[cfg(test)]
+mod tests_work;
 pub mod theme;
 pub mod top_bar;
 
 use std::time::Instant;
 
 use egui::{Key, Modifiers};
+use tg_app_core::info::later::{Later, Loading, Progress};
+use tg_app_core::stand_in::types::PeerId;
 use tg_calls::MuteState;
+use tg_lang::tr;
 
 use crate::calls::audio::CallRingtonePlayer;
-use crate::calls::backend::{BackendSoundEvent, CallsBackend};
+use crate::calls::backend::{BackendSoundEvent, CallsBackend, JoinAsCandidate};
 use crate::calls::choose_join_as::{ChooseJoinAsBox, ChooseJoinAsContext};
 use crate::calls::group_panel::GroupCallPanelState;
 use crate::calls::live_backend::{LiveCallsBackend, LiveCallsConfig};
@@ -69,6 +74,22 @@ pub struct AppCallsHost {
     last_toast: Option<(String, u64)>,
     demo_shortcuts_enabled: bool,
     passcode_locked: bool,
+    /// As whom one can join: which question it answers, and the answer.
+    joining: Option<(AskedJoin, Option<PeerId>, Later<Vec<JoinAsCandidate>>)>,
+    /// The list of calls that is being cleared.
+    clearing: Loading<Result<usize, String>>,
+}
+
+/// Why the server is asked as whom one can join a call.
+#[derive(Debug, Clone, Copy)]
+struct AskedJoin {
+    group: PeerId,
+    is_broadcast: bool,
+    context: ChooseJoinAsContext,
+    /// Who is chosen already.
+    current: Option<PeerId>,
+    /// With one choice nobody is asked.
+    joins_at_once: bool,
 }
 
 impl Default for AppCallsHost {
@@ -107,6 +128,8 @@ impl AppCallsHost {
             last_toast: None,
             demo_shortcuts_enabled: true,
             passcode_locked: false,
+            joining: None,
+            clearing: Loading::new(),
         }
     }
 
@@ -174,33 +197,111 @@ impl AppCallsHost {
         if peer_id.is_none()
             && let Some(slug) = slug_or_hash.filter(|s| !s.is_empty())
         {
+            self.joining = None;
             self.backend.join_conference_call_by_slug(slug, now_ms);
             self.group_panel.visible = true;
             return;
         }
         if let Some(pid) = peer_id {
-            let candidates = self.backend.join_as_candidates(pid);
-            match candidates.as_slice() {
-                [] => {}
-                [only] => {
-                    let join_as = only.peer.id;
-                    self.backend.join_group_call(pid, join_as, now_ms);
-                    self.group_panel.visible = true;
-                }
-                [first, ..] => {
-                    let initial = first.peer.id;
-                    self.join_as_box.open_for(
-                        pid,
-                        false,
-                        ChooseJoinAsContext::Join,
-                        candidates,
-                        initial,
-                    );
-                }
-            }
+            let asked = AskedJoin {
+                group: pid,
+                is_broadcast: false,
+                context: ChooseJoinAsContext::Join,
+                current: None,
+                joins_at_once: true,
+            };
+            self.ask_join_as(asked, now_ms);
             return;
         }
         self.open_recent_calls();
+    }
+
+    /// Asks as whom one can join; the box opens when the server has answered. The last click
+    /// counts.
+    fn ask_join_as(&mut self, asked: AskedJoin, now_ms: u64) {
+        let group = asked.group;
+        let later = Later::ask_calls(self.backend.as_mut(), move |backend| {
+            backend.join_as_candidates(group)
+        });
+        self.joining = Some((asked, self.call_now(), later));
+        self.settle(now_ms);
+        if self.joining.is_some() {
+            self.last_toast = Some((tr::lng_group_call_connecting(), now_ms + 3_500));
+        }
+    }
+
+    /// Whom one talks to now: a group, or a person.
+    fn call_now(&self) -> Option<PeerId> {
+        let group = self.backend.active_group_call().map(|g| g.group_peer.id);
+        group.or_else(|| self.backend.active_call().map(|c| c.peer.id))
+    }
+
+    /// Takes what the server answered to clicks in the call windows, also closed ones.
+    fn settle(&mut self, now_ms: u64) {
+        let account = self.backend.calls_account();
+        if let Some((asked, during, later)) = self.joining.take() {
+            match later.poll_account(account) {
+                Progress::Waiting => self.joining = Some((asked, during, later)),
+                Progress::Done(candidates) => {
+                    // A call that began meanwhile is not left for the earlier click.
+                    let now = self.call_now();
+                    if now.is_none() || now == during || now == Some(asked.group) {
+                        self.join_as_answered(asked, candidates, now_ms);
+                    }
+                }
+                Progress::Lost => {
+                    let text = tg_app_core::user_error::no_answer_text();
+                    self.last_toast = Some((text, now_ms + 3_500));
+                }
+            }
+        }
+        if let Some(answer) = self.clearing.take_calls(self.backend.as_ref()) {
+            let text = match answer {
+                Ok(count) => format!("Cleared {count} call log entries"),
+                Err(err) => tg_app_core::user_error::toast_error("call log", &err),
+            };
+            self.last_toast = Some((text, now_ms + 3_500));
+        }
+        let call = self.backend.active_group_call().map(|g| g.group_peer.id);
+        self.group_panel
+            .invite_dialog
+            .settle(self.backend.as_ref(), call.unwrap_or(PeerId(0)));
+        if let Some(note) = self.group_panel.invite_dialog.note.take() {
+            self.last_toast = Some((note, now_ms + 3_500));
+        }
+    }
+
+    fn join_as_answered(
+        &mut self,
+        asked: AskedJoin,
+        candidates: Vec<JoinAsCandidate>,
+        now_ms: u64,
+    ) {
+        if self.passcode_locked {
+            return;
+        }
+        let in_call = self.backend.active_group_call().map(|g| g.group_peer.id);
+        if asked.context == ChooseJoinAsContext::Switch && in_call != Some(asked.group) {
+            // The call was left meanwhile.
+            return;
+        }
+        let [first, rest @ ..] = candidates.as_slice() else {
+            return;
+        };
+        let first = first.peer.id;
+        if asked.joins_at_once && rest.is_empty() {
+            self.backend.join_group_call(asked.group, first, now_ms);
+            self.group_panel.visible = true;
+            return;
+        }
+        let current = asked.current.unwrap_or(first);
+        self.join_as_box.open_for(
+            asked.group,
+            asked.is_broadcast,
+            asked.context,
+            candidates,
+            current,
+        );
     }
 
     /// Starts an outgoing 1:1 call and shows the call panel
@@ -214,6 +315,7 @@ impl AppCallsHost {
             return;
         }
         let now_ms = self.elapsed_ms();
+        self.joining = None;
         self.backend.start_outgoing_call(peer_id, video, now_ms);
         self.backend.confirm_outgoing_call(video, now_ms);
         if let Some(c) = self.backend.active_call() {
@@ -258,6 +360,7 @@ impl AppCallsHost {
     /// and dialogs.
     pub fn update_and_render(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let _over = tg_ui::over::Over::own_window(&ctx, "tg_calls");
         self.palette = CallPalette::from_theme(ctx.global_style().visuals.dark_mode);
         let now_ms = self.elapsed_ms();
         if !self.passcode_locked {
@@ -282,6 +385,7 @@ impl AppCallsHost {
             }
         }
 
+        self.settle(now_ms);
         for toast in self.backend.drain_toasts() {
             self.last_toast = Some((toast, now_ms + 3_500));
         }
@@ -352,17 +456,14 @@ impl AppCallsHost {
             if let Some(group) = self.backend.active_group_call() {
                 let group_id = group.group_peer.id;
                 let is_broadcast = group.group_peer.is_broadcast;
-                let current_join_as = group.join_as;
-                let cands = self.backend.join_as_candidates(group_id);
-                if !cands.is_empty() {
-                    self.join_as_box.open_for(
-                        group_id,
-                        is_broadcast,
-                        ChooseJoinAsContext::Switch,
-                        cands,
-                        current_join_as,
-                    );
-                }
+                let asked = AskedJoin {
+                    group: group_id,
+                    is_broadcast,
+                    context: ChooseJoinAsContext::Switch,
+                    current: Some(group.join_as),
+                    joins_at_once: false,
+                };
+                self.ask_join_as(asked, now_ms);
             }
         }
 
@@ -374,43 +475,34 @@ impl AppCallsHost {
             match act {
                 RecentCallsAction::CallBack { peer_id, video } => {
                     self.recent_calls_box.open = false;
-                    self.backend.start_outgoing_call(peer_id, video, now_ms);
-                    self.backend.confirm_outgoing_call(video, now_ms);
-                    if let Some(c) = self.backend.active_call() {
-                        self.call_panel.reset_for_call(c, now_ms);
-                    }
+                    self.start_outgoing_call(peer_id, video);
                 }
                 RecentCallsAction::Delete(ids) => {
                     self.backend.delete_recent_calls(&ids);
                 }
                 RecentCallsAction::JoinGroupCall(group_peer_id) => {
                     self.recent_calls_box.open = false;
-                    let cands = self.backend.join_as_candidates(group_peer_id);
-                    if let Some(initial) = cands.first().map(|c| c.peer.id) {
-                        self.join_as_box.open_for(
-                            group_peer_id,
-                            false,
-                            ChooseJoinAsContext::Join,
-                            cands,
-                            initial,
-                        );
-                    }
+                    let asked = AskedJoin {
+                        group: group_peer_id,
+                        is_broadcast: false,
+                        context: ChooseJoinAsContext::Join,
+                        current: None,
+                        joins_at_once: false,
+                    };
+                    self.ask_join_as(asked, now_ms);
                 }
                 RecentCallsAction::CreateConferenceCall => {
                     self.recent_calls_box.open = false;
+                    self.joining = None;
                     self.backend.create_conference_call(now_ms);
                     self.group_panel.visible = true;
                 }
                 RecentCallsAction::ClearAll { revoke } => {
-                    match self.backend.delete_phone_call_history(revoke) {
-                        Ok(count) => {
-                            self.last_toast =
-                                Some((format!("Cleared {count} call log entries"), now_ms + 3_500));
-                        }
-                        Err(err) => {
-                            self.last_toast = Some((err, now_ms + 3_500));
-                        }
-                    }
+                    self.clearing
+                        .ask_calls(self.backend.as_mut(), move |backend| {
+                            backend.delete_phone_call_history(revoke)
+                        });
+                    self.settle(now_ms);
                 }
             }
         }
@@ -653,7 +745,7 @@ mod tests {
         );
         assert_eq!(
             format_recent_call_status(1, 9, 30, 1, None),
-            "yesterday at 09:30"
+            "yesterday at 9:30"
         );
     }
 

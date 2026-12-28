@@ -349,7 +349,8 @@ fn icon_button(ui: &mut Ui, label: &str, paint: impl FnOnce(&egui::Painter, Rect
 
 /// "Are you sure you want to discard this message?" (`initDiscardRichDraftButton`).
 fn discard_question(ctx: &egui::Context) -> Option<bool> {
-    let mut answer = None;
+    let over = tg_ui::over::Over::page(ctx, "tg_article_discard_question");
+    let mut answer = over.back().then_some(false);
     egui::Modal::new(Id::unique("tg_article_discard_question")).show(ctx, |ui| {
         ui.set_max_width(320.0);
         ui.label(tg_lang::tr::lng_iv_editor_discard_draft_sure());

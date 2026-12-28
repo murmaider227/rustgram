@@ -208,8 +208,7 @@ fn single_line(text: &str) -> String {
         .collect()
 }
 
-/// `QLocale::toString(ItemDateTime(item), QLocale::ShortFormat)` in the client's short date
-/// and 24-hour time convention: `"DD.MM.YY H:mm"`.
+/// `QLocale::toString(ItemDateTime(item), QLocale::ShortFormat)`: `"20.11.26 9:05"`.
 fn short_date_time(date_unix: i32) -> String {
     format_short_date_time(tg_history::datetime::LocalDateTime::from_unix_local(
         i64::from(date_unix),
@@ -218,10 +217,8 @@ fn short_date_time(date_unix: i32) -> String {
 
 fn format_short_date_time(dt: tg_history::datetime::LocalDateTime) -> String {
     format!(
-        "{:02}.{:02}.{:02} {}",
-        dt.date.day,
-        dt.date.month,
-        dt.date.year.rem_euclid(100),
+        "{} {}",
+        tg_history::datetime::format_date_short(dt),
         tg_history::datetime::format_time_short(dt)
     )
 }

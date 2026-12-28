@@ -35,7 +35,7 @@ mod screenshots;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use egui::{Align, Frame, Key, Layout, Margin, Pos2, RichText, Ui, Vec2};
+use egui::{Align, Frame, Layout, Margin, Pos2, RichText, Ui, Vec2};
 use tg_api::error::{ApiError, LoginErrorKind};
 use tg_api::invoker::{InvokeResult, Invoker};
 use tg_api::login::{CallStatus, LoginStateMachine, LoginStep};
@@ -438,7 +438,8 @@ impl IntroStep {
     /// Returns `true` if the top-left Back button should be visible (`Step::hasBack`).
     #[must_use]
     pub const fn has_back(self) -> bool {
-        !matches!(self, Self::Start)
+        // `SignupWidget` has none: the code is used, and the name would be lost.
+        !matches!(self, Self::Start | Self::SignUp)
     }
 }
 
@@ -1817,7 +1818,7 @@ impl IntroWidget {
             || self.signup.terms_modal != crate::intro::signup::TermsModalState::Closed
             || self.unconfirmed_auth_denied.is_some();
         let can_back = self.can_go_back();
-        if can_back && !modal_open && ui.input(|i| i.key_pressed(Key::Escape)) {
+        if can_back && !modal_open && tg_ui::over::back_here(ui.ctx()) {
             self.go_back();
             return None;
         }
@@ -2649,6 +2650,13 @@ mod tests {
             .set_reset_behavior(FakeResetBehavior::Immediate);
         rst.reset_account(now).expect("reset transitions to SignUp");
         assert_eq!(rst.current_step(), IntroStep::SignUp);
+    }
+
+    /// `SignupWidget` has no Back: the code is used, and the name that was typed would be lost.
+    #[test]
+    fn there_is_no_way_back_from_the_name() {
+        assert!(IntroStep::Code.has_back() && IntroStep::Password.has_back());
+        assert!(!IntroStep::SignUp.has_back());
     }
 
     #[test]

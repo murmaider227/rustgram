@@ -153,6 +153,7 @@ fn every_sticker_kind_carries_its_set() {
 
 #[test]
 fn a_clicked_sticker_opens_its_pack_by_set_id() {
+    let _background = crate::window_waits::as_background();
     let peer = user_peer();
     let (rpc, mut live) = build_live(DataPeerId(peer.0), vec![plain()]);
     let reply = sticker_set().to_bytes();
@@ -179,6 +180,7 @@ fn a_clicked_sticker_opens_its_pack_by_set_id() {
 
 #[test]
 fn an_unknown_pack_shows_sticker_set_not_found() {
+    let _background = crate::window_waits::as_background();
     let peer = user_peer();
     let (rpc, mut live) = build_live(DataPeerId(peer.0), vec![plain()]);
     rpc.set_handler(|_, _| None);

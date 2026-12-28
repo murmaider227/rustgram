@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Pos2, Rect, Role, Sense, Stroke,
-    Ui, Vec2, WidgetInfo,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Role, Sense, Stroke, Ui,
+    Vec2, WidgetInfo,
 };
 use tg_lang::tr;
 use tg_ui::fonts::{family_regular, family_semibold};
@@ -16,13 +16,17 @@ use tg_ui::layers::{BoxButton, BoxModal};
 use tg_ui::stand_in::Colors;
 use tg_ui::tg_style::st;
 
-use tg_app_core::history::sections_model::{
-    ScheduleDateTime, days_in_month, month_name, weekday_monday_zero,
-};
+use tg_app_core::dates::month_of_year;
+use tg_app_core::history::backend::ListState;
+use tg_app_core::history::sections_model::{ScheduleDateTime, days_in_month, weekday_monday_zero};
 use tg_app_core::history::theme::HistoryColors;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 pub use tg_app_core::core_types::dto::calendar::*;
+
+/// Reads the days of a month, and says how far they are.
+type LoadMonth<'a> =
+    &'a mut dyn FnMut(PeerId, i32, u32) -> (Result<Vec<CalendarDayInfo>, String>, ListState);
 
 /// Stateful jump-to-date calendar modal (`Ui::CalendarBox`).
 #[derive(Debug, Clone)]
@@ -43,9 +47,16 @@ pub struct CalendarBoxState {
     pub months: HashMap<(i32, u32), CalendarMonthData>,
     /// Optional status / error line.
     pub error: Option<String>,
+    /// The month on screen is on its way.
+    pub is_loading: bool,
 }
 
 impl CalendarBoxState {
+    /// A day of the month on screen, with the month.
+    fn day_label(&self, day: u32) -> String {
+        tg_app_core::dates::day_text(day, self.view_month, None, true)
+    }
+
     /// Creates a new [`CalendarBoxState`] positioned on the month containing `now_unix`.
     #[must_use]
     pub fn new(peer_id: PeerId, peer_title: impl Into<String>, now_unix: i32) -> Self {
@@ -59,6 +70,7 @@ impl CalendarBoxState {
             selected_day: None,
             months: HashMap::new(),
             error: None,
+            is_loading: false,
         }
     }
 
@@ -225,17 +237,14 @@ impl CalendarBoxState {
         &mut self,
         ui: &mut Ui,
         colors: &HistoryColors,
-        mut load_month: impl FnMut(PeerId, i32, u32) -> Result<Vec<CalendarDayInfo>, String>,
+        mut load_month: impl FnMut(
+            PeerId,
+            i32,
+            u32,
+        ) -> (Result<Vec<CalendarDayInfo>, String>, ListState),
     ) -> Option<CalendarBoxAction> {
-        if self.needs_load_current_month() {
-            match load_month(self.peer_id, self.view_year, self.view_month) {
-                Ok(days) => self.set_month_days(self.view_year, self.view_month, days),
-                Err(err) => {
-                    self.set_month_days(self.view_year, self.view_month, Vec::new());
-                    self.error = Some(tg_app_core::user_error::box_error("calendar", &err));
-                }
-            }
-        }
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_calendar_box");
+        self.load_shown_month(&mut load_month);
 
         let palette = CalendarPalette {
             bg: colors.bar_bg,
@@ -335,8 +344,8 @@ impl CalendarBoxState {
             });
 
         if action.is_none() {
-            let escaped = ui.ctx().input(|i| i.key_pressed(Key::Escape));
-            let outside = clicked_outside
+            let escaped = over.back();
+            let outside = over.beside(clicked_outside)
                 && ui
                     .ctx()
                     .pointer_interact_pos()
@@ -347,17 +356,35 @@ impl CalendarBoxState {
         }
 
         // If user switched months inside the grid, eagerly fetch the newly visible month.
-        if action.is_none() && self.needs_load_current_month() {
-            match load_month(self.peer_id, self.view_year, self.view_month) {
-                Ok(days) => self.set_month_days(self.view_year, self.view_month, days),
-                Err(err) => {
-                    self.set_month_days(self.view_year, self.view_month, Vec::new());
-                    self.error = Some(tg_app_core::user_error::box_error("calendar", &err));
-                }
-            }
+        if action.is_none() {
+            self.load_shown_month(&mut load_month);
         }
 
         action
+    }
+
+    /// Asks for the days of the month on screen until they are here.
+    fn load_shown_month(&mut self, load_month: LoadMonth<'_>) {
+        self.is_loading = false;
+        if !self.needs_load_current_month() {
+            return;
+        }
+        let (days, state) = load_month(self.peer_id, self.view_year, self.view_month);
+        match days {
+            Ok(days) => self.set_month_days(self.view_year, self.view_month, days),
+            Err(_) if state == ListState::Loading => {
+                self.is_loading = true;
+                self.error = None;
+            }
+            Err(_) if state == ListState::Failed => {
+                let failed = "The days could not be loaded.\nTrying again soon.";
+                self.error = Some(failed.to_owned());
+            }
+            Err(err) => {
+                self.set_month_days(self.view_year, self.view_month, Vec::new());
+                self.error = Some(tg_app_core::user_error::box_error("calendar", &err));
+            }
+        }
     }
 
     fn render_calendar_grid(
@@ -388,13 +415,9 @@ impl CalendarBoxState {
             }
             ui.add_space(8.0);
             ui.label(
-                egui::RichText::new(format!(
-                    "{} {}",
-                    month_name(self.view_month),
-                    self.view_year
-                ))
-                .font(FontId::new(14.0, family_semibold()))
-                .color(palette.bold_fg),
+                egui::RichText::new(month_of_year(self.view_year, self.view_month))
+                    .font(FontId::new(14.0, family_semibold()))
+                    .color(palette.bold_fg),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let next_btn = tg_app_core::ui_icons::small_icon_button(
@@ -429,7 +452,7 @@ impl CalendarBoxState {
         egui::Grid::new(("tg_calendar_days_grid", self.peer_id.0))
             .spacing(Vec2::new(4.0, 4.0))
             .show(ui, |ui| {
-                for wd in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
+                for wd in tg_app_core::dates::week_days() {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(cell_w, 20.0), Sense::hover());
                     ui.painter().text(
                         r.center(),
@@ -467,13 +490,10 @@ impl CalendarBoxState {
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(cell_w, cell_h), sense);
                     resp.widget_info(|| {
                         let lbl = match day_info {
-                            Some(info) => format!(
-                                "{} {} ({} messages)",
-                                month_name(self.view_month),
-                                day,
-                                info.count
-                            ),
-                            None => format!("{} {}", month_name(self.view_month), day),
+                            Some(info) => {
+                                format!("{} ({} messages)", self.day_label(day), info.count)
+                            }
+                            None => self.day_label(day),
                         };
                         WidgetInfo::labeled(Role::Button, clickable, lbl)
                     });
@@ -585,15 +605,13 @@ impl CalendarBoxState {
             let days_with_msgs = md.days.len();
             let summary = if days_with_msgs == 0 {
                 format!(
-                    "No messages found in {} {}",
-                    month_name(self.view_month),
-                    self.view_year
+                    "No messages found in {}",
+                    month_of_year(self.view_year, self.view_month)
                 )
             } else {
                 format!(
-                    "{total} message(s) across {days_with_msgs} day(s) in {} {}",
-                    month_name(self.view_month),
-                    self.view_year
+                    "{total} message(s) across {days_with_msgs} day(s) in {}",
+                    month_of_year(self.view_year, self.view_month)
                 )
             };
             ui.label(
@@ -603,6 +621,14 @@ impl CalendarBoxState {
             );
         }
 
+        if self.is_loading {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(tr::lng_contacts_loading())
+                    .size(12.0)
+                    .color(palette.sub_text_fg),
+            );
+        }
         if let Some(ref err) = self.error {
             ui.add_space(4.0);
             ui.label(

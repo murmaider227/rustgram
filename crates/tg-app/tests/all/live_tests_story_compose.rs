@@ -762,6 +762,8 @@ fn open_story_deep_link_targets_exact_peer_and_story_id_with_remote_resolve() {
     let store = StoriesStore::new(h.self_peer);
     let mut live_host = AppStoriesHost::with_backend(store, Box::new(h.live.clone()));
     assert!(live_host.open_story_deep_link(contact_peer, Some(777)));
+    crate::send_wait::wait_stories(&h.live);
+    live_host.take_answers();
     assert_eq!(
         live_host.viewer().controller().shown_id(),
         Some(FullStoryId::new(contact_peer, 777))
@@ -899,6 +901,9 @@ fn kittest_strip_add_story_opens_composer_edits_privacy_and_posts_live_story() {
     harness.step();
     harness.step();
     harness.get_by_label("Post Story").click();
+    harness.step();
+    harness.step();
+    crate::send_wait::wait_stories(&h.live);
     harness.step();
     harness.step();
 
@@ -1092,6 +1097,8 @@ fn kittest_edit_story_composer_submits_edit_story_rpc() {
         .expect("edit composer")
         .caption_text = "Edited via UI".to_owned();
     harness.get_by_label("Save Changes").click();
+    harness.step();
+    crate::send_wait::wait_stories(&h.live);
     harness.step();
 
     assert!(harness.state().host.composer().is_none());
@@ -1393,6 +1400,11 @@ fn multi_account_open_story_deep_link_targets_each_account_independently() {
         let workspace = harness.state_mut().host.active_workspace_mut();
         let window = workspace.expect("active workspace").controller_mut();
         assert!(window.wait_link_answers(TEST_TIMEOUT));
+        // The link opens in the next frame, which asks for the story.
+        harness.step();
+        let workspace = harness.state_mut().host.active_workspace_mut();
+        let workspace = workspace.expect("active workspace");
+        crate::send_wait::wait_stories(workspace.live_session());
     };
 
     // 1. Open story 501 on Account 0 (active) via deep link.

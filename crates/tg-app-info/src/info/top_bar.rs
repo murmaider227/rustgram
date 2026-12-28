@@ -5,7 +5,7 @@
 //! and `Telegram/SourceFiles/info/info.style` (`infoTopBarHeight = 54px`).
 
 use egui::{
-    Align2, CornerRadius, CursorIcon, FontId, Id, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
 use tg_lang::tr;
 use tg_ui::fonts::{family_regular, font_id_from_style};
@@ -13,6 +13,7 @@ use tg_ui::icons::paint_style_icon;
 use tg_ui::stand_in::{Colors, InputFieldStyle, PopupMenuStyle, ToggleStyle};
 use tg_ui::tg_style::{Icon, st};
 use tg_ui::theme::{ColorsResolver, resolve_color_ref};
+use tg_ui::userpic::EmptyUserpic;
 use tg_ui::widgets::input_field::InputField;
 use tg_ui::widgets::menu::{MenuItem, PopupMenuState};
 
@@ -58,6 +59,10 @@ pub struct TopBarConfig<'a> {
     pub menu_items: Vec<MenuItem>,
     /// Number of currently selected shared media items (`> 0` activates selection bar).
     pub selected_count: usize,
+    /// The bookmark before the title: the page of Saved Messages.
+    pub bookmark: bool,
+    /// The colour of the buttons over a coloured cover (`updateButtonsColorOverride`).
+    pub ink: Option<Color32>,
     /// Draw only the buttons over the profile cover (no background, title or shadow), like
     /// tdesktop's transparent `TopBar` over `Info::Profile::TopBar`.
     pub overlay: bool,
@@ -68,6 +73,10 @@ pub struct TopBarConfig<'a> {
 pub struct InfoTopBar {
     search_open: bool,
     search_query: String,
+    /// The field of the search.
+    search_field: Option<egui::Id>,
+    /// Escape was for the search on the last frame.
+    search_has_keys: bool,
     menu_state: PopupMenuState,
 }
 
@@ -154,6 +163,7 @@ impl InfoTopBar {
                 &st::info_top_bar_media_cancel.icon,
                 &st::info_top_bar_media_cancel.icon_over,
                 strings::TOOLTIP_CANCEL_SELECTION,
+                cfg.ink,
                 colors,
             ) {
                 action = Some(TopBarAction::CancelSelection);
@@ -187,6 +197,7 @@ impl InfoTopBar {
                 &st::info_top_bar_delete.icon,
                 &st::info_top_bar_delete.icon_over,
                 &tr::lng_selected_delete(),
+                cfg.ink,
                 colors,
             ) {
                 action = Some(TopBarAction::DeleteSelected);
@@ -203,12 +214,25 @@ impl InfoTopBar {
                 &st::info_top_bar_forward.icon,
                 &st::info_top_bar_forward.icon_over,
                 &tr::lng_selected_forward(),
+                cfg.ink,
                 colors,
             ) {
                 action = Some(TopBarAction::ForwardSelected);
             }
         } else if self.search_open && cfg.show_search {
-            if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+            // In the column at the side Escape is for the field with the keyboard, if that is another
+            // one: an edit in the chat ends before this search.
+            let field = self.search_field;
+            let elsewhere = !tg_ui::over::is_covered(ui.ctx())
+                && ui
+                    .memory(|m| m.focused())
+                    .is_some_and(|at| Some(at) != field);
+            // Escape itself takes the keyboard from this field, and the one of the chat has it by now:
+            // the press is for who had it on the last frame.
+            let had_keys = std::mem::replace(&mut self.search_has_keys, !elsewhere);
+            if (had_keys || !elsewhere)
+                && tg_ui::over::Over::strip(ui.ctx(), ("tg_info_search", &id_salt)).back()
+            {
                 self.handle_escape();
             }
 
@@ -223,6 +247,7 @@ impl InfoTopBar {
                 &st::info_top_bar_back_icon,
                 &st::info_top_bar_back_icon_over,
                 strings::TOOLTIP_EXIT_SEARCH,
+                cfg.ink,
                 colors,
             ) {
                 self.close_search();
@@ -242,7 +267,7 @@ impl InfoTopBar {
             );
             let mut f_ui = ui.new_child(egui::UiBuilder::new().max_rect(field_rect));
             let search_ph = tr::lng_dlg_filter();
-            InputField::single_line(
+            let field = InputField::single_line(
                 &format!("{id_salt}_topbar_search"),
                 &mut self.search_query,
                 &search_ph,
@@ -250,6 +275,7 @@ impl InfoTopBar {
             )
             .width(field_rect.width())
             .show(&mut f_ui);
+            self.search_field = Some(field.id);
 
             if !self.search_query.is_empty() {
                 let clr_rect = Rect::from_center_size(
@@ -263,6 +289,7 @@ impl InfoTopBar {
                     &st::info_top_bar_close.icon,
                     &st::info_top_bar_close.icon_over,
                     strings::TOOLTIP_CLEAR_SEARCH,
+                    cfg.ink,
                     colors,
                 ) {
                     self.search_query.clear();
@@ -293,11 +320,19 @@ impl InfoTopBar {
                     &back_icon,
                     &back_icon_over,
                     &tr::lng_go_back(),
+                    cfg.ink,
                     colors,
                 ) {
                     action = Some(TopBarAction::Back);
                 }
                 left_x = bar_rect.min.x + 54.0;
+            }
+
+            if cfg.bookmark {
+                let photo =
+                    Rect::from_center_size(Pos2::new(left_x + 16.0, center_y), Vec2::splat(32.0));
+                EmptyUserpic::paint_saved_messages(ui.painter(), photo, colors);
+                left_x += 42.0;
             }
 
             // Right-side action buttons from right to left.
@@ -320,6 +355,7 @@ impl InfoTopBar {
                     &close_st.icon,
                     &close_st.icon_over,
                     &tr::lng_close(),
+                    cfg.ink,
                     colors,
                 ) {
                     action = Some(TopBarAction::Close);
@@ -342,6 +378,7 @@ impl InfoTopBar {
                     &menu_st.icon,
                     &menu_st.icon_over,
                     strings::TOOLTIP_MORE_ACTIONS,
+                    cfg.ink,
                     colors,
                 ) {
                     let popup_st = PopupMenuStyle::default_popup(colors);
@@ -364,6 +401,7 @@ impl InfoTopBar {
                     &st::info_top_bar_edit.icon,
                     &st::info_top_bar_edit.icon_over,
                     strings::TOOLTIP_EDIT,
+                    cfg.ink,
                     colors,
                 ) {
                     action = Some(TopBarAction::Edit);
@@ -381,6 +419,7 @@ impl InfoTopBar {
                     &st::info_top_bar_search.icon,
                     &st::info_top_bar_search.icon_over,
                     strings::TOOLTIP_SEARCH,
+                    cfg.ink,
                     colors,
                 ) {
                     self.search_open = true;
@@ -451,6 +490,7 @@ impl InfoTopBar {
 }
 
 /// Paints a circular hoverable top-bar icon button backed by real `tg_style` icons.
+#[allow(clippy::too_many_arguments)]
 fn top_bar_icon_btn(
     ui: &mut Ui,
     id_salt: (&str, &str),
@@ -458,6 +498,7 @@ fn top_bar_icon_btn(
     icon: &Icon,
     icon_over: &Icon,
     tooltip: &str,
+    ink: Option<Color32>,
     colors: &dyn Colors,
 ) -> bool {
     let resp = ui.interact(rect, ui.make_persistent_id(id_salt), Sense::click());
@@ -485,7 +526,7 @@ fn top_bar_icon_btn(
         rect,
         *active_icon,
         &ColorsResolver(colors),
-        None,
+        ink,
     );
     let resp = if !tooltip.is_empty() {
         resp.on_hover_text(tooltip)

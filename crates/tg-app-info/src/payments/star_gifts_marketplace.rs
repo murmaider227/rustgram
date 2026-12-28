@@ -7,6 +7,7 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke,
     TextEdit, Ui, Vec2,
 };
+use tg_payments::credits::CreditsAmount;
 use tg_payments::star_gift_auctions::{
     ActiveAuctionsSnapshot, GiftAuctionAcquiredGift, format_auction_countdown,
 };
@@ -17,15 +18,24 @@ use tg_payments::star_gifts::{
     GiftAttributeId, ResaleGiftsDescriptor, ResaleGiftsFilter, ResaleGiftsSort, SavedStarGiftId,
 };
 
+use crate::payments::asking::{ListClick, Listed, asking_button, asking_pill, run_click};
 use crate::payments::backend::ReceivedGiftItem;
 use crate::payments::credits::format_stars_count;
-use crate::payments::marketplace_backend::{CraftExecutionOutcome, StarGiftsMarketplaceBackend};
+use crate::payments::marketplace_backend::{
+    CraftExecutionOutcome, StarGiftsMarketplaceBackend, ask_gifts,
+};
 use crate::payments::ui_helpers::{
-    PREMIUM_PURPLE, STAR_GOLD, STAR_SURFACE, SUCCESS_GREEN, SUCCESS_SURFACE, format_unix_date,
+    PREMIUM_PURPLE, STAR_GOLD, STAR_SURFACE, SUCCESS_GREEN, SUCCESS_SURFACE, format_unix_datetime,
     paint_gift_artwork, paint_star_emblem, pill_button, primary_button, rgb_to_color32,
     section_divider, subsection_title, thin_divider, with_alpha,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
+
+fn toast_error(raw: &str) -> String {
+    user_error::toast_error("star gifts marketplace", raw)
+}
 
 /// Interactive Resale Marketplace state (`boxes/star_gift_resale_box.cpp`).
 #[derive(Debug, Clone)]
@@ -40,6 +50,43 @@ pub struct ResaleMarketplaceView {
     pub buyer_recipient: String,
     /// Whether initial data has been loaded from the backend.
     pub loaded: bool,
+    /// What the server was asked for.
+    pub work: ViewWork<Self>,
+    /// Something was changed: the list is read again.
+    pub is_stale: bool,
+}
+
+impl HasWork for ResaleMarketplaceView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+impl Listed for ResaleMarketplaceView {
+    const SITE: &'static str = "star gifts marketplace";
+    type Page = ResaleGiftsDescriptor;
+
+    fn question(
+        &self,
+    ) -> impl FnOnce(&dyn StarGiftsMarketplaceBackend) -> Result<Self::Page, String> + Send + 'static
+    {
+        let (gift_id, filter) = (self.gift_id, self.filter.clone());
+        move |backend| backend.load_resale_star_gifts(gift_id, &filter, "")
+    }
+
+    fn show_page(&mut self, page: Self::Page) {
+        self.filter.attributes_hash = page.attributes_hash;
+        self.descriptor = page;
+        self.loaded = true;
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    fn stale(&mut self) -> &mut bool {
+        &mut self.is_stale
+    }
 }
 
 impl Default for ResaleMarketplaceView {
@@ -50,6 +97,8 @@ impl Default for ResaleMarketplaceView {
             descriptor: ResaleGiftsDescriptor::default(),
             buyer_recipient: String::new(),
             loaded: false,
+            work: ViewWork::default(),
+            is_stale: false,
         }
     }
 }
@@ -57,11 +106,40 @@ impl Default for ResaleMarketplaceView {
 impl ResaleMarketplaceView {
     /// Reloads resale listings from `backend` using the active [`ResaleGiftsFilter`].
     pub fn reload(&mut self, backend: &dyn StarGiftsMarketplaceBackend) -> Result<(), String> {
-        let desc = backend.load_resale_star_gifts(self.gift_id, &self.filter, "")?;
-        self.filter.attributes_hash = desc.attributes_hash;
-        self.descriptor = desc;
-        self.loaded = true;
+        let page = self.question()(backend)?;
+        self.show_page(page);
         Ok(())
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+    }
+
+    fn buy(
+        &mut self,
+        backend: &mut dyn StarGiftsMarketplaceBackend,
+        slug: String,
+        price: CreditsAmount,
+    ) -> Option<String> {
+        let recipient = self.buyer_recipient.clone();
+        ask_gifts(
+            self,
+            backend,
+            Asks::Payment,
+            &format!("buy {slug}"),
+            move |backend| backend.buy_resale_star_gift(&slug, &recipient, price, ""),
+            |view, bought| {
+                // It is not for sale any more, or for another price.
+                view.is_stale = true;
+                Some(
+                    bought.unwrap_or_else(|raw| {
+                        user_error::box_error("star gifts marketplace", &raw)
+                    }),
+                )
+            },
+        )
     }
 
     /// Toggles an attribute filter chip and reloads listings.
@@ -83,15 +161,8 @@ impl ResaleMarketplaceView {
         backend: &mut dyn StarGiftsMarketplaceBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
-        if !self.loaded
-            && let Err(err) = self.reload(backend)
-        {
-            toast = Some(tg_app_core::user_error::toast_error(
-                "star gifts marketplace",
-                &err,
-            ));
-        }
+        let toast = self.load_first(ui, backend, palette);
+        let mut click: Option<ListClick<Self>> = None;
 
         Frame::NONE
             .inner_margin(Margin::symmetric(18, 6))
@@ -207,11 +278,8 @@ impl ResaleMarketplaceView {
                     });
                 }
 
-                if filter_changed && let Err(err) = self.reload(backend) {
-                    toast = Some(tg_app_core::user_error::toast_error(
-                        "star gifts marketplace",
-                        &err,
-                    ));
+                if filter_changed {
+                    click = Some(Box::new(|view, backend| view.load(backend)));
                 }
 
                 ui.add_space(6.0);
@@ -279,42 +347,31 @@ impl ResaleMarketplaceView {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let asked = unique.resale_asked();
-                                        let price_label = if unique.only_accept_ton {
-                                            format!("Buy {} TON", asked.whole())
+                                        let price = if unique.only_accept_ton {
+                                            asked
                                         } else {
-                                            format!(
-                                                "Buy {} Stars",
-                                                format_stars_count(unique.stars_for_resale)
-                                            )
+                                            CreditsAmount::stars(unique.stars_for_resale)
                                         };
-                                        if pill_button(
-                                            ui,
-                                            &price_label,
-                                            if unique.only_accept_ton {
-                                                palette.window_bg_active
-                                            } else {
-                                                STAR_GOLD
-                                            },
-                                            Color32::WHITE,
-                                            None,
-                                        )
-                                        .clicked()
+                                        let label = if unique.only_accept_ton {
+                                            format!("Buy {} TON", price.value())
+                                        } else {
+                                            let stars = format_stars_count(price.whole());
+                                            format!("Buy {stars} Stars")
+                                        };
+                                        let fill = if unique.only_accept_ton {
+                                            palette.window_bg_active
+                                        } else {
+                                            STAR_GOLD
+                                        };
+                                        let key = format!("buy {}", unique.slug);
+                                        let colors = (fill, Color32::WHITE);
+                                        if asking_pill(ui, &self.work, &key, &label, colors, None)
+                                            .clicked()
                                         {
-                                            match backend.buy_resale_star_gift(
-                                                &unique.slug,
-                                                &self.buyer_recipient,
-                                                unique.only_accept_ton,
-                                                "",
-                                            ) {
-                                                Ok(msg) => toast = Some(msg),
-                                                Err(err) => {
-                                                    toast =
-                                                        Some(tg_app_core::user_error::box_error(
-                                                            "star gifts marketplace",
-                                                            &err,
-                                                        ))
-                                                }
-                                            }
+                                            let slug = unique.slug.clone();
+                                            click = Some(Box::new(move |view, backend| {
+                                                view.buy(backend, slug, price)
+                                            }));
                                         }
                                     },
                                 );
@@ -324,7 +381,7 @@ impl ResaleMarketplaceView {
                 }
             });
 
-        toast
+        run_click(self, backend, click).or(toast)
     }
 }
 
@@ -349,25 +406,109 @@ pub struct AuctionsView {
     pub pending_bid_confirm: Option<i64>,
     /// Whether initial data has been loaded.
     pub loaded: bool,
+    /// What the server was asked for.
+    pub work: ViewWork<Self>,
+    /// Something was changed: the list is read again.
+    pub is_stale: bool,
+}
+
+impl HasWork for AuctionsView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+impl Listed for AuctionsView {
+    const SITE: &'static str = "star gifts marketplace";
+    type Page = (ActiveAuctionsSnapshot, Vec<GiftAuctionAcquiredGift>);
+
+    fn question(
+        &self,
+    ) -> impl FnOnce(&dyn StarGiftsMarketplaceBackend) -> Result<Self::Page, String> + Send + 'static
+    {
+        let index = self.selected_index;
+        move |backend| {
+            let snapshot = backend.load_active_auctions()?;
+            let gift = snapshot.auctions.get(index).and_then(|a| a.gift.as_ref());
+            let acquired = gift.and_then(|g| backend.load_auction_acquired_gifts(g.id).ok());
+            Ok((snapshot, acquired.unwrap_or_default()))
+        }
+    }
+
+    fn show_page(&mut self, (snapshot, acquired): Self::Page) {
+        let gift = |snapshot: &ActiveAuctionsSnapshot, index: usize| {
+            let auction = snapshot.auctions.get(index)?;
+            auction.gift.as_ref().map(|gift| gift.id)
+        };
+        // The bid was asked about for another gift.
+        if gift(&self.snapshot, self.selected_index) != gift(&snapshot, self.selected_index) {
+            self.pending_bid_confirm = None;
+            self.bid_input.clear();
+        }
+        self.snapshot = snapshot;
+        if let Some(auction) = self.snapshot.auctions.get(self.selected_index) {
+            if self.bid_input.is_empty() {
+                self.bid_input = auction.effective_min_bid().to_string();
+            }
+            self.acquired = acquired;
+        }
+        self.loaded = true;
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    fn stale(&mut self) -> &mut bool {
+        &mut self.is_stale
+    }
 }
 
 impl AuctionsView {
     /// Reloads active auctions and acquired gifts for the selected auction.
     pub fn reload(&mut self, backend: &dyn StarGiftsMarketplaceBackend) -> Result<(), String> {
-        self.snapshot = backend.load_active_auctions()?;
-        if let Some(first) = self.snapshot.auctions.get(self.selected_index) {
-            let min_bid = first.effective_min_bid();
-            if self.bid_input.is_empty() {
-                self.bid_input = min_bid.to_string();
-            }
-            if let Some(ref g) = first.gift {
-                self.acquired = backend
-                    .load_auction_acquired_gifts(g.id)
-                    .unwrap_or_default();
-            }
-        }
-        self.loaded = true;
+        let page = self.question()(backend)?;
+        self.show_page(page);
         Ok(())
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+    }
+
+    fn bid(
+        &mut self,
+        backend: &mut dyn StarGiftsMarketplaceBackend,
+        gift_id: u64,
+        amount: i64,
+        raises: bool,
+    ) -> Option<String> {
+        let hide_name = self.hide_name;
+        let (recipient, message) = (self.recipient.clone(), self.message.clone());
+        ask_gifts(
+            self,
+            backend,
+            Asks::Payment,
+            "bid",
+            move |backend| {
+                backend.place_auction_bid(gift_id, amount, raises, hide_name, &recipient, &message)
+            },
+            move |view, placed| {
+                view.is_stale = true;
+                match placed {
+                    Ok(told) => {
+                        if view.pending_bid_confirm == Some(amount) {
+                            view.pending_bid_confirm = None;
+                        }
+                        Some(told)
+                    }
+                    // The question stays, with what was typed.
+                    Err(raw) => Some(toast_error(&raw)),
+                }
+            },
+        )
     }
 
     /// Renders the live auctions list, leaderboard, bid form, and acquired gifts.
@@ -377,15 +518,8 @@ impl AuctionsView {
         backend: &mut dyn StarGiftsMarketplaceBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
-        if !self.loaded
-            && let Err(err) = self.reload(backend)
-        {
-            toast = Some(tg_app_core::user_error::toast_error(
-                "star gifts marketplace",
-                &err,
-            ));
-        }
+        let mut toast = self.load_first(ui, backend, palette);
+        let mut click: Option<ListClick<Self>> = None;
 
         Frame::NONE
             .inner_margin(Margin::symmetric(18, 6))
@@ -405,9 +539,8 @@ impl AuctionsView {
                             Some(palette.divider),
                         )
                         .clicked()
-                            && let Err(err) = self.reload(backend)
                         {
-                            toast = Some(tg_app_core::user_error::toast_error("star gifts marketplace", &err));
+                            click = Some(Box::new(|view, backend| view.load(backend)));
                         }
                     });
                 });
@@ -623,33 +756,28 @@ impl AuctionsView {
                                         );
                                         ui.add_space(8.0);
                                         ui.horizontal_wrapped(|ui| {
-                                            if pill_button(
+                                            if asking_pill(
                                                 ui,
+                                                &self.work,
+                                                "bid",
                                                 &format!(
                                                     "Confirm {} Stars",
                                                     format_stars_count(confirm_amount)
                                                 ),
-                                                PREMIUM_PURPLE,
-                                                Color32::WHITE,
+                                                (PREMIUM_PURPLE, Color32::WHITE),
                                                 None,
                                             )
                                             .clicked()
                                             {
-                                                self.pending_bid_confirm = None;
-                                                match backend.place_auction_bid(
-                                                    gift_id,
-                                                    confirm_amount,
-                                                    auction.my.bid > 0,
-                                                    self.hide_name,
-                                                    &self.recipient,
-                                                    &self.message,
-                                                ) {
-                                                    Ok(msg) => {
-                                                        toast = Some(msg);
-                                                        let _ = self.reload(backend);
-                                                    }
-                                                    Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts marketplace", &err)),
-                                                }
+                                                let raises = auction.my.bid > 0;
+                                                click = Some(Box::new(move |view, backend| {
+                                                    view.bid(
+                                                        backend,
+                                                        gift_id,
+                                                        confirm_amount,
+                                                        raises,
+                                                    )
+                                                }));
                                             }
                                             if pill_button(
                                                 ui,
@@ -699,7 +827,7 @@ impl AuctionsView {
                                         acq.number,
                                         acq.position,
                                         format_stars_count(acq.bid_amount),
-                                        format_unix_date(acq.date)
+                                        format_unix_datetime(acq.date)
                                     ))
                                     .size(11.5)
                                     .color(palette.window_fg),
@@ -709,7 +837,7 @@ impl AuctionsView {
                     });
             });
 
-        toast
+        run_click(self, backend, click).or(toast)
     }
 }
 
@@ -726,16 +854,84 @@ pub struct CraftForgeView {
     pub last_outcome: Option<CraftExecutionOutcome>,
     /// Whether eligible gifts have been loaded.
     pub loaded: bool,
+    /// What the server was asked for.
+    pub work: ViewWork<Self>,
+    /// Something was changed: the list is read again.
+    pub is_stale: bool,
+}
+
+impl HasWork for CraftForgeView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+impl Listed for CraftForgeView {
+    const SITE: &'static str = "star gifts marketplace";
+    type Page = Vec<ReceivedGiftItem>;
+
+    fn question(
+        &self,
+    ) -> impl FnOnce(&dyn StarGiftsMarketplaceBackend) -> Result<Self::Page, String> + Send + 'static
+    {
+        let gift_id = self.base_gift_id;
+        move |backend| backend.load_craft_star_gifts(gift_id, "")
+    }
+
+    fn show_page(&mut self, page: Self::Page) {
+        self.eligible = page;
+        self.selected_ids
+            .retain(|id| self.eligible.iter().any(|g| g.saved.copy_key() == *id));
+        self.loaded = true;
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    fn stale(&mut self) -> &mut bool {
+        &mut self.is_stale
+    }
 }
 
 impl CraftForgeView {
     /// Loads eligible gifts from `backend`.
     pub fn reload(&mut self, backend: &dyn StarGiftsMarketplaceBackend) -> Result<(), String> {
-        self.eligible = backend.load_craft_star_gifts(self.base_gift_id, "")?;
-        self.selected_ids
-            .retain(|id| self.eligible.iter().any(|g| g.saved.info.id == *id));
-        self.loaded = true;
+        let page = self.question()(backend)?;
+        self.show_page(page);
         Ok(())
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+    }
+
+    fn craft(&mut self, backend: &mut dyn StarGiftsMarketplaceBackend) -> Option<String> {
+        let gifts = self.selected_ids.clone();
+        ask_gifts(
+            self,
+            backend,
+            // The gifts are gone after it, whatever comes out.
+            Asks::Change,
+            "craft",
+            move |backend| backend.craft_star_gift(&gifts),
+            |view, outcome| {
+                view.is_stale = true;
+                match outcome {
+                    Ok(outcome) => {
+                        let (CraftExecutionOutcome::Succeeded { notice, .. }
+                        | CraftExecutionOutcome::Failed { notice }) = &outcome;
+                        let notice = notice.clone();
+                        view.last_outcome = Some(outcome);
+                        view.selected_ids.clear();
+                        Some(notice)
+                    }
+                    Err(raw) => Some(toast_error(&raw)),
+                }
+            },
+        )
     }
 
     /// Toggles a gift in/out of the crafting slots.
@@ -759,7 +955,7 @@ impl CraftForgeView {
         self.selected_ids
             .iter()
             .filter_map(|&gid| {
-                let item = self.eligible.iter().find(|g| g.saved.info.id == gid)?;
+                let item = self.eligible.iter().find(|g| g.saved.copy_key() == gid)?;
                 let unique = item.saved.info.unique.clone()?;
                 Some(CraftGiftSlot {
                     unique,
@@ -776,15 +972,8 @@ impl CraftForgeView {
         backend: &mut dyn StarGiftsMarketplaceBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
-        if !self.loaded
-            && let Err(err) = self.reload(backend)
-        {
-            toast = Some(tg_app_core::user_error::toast_error(
-                "star gifts marketplace",
-                &err,
-            ));
-        }
+        let mut toast = self.load_first(ui, backend, palette);
+        let mut click: Option<ListClick<Self>> = None;
 
         let slots = self.active_slots();
         let plan = compute_craft_plan(&slots, None);
@@ -913,44 +1102,16 @@ impl CraftForgeView {
                                 slots.len()
                             )
                         };
-                        if primary_button(
-                            ui,
-                            &craft_btn_label,
-                            if slots.is_empty() {
-                                palette.window_bg_over
-                            } else {
-                                PREMIUM_PURPLE
-                            },
-                            if slots.is_empty() {
-                                palette.window_sub_text_fg
-                            } else {
-                                Color32::WHITE
-                            },
-                            38.0,
-                        )
-                        .clicked()
+                        let (fill, fg) = if slots.is_empty() {
+                            (palette.window_bg_over, palette.window_sub_text_fg)
+                        } else {
+                            (PREMIUM_PURPLE, Color32::WHITE)
+                        };
+                        if asking_button(ui, &self.work, "craft", &craft_btn_label, fill, fg, 38.0)
+                            .clicked()
                             && !slots.is_empty()
                         {
-                            match backend.craft_star_gift(&self.selected_ids) {
-                                Ok(outcome) => {
-                                    let notice = match &outcome {
-                                        CraftExecutionOutcome::Succeeded { notice, .. }
-                                        | CraftExecutionOutcome::Failed { notice } => {
-                                            notice.clone()
-                                        }
-                                    };
-                                    self.last_outcome = Some(outcome);
-                                    self.selected_ids.clear();
-                                    let _ = self.reload(backend);
-                                    toast = Some(notice);
-                                }
-                                Err(err) => {
-                                    toast = Some(tg_app_core::user_error::toast_error(
-                                        "star gifts marketplace",
-                                        &err,
-                                    ))
-                                }
-                            }
+                            click = Some(Box::new(|view, backend| view.craft(backend)));
                         }
 
                         if let Some(ref outcome) = self.last_outcome {
@@ -982,7 +1143,7 @@ impl CraftForgeView {
                 ui.add_space(6.0);
 
                 for item in self.eligible.clone() {
-                    let gid = item.saved.info.id;
+                    let gid = item.saved.copy_key();
                     let selected = self.selected_ids.contains(&gid);
                     let chance_txt = item
                         .saved
@@ -1068,6 +1229,6 @@ impl CraftForgeView {
             });
 
         let _ = (STAR_SURFACE, paint_star_emblem);
-        toast
+        run_click(self, backend, click).or(toast)
     }
 }

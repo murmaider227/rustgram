@@ -1676,6 +1676,7 @@ fn conformance_read_receipts_delivery_ephemeral_links_author_migration_over_mtpr
             .unwrap(),
         55
     );
+    assert!(h.live.wait_box_work(Duration::from_secs(10)));
     assert_eq!(
         h.server
             .rpcs_of::<tl_fns::messages::ReportMessagesDelivery>()

@@ -750,7 +750,12 @@ macro_rules! forward_settings_backend {
         > {
             self.inner.confirm_recovery_email(code)
         }
-        fn cancel_recovery_email(&mut self) -> tg_app::settings::backend::CloudPasswordState {
+        fn cancel_recovery_email(
+            &mut self,
+        ) -> Result<
+            tg_app::settings::backend::CloudPasswordState,
+            tg_app::settings::backend::CloudPasswordError,
+        > {
             self.inner.cancel_recovery_email()
         }
         fn disable_cloud_password(
@@ -814,7 +819,7 @@ macro_rules! forward_settings_backend {
         ) -> Result<tg_app::settings::backend::ChatFolder, String> {
             self.inner.save_folder(folder)
         }
-        fn delete_folder(&mut self, id: i32) -> bool {
+        fn delete_folder(&mut self, id: i32) -> Result<(), String> {
             self.inner.delete_folder(id)
         }
         fn reorder_folders(&mut self, ids: &[i32]) {
@@ -823,7 +828,7 @@ macro_rules! forward_settings_backend {
         fn accept_suggested_folder(
             &mut self,
             idx: usize,
-        ) -> Option<tg_app::settings::backend::ChatFolder> {
+        ) -> Result<tg_app::settings::backend::ChatFolder, String> {
             self.inner.accept_suggested_folder(idx)
         }
         fn languages(&self) -> Vec<tg_lang::LangPackLanguageInfo> {
@@ -1248,7 +1253,14 @@ fn wp37b_settings_chat_emoji_sets_live_session_runs_load_and_switch_to_over_fake
 
     harness.run_steps(2);
     harness.get_by_label("Twemoji").click();
-    harness.run_steps(2);
+    // The set is downloaded in the background.
+    for _ in 0..1000 {
+        harness.run_steps(2);
+        if harness.state().1.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 
     assert_eq!(harness.state().0.emoji_sets_manager.current_set_id(), 2);
     assert_eq!(
@@ -1313,8 +1325,10 @@ fn wp37b_update_emoji_game_info_forwarded_from_live_update_pump() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut got = None;
     while Instant::now() < deadline {
+        // The options are stored first, and then the interface is told.
         if let Some(opts) = cached_dice_game_options(&live)
             && opts.seed_hash == "pump_seed_hash_01"
+            && live.bridge_state().generation() > gen_before
         {
             got = Some(opts);
             break;

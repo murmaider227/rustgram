@@ -60,7 +60,7 @@ impl LiveSession {
         let drafts = self.local_drafts.clone();
         self.write_session(|session| match draft {
             Some(draft) => {
-                let draft = draft_to_data(&draft, None, false);
+                let draft = draft_to_data(session, peer, &draft, None, false);
                 drop(drafts.set(session, peer, key, Some(&draft)));
                 session.set_draft(peer, key, draft);
             }
@@ -78,7 +78,8 @@ impl LiveSession {
         };
         self.read_session(|session| {
             let draft = session.history(peer)?.draft(key)?;
-            Some(draft_from_data(draft)).filter(|d| !d.text.text.is_empty() || d.reply_to.is_some())
+            Some(draft_from_data(session, peer, draft))
+                .filter(|d| !d.text.text.is_empty() || d.reply_to.is_some())
         })
     }
 

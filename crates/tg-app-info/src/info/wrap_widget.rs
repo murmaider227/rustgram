@@ -19,11 +19,11 @@ use tg_ui::widgets::menu::MenuItem;
 
 use crate::info::actions::{ProfileAction, ProfileActionsView};
 use crate::info::backend::{
-    InfoBackend, InfoPeerKind, PeerProfile, ProfilePhotoRef, SharedMediaTab,
+    InfoBackend, InfoPeerKind, PeerProfile, ProfilePeerGiftsPage, ProfilePhotoRef, SharedMediaTab,
 };
 use crate::info::balance_pill::BalancePillClick;
 use crate::info::birthday_effect::{
-    ProfileBirthdayEffect, birthday_age, current_utc_ymd, is_birthday_today,
+    ProfileBirthdayEffect, birthday_age, current_local_ymd, is_birthday_today,
 };
 use crate::info::community::{
     CommunityInfoAction, CommunityInfoSection, CommunityRequestsSection,
@@ -51,12 +51,16 @@ use crate::info::profile_tabs::{
 };
 use tg_app_core::core_types::dto::community::CommunityPeerLinkAction;
 
+use crate::info::cover_look::CoverInk;
+use crate::info::my_page::{self, OwnPage};
 use crate::info::profile_work::{Card, ProfileWork};
+use crate::info::saved_page;
 use crate::info::similar_channels::{SimilarChannelsAction, SimilarChannelsSection};
 use crate::info::strings;
 use crate::info::top_bar::{INFO_TOP_BAR_HEIGHT, InfoTopBar, TopBarAction, TopBarConfig};
 use tg_app_core::chat_helpers::backend::AttachedStickersMedia;
 use tg_app_core::core_types::dto::contacts_extras::ContactProfilePhotoMode;
+use tg_app_core::info::own_profile::OwnProfile;
 use tg_app_core::media::transfers::Started;
 use tg_app_core::stand_in::types::PeerId;
 
@@ -132,6 +136,23 @@ pub enum InfoSection {
         /// Community peer identifier.
         peer_id: PeerId,
     },
+    /// "My Profile" (`Info::Stories::MakeMyProfile`).
+    MyProfile {
+        /// The own account.
+        peer_id: PeerId,
+    },
+    /// The page of Saved Messages (`Info::Memento::Default` of the own account).
+    SavedMessages {
+        /// The own account.
+        peer_id: PeerId,
+    },
+    /// The archive, to choose stories for an album (`EditAlbumBox`).
+    AlbumStories {
+        /// The own account.
+        peer_id: PeerId,
+        /// The album.
+        album_id: i32,
+    },
 }
 
 impl InfoSection {
@@ -149,7 +170,11 @@ impl InfoSection {
             | Self::Stories { peer_id, .. }
             | Self::PeerGifts { peer_id }
             | Self::SavedMusic { peer_id } => peer_id,
-            Self::Community { peer_id } | Self::CommunityRequests { peer_id } => peer_id,
+            Self::Community { peer_id }
+            | Self::CommunityRequests { peer_id }
+            | Self::MyProfile { peer_id }
+            | Self::SavedMessages { peer_id }
+            | Self::AlbumStories { peer_id, .. } => peer_id,
         }
     }
 }
@@ -303,6 +328,27 @@ pub enum InfoWrapEvent {
     OpenPeerReactions(PeerId),
     /// Open Bot Custom Verification modal (`VerifyPeersBox`).
     OpenVerifyPeers(PeerId),
+    /// Open the active stories of this chat (`SessionController::openPeerStories`).
+    OpenPeerStories(PeerId),
+    /// Write a story (`Media::Stories::PostStory`).
+    ComposeStory,
+    /// Open "Edit profile" in the settings (`Settings::InformationId`).
+    EditMyInfo,
+    /// Open the colours of the own name and profile.
+    OpenMyColor,
+    /// Choose an emoji status.
+    OpenEmojiStatus,
+    /// Open a web page.
+    OpenUrl(String),
+    /// Open the messages that were saved from one chat (`showSublist`).
+    OpenSavedChat {
+        /// The own account.
+        peer_id: PeerId,
+        /// The chat the messages are from.
+        chat: PeerId,
+    },
+    /// Look for the saved messages with this tag.
+    SearchSavedTag(String),
     /// Open a story selected from the Profile Stories / Albums tab.
     OpenProfileStory {
         /// Owning peer ID.
@@ -338,6 +384,8 @@ pub enum InfoWrapEvent {
 #[derive(Debug)]
 pub struct InfoWrapWidget {
     current: InfoSection,
+    /// The page the window asked for; the others are opened from it.
+    root: InfoSection,
     back_stack: Vec<InfoSection>,
     top_bar: InfoTopBar,
     members_search: String,
@@ -349,6 +397,8 @@ pub struct InfoWrapWidget {
     selected_global_media: HashSet<(PeerId, i32)>,
     selected_story_album: Option<i32>,
     peer_gifts_filter: tg_payments::star_gifts::PeerGiftsFilter,
+    /// The gifts that are shown until others came.
+    last_gifts: Option<(PeerId, ProfilePeerGiftsPage)>,
     selected_gift_id: Option<u64>,
     saved_music_search: String,
     /// The song that plays now, set by the window.
@@ -375,8 +425,6 @@ pub struct InfoWrapWidget {
     /// Optional explicit real [`ProfilePhotoRef`] override for tests (until WP-71 lands
     /// `InfoBackend::active_profile_photo_ref` on `master`).
     active_photo_ref_override: Option<(PeerId, ProfilePhotoRef)>,
-    /// The photo of the profile last shown, for the cover, which is painted in every frame.
-    active_photo_ref_cache: std::cell::RefCell<Option<(PeerId, Option<ProfilePhotoRef>)>>,
     /// The Mute button's right-click menu (`MuteMenu::SetupMuteMenu`).
     mute_menu: ProfileMuteMenu,
     /// Whether the shown peer's notification sound is off (`NotifySound::none`), as the host
@@ -389,17 +437,23 @@ pub struct InfoWrapWidget {
     layer_wrap: bool,
     /// What was clicked and asks the server.
     pub(super) work: ProfileWork,
+    /// The pages of the own account.
+    pub(super) own: OwnPage,
+    /// Where the menu of the Mute button opens in this frame.
+    mute_menu_at: Option<egui::Pos2>,
 }
 
 impl InfoWrapWidget {
     /// Creates an [`InfoWrapWidget`] opened to `peer_id`'s profile.
     #[must_use]
     pub fn for_peer(peer_id: PeerId) -> Self {
+        let root = InfoSection::Profile {
+            peer_id,
+            media_tab: SharedMediaTab::PhotosVideos,
+        };
         Self {
-            current: InfoSection::Profile {
-                peer_id,
-                media_tab: SharedMediaTab::PhotosVideos,
-            },
+            current: root,
+            root,
             back_stack: Vec::new(),
             top_bar: InfoTopBar::new(),
             members_search: String::new(),
@@ -411,6 +465,7 @@ impl InfoWrapWidget {
             selected_global_media: HashSet::new(),
             selected_story_album: None,
             peer_gifts_filter: tg_payments::star_gifts::PeerGiftsFilter::default(),
+            last_gifts: None,
             selected_gift_id: None,
             saved_music_search: String::new(),
             playing_music_doc_id: None,
@@ -428,12 +483,13 @@ impl InfoWrapWidget {
             birthday_today_override: None,
             chat_effects_paused: false,
             active_photo_ref_override: None,
-            active_photo_ref_cache: std::cell::RefCell::new(None),
             mute_menu: ProfileMuteMenu::default(),
             notify_silent: None,
             sound_toggle_request: None,
             layer_wrap: false,
             work: ProfileWork::default(),
+            own: OwnPage::default(),
+            mute_menu_at: None,
         }
     }
 
@@ -514,15 +570,14 @@ impl InfoWrapWidget {
         photo: Option<ProfilePhotoRef>,
     ) {
         self.active_photo_ref_override = photo.map(|p| (peer_id, p));
-        self.active_photo_ref_cache.replace(None);
     }
 
     /// Resolves the real active [`ProfilePhotoRef`] for `peer_id`, rejecting placeholder refs
     /// (`id == 0` or `access_hash == 0`).
     ///
-    /// Asks `InfoBackend::active_profile_photo_ref` once per peer and caches the answer; with no
-    /// real ref, Delete / Report / Attached Stickers stay disabled and send nothing.
-    fn resolve_active_profile_photo_ref(
+    /// The session keeps the answer and knows when the photo is another one. With no real ref,
+    /// Delete / Report / Attached Stickers stay disabled and send nothing.
+    pub(super) fn resolve_active_profile_photo_ref(
         &self,
         backend: &dyn InfoBackend,
         peer_id: PeerId,
@@ -532,20 +587,9 @@ impl InfoWrapWidget {
         {
             return is_valid_profile_photo_ref(photo).then(|| photo.clone());
         }
-        if let Some((pid, ref cached)) = *self.active_photo_ref_cache.borrow()
-            && pid == peer_id
-        {
-            return cached.clone();
-        }
-        let resolved = backend
+        backend
             .active_profile_photo_ref(peer_id)
-            .filter(is_valid_profile_photo_ref);
-        // A live session answers later: what it does not know yet is asked again.
-        if resolved.is_some() {
-            self.active_photo_ref_cache
-                .replace(Some((peer_id, resolved.clone())));
-        }
-        resolved
+            .filter(is_valid_profile_photo_ref)
     }
 
     /// Overrides the calendar `(year, month, day)` used to detect whether a peer's birthday is today
@@ -642,6 +686,7 @@ impl InfoWrapWidget {
         if !matches!(self.current, InfoSection::Downloads { .. }) {
             self.back_stack.clear();
             self.current = InfoSection::Downloads { peer_id };
+            self.root = self.current;
             self.top_bar.close_search();
             self.selected_media_ids.clear();
         }
@@ -659,17 +704,22 @@ impl InfoWrapWidget {
         self.back_stack.len()
     }
 
-    /// Switches to a new root peer profile, clearing any sub-section history if the peer changed
-    /// or if the widget was previously showing the standalone Downloads Manager.
+    /// Switches to a new root peer profile, clearing any sub-section history if another page was
+    /// asked for before. Pages opened from this one stay, also profiles of other people.
     pub fn set_peer(&mut self, peer_id: PeerId) {
-        if self.current.peer_id() != peer_id
-            || matches!(self.current, InfoSection::Downloads { .. })
-        {
+        self.set_root(InfoSection::Profile {
+            peer_id,
+            media_tab: SharedMediaTab::PhotosVideos,
+        });
+    }
+
+    /// The page the window asks for in every frame.
+    pub(super) fn set_root(&mut self, root: InfoSection) {
+        if self.root != root {
+            self.root = root;
             self.back_stack.clear();
-            self.current = InfoSection::Profile {
-                peer_id,
-                media_tab: SharedMediaTab::PhotosVideos,
-            };
+            self.current = root;
+            self.own = OwnPage::default();
             self.top_bar.close_search();
             self.members_search.clear();
             self.selected_media_ids.clear();
@@ -700,6 +750,9 @@ impl InfoWrapWidget {
     /// Pops one entry from the internal Info stack; returns `false` if already at root.
     pub fn go_back(&mut self) -> bool {
         if let Some(prev) = self.back_stack.pop() {
+            if matches!(self.current, InfoSection::AlbumStories { .. }) {
+                self.album_stories_closed();
+            }
             self.current = prev;
             self.top_bar.close_search();
             self.selected_media_ids.clear();
@@ -707,6 +760,16 @@ impl InfoWrapWidget {
         } else {
             false
         }
+    }
+
+    /// The page was closed: the next time it starts anew.
+    pub fn forget_root(&mut self) {
+        // What is being saved is told all the same.
+        self.card_closed();
+        self.root = InfoSection::Profile {
+            peer_id: PeerId::ZERO,
+            media_tab: SharedMediaTab::PhotosVideos,
+        };
     }
 
     /// Returns the currently selected media item IDs.
@@ -729,7 +792,7 @@ impl InfoWrapWidget {
             .rect_filled(rect, CornerRadius::ZERO, colors.color("windowBg"));
 
         let peer_id = self.current.peer_id();
-        let peer = backend.peer_profile(peer_id);
+        let (peer, own) = self.shown_peer(&*backend);
 
         // 1. Top bar (`54px`); on the profile page it floats over the cover.
         let has_photo_ref = self
@@ -737,6 +800,13 @@ impl InfoWrapWidget {
             .is_some();
         let (title, subtitle, show_search, show_edit, menu_items) =
             build_top_bar_meta(self.current, peer.as_ref(), has_photo_ref);
+        let is_mine = matches!(self.current, InfoSection::MyProfile { .. });
+        let is_saved = matches!(self.current, InfoSection::SavedMessages { .. });
+        let subtitle = if is_saved {
+            Some(saved_page::status(&backend.saved_chats(peer_id)))
+        } else {
+            subtitle
+        };
         // `WrapWidget::setupTopBarMenuToggle`: the profile's ⋮ menu only exists outside the
         // side column or when the Info stack has history.
         let menu_items = if matches!(self.current, InfoSection::Profile { .. })
@@ -747,7 +817,7 @@ impl InfoWrapWidget {
         } else {
             with_tdesktop_menu_icons(menu_items)
         };
-        let profile_overlay = matches!(self.current, InfoSection::Profile { .. })
+        let profile_overlay = (is_mine || matches!(self.current, InfoSection::Profile { .. }))
             && self.selected_media_ids.is_empty()
             && !self.top_bar.is_search_open();
         let top_cfg = TopBarConfig {
@@ -759,6 +829,11 @@ impl InfoWrapWidget {
             show_edit: show_edit && !profile_overlay,
             menu_items,
             selected_count: self.selected_media_ids.len(),
+            bookmark: is_saved,
+            ink: own.as_ref().filter(|_| profile_overlay).and_then(|own| {
+                let ink = CoverInk::new(Some(&own.look), colors);
+                ink.edge.map(|_| ink.title)
+            }),
             overlay: profile_overlay,
         };
         let top_rect = Rect::from_min_size(
@@ -775,12 +850,12 @@ impl InfoWrapWidget {
             self.handle_top_bar_action(act, peer_id, peer.as_ref(), backend, &mut events);
         }
 
-        let mut events = self.show_body(ui, backend, in_third_column, colors, peer, events);
+        let mut events = self.show_body(ui, backend, in_third_column, colors, (peer, own), events);
         self.show_mute_menu(ui, backend, colors, &mut events);
 
         if profile_overlay {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(top_rect));
-            let peer = backend.peer_profile(peer_id);
+            let (peer, _) = self.shown_peer(&*backend);
             if let Some(act) = self
                 .top_bar
                 .show(&mut child, "info_wrap_topbar", &top_cfg, colors)
@@ -790,6 +865,29 @@ impl InfoWrapWidget {
         }
         events.extend(self.settle(&*backend));
         events
+    }
+
+    /// The chat of the page, and the own account as a person when that is what is shown.
+    fn shown_peer(&self, backend: &dyn InfoBackend) -> (Option<PeerProfile>, Option<OwnProfile>) {
+        let chat = backend.peer_profile(self.current.peer_id());
+        let as_person = matches!(
+            self.current,
+            InfoSection::Profile { .. }
+                | InfoSection::MyProfile { .. }
+                | InfoSection::Stories { .. }
+                | InfoSection::PeerGifts { .. }
+                | InfoSection::SavedMusic { .. }
+                | InfoSection::AlbumStories { .. }
+        );
+        let is_own = |chat: &PeerProfile| chat.kind == InfoPeerKind::SavedMessages;
+        if !as_person || !chat.as_ref().is_some_and(is_own) {
+            return (chat, None);
+        }
+        let mut own = backend.own_profile();
+        if let (Some(own), Some(chat)) = (&mut own, &chat) {
+            own.profile.media_counts = chat.media_counts;
+        }
+        (own.as_ref().map(|own| own.profile.clone()).or(chat), own)
     }
 
     fn handle_top_bar_action(
@@ -804,10 +902,14 @@ impl InfoWrapWidget {
             match act {
                 TopBarAction::Back => {
                     if !self.go_back() {
+                        self.forget_root();
                         events.push(InfoWrapEvent::CloseOrBack);
                     }
                 }
-                TopBarAction::Close => events.push(InfoWrapEvent::CloseOrBack),
+                TopBarAction::Close => {
+                    self.forget_root();
+                    events.push(InfoWrapEvent::CloseOrBack);
+                }
                 TopBarAction::Edit => {
                     if peer.is_some_and(|p| p.kind == InfoPeerKind::Bot) {
                         events.push(InfoWrapEvent::OpenEditBotInfo(peer_id));
@@ -845,7 +947,7 @@ impl InfoWrapWidget {
         backend: &mut dyn InfoBackend,
         in_third_column: bool,
         colors: &dyn Colors,
-        peer: Option<PeerProfile>,
+        (peer, own): (Option<PeerProfile>, Option<OwnProfile>),
         mut events: Vec<InfoWrapEvent>,
     ) -> Vec<InfoWrapEvent> {
         let peer_id = self.current.peer_id();
@@ -1006,6 +1108,11 @@ impl InfoWrapWidget {
             return events;
         }
 
+        if let InfoSection::MyProfile { peer_id } = self.current {
+            self.show_my_profile(ui, peer_id, backend, colors, &mut events);
+            return events;
+        }
+
         let Some(peer) = peer else {
             ui.centered_and_justified(|ui| {
                 ui.label(
@@ -1025,26 +1132,9 @@ impl InfoWrapWidget {
                     peer_id,
                     mut media_tab,
                 } => {
-                    let (today_year, today_month, today_day) =
-                        self.birthday_today_override.unwrap_or_else(current_utc_ymd);
-                    if self.birthday_effect_peer != Some(peer_id) {
-                        self.birthday_effect_peer = Some(peer_id);
-                        self.birthday_effect = peer.birthday.and_then(|bday| {
-                            if is_birthday_today(bday, today_month, today_day) {
-                                Some(ProfileBirthdayEffect::start(
-                                    peer_id.0 as u64,
-                                    birthday_age(bday, today_year),
-                                    self.chat_effects_paused,
-                                ))
-                            } else {
-                                None
-                            }
-                        });
-                    }
-                    let now_secs = ui.ctx().input(|i| i.time);
-                    if let Some(ref mut eff) = self.birthday_effect {
-                        eff.tick(now_secs, self.chat_effects_paused);
-                    }
+                    let (today_year, today_month, today_day) = self
+                        .birthday_today_override
+                        .unwrap_or_else(current_local_ymd);
                     // The cover and the `VerticalBlocks` under it: no egui spacing between rows,
                     // only tdesktop's skips (`infoProfileSkip`).
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1052,112 +1142,28 @@ impl InfoWrapWidget {
                     let active_photo_ref =
                         self.resolve_active_profile_photo_ref(&*backend, peer_id);
                     let buttons = cover_buttons(&peer, in_third_column);
-                    if let Some(cover_act) = ProfileCover::show_with_buttons(
-                        ui,
-                        &peer,
-                        colors,
-                        self.birthday_effect.as_mut(),
-                        profile_balance.as_ref(),
-                        active_photo_ref.is_some(),
-                        &buttons,
-                    ) {
-                        match cover_act {
-                            CoverAction::Button(button) => {
-                                let act = match button {
-                                    CoverButton::Message => {
-                                        Some(ProfileAction::SendMessage(peer_id))
-                                    }
-                                    CoverButton::Mute => {
-                                        Some(ProfileAction::ToggleNotifications(peer_id))
-                                    }
-                                    CoverButton::Call => {
-                                        // `Core::App().calls().startOutgoingCall(user, {})`.
-                                        events.push(InfoWrapEvent::StartCall {
-                                            peer_id,
-                                            video: false,
-                                        });
-                                        None
-                                    }
-                                    CoverButton::Manage => Some(ProfileAction::OpenEditPeer),
-                                    CoverButton::VideoChat { .. } => {
-                                        // `controller->startOrJoinGroupCall(peer)`.
-                                        events.push(InfoWrapEvent::JoinGroupCall(peer_id));
-                                        None
-                                    }
-                                    CoverButton::Gift => {
-                                        // `Ui::ShowStarGiftBox(controller, peer)`.
-                                        events.push(InfoWrapEvent::OpenSendGift(peer_id));
-                                        None
-                                    }
-                                    CoverButton::Leave => Some(ProfileAction::OpenDeleteOrLeave),
-                                };
-                                if let Some(act) = act {
-                                    self.handle_profile_action(act, &peer, backend, &mut events);
-                                }
-                            }
-                            CoverAction::MuteMenu { anchor } => {
-                                self.mute_menu.open_at(ui.ctx(), anchor, colors);
-                            }
-                            CoverAction::AvatarClicked => {
-                                if peer.can_edit {
-                                    events.push(InfoWrapEvent::OpenPhotoCrop(peer_id));
-                                } else {
-                                    events.push(InfoWrapEvent::OpenProfilePhoto(peer_id));
-                                }
-                            }
-                            CoverAction::BalancePillClicked(kind) => {
-                                events.push(InfoWrapEvent::OpenBalanceDetails { peer_id, kind });
-                            }
-                            CoverAction::ReportProfilePhoto => {
-                                self.clear_inline_drafts();
-                                if let Some(photo) = active_photo_ref.clone() {
-                                    self.report_photo_draft = Some(ReportProfilePhotoDraft::new(
-                                        peer_id,
-                                        &peer.title,
-                                        photo,
-                                    ));
-                                } else {
-                                    events.push(InfoWrapEvent::Toast(
-                                        "Profile photo metadata is unavailable.".to_owned(),
-                                    ));
-                                }
-                            }
-                            CoverAction::DeleteOwnProfilePhoto => {
-                                self.clear_inline_drafts();
-                                if let Some(photo) = active_photo_ref.clone() {
-                                    self.delete_own_photo_draft =
-                                        Some(DeleteOwnPhotoDraft { photo, error: None });
-                                } else {
-                                    events.push(InfoWrapEvent::Toast(
-                                        "Profile photo metadata is unavailable.".to_owned(),
-                                    ));
-                                }
-                            }
-                            CoverAction::SuggestContactPhoto => {
-                                self.clear_inline_drafts();
-                                self.contact_photo_draft = Some(ContactPhotoDraft::new(
-                                    peer_id,
-                                    &peer.title,
-                                    ContactProfilePhotoMode::Suggest,
-                                ));
-                            }
-                            CoverAction::ViewAttachedStickers => {
-                                if let Some(photo) = active_photo_ref.clone() {
-                                    events.push(InfoWrapEvent::OpenAttachedStickers {
-                                        media: AttachedStickersMedia::Photo {
-                                            id: photo.id,
-                                            access_hash: photo.access_hash,
-                                            file_reference: photo.file_reference,
-                                        },
-                                        media_label: format!("{}'s Profile Photo", peer.title),
-                                    });
-                                } else {
-                                    events.push(InfoWrapEvent::Toast(
-                                        "Profile photo metadata is unavailable.".to_owned(),
-                                    ));
-                                }
-                            }
+                    let own_shown = own.as_ref();
+                    if let Some(own) = own_shown {
+                        self.own_cover(ui, own, &buttons, backend, colors, &mut events);
+                    } else {
+                        let mut effect = self.take_birthday_effect(ui, &peer);
+                        let cover_act = ProfileCover::show_with_buttons(
+                            ui,
+                            &peer,
+                            colors,
+                            effect.as_mut(),
+                            profile_balance.as_ref(),
+                            active_photo_ref.is_some(),
+                            &buttons,
+                        );
+                        self.put_birthday_effect(effect);
+                        if let Some(act) = cover_act {
+                            let photo = active_photo_ref.clone();
+                            self.handle_cover_action(act, &peer, photo, backend, &mut events);
                         }
+                    }
+                    if let Some(anchor) = self.mute_menu_at.take() {
+                        self.mute_menu.open_at(ui.ctx(), anchor, colors);
                     }
 
                     // Cached private Contact Note summary row (`info_profile_actions.cpp:804-895`)
@@ -1208,47 +1214,8 @@ impl InfoWrapWidget {
                             });
                     }
 
-                    // Personal Channel row & inline picker (`account.updatePersonalChannel`)
-                    let current_personal_ch = backend.personal_channel(peer_id);
-                    let personal_ch_candidates = if self.personal_channel_picker_open {
-                        backend.personal_channel_candidates()
-                    } else {
-                        Vec::new()
-                    };
-                    if let Some(ch_act) = PersonalChannelSection::show(
-                        ui,
-                        &peer,
-                        current_personal_ch.as_ref(),
-                        &personal_ch_candidates,
-                        &mut self.personal_channel_picker_open,
-                        colors,
-                    ) {
-                        match ch_act {
-                            PersonalChannelAction::OpenChannel(cid) => {
-                                if backend.peer_profile(cid).is_some() {
-                                    self.push_section(InfoSection::Profile {
-                                        peer_id: cid,
-                                        media_tab: SharedMediaTab::PhotosVideos,
-                                    });
-                                } else {
-                                    events.push(InfoWrapEvent::OpenHistory(cid));
-                                }
-                            }
-                            PersonalChannelAction::SelectChannel(cid) => {
-                                self.ask(backend, peer_id, "personal channel", move |backend| {
-                                    backend
-                                        .update_personal_channel(Some(cid))
-                                        .map(|()| tr::lng_settings_channel_saved())
-                                });
-                            }
-                            PersonalChannelAction::RemoveChannel => {
-                                self.ask(backend, peer_id, "personal channel", |backend| {
-                                    backend
-                                        .update_personal_channel(None)
-                                        .map(|()| tr::lng_settings_channel_removed())
-                                });
-                            }
-                        }
+                    if own.is_none() {
+                        self.show_personal_channel(ui, &peer, backend, colors, &mut events);
                     }
 
                     self.show_cards(ui, backend, colors, &mut events);
@@ -1290,7 +1257,9 @@ impl InfoWrapWidget {
                     }
 
                     let blocks_top = ui.cursor().min.y;
-                    if let Some(act) = ProfileActionsView::show_with_today_and_photo_ref(
+                    if let Some(own) = &own {
+                        self.own_details(ui, own, backend, colors, &mut events);
+                    } else if let Some(act) = ProfileActionsView::show_with_today_and_photo_ref(
                         ui,
                         &peer,
                         in_third_column,
@@ -1314,8 +1283,14 @@ impl InfoWrapWidget {
                             > 0
                             || (peer.media_counts.common_groups > 0
                                 && matches!(peer.kind, InfoPeerKind::User | InfoPeerKind::Bot));
-                        if any {
+                        if let Some(own) = &own {
                             block_separator(ui, blocks_top, colors);
+                            self.own_shared_rows(ui, own, backend, colors);
+                        }
+                        if any {
+                            if own.is_none() {
+                                block_separator(ui, blocks_top, colors);
+                            }
                             ProfileActionsView::show_media_counts(
                                 ui,
                                 &peer,
@@ -1565,11 +1540,12 @@ impl InfoWrapWidget {
                         self.global_media_search.as_str()
                     };
                     let page = backend.global_media(tab, effective_q, self.global_media_limit);
+                    let list = backend.global_media_state(tab, effective_q);
                     if let Some(gm_act) = GlobalMediaSection::show(
                         ui,
                         &mut tab,
                         &mut self.global_media_search,
-                        &page,
+                        (&page, list),
                         &self.selected_global_media,
                         colors,
                     ) {
@@ -1616,20 +1592,20 @@ impl InfoWrapWidget {
                         }
                     }
                 }
+                InfoSection::Stories {
+                    peer_id,
+                    archive: true,
+                } if peer.kind == InfoPeerKind::SavedMessages => {
+                    self.show_own_archive(ui, peer_id, backend, colors, &mut events);
+                }
                 InfoSection::Stories { peer_id, archive } => {
                     let albums = backend.peer_story_albums(peer_id).unwrap_or_default();
                     let page = if archive {
-                        backend
-                            .peer_stories_archive(peer_id, 0, 50)
-                            .unwrap_or_default()
+                        backend.peer_stories_archive(peer_id, 0, 50)
                     } else if let Some(aid) = self.selected_story_album {
-                        backend
-                            .peer_album_stories(peer_id, aid, 0, 50)
-                            .unwrap_or_default()
+                        backend.peer_album_stories(peer_id, aid, 0, 50)
                     } else {
-                        backend
-                            .peer_pinned_stories(peer_id, 0, 50)
-                            .unwrap_or_default()
+                        backend.peer_pinned_stories(peer_id, 0, 50)
                     };
                     let can_archive = peer.can_edit || peer.kind == InfoPeerKind::SavedMessages;
                     if let Some(st_act) = ProfileStoriesSection::show(
@@ -1639,7 +1615,7 @@ impl InfoWrapWidget {
                         can_archive,
                         self.selected_story_album,
                         &albums,
-                        &page,
+                        page.as_ref().map_err(String::as_str),
                         colors,
                     ) {
                         match st_act {
@@ -1661,11 +1637,19 @@ impl InfoWrapWidget {
                     ui.add_space(16.0);
                 }
                 InfoSection::PeerGifts { peer_id } => {
-                    let page = backend
-                        .peer_saved_gifts(peer_id, &self.peer_gifts_filter)
-                        .unwrap_or_default();
+                    let page = backend.peer_saved_gifts(peer_id, &self.peer_gifts_filter);
+                    let missing = page.as_ref().err().cloned();
+                    if let Ok(page) = page {
+                        self.last_gifts = Some((peer_id, page));
+                    }
+                    let page = match &self.last_gifts {
+                        Some((of, page)) if *of == peer_id => page.clone(),
+                        _ => Default::default(),
+                    };
                     let can_manage = peer.can_edit || peer.kind == InfoPeerKind::SavedMessages;
-                    let notify_enabled = backend.chat_star_gift_notifications_enabled(peer_id);
+                    let notify_enabled = self
+                        .clicked_gift_notes(peer_id)
+                        .or_else(|| backend.chat_star_gift_notifications_enabled(peer_id));
                     if let Some(gift_act) = PeerGiftsSection::show_with_notifications(
                         ui,
                         peer_id,
@@ -1674,6 +1658,7 @@ impl InfoWrapWidget {
                         &mut self.peer_gifts_filter,
                         &mut self.selected_gift_id,
                         &page,
+                        missing.as_deref(),
                         colors,
                     ) {
                         match gift_act {
@@ -1681,31 +1666,20 @@ impl InfoWrapWidget {
                                 msg_id,
                                 saved_id,
                                 unsave,
-                            } => match backend
-                                .toggle_peer_gift_saved(peer_id, msg_id, saved_id, unsave)
-                            {
-                                Ok(()) => events.push(InfoWrapEvent::Toast(if unsave {
-                                    "Gift hidden from profile".to_owned()
+                            } => {
+                                let told = if unsave {
+                                    "Gift hidden from profile"
                                 } else {
-                                    "Gift displayed on profile".to_owned()
-                                })),
-                                Err(err) => events.push(InfoWrapEvent::Toast(
-                                    tg_app_core::user_error::toast_error("wrap widget", &err),
-                                )),
-                            },
+                                    "Gift displayed on profile"
+                                };
+                                self.ask(backend, peer_id, "gifts", move |backend| {
+                                    backend
+                                        .toggle_peer_gift_saved(peer_id, msg_id, saved_id, unsave)
+                                        .map(|()| told.to_owned())
+                                });
+                            }
                             PeerGiftsAction::ToggleNotifications(enabled) => {
-                                match backend.toggle_chat_star_gift_notifications(peer_id, enabled)
-                                {
-                                    Ok(true) => events.push(InfoWrapEvent::Toast(
-                                        tr::lng_peer_gifts_notify_enabled(),
-                                    )),
-                                    Ok(false) => events.push(InfoWrapEvent::Toast(
-                                        "Channel gift notifications disabled".to_owned(),
-                                    )),
-                                    Err(err) => events.push(InfoWrapEvent::Toast(
-                                        tg_app_core::user_error::toast_error("wrap widget", &err),
-                                    )),
-                                }
+                                self.ask_gift_notes(backend, peer_id, enabled);
                             }
                         }
                     }
@@ -1743,13 +1717,233 @@ impl InfoWrapWidget {
                     }
                     ui.add_space(16.0);
                 }
-                InfoSection::Community { .. } | InfoSection::CommunityRequests { .. } => {}
+                InfoSection::SavedMessages { peer_id } => {
+                    self.show_saved_messages(ui, peer_id, &top_query, backend, colors, &mut events);
+                }
+                InfoSection::AlbumStories { peer_id, album_id } => {
+                    self.show_album_choice(ui, peer_id, album_id, backend, colors);
+                }
+                InfoSection::Community { .. }
+                | InfoSection::CommunityRequests { .. }
+                | InfoSection::MyProfile { .. } => {}
             });
 
         events
     }
 
-    fn handle_profile_action(
+    /// Takes the confetti of `peer`'s birthday for a frame, a new one when the profile was opened
+    /// today.
+    pub(super) fn take_birthday_effect(
+        &mut self,
+        ui: &Ui,
+        peer: &PeerProfile,
+    ) -> Option<ProfileBirthdayEffect> {
+        let (year, month, day) = self.today();
+        if self.birthday_effect_peer != Some(peer.id) {
+            self.birthday_effect_peer = Some(peer.id);
+            let today = peer
+                .birthday
+                .filter(|birthday| is_birthday_today(*birthday, month, day));
+            self.birthday_effect = today.map(|birthday| {
+                let age = birthday_age(birthday, year);
+                ProfileBirthdayEffect::start(peer.id.0 as u64, age, self.chat_effects_paused)
+            });
+        }
+        let mut effect = self.birthday_effect.take();
+        if let Some(effect) = &mut effect {
+            let now = ui.ctx().input(|i| i.time);
+            effect.tick(now, self.chat_effects_paused);
+        }
+        effect
+    }
+
+    pub(super) fn put_birthday_effect(&mut self, effect: Option<ProfileBirthdayEffect>) {
+        self.birthday_effect = effect;
+    }
+
+    /// Year, month and day.
+    pub(super) fn today(&self) -> (u16, u8, u8) {
+        self.birthday_today_override
+            .unwrap_or_else(current_local_ymd)
+    }
+
+    /// Whether a card is open: the button at the bottom would be over it.
+    pub(super) fn is_card_open(&self) -> bool {
+        self.own.album_name.is_some()
+            || self.own.delete_album.is_some()
+            || self.delete_own_photo_draft.is_some()
+            || self.personal_channel_picker_open
+    }
+
+    /// The personal channel, and the list to pick one for the own profile.
+    pub(super) fn show_personal_channel(
+        &mut self,
+        ui: &mut Ui,
+        peer: &PeerProfile,
+        backend: &mut dyn InfoBackend,
+        colors: &dyn Colors,
+        events: &mut Vec<InfoWrapEvent>,
+    ) {
+        let peer_id = peer.id;
+        // Personal Channel row & inline picker (`account.updatePersonalChannel`)
+        let current_personal_ch = backend.personal_channel(peer_id);
+        let personal_ch_candidates = if self.personal_channel_picker_open {
+            backend.personal_channel_candidates()
+        } else {
+            Vec::new()
+        };
+        if let Some(ch_act) = PersonalChannelSection::show(
+            ui,
+            peer,
+            current_personal_ch.as_ref(),
+            &personal_ch_candidates,
+            &mut self.personal_channel_picker_open,
+            colors,
+        ) {
+            match ch_act {
+                PersonalChannelAction::OpenChannel(cid) => {
+                    if backend.peer_profile(cid).is_some() {
+                        self.push_section(InfoSection::Profile {
+                            peer_id: cid,
+                            media_tab: SharedMediaTab::PhotosVideos,
+                        });
+                    } else {
+                        events.push(InfoWrapEvent::OpenHistory(cid));
+                    }
+                }
+                PersonalChannelAction::SelectChannel(cid) => {
+                    self.ask(backend, peer_id, "personal channel", move |backend| {
+                        backend
+                            .update_personal_channel(Some(cid))
+                            .map(|()| tr::lng_settings_channel_saved())
+                    });
+                }
+                PersonalChannelAction::RemoveChannel => {
+                    self.ask(backend, peer_id, "personal channel", |backend| {
+                        backend
+                            .update_personal_channel(None)
+                            .map(|()| tr::lng_settings_channel_removed())
+                    });
+                }
+            }
+        }
+    }
+
+    /// What was clicked on the cover.
+    pub(super) fn handle_cover_action(
+        &mut self,
+        action: CoverAction,
+        peer: &PeerProfile,
+        photo: Option<ProfilePhotoRef>,
+        backend: &mut dyn InfoBackend,
+        events: &mut Vec<InfoWrapEvent>,
+    ) {
+        let peer_id = peer.id;
+        match action {
+            CoverAction::Button(button) => {
+                let act = match button {
+                    CoverButton::Message => Some(ProfileAction::SendMessage(peer_id)),
+                    CoverButton::Mute => Some(ProfileAction::ToggleNotifications(peer_id)),
+                    CoverButton::Call => {
+                        // `Core::App().calls().startOutgoingCall(user, {})`.
+                        events.push(InfoWrapEvent::StartCall {
+                            peer_id,
+                            video: false,
+                        });
+                        None
+                    }
+                    CoverButton::Manage => Some(ProfileAction::OpenEditPeer),
+                    CoverButton::VideoChat { .. } => {
+                        // `controller->startOrJoinGroupCall(peer)`.
+                        events.push(InfoWrapEvent::JoinGroupCall(peer_id));
+                        None
+                    }
+                    CoverButton::Gift => {
+                        // `Ui::ShowStarGiftBox(controller, peer)`.
+                        events.push(InfoWrapEvent::OpenSendGift(peer_id));
+                        None
+                    }
+                    CoverButton::Leave => Some(ProfileAction::OpenDeleteOrLeave),
+                    CoverButton::SetPhoto => {
+                        events.push(InfoWrapEvent::OpenPhotoCrop(peer_id));
+                        None
+                    }
+                    CoverButton::AddStory => {
+                        events.push(InfoWrapEvent::ComposeStory);
+                        None
+                    }
+                    CoverButton::EditInfo => {
+                        events.push(InfoWrapEvent::EditMyInfo);
+                        None
+                    }
+                };
+                if let Some(act) = act {
+                    self.handle_profile_action(act, peer, backend, events);
+                }
+            }
+            CoverAction::MuteMenu { anchor } => {
+                self.mute_menu_at = Some(anchor);
+            }
+            CoverAction::OpenPhoto => events.push(InfoWrapEvent::OpenProfilePhoto(peer_id)),
+            CoverAction::AvatarClicked => {
+                if peer.can_edit {
+                    events.push(InfoWrapEvent::OpenPhotoCrop(peer_id));
+                } else {
+                    events.push(InfoWrapEvent::OpenProfilePhoto(peer_id));
+                }
+            }
+            CoverAction::BalancePillClicked(kind) => {
+                events.push(InfoWrapEvent::OpenBalanceDetails { peer_id, kind });
+            }
+            CoverAction::ReportProfilePhoto => {
+                self.clear_inline_drafts();
+                if let Some(photo) = photo.clone() {
+                    self.report_photo_draft =
+                        Some(ReportProfilePhotoDraft::new(peer_id, &peer.title, photo));
+                } else {
+                    events.push(InfoWrapEvent::Toast(
+                        "Profile photo metadata is unavailable.".to_owned(),
+                    ));
+                }
+            }
+            CoverAction::DeleteOwnProfilePhoto => {
+                self.clear_inline_drafts();
+                if let Some(photo) = photo.clone() {
+                    self.delete_own_photo_draft = Some(DeleteOwnPhotoDraft { photo, error: None });
+                } else {
+                    events.push(InfoWrapEvent::Toast(
+                        "Profile photo metadata is unavailable.".to_owned(),
+                    ));
+                }
+            }
+            CoverAction::SuggestContactPhoto => {
+                self.clear_inline_drafts();
+                self.contact_photo_draft = Some(ContactPhotoDraft::new(
+                    peer_id,
+                    &peer.title,
+                    ContactProfilePhotoMode::Suggest,
+                ));
+            }
+            CoverAction::ViewAttachedStickers => {
+                if let Some(photo) = photo.clone() {
+                    events.push(InfoWrapEvent::OpenAttachedStickers {
+                        media: AttachedStickersMedia::Photo {
+                            id: photo.id,
+                            access_hash: photo.access_hash,
+                            file_reference: photo.file_reference,
+                        },
+                        media_label: format!("{}'s Profile Photo", peer.title),
+                    });
+                } else {
+                    events.push(InfoWrapEvent::Toast(
+                        "Profile photo metadata is unavailable.".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_profile_action(
         &mut self,
         act: ProfileAction,
         peer: &PeerProfile,
@@ -1798,6 +1992,7 @@ impl InfoWrapWidget {
                 self.saved_music_search.clear();
                 self.push_section(InfoSection::SavedMusic { peer_id: peer.id });
             }
+            ProfileAction::ShowPhone => {}
             ProfileAction::OpenQrCode => events.push(InfoWrapEvent::OpenPeerQr(peer.id)),
             ProfileAction::OpenEmojiUserpic => {
                 events.push(InfoWrapEvent::OpenEmojiUserpic(peer.id))
@@ -1934,7 +2129,7 @@ impl InfoWrapWidget {
 
     /// The cards that save something with one request. While a card is being saved only Cancel
     /// counts.
-    fn show_cards(
+    pub(super) fn show_cards(
         &mut self,
         ui: &mut Ui,
         backend: &mut dyn InfoBackend,
@@ -2067,6 +2262,8 @@ impl InfoWrapWidget {
             Card::DeleteContact => self.delete_contact_draft.as_mut().map(|d| &mut d.error),
             Card::DeleteOwnPhoto => self.delete_own_photo_draft.as_mut().map(|d| &mut d.error),
             Card::ContactPhoto => self.contact_photo_draft.as_mut().map(|d| &mut d.error),
+            Card::AlbumName => self.own.album_name.as_mut().map(|d| &mut d.error),
+            Card::DeleteAlbum | Card::AlbumStories => Some(&mut self.own.card_error),
         };
         if let Some(error) = error {
             *error = Some(text);
@@ -2082,6 +2279,9 @@ impl InfoWrapWidget {
         self.delete_contact_draft = None;
         self.delete_own_photo_draft = None;
         self.contact_photo_draft = None;
+        self.own.album_name = None;
+        self.own.delete_album = None;
+        self.own.card_error = None;
     }
 
     fn handle_members_action(
@@ -2135,7 +2335,7 @@ impl InfoWrapWidget {
         }
     }
 
-    fn handle_menu_command(
+    pub(super) fn handle_menu_command(
         &mut self,
         cmd: &str,
         peer: Option<&PeerProfile>,
@@ -2146,6 +2346,14 @@ impl InfoWrapWidget {
             return;
         };
         match cmd {
+            "own:edit" => events.push(InfoWrapEvent::EditMyInfo),
+            "own:photo" => events.push(InfoWrapEvent::OpenPhotoCrop(peer.id)),
+            "own:color" => events.push(InfoWrapEvent::OpenMyColor),
+            "own:status" => events.push(InfoWrapEvent::OpenEmojiStatus),
+            "own:archive" => self.push_section(InfoSection::Stories {
+                peer_id: peer.id,
+                archive: true,
+            }),
             "edit_peer" => events.push(InfoWrapEvent::OpenEditPeer(peer.id)),
             "edit_bot_info" => events.push(InfoWrapEvent::OpenEditBotInfo(peer.id)),
             "edit_username" => events.push(InfoWrapEvent::OpenEditUsername(peer.id)),
@@ -2271,6 +2479,11 @@ fn profile_menu_style_icon(id: &str) -> Option<tg_ui::tg_style::Icon> {
     use tg_ui::tg_style::st;
     Some(match id {
         "edit_peer" | "edit_bot_info" | "profile:contact_note" => st::menu_icon_edit,
+        "own:edit" => st::menu_icon_edit,
+        "own:photo" => st::menu_icon_photo_set,
+        "own:color" => st::menu_icon_change_colors,
+        "own:status" => st::menu_icon_premium,
+        "own:archive" => st::menu_icon_stories_archive_section,
         "edit_username" => st::menu_icon_username,
         "share_peer" => st::menu_icon_share,
         "auto_delete" => st::menu_icon_timer,
@@ -2357,6 +2570,27 @@ fn build_top_bar_meta(
     };
 
     match section {
+        InfoSection::MyProfile { .. } => (
+            tr::lng_menu_my_profile(),
+            None,
+            false,
+            false,
+            my_page::menu(has_photo_ref),
+        ),
+        InfoSection::SavedMessages { .. } => {
+            (tr::lng_saved_messages(), None, true, false, Vec::new())
+        }
+        InfoSection::AlbumStories { .. } => (
+            tr::lng_stories_album_add_title(),
+            Some(peer.title.clone()),
+            false,
+            false,
+            Vec::new(),
+        ),
+        InfoSection::Stories { archive: true, .. } if peer.kind == InfoPeerKind::SavedMessages => {
+            let title = tr::lng_stories_archive_title();
+            (title, None, false, false, Vec::new())
+        }
         InfoSection::Profile { .. } => {
             let mut items = Vec::new();
             if peer.can_edit {
@@ -2629,7 +2863,7 @@ fn push_profile_extra_items(items: &mut Vec<MenuItem>, peer: &PeerProfile, has_p
 /// `VerticalBlocks` separator before a profile block: `infoProfileSkip`, the divider bar and
 /// `infoProfileSkip` again when a block is already shown above (the cursor moved past
 /// `blocks_top`), otherwise only the leading `infoProfileSkip`.
-fn block_separator(ui: &mut Ui, blocks_top: f32, colors: &dyn Colors) {
+pub(super) fn block_separator(ui: &mut Ui, blocks_top: f32, colors: &dyn Colors) {
     let skip = crate::info::actions::INFO_SECTION_SKIP;
     if ui.cursor().min.y > blocks_top + 0.5 {
         ui.add_space(skip);

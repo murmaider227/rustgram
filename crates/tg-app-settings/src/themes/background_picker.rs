@@ -15,10 +15,11 @@ use tg_lang::tr;
 use tg_theme::{Color, WallPaper, WallPaperFlags, prepare_base_palette};
 use tg_ui::theme::{Colors, theme_color_to_egui};
 
-use crate::themes::backend::{CloudWallPaperRecord, ThemesBackend};
+use crate::themes::backend::{CloudDocumentRef, CloudWallPaperRecord};
 use crate::themes::chat_background::{BackgroundConfig, ChatBackground, PatternKind};
 use crate::themes::color_editor::{ColorEditorMode, ColorEditorState};
 use tg_app_core::chat_helpers::backend::{ChatHelpersBackend, DefaultEmojiCatalogKind};
+use tg_app_core::history::backend::ListState;
 
 /// Curated fallback emoji symbols when a server `DocumentId` from
 /// `account.getDefaultBackgroundEmojis` does not yet have a local `alt_emoji` cached.
@@ -126,6 +127,10 @@ pub struct BackgroundPreviewState {
     pub solid_editor_open: bool,
     /// The picture of the wallpaper is not there yet: nothing can be applied.
     pub(super) waits_for_picture: bool,
+    /// Grows whenever another wallpaper is shown.
+    pub(super) changes: u64,
+    /// "Save to Cloud" was clicked and is not answered.
+    pub(super) saves_to_cloud: bool,
 }
 
 impl BackgroundPreviewState {
@@ -162,6 +167,8 @@ impl BackgroundPreviewState {
             solid_editor: ColorEditorState::new(ColorEditorMode::Rgba, initial_color),
             solid_editor_open: false,
             waits_for_picture: false,
+            changes: 0,
+            saves_to_cloud: false,
         }
     }
 
@@ -181,6 +188,7 @@ impl BackgroundPreviewState {
         }
         self.config = config;
         self.cloud_record = cloud_record;
+        self.changes += 1;
     }
 
     /// Builds a [`CloudWallPaperRecord`] reflecting the current previewed wallpaper,
@@ -198,7 +206,15 @@ impl BackgroundPreviewState {
                     && self.config.wallpaper.document_id.is_none(),
                 document: None,
             });
-        rec.wallpaper = self.config.wallpaper.clone();
+        let at_server = std::mem::replace(&mut rec.wallpaper, self.config.wallpaper.clone());
+        // A photo that was sent goes by the name the server gave it.
+        if rec.wallpaper.id == tg_theme::CUSTOM_BACKGROUND_ID && at_server.id != rec.wallpaper.id {
+            rec.wallpaper.id = at_server.id;
+            rec.wallpaper.access_hash = at_server.access_hash;
+            rec.wallpaper.owner_id = at_server.owner_id;
+            rec.wallpaper.slug = at_server.slug;
+            rec.wallpaper.document_id = at_server.document_id;
+        }
         // `BackgroundPreviewBox::createDimmingSlider`: the dimming of a photo is its intensity.
         if self.config.custom_image.is_some() && !rec.wallpaper.is_pattern() {
             rec.wallpaper.intensity = i32::from(self.config.dark_dimming.min(100));
@@ -210,13 +226,7 @@ impl BackgroundPreviewState {
     /// Encodes the previewed custom photo background as JPEG bytes for `account.uploadWallPaper`.
     #[must_use]
     pub fn encode_custom_image_jpeg(&self) -> Option<Vec<u8>> {
-        let img = self.config.custom_image.as_ref()?;
-        let rgb = image::DynamicImage::ImageRgba8((**img).clone()).into_rgb8();
-        let mut buf = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(rgb)
-            .write_to(&mut buf, ImageFormat::Jpeg)
-            .ok()?;
-        Some(buf.into_inner())
+        encode_jpeg(self.config.custom_image.as_ref()?)
     }
 
     /// Sets pattern intensity (`-100..=100`), updating the underlying `WallPaper`.
@@ -532,13 +542,24 @@ impl BackgroundPreviewState {
                 }
             }
 
-            if self.cloud_synced && ui.small_button("Save to Cloud").clicked() {
+            let save = egui::Button::new("Save to Cloud").small();
+            if self.cloud_synced && ui.add_enabled(!self.saves_to_cloud, save).clicked() {
                 out.save_cloud_requested = true;
             }
         });
 
         out
     }
+}
+
+/// A photo as `account.uploadWallPaper` takes it.
+pub(super) fn encode_jpeg(photo: &image::RgbaImage) -> Option<Vec<u8>> {
+    let rgb = image::DynamicImage::ImageRgba8(photo.clone()).into_rgb8();
+    let mut buf = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(rgb)
+        .write_to(&mut buf, ImageFormat::Jpeg)
+        .ok()?;
+    Some(buf.into_inner())
 }
 
 /// Output emitted by [`BackgroundPreviewState::show`].
@@ -617,6 +638,11 @@ impl BackgroundPickerState {
         &self.default_emojis
     }
 
+    /// Whether the server has told its background emojis.
+    pub(super) const fn has_default_emojis(&self) -> bool {
+        self.default_emojis_loaded
+    }
+
     /// Returns the currently selected default background emoji document ID, if any.
     #[must_use]
     pub const fn selected_emoji_id(&self) -> Option<tg_chat::DocumentId> {
@@ -632,7 +658,8 @@ impl BackgroundPickerState {
     ) -> Result<usize, String> {
         let catalog =
             chat_helpers.default_emoji_catalog(DefaultEmojiCatalogKind::Background, force)?;
-        self.default_emojis_loaded = true;
+        let state = chat_helpers.default_emoji_catalog_state(DefaultEmojiCatalogKind::Background);
+        self.default_emojis_loaded = state == ListState::Ready;
         if !catalog.not_modified || self.default_emojis.is_empty() {
             let mut used_emojis = std::collections::HashSet::new();
             self.default_emojis = catalog
@@ -798,41 +825,52 @@ impl BackgroundPickerState {
         }
     }
 
-    /// Downloads `.tgv` / SVG pattern document bytes for cloud pattern wallpapers via
-    /// [`ThemesBackend::download_wallpaper_bytes`] and attaches them so [`ChatBackground`]
-    /// rasterizes the real server vector pattern instead of falling back to procedural masks.
-    pub fn hydrate_cloud_pattern_bytes(&mut self, backend: &dyn ThemesBackend) -> usize {
-        let mut hydrated = 0usize;
+    /// Takes the wallpapers of an account out, with those nobody else may use.
+    pub(super) fn forget_account(&mut self) {
+        self.items.retain(|item| item.cloud_record.is_none());
+        if self.items.iter().all(|item| item.id != self.selected_id)
+            && let Some(first) = self.items.first()
+        {
+            self.selected_id = first.id.clone();
+            self.preview.set_config(first.config.clone());
+        }
+        self.preview.cloud_record = None;
+        self.preview.target_peer = None;
+        self.preview.apply_for_both = false;
+    }
+
+    /// The pattern files of cloud wallpapers that are not here yet.
+    pub(super) fn missing_patterns(&self) -> Vec<CloudDocumentRef> {
+        let patterns = self
+            .items
+            .iter()
+            .filter(|item| item.config.wallpaper.is_pattern() && !item.config.has_svg_pattern());
+        patterns
+            .filter_map(|item| item.cloud_record.as_ref()?.document.clone())
+            .collect()
+    }
+
+    /// Gives the wallpapers with this file their pattern, so that [`ChatBackground`] draws the
+    /// real one. What was set in the preview stays.
+    pub(super) fn set_pattern(&mut self, document: i64, bytes: Vec<u8>) {
+        if !ChatBackground::is_svg_or_tgv_pattern_bytes(&bytes) {
+            return;
+        }
+        let waits = |config: &BackgroundConfig, record: &Option<CloudWallPaperRecord>| {
+            let file = record.as_ref().and_then(|record| record.document.as_ref());
+            config.wallpaper.is_pattern()
+                && !config.has_real_pattern()
+                && file.is_some_and(|doc| doc.id == document)
+        };
         for item in &mut self.items {
-            if !item.config.wallpaper.is_pattern() || item.config.has_svg_pattern() {
-                continue;
-            }
-            let Some(ref rec) = item.cloud_record else {
-                continue;
-            };
-            let Some(ref doc) = rec.document else {
-                continue;
-            };
-            let is_pattern_mime = doc
-                .mime_type
-                .eq_ignore_ascii_case("application/x-tgwallpattern")
-                || doc.mime_type.eq_ignore_ascii_case("image/svg+xml")
-                || doc.mime_type.eq_ignore_ascii_case("application/gzip");
-            if !is_pattern_mime && !rec.wallpaper.is_pattern() {
-                continue;
-            }
-            if let Ok(bytes) = backend.download_wallpaper_bytes(doc)
-                && ChatBackground::is_svg_or_tgv_pattern_bytes(&bytes)
-            {
-                item.config = item.config.clone().with_pattern_bytes(bytes);
-                if self.selected_id == item.id {
-                    self.preview
-                        .set_config_with_cloud(item.config.clone(), item.cloud_record.clone());
-                }
-                hydrated += 1;
+            if waits(&item.config, &item.cloud_record) {
+                item.config = item.config.clone().with_pattern_bytes(bytes.clone());
             }
         }
-        hydrated
+        let preview = &mut self.preview;
+        if waits(&preview.config, &preview.cloud_record) {
+            preview.config = preview.config.clone().with_pattern_bytes(bytes);
+        }
     }
 
     /// Removes a user-added custom or cloud wallpaper by ID (`BackgroundBox::removePaper`),

@@ -18,15 +18,19 @@ use tg_payments::credits::{
 };
 use tg_payments::currency::fill_amount_and_currency;
 
+use crate::payments::asking::{asking_button, asking_pill, paint_turning, show_turning};
 use crate::payments::backend::{
-    CreditsOverviewBundle, PaidMediaPreview, PaidReactionContext, PaymentsBackend,
+    CreditsOverviewBundle, PaidMediaPreview, PaidReactionContext, PaymentsBackend, ask_payments,
 };
 use crate::payments::ui_helpers::{
     STAR_AMBER, STAR_GOLD, STAR_SURFACE, SUCCESS_GREEN, format_unix_date, format_unix_datetime,
-    paint_avatar, paint_star_emblem, pill_button, primary_button, reveal_progress, section_divider,
+    paint_avatar, paint_star_emblem, pill_button, reveal_progress, section_divider,
     subsection_title, thin_divider, with_alpha,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::stand_in::types::{MsgId, PeerId};
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 /// Transaction history filter tab (`settings_credits.cpp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,6 +99,28 @@ pub struct StarsView {
     pub sample_paid_reaction: PaidReactionContext,
     /// Active modal box, if any.
     pub modal: Option<StarsModal>,
+    /// The post the unlock box is about.
+    pub paid_media_target: Option<(PeerId, MsgId)>,
+    /// Whether balance and history were loaded: before that the box of a post shows alone.
+    is_loaded: bool,
+    /// Something was paid or changed: balance and history are read again.
+    is_stale: bool,
+    work: ViewWork<Self>,
+    /// Counts the boxes that were opened and closed: an answer belongs to the one that asked.
+    box_number: u64,
+}
+
+/// What a click asks for. It runs when the box was drawn.
+type Click = Box<dyn FnOnce(&mut StarsView, &mut dyn PaymentsBackend) -> Option<String>>;
+
+fn toast_error(raw: &str) -> Option<String> {
+    Some(user_error::toast_error("credits", raw))
+}
+
+impl HasWork for StarsView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
 }
 
 impl StarsView {
@@ -114,7 +140,260 @@ impl StarsView {
             sample_paid_media: bundle.sample_paid_media,
             sample_paid_reaction: bundle.sample_paid_reaction,
             modal: None,
+            paid_media_target: None,
+            is_loaded: true,
+            is_stale: false,
+            work: ViewWork::default(),
+            box_number: 0,
         }
+    }
+
+    /// The screen before the server has told the balance: it loads by itself.
+    #[must_use]
+    pub fn unloaded() -> Self {
+        let mut view = Self::new(CreditsOverviewBundle {
+            balance: CreditsAmount::ZERO_STARS,
+            ton_balance: CreditsAmount::ZERO_TON,
+            topup_options: Vec::new(),
+            history: Vec::new(),
+            history_peer_names: Vec::new(),
+            subscriptions: Vec::new(),
+            sample_paid_media: PaidMediaPreview {
+                media_id: 0,
+                author_title: String::new(),
+                caption: String::new(),
+                photo_count: 0,
+                video_count: 0,
+                cost: tg_payments::credits::PaidMediaCost::default(),
+            },
+            sample_paid_reaction: PaidReactionContext {
+                post_id: 0,
+                channel_title: String::new(),
+                post_excerpt: String::new(),
+                config: tg_payments::credits::PaidReactionConfig::default(),
+                top_reactors: Vec::new(),
+            },
+        });
+        view.is_loaded = false;
+        view
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+    }
+
+    /// Whether balance and history were loaded.
+    #[must_use]
+    pub const fn is_loaded(&self) -> bool {
+        self.is_loaded
+    }
+
+    /// Closes the box over the page; `false` when there is none.
+    pub(super) fn go_back(&mut self) -> bool {
+        let open = self.modal.is_some();
+        if open {
+            self.show_box(None);
+        }
+        open
+    }
+
+    fn show_box(&mut self, modal: Option<StarsModal>) {
+        self.box_number += 1;
+        self.modal = modal;
+    }
+
+    /// Asks for balance and history. The last question counts.
+    pub fn load(&mut self, backend: &mut dyn PaymentsBackend) -> Option<String> {
+        self.is_stale = false;
+        ask_payments(
+            self,
+            backend,
+            Asks::List,
+            "overview",
+            |backend| backend.load_credits_overview(),
+            |view, overview| {
+                let error = overview.as_ref().err().map(String::as_str);
+                view.work.loaded("overview", error);
+                if let Ok(overview) = overview {
+                    view.show_overview(overview);
+                }
+                None
+            },
+        )
+    }
+
+    /// The screen is opened again: Stars may have been spent since.
+    pub fn read_again(&mut self) {
+        self.is_stale = self.is_loaded;
+    }
+
+    fn show_overview(&mut self, bundle: CreditsOverviewBundle) {
+        self.balance = bundle.balance;
+        self.ton_balance = bundle.ton_balance;
+        self.history = bundle.history;
+        self.peer_names = bundle.history_peer_names.into_iter().collect();
+        self.subscriptions = bundle.subscriptions;
+        if self.topup_options.is_empty() {
+            self.topup_options = bundle.topup_options;
+        }
+        if !self.is_loaded {
+            self.sample_paid_reaction = bundle.sample_paid_reaction;
+        }
+        // The box of a post keeps its price and text.
+        if !matches!(self.modal, Some(StarsModal::PaidMediaConfirm)) {
+            self.sample_paid_media = bundle.sample_paid_media;
+        }
+        self.is_loaded = true;
+    }
+
+    /// Loads what is due; the screen shows that it loads, or that it did not come.
+    fn load_if_due(&mut self, ui: &mut Ui, backend: &mut dyn PaymentsBackend, palette: &Palette) {
+        if (!self.is_loaded && self.work.may_load("overview")) || self.is_stale {
+            self.load(backend);
+        }
+        if let Some(pause) = self.work.due_in("overview") {
+            ui.ctx().request_repaint_after(pause);
+        }
+        if self.is_loaded {
+            return;
+        }
+        if self.work.is_running("overview") {
+            show_turning(ui, palette);
+        } else {
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new(user_error::no_answer_text())
+                        .size(13.0)
+                        .color(palette.attention_fg),
+                );
+            });
+        }
+    }
+
+    fn unlock(&mut self, backend: &mut dyn PaymentsBackend) -> Option<String> {
+        let media = self.sample_paid_media.clone();
+        let target = self.paid_media_target;
+        let number = self.box_number;
+        let price = media.cost.stars_amount;
+        ask_payments(
+            self,
+            backend,
+            Asks::Payment,
+            "unlock",
+            move |backend| {
+                // The post of this box, also when another one was opened since.
+                if let Some((peer, msg)) = target {
+                    backend.set_paid_media_target(peer, msg);
+                }
+                backend.confirm_paid_media(media.media_id, price)
+            },
+            move |view, paid| match paid {
+                Ok(balance) => {
+                    view.paid(balance, number);
+                    Some(format!("Unlocked paid media for {price} Stars."))
+                }
+                Err(raw) => toast_error(&raw),
+            },
+        )
+    }
+
+    fn react(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        stars: i32,
+        anonymous: bool,
+    ) -> Option<String> {
+        let post = self.sample_paid_reaction.post_id;
+        let number = self.box_number;
+        ask_payments(
+            self,
+            backend,
+            Asks::Payment,
+            "react",
+            move |backend| backend.confirm_paid_reaction(post, stars, anonymous),
+            move |view, paid| match paid {
+                Ok(balance) => {
+                    view.paid(balance, number);
+                    Some(format!("Sent {stars} Stars reaction (offline demo)."))
+                }
+                Err(raw) => toast_error(&raw),
+            },
+        )
+    }
+
+    fn paid(&mut self, balance: CreditsAmount, number: u64) {
+        self.balance = balance;
+        self.is_stale = true;
+        if self.box_number == number {
+            self.show_box(None);
+        }
+    }
+
+    fn change_subscription(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        id: String,
+        cancel: bool,
+    ) -> Option<String> {
+        let number = self.box_number;
+        ask_payments(
+            self,
+            backend,
+            Asks::Change,
+            "subscription",
+            move |backend| backend.change_stars_subscription(&id, cancel),
+            move |view, answer| {
+                view.is_stale = true;
+                let is_open = view.box_number == number;
+                match answer {
+                    Ok(told) => {
+                        if is_open {
+                            view.show_box(None);
+                        }
+                        Some(told)
+                    }
+                    Err(raw) => {
+                        if is_open
+                            && let Some(StarsModal::SubscriptionManage { error, .. }) =
+                                &mut view.modal
+                        {
+                            *error = Some(user_error::box_error("credits", &raw));
+                        }
+                        toast_error(&raw)
+                    }
+                }
+            },
+        )
+    }
+
+    fn preview_topup(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        option: CreditTopupOption,
+        title: String,
+    ) -> Option<String> {
+        let number = self.box_number;
+        ask_payments(
+            self,
+            backend,
+            Asks::Change,
+            &topup_key(&option),
+            move |backend| backend.topup_stars(&option),
+            move |view, answer| match answer {
+                Ok(told) => {
+                    if view.box_number == number {
+                        view.show_box(Some(StarsModal::TopUpPreview {
+                            title,
+                            body: told.clone(),
+                        }));
+                    }
+                    Some(told)
+                }
+                Err(raw) => toast_error(&raw),
+            },
+        )
     }
 
     /// Returns transactions matching the active [`StarsHistoryFilter`].
@@ -141,27 +420,22 @@ impl StarsView {
 
     /// Opens the Paid Media confirmation box.
     pub fn open_paid_media_box(&mut self) {
-        self.modal = Some(StarsModal::PaidMediaConfirm);
+        self.show_box(Some(StarsModal::PaidMediaConfirm));
     }
 
     /// Opens the Paid Reactions confirmation box with the default clamped Stars amount.
     pub fn open_paid_reaction_box(&mut self) {
         let default_stars = self.sample_paid_reaction.config.default_chosen();
-        self.modal = Some(StarsModal::PaidReactionConfirm {
+        self.show_box(Some(StarsModal::PaidReactionConfirm {
             stars: default_stars,
             anonymous: false,
-        });
+        }));
     }
 
     /// Refreshes local history and balance from `backend`.
     pub fn refresh_from_backend(&mut self, backend: &dyn PaymentsBackend) {
         if let Ok(bundle) = backend.load_credits_overview() {
-            self.balance = bundle.balance;
-            self.ton_balance = bundle.ton_balance;
-            self.history = bundle.history;
-            self.peer_names = bundle.history_peer_names.into_iter().collect();
-            self.subscriptions = bundle.subscriptions;
-            self.sample_paid_media = bundle.sample_paid_media;
+            self.show_overview(bundle);
         }
     }
 
@@ -172,7 +446,9 @@ impl StarsView {
         backend: &mut dyn PaymentsBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
+        let mut toast = self.settle().pop();
+        let mut click: Option<Click> = None;
+        self.load_if_due(ui, backend, palette);
 
         // Hero balance header
         Frame::NONE
@@ -305,22 +581,15 @@ impl StarsView {
                         FontId::proportional(12.0),
                         palette.window_active_text_fg,
                     );
+                    if self.work.is_running(&topup_key(&opt)) {
+                        paint_turning(ui, rect.center(), STAR_GOLD);
+                    }
                     if resp.clicked() {
-                        match backend.topup_stars(&opt) {
-                            Ok(msg) => {
-                                self.modal = Some(StarsModal::TopUpPreview {
-                                    title: format!(
-                                        "{} Stars ({price_str})",
-                                        format_stars_count(opt.credits as i64)
-                                    ),
-                                    body: msg.clone(),
-                                });
-                                toast = Some(msg);
-                            }
-                            Err(err) => {
-                                toast = Some(tg_app_core::user_error::toast_error("credits", &err))
-                            }
-                        }
+                        let stars = format_stars_count(opt.credits as i64);
+                        let title = format!("{stars} Stars ({price_str})");
+                        click = Some(Box::new(move |view, backend| {
+                            view.preview_topup(backend, opt, title)
+                        }));
                     }
                 }
 
@@ -421,10 +690,10 @@ impl StarsView {
                             STAR_GOLD,
                         );
                         if resp.clicked() {
-                            self.modal = Some(StarsModal::SubscriptionManage {
+                            self.show_box(Some(StarsModal::SubscriptionManage {
                                 entry: sub,
                                 error: None,
-                            });
+                            }));
                         }
                     }
                 });
@@ -572,13 +841,19 @@ impl StarsView {
                         );
 
                         if resp.clicked() {
-                            self.modal = Some(StarsModal::Receipt(Box::new(entry)));
+                            self.show_box(Some(StarsModal::Receipt(Box::new(entry))));
                         }
                         thin_divider(ui, palette);
                     }
                 }
             });
 
+        if let Some(click) = click {
+            toast = click(self, backend).or(toast);
+        }
+        if self.is_stale {
+            self.load(backend);
+        }
         toast
     }
 
@@ -591,6 +866,7 @@ impl StarsView {
         let modal = self.modal.clone()?;
         let mut toast = None;
         let mut close = false;
+        let mut click: Option<Click> = None;
 
         let reveal = reveal_progress(ui, ui.make_persistent_id("stars_modal_reveal"), true);
         let top_pad = (6.0 + (1.0 - reveal) * 6.0).round() as i8;
@@ -701,33 +977,17 @@ impl StarsView {
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 if !pm.cost.unlocked
-                                    && pill_button(
+                                    && asking_pill(
                                         ui,
+                                        &self.work,
+                                        "unlock",
                                         &format!("Unlock for {} Stars", pm.cost.stars_amount),
-                                        STAR_GOLD,
-                                        Color32::WHITE,
+                                        (STAR_GOLD, Color32::WHITE),
                                         None,
                                     )
                                     .clicked()
                                 {
-                                    match backend
-                                        .confirm_paid_media(pm.media_id, pm.cost.stars_amount)
-                                    {
-                                        Ok(new_bal) => {
-                                            self.balance = new_bal;
-                                            self.refresh_from_backend(backend);
-                                            close = true;
-                                            toast = Some(format!(
-                                                "Unlocked paid media for {} Stars.",
-                                                pm.cost.stars_amount
-                                            ));
-                                        }
-                                        Err(err) => {
-                                            toast = Some(tg_app_core::user_error::toast_error(
-                                                "credits", &err,
-                                            ))
-                                        }
-                                    }
+                                    click = Some(Box::new(Self::unlock));
                                 }
                                 if pill_button(
                                     ui,
@@ -836,8 +1096,10 @@ impl StarsView {
                             }
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
-                                if primary_button(
+                                if asking_button(
                                     ui,
+                                    &self.work,
+                                    "react",
                                     &format!("Send {stars} Stars Reaction"),
                                     STAR_GOLD,
                                     Color32::WHITE,
@@ -845,25 +1107,9 @@ impl StarsView {
                                 )
                                 .clicked()
                                 {
-                                    match backend.confirm_paid_reaction(
-                                        ctx.post_id,
-                                        stars,
-                                        anonymous,
-                                    ) {
-                                        Ok(new_bal) => {
-                                            self.balance = new_bal;
-                                            self.refresh_from_backend(backend);
-                                            close = true;
-                                            toast = Some(format!(
-                                                "Sent {stars} Stars reaction (offline demo)."
-                                            ));
-                                        }
-                                        Err(err) => {
-                                            toast = Some(tg_app_core::user_error::toast_error(
-                                                "credits", &err,
-                                            ))
-                                        }
-                                    }
+                                    click = Some(Box::new(move |view, backend| {
+                                        view.react(backend, stars, anonymous)
+                                    }));
                                 }
                             });
                             ui.add_space(4.0);
@@ -994,68 +1240,47 @@ impl StarsView {
                             }
 
                             ui.add_space(10.0);
-                            if to_cancel {
+                            let button = if to_cancel {
                                 let label = tr::lng_credits_subscription_on_button();
-                                if primary_button(
-                                    ui,
-                                    &label,
-                                    palette.attention_fg,
-                                    Color32::WHITE,
-                                    36.0,
-                                )
-                                .clicked()
-                                {
-                                    match backend.change_stars_subscription(&entry.id, true) {
-                                        Ok(msg) => {
-                                            self.refresh_from_backend(backend);
-                                            close = true;
-                                            toast = Some(msg);
-                                        }
-                                        Err(err_msg) => {
-                                            self.modal = Some(StarsModal::SubscriptionManage {
-                                                entry: entry.clone(),
-                                                error: Some(err_msg.clone()),
-                                            });
-                                            toast = Some(err_msg);
-                                        }
-                                    }
-                                }
+                                Some((label, palette.attention_fg, Color32::WHITE))
                             } else if to_renew {
                                 let label = tr::lng_credits_subscription_off_button();
-                                if primary_button(
+                                Some((label, palette.window_bg_active, palette.window_fg_active))
+                            } else {
+                                None
+                            };
+                            if let Some((label, fill, fg)) = button
+                                && asking_button(
                                     ui,
+                                    &self.work,
+                                    "subscription",
                                     &label,
-                                    palette.window_bg_active,
-                                    palette.window_fg_active,
+                                    fill,
+                                    fg,
                                     36.0,
                                 )
                                 .clicked()
-                                {
-                                    match backend.change_stars_subscription(&entry.id, false) {
-                                        Ok(msg) => {
-                                            self.refresh_from_backend(backend);
-                                            close = true;
-                                            toast = Some(msg);
-                                        }
-                                        Err(err_msg) => {
-                                            self.modal = Some(StarsModal::SubscriptionManage {
-                                                entry: entry.clone(),
-                                                error: Some(err_msg.clone()),
-                                            });
-                                            toast = Some(err_msg);
-                                        }
-                                    }
-                                }
+                            {
+                                let id = entry.id.clone();
+                                click = Some(Box::new(move |view, backend| {
+                                    view.change_subscription(backend, id, to_cancel)
+                                }));
                             }
                         }
                     });
             });
 
         if close {
-            self.modal = None;
+            self.show_box(None);
+        } else if let Some(click) = click {
+            toast = click(self, backend).or(toast);
         }
         toast
     }
+}
+
+fn topup_key(option: &CreditTopupOption) -> String {
+    format!("topup {} {}", option.credits, option.currency)
 }
 
 fn receipt_kv(ui: &mut Ui, key: &str, value: &str, palette: &Palette) {

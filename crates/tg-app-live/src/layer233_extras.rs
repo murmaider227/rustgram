@@ -32,6 +32,7 @@ use tg_text::TextWithEntities;
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 
 use crate::background_sends::{MediaSend, MediaSource, action_place};
+use crate::box_work::may_wait;
 use crate::bridge::LiveBridgeState;
 use crate::convert::{
     avatar_rgb_for_color_index, from_data_peer, message_to_history_message, now_unix_i32,
@@ -39,10 +40,13 @@ use crate::convert::{
 };
 use crate::list_loads::{Wanted, may_come_later};
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::preview_text::peer_real_name;
 use crate::section_sends::SentContent;
 use crate::session::LiveSession;
 use crate::upload::SendMediaOptions;
-use tg_app_core::core_types::dto::factcheck::{FactCheckBatcher, FactCheckData};
+use tg_app_core::core_types::dto::factcheck::{
+    FACTCHECK_REQUEST_DELAY_MS, FactCheckBatcher, FactCheckData,
+};
 use tg_app_core::core_types::dto::monoforum::{
     MonoforumSublist, SuggestApprovalDecision, SuggestOptions, SuggestedCurrency,
     SuggestedPostData, SuggestedPrice,
@@ -54,11 +58,11 @@ use tg_app_core::core_types::dto::sponsored::{
 use tg_app_core::core_types::dto::todo::{
     CreateTodoListRequest, TodoItemInput, TodoListAttachment, TodoTaskItem, TodoToggleBatcher,
 };
-use tg_app_core::history::backend::ServerList;
+use tg_app_core::history::backend::{HistoryBackend, ServerList};
 use tg_app_core::history::backend::{
     HistoryMedia, HistoryMessage, Layer233ExtrasBackend, SendMessageExtended,
 };
-use tg_app_core::history::pending_sends::{SendAction, SendPlace, SubmitKind};
+use tg_app_core::history::pending_sends::{ChatAction, SendAction, SendPlace, SubmitKind};
 use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{FullMsgId, MsgId, PeerId};
 
@@ -71,8 +75,14 @@ const LAYER233_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 struct Layer233LiveState {
     todo_batcher: TodoToggleBatcher,
     sponsored: SponsoredMessagesState,
+    /// Advertisements over videos are others than those of the chat.
+    sponsored_videos: SponsoredMessagesState,
     factchecks: HashMap<(PeerId, MsgId), FactCheckData>,
     factcheck_batcher: FactCheckBatcher,
+    /// The numbers of the fact checks that were asked for, by post.
+    asked_factchecks: HashMap<(PeerId, MsgId), i64>,
+    /// Fact checks are being loaded.
+    loads_factchecks: bool,
     can_edit_factcheck: bool,
     monoforum_sublists: HashMap<PeerId, Vec<MonoforumSublist>>,
     /// Channels with further pages of people, where the next one starts, and how many there are.
@@ -85,6 +95,14 @@ struct Layer233LiveState {
 }
 
 impl Layer233LiveState {
+    fn ads(&mut self, is_video: bool) -> &mut SponsoredMessagesState {
+        if is_video {
+            &mut self.sponsored_videos
+        } else {
+            &mut self.sponsored
+        }
+    }
+
     fn next_random_id(&mut self) -> i64 {
         let now = now_unix_i32() as u64;
         self.random_seq = self.random_seq.wrapping_add(1);
@@ -311,6 +329,18 @@ fn todo_request_to_input_media(
             list: todo_items_to_tl(&req.items, session),
         }),
     })
+}
+
+/// So long posts that come on screen are collected (`kRequestDelay`).
+const FACTCHECKS_WAIT: Duration = Duration::from_millis(FACTCHECK_REQUEST_DELAY_MS);
+
+fn factcheck_from_data(note: &tg_data::MessageFactcheck) -> FactCheckData {
+    FactCheckData {
+        need_check: note.need_check,
+        country: note.country.clone(),
+        text: note.text.as_ref().map(crate::convert::data_text_to_ui_text),
+        hash: note.hash,
+    }
 }
 
 fn factcheck_from_tl(fc: &tl_enums::FactCheck) -> FactCheckData {
@@ -828,6 +858,121 @@ impl LiveSession {
         Ok(sent)
     }
 
+    /// Tells the server what happened to an advertisement. Nobody waits for the answer.
+    fn tell_about_ad<R>(
+        &self,
+        request: R,
+        failed: impl FnOnce(&str) + Send + 'static,
+    ) -> Result<(), String>
+    where
+        R: tg_tl::RemoteCall + Send + Sync + 'static,
+        R::Return: Send + 'static,
+    {
+        if may_wait() {
+            return invoke_rpc(self, request)
+                .map(drop)
+                .inspect_err(|error| failed(error));
+        }
+        self.queue_background_rpc(request, move |error| {
+            let error = error.to_string();
+            tracing::debug!(error, "the server was not told about an advertisement");
+            failed(&error);
+        });
+        Ok(())
+    }
+
+    /// The advertisements of a chat or a video: what is known, or else from the server.
+    pub(crate) fn ask_sponsored(
+        &self,
+        peer_id: PeerId,
+        msg_id: Option<MsgId>,
+    ) -> Result<Vec<SponsoredMessageItem>, String> {
+        let is_prem = self_is_premium(self);
+        let now_ms = (now_unix_i32().max(0) as u64) * 1_000;
+        let is_video = msg_id.is_some();
+        let suppressed_or_cached = with_state(self, |st| {
+            st.sponsored.is_premium = is_prem;
+            if st.sponsored.ads_suppressed() {
+                return Some(Vec::new());
+            }
+            let ads = st.ads(is_video);
+            if !ads.should_request(peer_id, now_ms) {
+                return Some(ads.list_for_peer(peer_id).to_vec());
+            }
+            None
+        });
+        if let Some(cached) = suppressed_or_cached {
+            return Ok(cached);
+        }
+
+        let input_peer =
+            resolve_input_peer(self, peer_id).ok_or_else(|| "Peer not found.".to_owned())?;
+        let resp = invoke_rpc(
+            self,
+            tl_fns::messages::GetSponsoredMessages {
+                peer: input_peer,
+                msg_id: msg_id.map(|m| m.0),
+            },
+        )?;
+
+        let peer_is_channel = read_session(self, |s| {
+            s.peer(to_data_peer(peer_id))
+                .and_then(Peer::as_channel)
+                .is_some()
+        });
+
+        let list = match resp {
+            tl_enums::messages::SponsoredMessages::SponsoredMessages(data) => {
+                write_session(self, |s| {
+                    apply_tl_users_and_chats(s, &data.users, &data.chats);
+                });
+                let mode = if data.posts_between.is_some() {
+                    SponsoredPlacementMode::InjectToMiddle
+                } else if peer_is_channel {
+                    SponsoredPlacementMode::AppendToEnd
+                } else {
+                    SponsoredPlacementMode::AppendToTopBar
+                };
+                let entries: Vec<SponsoredMessageItem> = data
+                    .messages
+                    .iter()
+                    .map(sponsored_message_from_tl)
+                    .collect();
+                SponsoredPeerList {
+                    posts_between: data.posts_between,
+                    start_delay_ms: data.start_delay.unwrap_or(0).max(0) as u64 * 1_000,
+                    between_delay_ms: data.between_delay.unwrap_or(0).max(0) as u64 * 1_000,
+                    mode,
+                    entries,
+                    received_ms: now_ms,
+                    injected_count: 0,
+                    showed_all: false,
+                }
+            }
+            tl_enums::messages::SponsoredMessages::Empty => SponsoredPeerList::default(),
+        };
+
+        let out = list.entries.clone();
+        with_state(self, |st| {
+            st.ads(is_video).store_list(peer_id, list, now_ms);
+        });
+        Ok(out)
+    }
+
+    /// The fact check the post came with; `None` when the post is not known.
+    fn factcheck_of_post(
+        &self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+    ) -> Option<Option<tg_data::MessageFactcheck>> {
+        let id =
+            tg_data::FullMsgId::new(to_data_peer(peer_id), crate::convert::to_data_msg(msg_id));
+        read_session(self, |s| {
+            let post = s.message(id)?;
+            Some(post.factcheck.as_deref().cloned())
+        })
+    }
+
     /// Enqueues a message for batched `messages.getFactCheck` retrieval.
     pub fn enqueue_factcheck(&self, peer_id: PeerId, msg_id: MsgId, now_ms: u64) -> bool {
         with_state(self, |st| {
@@ -854,7 +999,11 @@ impl LiveSession {
                 let count = list.len();
                 let resolved = with_state(self, |st| st.factcheck_batcher.finish_batch(Ok(list)));
                 with_state(self, |st| {
-                    for (fid, fc) in resolved {
+                    for (fid, mut fc) in resolved {
+                        // It is the answer to the note that was asked for.
+                        if let Some(hash) = st.asked_factchecks.get(&(fid.peer, fid.msg)) {
+                            fc.hash = *hash;
+                        }
                         st.factchecks.insert((fid.peer, fid.msg), fc);
                     }
                 });
@@ -1003,14 +1152,34 @@ impl Layer233ExtrasBackend for LiveSession {
 
     fn set_sponsored_hidden(&mut self, hide_ads: bool) -> Result<(), String> {
         let is_prem = self_is_premium(self);
-        let _ = invoke_rpc(
-            self,
-            tl_fns::account::ToggleSponsoredMessages { enabled: !hide_ads },
-        )?;
-        with_state(self, |st| {
-            st.sponsored.set_premium_hide_ads(is_prem, hide_ads);
-        });
-        self.bridge_state().notify_ui();
+        let show = move |live: &Self, hide_ads| {
+            with_state(live, |st| {
+                st.sponsored.set_premium_hide_ads(is_prem, hide_ads);
+            });
+            live.bridge_state().notify_ui();
+        };
+        let send = move |live: &Self| {
+            let request = tl_fns::account::ToggleSponsoredMessages { enabled: !hide_ads };
+            invoke_rpc(live, request).map(drop)
+        };
+        if crate::box_work::may_wait() {
+            send(self)?;
+            show(self, hide_ads);
+            return Ok(());
+        }
+        // At once; the ads come back with a note when the server refuses.
+        show(self, hide_ads);
+        self.do_later(
+            HistoryBackend::self_peer(self).0,
+            ChatAction::Setting,
+            move |live| {
+                let answer = send(live);
+                if answer.is_err() {
+                    show(live, !hide_ads);
+                }
+                answer
+            },
+        );
         Ok(())
     }
 
@@ -1019,89 +1188,67 @@ impl Layer233ExtrasBackend for LiveSession {
         peer_id: PeerId,
         msg_id: Option<MsgId>,
     ) -> Result<Vec<SponsoredMessageItem>, String> {
-        let is_prem = self_is_premium(self);
-        let now_ms = (now_unix_i32().max(0) as u64) * 1_000;
-        let suppressed_or_cached = with_state(self, |st| {
-            st.sponsored.is_premium = is_prem;
-            if st.sponsored.ads_suppressed() {
-                return Some(Vec::new());
-            }
-            if !st.sponsored.should_request(peer_id, now_ms) {
-                return Some(st.sponsored.list_for_peer(peer_id).to_vec());
-            }
-            None
-        });
-        if let Some(cached) = suppressed_or_cached {
-            return Ok(cached);
+        if may_wait() {
+            return self.ask_sponsored(peer_id, msg_id);
         }
-
-        let input_peer =
-            resolve_input_peer(self, peer_id).ok_or_else(|| "Peer not found.".to_owned())?;
-        let resp = invoke_rpc(
-            self,
-            tl_fns::messages::GetSponsoredMessages {
-                peer: input_peer,
-                msg_id: msg_id.map(|m| m.0),
-            },
-        )?;
-
-        let peer_is_channel = read_session(self, |s| {
-            s.peer(to_data_peer(peer_id))
-                .and_then(Peer::as_channel)
-                .is_some()
-        });
-
-        let list = match resp {
-            tl_enums::messages::SponsoredMessages::SponsoredMessages(data) => {
-                write_session(self, |s| {
-                    apply_tl_users_and_chats(s, &data.users, &data.chats);
-                });
-                let mode = if data.posts_between.is_some() {
-                    SponsoredPlacementMode::InjectToMiddle
-                } else if peer_is_channel {
-                    SponsoredPlacementMode::AppendToEnd
-                } else {
-                    SponsoredPlacementMode::AppendToTopBar
-                };
-                let entries: Vec<SponsoredMessageItem> = data
-                    .messages
-                    .iter()
-                    .map(sponsored_message_from_tl)
-                    .collect();
-                SponsoredPeerList {
-                    posts_between: data.posts_between,
-                    start_delay_ms: data.start_delay.unwrap_or(0).max(0) as u64 * 1_000,
-                    between_delay_ms: data.between_delay.unwrap_or(0).max(0) as u64 * 1_000,
-                    mode,
-                    entries,
-                    received_ms: now_ms,
-                    injected_count: 0,
-                    showed_all: false,
-                }
+        let is_premium = self_is_premium(self);
+        let now_ms = (now_unix_i32().max(0) as u64) * 1_000;
+        let (known, is_due) = with_state(self, |st| {
+            st.sponsored.is_premium = is_premium;
+            if st.sponsored.ads_suppressed() {
+                return (Vec::new(), false);
             }
-            tl_enums::messages::SponsoredMessages::Empty => SponsoredPeerList::default(),
-        };
-
-        let out = list.entries.clone();
-        with_state(self, |st| {
-            st.sponsored.store_list(peer_id, list, now_ms);
+            let is_due = st.sponsored.should_request(peer_id, now_ms);
+            // An old advertisement is not shown any more, also when no new one comes.
+            let known = if is_due {
+                Vec::new()
+            } else {
+                st.sponsored.list_for_peer(peer_id).to_vec()
+            };
+            (known, is_due)
         });
-        Ok(out)
+        if is_due {
+            // The chat asks in every frame. What the server refuses is not asked for at once again.
+            self.load_later(format!("ads of {}", peer_id.0), move |live| {
+                match live.ask_sponsored(peer_id, msg_id) {
+                    Err(raw) if !may_come_later(&raw) => {
+                        with_state(live, |st| {
+                            let nothing = SponsoredPeerList::default();
+                            st.sponsored.store_list(peer_id, nothing, now_ms);
+                        });
+                        Ok(())
+                    }
+                    asked => asked.map(drop),
+                }
+            });
+        }
+        Ok(known)
     }
 
     fn view_sponsored_message(&mut self, random_id: &[u8]) -> Result<(), String> {
         let now_ms = (now_unix_i32().max(0) as u64) * 1_000;
-        let should_send = with_state(self, |st| st.sponsored.record_view(random_id, now_ms));
+        let should_send = with_state(self, |st| {
+            let is_new = st.sponsored.record_view(random_id, now_ms);
+            st.sponsored_videos.record_view(random_id, now_ms);
+            is_new
+        });
         if !should_send {
             return Ok(());
         }
-        let _ = invoke_rpc(
-            self,
-            tl_fns::messages::ViewSponsoredMessage {
-                random_id: random_id.to_vec(),
-            },
-        )?;
-        Ok(())
+        let id = random_id.to_vec();
+        let request = tl_fns::messages::ViewSponsoredMessage {
+            random_id: id.clone(),
+        };
+        let live = self.clone();
+        self.tell_about_ad(request, move |error| {
+            // A refusal stays: the next look would be refused too.
+            if may_come_later(error) {
+                with_state(&live, |st| {
+                    st.sponsored.forget_view(&id);
+                    st.sponsored_videos.forget_view(&id);
+                });
+            }
+        })
     }
 
     fn click_sponsored_message(
@@ -1110,15 +1257,12 @@ impl Layer233ExtrasBackend for LiveSession {
         is_media: bool,
         is_fullscreen: bool,
     ) -> Result<(), String> {
-        let _ = invoke_rpc(
-            self,
-            tl_fns::messages::ClickSponsoredMessage {
-                media: is_media,
-                fullscreen: is_fullscreen,
-                random_id: random_id.to_vec(),
-            },
-        )?;
-        Ok(())
+        let request = tl_fns::messages::ClickSponsoredMessage {
+            media: is_media,
+            fullscreen: is_fullscreen,
+            random_id: random_id.to_vec(),
+        };
+        self.tell_about_ad(request, |_| {})
     }
 
     fn report_sponsored_message(
@@ -1129,6 +1273,7 @@ impl Layer233ExtrasBackend for LiveSession {
         if option == b"-1" {
             with_state(self, |st| {
                 st.sponsored.remove_by_random_id(random_id);
+                st.sponsored_videos.remove_by_random_id(random_id);
             });
             return Ok(SponsoredReportOutcome::Silence);
         }
@@ -1161,12 +1306,16 @@ impl Layer233ExtrasBackend for LiveSession {
                 })
             }
             Ok(tl_enums::channels::SponsoredMessageReportResult::AdsHidden) => {
-                with_state(self, |st| st.sponsored.clear());
+                with_state(self, |st| {
+                    st.sponsored.clear();
+                    st.sponsored_videos.clear();
+                });
                 Ok(SponsoredReportOutcome::AdsHidden)
             }
             Ok(tl_enums::channels::SponsoredMessageReportResult::Reported) => {
                 with_state(self, |st| {
                     st.sponsored.remove_by_random_id(random_id);
+                    st.sponsored_videos.remove_by_random_id(random_id);
                 });
                 if option == b"1" {
                     Ok(SponsoredReportOutcome::Silence)
@@ -1186,8 +1335,62 @@ impl Layer233ExtrasBackend for LiveSession {
 
     fn cached_factcheck(&self, peer_id: PeerId, msg_id: MsgId) -> Option<FactCheckData> {
         let (peer_id, msg_id) = self.home(peer_id, msg_id);
+        let of_post = match self.factcheck_of_post(peer_id, msg_id) {
+            // The post lost its note.
+            Some(None) => return None,
+            Some(note) => note.map(|note| factcheck_from_data(&note)),
+            None => None,
+        };
+        let hash = of_post.as_ref().map(|note| note.hash);
+        if let Some(note) = of_post.filter(|note| !note.need_check) {
+            return Some(note).filter(|note| !note.is_empty());
+        }
         with_state(self, |st| st.factchecks.get(&(peer_id, msg_id)).cloned())
-            .filter(|fc| !fc.is_empty())
+            .filter(|note| hash.is_none_or(|hash| hash == note.hash))
+            .filter(|note| note.body_text().is_some())
+    }
+
+    fn want_factcheck(&self, peer_id: PeerId, msg_id: MsgId) {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
+        let Some(Some(note)) = self.factcheck_of_post(peer_id, msg_id) else {
+            return;
+        };
+        if !note.need_check {
+            return;
+        }
+        let starts = with_state(self, |st| {
+            if st.asked_factchecks.insert((peer_id, msg_id), note.hash) == Some(note.hash) {
+                return false;
+            }
+            let post = FullMsgId {
+                peer: peer_id,
+                msg: msg_id,
+            };
+            st.factcheck_batcher.ask_again(post);
+            st.factcheck_batcher.enqueue(post, 0);
+            !std::mem::replace(&mut st.loads_factchecks, true)
+        });
+        if !starts {
+            return;
+        }
+        let mut live = self.clone();
+        self.runtime().tokio_handle().spawn_blocking(move || {
+            loop {
+                // Posts that come on screen meanwhile go with the same request.
+                std::thread::sleep(FACTCHECKS_WAIT);
+                if let Err(error) = live.flush_factcheck_batch(0, true) {
+                    tracing::debug!(%error, "messages.getFactCheck failed");
+                }
+                let is_done = with_state(&live, |st| {
+                    let is_done = !st.factcheck_batcher.has_pending();
+                    st.loads_factchecks = !is_done;
+                    is_done
+                });
+                if is_done {
+                    return;
+                }
+            }
+        });
     }
 
     fn can_edit_factcheck_config(&self) -> bool {
@@ -1498,7 +1701,7 @@ impl Layer233ExtrasBackend for LiveSession {
                 post.is_some_and(|m| m.forward_from.is_some()),
                 post.map(|m| message_to_history_message(s, m)),
                 from_data_peer(own),
-                peer_display_title(s, own),
+                peer_real_name(s, own),
             )
         });
         let shown = with_state(self, |st| {

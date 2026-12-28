@@ -437,6 +437,11 @@ pub trait ChatHelpersBackend {
         Ok(SearchStickerSetsResult::default())
     }
 
+    /// Whether a page of [`Self::load_old_featured_stickers`] is on its way, or did not come.
+    fn old_featured_state(&self, _offset: i32, _limit: i32) -> crate::history::backend::ListState {
+        crate::history::backend::ListState::Ready
+    }
+
     /// Loads a paginated slice of older featured sticker packs via
     /// `messages.getOldFeaturedStickers` (`stickers_list_widget.cpp:515-547`).
     fn load_old_featured_stickers(
@@ -480,6 +485,15 @@ pub trait ChatHelpersBackend {
         _force: bool,
     ) -> Result<DefaultEmojiCatalog, String> {
         Ok(DefaultEmojiCatalog::default())
+    }
+
+    /// Whether the catalog is here. A window gets an empty one from
+    /// [`Self::default_emoji_catalog`] while the server is asked, and reads it again.
+    fn default_emoji_catalog_state(
+        &self,
+        _kind: DefaultEmojiCatalogKind,
+    ) -> crate::history::backend::ListState {
+        crate::history::backend::ListState::Ready
     }
 
     /// Refreshes message reactions for `msg_ids` in `peer_id` via

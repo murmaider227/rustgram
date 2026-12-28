@@ -133,6 +133,31 @@ fn an_old_message_that_is_edited_is_not_the_last_one_of_its_topic() {
     assert_eq!(topic(&live, 11).last_date_unix, DATE + 11);
 }
 
+/// The places and the session take the same update one after the other. What the session said
+/// before it had the edit does not stay on screen.
+#[test]
+fn an_edit_stays_when_an_older_change_of_the_topic_is_told_late() {
+    let (_, live, _) = forum(topics(10));
+    first_page(&live);
+    let edited = message_of(10_011, DATE + 11, 11, "edited");
+    let update = tl_enums::Update::EditChannelMessage(tl_types::UpdateEditChannelMessage {
+        message: edited.clone(),
+        pts: 0,
+        pts_count: 0,
+    });
+    let update = tl_enums::Updates::UpdateShort(tl_types::UpdateShort { update, date: DATE });
+    crate::history_sections::apply_updates_for_live_session(&live, &update);
+    assert_eq!(topic(&live, 11).last_preview, "edited");
+
+    let session = live.runtime().session();
+    let late =
+        crate::history_sections::topic_changed(session, DataPeerId(group().0), DataMsgId(11));
+    live.runtime().tokio_handle().block_on(late);
+    assert_ne!(topic(&live, 11).last_preview, "edited", "the race");
+    tg_api::convert::apply_tl_message(&mut session.blocking_write(), &edited);
+    assert!(wait_until(|| topic(&live, 11).last_preview == "edited"));
+}
+
 #[test]
 fn a_message_that_names_no_topic_counts_in_general() {
     let mut all = topics(5);

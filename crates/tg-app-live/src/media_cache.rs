@@ -1686,7 +1686,7 @@ impl LiveMediaCache {
         self.shared_media_thumb_for_media(media, rpc, handle, bridge)
     }
 
-    fn shared_media_thumb_for_media<C: RpcClient + Clone + 'static>(
+    pub(crate) fn shared_media_thumb_for_media<C: RpcClient + Clone + 'static>(
         &self,
         media: &MessageMedia,
         rpc: &C,

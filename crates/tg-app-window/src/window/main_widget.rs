@@ -21,7 +21,7 @@ use crate::window::adaptive::{
     dialogs_drag_to_ratio, minimal_three_column_width,
 };
 use crate::window::connecting_widget::{ConnectionIndicator, ConnectionWidgetAction};
-use crate::window::section::{SectionMemento, SectionShow, SettingsPage};
+use crate::window::section::{InfoTab, SectionMemento, SectionShow, SettingsPage};
 use crate::window::session_controller::{SessionController, ShownState};
 use tg_app_core::session_api::AppSession;
 use tg_app_core::stand_in::backend::Backend;
@@ -332,6 +332,8 @@ pub struct MainWidget {
     leaving: Option<(ShownState, ViewPlace)>,
     /// The person said that a recording stays.
     kept_recording: bool,
+    /// The switcher of chats has the keys.
+    pub(crate) switcher_open: bool,
     /// The place the panel was last open for.
     panel_place: Option<tg_app_core::history::backend::SendPlace>,
     /// Screen rect of the docked tabbed selector column in the last frame.
@@ -399,6 +401,7 @@ impl MainWidget {
             recorded_at: None,
             leaving: None,
             kept_recording: false,
+            switcher_open: false,
             panel_place: None,
             docked_tabbed_rect: None,
             pending_forward: None,
@@ -486,6 +489,35 @@ impl MainWidget {
         let mut events = self.main_info.settle(backend);
         events.extend(self.third_info.settle(backend));
         events
+    }
+
+    /// What the server answered to the pages of the settings while they are closed. An open page
+    /// tells it itself.
+    pub fn settle_settings(&mut self) -> Vec<String> {
+        self.settings
+            .as_mut()
+            .map(SettingsController::settle)
+            .unwrap_or_default()
+    }
+
+    /// Opens the messages that were saved from `chat` (`SessionNavigation::showSublist`).
+    pub fn open_saved_chat(&mut self, session: &mut SessionController, own: PeerId, chat: PeerId) {
+        session.show_peer_history(own, SectionShow::forward(), MsgId::SHOW_AT_UNREAD);
+        self.history
+            .open_section(HistorySectionKind::SavedSublistHistory {
+                peer_id: own,
+                sublist_peer_id: chat,
+            });
+    }
+
+    /// Looks for the saved messages with `tag` in the list of chats (`dialogs_search_tags.cpp`).
+    pub fn search_saved_tag(&mut self, session: &mut SessionController, own: PeerId, tag: String) {
+        session.show_peer_history(own, SectionShow::forward(), MsgId::SHOW_AT_UNREAD);
+        self.history.close_section();
+        self.dialogs.cancel_search();
+        self.dialogs.search_active = true;
+        self.dialogs.search_state.in_peer = Some(own);
+        self.dialogs.search_state.selected_tag = Some(tag);
     }
 
     /// Returns a shared reference to the right-side third-column [`InfoWrapWidget`].
@@ -722,20 +754,19 @@ impl MainWidget {
         self.last_settings_page = Some(page);
     }
 
-    /// Resolves a `tg://setlanguage` / `t.me/setlanguage/...` link through
-    /// [`SettingsController::open_set_language_link`] and opens the Language settings section.
+    /// Opens the Language settings section, which asks what a `tg://setlanguage` /
+    /// `t.me/setlanguage/...` link is about ([`SettingsController::open_set_language_link`]).
     pub fn open_set_language_link(
         &mut self,
         url: &str,
         settings_backend: Box<dyn SettingsBackend>,
         embedded: EmbeddedType,
         accent: Option<ThemeColor>,
-    ) -> Result<bool, String> {
+    ) {
         let ctrl = self.ensure_settings(settings_backend);
         ctrl.live_theme.update(embedded, accent);
-        let has_prompt = ctrl.open_set_language_link(url)?;
+        ctrl.open_set_language_link(url);
         self.last_settings_page = Some(SettingsPage::Main);
-        Ok(has_prompt)
     }
 
     /// Prefills the chat compose box for `peer_id` (e.g. from `?text=...` or `?start=...`
@@ -753,7 +784,6 @@ impl MainWidget {
         compose
             .rich_edit
             .set_text_with_entities(tg_text::TextWithEntities::simple(text));
-        compose.focus_requested = true;
     }
 
     /// Starts playing an audio/voice track in the single shared top [`AudioPlayerBar`].
@@ -827,6 +857,24 @@ impl MainWidget {
         MainWidgetAction::PeerUnavailable { reason, was_open }
     }
 
+    /// The first steps of Escape: it is for the search in the list of chats while one types there,
+    /// then for what is selected in the chat, then for an edit or a forward
+    /// (`HistoryWidget::escape`). The rest is in [`Self::close_overlays_by_escape`].
+    pub(crate) fn escape_in_chat(
+        &mut self,
+        ctx: &egui::Context,
+        session: &SessionController,
+    ) -> bool {
+        if self.dialogs.search_had_focus(ctx) && self.dialogs.cancel_search() {
+            return true;
+        }
+        if !self.is_chat_shown(session) || self.history.is_view_once_open() {
+            return false;
+        }
+        self.history.escape_selection(ctx)
+            || (!self.tabbed_panel.is_open() && self.history.escape_edit_or_forward(ctx))
+    }
+
     /// Dismisses transient in-workspace overlays or pops internal section stacks on `Escape`.
     ///
     /// Returns `true` if Escape was consumed internally (before popping `SessionController`).
@@ -834,8 +882,7 @@ impl MainWidget {
         if self.history.close_view_once() {
             return true;
         }
-        if self.tabbed_panel.is_open() {
-            self.tabbed_panel.hide_animated(now_secs);
+        if self.tabbed_panel.escape(now_secs) {
             return true;
         }
         // The send files box takes Escape itself; the chat behind it stays.
@@ -897,8 +944,11 @@ impl MainWidget {
                     return true;
                 }
             }
-            Some(SectionMemento::PeerInfo { .. }) if self.main_info.go_back() => {
-                return true;
+            Some(SectionMemento::PeerInfo { .. }) => {
+                if self.main_info.go_back() {
+                    return true;
+                }
+                self.main_info.forget_root();
             }
             _ => {}
         }
@@ -1233,13 +1283,13 @@ impl MainWidget {
         }
 
         if self.info_as_layer
-            && let Some(SectionMemento::PeerInfo { peer_id, .. }) = session.main_section().cloned()
+            && let Some(SectionMemento::PeerInfo { peer_id, tab }) = session.main_section().cloned()
         {
             crate::window::info_layer::render_info_layer(
                 ui,
                 full_rect,
                 &mut self.main_info,
-                peer_id,
+                (peer_id, tab),
                 session,
                 session_backend,
                 palette,
@@ -1629,7 +1679,11 @@ impl MainWidget {
 
         ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
             ui.set_clip_rect(rect);
-            match session.main_section().cloned() {
+            let section = session.main_section().cloned();
+            if !matches!(section, Some(SectionMemento::Statistics { .. })) {
+                self.leave_statistics();
+            }
+            match section {
                 Some(SectionMemento::Settings { .. }) if self.settings_as_layer => {
                     self.render_history_section(
                         ui,
@@ -1675,11 +1729,7 @@ impl MainWidget {
                     );
                 }
                 Some(SectionMemento::PeerInfo { peer_id, tab }) => {
-                    if tab == crate::window::section::InfoTab::Downloads {
-                        self.main_info.show_downloads_root(peer_id);
-                    } else {
-                        self.main_info.set_peer(peer_id);
-                    }
+                    show_info_page(&mut self.main_info, peer_id, tab, session_backend);
                     let events = show_info_with_sound_toggle(
                         &mut self.main_info,
                         peer_id,
@@ -1848,6 +1898,15 @@ impl MainWidget {
         self.sync_live_core_settings();
     }
 
+    /// The statistics are not on screen any more, however they were left.
+    fn leave_statistics(&mut self) {
+        if self.last_stats_key.take().is_some()
+            && let Some(statistics) = &mut self.statistics
+        {
+            statistics.forget();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_statistics_section(
         &mut self,
@@ -1909,6 +1968,8 @@ impl MainWidget {
             return;
         }
         self.chat_on_screen = peer_id;
+        self.history
+            .set_menu_elsewhere(self.switcher_open || self.dialogs.inner.is_context_menu_open());
         if self.prepared_chat != peer_id {
             self.prepared_chat = peer_id;
             session_backend.prepare_open_chat(peer_id);
@@ -1948,6 +2009,13 @@ impl MainWidget {
                 tg_app_core::chat_helpers::backend::ChatHelpersBackend::is_premium(session_backend),
             );
         }
+        let note = super::field_helpers::suggestion_keys(
+            ui.ctx(),
+            &mut self.history,
+            &mut self.autocomplete,
+            session_backend,
+        );
+        actions.extend(note.map(MainWidgetAction::Toast));
         let mode_before = self.history.chat_compose_mut().mode.clone();
         let emitted = self.history.show_with_backend(
             ui,
@@ -1981,7 +2049,6 @@ impl MainWidget {
             compose
                 .rich_edit
                 .set_text_with_entities(tg_text::TextWithEntities::simple(text));
-            compose.focus_requested = true;
         }
 
         let now_secs = ui.ctx().input(|i| i.time);
@@ -2043,6 +2110,11 @@ impl MainWidget {
                     .set_active_tab(tg_app_settings::chat_helpers::SelectorTab::Emoji);
                 self.tabbed_panel.show_animated(now_secs);
             }
+        }
+        let files_box = tg_app_history::history::compose_boxes::FILES_BOX;
+        if tg_ui::over::is_covered_besides(ctx, files_box) && !self.tabbed_docked {
+            // It would come before the page in the order of the keys.
+            self.tabbed_panel.hide_fast();
         }
         if self.panel_for_files && files_button.is_none() {
             self.panel_for_files = false;
@@ -2360,7 +2432,8 @@ impl MainWidget {
                 );
             }
             HistoryAction::OpenPeerProfile(uid) => {
-                session.show_peer_info(uid, SectionShow::forward());
+                let own = own_peer(session_backend);
+                session.show_person(uid, own, SectionShow::forward());
             }
             HistoryAction::Toast(msg) => actions.push(MainWidgetAction::Toast(msg)),
             HistoryAction::PeerMenu { peer_id, command } => {
@@ -2459,6 +2532,10 @@ impl MainWidget {
         let layer = settings_layer_rect(body);
         let radius = st::box_radius.0.clamp(0, 32) as u8;
         let area_id = ui.make_persistent_id("tg_settings_layer");
+        let over = tg_ui::over::Over::page(&ctx, "tg_settings_layer");
+        // The recorder of shortcuts takes every key, Escape too.
+        let settings = self.settings.as_ref();
+        let recording = settings.is_some_and(|s| s.shortcuts.recording.is_some());
         let mut header_event = None;
         Area::new(area_id)
             .order(Order::Middle)
@@ -2495,7 +2572,7 @@ impl MainWidget {
 
                 header_event = self.settings_layer_header(ui, header, radius, palette);
 
-                if scrim.clicked()
+                if over.beside(scrim.clicked())
                     && ctx
                         .input(|i| i.pointer.interact_pos())
                         .is_some_and(|p| !layer.contains(p))
@@ -2504,7 +2581,28 @@ impl MainWidget {
                 }
             });
 
+        if !recording && over.back() {
+            // As the cross in the header: the search goes first.
+            let search = self.settings.as_mut().filter(|ctrl| {
+                ctrl.section_stack.len() <= 1
+                    && (settings_search_open(&ctx) || !ctrl.search_query.is_empty())
+            });
+            if let Some(ctrl) = search {
+                ctrl.search_query.clear();
+                set_settings_search_open(&ctx, false);
+            } else if !self
+                .settings
+                .as_mut()
+                .is_some_and(SettingsController::pop_section)
+            {
+                header_event = Some(SettingsLayerEvent::Close);
+            }
+        }
         if self.settings_layer_menu_open {
+            let over = tg_ui::over::Over::menu(&ctx, "tg_settings_layer_menu");
+            if over.back() {
+                self.settings_layer_menu_open = false;
+            }
             self.settings_layer_menu(&ctx, layer, palette, &mut header_event);
         }
 
@@ -2758,11 +2856,11 @@ impl MainWidget {
         theme_colors: &dyn Colors,
         actions: &mut Vec<MainWidgetAction>,
     ) {
-        let Some(SectionMemento::PeerInfo { peer_id, .. }) = session.third_section().cloned()
+        let Some(SectionMemento::PeerInfo { peer_id, tab }) = session.third_section().cloned()
         else {
             return;
         };
-        self.third_info.set_peer(peer_id);
+        show_info_page(&mut self.third_info, peer_id, tab, session_backend);
         let mut events = Vec::new();
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
             events = show_info_with_sound_toggle(
@@ -2913,6 +3011,30 @@ pub fn bot_earn_affiliate_action(
     MainWidgetAction::OpenPayments {
         screen: tg_app_info::payments::PaymentsScreen::Affiliate,
         slug,
+    }
+}
+
+/// The own account.
+pub(crate) fn own_peer(session_backend: &dyn AppSession) -> Option<PeerId> {
+    session_backend.current_user().map(|user| user.id)
+}
+
+/// Turns `info` to the page the window asks for: for the own account "My Profile", itself as a
+/// person, or Saved Messages (`Info::Memento::Default`).
+pub(crate) fn show_info_page(
+    info: &mut InfoWrapWidget,
+    peer_id: PeerId,
+    tab: InfoTab,
+    session_backend: &dyn AppSession,
+) {
+    let is_own = || own_peer(session_backend) == Some(peer_id);
+    match tab {
+        InfoTab::Downloads => info.show_downloads_root(peer_id),
+        InfoTab::MyProfile => info.show_my_profile_root(peer_id),
+        InfoTab::Overview | InfoTab::Media | InfoTab::Files | InfoTab::Links if is_own() => {
+            info.show_saved_messages_root(peer_id);
+        }
+        _ => info.set_peer(peer_id),
     }
 }
 

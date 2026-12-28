@@ -491,11 +491,14 @@ impl EntryMenu {
         if !self.open {
             return None;
         }
+        let over = tg_ui::over::Over::menu(ctx, id);
+        if over.back() {
+            self.open = false;
+            return None;
+        }
         let mut trigger = false;
         ctx.input(|i| {
-            if i.key_pressed(Key::Escape) {
-                self.open = false;
-            } else if i.key_pressed(Key::ArrowDown) {
+            if i.key_pressed(Key::ArrowDown) {
                 self.hovered = next_selectable(rows, self.hovered, 1);
             } else if i.key_pressed(Key::ArrowUp) {
                 self.hovered = next_selectable(rows, self.hovered, -1);
@@ -503,9 +506,6 @@ impl EntryMenu {
                 trigger = true;
             }
         });
-        if !self.open {
-            return None;
-        }
 
         let metrics = measure(ctx, rows, style);
         let screen = ctx.viewport_rect();

@@ -210,6 +210,11 @@ pub enum InfoTab {
     Links,
     /// Global Downloads Manager (`InfoSection::Downloads`).
     Downloads,
+    /// "My Profile" of the own account (`Info::Stories::MakeMyProfile`).
+    MyProfile,
+    /// The own account opened as a person, from a mention or a list of members. For every other
+    /// chat the same as [`Self::Overview`], which is Saved Messages for the own one.
+    Person,
 }
 
 /// Sub-page within the Settings section.
@@ -391,6 +396,8 @@ pub enum DeepLinkOverlayRequest {
         /// Optional story ID (`None` for `"live"` or latest).
         story_id: Option<i32>,
     },
+    /// Write a story (`Media::Stories::PostStory`).
+    ComposeStory,
     /// Open or join a conference / group voice chat call (`tg://call?slug=...` or `?voicechat`).
     JoinCall {
         /// Optional target peer ID (for peer voicechat/livestream links).

@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
+use tg_app_core::info::later::read_or_wait;
 
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Layout, Modifiers, Panel,
@@ -33,7 +34,9 @@ use tg_webview::{
     resolve_user_data_dir,
 };
 
-use crate::webview::backend::{AppWebViewEvent, ClipboardAccess, ExternalOpener, WebViewBackend};
+use crate::webview::backend::{
+    AppWebViewEvent, ClipboardAccess, ExternalOpener, WebViewBackend, ask_web,
+};
 use crate::webview::platform_win::{
     client_size_for_hwnd, find_thread_window_by_title, win32_raw_handle,
 };
@@ -46,6 +49,8 @@ use crate::webview::strings;
 use crate::webview::theme::{
     TgThemeColors, build_webview_theme_params, color_to_egui, egui_visuals_from_tg_palette,
 };
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 /// Custom-scheme origin used for Instant View documents served through [`tg_iv::IvServer`].
 pub const IV_ORIGIN: &str = "rustgram-internal://iv";
@@ -304,8 +309,22 @@ impl MediaProvider for CachingMediaProvider<'_> {
     }
 }
 
+/// A page the server was asked for.
+enum WaitingPage {
+    /// A link that was clicked.
+    Link {
+        url: String,
+        webpage_id: Option<i64>,
+        fragment: Option<String>,
+    },
+    /// "Back" or "Forward".
+    Visited(tg_iv::HistoryEntry),
+}
+
 /// Top-level Instant View window controller and renderer.
 pub struct InstantViewWindow {
+    /// The page that opens when the server has sent it: the last one that was clicked.
+    waiting_page: Option<WaitingPage>,
     controller: IvController,
     resource_bridge: IvResourceBridge,
     search: IvSearchController,
@@ -335,6 +354,15 @@ pub struct InstantViewWindow {
     user_data_root: PathBuf,
     open: bool,
     viewport_frames: u32,
+    work: ViewWork<Self>,
+    /// What the host has to hear of answers that came between two frames.
+    late_events: Vec<AppWebViewEvent>,
+}
+
+impl HasWork for InstantViewWindow {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
 }
 
 impl InstantViewWindow {
@@ -403,6 +431,7 @@ impl InstantViewWindow {
             runtime_error: None,
             runtime_error_box_pushed: false,
             pending_scroll_restore: None,
+            waiting_page: None,
             pending_fragment,
             toast: None,
             dark_mode,
@@ -410,6 +439,8 @@ impl InstantViewWindow {
             user_data_root,
             open: true,
             viewport_frames: 0,
+            work: ViewWork::default(),
+            late_events: Vec::new(),
         }
     }
 
@@ -638,6 +669,19 @@ impl InstantViewWindow {
         url.to_owned()
     }
 
+    /// Shows in the page whether the person is in the channel now.
+    fn joined(&self, channel_id: i64, joined: bool) {
+        self.eval_host_command(&HostCommand::SetChannelJoined { channel_id, joined });
+    }
+
+    /// Gives the window the answers that are there. Returns what the host has to do.
+    pub fn take_answers(&mut self) -> Vec<AppWebViewEvent> {
+        for note in self.settle() {
+            self.show_toast(note);
+        }
+        std::mem::take(&mut self.late_events)
+    }
+
     /// Closes the window, tears down the embedded WebView2 controller, and releases in-memory
     /// media cache payloads while preserving any disk-backed cache files.
     pub fn close(&mut self) {
@@ -703,7 +747,21 @@ impl InstantViewWindow {
         backend: &mut dyn WebViewBackend,
         external: &dyn ExternalOpener,
     ) -> Vec<AppWebViewEvent> {
-        match backend.fetch_iv_page(url, webpage_id) {
+        self.waiting_page = None;
+        let (page, waits) = read_or_wait(
+            || backend.fetch_iv_page(url, webpage_id),
+            Result::is_err,
+            || backend.is_iv_page_loading(url),
+        );
+        match page {
+            Err(_) if waits => {
+                self.waiting_page = Some(WaitingPage::Link {
+                    url: url.to_owned(),
+                    webpage_id,
+                    fragment: fragment.map(str::to_owned),
+                });
+                Vec::new()
+            }
             Ok(Some(bundle)) => {
                 self.load_page(bundle.page, bundle.media, fragment);
                 Vec::new()
@@ -714,6 +772,25 @@ impl InstantViewWindow {
                     url: url.to_owned(),
                 }]
             }
+        }
+    }
+
+    /// Opens the page that was waited for, once it is here.
+    fn open_waiting_page(
+        &mut self,
+        backend: &mut dyn WebViewBackend,
+        external: &dyn ExternalOpener,
+    ) -> Vec<AppWebViewEvent> {
+        match self.waiting_page.take() {
+            Some(WaitingPage::Link {
+                url,
+                webpage_id,
+                fragment,
+            }) => self.open_url(&url, webpage_id, fragment.as_deref(), backend, external),
+            Some(WaitingPage::Visited(entry)) => {
+                self.restore_history_entry(&entry, backend, external)
+            }
+            None => Vec::new(),
         }
     }
 
@@ -748,7 +825,17 @@ impl InstantViewWindow {
         external: &dyn ExternalOpener,
     ) -> Vec<AppWebViewEvent> {
         let wp_id = i64::try_from(entry.page_id).ok().filter(|&id| id != 0);
-        match backend.fetch_iv_page(&entry.url, wp_id) {
+        self.waiting_page = None;
+        let (page, waits) = read_or_wait(
+            || backend.fetch_iv_page(&entry.url, wp_id),
+            Result::is_err,
+            || backend.is_iv_page_loading(&entry.url),
+        );
+        match page {
+            Err(_) if waits => {
+                self.waiting_page = Some(WaitingPage::Visited(entry.clone()));
+                Vec::new()
+            }
             Ok(Some(bundle)) => {
                 let options =
                     Self::render_options(self.dark_mode, self.controller.zoom().percent());
@@ -921,16 +1008,26 @@ impl InstantViewWindow {
                     channel_id,
                     username: _,
                 } => {
-                    if backend.join_channel(channel_id).is_ok() {
-                        self.eval_host_command(&HostCommand::SetChannelJoined {
-                            channel_id,
-                            joined: true,
-                        });
-                        self.show_toast(strings::JOINED_CHANNEL.to_owned());
-                        events.push(AppWebViewEvent::Toast {
-                            message: strings::JOINED_CHANNEL.to_owned(),
-                        });
-                    }
+                    ask_web(
+                        self,
+                        backend,
+                        Asks::Beside,
+                        &format!("join {channel_id}"),
+                        move |backend| backend.join_channel(channel_id),
+                        move |window, joined| {
+                            if let Err(err) = joined {
+                                window.joined(channel_id, false);
+                                let site = "channels.joinChannel";
+                                return Some(user_error::refused_text(site, &err.to_string()));
+                            }
+                            window.joined(channel_id, true);
+                            window.late_events.push(AppWebViewEvent::Toast {
+                                message: strings::JOINED_CHANNEL.to_owned(),
+                            });
+                            Some(strings::JOINED_CHANNEL.to_owned())
+                        },
+                    );
+                    events.extend(self.take_answers());
                 }
                 ControllerAction::ShowContextMenu {
                     selection,
@@ -1069,7 +1166,9 @@ impl InstantViewWindow {
         if !self.open {
             return Vec::new();
         }
-        let mut events = self.drain_bridge_events(backend, external, clipboard);
+        let mut events = self.take_answers();
+        events.extend(self.open_waiting_page(backend, external));
+        events.extend(self.drain_bridge_events(backend, external, clipboard));
         let title = self.window_title();
         let viewport_id = ViewportId::from_hash_of(IV_VIEWPORT_ID_STR);
         let builder = ViewportBuilder::default()
@@ -1742,17 +1841,18 @@ impl InstantViewWindow {
         let mut close_search = false;
         let mut step_search: isize = 0;
 
+        if tg_ui::over::back_here(ctx) {
+            if self.search.is_shown() {
+                close_search = true;
+            } else {
+                shortcut = Some(ShortcutAction::Close);
+            }
+        }
         ctx.input(|i| {
             let cmd = i.modifiers.matches_logically(Modifiers::COMMAND)
                 || (i.modifiers.command && !i.modifiers.alt);
             if cmd && i.key_pressed(Key::F) {
                 toggle_search = true;
-            } else if i.key_pressed(Key::Escape) {
-                if self.search.is_shown() {
-                    close_search = true;
-                } else {
-                    shortcut = Some(ShortcutAction::Close);
-                }
             } else if self.search.is_shown()
                 && (i.key_pressed(Key::F3) || (cmd && i.key_pressed(Key::G)))
             {

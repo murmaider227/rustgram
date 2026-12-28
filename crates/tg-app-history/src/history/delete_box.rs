@@ -364,6 +364,7 @@ impl DeleteConfirmBoxState {
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<DeleteConfirmAction> {
         let mut action = None;
         let ctx = ui.ctx().clone();
+        let over = tg_ui::over::Over::page(&ctx, "tg_delete_messages_box");
         let screen = ctx.viewport_rect();
         egui::Area::new(egui::Id::unique("tg_delete_messages_box_backdrop"))
             .order(egui::Order::Middle)
@@ -375,7 +376,7 @@ impl DeleteConfirmBoxState {
                     CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                 );
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     action = Some(DeleteConfirmAction::Cancelled);
                 }
             });
@@ -387,13 +388,11 @@ impl DeleteConfirmBoxState {
                     action = Some(a);
                 }
             });
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::Escape) {
-                action = Some(DeleteConfirmAction::Cancelled);
-            } else if i.key_pressed(egui::Key::Enter) {
-                action = Some(self.confirm());
-            }
-        });
+        if over.back() {
+            action = Some(DeleteConfirmAction::Cancelled);
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            action = Some(self.confirm());
+        }
         action
     }
 

@@ -117,6 +117,12 @@ impl DemoShell {
     }
 }
 
+/// Times and short dates are written as the system writes them, also after that changes.
+fn follow_time_format(ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    tg_app_core::dates::follow_system_format(move || ctx.request_repaint());
+}
+
 impl TgforkApp {
     /// Creates a new `TgforkApp` wired to one shared [`MockSession`].
     #[must_use]
@@ -127,6 +133,7 @@ impl TgforkApp {
         settings_path: PathBuf,
     ) -> Self {
         let restore_position = settings.window_position;
+        follow_time_format(&cc.egui_ctx);
         let demo = DemoShell::new(cc, mock_session, settings, settings_path);
         Self {
             demo: Some(Box::new(demo)),
@@ -169,6 +176,7 @@ impl TgforkApp {
         // egui that the demo controller used to apply after it.
         let restore_position = settings.window_position;
         let egui_ctx = Some(cc.egui_ctx.clone());
+        follow_time_format(&cc.egui_ctx);
         // Auto-night mode: the live windows of the real app follow the system dark mode.
         crate::window::controller::follow_platform_dark_mode();
         let mut live_host = match prefetch {

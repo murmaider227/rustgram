@@ -824,6 +824,15 @@ fn wp62_fake_rpc_kittest_unique_gift_theme_and_share_theme_backdrops_e2e() {
     harness.get_by_label(&apply_chat_label).click();
     harness.step();
     harness.step();
+    // Saves are sent in the background.
+    let sent = |ctor: u32| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while h.fake.recorded_for(ctor).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "nothing was sent");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    sent(tl_fns::messages::SetChatTheme::CONSTRUCTOR_ID);
 
     let chat_theme_calls = h
         .fake
@@ -853,6 +862,7 @@ fn wp62_fake_rpc_kittest_unique_gift_theme_and_share_theme_backdrops_e2e() {
     harness.get_by_label("Apply Share Theme").click();
     harness.step();
     harness.step();
+    sent(tl_fns::messages::SetShareTheme::CONSTRUCTOR_ID);
 
     let share_calls = h
         .fake

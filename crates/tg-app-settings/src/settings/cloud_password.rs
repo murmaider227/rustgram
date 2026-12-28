@@ -13,11 +13,14 @@ use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
-use super::backend::SettingsBackend;
+use super::backend::{
+    CloudPasswordError, CloudPasswordState, SettingsBackend, SettingsQueue, SettingsRead,
+};
 use super::strings;
 use super::widgets::{
     SettingsIconKind, settings_card, settings_divider, settings_row, subsection_title,
 };
+use super::work::{self, CARD, Page, PageWork, Task, asking_button, lock_fields};
 
 /// Wizard step for Two-Step Verification (`settings/cloud_password/*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,7 +45,7 @@ pub enum CloudPasswordStep {
 }
 
 /// Persistent wizard state for Two-Step Verification.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CloudPasswordWizard {
     /// Active wizard step.
     pub step: CloudPasswordStep,
@@ -66,15 +69,183 @@ pub struct CloudPasswordWizard {
     pub email_code: String,
     /// Whether the "Skip recovery email?" warning is shown.
     pub confirm_skip_email: bool,
+    /// The password is being set without a recovery email.
+    pub skipping: bool,
     /// Validation or backend error message.
     pub error: Option<String>,
+    /// What the server is asked for.
+    pub work: PageWork<Self>,
+}
+
+/// Without what was typed: passwords and codes do not belong into a log.
+impl std::fmt::Debug for CloudPasswordWizard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudPasswordWizard")
+            .field("step", &self.step)
+            .field("work", &self.work)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Page for CloudPasswordWizard {
+    fn work(&mut self) -> &mut PageWork<Self> {
+        &mut self.work
+    }
+
+    fn show_error(&mut self, _task: Task, text: String) {
+        self.error = Some(text);
+    }
+}
+
+/// The error as every request tells it, so that the line under the field has plain words.
+fn raw(error: CloudPasswordError) -> String {
+    match error {
+        // The bare name of a refusal; everything else is a request without an answer.
+        CloudPasswordError::Server(name) if !name.contains(' ') => {
+            format!("RPC error 400: {name}")
+        }
+        CloudPasswordError::Server(text) => text,
+        error => error.to_string(),
+    }
+}
+
+/// What a step asks the server for.
+enum Ask {
+    /// Is the typed password the current one?
+    Verify,
+    /// Sets the password, the hint and, unless it was skipped, the recovery email.
+    Set {
+        email: Option<String>,
+    },
+    ConfirmEmail,
+    AbortEmail,
+    Disable,
 }
 
 impl CloudPasswordWizard {
+    /// Asks the server. The step stays until the answer and nothing else can be asked meanwhile,
+    /// so no password goes out twice.
+    fn ask(&mut self, what: Ask, has_password: bool, backend: &mut dyn SettingsBackend) {
+        if self.work.is_busy(CARD) {
+            return;
+        }
+        self.error = None;
+        let current = has_password.then(|| self.verified_current.clone());
+        let queue = SettingsQueue::Password;
+        match what {
+            Ask::Verify => {
+                let typed = self.current_input.clone();
+                let ask = move |backend: &mut dyn SettingsBackend| {
+                    let answer = backend.verify_cloud_password(&typed);
+                    answer.map(|()| typed).map_err(raw)
+                };
+                work::save(self, backend, queue, CARD, ask, |wizard, typed, is_open| {
+                    if is_open {
+                        wizard.verified_current = typed;
+                        wizard.current_input.clear();
+                        wizard.step = CloudPasswordStep::Manage;
+                    }
+                    None
+                });
+            }
+            Ask::Set { email } => {
+                let (new, hint) = (self.new_password.clone(), self.hint.clone());
+                let ask = move |backend: &mut dyn SettingsBackend| {
+                    let set = backend.set_cloud_password(
+                        current.as_deref(),
+                        &new,
+                        &hint,
+                        email.as_deref(),
+                    );
+                    // Without a code to wait for the email is confirmed already.
+                    set.map(|now| {
+                        (
+                            new,
+                            email.filter(|_| !now.unconfirmed_email_pattern.is_empty()),
+                        )
+                    })
+                    .map_err(raw)
+                };
+                let saved = |wizard: &mut Self, (new, email): (String, Option<String>), is_open| {
+                    // Also after "Cancel": from now on this is the password. Not after the page was
+                    // closed: it asks for the password again.
+                    if is_open || !wizard.verified_current.is_empty() {
+                        wizard.verified_current = new;
+                    }
+                    match email {
+                        Some(email) => {
+                            if is_open {
+                                wizard.step = CloudPasswordStep::EmailConfirm;
+                            }
+                            Some(tr::lng_cloud_password_waiting_code(&email))
+                        }
+                        None => {
+                            if is_open {
+                                wizard.reset_drafts(true);
+                            }
+                            Some(tr::lng_cloud_password_was_set())
+                        }
+                    }
+                };
+                work::save(self, backend, queue, CARD, ask, saved);
+            }
+            Ask::ConfirmEmail => {
+                let code = self.email_code.clone();
+                let ask = move |backend: &mut dyn SettingsBackend| {
+                    let answer = backend.confirm_recovery_email(&code);
+                    answer.map_err(raw)
+                };
+                let done = strings::CLOUD_PWD_EMAIL_CONFIRMED_TOAST;
+                self.end_email(backend, ask, done);
+            }
+            Ask::AbortEmail => {
+                let ask = |backend: &mut dyn SettingsBackend| {
+                    let answer = backend.cancel_recovery_email();
+                    answer.map_err(raw)
+                };
+                // A new password counts only with its email. Which one counts now is asked for.
+                if !self.email_only {
+                    self.verified_current.clear();
+                }
+                let done = strings::CLOUD_PWD_EMAIL_CANCELLED_TOAST;
+                self.end_email(backend, ask, done);
+            }
+            Ask::Disable => {
+                let password = self.verified_current.clone();
+                let ask = move |backend: &mut dyn SettingsBackend| {
+                    let answer = backend.disable_cloud_password(&password);
+                    answer.map(drop).map_err(raw)
+                };
+                work::save(self, backend, queue, CARD, ask, |wizard, (), _| {
+                    // Also after "Cancel": there is no password to manage any more.
+                    wizard.verified_current.clear();
+                    wizard.reset_drafts(false);
+                    Some(tr::lng_cloud_password_removed())
+                });
+            }
+        }
+    }
+
+    /// Confirms the recovery email or gives it up.
+    fn end_email(
+        &mut self,
+        backend: &mut dyn SettingsBackend,
+        ask: impl FnOnce(&mut dyn SettingsBackend) -> Result<CloudPasswordState, String>
+        + Send
+        + 'static,
+        done: &'static str,
+    ) {
+        let queue = SettingsQueue::Password;
+        work::save(self, backend, queue, CARD, ask, move |wizard, state, _| {
+            wizard.reset_drafts(state.has_password);
+            Some(done.to_owned())
+        });
+    }
+
     /// Synchronizes the initial wizard step with the backend's current 2FA state.
     pub fn sync_initial_step(&mut self, backend: &dyn SettingsBackend) {
         // The step follows the real state, not the placeholder shown while it loads.
-        if backend.settings_read_pending(super::backend::SettingsRead::CloudPassword) {
+        if work::missing(backend, SettingsRead::CloudPassword).is_some() {
             return;
         }
         let st = backend.cloud_password_state();
@@ -91,8 +262,20 @@ impl CloudPasswordWizard {
         }
     }
 
+    /// The page was left: whoever opens it next has to know the password. What it asked the server
+    /// goes on, and is told.
+    pub fn close(&mut self) {
+        self.work.forget(CARD);
+        let work = std::mem::take(&mut self.work);
+        *self = Self {
+            work,
+            ..Self::default()
+        };
+    }
+
     /// Clears sensitive draft fields and resets back to Manage or Start.
     pub fn reset_drafts(&mut self, has_password: bool) {
+        self.work.forget(CARD);
         self.new_password.clear();
         self.confirm_password.clear();
         self.hint.clear();
@@ -143,9 +326,10 @@ pub fn render_cloud_password_section(
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
 ) -> Option<String> {
-    let mut toast = None;
+    let mut ask = None;
     wizard.sync_initial_step(backend);
     let state = backend.cloud_password_state();
+    let busy = wizard.work.is_busy(CARD);
 
     match wizard.step {
         CloudPasswordStep::Start => {
@@ -163,6 +347,15 @@ pub fn render_cloud_password_section(
                         .color(colors.color("windowSubTextFg")),
                 );
                 ui.add_space(12.0);
+                // There may be a password already: none can be set before that is known.
+                if let Some(text) = work::missing(backend, SettingsRead::CloudPassword) {
+                    ui.label(
+                        egui::RichText::new(text)
+                            .font(font_id_from_style(st::normal_font))
+                            .color(colors.color("windowSubTextFg")),
+                    );
+                    return;
+                }
                 if RoundButton::new(
                     strings::CLOUD_PWD_SET_BUTTON,
                     RoundButtonStyle::default_active(colors),
@@ -196,39 +389,30 @@ pub fn render_cloud_password_section(
                     );
                     ui.add_space(6.0);
                 }
-                InputField::single_line(
-                    "cloud_pwd_current",
-                    &mut wizard.current_input,
-                    &tr::lng_cloud_password_enter_old(),
-                    InputFieldStyle::default_input(colors),
-                )
-                .password(true)
-                .error(wizard.error.is_some())
-                .main_field()
-                .show(ui);
+                ui.scope(|ui| {
+                    lock_fields(ui, busy);
+                    InputField::single_line(
+                        "cloud_pwd_current",
+                        &mut wizard.current_input,
+                        &tr::lng_cloud_password_enter_old(),
+                        InputFieldStyle::default_input(colors),
+                    )
+                    .password(true)
+                    .error(wizard.error.is_some())
+                    .main_field()
+                    .show(ui);
+                });
                 render_error(ui, &wizard.error, colors);
                 ui.add_space(10.0);
-                if RoundButton::new(
+                if asking_button(
+                    ui,
                     &tr::lng_continue(),
                     RoundButtonStyle::default_active(colors),
-                )
-                .show(ui)
-                .clicked()
-                {
-                    match backend.verify_cloud_password(&wizard.current_input) {
-                        Ok(()) => {
-                            wizard.verified_current = wizard.current_input.clone();
-                            wizard.current_input.clear();
-                            wizard.error = None;
-                            wizard.step = CloudPasswordStep::Manage;
-                        }
-                        Err(e) => {
-                            wizard.error = Some(tg_app_core::user_error::box_error(
-                                "cloud password",
-                                &e.to_string(),
-                            ))
-                        }
-                    }
+                    busy,
+                    true,
+                    colors,
+                ) {
+                    ask = Some(Ask::Verify);
                 }
             });
         }
@@ -439,14 +623,17 @@ pub fn render_cloud_password_section(
                         .color(colors.color("windowSubTextFg")),
                 );
                 ui.add_space(6.0);
-                InputField::single_line(
-                    "cloud_pwd_email",
-                    &mut wizard.email,
-                    &tr::lng_cloud_password_email(),
-                    InputFieldStyle::default_input(colors),
-                )
-                .main_field()
-                .show(ui);
+                ui.scope(|ui| {
+                    lock_fields(ui, busy);
+                    InputField::single_line(
+                        "cloud_pwd_email",
+                        &mut wizard.email,
+                        &tr::lng_cloud_password_email(),
+                        InputFieldStyle::default_input(colors),
+                    )
+                    .main_field()
+                    .show(ui);
+                });
                 render_error(ui, &wizard.error, colors);
 
                 if wizard.confirm_skip_email {
@@ -460,42 +647,22 @@ pub fn render_cloud_password_section(
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if RoundButton::new(
+                    if asking_button(
+                        ui,
                         strings::CLOUD_PWD_SAVE_SEND_CODE,
                         RoundButtonStyle::default_active(colors),
-                    )
-                    .show(ui)
-                    .clicked()
-                    {
-                        let cur = if state.has_password {
-                            Some(wizard.verified_current.as_str())
-                        } else {
-                            None
-                        };
-                        let email_trimmed = wizard.email.trim();
-                        if email_trimmed.is_empty() {
+                        busy && !wizard.skipping,
+                        !busy,
+                        colors,
+                    ) {
+                        let email = wizard.email.trim();
+                        if email.is_empty() {
                             wizard.error = Some(strings::CLOUD_PWD_ENTER_OR_SKIP.to_owned());
                         } else {
-                            match backend.set_cloud_password(
-                                cur,
-                                &wizard.new_password,
-                                &wizard.hint,
-                                Some(email_trimmed),
-                            ) {
-                                Ok(_) => {
-                                    wizard.verified_current = wizard.new_password.clone();
-                                    wizard.error = None;
-                                    wizard.step = CloudPasswordStep::EmailConfirm;
-                                    toast =
-                                        Some(tr::lng_cloud_password_waiting_code(email_trimmed));
-                                }
-                                Err(e) => {
-                                    wizard.error = Some(tg_app_core::user_error::box_error(
-                                        "cloud password",
-                                        &e.to_string(),
-                                    ))
-                                }
-                            }
+                            wizard.skipping = false;
+                            ask = Some(Ask::Set {
+                                email: Some(email.to_owned()),
+                            });
                         }
                     }
                     ui.add_space(8.0);
@@ -505,36 +672,19 @@ pub fn render_cloud_password_section(
                         } else {
                             strings::CLOUD_PWD_SKIP_BTN
                         };
-                        if RoundButton::new(skip_label, RoundButtonStyle::default_light(colors))
-                            .show(ui)
-                            .clicked()
-                        {
-                            if !wizard.confirm_skip_email {
-                                wizard.confirm_skip_email = true;
+                        if asking_button(
+                            ui,
+                            skip_label,
+                            RoundButtonStyle::default_light(colors),
+                            busy && wizard.skipping,
+                            !busy,
+                            colors,
+                        ) {
+                            if wizard.confirm_skip_email {
+                                wizard.skipping = true;
+                                ask = Some(Ask::Set { email: None });
                             } else {
-                                let cur = if state.has_password {
-                                    Some(wizard.verified_current.as_str())
-                                } else {
-                                    None
-                                };
-                                match backend.set_cloud_password(
-                                    cur,
-                                    &wizard.new_password,
-                                    &wizard.hint,
-                                    None,
-                                ) {
-                                    Ok(_) => {
-                                        wizard.verified_current = wizard.new_password.clone();
-                                        wizard.reset_drafts(true);
-                                        toast = Some(tr::lng_cloud_password_was_set());
-                                    }
-                                    Err(e) => {
-                                        wizard.error = Some(tg_app_core::user_error::box_error(
-                                            "cloud password",
-                                            &e.to_string(),
-                                        ))
-                                    }
-                                }
+                                wizard.confirm_skip_email = true;
                             }
                         }
                     } else if RoundButton::new(
@@ -560,49 +710,41 @@ pub fn render_cloud_password_section(
                     .color(colors.color("windowSubTextFg")),
                 );
                 ui.add_space(6.0);
-                InputField::single_line(
-                    "cloud_pwd_code",
-                    &mut wizard.email_code,
-                    strings::CLOUD_PWD_CODE_PH,
-                    InputFieldStyle::default_input(colors),
-                )
-                .max_length(6)
-                .main_field()
-                .show(ui);
+                ui.scope(|ui| {
+                    lock_fields(ui, busy);
+                    InputField::single_line(
+                        "cloud_pwd_code",
+                        &mut wizard.email_code,
+                        strings::CLOUD_PWD_CODE_PH,
+                        InputFieldStyle::default_input(colors),
+                    )
+                    .max_length(6)
+                    .main_field()
+                    .show(ui);
+                });
                 render_error(ui, &wizard.error, colors);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if RoundButton::new(
+                    if asking_button(
+                        ui,
                         strings::CLOUD_PWD_CONFIRM_BTN,
                         RoundButtonStyle::default_active(colors),
-                    )
-                    .show(ui)
-                    .clicked()
-                    {
-                        match backend.confirm_recovery_email(&wizard.email_code) {
-                            Ok(_) => {
-                                wizard.reset_drafts(true);
-                                toast = Some(strings::CLOUD_PWD_EMAIL_CONFIRMED_TOAST.to_owned());
-                            }
-                            Err(e) => {
-                                wizard.error = Some(tg_app_core::user_error::box_error(
-                                    "cloud password",
-                                    &e.to_string(),
-                                ))
-                            }
-                        }
+                        busy,
+                        true,
+                        colors,
+                    ) {
+                        ask = Some(Ask::ConfirmEmail);
                     }
                     ui.add_space(8.0);
                     if RoundButton::new(
                         strings::CLOUD_PWD_ABORT_EMAIL_BTN,
                         RoundButtonStyle::attention_box(colors),
                     )
+                    .enabled(!busy)
                     .show(ui)
                     .clicked()
                     {
-                        let updated = backend.cancel_recovery_email();
-                        wizard.reset_drafts(updated.has_password);
-                        toast = Some(strings::CLOUD_PWD_EMAIL_CANCELLED_TOAST.to_owned());
+                        ask = Some(Ask::AbortEmail);
                     }
                 });
             });
@@ -618,32 +760,23 @@ pub fn render_cloud_password_section(
                 render_error(ui, &wizard.error, colors);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if RoundButton::new(
+                    if asking_button(
+                        ui,
                         strings::PASSCODE_TURN_OFF_BTN,
                         RoundButtonStyle::attention_box(colors),
-                    )
-                    .show(ui)
-                    .clicked()
-                    {
-                        match backend.disable_cloud_password(&wizard.verified_current) {
-                            Ok(_) => {
-                                wizard.verified_current.clear();
-                                wizard.reset_drafts(false);
-                                toast = Some(tr::lng_cloud_password_removed());
-                            }
-                            Err(e) => {
-                                wizard.error = Some(tg_app_core::user_error::box_error(
-                                    "cloud password",
-                                    &e.to_string(),
-                                ))
-                            }
-                        }
+                        busy,
+                        true,
+                        colors,
+                    ) {
+                        ask = Some(Ask::Disable);
                     }
                     ui.add_space(8.0);
                     if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
                         .show(ui)
                         .clicked()
                     {
+                        wizard.work.forget(CARD);
+                        wizard.error = None;
                         wizard.step = CloudPasswordStep::Manage;
                     }
                 });
@@ -652,7 +785,10 @@ pub fn render_cloud_password_section(
     }
 
     ui.add_space(16.0);
-    toast
+    if let Some(ask) = ask {
+        wizard.ask(ask, state.has_password, backend);
+    }
+    work::take_note(wizard, backend)
 }
 
 fn render_error(ui: &mut Ui, error: &Option<String>, colors: &dyn Colors) {

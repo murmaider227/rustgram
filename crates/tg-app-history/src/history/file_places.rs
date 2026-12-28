@@ -154,12 +154,18 @@ impl HistoryWidget {
             return;
         }
         self.files_frame = self.entry_frame(ui, rect, place);
+        // What is pasted while the box is open goes into it.
+        let over = self
+            .attach_box
+            .as_ref()
+            .map(|_| tg_ui::over::Over::page(ui.ctx(), super::compose_boxes::FILES_BOX));
         self.desk.entry.begin_frame(ui.ctx(), self.files_frame);
         if let Some(attach) = &mut self.attach_box
             && !self.desk.asks_time()
         {
             attach.take_enter(ui.ctx());
         }
+        drop(over);
         let Some(place) = place else {
             return;
         };
@@ -388,10 +394,10 @@ impl HistoryWidget {
     }
 
     /// Files went out from the field: with them the reply, and the text if it was the caption.
-    fn files_sent(&mut self, with_text: bool, backend: &mut dyn HistoryBackend) {
+    pub(super) fn files_sent(&mut self, with_text: bool, backend: &mut dyn HistoryBackend) {
         if with_text {
             self.compose.clear_after_send();
-            self.forget_sent_draft(backend);
+            self.drop_used_draft(backend);
         } else if self.compose.reply_target().0.is_some() {
             self.compose.cancel_mode();
         }

@@ -374,7 +374,8 @@ impl LiveSession {
         options: &SendMediaOptions,
     ) -> Option<HistoryMessage> {
         let group_id = (locals.first()?.random_id as u64) | 1;
-        let reply_to = options.reply_to;
+        let reply_to = options.reply_to.map(to_data_msg);
+        let reply_quote = options.reply_quote.clone();
         let silent = options.silent;
         let effect_id = options.effect_id;
         let rows: Vec<(DataMsgId, i64, tg_data::TextWithEntities)> = locals
@@ -406,10 +407,7 @@ impl LiveSession {
                     .then_some(effect_id)
                     .flatten()
                     .map(tg_data::EffectId);
-                local.reply_to = reply_to.map(|id| tg_data::ReplyInfo {
-                    reply_to_msg_id: Some(to_data_msg(id)),
-                    ..tg_data::ReplyInfo::default()
-                });
+                local.reply_to = local_reply(s, peer, reply_to, reply_quote.as_ref());
                 s.register_random_id(random_id, full);
                 s.insert_message(local);
             }

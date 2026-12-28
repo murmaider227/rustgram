@@ -636,7 +636,9 @@ fn what_is_done_to_an_old_message_goes_to_the_old_group() {
     reacted.sort_unstable();
     assert_eq!(reacted, [(false, 2), (true, 2)]);
 
-    let _ = live.edit_message(peer, old(3), tg_text::TextWithEntities::simple("changed"));
+    crate::window_waits::in_background(|| {
+        let _ = live.edit_message(peer, old(3), tg_text::TextWithEntities::simple("changed"));
+    });
     let edited = rpc.calls::<tl_fns::messages::EditMessage>().remove(0);
     assert!(is_old(&edited.peer));
     assert_eq!(edited.id, 3);
@@ -662,6 +664,7 @@ fn an_old_id_without_an_old_group_names_no_message() {
 
 #[test]
 fn the_search_goes_on_in_the_old_group() {
+    let _background = crate::window_waits::as_background();
     let (_rpc, live, peer) = setup(5, true);
     // The supergroup has more than a page: only the number is of both.
     let first = live
@@ -697,7 +700,9 @@ fn pinned_messages_of_both_groups_are_listed_newest_first() {
 #[test]
 fn a_date_leads_to_the_first_message_of_the_day_in_either_group() {
     let (_rpc, live, peer) = setup(5, true);
-    let days = live.search_results_calendar(peer, 2023, 11).unwrap();
+    let days =
+        crate::window_waits::once_loaded(&live, || live.search_results_calendar(peer, 2023, 11))
+            .unwrap();
     let days: Vec<(u32, MsgId, MsgId, u32)> = days
         .iter()
         .map(|d| (d.day, d.min_msg_id, d.max_msg_id, d.count))
@@ -1144,8 +1149,369 @@ fn the_translate_window_asks_for_the_message_of_the_old_group() {
     use tg_app_core::core_types::dto::compose_ai::ComposeAiBackend;
     let (rpc, mut live, peer) = loaded();
     let text = tg_text::TextWithEntities::simple("old 5");
-    let _ = live.translate_text_modal(Some(peer), Some(old(5)), &text, "uk", None);
+    crate::window_waits::in_background(|| {
+        let _ = live.translate_text_modal(Some(peer), Some(old(5)), &text, "uk", None);
+    });
     let asked = rpc.calls::<tl_fns::messages::TranslateText>().remove(0);
     assert!(asked.peer.as_ref().is_some_and(is_old));
     assert_eq!(asked.id, Some(vec![5]));
+}
+
+fn quote(text: &str) -> tg_app_core::history::sections_model::ReplyQuote {
+    tg_app_core::history::sections_model::ReplyQuote {
+        text: text.to_owned(),
+        entities: Vec::new(),
+        offset_utf16: 0,
+    }
+}
+
+/// An answer with a quote to message 5 of the old group, as the field of the supergroup sends it.
+fn answer_to_old(text: &str) -> tg_app_core::history::backend::SendMessageExtended {
+    tg_app_core::history::backend::SendMessageExtended {
+        text: tg_text::TextWithEntities::simple(text),
+        reply_to: Some(old(5)),
+        reply_quote: Some(quote("old")),
+        ..Default::default()
+    }
+}
+
+/// `ReplyToForMTP`: the message is sent to the supergroup and names the old group with the id the
+/// message has there. In the view the answer points at the message it shows.
+#[test]
+fn an_answer_to_an_old_message_names_the_old_group() {
+    let (rpc, mut live, peer) = loaded();
+    rpc.hold();
+    let shown = crate::window_waits::while_drawing(|| {
+        live.send_message_extended(peer, answer_to_old("yes"))
+    });
+    let shown = shown.expect("a pending message");
+    let reply = shown.reply.as_ref().expect("the answer shows its reply");
+    assert_eq!(reply.reply_to_msg_id, old(5), "a click jumps to it");
+    let slice = ready(|| live.try_load_slice_around(peer, shown.id, 5, 5));
+    let again = slice.messages.iter().find(|m| m.id == shown.id).unwrap();
+    assert_eq!(again.reply.as_ref().unwrap().reply_to_msg_id, old(5));
+    wait_for("the request", || {
+        !rpc.calls::<tl_fns::messages::SendMessage>().is_empty()
+    });
+    let sent = rpc.calls::<tl_fns::messages::SendMessage>().remove(0);
+    assert!(
+        matches!(&sent.peer, tl_enums::InputPeer::Channel(c) if c.channel_id == GROUP_ID as i64)
+    );
+    let Some(tl_enums::InputReplyTo::Message(to)) = sent.reply_to else {
+        panic!("{:?}", sent.reply_to);
+    };
+    assert_eq!(to.reply_to_msg_id, 5);
+    assert!(to.reply_to_peer_id.as_ref().is_some_and(is_old));
+    assert_eq!(to.quote_text.as_deref(), Some("old"));
+    rpc.answer();
+}
+
+/// A message of the supergroup is answered as before: its number alone could be of both.
+#[test]
+fn an_answer_to_a_new_message_names_no_other_group() {
+    let (rpc, mut live, peer) = loaded();
+    let answer = tg_app_core::history::backend::SendMessageExtended {
+        reply_to: Some(MsgId(5)),
+        ..answer_to_old("yes")
+    };
+    live.send_message_extended(peer, answer).expect("sent");
+    wait_for("the request", || {
+        !rpc.calls::<tl_fns::messages::SendMessage>().is_empty()
+    });
+    let sent = rpc.calls::<tl_fns::messages::SendMessage>().remove(0);
+    let Some(tl_enums::InputReplyTo::Message(to)) = sent.reply_to else {
+        panic!("{:?}", sent.reply_to);
+    };
+    assert_eq!((to.reply_to_msg_id, to.reply_to_peer_id), (5, None));
+}
+
+/// The text of a refused answer comes back with what it answers.
+#[test]
+fn a_refused_answer_to_an_old_message_is_the_draft_again() {
+    use tg_app_core::history::sections_model::ThreadKey;
+    let (rpc, mut live, peer) = loaded();
+    rpc.set_handler(|_, _| None);
+    live.send_message_extended(peer, answer_to_old("refused"))
+        .expect("pending");
+    let other = PeerId(DataPeerId::from_user(tg_data::UserId(PEER_ID as u64)).0);
+    let thread = ThreadKey::Main(peer);
+    wait_for("the draft", || {
+        let _ = live.drain_history_updates(other);
+        live.load_rich_draft(thread).is_some()
+    });
+    let draft = live.load_rich_draft(thread).expect("draft");
+    assert_eq!(draft.text.text, "refused");
+    assert_eq!(draft.reply_to, Some(old(5)));
+    assert_eq!(draft.reply_quote.map(|q| q.text).as_deref(), Some("old"));
+}
+
+/// The draft with an answer to an old message is the same in the view, on the server and after a
+/// restart, also while the session does not know yet what the group was before.
+#[test]
+fn a_draft_that_answers_an_old_message_keeps_it() {
+    use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
+    use tg_app_core::history::sections_model::ThreadKey;
+    let (rpc, mut live, peer) = loaded();
+    let thread = ThreadKey::Main(peer);
+    let draft = RichThreadDraft {
+        text: tg_text::TextWithEntities::simple("half"),
+        reply_to: Some(old(5)),
+        reply_quote: Some(quote("old")),
+        ..RichThreadDraft::default()
+    };
+    crate::window_waits::while_drawing(|| live.save_rich_draft(thread, Some(draft.clone())));
+    assert_eq!(live.load_rich_draft(thread), Some(draft.clone()));
+    wait_for("the draft on the server", || {
+        !rpc.calls::<tl_fns::messages::SaveDraft>().is_empty()
+    });
+    let saved = rpc.calls::<tl_fns::messages::SaveDraft>().remove(0);
+    let Some(tl_enums::InputReplyTo::Message(to)) = saved.reply_to else {
+        panic!("{:?}", saved.reply_to);
+    };
+    assert_eq!(to.reply_to_msg_id, 5);
+    assert!(to.reply_to_peer_id.as_ref().is_some_and(is_old));
+
+    // What the server gives another device.
+    let kept = live.read_session(|s| {
+        let history = s.history(group()).expect("the chat");
+        history
+            .draft(tg_data::DraftKey::cloud(DataMsgId(0), DataPeerId(0)))
+            .or_else(|| history.draft(tg_data::DraftKey::local(DataMsgId(0), DataPeerId(0))))
+            .cloned()
+    });
+    let kept = kept.expect("the draft");
+    let reply = kept.reply.as_ref().expect("the reply");
+    assert_eq!(reply.reply_to_peer_id, Some(old_group()));
+    assert_eq!(reply.reply_to_msg_id, Some(DataMsgId(5)));
+    let (_rpc, unlinked, _) = setup(5, false);
+    let shown = unlinked.read_session(|s| crate::old_part::answered_in_view(s, group(), reply));
+    assert_eq!(shown, Some(old(5)));
+}
+
+/// An Article answers an old message like a text does, before and after the server has it.
+#[test]
+fn an_article_that_answers_an_old_message_names_the_old_group() {
+    use tg_iv::editor::EditorState;
+    use tg_iv::rich_page::{
+        InMemoryMediaResolver, RichBlock, RichMessageLimits, RichPage, SerializeRichMessageMode,
+    };
+    let page = RichPage {
+        blocks: vec![RichBlock::paragraph("A long answer")],
+        ..RichPage::default()
+    };
+    let editor = EditorState::from_rich_page(page.clone(), RichMessageLimits::default());
+    let resolver = InMemoryMediaResolver::default();
+    let input = editor.to_input_rich_message(SerializeRichMessageMode::FinalSubmit, &resolver);
+    let input = input.value.expect("an article");
+    let (rpc, mut live, peer) = loaded();
+    let shown = crate::window_waits::while_drawing(|| {
+        live.send_rich_message(peer, input, page, Some(old(5)), false)
+    });
+    let shown = shown.expect("a pending article");
+    assert_eq!(shown.reply.expect("the reply").reply_to_msg_id, old(5));
+    wait_for("the request", || {
+        !rpc.calls::<tl_fns::messages::SendMessage>().is_empty()
+    });
+    let sent = rpc.calls::<tl_fns::messages::SendMessage>().remove(0);
+    assert!(sent.rich_message.is_some());
+    let Some(tl_enums::InputReplyTo::Message(to)) = sent.reply_to else {
+        panic!("{:?}", sent.reply_to);
+    };
+    assert_eq!(to.reply_to_msg_id, 5);
+    assert!(to.reply_to_peer_id.as_ref().is_some_and(is_old));
+}
+
+/// A file shows its answer to an old message, with the quote, already while it goes up.
+#[test]
+fn a_file_that_goes_up_shows_which_old_message_it_answers() {
+    use tg_app_core::history::backend::{HistoryMedia, SendMessageExtended, VoiceAttachment};
+    let (rpc, mut live, peer) = loaded();
+    rpc.hold();
+    let voice = SendMessageExtended {
+        media: Some(HistoryMedia::Voice(VoiceAttachment {
+            duration_secs: 1,
+            waveform_5bit: vec![1],
+            size_bytes: 8,
+            is_unread: false,
+            transcription: None,
+        })),
+        voice_ogg: Some(b"OggS1234".to_vec()),
+        ..answer_to_old("")
+    };
+    let shown = live.send_message_extended(peer, voice).expect("pending");
+    let header = shown.reply.expect("the reply");
+    assert_eq!(header.reply_to_msg_id, old(5));
+    assert_eq!(header.quote_text.as_deref(), Some("old"));
+    let reply = live.read_session(|s| {
+        let id = tg_data::FullMsgId::new(group(), crate::convert::to_data_msg(shown.id));
+        s.message(id).and_then(|m| m.reply_to.clone())
+    });
+    let reply = reply.expect("the reply");
+    assert_eq!(reply.reply_to_peer_id, Some(old_group()));
+    assert_eq!(reply.reply_to_msg_id, Some(DataMsgId(5)));
+    rpc.answer();
+}
+
+/// The button of a bot's keyboard from the time of the old group: the view answers the message
+/// with the keyboard, which is in the old group.
+#[test]
+fn a_reply_button_of_the_old_group_answers_its_message_there() {
+    use tg_bots::callback::{BotButtonAction, ButtonActivationContext, activate_button};
+    let (rpc, mut live, peer) = loaded();
+    let context = ButtonActivationContext {
+        item_id: tg_bots::stand_in::FullMsgId {
+            peer: tg_bots::stand_in::PeerId(peer.0),
+            msg: tg_bots::stand_in::MsgId(old(5).0),
+        },
+        topic_root_id: None,
+        bot_id: None,
+        bot_verified: false,
+        bot_inline_return_to: None,
+        is_regular: true,
+        ephemeral_id: None,
+        request_in_flight: false,
+    };
+    let button = tg_bots::markup::MarkupButton::new("Yes", tg_bots::markup::ButtonKind::Default);
+    let BotButtonAction::SendCommand {
+        command, reply_to, ..
+    } = activate_button(&button, &context)
+    else {
+        panic!("a text is sent");
+    };
+    let request = tg_app_core::history::backend::SendMessageExtended {
+        text: tg_text::TextWithEntities::simple(command),
+        reply_to: reply_to.map(|id| MsgId(id.msg.0)),
+        ..Default::default()
+    };
+    live.send_message_extended(peer, request).expect("sent");
+    wait_for("the request", || {
+        !rpc.calls::<tl_fns::messages::SendMessage>().is_empty()
+    });
+    let sent = rpc.calls::<tl_fns::messages::SendMessage>().remove(0);
+    let Some(tl_enums::InputReplyTo::Message(to)) = sent.reply_to else {
+        panic!("{:?}", sent.reply_to);
+    };
+    assert_eq!(to.reply_to_msg_id, 5);
+    assert!(to.reply_to_peer_id.as_ref().is_some_and(is_old));
+}
+
+/// The quote goes out as it was chosen: with its bold words, and with its place in a message that
+/// says the same twice (`ReplyToForMTP`: `quote_entities`, `quote_offset`). It comes back so too.
+#[test]
+fn a_quote_keeps_its_formatting_and_its_place() {
+    use tg_app_core::history::backend::{HistoryMedia, SendMessageExtended};
+    use tg_app_core::history::sections_model::{ContactAttachment, ReplyQuote, ThreadKey};
+    let quoted = ReplyQuote {
+        text: "very bold".to_owned(),
+        entities: vec![tg_text::EntityInText::new(tg_text::EntityType::Bold, 5, 4)],
+        offset_utf16: 17,
+    };
+    let answer = |answered: MsgId| SendMessageExtended {
+        text: tg_text::TextWithEntities::simple("yes"),
+        reply_to: Some(answered),
+        reply_quote: Some(quoted.clone()),
+        ..SendMessageExtended::default()
+    };
+    for answered in [MsgId(5), old(5)] {
+        let (rpc, mut live, peer) = loaded();
+        live.send_message_extended(peer, answer(answered))
+            .expect("a text");
+        let file = SendMessageExtended {
+            text: tg_text::TextWithEntities::default(),
+            media: Some(HistoryMedia::Contact(ContactAttachment {
+                phone_number: "100".to_owned(),
+                first_name: "Test".to_owned(),
+                last_name: String::new(),
+                user_id: None,
+            })),
+            ..answer(answered)
+        };
+        live.send_message_extended(peer, file).expect("a contact");
+        wait_for("the requests", || {
+            !rpc.calls::<tl_fns::messages::SendMedia>().is_empty()
+        });
+        let text = rpc.calls::<tl_fns::messages::SendMessage>().remove(0);
+        let media = rpc.calls::<tl_fns::messages::SendMedia>().remove(0);
+        for reply in [text.reply_to, media.reply_to] {
+            let Some(tl_enums::InputReplyTo::Message(to)) = reply else {
+                panic!("{reply:?}");
+            };
+            assert_eq!(to.quote_text.as_deref(), Some("very bold"));
+            assert_eq!(to.quote_offset, Some(17), "the place of the quote");
+            let [tl_enums::MessageEntity::Bold(bold)] =
+                &to.quote_entities.expect("the formatting")[..]
+            else {
+                panic!("one bold part");
+            };
+            assert_eq!((bold.offset, bold.length), (5, 4));
+        }
+    }
+
+    let (rpc, mut live, peer) = loaded();
+    rpc.set_handler(|_, _| None);
+    live.send_message_extended(peer, answer(MsgId(5)))
+        .expect("pending");
+    let elsewhere = PeerId(DataPeerId::from_user(tg_data::UserId(PEER_ID as u64)).0);
+    let thread = ThreadKey::Main(peer);
+    wait_for("the draft", || {
+        let _ = live.drain_history_updates(elsewhere);
+        live.load_rich_draft(thread).is_some()
+    });
+    let draft = live.load_rich_draft(thread).expect("draft");
+    assert_eq!(draft.reply_quote, Some(quoted));
+}
+
+/// Files go out with the same reply.
+#[test]
+fn a_file_that_answers_an_old_message_names_the_old_group() {
+    let (rpc, mut live, peer) = loaded();
+    let answer = tg_app_core::history::backend::SendMessageExtended {
+        media: Some(tg_app_core::history::backend::HistoryMedia::Contact(
+            tg_app_core::history::sections_model::ContactAttachment {
+                phone_number: "100".to_owned(),
+                first_name: "Test".to_owned(),
+                last_name: String::new(),
+                user_id: None,
+            },
+        )),
+        ..answer_to_old("")
+    };
+    crate::window_waits::while_drawing(|| live.send_message_extended(peer, answer)).expect("sent");
+    wait_for("the request", || {
+        !rpc.calls::<tl_fns::messages::SendMedia>().is_empty()
+    });
+    let sent = rpc.calls::<tl_fns::messages::SendMedia>().remove(0);
+    let Some(tl_enums::InputReplyTo::Message(to)) = sent.reply_to else {
+        panic!("{:?}", sent.reply_to);
+    };
+    assert_eq!(to.reply_to_msg_id, 5);
+    assert!(to.reply_to_peer_id.as_ref().is_some_and(is_old));
+}
+
+/// The days of the supergroup are here and those of the old group are not: the calendar goes on
+/// waiting, or it would never ask for them again.
+#[test]
+fn the_calendar_waits_for_the_days_of_the_old_group() {
+    use tg_app_core::history::backend::ListState;
+    let (rpc, live, peer) = setup(5, true);
+    crate::window_waits::in_background(|| {
+        let filter = crate::search_and_info::SharedMediaFilter::Empty;
+        live.get_search_results_calendar(peer, filter, 2023, 11)
+            .expect("the days of the supergroup");
+    });
+    rpc.hold();
+    let read = || {
+        crate::window_waits::while_drawing(|| {
+            let days = live.search_results_calendar(peer, 2023, 11);
+            (days, live.calendar_state(peer, 2023, 11))
+        })
+    };
+    let (days, state) = read();
+    assert!(days.is_err(), "{days:?}");
+    assert_eq!(state, ListState::Loading);
+    rpc.answer();
+    assert!(live.wait_for_lists(Duration::from_secs(20)));
+    let (days, state) = read();
+    assert_eq!(days.expect("the days of both").len(), 2);
+    assert_eq!(state, ListState::Ready);
 }

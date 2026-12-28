@@ -27,6 +27,7 @@ use tg_app_core::history::backend::{
     EditDraft, ForwardDraft, HistoryBackend, HistoryMedia, Layer233ExtrasBackend, LocalField,
     SendMessageExtended,
 };
+use tg_app_core::history::pending_sends::SendPlace;
 use tg_app_core::history::sections_model::{
     ContactAttachment, CreatePollRequest, ForwardOptions, LocationAttachment, ReplyQuote, ThreadKey,
 };
@@ -445,6 +446,56 @@ fn messages_without_an_answer_at_exit_are_drafts_after_a_restart() {
     assert_eq!(text(&live, topic()).as_deref(), Some("for the topic"));
     assert!(live.draft_may_be_sent(chat()), "the user has to be told");
     assert!(!live.draft_may_be_sent(topic()));
+}
+
+/// The draft is on its way when its text is sent: it comes to the server after the message, which
+/// took the draft of the server along. It is taken back, or it is in the field at the next start.
+#[test]
+fn a_draft_that_is_slower_than_its_message_does_not_come_back() {
+    let profile = Profile::new();
+    {
+        let (rpc, mut live) = profile.start(true);
+        rpc.hold();
+        live.save_rich_draft(chat(), Some(draft("hello")));
+        let text = SendMessageExtended {
+            text: TextWithEntities::simple("hello"),
+            clear_draft: true,
+            ..SendMessageExtended::default()
+        };
+        live.send_message_extended(peer(), text).expect("text");
+        live.forget_sent_draft(chat());
+        rpc.answer();
+        assert!(live.flush_background_rpcs(LIMIT));
+        let saved = rpc.calls::<tl_fns::messages::SaveDraft>();
+        let saved: Vec<_> = saved.iter().map(|r| r.message.as_str()).collect();
+        assert_eq!(saved, ["hello", ""]);
+        assert!(live.flush_drafts(LIMIT));
+    }
+    let (_rpc, live) = profile.start(true);
+    assert_eq!(text(&live, chat()), None);
+}
+
+/// Every place forgets a text that went out as a caption, on this disk and on the server.
+#[test]
+fn a_used_draft_is_gone_in_every_place_after_a_restart() {
+    let places = [chat(), topic()].map(SendPlace::thread);
+    let profile = Profile::new();
+    {
+        let (rpc, mut live) = profile.start(true);
+        for place in places {
+            live.save_place_draft(place, Some(draft("a caption")));
+            assert!(live.flush_background_rpcs(LIMIT));
+            live.save_place_draft(place, None);
+            assert!(live.flush_background_rpcs(LIMIT));
+            let last = rpc.calls::<tl_fns::messages::SaveDraft>().pop();
+            assert_eq!(last.expect("a draft").message, "", "{place:?}");
+        }
+        assert!(live.flush_drafts(LIMIT));
+    }
+    let (_rpc, live) = profile.start(true);
+    for place in places {
+        assert_eq!(live.load_place_draft(place), None, "{place:?}");
+    }
 }
 
 #[test]
@@ -1016,4 +1067,26 @@ fn the_field_of_every_place_is_back_after_a_restart_as_it_was() {
         live.load_place_draft(places[4].0).is_some(),
         "the others stay"
     );
+}
+
+/// The draft of a supergroup that answers a message from before it was one: the session does not
+/// know that group yet when the drafts are read.
+#[test]
+fn a_reply_to_the_group_from_before_is_back_after_a_restart() {
+    let profile = Profile::new();
+    let thread = ThreadKey::Main(PeerId(DataPeerId::from_channel(tg_data::ChannelId(700)).0));
+    let written = RichThreadDraft {
+        reply_to: MsgId(5).to_old_part(),
+        ..draft("an answer")
+    };
+    {
+        let (_rpc, mut live) = profile.start(false);
+        super::tests_old_part::link(&live);
+        live.save_rich_draft(thread, Some(written.clone()));
+        assert!(live.flush_drafts(LIMIT));
+    }
+    let (_rpc, live) = profile.start(false);
+    assert_eq!(live.load_rich_draft(thread), Some(written.clone()));
+    super::tests_old_part::link(&live);
+    assert_eq!(live.load_rich_draft(thread), Some(written));
 }

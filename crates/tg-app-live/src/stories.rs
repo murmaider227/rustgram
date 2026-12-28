@@ -22,26 +22,28 @@ use tg_data::{
 };
 use tg_media::transfer::download::CancelToken;
 use tg_stories::{
-    ParseSource, PeerStoryMeta, RecentStoryInfo, STORIES_ALBUM_ID_ARCHIVE, STORIES_ALBUM_ID_SAVED,
-    StoriesAction, StoriesStore, Story, StoryMedia, StoryPrivacy, StorySourcesList,
-    StoryUploadStatus, build_activate_stealth_mode, build_delete_stories, build_export_story_link,
-    build_get_album_stories, build_get_albums, build_get_all_read_peer_stories,
-    build_get_all_stories, build_get_peer_max_ids, build_get_peer_stories,
-    build_get_pinned_stories, build_get_stories_archive, build_get_stories_by_id,
-    build_get_stories_views, build_get_story_reactions_list, build_get_story_views_list,
-    build_increment_story_views, build_read_stories, build_reorder_album, build_report_story,
-    build_send_reaction, build_toggle_peer_stories_hidden, build_toggle_pinned,
-    build_toggle_pinned_to_top, reaction_to_tl, recent_story_from_tl, stories_page_from_tl,
-    story_area_to_tl, story_reactions_list_from_tl, story_views_counts_from_tl,
-    story_views_list_from_tl,
+    ParseSource, ParsedStoryItem, PeerStoryMeta, RecentStoryInfo, STORIES_ALBUM_ID_ARCHIVE,
+    STORIES_ALBUM_ID_SAVED, StoriesAction, StoriesStore, Story, StoryMedia, StoryPrivacy,
+    StorySourcesList, StoryUploadStatus, build_activate_stealth_mode, build_delete_stories,
+    build_export_story_link, build_get_album_stories, build_get_albums,
+    build_get_all_read_peer_stories, build_get_all_stories, build_get_peer_max_ids,
+    build_get_peer_stories, build_get_pinned_stories, build_get_stories_archive,
+    build_get_stories_by_id, build_get_stories_views, build_get_story_reactions_list,
+    build_get_story_views_list, build_increment_story_views, build_read_stories,
+    build_reorder_album, build_report_story, build_send_reaction, build_toggle_peer_stories_hidden,
+    build_toggle_pinned, build_toggle_pinned_to_top, reaction_to_tl, recent_story_from_tl,
+    stories_page_from_tl, story_area_to_tl, story_reactions_list_from_tl,
+    story_views_counts_from_tl, story_views_list_from_tl,
 };
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tg_video::{FfmpegStreamDecoder, PlaybackOptions, RangeLoader, SliceConfig, StreamingPlayer};
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
+use tg_app_core::history::pending_sends::ChatAction;
+
 use crate::convert::{
-    avatar_rgb_for_color_index, initials_from_name, known_peer_ids, now_unix_i32,
+    avatar_rgb_for_color_index, from_data_peer, initials_from_name, known_peer_ids, now_unix_i32,
     peer_to_story_profile, ui_text_to_tl_entities,
 };
 use crate::media::{
@@ -55,7 +57,8 @@ pub use tg_app_core::stories::backend::{
     StoryPrivacyInput, StoryUploadMedia,
 };
 use tg_app_core::stories::backend::{
-    PeerProfile as StoryPeerProfile, ShareTarget, StoriesBackend, StoryMediaAsset, StoryVideoStream,
+    PeerProfile as StoryPeerProfile, ShareTarget, StoriesBackend, StoriesJob, StoryMediaAsset,
+    StoryVideoStream,
 };
 
 /// Default timeout for synchronous stories RPCs triggered from UI trait methods.
@@ -104,6 +107,41 @@ enum Blocklist {
     Loaded,
 }
 
+/// So many questions of the server are answered for one report.
+const MAX_REPORT_STEPS: usize = 6;
+/// So many stories without an answer are remembered.
+const MAX_UNANSWERED: usize = 8;
+
+/// A message about a story: which one, to whom, and the text.
+type StoryMessage = (FullStoryId, DataPeerId, String);
+
+/// Something that is switched on and off, while the server has not answered every click.
+#[derive(Debug, Default)]
+struct Switches(HashMap<DataPeerId, (u32, bool)>);
+
+impl Switches {
+    /// A click for `peer`; `before` is what was shown.
+    fn clicked(&mut self, peer: DataPeerId, before: bool) {
+        self.0.entry(peer).or_insert((0, before)).0 += 1;
+    }
+
+    /// The server answered one click, `now` when it agreed. The last answer gives what the server
+    /// has.
+    fn answered(&mut self, peer: DataPeerId, now: Option<bool>) -> Option<bool> {
+        let (waiting, server) = self.0.get_mut(&peer)?;
+        *server = now.unwrap_or(*server);
+        *waiting -= 1;
+        let last = (*waiting == 0).then_some(*server);
+        if last.is_some() {
+            self.0.remove(&peer);
+        }
+        last
+    }
+}
+
+/// What an answer does to the store.
+type StoriesEnd = Box<dyn FnOnce(&LiveSession, &mut StoriesStore, TimeId) + Send>;
+
 /// Per-session mutable stories state kept synchronized across all clones of [`LiveSession`].
 struct LiveStoriesState {
     account_premium_override: Option<bool>,
@@ -120,6 +158,22 @@ struct LiveStoriesState {
     finished_preloads: Vec<(FullStoryId, bool)>,
     pending_uploads: Vec<PendingStoryUpload>,
     queued_updates: VecDeque<tl_enums::Update>,
+    /// Answers for the store: it belongs to the thread that draws.
+    answers: Vec<StoriesEnd>,
+    /// Questions without an answer, apart from those in the works of boxes.
+    asking: usize,
+    /// Reactions without an answer, by story.
+    reactions: HashMap<FullStoryId, u32>,
+    /// Clicks on who sees the own stories, by person.
+    viewer_clicks: Switches,
+    /// Clicks on whose stories are hidden.
+    hide_clicks: Switches,
+    /// What was refused, for the person.
+    notes: Vec<String>,
+    /// Stories the server did not answer for, and their numbers: they may be posted already.
+    unanswered: Vec<(SendStoryRequest, i64)>,
+    /// The same for replies to stories and shared stories.
+    unanswered_messages: HashMap<StoryMessage, i64>,
     next_random_id: u64,
     next_upload_id: u64,
 }
@@ -138,6 +192,14 @@ impl LiveStoriesState {
             finished_preloads: Vec::new(),
             pending_uploads: Vec::new(),
             queued_updates: VecDeque::new(),
+            answers: Vec::new(),
+            asking: 0,
+            reactions: HashMap::new(),
+            viewer_clicks: Switches::default(),
+            hide_clicks: Switches::default(),
+            notes: Vec::new(),
+            unanswered: Vec::new(),
+            unanswered_messages: HashMap::new(),
             next_random_id: 1,
             next_upload_id: 1,
         }
@@ -262,6 +324,9 @@ impl LiveSession {
     pub fn bootstrap_stories_store(&mut self, store: &mut StoriesStore, now_secs: TimeId) {
         self.attach_stories_updates_listener();
         self.sync_known_peers_to_store(store);
+        // This is the thread that starts the workspace: it may wait, and `store` ends with it.
+        let runtime = self.runtime().tokio_handle().clone();
+        let _may_wait = runtime.enter();
         store.request_read_tills();
         store.load_more(StorySourcesList::NotHidden);
         store.load_more(StorySourcesList::Hidden);
@@ -277,8 +342,12 @@ impl LiveSession {
     ///
     /// Returns the number of story updates applied.
     pub fn drain_story_updates(&self, store: &mut StoriesStore, now_secs: TimeId) -> usize {
-        let mut pending = self.bridge_state().drain_story_updates();
         let state = stories_state_for(self);
+        let answers = state.lock().map(|mut g| std::mem::take(&mut g.answers));
+        for end in answers.unwrap_or_default() {
+            end(self, store, now_secs);
+        }
+        let mut pending = self.bridge_state().drain_story_updates();
         let mut finished_preloads = Vec::new();
         if let Ok(mut g) = state.lock() {
             pending.extend(g.queued_updates.drain(..));
@@ -412,7 +481,17 @@ impl LiveSession {
                 .lock()
                 .map_err(|_| "live stories state lock poisoned".to_owned())?;
             let uid = guard.next_upload_id();
-            let rid = guard.next_random_id();
+            // A story that got no answer may be posted already: with the same number the server
+            // does not post it twice.
+            let mut unanswered = guard.unanswered.iter();
+            let before = unanswered.position(|(before, _)| *before == request);
+            let before = before.map(|at| guard.unanswered.remove(at).1);
+            let rid = before.unwrap_or_else(|| guard.next_random_id());
+            // The mark of an earlier try goes.
+            let peer = request.peer_id;
+            guard
+                .pending_uploads
+                .retain(|u| u.status.peer_id != peer || !u.status.failed);
             guard.pending_uploads.push(PendingStoryUpload {
                 id: uid,
                 status: StoryUploadStatus {
@@ -427,6 +506,7 @@ impl LiveSession {
         };
         self.bridge_state().notify_ui();
 
+        let sent = request.clone();
         let total_bytes = request.media.total_bytes().max(1);
         let base_cfg = self.upload_config();
         let rpc = self.runtime().rpc().clone();
@@ -647,7 +727,24 @@ impl LiveSession {
                 self.bridge_state().notify_ui();
                 Ok(story_id)
             }
+            // The first try was posted after all; its story comes with the updates.
+            Err(err) if err.contains("RANDOM_ID_DUPLICATE") => {
+                if let Ok(mut guard) = state.lock() {
+                    guard.pending_uploads.retain(|u| u.id != upload_id);
+                }
+                self.bridge_state().notify_ui();
+                Ok(0)
+            }
             Err(err) => {
+                if tg_app_core::view_work::may_come_later(&err)
+                    && let Ok(mut guard) = state.lock()
+                {
+                    guard.unanswered.push((sent, random_id));
+                    // They hold the whole files.
+                    if guard.unanswered.len() > MAX_UNANSWERED {
+                        guard.unanswered.remove(0);
+                    }
+                }
                 if let Ok(mut guard) = state.lock()
                     && let Some(entry) =
                         guard.pending_uploads.iter_mut().find(|u| u.id == upload_id)
@@ -1035,6 +1132,225 @@ impl LiveSession {
     }
 
     /// Everyone our stories are hidden from (`Stories::requestBlocklist`), page after page.
+    /// Asks the server for the store; `end` gets the answer. The thread that draws goes on, and the
+    /// answer waits for [`Self::drain_story_updates`]. Changes of one `chat` go out one after
+    /// another.
+    fn ask_stories<R>(
+        &self,
+        store: &mut StoriesStore,
+        now_secs: TimeId,
+        chat: Option<DataPeerId>,
+        request: R,
+        end: impl FnOnce(&Self, &mut StoriesStore, TimeId, Result<R::Return, String>) + Send + 'static,
+    ) where
+        R: tg_tl::RemoteCall + Send + Sync + 'static,
+        R::Return: Send + 'static,
+    {
+        if crate::box_work::may_wait() {
+            let answer = self.invoke_stories_rpc(request);
+            end(self, store, now_secs, answer);
+            return;
+        }
+        let live = self.clone();
+        let keep = move |live: &Self, answer: Result<R::Return, String>| {
+            if let Ok(mut state) = stories_state_for(live).lock() {
+                state.answers.push(Box::new(move |live, store, now_secs| {
+                    end(live, store, now_secs, answer);
+                }));
+            }
+            live.bridge_state().notify_ui();
+        };
+        if let Some(chat) = chat {
+            let work: crate::box_work::Job = Box::new(move |_| {
+                let answer = live.invoke_stories_rpc(request);
+                keep(&live, answer);
+            });
+            self.run_box_work(Some(from_data_peer(chat)), work);
+            return;
+        }
+        if let Ok(mut state) = stories_state_for(self).lock() {
+            state.asking += 1;
+        }
+        self.runtime().tokio_handle().spawn(async move {
+            let rpc = live.runtime().rpc().clone();
+            let answer = with_rpc_timeout(STORIES_RPC_TIMEOUT, rpc.invoke(&request)).await;
+            keep(&live, answer);
+            if let Ok(mut state) = stories_state_for(&live).lock() {
+                state.asking -= 1;
+            }
+        });
+    }
+
+    /// Waits until the server has answered everything about stories (tests only).
+    #[doc(hidden)]
+    pub fn wait_stories(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let busy = || stories_state_for(self).lock().is_ok_and(|g| g.asking > 0);
+        while busy() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.wait_box_work(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// The number of a message about a story. One that got no answer may have been sent: with the
+    /// same number the server does not send it twice.
+    fn story_message_number(&self, sending: &StoryMessage) -> i64 {
+        stories_state_for(self).lock().map_or(1, |mut state| {
+            let before = state.unanswered_messages.get(sending).copied();
+            before.unwrap_or_else(|| state.next_random_id())
+        })
+    }
+
+    fn story_message_sent(
+        &self,
+        sending: StoryMessage,
+        number: i64,
+        answer: Result<tl_enums::Updates, String>,
+    ) -> Result<(), String> {
+        let answer = match answer {
+            Err(err) if err.contains("RANDOM_ID_DUPLICATE") => Ok(None),
+            answer => answer.map(Some),
+        };
+        if let Ok(mut state) = stories_state_for(self).lock() {
+            match &answer {
+                Err(err) if tg_app_core::view_work::may_come_later(err) => {
+                    state.unanswered_messages.insert(sending, number);
+                }
+                _ => {
+                    state.unanswered_messages.remove(&sending);
+                }
+            }
+        }
+        if let Some(updates) = answer? {
+            let _ = self.apply_updates_to_session(&updates);
+        }
+        Ok(())
+    }
+
+    /// Tells the person that `action` was not done.
+    fn story_note(&self, action: ChatAction, raw: &str) {
+        let text = tg_app_core::user_error::chat_action(&action, raw).into_text();
+        if let (Some(text), Ok(mut state)) = (text, stories_state_for(self).lock()) {
+            state.notes.push(text);
+        }
+        self.bridge_state().notify_ui();
+    }
+
+    /// The reaction has its answer; returns whether it was the last one of the story.
+    fn story_reaction_answered(&self, story: FullStoryId) -> bool {
+        stories_state_for(self).lock().is_ok_and(|mut state| {
+            let Some(waiting) = state.reactions.get_mut(&story) else {
+                return true;
+            };
+            *waiting = waiting.saturating_sub(1);
+            let last = *waiting == 0;
+            if last {
+                state.reactions.remove(&story);
+            }
+            last
+        })
+    }
+
+    /// Counts the questions these actions are going to ask, before older answers are applied: those
+    /// must not cover what was clicked since.
+    fn note_clicks(&self, actions: &[StoriesAction]) {
+        for action in actions {
+            let peer = match action {
+                StoriesAction::SendReaction { story_id, .. } => story_id.peer,
+                StoriesAction::TogglePeerStoriesHidden { peer_id, .. } => *peer_id,
+                _ => continue,
+            };
+            if self.resolve_story_input_peer(peer).is_none() {
+                continue;
+            }
+            let state = stories_state_for(self);
+            if let StoriesAction::SendReaction { story_id, .. } = action
+                && let Ok(mut state) = state.lock()
+            {
+                *state.reactions.entry(*story_id).or_default() += 1;
+            }
+            if let StoriesAction::TogglePeerStoriesHidden { hidden, .. } = action {
+                if let Ok(mut state) = state.lock() {
+                    state.hide_clicks.clicked(peer, !hidden);
+                }
+                // At once: every update of stories reads it from the session.
+                self.mark_stories_hidden(peer, *hidden);
+            }
+        }
+    }
+
+    /// A reaction that is on its way is newer than the story as it was read.
+    fn keep_new_reactions(&self, store: &StoriesStore, items: &mut [ParsedStoryItem]) {
+        let state = stories_state_for(self);
+        let Ok(state) = state.lock() else {
+            return;
+        };
+        for item in items {
+            if let ParsedStoryItem::Full(story) = item
+                && state.reactions.contains_key(&story.full_id())
+                && let Ok(shown) = store.lookup(story.full_id())
+            {
+                story.sent_reaction = shown.sent_reaction.clone();
+            }
+        }
+    }
+
+    /// The reaction on screen is not the one of the server: the story is read again. A later
+    /// reaction has its own answer.
+    fn story_reaction_refused(&self, store: &mut StoriesStore, story: FullStoryId, raw: &str) {
+        if !self.story_reaction_answered(story) {
+            return;
+        }
+        store.resolve(story, true);
+        store.flush_resolve_requests();
+        self.story_note(ChatAction::Reaction, raw);
+    }
+
+    fn stories_hide_answered(&self, peer: DataPeerId, now: Option<bool>) -> Option<bool> {
+        let state = stories_state_for(self);
+        let mut state = state.lock().ok()?;
+        state.hide_clicks.answered(peer, now)
+    }
+
+    fn mark_stories_hidden(&self, peer: DataPeerId, hidden: bool) {
+        self.write_session_stories(|s| match s.peer_mut(peer) {
+            Some(Peer::User(user)) => user.flags.set(UserFlags::STORIES_HIDDEN, hidden),
+            Some(Peer::Channel(channel)) => {
+                channel.flags.set(ChannelFlags::STORIES_HIDDEN, hidden);
+            }
+            Some(Peer::Chat(_)) | None => {}
+        });
+    }
+
+    /// Puts the stories of `peer` back into the list they were moved out of.
+    fn show_stories_as_before(
+        &self,
+        store: &mut StoriesStore,
+        peer: DataPeerId,
+        hidden: bool,
+        now_secs: TimeId,
+    ) {
+        if store.peer_meta(peer).stories_hidden != hidden {
+            // Clicked once more meanwhile, or somebody who was only suggested and is gone.
+            if hidden && store.source(peer).is_none() {
+                store.request_peer_stories(peer);
+            }
+            return;
+        }
+        let others = store.take_actions();
+        store.toggle_hidden(peer, !hidden);
+        let undo = |action: &StoriesAction| matches!(action, StoriesAction::TogglePeerStoriesHidden { peer_id, .. } if *peer_id == peer);
+        let mut actions = store.take_actions();
+        actions.retain(|action| !undo(action));
+        actions.splice(0..0, others);
+        if !actions.is_empty() {
+            self.clone().execute_actions(store, actions, now_secs);
+        }
+    }
+
     async fn load_stories_blocklist(&self) -> Result<HashSet<DataPeerId>, String> {
         let rpc = self.runtime().rpc().clone();
         let mut list = HashSet::new();
@@ -1209,6 +1525,20 @@ impl LiveSession {
 }
 
 impl StoriesBackend for LiveSession {
+    fn run_stories_later(&mut self, job: StoriesJob) -> Option<StoriesJob> {
+        self.run_with_session(None, job, |job, live| job(live))
+    }
+
+    fn answers_later(&self) -> bool {
+        !crate::box_work::may_wait()
+    }
+
+    fn take_notes(&mut self) -> Vec<String> {
+        let state = stories_state_for(self);
+        let notes = state.lock().map(|mut g| std::mem::take(&mut g.notes));
+        notes.unwrap_or_default()
+    }
+
     fn self_peer_id(&self) -> DataPeerId {
         self.read_session_stories(|s| s.self_peer_id())
     }
@@ -1280,6 +1610,7 @@ impl StoriesBackend for LiveSession {
         actions: Vec<StoriesAction>,
         now_secs: TimeId,
     ) {
+        self.note_clicks(&actions);
         // First apply any story updates pushed asynchronously via tg-session's updates stream.
         let _ = self.drain_story_updates(store, now_secs);
 
@@ -1288,34 +1619,40 @@ impl StoriesBackend for LiveSession {
                 StoriesAction::GetAllStories { list, state } => {
                     let hidden = list == StorySourcesList::Hidden;
                     let req = build_get_all_stories(hidden, state.as_deref());
-                    match self.invoke_stories_rpc(req) {
-                        Ok(all) => {
-                            if let tl_enums::stories::AllStories::AllStories(ref data) = all {
-                                self.apply_users_chats_and_sync_store(
-                                    store,
-                                    &data.users,
-                                    &data.chats,
-                                    hidden,
-                                );
+                    self.ask_stories(
+                        store,
+                        now_secs,
+                        None,
+                        req,
+                        move |live, store, now_secs, answer| match answer {
+                            Ok(all) => {
+                                if let tl_enums::stories::AllStories::AllStories(ref data) = all {
+                                    live.apply_users_chats_and_sync_store(
+                                        store,
+                                        &data.users,
+                                        &data.chats,
+                                        hidden,
+                                    );
+                                }
+                                store.apply_tl_all_stories(list, &all, now_secs);
+                                live.index_all_sources_from_store(store, list);
+                                live.bridge_state().notify_ui();
                             }
-                            store.apply_tl_all_stories(list, &all, now_secs);
-                            self.index_all_sources_from_store(store, list);
-                            self.bridge_state().notify_ui();
-                        }
-                        Err(err) => {
-                            warn!(?list, error = %err, "stories.getAllStories failed");
-                            store.fail_load_more(list);
-                        }
-                    }
+                            Err(err) => {
+                                warn!(?list, error = %err, "stories.getAllStories failed");
+                                store.fail_load_more(list);
+                            }
+                        },
+                    );
                 }
                 StoriesAction::GetPeerStories { peer_id } => {
                     let Some(input_peer) = self.resolve_story_input_peer(peer_id) else {
                         store.fail_peer_stories(peer_id);
                         continue;
                     };
-                    match self.invoke_stories_rpc(build_get_peer_stories(input_peer)) {
+                    self.ask_stories(store, now_secs, None, build_get_peer_stories(input_peer), move |live, store, now_secs, answer| match answer {
                         Ok(tl_enums::stories::PeerStories::PeerStories(resp)) => {
-                            self.apply_users_chats_and_sync_store(
+                            live.apply_users_chats_and_sync_store(
                                 store,
                                 &resp.users,
                                 &resp.chats,
@@ -1326,14 +1663,14 @@ impl StoriesBackend for LiveSession {
                                 ParseSource::DirectRequest,
                                 now_secs,
                             );
-                            self.index_peer_stories_from_store(store, peer_id);
-                            self.bridge_state().notify_ui();
+                            live.index_peer_stories_from_store(store, peer_id);
+                            live.bridge_state().notify_ui();
                         }
                         Err(err) => {
                             warn!(peer = peer_id.raw(), error = %err, "stories.getPeerStories failed");
                             store.fail_peer_stories(peer_id);
                         }
-                    }
+                    });
                 }
                 StoriesAction::GetStoriesById { peer_id, ids } => {
                     let Some(input_peer) = self.resolve_story_input_peer(peer_id) else {
@@ -1341,57 +1678,73 @@ impl StoriesBackend for LiveSession {
                         continue;
                     };
                     let req = build_get_stories_by_id(input_peer, ids.clone());
-                    match self.invoke_stories_rpc(req) {
+                    self.ask_stories(store, now_secs, None, req, move |live, store, now_secs, answer| match answer {
                         Ok(resp) => {
                             let tl_enums::stories::Stories::Stories(ref inner) = resp;
-                            self.apply_users_chats_and_sync_store(
+                            live.apply_users_chats_and_sync_store(
                                 store,
                                 &inner.users,
                                 &inner.chats,
                                 false,
                             );
                             let ctx = store.peer_meta(peer_id).ctx;
-                            let page = stories_page_from_tl(peer_id, ctx, &resp, now_secs);
+                            let mut page = stories_page_from_tl(peer_id, ctx, &resp, now_secs);
+                            live.keep_new_reactions(store, &mut page.items);
                             store.apply_resolved_stories(peer_id, page.items, now_secs);
                             for sid in ids {
-                                self.index_story_from_store(store, FullStoryId::new(peer_id, sid));
+                                live.index_story_from_store(store, FullStoryId::new(peer_id, sid));
                             }
-                            self.bridge_state().notify_ui();
+                            live.bridge_state().notify_ui();
                         }
                         Err(err) => {
                             warn!(peer = peer_id.raw(), error = %err, "stories.getStoriesByID failed");
                             store.apply_resolved_stories(peer_id, Vec::new(), now_secs);
                         }
-                    }
+                    });
                 }
                 StoriesAction::ReadStories { peer_id, max_id } => {
-                    if let Some(input_peer) = self.resolve_story_input_peer(peer_id)
-                        && let Err(err) =
-                            self.invoke_stories_rpc(build_read_stories(input_peer, max_id))
-                    {
-                        debug!(peer = peer_id.raw(), max_id, error = %err, "stories.readStories failed");
-                    }
-                    store.finish_mark_as_read(peer_id);
+                    let Some(input_peer) = self.resolve_story_input_peer(peer_id) else {
+                        store.finish_mark_as_read(peer_id);
+                        continue;
+                    };
+                    let request = build_read_stories(input_peer, max_id);
+                    self.ask_stories(store, now_secs, None, request, move |_, store, _, answer| {
+                        if let Err(err) = answer {
+                            debug!(peer = peer_id.raw(), max_id, error = %err, "stories.readStories failed");
+                        }
+                        store.finish_mark_as_read(peer_id);
+                    });
                 }
                 StoriesAction::IncrementStoryViews { peer_id, ids } => {
-                    if let Some(input_peer) = self.resolve_story_input_peer(peer_id)
-                        && let Err(err) =
-                            self.invoke_stories_rpc(build_increment_story_views(input_peer, ids))
-                    {
-                        debug!(peer = peer_id.raw(), error = %err, "stories.incrementStoryViews failed");
-                    }
-                    store.finish_increment_views(peer_id);
+                    let Some(input_peer) = self.resolve_story_input_peer(peer_id) else {
+                        store.finish_increment_views(peer_id);
+                        continue;
+                    };
+                    let request = build_increment_story_views(input_peer, ids);
+                    self.ask_stories(store, now_secs, None, request, move |_, store, _, answer| {
+                        if let Err(err) = answer {
+                            debug!(peer = peer_id.raw(), error = %err, "stories.incrementStoryViews failed");
+                        }
+                        store.finish_increment_views(peer_id);
+                    });
                 }
                 StoriesAction::GetAllReadPeerStories => {
-                    match self.invoke_stories_rpc(build_get_all_read_peer_stories()) {
-                        Ok(updates) => {
-                            self.apply_tl_updates_to_store(store, &updates, now_secs);
-                        }
-                        Err(err) => {
-                            debug!(error = %err, "stories.getAllReadPeerStories failed");
-                        }
-                    }
-                    store.finish_read_tills();
+                    let request = build_get_all_read_peer_stories();
+                    self.ask_stories(
+                        store,
+                        now_secs,
+                        None,
+                        request,
+                        |live, store, now, answer| {
+                            match answer {
+                                Ok(updates) => live.apply_tl_updates_to_store(store, &updates, now),
+                                Err(err) => {
+                                    debug!(error = %err, "stories.getAllReadPeerStories failed");
+                                }
+                            }
+                            store.finish_read_tills();
+                        },
+                    );
                 }
                 StoriesAction::GetPeerMaxIds { peer_ids } => {
                     let mut queried_peers = Vec::with_capacity(peer_ids.len());
@@ -1405,19 +1758,25 @@ impl StoriesBackend for LiveSession {
                     if input_peers.is_empty() {
                         continue;
                     }
-                    match self.invoke_stories_rpc(build_get_peer_max_ids(input_peers)) {
-                        Ok(recent_list) => {
-                            let pairs: Vec<(DataPeerId, RecentStoryInfo)> = queried_peers
-                                .into_iter()
-                                .zip(recent_list.iter().map(recent_story_from_tl))
-                                .collect();
-                            store.apply_peer_max_ids(&pairs);
-                            self.bridge_state().notify_ui();
-                        }
-                        Err(err) => {
-                            debug!(error = %err, "stories.getPeerMaxIDs failed");
-                        }
-                    }
+                    self.ask_stories(
+                        store,
+                        now_secs,
+                        None,
+                        build_get_peer_max_ids(input_peers),
+                        move |live, store, _, answer| match answer {
+                            Ok(recent_list) => {
+                                let pairs: Vec<(DataPeerId, RecentStoryInfo)> = queried_peers
+                                    .into_iter()
+                                    .zip(recent_list.iter().map(recent_story_from_tl))
+                                    .collect();
+                                store.apply_peer_max_ids(&pairs);
+                                live.bridge_state().notify_ui();
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "stories.getPeerMaxIDs failed");
+                            }
+                        },
+                    );
                 }
                 StoriesAction::GetStoryViewsList {
                     peer_id,
@@ -1430,10 +1789,10 @@ impl StoriesBackend for LiveSession {
                     };
                     let req =
                         build_get_story_views_list(input_peer, story_id, offset.clone(), limit);
-                    match self.invoke_stories_rpc(req) {
+                    self.ask_stories(store, now_secs, None, req, move |live, store, now_secs, answer| match answer {
                         Ok(resp) => {
                             let tl_enums::stories::StoryViewsList::StoryViewsList(ref inner) = resp;
-                            self.apply_users_chats_and_sync_store(
+                            live.apply_users_chats_and_sync_store(
                                 store,
                                 &inner.users,
                                 &inner.chats,
@@ -1442,7 +1801,7 @@ impl StoriesBackend for LiveSession {
                             let parsed = story_views_list_from_tl(&resp, now_secs, |pid| {
                                 store.peer_meta(pid).ctx
                             });
-                            if let Ok(mut guard) = stories_state_for(self).lock() {
+                            if let Ok(mut guard) = stories_state_for(live).lock() {
                                 for v in &parsed.slice.list {
                                     if v.blocked_my_stories_from {
                                         guard.blocked_viewers.insert(v.peer_id);
@@ -1452,8 +1811,8 @@ impl StoriesBackend for LiveSession {
                                 }
                             }
                             for (_, repost_item) in parsed.repost_stories {
-                                if let tg_stories::ParsedStoryItem::Full(story) = repost_item {
-                                    self.register_story_media(&story);
+                                if let ParsedStoryItem::Full(story) = repost_item {
+                                    live.register_story_media(&story);
                                     store.insert_story(*story, now_secs);
                                 }
                             }
@@ -1462,12 +1821,13 @@ impl StoriesBackend for LiveSession {
                                 &offset,
                                 parsed.slice,
                             );
-                            self.bridge_state().notify_ui();
+                            live.bridge_state().notify_ui();
                         }
                         Err(err) => {
                             warn!(peer = peer_id.raw(), story_id, error = %err, "stories.getStoryViewsList failed");
+store.fail_views_request();
                         }
-                    }
+                    });
                 }
                 StoriesAction::GetStoryReactionsList {
                     peer_id,
@@ -1484,12 +1844,12 @@ impl StoriesBackend for LiveSession {
                         (!offset.is_empty()).then(|| offset.clone()),
                         limit,
                     );
-                    match self.invoke_stories_rpc(req) {
+                    self.ask_stories(store, now_secs, None, req, move |live, store, now_secs, answer| match answer {
                         Ok(resp) => {
                             let tl_enums::stories::StoryReactionsList::StoryReactionsList(
                                 ref inner,
                             ) = resp;
-                            self.apply_users_chats_and_sync_store(
+                            live.apply_users_chats_and_sync_store(
                                 store,
                                 &inner.users,
                                 &inner.chats,
@@ -1499,8 +1859,8 @@ impl StoriesBackend for LiveSession {
                                 store.peer_meta(pid).ctx
                             });
                             for (_, repost_item) in parsed.repost_stories {
-                                if let tg_stories::ParsedStoryItem::Full(story) = repost_item {
-                                    self.register_story_media(&story);
+                                if let ParsedStoryItem::Full(story) = repost_item {
+                                    live.register_story_media(&story);
                                     store.insert_story(*story, now_secs);
                                 }
                             }
@@ -1509,21 +1869,21 @@ impl StoriesBackend for LiveSession {
                                 &offset,
                                 parsed.slice,
                             );
-                            self.bridge_state().notify_ui();
+                            live.bridge_state().notify_ui();
                         }
                         Err(err) => {
                             warn!(peer = peer_id.raw(), story_id, error = %err, "stories.getStoryReactionsList failed");
+store.fail_views_request();
                         }
-                    }
+                    });
                 }
                 StoriesAction::GetStoriesViews { peer_id, ids } => {
                     let Some(input_peer) = self.resolve_story_input_peer(peer_id) else {
                         continue;
                     };
-                    match self.invoke_stories_rpc(build_get_stories_views(input_peer, ids.clone()))
-                    {
+                    self.ask_stories(store, now_secs, None, build_get_stories_views(input_peer, ids.clone()), move |live, store, _, answer| match answer {
                         Ok(tl_enums::stories::StoryViews::StoryViews(resp)) => {
-                            self.apply_users_chats_and_sync_store(store, &resp.users, &[], false);
+                            live.apply_users_chats_and_sync_store(store, &resp.users, &[], false);
                             let is_channel = store.peer_meta(peer_id).ctx.is_channel;
                             for (sid, tl_views) in ids.into_iter().zip(resp.views.iter()) {
                                 let full_id = FullStoryId::new(peer_id, sid);
@@ -1535,12 +1895,13 @@ impl StoriesBackend for LiveSession {
                                     story_views_counts_from_tl(tl_views, mine.as_ref(), is_channel);
                                 store.apply_views_counts(full_id, counts);
                             }
-                            self.bridge_state().notify_ui();
+                            live.bridge_state().notify_ui();
                         }
                         Err(err) => {
                             debug!(peer = peer_id.raw(), error = %err, "stories.getStoriesViews failed");
+store.fail_views_request();
                         }
-                    }
+                    });
                 }
                 StoriesAction::LoadAlbumStories {
                     peer_id,
@@ -1553,21 +1914,13 @@ impl StoriesBackend for LiveSession {
                         store.fail_album_stories(peer_id, album_id);
                         continue;
                     };
-                    let res = if album_id == STORIES_ALBUM_ID_SAVED {
-                        self.invoke_stories_rpc(build_get_pinned_stories(input_peer, offset, limit))
-                    } else if album_id == STORIES_ALBUM_ID_ARCHIVE {
-                        self.invoke_stories_rpc(build_get_stories_archive(
-                            input_peer, offset, limit,
-                        ))
-                    } else {
-                        self.invoke_stories_rpc(build_get_album_stories(
-                            input_peer, album_id, offset, limit,
-                        ))
-                    };
-                    match res {
+                    let end = move |live: &Self,
+                                    store: &mut StoriesStore,
+                                    now_secs: TimeId,
+                                    answer: Result<tl_enums::stories::Stories, String>| match answer {
                         Ok(resp) => {
                             let tl_enums::stories::Stories::Stories(ref inner) = resp;
-                            self.apply_users_chats_and_sync_store(
+                            live.apply_users_chats_and_sync_store(
                                 store,
                                 &inner.users,
                                 &inner.chats,
@@ -1581,17 +1934,27 @@ impl StoriesBackend for LiveSession {
                                 now_secs,
                             );
                             for sid in store.album_ids(peer_id, album_id).list {
-                                self.index_story_from_store(store, FullStoryId::new(peer_id, sid));
+                                live.index_story_from_store(store, FullStoryId::new(peer_id, sid));
                             }
-                            self.bridge_state().notify_ui();
+                            live.bridge_state().notify_ui();
                         }
                         Err(err) => {
                             warn!(peer = peer_id.raw(), album_id, error = %err, "load album stories failed");
                             // Match `Stories::albumIdsLoadMore` `.fail` (`data/data_stories.cpp:1882-1891`):
                             // clear in-flight state, mark loaded, and emit `AlbumIdsChanged`.
                             store.fail_album_stories(peer_id, album_id);
-                            self.bridge_state().notify_ui();
+                            live.bridge_state().notify_ui();
                         }
+                    };
+                    if album_id == STORIES_ALBUM_ID_SAVED {
+                        let request = build_get_pinned_stories(input_peer, offset, limit);
+                        self.ask_stories(store, now_secs, None, request, end);
+                    } else if album_id == STORIES_ALBUM_ID_ARCHIVE {
+                        let request = build_get_stories_archive(input_peer, offset, limit);
+                        self.ask_stories(store, now_secs, None, request, end);
+                    } else {
+                        let request = build_get_album_stories(input_peer, album_id, offset, limit);
+                        self.ask_stories(store, now_secs, None, request, end);
                     }
                 }
                 StoriesAction::GetAlbums { peer_id, hash } => {
@@ -1600,10 +1963,10 @@ impl StoriesBackend for LiveSession {
                         store.fail_albums(peer_id);
                         continue;
                     };
-                    match self.invoke_stories_rpc(build_get_albums(input_peer, hash)) {
+                    self.ask_stories(store, now_secs, None, build_get_albums(input_peer, hash), move |live, store, _, answer| match answer {
                         Ok(resp) => {
                             store.apply_tl_albums(peer_id, &resp);
-                            self.bridge_state().notify_ui();
+                            live.bridge_state().notify_ui();
                         }
                         Err(err) => {
                             debug!(peer = peer_id.raw(), error = %err, "stories.getAlbums failed");
@@ -1611,18 +1974,24 @@ impl StoriesBackend for LiveSession {
                             // clear in-flight state and reset hash to 0 so retries succeed.
                             store.fail_albums(peer_id);
                         }
-                    }
+                    });
                 }
                 StoriesAction::ActivateStealthMode => {
-                    match self.invoke_stories_rpc(build_activate_stealth_mode(true, true)) {
-                        Ok(updates) => {
-                            self.apply_tl_updates_to_store(store, &updates, now_secs);
-                            self.bridge_state().notify_ui();
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "stories.activateStealthMode failed");
-                        }
-                    }
+                    self.ask_stories(
+                        store,
+                        now_secs,
+                        Some(self.self_peer_id()),
+                        build_activate_stealth_mode(true, true),
+                        move |live, store, now_secs, answer| match answer {
+                            Ok(updates) => {
+                                live.apply_tl_updates_to_store(store, &updates, now_secs);
+                                live.bridge_state().notify_ui();
+                            }
+                            Err(err) => {
+                                live.story_note(ChatAction::StealthMode, &err);
+                            }
+                        },
+                    );
                 }
                 StoriesAction::SendReaction { story_id, reaction } => {
                     let Some(input_peer) = self.resolve_story_input_peer(story_id.peer) else {
@@ -1632,42 +2001,50 @@ impl StoriesBackend for LiveSession {
                     // sends `stories.sendReaction` with `MTP_flags(0)` (`add_to_recent: false`).
                     let req =
                         build_send_reaction(input_peer, story_id.story, reaction.as_ref(), false);
-                    match self.invoke_stories_rpc(req) {
-                        Ok(updates) => {
-                            self.apply_tl_updates_to_store(store, &updates, now_secs);
-                            self.bridge_state().notify_ui();
-                        }
-                        Err(err) => {
-                            warn!(
-                                peer = story_id.peer.raw(),
-                                story_id = story_id.story,
-                                error = %err,
-                                "stories.sendReaction failed"
-                            );
-                        }
-                    }
+                    self.ask_stories(
+                        store,
+                        now_secs,
+                        Some(story_id.peer),
+                        req,
+                        move |live, store, now_secs, answer| match answer {
+                            Ok(updates) => {
+                                live.story_reaction_answered(story_id);
+                                live.apply_tl_updates_to_store(store, &updates, now_secs);
+                                live.bridge_state().notify_ui();
+                            }
+                            Err(err) => {
+                                live.story_reaction_refused(store, story_id, &err);
+                            }
+                        },
+                    );
                 }
                 StoriesAction::DeleteStories { peer_id, ids } => {
                     let Some(input_peer) = self.resolve_story_input_peer(peer_id) else {
                         continue;
                     };
-                    match self.invoke_stories_rpc(build_delete_stories(input_peer, ids)) {
-                        Ok(deleted_ids) => {
-                            let state = stories_state_for(self);
-                            for sid in deleted_ids {
-                                let full_id = FullStoryId::new(peer_id, sid);
-                                if let Ok(mut guard) = state.lock() {
-                                    guard.story_media.remove(&full_id);
-                                    guard.media_loads.remove(&full_id);
+                    self.ask_stories(
+                        store,
+                        now_secs,
+                        Some(peer_id),
+                        build_delete_stories(input_peer, ids),
+                        move |live, store, _, answer| match answer {
+                            Ok(deleted_ids) => {
+                                let state = stories_state_for(live);
+                                for sid in deleted_ids {
+                                    let full_id = FullStoryId::new(peer_id, sid);
+                                    if let Ok(mut guard) = state.lock() {
+                                        guard.story_media.remove(&full_id);
+                                        guard.media_loads.remove(&full_id);
+                                    }
+                                    store.apply_deleted(peer_id, sid);
                                 }
-                                store.apply_deleted(peer_id, sid);
+                                live.bridge_state().notify_ui();
                             }
-                            self.bridge_state().notify_ui();
-                        }
-                        Err(err) => {
-                            warn!(peer = peer_id.raw(), error = %err, "stories.deleteStories failed");
-                        }
-                    }
+                            Err(err) => {
+                                live.story_note(ChatAction::DeleteStory, &err);
+                            }
+                        },
+                    );
                 }
                 StoriesAction::ToggleInProfile {
                     peer_id,
@@ -1677,61 +2054,71 @@ impl StoriesBackend for LiveSession {
                     let Some(input_peer) = self.resolve_story_input_peer(peer_id) else {
                         continue;
                     };
-                    match self.invoke_stories_rpc(build_toggle_pinned(input_peer, ids, in_profile))
-                    {
-                        Ok(updated_ids) => {
-                            store.apply_toggle_in_profile_done(peer_id, &updated_ids, in_profile);
-                            self.bridge_state().notify_ui();
-                        }
-                        Err(err) => {
-                            warn!(peer = peer_id.raw(), error = %err, "stories.togglePinned failed");
-                        }
-                    }
+                    self.ask_stories(
+                        store,
+                        now_secs,
+                        Some(peer_id),
+                        build_toggle_pinned(input_peer, ids, in_profile),
+                        move |live, store, _, answer| match answer {
+                            Ok(updated_ids) => {
+                                store.apply_toggle_in_profile_done(
+                                    peer_id,
+                                    &updated_ids,
+                                    in_profile,
+                                );
+                                live.bridge_state().notify_ui();
+                            }
+                            Err(err) => {
+                                live.story_note(ChatAction::StoryInProfile(in_profile), &err);
+                            }
+                        },
+                    );
                 }
                 StoriesAction::TogglePinnedToTop { peer_id, ids } => {
                     let Some(input_peer) = self.resolve_story_input_peer(peer_id) else {
                         continue;
                     };
-                    match self
-                        .invoke_stories_rpc(build_toggle_pinned_to_top(input_peer, ids.clone()))
-                    {
-                        Ok(true) => {
-                            store.set_pinned_to_top(peer_id, ids);
-                            self.bridge_state().notify_ui();
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            warn!(peer = peer_id.raw(), error = %err, "stories.togglePinnedToTop failed");
-                        }
-                    }
+                    self.ask_stories(
+                        store,
+                        now_secs,
+                        Some(peer_id),
+                        build_toggle_pinned_to_top(input_peer, ids.clone()),
+                        move |live, store, _, answer| match answer {
+                            Ok(true) => {
+                                store.set_pinned_to_top(peer_id, ids);
+                                live.bridge_state().notify_ui();
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                live.story_note(ChatAction::PinStory, &err);
+                            }
+                        },
+                    );
                 }
                 StoriesAction::TogglePeerStoriesHidden { peer_id, hidden } => {
                     let Some(input_peer) = self.resolve_story_input_peer(peer_id) else {
                         continue;
                     };
-                    match self
-                        .invoke_stories_rpc(build_toggle_peer_stories_hidden(input_peer, hidden))
-                    {
-                        Ok(_) => {
-                            self.write_session_stories(|s| {
-                                if let Some(peer) = s.peer_mut(peer_id) {
-                                    match peer {
-                                        Peer::User(u) => {
-                                            u.flags.set(UserFlags::STORIES_HIDDEN, hidden);
-                                        }
-                                        Peer::Channel(ch) => {
-                                            ch.flags.set(ChannelFlags::STORIES_HIDDEN, hidden);
-                                        }
-                                        Peer::Chat(_) => {}
-                                    }
+                    self.ask_stories(
+                        store,
+                        now_secs,
+                        Some(peer_id),
+                        build_toggle_peer_stories_hidden(input_peer, hidden),
+                        move |live, store, now_secs, answer| match answer {
+                            Ok(_) => {
+                                live.stories_hide_answered(peer_id, Some(hidden));
+                                live.bridge_state().notify_ui();
+                            }
+                            Err(err) => {
+                                live.story_note(ChatAction::HideStories(hidden), &err);
+                                // A later click has its own answer.
+                                if let Some(server) = live.stories_hide_answered(peer_id, None) {
+                                    live.mark_stories_hidden(peer_id, server);
+                                    live.show_stories_as_before(store, peer_id, !server, now_secs);
                                 }
-                            });
-                            self.bridge_state().notify_ui();
-                        }
-                        Err(err) => {
-                            warn!(peer = peer_id.raw(), error = %err, "stories.togglePeerStoriesHidden failed");
-                        }
-                    }
+                            }
+                        },
+                    );
                 }
                 StoriesAction::ReorderAlbumStories {
                     peer_id,
@@ -1741,11 +2128,18 @@ impl StoriesBackend for LiveSession {
                     let Some(input_peer) = self.resolve_story_input_peer(peer_id) else {
                         continue;
                     };
-                    if let Err(err) =
-                        self.invoke_stories_rpc(build_reorder_album(input_peer, album_id, order))
-                    {
-                        warn!(peer = peer_id.raw(), album_id, error = %err, "stories.updateAlbum reorder failed");
-                    }
+                    let request = build_reorder_album(input_peer, album_id, order);
+                    self.ask_stories(
+                        store,
+                        now_secs,
+                        Some(peer_id),
+                        request,
+                        move |live, _, _, answer| {
+                            if let Err(err) = answer {
+                                live.story_note(ChatAction::StoryOrder, &err);
+                            }
+                        },
+                    );
                 }
                 StoriesAction::StartPreload { story_id } => {
                     self.index_story_from_store(store, story_id);
@@ -1775,10 +2169,8 @@ impl StoriesBackend for LiveSession {
         let input_peer = self
             .resolve_story_input_peer(story_id.peer)
             .ok_or_else(|| format!("Unknown story peer {}", story_id.peer.raw()))?;
-        let random_id = stories_state_for(self)
-            .lock()
-            .map(|mut g| g.next_random_id())
-            .unwrap_or(1);
+        let sending = (story_id, story_id.peer, trimmed.to_owned());
+        let random_id = self.story_message_number(&sending);
 
         let req = tl_fns::messages::SendMessage {
             no_webpage: false,
@@ -1807,9 +2199,8 @@ impl StoriesBackend for LiveSession {
             suggested_post: None,
             rich_message: None,
         };
-        let updates = self.invoke_stories_rpc(req)?;
-        let _ = self.apply_updates_to_session(&updates);
-        Ok(())
+        let answer = self.invoke_stories_rpc(req);
+        self.story_message_sent(sending, random_id, answer)
     }
 
     fn share_story(
@@ -1826,14 +2217,15 @@ impl StoriesBackend for LiveSession {
             .ok_or_else(|| format!("Unknown source story peer {}", story_id.peer.raw()))?;
         let trimmed_comment = comment.trim().to_owned();
 
+        // Everyone is asked: one chat that refuses does not keep the story from the others.
+        let mut refused = Vec::new();
         for &target_peer_id in targets {
-            let target_peer = self
-                .resolve_story_input_peer(target_peer_id)
-                .ok_or_else(|| format!("Unknown target peer {}", target_peer_id.raw()))?;
-            let random_id = stories_state_for(self)
-                .lock()
-                .map(|mut g| g.next_random_id())
-                .unwrap_or(1);
+            let Some(target_peer) = self.resolve_story_input_peer(target_peer_id) else {
+                refused.push((target_peer_id, "unknown chat".to_owned()));
+                continue;
+            };
+            let sending = (story_id, target_peer_id, trimmed_comment.clone());
+            let random_id = self.story_message_number(&sending);
             let req = tl_fns::messages::SendMedia {
                 silent: false,
                 background: false,
@@ -1860,10 +2252,26 @@ impl StoriesBackend for LiveSession {
                 allow_paid_stars: None,
                 suggested_post: None,
             };
-            let updates = self.invoke_stories_rpc(req)?;
-            let _ = self.apply_updates_to_session(&updates);
+            let answer = self.invoke_stories_rpc(req);
+            if let Err(err) = self.story_message_sent(sending, random_id, answer) {
+                refused.push((target_peer_id, err));
+            }
         }
-        Ok(())
+        let Some((peer, err)) = refused.first() else {
+            return Ok(());
+        };
+        if targets.len() == 1 {
+            return Err(err.clone());
+        }
+        let reason = tg_app_core::user_error::box_error("stories", err);
+        let name = self.peer_profile(*peer).name;
+        let others = match refused.len() - 1 {
+            0 => String::new(),
+            count => format!(" and {count} more"),
+        };
+        Err(format!(
+            "The story was not shared with {name}{others}: {reason}"
+        ))
     }
 
     fn export_story_link(&self, story_id: FullStoryId) -> Option<String> {
@@ -1895,68 +2303,108 @@ impl StoriesBackend for LiveSession {
             Vec::new(),
             reason.to_owned(),
         );
-        let first_res = self.invoke_stories_rpc(req)?;
-        if let tl_enums::ReportResult::ChooseOption(choice) = first_res {
-            let reason_lower = reason.to_ascii_lowercase();
-            let chosen = choice
-                .options
-                .iter()
-                .find_map(|opt| {
-                    let tl_enums::MessageReportOption::MessageReportOption(inner) = opt;
-                    if inner.text.to_ascii_lowercase().contains(&reason_lower)
-                        || reason_lower.contains(&inner.text.to_ascii_lowercase())
-                    {
-                        Some(inner.option.clone())
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    choice.options.first().map(|opt| {
-                        let tl_enums::MessageReportOption::MessageReportOption(inner) = opt;
-                        inner.option.clone()
-                    })
-                });
-            if let Some(option_bytes) = chosen {
-                let follow_up = build_report_story(
-                    input_peer,
-                    vec![story_id.story],
-                    option_bytes,
-                    reason.to_owned(),
-                );
-                let _ = self.invoke_stories_rpc(follow_up)?;
-            }
+        let mut answer = self.invoke_stories_rpc(req)?;
+        let wanted = reason.to_ascii_lowercase();
+        let mut is_reason_told = false;
+        for _ in 0..MAX_REPORT_STEPS {
+            let (option, comment) = match answer {
+                tl_enums::ReportResult::Reported => return Ok(()),
+                tl_enums::ReportResult::ChooseOption(choice) => {
+                    // The first question is about the reason; a narrower one that follows has no
+                    // answer in our box, so the first option of the server is taken.
+                    let options = choice.options.iter().map(|option| {
+                        let tl_enums::MessageReportOption::MessageReportOption(option) = option;
+                        option
+                    });
+                    let mut same = options.clone().filter(|option| {
+                        let text = option.text.to_ascii_lowercase();
+                        text.contains(&wanted) || wanted.contains(&text)
+                    });
+                    let chosen = same.next().or_else(|| {
+                        let mut others = options.clone();
+                        if is_reason_told {
+                            others.next()
+                        } else {
+                            others.find(|option| option.text.eq_ignore_ascii_case("other"))
+                        }
+                    });
+                    let Some(chosen) = chosen else {
+                        return Err(format!(
+                            "The server does not take \"{reason}\" as a reason. Choose another one."
+                        ));
+                    };
+                    is_reason_told = true;
+                    (chosen.option.clone(), String::new())
+                }
+                tl_enums::ReportResult::AddComment(more) => (more.option, reason.to_owned()),
+            };
+            answer = self.invoke_stories_rpc(build_report_story(
+                input_peer.clone(),
+                vec![story_id.story],
+                option,
+                comment,
+            ))?;
         }
-        Ok(())
+        if matches!(answer, tl_enums::ReportResult::Reported) {
+            return Ok(());
+        }
+        Err("The story was not reported.".to_owned())
     }
 
     fn set_viewer_stories_blocked(&mut self, peer_id: DataPeerId, blocked: bool) {
-        if let Some(input_peer) = self.resolve_story_input_peer(peer_id) {
-            let rpc_res = if blocked {
-                self.invoke_stories_rpc(tl_fns::contacts::Block {
-                    my_stories_from: true,
-                    id: input_peer,
+        let mark = move |live: &Self, blocked: bool| {
+            if let Ok(mut guard) = stories_state_for(live).lock() {
+                if blocked {
+                    guard.blocked_viewers.insert(peer_id);
+                } else {
+                    guard.blocked_viewers.remove(&peer_id);
+                }
+                guard.blocklist_edits += 1;
+            }
+        };
+        let Some(id) = self.resolve_story_input_peer(peer_id) else {
+            mark(self, blocked);
+            return;
+        };
+        let was_blocked = self.is_viewer_stories_blocked(peer_id);
+        mark(self, blocked);
+        if let Ok(mut state) = stories_state_for(self).lock() {
+            state.viewer_clicks.clicked(peer_id, was_blocked);
+        }
+        let ask = move |live: &Self| {
+            let my_stories_from = true;
+            let answer = if blocked {
+                live.invoke_stories_rpc(tl_fns::contacts::Block {
+                    my_stories_from,
+                    id,
                 })
             } else {
-                self.invoke_stories_rpc(tl_fns::contacts::Unblock {
-                    my_stories_from: true,
-                    id: input_peer,
+                live.invoke_stories_rpc(tl_fns::contacts::Unblock {
+                    my_stories_from,
+                    id,
                 })
             };
-            if let Err(err) = rpc_res {
-                warn!(peer = peer_id.raw(), blocked, error = %err, "contacts.block/unblock my_stories_from failed");
-                return;
+            let now = answer.is_ok().then_some(blocked);
+            let last = stories_state_for(live)
+                .lock()
+                .ok()
+                .and_then(|mut state| state.viewer_clicks.answered(peer_id, now));
+            // A later click has its own answer.
+            if let Some(server) = last {
+                // Also when the server agreed: a list read meanwhile is from before it.
+                mark(live, server);
             }
-        }
-        let state = stories_state_for(self);
-        if let Ok(mut guard) = state.lock() {
-            if blocked {
-                guard.blocked_viewers.insert(peer_id);
-            } else {
-                guard.blocked_viewers.remove(&peer_id);
+            if let Err(err) = answer {
+                live.story_note(ChatAction::HideMyStories(blocked), &err);
             }
-            guard.blocklist_edits += 1;
+        };
+        if crate::box_work::may_wait() {
+            ask(self);
+            return;
         }
+        let live = self.clone();
+        let work: crate::box_work::Job = Box::new(move |_| ask(&live));
+        self.run_box_work(Some(from_data_peer(peer_id)), work);
     }
 
     fn is_viewer_stories_blocked(&self, peer_id: DataPeerId) -> bool {

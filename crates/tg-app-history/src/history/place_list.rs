@@ -9,6 +9,7 @@
 //! this place. The peer is [`HistoryBackend::place_peer`]: the discussion group for comments.
 
 use egui::{Rect, Ui, Vec2};
+use tg_app_core::core_types::dto::monoforum::SuggestApprovalDecision;
 use tg_app_core::history::backend::SendPlace;
 use tg_app_core::stand_in::theme::Palette;
 
@@ -284,7 +285,7 @@ impl HistoryWidget {
         let now_secs = ui.ctx().input(|i| i.time);
         self.change_place(Some(place), backend);
         self.begin_place(ui.ctx());
-        self.begin_field(ui.ctx(), backend, now_secs);
+        self.begin_field(ui, backend, now_secs);
         self.take_back_from_window(place, backend);
         self.give_back_submitted(backend);
         self.tell_of_doubt(place.thread.peer_id(), &*backend, now_secs);
@@ -473,6 +474,7 @@ impl HistoryWidget {
             }
             return;
         }
+        self.field_opened();
         self.close_message_boxes();
         self.stop_flights();
         self.inner.close_menu();
@@ -661,7 +663,10 @@ impl HistoryWidget {
             return None;
         }
         let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
-        let event = paint_selection_top_bar(ui, bar, selected, look.colors)?;
+        let event = paint_selection_top_bar(ui, bar, selected, look.colors).or_else(|| {
+            self.deletes_selected(ui.ctx())
+                .then_some(TopBarEvent::DeleteSelected)
+        })?;
         let ids = self.list().selected_msg_ids();
         match event {
             TopBarEvent::ForwardSelected => {
@@ -769,12 +774,15 @@ impl HistoryWidget {
                     .as_ref()
                     .is_some_and(|(.., admin)| *admin);
                 let now_unix = unix_now(&*backend, now_secs) as i32;
-                let told = backend.as_layer233_extras_mut().and_then(|extras| {
+                let accepted = backend.as_layer233_extras_mut().and_then(|extras| {
                     self.monoforum_section
                         .offer_pressed(pressed, peer_id, is_admin, now_unix, extras)
                 });
-                if let Some(told) = told {
-                    self.show_toast(told, now_secs);
+                if let Some(msg_id) = accepted {
+                    let decision = SuggestApprovalDecision::Approve {
+                        schedule_date: None,
+                    };
+                    self.decide_on_post((peer_id, msg_id), decision, backend, now_secs);
                 }
                 self.list_mut().look_again();
             }

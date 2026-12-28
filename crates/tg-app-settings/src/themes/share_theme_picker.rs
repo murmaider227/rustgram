@@ -17,6 +17,9 @@ use tg_ui::anim::{SimpleAnimation, Transition, contrast_ratio, with_alpha};
 use tg_ui::tg_style::st;
 use tg_ui::theme::{Colors, theme_color_to_egui};
 
+use tg_app_core::history::backend::ListState;
+
+use super::chat_theme_picker::list_note;
 use crate::themes::backend::{
     PeerColorOptionRecord, PeerColorsResult, PeerProfileColorOptionRecord, PeerProfileColorsResult,
     ShareThemeBackdropOption, ShareThemeBackdropsResult, ShareThemeChoice, ShareThemeReaction,
@@ -60,7 +63,7 @@ pub enum ShareThemeTab {
 pub struct ShareThemePickerOutput {
     /// Dispatched `messages.setShareTheme` choice when the user clicked Apply or Reset.
     pub applied: Option<(i64, ShareThemeChoice)>,
-    /// Transient toast notification.
+    /// What to tell once the choice is saved.
     pub toast: Option<String>,
 }
 
@@ -87,6 +90,10 @@ pub struct ShareThemePickerState {
     selected_gift_slug: Option<String>,
     /// Committed share theme choice for dirty-state tracking.
     committed_choice: ShareThemeChoice,
+    /// The choice that is being saved.
+    pub saving: Option<ShareThemeChoice>,
+    /// How far the backdrops are.
+    pub backdrops_state: ListState,
     /// Peer accent colors from `help.getPeerColors`.
     peer_colors: Vec<PeerColorOptionRecord>,
     /// Suggested peer color IDs from `help.getPeerColors`.
@@ -129,6 +136,8 @@ impl ShareThemePickerState {
             selected_emojis: Vec::new(),
             selected_gift_slug: None,
             committed_choice: ShareThemeChoice::Default,
+            saving: None,
+            backdrops_state: ListState::Ready,
             peer_colors: Vec::new(),
             peer_colors_suggested: Vec::new(),
             peer_colors_hash: 0,
@@ -192,48 +201,86 @@ impl ShareThemePickerState {
     /// and profile colors (`help.getPeerProfileColors`) from `backend`.
     pub fn hydrate_from_backend(&mut self, backend: &dyn ThemesBackend) -> Result<usize, String> {
         let mut errors = Vec::new();
-
         match backend.get_share_theme_backdrops(self.backdrops_hash) {
-            Ok(ShareThemeBackdropsResult::Backdrops { hash, backdrops }) => {
-                self.backdrops_hash = hash;
-                if !backdrops.is_empty() {
-                    self.backdrops = backdrops;
-                }
-                self.cloud_synced = true;
-            }
-            Ok(ShareThemeBackdropsResult::NotModified) => {
-                self.cloud_synced = true;
-            }
+            Ok(answer) => self.put_backdrops(answer),
             Err(err) => errors.push(format!("getShareThemeBackdrops: {err}")),
         }
-
         match backend.get_peer_colors(self.peer_colors_hash) {
-            Ok(PeerColorsResult::Colors {
-                hash,
-                options,
-                suggested,
-            }) => {
-                self.peer_colors_hash = hash;
-                self.peer_colors = options;
-                self.peer_colors_suggested = suggested;
-            }
-            Ok(PeerColorsResult::NotModified) => {}
+            Ok(answer) => self.put_peer_colors(answer),
             Err(err) => errors.push(format!("getPeerColors: {err}")),
         }
-
         match backend.get_peer_profile_colors(self.peer_profile_colors_hash) {
-            Ok(PeerProfileColorsResult::Colors { hash, options }) => {
-                self.peer_profile_colors_hash = hash;
-                self.peer_profile_colors = options;
-            }
-            Ok(PeerProfileColorsResult::NotModified) => {}
+            Ok(answer) => self.put_profile_colors(answer),
             Err(err) => errors.push(format!("getPeerProfileColors: {err}")),
         }
-
         if errors.is_empty() {
             Ok(self.backdrops.len())
         } else {
             Err(errors.join("; "))
+        }
+    }
+
+    /// Shows the backdrops the server listed.
+    pub(super) fn put_backdrops(&mut self, answer: ShareThemeBackdropsResult) {
+        if let ShareThemeBackdropsResult::Backdrops { hash, backdrops } = answer {
+            self.backdrops_hash = hash;
+            if !backdrops.is_empty() {
+                self.backdrops = backdrops;
+            }
+        }
+        self.cloud_synced = true;
+    }
+
+    /// Takes over the name colors the server listed.
+    pub(super) fn put_peer_colors(&mut self, answer: PeerColorsResult) {
+        if let PeerColorsResult::Colors {
+            hash,
+            options,
+            suggested,
+        } = answer
+        {
+            self.peer_colors_hash = hash;
+            self.peer_colors = options;
+            self.peer_colors_suggested = suggested;
+        }
+    }
+
+    /// Takes over the profile colors the server listed.
+    pub(super) fn put_profile_colors(&mut self, answer: PeerProfileColorsResult) {
+        if let PeerProfileColorsResult::Colors { hash, options } = answer {
+            self.peer_profile_colors_hash = hash;
+            self.peer_profile_colors = options;
+        }
+    }
+
+    /// The name of the list of name colors that is here.
+    pub(super) const fn peer_colors_hash(&self) -> i32 {
+        self.peer_colors_hash
+    }
+
+    /// The name of the list of profile colors that is here.
+    pub(super) const fn peer_profile_colors_hash(&self) -> i32 {
+        self.peer_profile_colors_hash
+    }
+
+    /// Shows the card of another person; what was chosen for the last one stays with them.
+    pub(super) fn set_peer(&mut self, peer_id: i64, peer_name: String) {
+        if self.peer_id != peer_id {
+            self.saving = None;
+            self.committed_choice = ShareThemeChoice::Default;
+        }
+        self.peer_id = peer_id;
+        self.peer_name = peer_name;
+    }
+
+    /// The server answered to a choice for `peer_id`.
+    pub fn saved(&mut self, peer_id: i64, choice: &ShareThemeChoice, is_saved: bool) {
+        if self.peer_id != peer_id || self.saving.as_ref() != Some(choice) {
+            return;
+        }
+        self.saving = None;
+        if is_saved {
+            self.committed_choice = choice.clone();
         }
     }
 
@@ -248,6 +295,7 @@ impl ShareThemePickerState {
         self.peer_profile_colors.clear();
         self.peer_profile_colors_hash = 0;
         self.preview_texture = None;
+        self.saving = None;
     }
 
     /// Selects a backdrop by ID (`None` selects the Default backdrop) and starts the 220ms ring animation.
@@ -338,25 +386,22 @@ impl ShareThemePickerState {
         self.current_choice() != self.committed_choice
     }
 
-    /// Commits the current selection via `backend.set_share_theme(peer_id, &choice)` when live.
-    pub fn apply_selected(
+    /// Hands on a choice that was made; without a server it counts at once.
+    fn choose(
         &mut self,
-        backend: Option<&dyn ThemesBackend>,
-    ) -> Result<ShareThemeChoice, String> {
-        let choice = self.current_choice();
-        if let Some(be) = backend {
-            be.set_share_theme(self.peer_id, &choice)?;
+        choice: ShareThemeChoice,
+        is_live: bool,
+        out: &mut ShareThemePickerOutput,
+    ) {
+        if is_live {
+            self.saving = Some(choice.clone());
+        } else {
+            self.committed_choice = choice.clone();
         }
-        self.committed_choice = choice.clone();
-        Ok(choice)
+        out.applied = Some((self.peer_id, choice));
     }
 
-    /// Resets the share theme back to `ShareThemeChoice::Default` and dispatches `set_share_theme`.
-    pub fn reset_to_default(
-        &mut self,
-        backend: Option<&dyn ThemesBackend>,
-        now_sec: f64,
-    ) -> Result<(), String> {
+    fn select_default(&mut self, now_sec: f64) {
         self.selected_backdrop_id = None;
         self.selected_emojis.clear();
         self.selected_gift_slug = None;
@@ -367,11 +412,6 @@ impl ShareThemePickerState {
             RING_ANIM_DURATION_MS,
             Transition::EaseOutCubic,
         );
-        if let Some(be) = backend {
-            be.set_share_theme(self.peer_id, &ShareThemeChoice::Default)?;
-        }
-        self.committed_choice = ShareThemeChoice::Default;
-        Ok(())
     }
 
     /// Resolves `(name, center_color, edge_color, pattern_color, text_color)` for the active preview.
@@ -466,14 +506,8 @@ impl ShareThemePickerState {
         ui: &mut Ui,
         colors: &dyn Colors,
         gift_themes: &[UniqueGiftChatThemeRecord],
-        backend: Option<&dyn ThemesBackend>,
+        is_live: bool,
     ) -> ShareThemePickerOutput {
-        if let Some(be) = backend
-            && !self.cloud_synced
-        {
-            let _ = self.hydrate_from_backend(be);
-        }
-
         let mut out = ShareThemePickerOutput::default();
         let bold_fg = colors.color("windowBoldFg");
         let sub_fg = colors.color("windowSubTextFg");
@@ -494,7 +528,9 @@ impl ShareThemePickerState {
                     .color(bold_fg),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let status = if self.cloud_synced {
+                let status = if let Some(note) = list_note(self.backdrops_state) {
+                    note
+                } else if self.cloud_synced {
                     format!("{} backdrops synced", self.backdrops.len())
                 } else {
                     "Offline presets".to_owned()
@@ -528,7 +564,7 @@ impl ShareThemePickerState {
                             ui,
                             colors,
                             gift_themes,
-                            backend,
+                            is_live,
                             now_sec,
                             ring_progress,
                             bold_fg,
@@ -550,7 +586,7 @@ impl ShareThemePickerState {
                 ui,
                 colors,
                 gift_themes,
-                backend,
+                is_live,
                 now_sec,
                 ring_progress,
                 bold_fg,
@@ -699,7 +735,7 @@ impl ShareThemePickerState {
         ui: &mut Ui,
         colors: &dyn Colors,
         gift_themes: &[UniqueGiftChatThemeRecord],
-        backend: Option<&dyn ThemesBackend>,
+        is_live: bool,
         now_sec: f64,
         ring_progress: f32,
         bold_fg: Color32,
@@ -760,52 +796,37 @@ impl ShareThemePickerState {
         // Apply / Reset action bar (`SaveQrTheme` in `info_profile_share_theme.cpp`)
         let _ = colors;
         ui.horizontal_wrapped(|ui| {
+            let is_free = self.saving.is_none();
             let changed = self.has_unapplied_change();
-            let apply_btn = egui::Button::new(
-                egui::RichText::new("Apply Share Theme")
-                    .color(accent_fg)
-                    .strong(),
-            )
-            .fill(active_bg)
-            .min_size(Vec2::new(142.0, 32.0));
-            if ui.add_enabled(changed, apply_btn).clicked() {
-                match self.apply_selected(backend) {
-                    Ok(choice) => {
-                        out.applied = Some((self.peer_id, choice));
-                        out.toast = Some(format!("Share theme updated for {}", self.peer_name));
-                    }
-                    Err(err) => {
-                        out.toast = tg_app_core::user_error::share_theme_or_qr(
-                            "messages.setShareTheme",
-                            &err,
-                        )
-                        .into_text();
-                    }
-                }
+            // `AddRoundButtonLoading`: the text gives way to the circle, the size stays.
+            let label = egui::RichText::new("Apply Share Theme").strong();
+            let label = label.color(if is_free {
+                accent_fg
+            } else {
+                Color32::TRANSPARENT
+            });
+            let apply_btn = egui::Button::new(label)
+                .fill(active_bg)
+                .min_size(Vec2::new(142.0, 32.0));
+            let apply = ui.add_enabled(changed && is_free, apply_btn);
+            if !is_free {
+                let size = apply.rect.height() - 14.0;
+                let circle = Rect::from_center_size(apply.rect.center(), Vec2::splat(size));
+                egui::Spinner::new().color(accent_fg).paint_at(ui, circle);
+            }
+            if apply.clicked() {
+                self.choose(self.current_choice(), is_live, out);
+                out.toast = Some(format!("Share theme updated for {}", self.peer_name));
             }
 
-            let reset_label = tr::lng_background_reset_default();
-            if ui
-                .add_enabled(
-                    self.current_choice() != ShareThemeChoice::Default
-                        || self.committed_choice != ShareThemeChoice::Default,
-                    egui::Button::new(reset_label).min_size(Vec2::new(78.0, 32.0)),
-                )
-                .clicked()
-            {
-                match self.reset_to_default(backend, now_sec) {
-                    Ok(()) => {
-                        out.applied = Some((self.peer_id, ShareThemeChoice::Default));
-                        out.toast = Some(format!("Share theme reset for {}", self.peer_name));
-                    }
-                    Err(err) => {
-                        out.toast = tg_app_core::user_error::share_theme_or_qr(
-                            "messages.setShareTheme",
-                            &err,
-                        )
-                        .into_text();
-                    }
-                }
+            let can_reset = self.current_choice() != ShareThemeChoice::Default
+                || self.committed_choice != ShareThemeChoice::Default;
+            let reset = egui::Button::new(tr::lng_background_reset_default())
+                .min_size(Vec2::new(78.0, 32.0));
+            if ui.add_enabled(can_reset && is_free, reset).clicked() {
+                self.select_default(now_sec);
+                self.choose(ShareThemeChoice::Default, is_live, out);
+                out.toast = Some(format!("Share theme reset for {}", self.peer_name));
             }
         });
     }

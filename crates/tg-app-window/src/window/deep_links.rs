@@ -42,6 +42,7 @@ use tg_app_info::boxes::language::LanguageBoxState;
 use tg_app_info::boxes::share::ShareBoxState;
 use tg_app_info::boxes::sticker_set::StickerSetBoxState;
 use tg_app_info::boxes::username::UsernameBoxState;
+use tg_app_info::info::MyProfilePart;
 use tg_app_info::info::{InfoBackend, SharedMediaTab};
 use tg_app_info::payments::PaymentsScreen;
 use tg_app_info::statistics::StatisticsScreen;
@@ -1143,6 +1144,17 @@ pub fn is_tme_iv_url(url: &str) -> bool {
 
 pub use tg_app_core::core_types::window_types::{DeepLinkOverlayRequest, WalletDeepLinkAction};
 
+/// The part of "My Profile" that a link names.
+fn my_profile_part(name: &str) -> Option<MyProfilePart> {
+    match name {
+        "my-profile/posts" => Some(MyProfilePart::Posts),
+        "my-profile/posts/add-album" => Some(MyProfilePart::NewAlbum),
+        "my-profile/archived-posts" => Some(MyProfilePart::Archive),
+        "my-profile/gifts" => Some(MyProfilePart::Gifts),
+        _ => None,
+    }
+}
+
 /// Action returned by [`dispatch_deep_link`] for [`crate::window::controller::WindowController`]
 /// to present modals, toasts, compose prefills, WebView/Instant View, or auxiliary overlays.
 #[derive(Debug)]
@@ -1151,6 +1163,8 @@ pub enum DeepLinkOutcome {
     NotTelegram,
     /// Handled entirely via [`SessionController`] navigation state.
     Handled,
+    /// "My Profile" is open: go to a part of it.
+    OpenMyProfilePart(MyProfilePart),
     /// Handled navigation and also pre-fill the active chat's compose text.
     PrefillCompose {
         /// Destination peer ID.
@@ -1271,8 +1285,13 @@ pub fn question_of_link(uri: &str) -> Option<LinkQuestion> {
         {
             Some(LinkQuestion::WallPaper(info.slug_or_color))
         }
-        DeepLink::ContactToken { token, .. } if !token.is_empty() => {
-            Some(LinkQuestion::ContactToken(token))
+        DeepLink::ContactToken {
+            token,
+            no_paid_token,
+        } if !token.is_empty() => Some(LinkQuestion::ContactToken(token, no_paid_token)),
+        DeepLink::ConfirmPhone { hash, .. } => Some(LinkQuestion::PhoneCode(hash)),
+        DeepLink::Router(RouterDeepLink::NewBot { manager, .. }) if !manager.is_empty() => {
+            name(manager, None)
         }
         _ => None,
     }
@@ -1917,9 +1936,23 @@ fn dispatch_router_link(
                 DeepLinkOutcome::Toast("Saved Messages is unavailable.".to_owned())
             }
         }
-        RouterDeepLink::MyProfile { .. } | RouterDeepLink::QrCode { .. } => {
+        RouterDeepLink::MyProfile { highlight } => {
             if let Some(user) = backend.current_user() {
-                session.show_peer_info(user.id, SectionShow::forward());
+                session.show_my_profile(user.id);
+                let part = highlight.as_deref().and_then(my_profile_part);
+                part.map_or(DeepLinkOutcome::Handled, DeepLinkOutcome::OpenMyProfilePart)
+            } else {
+                DeepLinkOutcome::OpenSettingsSection {
+                    page: SettingsPage::Account,
+                    section: SettingsSection::Information,
+                    highlight: None,
+                    toast: None,
+                }
+            }
+        }
+        RouterDeepLink::QrCode { .. } => {
+            if let Some(user) = backend.current_user() {
+                session.show_my_profile(user.id);
                 DeepLinkOutcome::Handled
             } else {
                 DeepLinkOutcome::OpenSettingsSection {
@@ -2034,7 +2067,8 @@ fn dispatch_resolve_link(
 
     // Profile view (`?profile`)
     if info.resolve_type == ResolveType::Profile {
-        session.show_peer_info(peer_id, SectionShow::forward());
+        let own = backend.current_user().map(|user| user.id);
+        session.show_person(peer_id, own, SectionShow::forward());
         return DeepLinkOutcome::Handled;
     }
 
@@ -2321,8 +2355,8 @@ fn match_settings_exact(path: &str, query_highlight: &Option<String>) -> Option<
         "my-profile/posts/add-album" => Some(RouterDeepLink::MyProfile {
             highlight: hl("my-profile/posts/add-album"),
         }),
-        "my-profile/gifts" => Some(RouterDeepLink::OpenPaymentsOverlay {
-            screen: PaymentsScreen::StarGifts,
+        "my-profile/gifts" => Some(RouterDeepLink::MyProfile {
+            highlight: hl("my-profile/gifts"),
         }),
         "my-profile/archived-posts" => Some(RouterDeepLink::MyProfile {
             highlight: hl("my-profile/archived-posts"),

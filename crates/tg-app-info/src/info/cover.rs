@@ -19,13 +19,20 @@ use tg_ui::userpic::EmptyUserpic;
 use crate::info::backend::{InfoPeerKind, PeerProfile, ProfileBalanceInfo};
 use crate::info::balance_pill::{BalancePillClick, ProfileBalancePill};
 use crate::info::birthday_effect::ProfileBirthdayEffect;
+use crate::info::cover_look::{
+    CoverInk, is_night, paint_background, paint_pattern, paint_rating, paint_ring, rating_width,
+};
 use crate::info::strings;
+use tg_app_core::core_types::video_userpic::{DialogVideoUserpic, paint_dialog_userpic};
+use tg_app_core::info::own_profile::CoverLook;
 
 /// Events emitted by [`ProfileCover::show`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CoverAction {
     /// Clicked the avatar circle (opens photo viewer or photo crop editor).
     AvatarClicked,
+    /// "Open Photo" in the menu of the avatar.
+    OpenPhoto,
     /// Clicked the TON or Stars `info_profile_balance_pill` (`info_profile_balance_pill.cpp`).
     BalancePillClicked(BalancePillClick),
     /// Requested reporting this peer's profile photo (`account.reportProfilePhoto`).
@@ -66,6 +73,20 @@ pub enum CoverButton {
     Gift,
     /// `lng_profile_action_short_leave`.
     Leave,
+    /// `lng_profile_set_photo_button`, on "My Profile".
+    SetPhoto,
+    /// `lng_story_add_button`, on "My Profile".
+    AddStory,
+    /// `lng_profile_action_short_edit_info`, on "My Profile".
+    EditInfo,
+}
+
+/// The cover of the own profile: a person with a photo, colours and stories, not the bookmark.
+pub(super) struct CoverFace<'a> {
+    /// How the person made it look.
+    pub look: &'a CoverLook,
+    /// The photo, when it is a video.
+    pub video: Option<&'a mut DialogVideoUserpic>,
 }
 
 impl CoverButton {
@@ -80,6 +101,9 @@ impl CoverButton {
             Self::VideoChat { live_stream: false } => tr::lng_profile_action_short_video_chat(),
             Self::Gift => tr::lng_profile_action_short_gift(),
             Self::Leave => tr::lng_profile_action_short_leave(),
+            Self::SetPhoto => tr::lng_profile_set_photo_button(),
+            Self::AddStory => tr::lng_story_add_button(),
+            Self::EditInfo => tr::lng_profile_action_short_edit_info(),
         }
     }
 
@@ -93,6 +117,9 @@ impl CoverButton {
             Self::VideoChat { .. } => st::info_profile_top_bar_action_live_stream,
             Self::Gift => st::info_profile_top_bar_action_gift,
             Self::Leave => st::info_profile_top_bar_action_leave,
+            Self::SetPhoto => st::info_profile_top_bar_action_set_photo,
+            Self::AddStory => st::info_profile_top_bar_action_story,
+            Self::EditInfo => st::info_profile_top_bar_action_edit_info,
         }
     }
 }
@@ -196,7 +223,6 @@ impl ProfileCover {
 
     /// Draws the 7.4 profile top bar: centered `infoProfileTopBarPhotoSize` avatar, 14 px
     /// semibold name, status, and `buttons` as rounded `TopBarActionButton`s.
-    #[allow(clippy::too_many_lines)]
     pub fn show_with_buttons(
         ui: &mut Ui,
         peer: &PeerProfile,
@@ -206,6 +232,33 @@ impl ProfileCover {
         has_active_photo_ref: bool,
         buttons: &[CoverButton],
     ) -> Option<CoverAction> {
+        Self::show_face(
+            ui,
+            peer,
+            colors,
+            birthday_effect,
+            balance,
+            has_active_photo_ref,
+            buttons,
+            None,
+        )
+    }
+
+    /// [`Self::show_with_buttons`]; `face` is the own account shown as a person.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub(super) fn show_face(
+        ui: &mut Ui,
+        peer: &PeerProfile,
+        colors: &dyn Colors,
+        birthday_effect: Option<&mut ProfileBirthdayEffect>,
+        balance: Option<&ProfileBalanceInfo>,
+        has_active_photo_ref: bool,
+        buttons: &[CoverButton],
+        mut face: Option<CoverFace<'_>>,
+    ) -> Option<CoverAction> {
+        let is_bookmark = peer.kind == InfoPeerKind::SavedMessages && face.is_none();
+        let look = face.as_ref().map(|face| face.look);
+        let ink = CoverInk::new(look, colors);
         let mut action = None;
         let width = ui.available_width().max(200.0);
         let buttons_h = px(st::info_profile_top_bar_action_buttons_height);
@@ -221,8 +274,12 @@ impl ProfileCover {
         ui.painter().rect_filled(
             Rect::from_min_max(Pos2::new(rect.left(), bg_top), rect.max),
             CornerRadius::ZERO,
-            colors.color("boxDividerBg"),
+            ink.edge.unwrap_or_else(|| colors.color("boxDividerBg")),
         );
+        let night = is_night(colors);
+        if let Some(set) = look.and_then(|look| look.colors(night)) {
+            paint_background(ui.painter(), rect, set);
+        }
 
         // Avatar (`infoProfileTopBarPhotoSize` at `infoProfileTopBarPhotoTop`, centered).
         let av_size = px(st::info_profile_top_bar_photo_size);
@@ -239,7 +296,9 @@ impl ProfileCover {
             Sense::click(),
         );
         av_resp.widget_info(|| {
-            let label = if peer.can_edit {
+            let label = if face.is_some() {
+                tr::lng_mediaview_profile_photo()
+            } else if peer.can_edit {
                 strings::COVER_EDIT_OVERLAY.to_owned()
             } else {
                 tg_lang::tr::lng_profile_open_photo()
@@ -249,13 +308,28 @@ impl ProfileCover {
         if av_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        if peer.kind == InfoPeerKind::SavedMessages {
+        if let Some(emoji_id) = look.and_then(|look| look.pattern_emoji_id) {
+            let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+            paint_pattern(&painter, av_rect, emoji_id, ink.edge.is_some(), night);
+        }
+        if is_bookmark {
             EmptyUserpic::paint_saved_messages(ui.painter(), av_rect, colors);
         } else {
             EmptyUserpic::for_color_index(peer.color_index, &peer.title, colors)
                 .paint_circle_or_photo(ui.painter(), av_rect, peer.id.0);
         }
-        if av_resp.hovered() && peer.can_edit {
+        if let Some(video) = face.as_mut().and_then(|face| face.video.as_deref_mut()) {
+            let (now_ms, paused) = ui
+                .ctx()
+                .input(|i| ((i.time * 1000.0).max(0.0) as u64, !i.focused));
+            let painter = ui.painter();
+            paint_dialog_userpic(ui, painter, av_rect, Some(video), now_ms, paused, |_, _| {});
+        }
+        let look = face.as_ref().map(|face| face.look);
+        if let Some(look) = look {
+            paint_ring(ui.painter(), av_rect, look, colors);
+        }
+        if av_resp.hovered() && peer.can_edit && face.is_none() {
             ui.painter().circle_filled(
                 av_rect.center(),
                 av_size * 0.5,
@@ -275,6 +349,13 @@ impl ProfileCover {
         av_resp.context_menu(|ui| {
             let unavailable_tip = "Profile photo metadata is not loaded yet.";
             if peer.kind == InfoPeerKind::SavedMessages {
+                if face.is_some()
+                    && has_active_photo_ref
+                    && ui.button(tr::lng_profile_open_photo()).clicked()
+                {
+                    action = Some(CoverAction::OpenPhoto);
+                    ui.close();
+                }
                 let resp = ui.add_enabled(
                     has_active_photo_ref,
                     egui::Button::new("Delete Profile Photo"),
@@ -315,7 +396,7 @@ impl ProfileCover {
             px(st::info_top_bar_title.style.font.size),
             family_semibold(),
         );
-        let bold_fg = colors.color("windowBoldFg");
+        let bold_fg = ink.title;
         // `Info::Profile::BadgeContentForPeer`: the premium badge shows the emoji status when
         // there is one, else the star for a Premium peer without the verified check.
         let status_badge = peer.emoji_status_id.is_some() || (peer.premium && !peer.verified);
@@ -378,7 +459,8 @@ impl ProfileCover {
                         icon_rect.center(),
                         Vec2::splat(crate::dialogs::emoji_status::CUSTOM_EMOJI_SIZE as f32),
                     ),
-                    colors.color("profileVerifiedCheckBg"),
+                    ink.edge
+                        .map_or_else(|| colors.color("profileVerifiedCheckBg"), |_| ink.title),
                     ui.ctx().input(|i| i.time),
                     crate::dialogs::emoji_status::StatusLoops::Forever,
                 )
@@ -417,19 +499,21 @@ impl ProfileCover {
         }
 
         // Status (`infoProfileCover.status`) centered at `infoProfileTopBarStatusTop`.
-        let status_fg = if peer.is_online {
+        let status_fg = if peer.is_online && ink.edge.is_none() {
             colors.color("windowActiveTextFg")
         } else {
-            colors.color("windowSubTextFg")
+            ink.status
         };
-        let status_text = if peer.kind == InfoPeerKind::SavedMessages {
+        let status_text = if is_bookmark {
             String::new()
         } else {
             peer.status.clone()
         };
-        ui.painter().text(
+        let rating = look.and_then(|look| look.rating_level);
+        let shift = rating.map_or(0.0, |_| rating_width());
+        let status = ui.painter().text(
             Pos2::new(
-                rect.center().x,
+                rect.center().x + shift / 2.0,
                 rect.min.y + px(st::info_profile_top_bar_status_top),
             ),
             Align2::CENTER_TOP,
@@ -437,6 +521,15 @@ impl ProfileCover {
             FontId::new(font_id_from_style(st::normal_font).size, family_regular()),
             status_fg,
         );
+        if let Some(level) = rating {
+            let at = Pos2::new(status.left() - shift, status.top());
+            let shape = paint_rating(ui.painter(), at, level, ink.edge, colors);
+            let id = ui.make_persistent_id(("info_cover_rating", peer.id.0));
+            let name = tr::lng_boost_level(i64::from(level));
+            let resp = ui.interact(shape, id, Sense::hover());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+            resp.on_hover_text(&name);
+        }
 
         // Action buttons (`infoProfileTopBarActionButtonsPadding`, `...ButtonsSpace`).
         if !buttons.is_empty() {
@@ -453,7 +546,8 @@ impl ProfileCover {
                     Pos2::new(left + idx as f32 * (button_w + space), top),
                     Vec2::new(button_w, size),
                 );
-                let resp = paint_action_button(ui, r, *button, peer.muted, idx, colors);
+                let resp =
+                    paint_action_button(ui, r, *button, peer.muted, (idx, ink.button), colors);
                 if resp.clicked() {
                     action = Some(CoverAction::Button(*button));
                 } else if resp.secondary_clicked() && *button == CoverButton::Mute {
@@ -504,7 +598,7 @@ fn paint_action_button(
     rect: Rect,
     button: CoverButton,
     muted: bool,
-    idx: usize,
+    (idx, over_colors): (usize, Option<(Color32, Color32)>),
     colors: &dyn Colors,
 ) -> egui::Response {
     let label = button.label(muted);
@@ -521,7 +615,7 @@ fn paint_action_button(
     let window_bg = colors.color("windowBg");
     let night =
         u32::from(window_bg.r()) + u32::from(window_bg.g()) + u32::from(window_bg.b()) < 384;
-    if !night {
+    if !night && over_colors.is_none() {
         ui.painter().rect_filled(
             rect.expand(1.0),
             CornerRadius::same((radius + 1.0) as u8),
@@ -535,7 +629,10 @@ fn paint_action_button(
     }
     // `boxBg` at `1 - infoProfileTopBarActionButtonBgOpacity` in both themes.
     let box_bg = colors.color("boxBg");
-    let bg = Color32::from_rgba_unmultiplied(box_bg.r(), box_bg.g(), box_bg.b(), 214);
+    let bg = over_colors.map_or_else(
+        || Color32::from_rgba_unmultiplied(box_bg.r(), box_bg.g(), box_bg.b(), 214),
+        |(bg, _)| bg,
+    );
     ui.painter()
         .rect_filled(rect, CornerRadius::same(radius as u8), bg);
     if resp.hovered() {
@@ -545,7 +642,7 @@ fn paint_action_button(
             colors.color("windowBgRipple").gamma_multiply(0.5),
         );
     }
-    let fg = colors.color("windowBoldFg");
+    let fg = over_colors.map_or_else(|| colors.color("windowBoldFg"), |(_, fg)| fg);
     let icon_size = px(st::info_profile_top_bar_action_button_icon_size);
     let icon_rect = Rect::from_min_size(
         Pos2::new(

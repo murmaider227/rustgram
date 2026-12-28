@@ -69,14 +69,17 @@ use crate::convert::{
     to_data_peer, unix_to_local_datetime,
 };
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::money::{Money, Paid, Shown, Trace, before_paying, pay_from_balance, pay_once};
+use crate::preview_text::peer_real_name;
 use crate::session::LiveSession;
 use tg_app_core::payments::backend::{
-    BoostsGiveawayBundle, CatalogGiftItem, CheckoutBundle, CreditsOverviewBundle, GiveawayInfoItem,
-    PaidMediaPreview, PaidReactionContext, PassportBackend, PassportSessionBundle,
-    PassportUnlockResult, PassportVerificationChallenge, PaymentSubmitOutcome, PaymentsBackend,
-    PremiumFeatureItem, PremiumInvoicePreview, PremiumPromoBundle, ReceivedGiftAction,
-    ReceivedGiftItem, StarGiftsBundle, ValidatedInfoResult,
+    BoostsGiveawayBundle, CatalogGiftItem, CheckoutBundle, CreditsOverviewBundle, GiftOrder,
+    GiveawayInfoItem, PaidMediaPreview, PaidReactionContext, PassportBackend, PassportJob,
+    PassportSessionBundle, PassportUnlockResult, PassportVerificationChallenge,
+    PaymentSubmitOutcome, PaymentsBackend, PaymentsJob, PremiumFeatureItem, PremiumInvoicePreview,
+    PremiumPromoBundle, ReceivedGiftAction, ReceivedGiftItem, StarGiftsBundle, ValidatedInfoResult,
 };
+use tg_app_core::payments::marketplace_backend::StarGiftsMarketplaceBackend;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// Default timeout for synchronous payments & passport RPC invocations.
@@ -152,33 +155,90 @@ struct ActiveCheckoutState {
     is_stars_form: bool,
 }
 
+/// What the payments screen is about now.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PaymentTargets {
+    boosts_channel_peer: Option<PeerId>,
+    giveaway_target: Option<(PeerId, MsgId)>,
+    paid_media_target: Option<(PeerId, MsgId)>,
+    gift_recipient: Option<PeerId>,
+}
+
 /// Per-session state for Payments & Passport screens.
 #[derive(Default)]
 struct PaymentsLiveState {
-    active_checkout: Option<ActiveCheckoutState>,
+    /// The invoices that are open, the last loaded one at the end.
+    checkouts: Vec<ActiveCheckoutState>,
     /// Cached temporary 2FA password `(bytes, valid_until)` (`main/main_session.cpp`).
     tmp_password: Option<(Vec<u8>, i32)>,
     http_client: Option<Arc<dyn HttpClient + Send + Sync>>,
     received_gifts: HashMap<u64, SavedStarGift>,
     pending_transfer_recipient: Option<String>,
-    boosts_channel_peer: Option<PeerId>,
-    giveaway_target: Option<(PeerId, MsgId)>,
-    paid_media_target: Option<(PeerId, MsgId)>,
-    gift_recipient: Option<PeerId>,
+    targets: PaymentTargets,
     passport_request: Option<FormRequest>,
-    passport_controller: Option<PassportController>,
+    /// The forms that are open, with their numbers; the last one at the end.
+    passport_forms: Vec<(u64, PassportController)>,
+    last_passport_form: u64,
     /// Cached `help.getPassportConfig` country-to-language map (`passport_form_controller.cpp`).
     passport_config: PassportConfig,
-    passport_bot_name: String,
-    passport_bot_username: String,
     cached_stars_balance: Option<i64>,
     /// Stars of payments without an answer: they are off the shown balance already.
     stars_on_their_way: i64,
     cached_ton_nanos: Option<i64>,
     random_seq: u64,
+    /// Payments on their way or without an answer.
+    money: Money,
+}
+
+/// So many invoices stay open.
+const MAX_CHECKOUTS: usize = 8;
+/// So many Passport forms stay open.
+const MAX_PASSPORT_FORMS: usize = 4;
+
+/// What work for a Passport form in the background is about.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PassportWork {
+    form: Option<u64>,
+    request: Option<FormRequest>,
+}
+
+/// The Passport form this session works for, and its number.
+fn passport_form(live: &LiveSession) -> Result<(u64, PassportController), String> {
+    let number = live.passport.as_ref().and_then(|work| work.form);
+    with_payments_state(live, |st| {
+        let mut forms = st.passport_forms.iter().rev();
+        forms
+            .find(|(of, _)| number.is_none_or(|number| number == *of))
+            .cloned()
+    })
+    .ok_or_else(|| "No active Passport authorization form.".to_owned())
+}
+
+/// Keeps what became of the form `number`, unless it was declined meanwhile.
+fn keep_passport_form(live: &LiveSession, number: u64, form: PassportController) {
+    with_payments_state(live, |st| {
+        let mut forms = st.passport_forms.iter_mut();
+        if let Some((_, kept)) = forms.find(|(of, _)| *of == number) {
+            *kept = form;
+        }
+    });
 }
 
 impl PaymentsLiveState {
+    fn checkout(&mut self, invoice_id: &str) -> Option<&mut ActiveCheckoutState> {
+        let mut open = self.checkouts.iter_mut();
+        open.find(|open| open.invoice_id == invoice_id)
+    }
+
+    fn keep_checkout(&mut self, state: ActiveCheckoutState) {
+        self.checkouts
+            .retain(|open| open.invoice_id != state.invoice_id);
+        if self.checkouts.len() >= MAX_CHECKOUTS {
+            self.checkouts.remove(0);
+        }
+        self.checkouts.push(state);
+    }
+
     fn next_random_id(&mut self) -> i64 {
         let now = now_unix_i32() as u64;
         self.random_seq = self.random_seq.wrapping_add(1);
@@ -199,16 +259,34 @@ fn payments_state_registry() -> &'static Mutex<HashMap<usize, PaymentsStateEntry
 fn with_payments_state<R>(live: &LiveSession, f: impl FnOnce(&mut PaymentsLiveState) -> R) -> R
 where
 {
-    let key = Arc::as_ptr(live.bridge_state()) as usize;
+    with_state_of(live.bridge_state(), f)
+}
+
+fn with_state_of<R>(
+    session: &Arc<LiveBridgeState>,
+    f: impl FnOnce(&mut PaymentsLiveState) -> R,
+) -> R {
+    let key = Arc::as_ptr(session) as usize;
     let mut map = payments_state_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     map.retain(|_, entry| entry.owner.strong_count() > 0);
     let entry = map.entry(key).or_insert_with(|| PaymentsStateEntry {
-        owner: Arc::downgrade(live.bridge_state()),
+        owner: Arc::downgrade(session),
         state: PaymentsLiveState::default(),
     });
     f(&mut entry.state)
+}
+
+/// What the question in this thread is about: another screen may have been opened meanwhile.
+fn payment_targets(live: &LiveSession) -> PaymentTargets {
+    live.payment_targets
+        .unwrap_or_else(|| with_payments_state(live, |st| st.targets))
+}
+
+/// The payments of the session that are not settled.
+pub(crate) fn with_money<R>(live: &LiveSession, f: impl FnOnce(&mut Money) -> R) -> R {
+    with_payments_state(live, |st| f(&mut st.money))
 }
 
 fn credits_amount_to_nanos(amount: CreditsAmount) -> i64 {
@@ -241,6 +319,35 @@ async fn ask_own_stars(live: LiveSession) {
     }
 }
 
+/// Takes the balance the server sends by itself (`updateStarsBalance`); returns whether it did.
+pub(crate) fn take_pushed_balance(
+    session: &Arc<LiveBridgeState>,
+    updates: &tl_enums::Updates,
+) -> bool {
+    let list = match updates {
+        tl_enums::Updates::Updates(u) => &u.updates[..],
+        tl_enums::Updates::Combined(u) => &u.updates[..],
+        tl_enums::Updates::UpdateShort(u) => std::slice::from_ref(&u.update),
+        _ => &[],
+    };
+    let mut taken = false;
+    for update in list {
+        let tl_enums::Update::StarsBalance(update) = update else {
+            continue;
+        };
+        taken = true;
+        let balance = CreditsAmount::from_tl(&update.balance);
+        with_state_of(session, |st| {
+            if balance.is_ton() {
+                st.cached_ton_nanos = Some(credits_amount_to_nanos(balance));
+            } else {
+                st.cached_stars_balance = Some((balance.whole() - st.stars_on_their_way).max(0));
+            }
+        });
+    }
+    taken
+}
+
 /// Records the signed-in account's latest TON balance into the shared payments cache.
 pub(crate) fn record_self_ton_balance(live: &LiveSession, amount: CreditsAmount) {
     with_payments_state(live, |st| {
@@ -250,7 +357,7 @@ pub(crate) fn record_self_ton_balance(live: &LiveSession, amount: CreditsAmount)
 
 #[cfg(test)]
 pub(crate) fn set_boosts_channel(live: &LiveSession, channel: PeerId) {
-    with_payments_state(live, |st| st.boosts_channel_peer = Some(channel));
+    with_payments_state(live, |st| st.targets.boosts_channel_peer = Some(channel));
 }
 
 /// Returns the cached self profile Stars/TON balance if the payments layer has already loaded it.
@@ -313,29 +420,47 @@ where
     })
 }
 
-/// Pays `invoice` with `payments.sendStarsForm` and applies the answer: it holds the unlocked post
-/// or the sent gift, which the server does not send again.
-fn pay_with_stars(
+fn invoke_within<R>(live: &LiveSession, req: R, limit: Duration) -> Result<R::Return, String>
+where
+    R: tg_tl::RemoteCall + Send + Sync + 'static,
+    R::Return: Send + 'static,
+{
+    let rpc = live.runtime().rpc().clone();
+    block_on_runtime(live.runtime().tokio_handle(), async move {
+        with_rpc_timeout(limit, async move { rpc.invoke(&req).await }).await
+    })
+}
+
+/// What pays an invoice.
+enum SubmitRequest {
+    Stars(Box<tl_fns::payments::SendStarsForm>),
+    Card(Box<tl_fns::payments::SendPaymentForm>),
+}
+
+/// Where the server shows that the invoice `id` is paid; `stars` is its price, unless a card pays.
+fn invoice_trace(
     live: &LiveSession,
-    form_id: i64,
-    invoice: tl_enums::InputInvoice,
-) -> Result<(), String> {
-    let result = invoke_rpc(live, tl_fns::payments::SendStarsForm { form_id, invoice })?;
-    match PaymentForm::apply_payment_result_tl(result) {
-        PaymentResultOutcome::Finished(updates) => {
-            let _ = live.apply_updates_to_session(&updates);
-            Ok(())
-        }
-        PaymentResultOutcome::VerificationNeeded { .. } => {
-            Err("The payment needs a verification that is not supported.".to_owned())
-        }
+    invoice: &tl_enums::InputInvoice,
+    id: &str,
+    stars: Option<i64>,
+) -> Trace {
+    if let tl_enums::InputInvoice::Slug(link) = invoice {
+        return Trace::Link {
+            slug: link.slug.clone(),
+            stars: stars.and_then(|price| before_paying(live, price).ok()),
+        };
     }
+    let mut numbers = id.trim().trim_start_matches("msg:").splitn(2, ':');
+    let peer = numbers.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let msg = numbers.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let (peer, msg) = live.home(PeerId(peer), MsgId(msg));
+    Trace::Message(peer.0, msg.0)
 }
 
 /// The channel the Boosts screen was opened for; an error when the session does not know it, so that
 /// no channel with the same title takes its place.
 fn known_boosts_channel(live: &LiveSession) -> Result<Option<DataPeerId>, String> {
-    let Some(channel) = with_payments_state(live, |st| st.boosts_channel_peer) else {
+    let Some(channel) = payment_targets(live).boosts_channel_peer else {
         return Ok(None);
     };
     let channel = to_data_peer(channel);
@@ -447,6 +572,42 @@ fn saved_gift_to_input(
 /// Boosts and giveaways belong to a channel that was chosen, never to the first one known.
 pub(crate) const NO_CHANNEL: &str = "Choose a channel or group first.";
 
+/// The known peer that a field of a payments screen names: `peer:<id>`, `@username`, or a title. A
+/// title says nothing about who it is: anyone can take the name, or the user name, of a friend.
+pub(crate) fn named_peer(
+    live: &LiveSession,
+    name: &str,
+    is_wanted: impl Fn(DataPeerId) -> bool + Send + Sync,
+) -> Result<Option<DataPeerId>, String> {
+    let name = name.trim();
+    if let Some(id) = name.strip_prefix("peer:").and_then(|id| id.parse().ok()) {
+        return Ok(Some(DataPeerId(id)));
+    }
+    let username = name.trim_start_matches('@');
+    let found = read_session(live, |s| {
+        let has_name = |id: &DataPeerId| {
+            let Some(peer) = s.peer(*id).filter(|_| is_wanted(*id)) else {
+                return false;
+            };
+            let user = peer.as_user().map(|user| user.usernames.username());
+            let channel = peer.as_channel().map(|c| c.usernames.username());
+            let known = user.or(channel).unwrap_or_default();
+            known.eq_ignore_ascii_case(username)
+                || (!name.starts_with('@') && peer.name().eq_ignore_ascii_case(name))
+        };
+        let mut peers = known_peer_ids(s);
+        peers.retain(has_name);
+        peers
+    });
+    match found[..] {
+        [] => Ok(None),
+        [only] => Ok(Some(only)),
+        _ => Err(format!(
+            "Several chats are called \"{name}\": write the @username."
+        )),
+    }
+}
+
 fn resolve_peer_by_name(
     live: &LiveSession,
     recipient: &str,
@@ -455,23 +616,8 @@ fn resolve_peer_by_name(
     if cleaned.is_empty() {
         return Ok(tl_enums::InputPeer::Self_);
     }
-    let local = read_session(live, |s| {
-        for pid in known_peer_ids(s) {
-            if let Some(peer) = s.peer(pid) {
-                let matches_title = peer.name().eq_ignore_ascii_case(cleaned);
-                let matches_uname = peer
-                    .as_user()
-                    .is_some_and(|u| u.usernames.username().eq_ignore_ascii_case(cleaned))
-                    || peer
-                        .as_channel()
-                        .is_some_and(|c| c.usernames.username().eq_ignore_ascii_case(cleaned));
-                if matches_title || matches_uname {
-                    return Some(input_peer_for(s, pid));
-                }
-            }
-        }
-        None
-    });
+    let local = named_peer(live, recipient, |_| true)?;
+    let local = local.map(|peer| read_session(live, |s| input_peer_for(s, peer)));
     if let Some(ip) = local
         && !matches!(ip, tl_enums::InputPeer::Empty)
     {
@@ -639,10 +785,32 @@ impl LiveSession {
         }
     }
 
+    /// Runs what a payments screen asks, about what the screen shows now.
+    pub(crate) fn run_payment_work<J: Send + 'static>(
+        &self,
+        job: J,
+        run: impl FnOnce(J, &mut Self) + Send + 'static,
+    ) -> Option<J> {
+        let targets = payment_targets(self);
+        self.run_with_session(None, job, move |job, live| {
+            live.payment_targets = Some(targets);
+            run(job, live);
+        })
+    }
+
+    /// What the next questions are about. Work in the background has targets of its own: another
+    /// window may show another post or channel.
+    fn change_targets(&mut self, change: impl FnOnce(&mut PaymentTargets)) {
+        match &mut self.payment_targets {
+            Some(targets) => change(targets),
+            None => with_payments_state(self, |st| change(&mut st.targets)),
+        }
+    }
+
     /// Sets the target channel peer inspected by [`PaymentsBackend::load_boosts_giveaway`].
     pub fn set_boosts_channel_peer(&self, peer_id: PeerId) {
         with_payments_state(self, |st| {
-            st.boosts_channel_peer = Some(peer_id);
+            st.targets.boosts_channel_peer = Some(peer_id);
         });
     }
 
@@ -650,7 +818,7 @@ impl LiveSession {
     /// inside [`PaymentsBackend::load_boosts_giveaway`].
     pub fn set_giveaway_target(&self, peer_id: PeerId, msg_id: MsgId) {
         with_payments_state(self, |st| {
-            st.giveaway_target = Some((peer_id, msg_id));
+            st.targets.giveaway_target = Some((peer_id, msg_id));
         });
     }
 
@@ -738,7 +906,23 @@ pub(crate) fn obtain_tmp_password(
 
 /// Looks up a received Star Gift cached by [`PaymentsBackend::load_star_gifts`].
 pub(crate) fn cached_received_gift(live: &LiveSession, gift_id: u64) -> Option<SavedStarGift> {
-    with_payments_state(live, |st| st.received_gifts.get(&gift_id).cloned())
+    with_payments_state(live, |st| {
+        SavedStarGift::find_copy(st.received_gifts.values(), gift_id).cloned()
+    })
+}
+
+/// The received gifts that are known.
+pub(crate) fn received_gifts(live: &LiveSession) -> Vec<SavedStarGift> {
+    with_payments_state(live, |st| st.received_gifts.values().cloned().collect())
+}
+
+/// Notes the pins of the received gifts.
+pub(crate) fn set_received_pins(live: &LiveSession, pinned: &[u64]) {
+    with_payments_state(live, |st| {
+        for (key, gift) in &mut st.received_gifts {
+            gift.pinned = pinned.contains(key);
+        }
+    });
 }
 
 /// Removes a received Star Gift from the [`PaymentsBackend`] cache (e.g. after delete/withdraw).
@@ -753,24 +937,13 @@ fn resolve_user_for_stars_gift(
     recipient: &str,
 ) -> Result<(DataUserId, tl_enums::InputUser), String> {
     let cleaned = recipient.trim().trim_start_matches('@');
-    let local = read_session(live, |s| {
-        for pid in known_peer_ids(s) {
-            if let Some(peer) = s.peer(pid)
-                && let Some(u) = peer.as_user()
-                && (u.usernames.username().eq_ignore_ascii_case(cleaned)
-                    || peer.name().eq_ignore_ascii_case(cleaned))
-                && let Some(uid) = pid.to_user()
-            {
-                let iu = input_user_for(s, uid);
-                if !matches!(iu, tl_enums::InputUser::Empty) {
-                    return Some((uid, iu));
-                }
-            }
+    if let Some(uid) =
+        named_peer(live, recipient, DataPeerId::is_user)?.and_then(DataPeerId::to_user)
+    {
+        let user = read_session(live, |s| input_user_for(s, uid));
+        if !matches!(user, tl_enums::InputUser::Empty) {
+            return Ok((uid, user));
         }
-        None
-    });
-    if let Some(found) = local {
-        return Ok(found);
     }
     let tl_enums::contacts::ResolvedPeer::ResolvedPeer(resolved) = invoke_rpc(
         live,
@@ -803,20 +976,28 @@ impl PaymentsBackend for LiveSession {
         false
     }
 
+    fn run_payments_later(&mut self, job: PaymentsJob) -> Option<PaymentsJob> {
+        self.run_payment_work(job, |job, live| job(live))
+    }
+
+    fn use_checkout(&mut self, invoice_id: &str) {
+        self.checkout = Some(invoice_id.to_owned());
+    }
+
     fn set_paid_media_target(&mut self, peer_id: PeerId, msg_id: MsgId) {
         let (peer_id, msg_id) = self.home(peer_id, msg_id);
-        with_payments_state(self, |st| st.paid_media_target = Some((peer_id, msg_id)));
+        self.change_targets(|targets| targets.paid_media_target = Some((peer_id, msg_id)));
     }
 
     fn set_boosts_target(&mut self, peer_id: PeerId, giveaway: Option<MsgId>) {
-        self.set_boosts_channel_peer(peer_id);
-        with_payments_state(self, |st| {
-            st.giveaway_target = giveaway.map(|msg_id| (peer_id, msg_id));
+        self.change_targets(|targets| {
+            targets.boosts_channel_peer = Some(peer_id);
+            targets.giveaway_target = giveaway.map(|msg_id| (peer_id, msg_id));
         });
     }
 
     fn set_gift_recipient(&mut self, peer_id: Option<PeerId>) {
-        with_payments_state(self, |st| st.gift_recipient = peer_id);
+        self.change_targets(|targets| targets.gift_recipient = peer_id);
     }
 
     fn load_checkout_form(&self, invoice_id: &str) -> Result<CheckoutBundle, String> {
@@ -890,7 +1071,7 @@ impl PaymentsBackend for LiveSession {
         let url = form.details.url.clone();
 
         with_payments_state(self, |st| {
-            st.active_checkout = Some(ActiveCheckoutState {
+            st.keep_checkout(ActiveCheckoutState {
                 invoice_id: invoice_id.to_owned(),
                 input_invoice,
                 form: form.clone(),
@@ -913,16 +1094,12 @@ impl PaymentsBackend for LiveSession {
         info: &RequestedInformation,
     ) -> Result<ValidatedInfoResult, String> {
         let (mut form, input_invoice, is_stars_form) = with_payments_state(self, |st| {
-            if let Some(ref active) = st.active_checkout
-                && active.invoice_id == invoice_id
-            {
-                return Some((
-                    active.form.clone(),
-                    active.input_invoice.clone(),
-                    active.is_stars_form,
-                ));
-            }
-            None
+            let open = st.checkout(invoice_id)?;
+            Some((
+                open.form.clone(),
+                open.input_invoice.clone(),
+                open.is_stars_form,
+            ))
         })
         .map(Ok)
         .unwrap_or_else(|| {
@@ -941,7 +1118,7 @@ impl PaymentsBackend for LiveSession {
         };
 
         with_payments_state(self, |st| {
-            st.active_checkout = Some(ActiveCheckoutState {
+            st.keep_checkout(ActiveCheckoutState {
                 invoice_id: invoice_id.to_owned(),
                 input_invoice,
                 form,
@@ -956,12 +1133,15 @@ impl PaymentsBackend for LiveSession {
         details: &UncheckedCardDetails,
         save_on_server: bool,
     ) -> Result<NewCredentials, String> {
-        let form = with_payments_state(self, |st| {
-            st.active_checkout.as_ref().map(|a| a.form.clone())
+        // Another invoice may have been opened since: its shop must not get this card.
+        let open = with_payments_state(self, |st| match &self.checkout {
+            Some(invoice) => st.checkout(invoice).cloned(),
+            None => st.checkouts.last().cloned(),
         });
-        let form = form.ok_or_else(|| {
+        let open = open.ok_or_else(|| {
             "No active payment form loaded; call load_checkout_form first.".to_owned()
         })?;
+        let form = open.form;
         form.validate_card_local(details, current_year_month())
             .map_err(|e| e.id)?;
         let http = self.ensure_payment_http_client()?;
@@ -1039,8 +1219,8 @@ impl PaymentsBackend for LiveSession {
         };
 
         with_payments_state(self, |st| {
-            if let Some(ref mut active) = st.active_checkout {
-                let _ = active.form.set_payment_credentials(creds.clone());
+            if let Some(open) = st.checkout(&open.invoice_id) {
+                let _ = open.form.set_payment_credentials(creds.clone());
             }
         });
         Ok(creds)
@@ -1061,11 +1241,9 @@ impl PaymentsBackend for LiveSession {
     ) -> Result<PaymentSubmitOutcome, String> {
         let tmp_password = cached_valid_tmp_password(self);
         let (mut form, input_invoice, is_stars_form, tmp_password) =
-            with_payments_state(self, |st| (st.active_checkout.clone(), tmp_password)).pipe(
-                |(active, tmp)| -> Result<_, String> {
-                    if let Some(a) = active
-                        && a.invoice_id == invoice_id
-                    {
+            with_payments_state(self, |st| (st.checkout(invoice_id).cloned(), tmp_password)).pipe(
+                |(open, tmp)| -> Result<_, String> {
+                    if let Some(a) = open {
                         return Ok((a.form, a.input_invoice, a.is_stars_form, tmp));
                     }
                     let inv = parse_input_invoice(self, invoice_id)?;
@@ -1088,14 +1266,14 @@ impl PaymentsBackend for LiveSession {
             form.set_tips(tip_amount);
         }
 
-        let payment_result = if is_stars_form || form.invoice.currency == "XTR" {
-            invoke_rpc(
-                self,
-                tl_fns::payments::SendStarsForm {
-                    form_id: form.details.form_id,
-                    invoice: input_invoice,
-                },
-            )?
+        let in_stars = is_stars_form || form.invoice.currency == "XTR";
+        let price = form.invoice.total_amount(form.shipping_options.selected());
+        let invoice = input_invoice.clone();
+        let request = if in_stars {
+            SubmitRequest::Stars(Box::new(tl_fns::payments::SendStarsForm {
+                form_id: form.details.form_id,
+                invoice: input_invoice,
+            }))
         } else {
             // `Form::chooseSavedMethod`: the saved card with this id pays, also after a new one was
             // entered; a title can only mean a saved card while there is no new one.
@@ -1114,41 +1292,51 @@ impl PaymentsBackend for LiveSession {
                 .build_send_payment_form_request(input_invoice, tmp_password.as_deref())
                 .map_err(|e| e.id)?
             {
-                SendPaymentAction::Send(req) => match invoke_rpc(self, *req) {
-                    Ok(res) => res,
-                    Err(err) => {
-                        if is_tmp_password_refused_error(&err) {
-                            clear_tmp_password(self);
-                        }
-                        return Err(err);
-                    }
-                },
+                SendPaymentAction::Send(request) => SubmitRequest::Card(request),
                 SendPaymentAction::TmpPasswordRequired => {
-                    return Err("Temporary 2FA password required for saved card.".to_owned());
+                    return Err(tg_app_core::payments::backend::PASSWORD_EXPIRED.to_owned());
                 }
                 SendPaymentAction::BotTrustRequired { .. } => {
                     return Err("Merchant bot trust confirmation required.".to_owned());
                 }
             }
         };
+        let paid = pay_once(
+            self,
+            invoice_id,
+            &invoice,
+            || {
+                let stars = in_stars.then_some(price);
+                Ok(invoice_trace(self, &invoice, invoice_id, stars))
+            },
+            |limit| match request {
+                SubmitRequest::Stars(request) => invoke_within(self, *request, limit),
+                SubmitRequest::Card(request) => invoke_within(self, *request, limit),
+            },
+        );
+        if let Err(error) = &paid
+            && !in_stars
+            && is_tmp_password_refused_error(error)
+        {
+            clear_tmp_password(self);
+        }
 
         let provider = form.invoice.provider.clone();
-        let total_amount = form.invoice.total_amount(form.shipping_options.selected());
-        let currency = form.invoice.currency.clone();
-
-        match PaymentForm::apply_payment_result_tl(payment_result) {
-            PaymentResultOutcome::Finished(updates) => {
+        let outcome = PaymentSubmitOutcome::Paid {
+            date: now_unix_i32(),
+            total_amount: form.invoice.total_amount(form.shipping_options.selected()),
+            currency: form.invoice.currency.clone(),
+            receipt_id: format!("receipt_{form_id}"),
+        };
+        match paid? {
+            Paid::Now(PaymentResultOutcome::Finished(updates)) => {
                 let _ = self.apply_updates_to_session(&updates);
-                Ok(PaymentSubmitOutcome::Paid {
-                    date: now_unix_i32(),
-                    total_amount,
-                    currency,
-                    receipt_id: format!("receipt_{form_id}"),
-                })
+                Ok(outcome)
             }
-            PaymentResultOutcome::VerificationNeeded { url } => {
+            Paid::Now(PaymentResultOutcome::VerificationNeeded { url }) => {
                 Ok(PaymentSubmitOutcome::VerificationNeeded { url, provider })
             }
+            Paid::Before => Ok(outcome),
         }
     }
 
@@ -1330,32 +1518,20 @@ impl PaymentsBackend for LiveSession {
 
     fn confirm_paid_media(&mut self, _media_id: u64, stars: i64) -> Result<CreditsAmount, String> {
         // `Payments::CheckoutProcess::Start(item)`: the invoice is the message with the media.
-        let (peer_id, msg_id) = with_payments_state(self, |st| st.paid_media_target)
+        let (peer_id, msg_id) = payment_targets(self)
+            .paid_media_target
             .ok_or_else(|| "No paid post to unlock.".to_owned())?;
         let invoice = parse_input_invoice(
             self,
             &format!("msg:{}:{}", to_data_peer(peer_id).0, msg_id.0),
         )?;
-        let tl_form = invoke_rpc(
+        pay_from_balance(
             self,
-            PaymentForm::build_get_payment_form_request(invoice.clone(), None),
+            &format!("post:{}:{}", peer_id.0, msg_id.0),
+            invoice,
+            Shown::Price(CreditsAmount::stars(stars)),
+            || Ok(Trace::Message(peer_id.0, msg_id.0)),
         )?;
-        let tl_enums::payments::PaymentForm::Stars(form) = tl_form else {
-            return Err("This post can't be unlocked with Stars.".to_owned());
-        };
-        let form_id = form.form_id;
-        let tl_enums::Invoice::Invoice(asked) = form.invoice;
-        let price: i64 = asked
-            .prices
-            .iter()
-            .map(|tl_enums::LabeledPrice::LabeledPrice(part)| part.amount)
-            .sum();
-        if price > stars {
-            return Err(format!(
-                "The price has changed: this post costs {price} Stars now."
-            ));
-        }
-        pay_with_stars(self, form_id, invoice)?;
         // The Stars are spent: a balance that does not load must not look like a failed payment.
         let self_pid = read_session(self, Session::self_peer_id);
         let status = invoke_rpc(
@@ -1367,7 +1543,7 @@ impl PaymentsBackend for LiveSession {
             Err(error) => {
                 debug!(%error, "payments.getStarsStatus after a payment failed");
                 let before = with_payments_state(self, |st| st.cached_stars_balance);
-                CreditsAmount::stars((before.unwrap_or(0) - price).max(0))
+                CreditsAmount::stars((before.unwrap_or(0) - stars).max(0))
             }
         };
         record_self_stars_balance(self, balance);
@@ -1381,7 +1557,8 @@ impl PaymentsBackend for LiveSession {
         stars: i32,
         anonymous: bool,
     ) -> Result<CreditsAmount, String> {
-        let (channel, target_peer) = with_payments_state(self, |st| st.boosts_channel_peer)
+        let (channel, target_peer) = payment_targets(self)
+            .boosts_channel_peer
             .map(|p| {
                 (
                     p,
@@ -1507,7 +1684,7 @@ impl PaymentsBackend for LiveSession {
         with_payments_state(self, |st| {
             st.received_gifts.clear();
             for g in &saved_slice.list {
-                st.received_gifts.insert(g.info.id, g.clone());
+                st.received_gifts.insert(g.copy_key(), g.clone());
             }
         });
 
@@ -1525,7 +1702,7 @@ impl PaymentsBackend for LiveSession {
                     let sender_name = if saved.anonymous || saved.from_id == DataPeerId::ZERO {
                         "Anonymous".to_owned()
                     } else {
-                        peer_display_title(s, saved.from_id)
+                        peer_real_name(s, saved.from_id)
                     };
                     ReceivedGiftItem {
                         saved,
@@ -1538,8 +1715,9 @@ impl PaymentsBackend for LiveSession {
         });
 
         // The gift box shows your own name and userpic ("Buy a Gift"), not "Saved Messages".
-        let recipient_pid =
-            with_payments_state(self, |st| st.gift_recipient).map_or(self_pid, to_data_peer);
+        let recipient_pid = payment_targets(self)
+            .gift_recipient
+            .map_or(self_pid, to_data_peer);
         let default_recipient = read_session(self, |s| {
             s.peer(recipient_pid)
                 .map(|p| p.name().to_owned())
@@ -1556,54 +1734,53 @@ impl PaymentsBackend for LiveSession {
         })
     }
 
-    fn send_star_gift(
-        &mut self,
-        gift_id: u64,
-        recipient: &str,
-        message: &str,
-        hide_name: bool,
-        include_upgrade: bool,
-    ) -> Result<String, String> {
+    fn send_star_gift(&mut self, order: &GiftOrder) -> Result<String, String> {
         // The person the box was opened for goes by id: another contact can have the same name.
-        let opened_for = with_payments_state(self, |st| st.gift_recipient).and_then(|peer_id| {
-            read_session(self, |s| {
-                let pid = to_data_peer(peer_id);
-                let same = s.peer(pid)?.name().eq_ignore_ascii_case(recipient.trim());
-                same.then(|| input_peer_for(s, pid))
-            })
-        });
-        let recipient_peer = match opened_for {
-            Some(peer) => peer,
-            None => resolve_peer_by_name(self, recipient)?,
+        let recipient_peer = match order.recipient_id {
+            Some(peer) => read_session(self, |s| input_peer_for(s, to_data_peer(peer))),
+            None => resolve_peer_by_name(self, &order.recipient)?,
         };
-        let msg_tl = (!message.trim().is_empty()).then(|| {
+        if matches!(recipient_peer, tl_enums::InputPeer::Empty) {
+            return Err("The recipient of the gift is not known.".to_owned());
+        }
+        let own = read_session(self, Session::self_peer_id);
+        let to = tg_api::convert::peer_id_from_input_peer(&recipient_peer, own.to_user());
+        let gift_id = order.gift_id;
+        let message = order.message.trim();
+        let msg_tl = (!message.is_empty()).then(|| {
             tl_enums::TextWithEntities::TextWithEntities(tl_types::TextWithEntities {
-                text: message.trim().to_owned(),
+                text: message.to_owned(),
                 entities: Vec::new(),
             })
         });
+        let what = format!("gift:{gift_id}:{recipient_peer:?}");
         let target = InvoiceTarget::StarGift {
             recipient: recipient_peer,
             gift_id: gift_id as i64,
             message: msg_tl,
-            hide_name,
-            include_upgrade,
+            hide_name: order.hide_name,
+            include_upgrade: order.include_upgrade,
         };
         let invoice = target
             .to_input_invoice()
             .ok_or_else(|| "Failed to build Star Gift invoice.".to_owned())?;
-        let tl_form = invoke_rpc(
+        pay_from_balance(
             self,
-            PaymentForm::build_get_payment_form_request(invoice.clone(), None),
+            &what,
+            invoice,
+            Shown::Price(CreditsAmount::stars(order.price)),
+            || {
+                Ok(Trace::Gift {
+                    gift_id,
+                    to: to.0,
+                    spent: before_paying(self, order.price)?,
+                })
+            },
         )?;
-        let form_id = match &tl_form {
-            tl_enums::payments::PaymentForm::StarGift(f) => f.form_id,
-            tl_enums::payments::PaymentForm::Stars(f) => f.form_id,
-            tl_enums::payments::PaymentForm::PaymentForm(f) => f.form_id,
-        };
-        pay_with_stars(self, form_id, invoice)?;
+        let handle = self.runtime().tokio_handle().clone();
+        handle.spawn(ask_own_stars(self.clone()));
         self.bridge_state().notify_ui();
-        Ok(format!("Sent Star Gift #{gift_id} (form #{form_id})."))
+        Ok(format!("Sent Star Gift #{gift_id}."))
     }
 
     fn apply_received_gift_action(
@@ -1611,16 +1788,17 @@ impl PaymentsBackend for LiveSession {
         gift_id: u64,
         action: ReceivedGiftAction,
     ) -> Result<String, String> {
-        let saved = with_payments_state(self, |st| st.received_gifts.get(&gift_id).cloned())
+        let saved = cached_received_gift(self, gift_id)
             .ok_or_else(|| format!("Received Star Gift #{gift_id} not found."))?;
         let stargift = saved_gift_to_input(self, &saved)
             .ok_or_else(|| format!("Gift #{gift_id} has no manageable ID."))?;
 
+        let (key, gift_id) = (saved.copy_key(), saved.info.id);
         match action {
             ReceivedGiftAction::ConvertToStars => {
                 let _ = invoke_rpc(self, build_convert_star_gift(stargift))?;
                 with_payments_state(self, |st| {
-                    st.received_gifts.remove(&gift_id);
+                    st.received_gifts.remove(&key);
                 });
                 Ok(format!("Converted Star Gift #{gift_id} to Stars."))
             }
@@ -1628,7 +1806,7 @@ impl PaymentsBackend for LiveSession {
                 let unsave = !saved.hidden;
                 let _ = invoke_rpc(self, build_save_star_gift(stargift, unsave))?;
                 with_payments_state(self, |st| {
-                    if let Some(entry) = st.received_gifts.get_mut(&gift_id) {
+                    if let Some(entry) = st.received_gifts.get_mut(&key) {
                         entry.hidden = unsave;
                     }
                 });
@@ -1639,19 +1817,7 @@ impl PaymentsBackend for LiveSession {
                 })
             }
             ReceivedGiftAction::TogglePin => {
-                let _ = invoke_rpc(
-                    self,
-                    tl_fns::payments::ToggleStarGiftsPinnedToTop {
-                        peer: tl_enums::InputPeer::Self_,
-                        stargift: vec![stargift],
-                    },
-                )?;
-                with_payments_state(self, |st| {
-                    if let Some(entry) = st.received_gifts.get_mut(&gift_id) {
-                        entry.pinned = !entry.pinned;
-                    }
-                });
-                Ok(format!("Toggled pin state for Star Gift #{gift_id}."))
+                StarGiftsMarketplaceBackend::toggle_star_gifts_pinned_to_top(self, &[key])
             }
             ReceivedGiftAction::Upgrade => {
                 let updates = invoke_rpc(self, build_upgrade_star_gift(stargift, true))?;
@@ -1664,7 +1830,7 @@ impl PaymentsBackend for LiveSession {
                         .ok_or_else(|| {
                             "Select a recipient before transferring a Star Gift.".to_owned()
                         })?;
-                self.transfer_received_gift(gift_id, &recipient)
+                self.transfer_received_gift(key, &recipient)
             }
         }
     }
@@ -1674,10 +1840,11 @@ impl PaymentsBackend for LiveSession {
         if cleaned.is_empty() {
             return Err("Recipient is required to transfer a Star Gift.".to_owned());
         }
-        let saved = with_payments_state(self, |st| st.received_gifts.get(&gift_id).cloned())
+        let saved = cached_received_gift(self, gift_id)
             .ok_or_else(|| format!("Received Star Gift #{gift_id} not found."))?;
         let stargift = saved_gift_to_input(self, &saved)
             .ok_or_else(|| format!("Gift #{gift_id} has no manageable ID."))?;
+        let (key, gift_id) = (saved.copy_key(), saved.info.id);
         let to_peer = resolve_peer_by_name(self, cleaned)?;
         if matches!(to_peer, tl_enums::InputPeer::Self_) {
             return Err(
@@ -1687,7 +1854,7 @@ impl PaymentsBackend for LiveSession {
         let updates = invoke_rpc(self, build_transfer_star_gift(stargift, to_peer))?;
         let _ = self.apply_updates_to_session(&updates);
         with_payments_state(self, |st| {
-            st.received_gifts.remove(&gift_id);
+            st.received_gifts.remove(&key);
         });
         self.bridge_state().notify_ui();
         Ok(format!("Transferred Star Gift #{gift_id} to {cleaned}."))
@@ -1912,7 +2079,7 @@ impl PaymentsBackend for LiveSession {
         };
 
         let mut giveaways = Vec::new();
-        let giveaway_target = with_payments_state(self, |st| st.giveaway_target);
+        let giveaway_target = payment_targets(self).giveaway_target;
         if let Some((gw_peer, gw_msg_id)) = giveaway_target {
             let gw_input = read_session(self, |s| input_peer_for(s, to_data_peer(gw_peer)));
             if !matches!(gw_input, tl_enums::InputPeer::Empty)
@@ -2003,6 +2170,7 @@ impl PaymentsBackend for LiveSession {
             }
             Err(_) => Ok(BoostsGiveawayBundle {
                 channel_title: channel_title.to_owned(),
+                // The boost was applied: the view keeps the level it shows.
                 boost_status: tg_payments::premium::BoostStatus::default(),
                 level_limits: LevelLimits::default(),
                 my_slots: updated_slots,
@@ -2042,12 +2210,29 @@ impl PaymentsBackend for LiveSession {
 // -----------------------------------------------------------------------------
 
 impl PassportBackend for LiveSession {
+    fn run_passport_later(&mut self, job: PassportJob) -> Option<PassportJob> {
+        self.run_with_session(None, job, |job, live| {
+            live.passport = Some(PassportWork::default());
+            job(live);
+        })
+    }
+
+    fn use_passport_form(&mut self, number: u64) {
+        self.passport.get_or_insert_default().form = Some(number);
+    }
+
     fn configure_form_request(&mut self, request: FormRequest) {
-        self.configure_passport_request(request);
+        match &mut self.passport {
+            Some(work) => work.request = Some(request),
+            None => self.configure_passport_request(request),
+        }
     }
 
     fn load_authorization_form(&self, bot_username: &str) -> Result<PassportSessionBundle, String> {
-        let configured_req = with_payments_state(self, |st| st.passport_request.clone());
+        let configured_req = match &self.passport {
+            Some(work) => work.request.clone(),
+            None => with_payments_state(self, |st| st.passport_request.clone()),
+        };
 
         let (request, bot_name, resolved_username) = if let Some(req) = configured_req {
             let (name, uname) = read_session(self, |s| {
@@ -2118,10 +2303,13 @@ impl PassportBackend for LiveSession {
         let pwd_settings = controller.password_settings().clone();
         let form = controller.form().clone();
 
-        with_payments_state(self, |st| {
-            st.passport_controller = Some(controller);
-            st.passport_bot_name = bot_name.clone();
-            st.passport_bot_username = resolved_username.clone();
+        let number = with_payments_state(self, |st| {
+            st.last_passport_form += 1;
+            if st.passport_forms.len() >= MAX_PASSPORT_FORMS {
+                st.passport_forms.remove(0);
+            }
+            st.passport_forms.push((st.last_passport_form, controller));
+            st.last_passport_form
         });
 
         Ok(PassportSessionBundle {
@@ -2132,12 +2320,12 @@ impl PassportBackend for LiveSession {
             has_recovery: pwd_settings.has_recovery,
             has_secure_values: pwd_settings.not_empty_passport,
             form,
+            number,
         })
     }
 
     fn verify_cloud_password(&mut self, password: &str) -> Result<PassportUnlockResult, String> {
-        let mut controller = with_payments_state(self, |st| st.passport_controller.clone())
-            .ok_or_else(|| "No active Passport authorization form.".to_owned())?;
+        let (number, mut controller) = passport_form(self)?;
 
         let (hash_for_auth, req) = controller
             .prepare_password_check(password.as_bytes())
@@ -2186,9 +2374,7 @@ impl PassportBackend for LiveSession {
         };
 
         let form = controller.form().clone();
-        with_payments_state(self, |st| {
-            st.passport_controller = Some(controller);
-        });
+        keep_passport_form(self, number, controller);
         self.bridge_state().notify_ui();
         Ok(PassportUnlockResult { form, notice })
     }
@@ -2201,8 +2387,7 @@ impl PassportBackend for LiveSession {
         if password.is_empty() {
             return Err("Password cannot be empty.".to_owned());
         }
-        let mut controller = with_payments_state(self, |st| st.passport_controller.clone())
-            .ok_or_else(|| "No active Passport authorization form.".to_owned())?;
+        let (number, mut controller) = passport_form(self)?;
 
         let pwd_tl = invoke_rpc(self, tl_fns::account::GetPassword {})?;
         controller.apply_password_tl(&pwd_tl);
@@ -2255,9 +2440,7 @@ impl PassportBackend for LiveSession {
         let _ = invoke_rpc(self, req)?;
         controller.apply_new_secret_saved(secret, secret_id);
         let form = controller.form().clone();
-        with_payments_state(self, |st| {
-            st.passport_controller = Some(controller);
-        });
+        keep_passport_form(self, number, controller);
         self.bridge_state().notify_ui();
         Ok(PassportUnlockResult {
             form,
@@ -2271,15 +2454,10 @@ impl PassportBackend for LiveSession {
         file_type: FileType,
         raw_bytes: &[u8],
     ) -> Result<PassportFile, String> {
-        let (master_secret, file_id) = with_payments_state(self, |st| {
-            let secret = st
-                .passport_controller
-                .as_ref()
-                .and_then(|c| c.secret().copied());
-            let fid = st.next_random_id();
-            (secret, fid)
-        });
-        let master_secret = master_secret.ok_or_else(|| {
+        let form = passport_form(self).ok();
+        let file_id = with_payments_state(self, PaymentsLiveState::next_random_id);
+        let secret = form.as_ref().and_then(|(_, form)| form.secret().copied());
+        let master_secret = secret.ok_or_else(|| {
             "Unlock Telegram Passport with your cloud password before uploading scans.".to_owned()
         })?;
 
@@ -2292,13 +2470,13 @@ impl PassportBackend for LiveSession {
         )?;
         let uploaded = edit_file.fields.clone();
 
-        with_payments_state(self, |st| {
-            if let Some(ref mut controller) = st.passport_controller {
-                crate::passport_upload::stage_uploaded_file_in_controller(
-                    controller, value_type, edit_file,
-                );
-            }
-        });
+        // The form as it is now: a value may have been saved during the upload.
+        if let Ok((number, mut form)) = passport_form(self) {
+            crate::passport_upload::stage_uploaded_file_in_controller(
+                &mut form, value_type, edit_file,
+            );
+            keep_passport_form(self, number, form);
+        }
         self.bridge_state().notify_ui();
         Ok(uploaded)
     }
@@ -2319,17 +2497,14 @@ impl PassportBackend for LiveSession {
                 let _ = self.upload_passport_file(value_type, file_type, &raw_bytes)?;
             }
         }
-        let mut controller = with_payments_state(self, |st| st.passport_controller.clone())
-            .ok_or_else(|| "No active Passport authorization form.".to_owned())?;
+        let (number, mut controller) = passport_form(self)?;
         let req = controller
             .prepare_save_value(value_type, fields)
             .map_err(|e| e.to_string())?;
         let saved_tl = invoke_rpc(self, req)?;
         controller.apply_saved_value_tl(&saved_tl);
         let form = controller.form().clone();
-        with_payments_state(self, |st| {
-            st.passport_controller = Some(controller);
-        });
+        keep_passport_form(self, number, controller);
         self.bridge_state().notify_ui();
         Ok(form)
     }
@@ -2467,27 +2642,21 @@ impl PassportBackend for LiveSession {
                 types: tl_types_vec,
             },
         )?;
-        let form = with_payments_state(self, |st| {
-            if let Some(ref mut controller) = st.passport_controller {
-                for &vt in types {
-                    controller
-                        .form_mut()
-                        .values
-                        .insert(vt, PassportValue::new(vt));
-                }
-                Some(controller.form().clone())
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| "No active Passport authorization form.".to_owned())?;
+        let (number, mut controller) = passport_form(self)?;
+        for &vt in types {
+            controller
+                .form_mut()
+                .values
+                .insert(vt, PassportValue::new(vt));
+        }
+        let form = controller.form().clone();
+        keep_passport_form(self, number, controller);
         self.bridge_state().notify_ui();
         Ok(form)
     }
 
     fn reset_passport(&mut self, password: &str) -> Result<PassportUnlockResult, String> {
-        let mut controller = with_payments_state(self, |st| st.passport_controller.clone())
-            .ok_or_else(|| "No active Passport authorization form.".to_owned())?;
+        let (number, mut controller) = passport_form(self)?;
 
         // 1. Fetch fresh SRP challenge and reset secure secret via `account.updatePasswordSettings`.
         let fresh_pwd = invoke_rpc(self, tl_fns::account::GetPassword {})?;
@@ -2534,9 +2703,7 @@ impl PassportBackend for LiveSession {
         }
 
         let form = controller.form().clone();
-        with_payments_state(self, |st| {
-            st.passport_controller = Some(controller);
-        });
+        keep_passport_form(self, number, controller);
         self.bridge_state().notify_ui();
         Ok(PassportUnlockResult {
             form,
@@ -2561,20 +2728,18 @@ impl PassportBackend for LiveSession {
                 parsed
             }
         };
-        with_payments_state(self, |st| {
-            if let Some(ref mut controller) = st.passport_controller {
-                controller.set_passport_config(config.clone());
-                if controller.secret().is_some() {
-                    let _ = controller.fill_native_from_fallback();
-                }
+        if let Ok((number, mut controller)) = passport_form(self) {
+            controller.set_passport_config(config.clone());
+            if controller.secret().is_some() {
+                let _ = controller.fill_native_from_fallback();
             }
-        });
+            keep_passport_form(self, number, controller);
+        }
         Ok(config)
     }
 
     fn accept_authorization(&mut self) -> Result<String, String> {
-        let mut controller = with_payments_state(self, |st| st.passport_controller.clone())
-            .ok_or_else(|| "No active Passport authorization form.".to_owned())?;
+        let (number, mut controller) = passport_form(self)?;
         let prepared = controller
             .prepare_accept_authorization()
             .map_err(|e| e.to_string())?;
@@ -2583,22 +2748,20 @@ impl PassportBackend for LiveSession {
         let msg = controller
             .callback_url_for_outcome(&CallbackOutcome::Success)
             .unwrap_or_else(|| "Telegram Passport authorization accepted.".to_owned());
-        with_payments_state(self, |st| {
-            st.passport_controller = Some(controller);
-        });
+        keep_passport_form(self, number, controller);
         self.bridge_state().notify_ui();
         Ok(msg)
     }
 
     fn decline_authorization(&mut self) -> Result<String, String> {
-        let msg = with_payments_state(self, |st| {
-            let url = st
-                .passport_controller
-                .as_ref()
-                .and_then(|c| c.callback_url_for_outcome(&CallbackOutcome::Cancel));
-            st.passport_controller = None;
-            url.unwrap_or_else(|| "Telegram Passport authorization declined.".to_owned())
+        let form = passport_form(self).ok();
+        let url = form.and_then(|(number, form)| {
+            with_payments_state(self, |st| {
+                st.passport_forms.retain(|(of, _)| *of != number);
+            });
+            form.callback_url_for_outcome(&CallbackOutcome::Cancel)
         });
+        let msg = url.unwrap_or_else(|| "Telegram Passport authorization declined.".to_owned());
         Ok(msg)
     }
 }

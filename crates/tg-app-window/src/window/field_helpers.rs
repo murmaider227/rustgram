@@ -3,7 +3,7 @@
 //! chosen goes out from the field on screen, into the place it belongs to. The main window and
 //! each separate window have their own.
 
-use egui::{Context, Rect, Vec2};
+use egui::{Context, Key, Modifiers, Rect, Vec2};
 use tg_app_core::history::backend::{HistoryBackend, SendPlace};
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_history::history::HistoryWidget;
@@ -34,19 +34,52 @@ pub(super) fn show_autocomplete(
     let cursor = text.len();
     let helpers = backend.as_chat_helpers_backend_mut()?;
     autocomplete.update_from_input(&text, cursor, false, helpers);
-    let action = autocomplete
-        .handle_keyboard(ctx, &text, cursor, helpers)
-        .or_else(|| {
-            autocomplete.show(
-                ctx,
-                compose_rect,
-                &text,
-                cursor,
-                helpers,
-                emoji_cache,
-                palette,
-            )
-        })?;
+    let action = autocomplete.show(
+        ctx,
+        compose_rect,
+        &text,
+        cursor,
+        helpers,
+        emoji_cache,
+        palette,
+    )?;
+    chosen(action, history, backend, now_secs)
+}
+
+/// The keys that are for the suggestions, before the field gets them: Enter chooses and does not
+/// send (`FieldAutocomplete::eventFilter`, `Ui::Emoji::SuggestionsController`). Stickers are only
+/// chosen with the mouse: Enter sends their emoji.
+pub(super) fn suggestion_keys(
+    ctx: &Context,
+    history: &mut HistoryWidget,
+    autocomplete: &mut FieldAutocompleteView,
+    backend: &mut dyn HistoryBackend,
+) -> Option<String> {
+    let has_keys =
+        autocomplete.is_visible() && !autocomplete.shows_stickers() && history.field_has_keys(ctx);
+    let compose = history.compose_mut();
+    compose.suggestions_open = has_keys;
+    // Ctrl+Enter sends, Shift+Enter breaks the line.
+    if !has_keys || ctx.input(|i| i.modifiers.any()) {
+        return None;
+    }
+    let text = compose.text.clone();
+    let helpers = backend.as_chat_helpers_backend_mut()?;
+    let action = autocomplete.handle_keyboard(ctx, &text, text.len(), helpers);
+    ctx.input_mut(|i| {
+        for key in [Key::Enter, Key::Tab, Key::ArrowUp, Key::ArrowDown] {
+            i.consume_key(Modifiers::NONE, key);
+        }
+    });
+    chosen(action?, history, backend, ctx.input(|i| i.time))
+}
+
+fn chosen(
+    action: AutocompleteAction,
+    history: &mut HistoryWidget,
+    backend: &mut dyn HistoryBackend,
+    now_secs: f64,
+) -> Option<String> {
     match action {
         AutocompleteAction::ReplaceText(ins) => {
             let compose = history.compose_mut();
@@ -102,6 +135,9 @@ pub(super) fn panel_event(
             false
         }
     };
+    if sent {
+        history.compose_mut().focus_requested = true;
+    }
     if sent && !docked {
         panel.hide_animated(now_secs);
     }
@@ -140,8 +176,9 @@ impl std::fmt::Debug for FieldHelpers {
 impl FieldHelpers {
     /// Escape: closes the panel or the suggestions; `false` when neither is open.
     pub(super) fn escape(&mut self, now_secs: f64) -> bool {
-        if let Some(panel) = self.panel.as_mut().filter(|panel| panel.is_open()) {
-            panel.hide_animated(now_secs);
+        if let Some(panel) = &mut self.panel
+            && panel.escape(now_secs)
+        {
             return true;
         }
         let open = self.autocomplete.is_visible();
@@ -149,6 +186,16 @@ impl FieldHelpers {
             self.autocomplete.dismiss();
         }
         open
+    }
+
+    /// See [`suggestion_keys`].
+    pub(super) fn take_keys(
+        &mut self,
+        ctx: &Context,
+        history: &mut HistoryWidget,
+        backend: &mut dyn HistoryBackend,
+    ) -> Option<String> {
+        suggestion_keys(ctx, history, &mut self.autocomplete, backend)
     }
 
     /// The emoji button of the field was pressed.

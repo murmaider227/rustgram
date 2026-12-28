@@ -443,7 +443,7 @@ impl PeerMgmtTestHarness {
     }
 }
 
-fn synthetic_srp_password(
+pub(super) fn synthetic_srp_password(
     has_password: bool,
     hint: &str,
     password: &str,

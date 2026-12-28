@@ -21,15 +21,34 @@ use tg_ui::tg_style::st;
 use tg_ui::widgets::input_field::InputField;
 
 use crate::info::backend::{
-    ProfilePeerGiftsPage, ProfileStoriesPage, ProfileStoryAlbum, SavedMusicTrack,
+    ProfilePeerGiftsPage, ProfileStoriesPage, ProfileStoryAlbum, STILL_LOADING, SavedMusicTrack,
 };
 pub use crate::info::birthday_effect::{
     BIRTHDAY_EFFECT_DURATION_SECS, CONFETTI_PALETTE, ProfileBirthdayEffect, birthday_age,
-    current_utc_ymd, is_birthday_today,
+    current_local_ymd, is_birthday_today,
 };
 use crate::info::values::{format_duration, format_file_size};
-use crate::payments::ui_helpers::format_unix_date;
+use crate::payments::ui_helpers::format_unix_datetime;
 use tg_app_core::stand_in::types::PeerId;
+
+/// What is in the place of a list that is not here: `why` is the error of the backend.
+fn show_missing(ui: &mut Ui, why: &str, failed: &str, colors: &dyn Colors) {
+    let text = if why == STILL_LOADING {
+        tg_lang::tr::lng_contacts_loading()
+    } else {
+        format!("{failed}\nTrying again soon.")
+    };
+    let width = ui.available_width().max(200.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        &text,
+        font_id_from_style(st::normal_font),
+        colors.color("windowSubTextFg"),
+    );
+}
 
 // =============================================================================
 // 1. Profile Stories / Albums (`info/stories/*`)
@@ -64,7 +83,7 @@ impl ProfileStoriesSection {
         can_view_archive: bool,
         selected_album: Option<i32>,
         albums: &[ProfileStoryAlbum],
-        page: &ProfileStoriesPage,
+        page: Result<&ProfileStoriesPage, &str>,
         colors: &dyn Colors,
     ) -> Option<ProfileStoriesAction> {
         let mut action = None;
@@ -108,6 +127,11 @@ impl ProfileStoriesSection {
 
         ui.add_space(10.0);
 
+        let Ok(page) = page else {
+            let why = page.err().unwrap_or_default();
+            show_missing(ui, why, "The stories could not be loaded.", colors);
+            return action;
+        };
         if page.stories.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
@@ -300,6 +324,7 @@ impl PeerGiftsSection {
             filter,
             selected_gift_id,
             page,
+            None,
             colors,
         )
     }
@@ -315,6 +340,7 @@ impl PeerGiftsSection {
         filter: &mut PeerGiftsFilter,
         selected_gift_id: &mut Option<u64>,
         page: &ProfilePeerGiftsPage,
+        missing: Option<&str>,
         colors: &dyn Colors,
     ) -> Option<PeerGiftsAction> {
         let mut action = None;
@@ -365,6 +391,13 @@ impl PeerGiftsSection {
 
         ui.add_space(8.0);
 
+        // The gifts from before stay until the ones for the new filter are here.
+        if let Some(why) = missing {
+            show_missing(ui, why, "The gifts could not be loaded.", colors);
+            if page.gifts.is_empty() {
+                return action;
+            }
+        }
         if page.gifts.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
@@ -374,7 +407,7 @@ impl PeerGiftsSection {
                         .color(colors.color("windowSubTextFg")),
                 );
             });
-            return None;
+            return action;
         }
 
         // 3. 3-column grid of `GiftButtonMode::Minimal` cards (`info_peer_gifts_common.cpp`).
@@ -394,12 +427,12 @@ impl PeerGiftsSection {
                 let x = row_rect.left() + pad_x + c_idx as f32 * (cell_w + skip.x);
                 let card =
                     Rect::from_min_size(Pos2::new(x, row_rect.top()), Vec2::new(cell_w, cell_h));
-                let is_selected = *selected_gift_id == Some(item.saved.info.id);
+                let is_selected = *selected_gift_id == Some(item.saved.copy_key());
                 let spec = crate::payments::gift_card::profile_gift_card_spec(item);
                 let resp = crate::payments::gift_card::gift_card(
                     ui,
                     card,
-                    ui.make_persistent_id(("peer_gift_card", peer_id.0, item.saved.info.id)),
+                    ui.make_persistent_id(("peer_gift_card", peer_id.0, item.saved.copy_key())),
                     &spec,
                     card_bg,
                 );
@@ -407,7 +440,7 @@ impl PeerGiftsSection {
                     *selected_gift_id = if is_selected {
                         None
                     } else {
-                        Some(item.saved.info.id)
+                        Some(item.saved.copy_key())
                     };
                 }
             }
@@ -415,7 +448,7 @@ impl PeerGiftsSection {
 
         // 4. Inline selected gift detail summary card
         if let Some(sel_id) = *selected_gift_id
-            && let Some(item) = page.gifts.iter().find(|g| g.saved.info.id == sel_id)
+            && let Some(item) = page.gifts.iter().find(|g| g.saved.copy_key() == sel_id)
         {
             ui.add_space(8.0);
             egui::Frame::NONE
@@ -432,7 +465,7 @@ impl PeerGiftsSection {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                egui::RichText::new(format_unix_date(item.saved.date))
+                                egui::RichText::new(format_unix_datetime(item.saved.date))
                                     .font(FontId::new(11.0, family_regular()))
                                     .color(colors.color("windowSubTextFg")),
                             );

@@ -6,6 +6,7 @@
 //! `Telegram/SourceFiles/api/api_user_privacy.cpp`, and
 //! `Telegram/SourceFiles/api/api_authorizations.cpp`.
 
+use crate::preview_text::peer_real_name;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::Color32;
@@ -152,11 +153,10 @@ pub fn format_short_time(ts: i32) -> String {
     tg_history::datetime::format_time_short(unix_to_local_datetime(ts))
 }
 
-/// Formats a local civil date as `DD.MM.YY` (`QLocale::ShortFormat` short date).
+/// The short date of the system (`QLocale::ShortFormat`).
 #[must_use]
 fn format_short_calendar_date(dt: LocalDateTime) -> String {
-    let yy = dt.date.year.rem_euclid(100);
-    format!("{:02}.{:02}.{:02}", dt.date.day, dt.date.month, yy)
+    tg_history::datetime::format_date_short(dt)
 }
 
 /// Formats a dialog list timestamp in local time following tdesktop's `Ui::FormatDialogsDate`
@@ -279,90 +279,32 @@ pub fn known_peer_ids(session: &Session) -> Vec<DataPeerId> {
     out
 }
 
-/// Formats a Unix timestamp as `"Month YYYY"` for shared media grouping.
+/// The month over a part of the shared media (`info_media_provider.cpp`, `langMonthFull`).
 #[must_use]
 pub fn format_month_year(ts: i32) -> String {
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let dt = unix_to_local_datetime(ts);
-    let m = MONTHS
-        .get(usize::from(dt.date.month.saturating_sub(1)))
-        .copied()
-        .unwrap_or("January");
-    format!("{m} {}", dt.date.year)
+    tg_app_core::dates::month_heading(ts)
 }
 
-/// Formats a Unix timestamp relative to `now_ts` in local time following tdesktop's
-/// `Ui::FormatDateTime` (`Telegram/SourceFiles/ui/text/format_values.cpp:82-102`):
-/// - same local day: `lng_mediaview_today` (`"today at H:mm"`)
-/// - yesterday: `lng_mediaview_yesterday` (`"yesterday at H:mm"`)
-/// - older/other day: `lng_mediaview_date_time` (`"DD.MM.YY at H:mm"`).
+/// `Ui::FormatDateTime` relative to `now_ts` (`"today at H:mm"` / `"yesterday at H:mm"` /
+/// `"DD.MM.YY at H:mm"`).
 #[must_use]
 pub fn format_date_time_at(ts: i32, now_ts: i32) -> String {
-    let dt = unix_to_local_datetime(ts);
-    let now = unix_to_local_datetime(now_ts);
-    let time_str = tg_history::datetime::format_time_short(dt);
-    if dt.date == now.date {
-        tg_lang::tr::lng_mediaview_today(&time_str)
-    } else if dt.date.days_to(now.date) == 1 {
-        tg_lang::tr::lng_mediaview_yesterday(&time_str)
-    } else {
-        let date_str = format_short_calendar_date(dt);
-        tg_lang::tr::lng_mediaview_date_time(&date_str, &time_str)
-    }
+    tg_app_core::dates::near_date_time_at(ts, now_ts)
 }
 
-/// Formats a Unix timestamp in local time using tdesktop's `Ui::FormatDateTime` relative to
-/// the current wall clock (`"today at H:mm"` / `"yesterday at H:mm"` / `"DD.MM.YY at H:mm"`).
+/// [`format_date_time_at`] now.
 #[must_use]
 pub fn format_date_time(ts: i32) -> String {
     format_date_time_at(ts, now_unix_i32())
 }
 
-/// Formats a read-receipt Unix timestamp relative to `now_ts` in local time following tdesktop's
-/// `Api::FormatReadDate` (`Telegram/SourceFiles/api/api_who_reacted.cpp:702-726`):
-/// - same local day: `lng_mediaview_today` (`"today at H:mm"`)
-/// - yesterday: `lng_mediaview_yesterday` (`"yesterday at H:mm"`)
-/// - earlier: `lng_mediaview_date_time` with short month/day (`"Nov 20 at H:mm"`).
+/// When a message was read, relative to `now_ts` (`Api::FormatReadDate`).
 #[must_use]
 pub fn format_read_date_at(ts: i32, now_ts: i32) -> String {
     if ts <= 0 {
         return String::new();
     }
-    let dt = unix_to_local_datetime(ts);
-    let now = unix_to_local_datetime(now_ts);
-    let time_str = tg_history::datetime::format_time_short(dt);
-    if dt.date == now.date {
-        tg_lang::tr::lng_mediaview_today(&time_str)
-    } else if dt.date.days_to(now.date) == 1 {
-        tg_lang::tr::lng_mediaview_yesterday(&time_str)
-    } else {
-        let read_d = tg_lang::SimpleDate {
-            year: dt.date.year,
-            month: dt.date.month,
-            day: dt.date.day,
-        };
-        let today_d = tg_lang::SimpleDate {
-            year: now.date.year,
-            month: now.date.month,
-            day: now.date.day,
-        };
-        let date_str =
-            tg_lang::with_current(|inst| tg_lang::keys::day_of_month(inst, read_d, today_d));
-        tg_lang::tr::lng_mediaview_date_time(&date_str, &time_str)
-    }
+    tg_app_core::dates::read_date_at(ts, now_ts)
 }
 
 /// Computes 1-2 uppercase avatar monogram initials from a display name.
@@ -2270,7 +2212,7 @@ fn convert_message_media(
             (attached_media, Some(lp), Some(summary))
         }
         MessageMedia::Story(st) => {
-            let owner_name = peer_display_title(ctx.session, st.peer_id);
+            let owner_name = peer_real_name(ctx.session, st.peer_id);
             let accent_rgb = avatar_rgb_for_color_index((st.peer_id.bare() % 7) as u8);
             (
                 Some(HistoryMedia::Story(StoryAttachment {
@@ -2297,7 +2239,7 @@ fn convert_message_media(
                 .map(|c| peer_display_title(ctx.session, DataPeerId::from_channel(*c)))
                 .collect();
             let until_date_text = if g.until_date > 0 {
-                format_date_time(g.until_date)
+                tg_app_core::dates::date_time(g.until_date)
             } else {
                 String::new()
             };
@@ -2327,7 +2269,7 @@ fn convert_message_media(
                 .iter()
                 .map(|uid| {
                     let dp = DataPeerId::from_user(*uid);
-                    (from_data_peer(dp), peer_display_title(ctx.session, dp))
+                    (from_data_peer(dp), peer_real_name(ctx.session, dp))
                 })
                 .collect();
             (
@@ -3078,7 +3020,7 @@ pub fn message_to_info_media_item(
         {
             let sender = msg
                 .from_id
-                .map(|pid| peer_display_title(session, pid))
+                .map(|pid| peer_real_name(session, pid))
                 .unwrap_or_else(|| "Voice".to_owned());
             let waveform = d
                 .waveform
@@ -3125,16 +3067,23 @@ pub fn message_to_info_media_item(
 /// `OverlayWidget::refreshFromLabel`: the original sender's own name (forward origin first),
 /// never the "Saved Messages" label.
 fn viewer_sender_name(session: &Session, msg: &Message) -> String {
+    match viewer_sender(msg) {
+        Ok(peer) => peer_real_name(session, peer),
+        Err(name) => name,
+    }
+}
+
+/// Who that name is; `Err`: the name of a person who is hidden.
+pub(crate) fn viewer_sender(msg: &Message) -> Result<DataPeerId, String> {
     if let Some(fwd) = &msg.forward_from {
         if let Some(pid) = fwd.from_id {
-            return crate::preview_text::peer_real_name(session, pid);
+            return Ok(pid);
         }
         if let Some(name) = fwd.from_name.as_ref().filter(|n| !n.is_empty()) {
-            return name.clone();
+            return Err(name.clone());
         }
     }
-    let pid = msg.from_id.unwrap_or(msg.peer_id);
-    crate::preview_text::peer_real_name(session, pid)
+    Ok(msg.from_id.unwrap_or(msg.peer_id))
 }
 
 /// Converts a `tg_data::Message` with photo/document media into a viewer [`ViewerMediaItem`],
@@ -3321,7 +3270,7 @@ pub fn message_to_audio_track_metadata(
     }
     let sender = msg
         .from_id
-        .map(|pid| peer_display_title(session, pid))
+        .map(|pid| peer_real_name(session, pid))
         .unwrap_or_else(|| peer_display_title(session, msg.peer_id));
     let (title, subtitle) = if doc.kind == DocumentKind::Audio {
         (
@@ -3375,7 +3324,8 @@ pub fn self_profile_from_session(session: &Session) -> ProfileInfo {
             user_id: self_id.0,
             first_name: user.first_name.clone(),
             last_name: user.last_name.clone(),
-            username: user.usernames.username().to_owned(),
+            // The one that can be changed: a collectible name can be shown before it.
+            username: user.usernames.editable_username().to_owned(),
             phone: user.phone.clone(),
             bio: user.common.about.clone(),
             birthday: user.birthday.map(|b| SettingsBirthday {
@@ -3412,7 +3362,7 @@ pub fn peer_to_story_profile(session: &Session, peer_id: DataPeerId) -> StoryPee
             ..Default::default()
         };
     };
-    let name = peer_display_title(session, peer_id);
+    let name = peer_real_name(session, peer_id);
     let short_name = match peer {
         Peer::User(u) => u.short_name().to_owned(),
         _ => name.clone(),
@@ -3454,7 +3404,7 @@ pub fn peer_to_story_profile(session: &Session, peer_id: DataPeerId) -> StoryPee
 /// Converts a `tg_data::Peer` into a `calls::backend::CallPeerInfo`.
 #[must_use]
 pub fn peer_to_call_info(session: &Session, peer_id: DataPeerId) -> CallPeerInfo {
-    let name = peer_display_title(session, peer_id);
+    let name = peer_real_name(session, peer_id);
     let peer = session.peer(peer_id);
     let rgb = peer.map_or_else(
         || avatar_rgb_for_color_index(tg_data::decide_color_index(peer_id)),
@@ -3706,36 +3656,61 @@ pub fn privacy_rules_from_tl(rules: &[tl_enums::PrivacyRule]) -> PrivacyRule {
     out
 }
 
-/// Converts a `settings::backend::PrivacyRule` into outgoing TL `InputPrivacyRule`s.
+/// Converts a `settings::backend::PrivacyRule` into outgoing TL `InputPrivacyRule`s (`RulesToTL` in
+/// `api/api_user_privacy.cpp`): with the groups among its exceptions, or saving would drop them.
 #[must_use]
 pub fn privacy_rule_to_tl(
     rule: &PrivacyRule,
     session: &Session,
 ) -> Vec<tl_enums::InputPrivacyRule> {
+    let users = |peers: &[i64]| -> Vec<tl_enums::InputUser> {
+        peers
+            .iter()
+            .filter_map(|&raw| DataPeerId(raw).to_user())
+            .map(|uid| tg_api::convert::input_user_for(session, uid))
+            .collect()
+    };
+    // Groups and supergroups go by their bare id (`collectInputChats`).
+    let chats = |peers: &[i64]| -> Vec<i64> {
+        peers
+            .iter()
+            .map(|&raw| DataPeerId(raw))
+            .filter(|peer| !peer.is_user())
+            .map(|peer| peer.bare() as i64)
+            .collect()
+    };
     let mut out = Vec::new();
-    let allow_users: Vec<tl_enums::InputUser> = rule
-        .always_allow
-        .iter()
-        .filter_map(|&raw| DataPeerId(raw).to_user())
-        .map(|uid| tg_api::convert::input_user_for(session, uid))
-        .collect();
+    let allow_users = users(&rule.always_allow);
     if !allow_users.is_empty() {
         out.push(tl_enums::InputPrivacyRule::InputPrivacyValueAllowUsers(
             tl_types::InputPrivacyValueAllowUsers { users: allow_users },
         ));
     }
-    let disallow_users: Vec<tl_enums::InputUser> = rule
-        .never_allow
-        .iter()
-        .filter_map(|&raw| DataPeerId(raw).to_user())
-        .map(|uid| tg_api::convert::input_user_for(session, uid))
-        .collect();
+    let allow_chats = chats(&rule.always_allow);
+    if !allow_chats.is_empty() {
+        out.push(
+            tl_enums::InputPrivacyRule::InputPrivacyValueAllowChatParticipants(
+                tl_types::InputPrivacyValueAllowChatParticipants { chats: allow_chats },
+            ),
+        );
+    }
+    let disallow_users = users(&rule.never_allow);
     if !disallow_users.is_empty() {
         out.push(tl_enums::InputPrivacyRule::InputPrivacyValueDisallowUsers(
             tl_types::InputPrivacyValueDisallowUsers {
                 users: disallow_users,
             },
         ));
+    }
+    let disallow_chats = chats(&rule.never_allow);
+    if !disallow_chats.is_empty() {
+        out.push(
+            tl_enums::InputPrivacyRule::InputPrivacyValueDisallowChatParticipants(
+                tl_types::InputPrivacyValueDisallowChatParticipants {
+                    chats: disallow_chats,
+                },
+            ),
+        );
     }
     if rule.always_premiums {
         out.push(tl_enums::InputPrivacyRule::InputPrivacyValueAllowPremium);

@@ -331,7 +331,12 @@ impl PasscodeLockWidget {
                                 .password(true)
                                 .hint_text(strings.passcode_placeholder()),
                         );
-                        if self.request_focus {
+                        // `setInnerFocus`: after Escape or a box it has the keyboard again.
+                        // Not in the frame of Enter, which is looked at below.
+                        let nobody = !ui.input(|i| i.key_pressed(Key::Enter))
+                            && ui.memory(|m| m.focused()).is_none()
+                            && !tg_ui::over::has_keys(ui.ctx());
+                        if self.request_focus || nobody {
                             edit.request_focus();
                             self.request_focus = false;
                         }

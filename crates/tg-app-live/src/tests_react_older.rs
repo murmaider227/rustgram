@@ -100,6 +100,7 @@ fn expected_keys() -> Vec<String> {
 
 #[test]
 fn older_pages_keep_their_reactions_in_tdesktop_order() {
+    let _background = crate::window_waits::as_background();
     let (_rpc, live) = group_with_older_reacted_history();
     let mut slice = None;
     assert!(wait_until(|| {
@@ -126,6 +127,7 @@ fn older_pages_keep_their_reactions_in_tdesktop_order() {
 
 #[test]
 fn custom_emoji_reactions_are_requested_for_loading() {
+    let _background = crate::window_waits::as_background();
     let (rpc, live) = group_with_older_reacted_history();
     let _ = live.load_slice_around(group(), MsgId::SHOW_AT_END, 10, 0);
     assert!(

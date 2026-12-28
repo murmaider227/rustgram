@@ -45,8 +45,8 @@ use crate::history::sections_model::{
     MessageReportReason, POLL_MAX_OPTIONS, POLL_MIN_OPTIONS, POLL_OPTION_LIMIT,
     POLL_QUESTION_LIMIT, POLL_SOLUTION_LIMIT, POLL_WARN_OPTION_LIMIT, POLL_WARN_QUESTION_LIMIT,
     POLL_WARN_SOLUTION_LIMIT, PollMessageExtras, PollOptionAttachment, ScheduleDateTime,
-    ScheduleTarget, VenueItem, days_in_month, month_name, validate_create_poll,
-    validate_poll_link_url, validate_schedule_target, weekday_monday_zero,
+    ScheduleTarget, VenueItem, days_in_month, validate_create_poll, validate_poll_link_url,
+    validate_schedule_target, weekday_monday_zero,
 };
 use crate::history::theme::HistoryColors;
 use tg_app_core::core_types::platform_call::{
@@ -57,6 +57,9 @@ use tg_app_core::stand_in::types::MsgId;
 // ---------------------------------------------------------------------------
 // 1. Schedule Message Box (`history_view_schedule_box.cpp`)
 // ---------------------------------------------------------------------------
+
+/// The send files box in the order of what lies over the window ([`tg_ui::over`]).
+pub const FILES_BOX: &str = "tg_attach_files_modal";
 
 /// Operating mode of [`ScheduleBoxState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +203,7 @@ impl ScheduleBoxState {
         embedded: bool,
     ) -> Option<ScheduleBoxAction> {
         let mut action = None;
+        let over = (!embedded).then(|| tg_ui::over::Over::page(ui.ctx(), "tg_schedule_box_modal"));
         let draw_body = |ui: &mut Ui, state: &mut Self, action: &mut Option<ScheduleBoxAction>| {
             let title = match state.mode {
                 ScheduleBoxMode::ScheduleMessage => "Schedule Message",
@@ -271,10 +275,9 @@ impl ScheduleBoxState {
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{} {}",
-                        month_name(state.view_month),
-                        state.view_year
+                    egui::RichText::new(tg_app_core::dates::month_of_year(
+                        state.view_year,
+                        state.view_month,
                     ))
                     .strong()
                     .size(13.5)
@@ -311,7 +314,7 @@ impl ScheduleBoxState {
             egui::Grid::new("tg_schedule_calendar_grid")
                 .spacing(Vec2::new(4.0, 4.0))
                 .show(ui, |ui| {
-                    for wd in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
+                    for wd in tg_app_core::dates::week_days() {
                         let (r, _) =
                             ui.allocate_exact_size(Vec2::new(cell_w, 20.0), Sense::hover());
                         ui.painter().text(
@@ -512,7 +515,7 @@ impl ScheduleBoxState {
             show_modal_shell(ui, "tg_schedule_box_modal", 356.0, colors, |ui| {
                 draw_body(ui, self, &mut action);
             });
-            if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            if over.as_ref().is_some_and(tg_ui::over::Over::back) {
                 action = Some(ScheduleBoxAction::Cancelled);
             }
             // `ScheduleBox`: Enter is its button, but for a number that is being typed.
@@ -661,6 +664,7 @@ impl AddPollOptionBoxState {
 
     /// Renders the Add Poll Option modal overlay.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<AddPollOptionAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_add_poll_option_modal");
         let mut action = None;
         show_modal_shell(ui, "tg_add_poll_option_modal", 380.0, colors, |ui| {
             ui.label(
@@ -818,7 +822,7 @@ impl AddPollOptionBoxState {
             });
         });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() {
             action = Some(AddPollOptionAction::Cancelled);
         }
         action
@@ -1028,6 +1032,12 @@ impl CreatePollBoxState {
         }
     }
 
+    /// Whether there is an option already (`Options::hasOptions`).
+    fn is_filled(&self) -> bool {
+        self.options.iter().any(|text| !text.trim().is_empty())
+            || self.option_attachments.iter().any(Option::is_some)
+    }
+
     /// Validates and builds a [`CreatePollRequest`].
     pub fn build_request(&mut self) -> Result<CreatePollRequest, String> {
         self.build_request_with_extras().map(|(req, _)| req)
@@ -1041,6 +1051,8 @@ impl CreatePollBoxState {
         embedded: bool,
     ) -> Option<CreatePollBoxAction> {
         let mut action = None;
+        let over =
+            (!embedded).then(|| tg_ui::over::Over::page(ui.ctx(), "tg_create_poll_box_modal"));
 
         let draw_body = |ui: &mut Ui,
                          state: &mut Self,
@@ -1402,7 +1414,8 @@ impl CreatePollBoxState {
             show_modal_shell(ui, "tg_create_poll_box_modal", 408.0, colors, |ui| {
                 draw_body(ui, self, &mut action);
             });
-            if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            // `CreatePollBox`: with an option in it only "Cancel" closes it.
+            if over.as_ref().is_some_and(tg_ui::over::Over::back) && !self.is_filled() {
                 action = Some(CreatePollBoxAction::Cancelled);
             }
         }
@@ -1834,6 +1847,7 @@ impl LocationPickerBoxState {
 
     /// Renders the location picker modal.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<LocationPickerAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_location_picker_modal");
         let mut action = None;
         if self.location_pending.is_some() && self.poll_current_location().is_none() {
             ui.ctx()
@@ -2127,7 +2141,7 @@ impl LocationPickerBoxState {
             });
         });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() {
             action = Some(LocationPickerAction::Cancelled);
         }
         action
@@ -2246,6 +2260,7 @@ impl ShareContactBoxState {
 
     /// Renders the Share Contact modal.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<ShareContactAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_share_contact_modal");
         let mut action = None;
         show_modal_shell(ui, "tg_share_contact_modal", 360.0, colors, |ui| {
             ui.label(
@@ -2352,7 +2367,7 @@ impl ShareContactBoxState {
             }
         });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() {
             action = Some(ShareContactAction::Cancelled);
         }
         action
@@ -2855,7 +2870,8 @@ impl PhotoEditorModalState {
 
     /// Renders the photo editor modal. Returns `Some(Some(jpeg_bytes))` on Save, `Some(None)` on Cancel.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<Option<Vec<u8>>> {
-        let mut outcome = None;
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_photo_editor_modal");
+        let mut outcome = over.back().then_some(None);
         if self.dirty || self.preview_tex.is_none() {
             let edited = self.render_edited_image();
             let (w, h) = edited.dimensions();
@@ -3689,6 +3705,7 @@ impl AttachFilesBoxState {
 
     /// Renders the Attach Files modal (and nested `tg-editor` photo or video editor when open).
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<AttachFilesAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), FILES_BOX);
         self.take_enter(ui.ctx());
         let entered = std::mem::take(&mut self.entered);
         let (edited, contents) = (&self.edited_jpegs, &self.contents);
@@ -3773,7 +3790,7 @@ impl AttachFilesBoxState {
             return None;
         }
 
-        self.show_files(ui, colors, entered)
+        self.show_files(ui, colors, entered, &over)
     }
 }
 
@@ -3814,13 +3831,19 @@ pub struct ReportMessageBoxState {
     pub comment: String,
     /// Optional validation error.
     pub error: Option<String>,
+    /// The chat of the messages.
+    pub peer_id: tg_app_core::stand_in::types::PeerId,
+    /// The server is asked: "Report" turns.
+    pub asks: Option<u64>,
 }
 
 impl ReportMessageBoxState {
-    /// Creates a new report dialog for `msg_ids`.
+    /// Creates a new report dialog for `msg_ids` of `peer_id`.
     #[must_use]
-    pub fn new(msg_ids: Vec<MsgId>) -> Self {
+    pub fn new(peer_id: tg_app_core::stand_in::types::PeerId, msg_ids: Vec<MsgId>) -> Self {
         Self {
+            peer_id,
+            asks: None,
             msg_ids,
             reason: MessageReportReason::Spam,
             comment: String::new(),
@@ -3830,6 +3853,7 @@ impl ReportMessageBoxState {
 
     /// Renders the report modal.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<ReportMessageAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_report_message_modal");
         let mut action = None;
         show_modal_shell(ui, "tg_report_message_modal", 360.0, colors, |ui| {
             ui.label(
@@ -3863,7 +3887,9 @@ impl ReportMessageBoxState {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if paint_primary_button(ui, "Report", colors) {
+                    if self.asks.is_some() {
+                        show_asking(ui, colors);
+                    } else if paint_primary_button(ui, "Report", colors) {
                         if self.reason == MessageReportReason::Other
                             && self.comment.trim().is_empty()
                         {
@@ -3885,7 +3911,7 @@ impl ReportMessageBoxState {
             });
         });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() {
             action = Some(ReportMessageAction::Cancelled);
         }
         action
@@ -3938,6 +3964,7 @@ impl BlockFromRepliesBoxState {
 
     /// Renders the confirmation modal (`contacts.blockFromReplies`).
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<BlockFromRepliesAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_block_from_replies_modal");
         let mut action = None;
         show_modal_shell(ui, "tg_block_from_replies_modal", 380.0, colors, |ui| {
             ui.label(
@@ -3999,7 +4026,7 @@ impl BlockFromRepliesBoxState {
             });
         });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() {
             action = Some(BlockFromRepliesAction::Cancelled);
         }
         action
@@ -4017,7 +4044,8 @@ pub(super) fn show_question(
     (confirm, cancel): (&str, &str),
     colors: &HistoryColors,
 ) -> Option<bool> {
-    let mut answer = None;
+    let over = tg_ui::over::Over::page(ui.ctx(), "tg_question_modal");
+    let mut answer = over.back().then_some(false);
     show_modal_shell(ui, "tg_question_modal", 320.0, colors, |ui| {
         ui.label(egui::RichText::new(text).size(14.0).color(colors.text_fg));
         ui.add_space(14.0);
@@ -4101,6 +4129,12 @@ fn apply_modal_visuals(ui: &mut Ui, colors: &HistoryColors) {
     visuals.selection.bg_fill = colors.accent;
     visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     ui.style_mut().visuals = visuals;
+}
+
+/// A circle that turns in the place of a button while the server is asked.
+pub(super) fn show_asking(ui: &mut Ui, colors: &HistoryColors) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 24.0), Sense::hover());
+    tg_app_info::payments::asking::paint_turning(ui, rect.center(), colors.accent);
 }
 
 fn paint_primary_button(ui: &mut Ui, label: &str, colors: &HistoryColors) -> bool {

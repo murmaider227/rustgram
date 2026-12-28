@@ -452,6 +452,10 @@ pub struct ComposeControls {
     pub takes_files: bool,
     /// A box is open over the field: the keys are for the box.
     pub covered: bool,
+    /// Another field has the keyboard: the lists over this one do not take its keys.
+    pub(super) keys_elsewhere: bool,
+    /// The list of suggestions of the window is over the field (`FieldAutocomplete`).
+    pub suggestions_open: bool,
     /// When the field was last on screen, by the clock of the window.
     shown_at: f64,
     /// Nothing can go out yet: the chat of the messages is not known. What would be recorded now
@@ -544,6 +548,8 @@ impl Default for ComposeControls {
             attach_menu_open: false,
             takes_files: false,
             covered: false,
+            keys_elsewhere: false,
+            suggestions_open: false,
             shown_at: 0.0,
             waits_for_place: false,
             focus_after_box: false,
@@ -617,7 +623,7 @@ impl ComposeControls {
     }
 
     /// The id of the text field.
-    fn input_id(&self, peer_id: PeerId) -> Id {
+    pub(super) fn input_id(&self, peer_id: PeerId) -> Id {
         match self.place {
             Some(place) => section_field_id(Some(place.thread), place.scheduled),
             None => Id::unique(("tg_compose_input", peer_id.0)),
@@ -628,7 +634,9 @@ impl ComposeControls {
     /// (`Window::Controller::showLayer`, `setInnerFocus`).
     fn leave_keys_to_box(&mut self, ui: &Ui, peer_id: PeerId) {
         if !self.covered {
-            self.focus_requested |= std::mem::take(&mut self.focus_after_box);
+            // Unless something else was chosen to write in when the box closed.
+            let free = ui.memory(|m| m.focused()).is_none();
+            self.focus_requested |= std::mem::take(&mut self.focus_after_box) && free;
             return;
         }
         let input = self.input_id(peer_id);
@@ -766,6 +774,7 @@ impl ComposeControls {
         self.saving_edit = None;
         self.text = current_text.text.clone();
         self.rich_edit.set_text_with_entities(current_text);
+        self.rich_edit.forget_undo();
         self.mode = ComposeMode::Edit {
             msg_id,
             original_preview: preview,
@@ -792,6 +801,7 @@ impl ComposeControls {
             self.rich_edit.clear();
             self.mode = ComposeMode::Normal;
             self.restore_before_edit();
+            self.rich_edit.forget_undo();
         } else {
             self.mode = ComposeMode::Normal;
         }
@@ -812,7 +822,10 @@ impl ComposeControls {
     /// Opens an unfinished edit again. `saving`: the server was asked to save this very text.
     pub fn resume_edit(&mut self, edit: EditDraft, preview: String, saving: bool) {
         let EditDraft { msg_id, text } = edit;
+        // Nobody asked for it now: something can be typed elsewhere.
+        let asked = self.focus_requested;
         self.start_edit_rich(msg_id, text, preview);
+        self.focus_requested = asked;
         if saving {
             self.saving_edit = Some((msg_id, self.text.clone()));
         }
@@ -944,6 +957,7 @@ impl ComposeControls {
         self.send_menu_open = false;
         self.attach_menu_open = false;
         self.suggest = draft.as_ref().and_then(|d| d.suggest.clone());
+        self.rich_edit.forget_undo();
         match draft {
             Some(d) => {
                 self.text = d.text.text.clone();
@@ -1016,7 +1030,11 @@ impl ComposeControls {
             ComposeMode::Forward { .. } | ComposeMode::Normal | ComposeMode::Reply { .. } => {}
         }
         let (reply_to, reply_quote) = self.reply_target();
-        let active_text = self.field_text();
+        let active_text = if self.text == self.rich_edit.text {
+            self.rich_edit.finished_text()
+        } else {
+            self.field_text()
+        };
         if active_text.text.trim().is_empty() && reply_to.is_none() && self.suggest.is_none() {
             None
         } else {
@@ -1072,6 +1090,7 @@ impl ComposeControls {
 
     /// Clears compose text & one-shot compose state after submitting or scheduling a message.
     pub fn clear_after_send(&mut self) {
+        self.rich_edit.forget_undo();
         self.text.clear();
         self.rich_edit.clear();
         self.mode = ComposeMode::Normal;
@@ -1349,6 +1368,7 @@ impl ComposeControls {
 
         // Floating `@mention` autocomplete popup above compose bar (`MentionName` insertion).
         if !self.covered
+            && !self.keys_elsewhere
             && let Some(chosen) = self.mention_autocomplete.handle_keys(ui.ctx())
         {
             let range = self.mention_autocomplete.replace_char_range;
@@ -1374,7 +1394,7 @@ impl ComposeControls {
             self.business_quick_replies_enabled,
             &self.business_quick_replies,
         );
-        if let Some(chosen_qr) = (!self.covered)
+        if let Some(chosen_qr) = (!self.covered && !self.keys_elsewhere)
             .then(|| {
                 self.quick_reply_autocomplete
                     .handle_keys(ui.ctx(), &self.text)
@@ -1869,7 +1889,8 @@ impl ComposeControls {
 
             // History navigation shortcuts: Up arrow (empty field -> edit last outgoing),
             // Ctrl+Up / Ctrl+Down -> reply to previous / next message.
-            if (was_focused || self.text.is_empty())
+            let focused = ui.memory(|m| m.focused());
+            if (was_focused || (self.text.is_empty() && focused.is_none()))
                 && !self.covered
                 && self.link_dialog.is_none()
                 && let Some(nav) = detect_compose_history_shortcut(
@@ -1964,6 +1985,10 @@ impl ComposeControls {
                 }
             }
 
+            // Tab chooses in a list over the field instead of leaving the field.
+            self.rich_edit.keeps_tab = self.suggestions_open
+                || self.mention_autocomplete.is_visible()
+                || self.quick_reply_autocomplete.is_visible();
             let prev_text = self.rich_edit.text.clone();
             let rich_pal =
                 RichInputPalette::from_colors(colors.text_fg, colors.accent, colors.is_night);
@@ -2458,6 +2483,7 @@ impl ComposeControls {
         colors: &HistoryColors,
         events: &mut Vec<ComposeEvent>,
     ) {
+        let over = tg_ui::over::Over::menu(ui.ctx(), self.id("tg_compose_attach_menu"));
         let pos = Pos2::new(anchor.x, (anchor.y - 204.0).max(8.0));
         let mut close = false;
         let menu = egui::Area::new(self.id("tg_compose_attach_menu"))
@@ -2627,10 +2653,7 @@ impl ComposeControls {
                         }
                     });
             });
-        if close
-            || ui.ctx().input(|i| i.key_pressed(Key::Escape))
-            || self.left_attach_menu(ui, menu.response.rect)
-        {
+        if close || over.back() || self.left_attach_menu(ui, menu.response.rect) {
             self.attach_menu_open = false;
         }
     }
@@ -2684,7 +2707,8 @@ impl ComposeControls {
             self.send_menu_open = false;
             return None;
         };
-        egui::Area::new(self.id("tg_compose_send_menu"))
+        let over = tg_ui::over::Over::menu(ui.ctx(), self.id("tg_compose_send_menu"));
+        let area = egui::Area::new(self.id("tg_compose_send_menu"))
             .order(egui::Order::Foreground)
             .pivot(Align2::RIGHT_BOTTOM)
             .fixed_pos(anchor)
@@ -2747,7 +2771,7 @@ impl ComposeControls {
                         }
                     });
             });
-        if close || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+        if close || over.back() || over.clicked_elsewhere(area.response.rect) {
             self.send_menu_open = false;
         }
         trigger_silent

@@ -19,7 +19,7 @@ use tg_data::{
     MsgId as DataMsgId, Session,
 };
 use tg_session::LaneRequest;
-use tg_tl::{enums as tl_enums, functions as tl_fns};
+use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 
 use tg_app_core::core_types::dto::monoforum::SuggestOptions;
 use tg_app_core::history::backend::{HistoryMedia, HistoryMessage};
@@ -182,7 +182,7 @@ impl LiveSession {
         };
         let extras = QueuedSendExtras {
             reply_to_msg_id: options.reply_to.map(to_data_msg),
-            reply_quote: options.reply_quote.map(|text| (text, 0)),
+            reply_quote: options.reply_quote,
             effect_id: options.effect_id,
             send_as: options.send_as.map(to_data_peer),
             ..QueuedSendExtras::default()
@@ -234,6 +234,109 @@ impl LiveSession {
         shown
             .pop()
             .ok_or_else(|| "Cannot send an empty message.".to_owned())
+    }
+
+    /// Shows an album of files the server has and sends it in the background; returns the pending
+    /// messages.
+    pub(crate) fn queue_ready_album(
+        &self,
+        (target, reply): (PeerId, Option<tl_enums::InputReplyTo>),
+        place: Option<SendPlace>,
+        files: Vec<(tl_enums::InputMedia, HistoryMedia)>,
+        options: &SendMediaOptions,
+    ) -> Result<Vec<HistoryMessage>, String> {
+        let Some(peer) = self.input_peer(target) else {
+            return Err("Peer not found in session.".to_owned());
+        };
+        let data_peer = to_data_peer(target);
+        let send_options = SendOptions {
+            silent: options.silent,
+            ..SendOptions::default()
+        };
+        let extras = QueuedSendExtras {
+            reply_to_msg_id: options.reply_to.map(to_data_msg),
+            reply_quote: options.reply_quote.clone(),
+            send_as: options.send_as.map(to_data_peer),
+            ..QueuedSendExtras::default()
+        };
+        let mut multi_media = Vec::with_capacity(files.len());
+        let mut pending = Vec::with_capacity(files.len());
+        let mut ids = Vec::with_capacity(files.len());
+        for (media, shown) in files {
+            let chunk = self.sends.prepare_textless(data_peer);
+            let single = tl_types::InputSingleMedia {
+                media,
+                random_id: chunk.random_id,
+                message: String::new(),
+                entities: None,
+            };
+            multi_media.push(tl_enums::InputSingleMedia::InputSingleMedia(single));
+            let message = if place.is_some() {
+                Some(self.read_session(|s| {
+                    let message = local_message(s, data_peer, &chunk, &send_options, &extras);
+                    message_to_history_message(s, &message)
+                }))
+            } else {
+                self.sends.set_local_media(chunk.local_id, shown.clone());
+                self.write_session(|s| {
+                    let chunks = std::slice::from_ref(&chunk);
+                    store_local_messages(s, data_peer, chunks, &send_options, &extras)
+                })
+            };
+            if let Some(mut message) = message {
+                message.media = Some(shown);
+                pending.push(message);
+            }
+            ids.push((chunk.local_id.msg, chunk.random_id));
+        }
+        let request = tl_fns::messages::SendMultiMedia {
+            silent: options.silent,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer,
+            reply_to: reply,
+            multi_media,
+            schedule_date: options.schedule_date,
+            send_as: options.send_as.and_then(|peer| self.input_peer(peer)),
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+        };
+        let request = LaneRequest::MultiMedia(Box::new(request));
+        let turns = &self.submits.turns;
+        let (turn, answer) = turns.enter(|| self.runtime().queue_request(request));
+        let answer = async move { (turn, answer.await.map_err(|e| send_error_text(&e))) };
+        let kind = SubmitKind::Media;
+        let Some(place) = place else {
+            let shown = pending.iter().map(|m| (to_data_msg(m.id), m.clone()));
+            self.track_chat_send(
+                ChatSend {
+                    kind,
+                    peer_id: target,
+                    ids,
+                    shown: shown.collect(),
+                    effect_id: None,
+                },
+                answer,
+            );
+            return Ok(pending);
+        };
+        Ok(self.queue_section_request(
+            SectionRequest {
+                kind,
+                place,
+                target,
+                messages: pending,
+                random_ids: ids.iter().map(|(_, random_id)| *random_id).collect(),
+                schedule_date: options.schedule_date,
+                suggest: None,
+            },
+            answer,
+        ))
     }
 
     /// Puts the request into the lane: now, or once its files are uploaded.

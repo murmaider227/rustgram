@@ -58,12 +58,14 @@ pub mod media;
 pub mod media_cache;
 pub mod media_download;
 mod message_actions;
+mod money;
 pub mod music_send;
 mod notify_sync;
 mod old_part;
 mod open_at_unread;
 mod open_chat_prefetch;
 mod optimistic_send;
+mod own_profile;
 pub mod paid_messages;
 mod parallel_rpc;
 pub mod passkeys;
@@ -137,6 +139,8 @@ mod tests_background_sends;
 #[cfg(test)]
 mod tests_bots_miniapps;
 #[cfg(test)]
+mod tests_box_questions;
+#[cfg(test)]
 mod tests_box_work;
 #[cfg(test)]
 mod tests_business_themes_conformance;
@@ -148,6 +152,8 @@ mod tests_channel_mgmt;
 mod tests_chat_actions;
 #[cfg(test)]
 mod tests_chat_helpers;
+#[cfg(test)]
+mod tests_chat_waits;
 #[cfg(test)]
 mod tests_communities;
 #[cfg(test)]
@@ -193,6 +199,8 @@ mod tests_lock_order;
 #[cfg(test)]
 mod tests_media_cache;
 #[cfg(test)]
+mod tests_money;
+#[cfg(test)]
 mod tests_music_attach;
 #[cfg(test)]
 mod tests_nonblocking;
@@ -201,11 +209,15 @@ mod tests_old_part;
 #[cfg(test)]
 mod tests_optimistic_send;
 #[cfg(test)]
+mod tests_own_profile;
+#[cfg(test)]
 mod tests_payments_passport;
 #[cfg(test)]
 mod tests_peer_management;
 #[cfg(test)]
 mod tests_peer_menu_caps;
+#[cfg(test)]
+mod tests_people;
 #[cfg(test)]
 mod tests_place_pages;
 #[cfg(test)]
@@ -253,6 +265,8 @@ mod tests_settings_extra;
 #[cfg(test)]
 mod tests_settings_reads;
 #[cfg(test)]
+mod tests_settings_work;
+#[cfg(test)]
 mod tests_settings_writes;
 #[cfg(test)]
 mod tests_spoiler_entities;
@@ -266,6 +280,8 @@ mod tests_stickers_reactions_extras;
 mod tests_storage_wiring;
 #[cfg(test)]
 mod tests_stories_channels_conformance;
+#[cfg(test)]
+mod tests_story_waits;
 #[cfg(test)]
 mod tests_tgb3136_row_spoilers;
 #[cfg(test)]

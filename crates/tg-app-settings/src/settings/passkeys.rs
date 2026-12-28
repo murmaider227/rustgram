@@ -17,10 +17,13 @@ use tg_ui::widgets::buttons::RoundButton;
 
 use crate::intro::qr::render_tdesktop_qr_rgba;
 
-use super::backend::{PasskeyEntry, PasskeyHybridQrStatus, SettingsBackend};
+use super::backend::{
+    PasskeyEntry, PasskeyHybridQrStatus, SettingsBackend, SettingsQueue, SettingsRead,
+};
 use super::widgets::{
     SettingsIconKind, settings_card, settings_divider, settings_row, subsection_title,
 };
+use super::work::{self, CARD, Page, PageWork, Task};
 
 /// Active modal/sub-view inside the Passkeys settings section.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -55,6 +58,21 @@ pub struct PasskeysState {
     qr_texture: Option<TextureHandle>,
     /// Optional status/error note rendered inline.
     pub last_error: Option<String>,
+    /// A QR code came after its card was closed: nobody scans it.
+    unwanted_qr: bool,
+    work: PageWork<Self>,
+}
+
+const QR: Task = ("qr", 0);
+
+impl Page for PasskeysState {
+    fn work(&mut self) -> &mut PageWork<Self> {
+        &mut self.work
+    }
+
+    fn show_error(&mut self, _task: Task, text: String) {
+        self.last_error = Some(text);
+    }
 }
 
 impl std::fmt::Debug for PasskeysState {
@@ -77,14 +95,81 @@ impl Default for PasskeysState {
             cached_qr_uri: String::new(),
             qr_texture: None,
             last_error: None,
+            unwanted_qr: false,
+            work: PageWork::default(),
         }
     }
 }
 
 impl PasskeysState {
+    /// Shows another card, or none. What the one before asked goes on.
+    fn open(&mut self, modal: PasskeysModal) {
+        self.work.forget(CARD);
+        self.work.forget(QR);
+        self.modal = modal;
+    }
+
+    pub(super) fn take_unwanted_qr(&mut self) -> bool {
+        std::mem::take(&mut self.unwanted_qr)
+    }
+
+    fn register(&mut self, backend: &mut dyn SettingsBackend) {
+        self.last_error = None;
+        work::save(
+            self,
+            backend,
+            SettingsQueue::Passkeys,
+            CARD,
+            |backend| backend.register_passkey(),
+            |page, entry, is_open| {
+                if is_open {
+                    page.open(PasskeysModal::None);
+                }
+                let name = Self::display_name(&entry);
+                Some(format!("Passkey \"{name}\" added."))
+            },
+        );
+    }
+
+    fn show_qr(&mut self, backend: &mut dyn SettingsBackend) {
+        self.last_error = None;
+        work::save(
+            self,
+            backend,
+            SettingsQueue::Passkeys,
+            QR,
+            |backend| backend.start_passkey_hybrid_qr(),
+            |page, qr_uri, is_open| {
+                if is_open {
+                    page.open(PasskeysModal::HybridQr { qr_uri });
+                } else {
+                    page.unwanted_qr = true;
+                }
+                None
+            },
+        );
+    }
+
+    fn delete(&mut self, backend: &mut dyn SettingsBackend, id: String, name: String) {
+        self.last_error = None;
+        work::save(
+            self,
+            backend,
+            SettingsQueue::Passkeys,
+            CARD,
+            move |backend| backend.delete_passkey(&id),
+            move |page, (), is_open| {
+                if is_open {
+                    page.open(PasskeysModal::None);
+                }
+                Some(format!("Passkey \"{name}\" deleted."))
+            },
+        );
+    }
+
     /// Clears cached modal state and error banner.
     pub fn reset(&mut self) {
-        self.modal = PasskeysModal::None;
+        self.open(PasskeysModal::None);
         self.cached_qr_uri.clear();
         self.qr_texture = None;
         self.last_error = None;
@@ -113,41 +198,13 @@ impl PasskeysState {
     }
 }
 
-/// Formats a Unix timestamp (seconds) into a concise human-readable UTC date string (`Mon D, YYYY HH:MM`).
+/// When a passkey was made or used (`formatDateTime`, `settings_passkeys.cpp`): `langDateTimeFull`.
 #[must_use]
 pub fn format_unix_date(ts: i32) -> String {
     if ts <= 0 {
         return "unknown date".to_owned();
     }
-    let secs = i64::from(ts);
-    let days = secs.div_euclid(86_400);
-    let secs_of_day = secs.rem_euclid(86_400);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let (year, month, day) = civil_from_days(days);
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let month_name = MONTHS
-        .get((month.saturating_sub(1)) as usize)
-        .copied()
-        .unwrap_or("Jan");
-    format!("{month_name} {day}, {year} {hour:02}:{minute:02}")
-}
-
-/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> `(year, month, day)`).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
+    tg_app_core::dates::date_time_full(ts)
 }
 
 /// Renders the Passkeys settings section (`settings_passkeys.cpp`).
@@ -164,8 +221,9 @@ pub fn render_passkeys_section(
         backend.refresh_passkeys();
     }
 
-    let mut toast: Option<String> = None;
+    let toast = work::take_note(state, backend);
     let passkeys = backend.passkeys();
+    let missing = work::missing(backend, SettingsRead::Passkeys);
     let can_register = backend.can_register_passkey();
     let supported = backend.is_passkey_supported();
 
@@ -192,7 +250,15 @@ pub fn render_passkeys_section(
     ui.add_space(8.0);
 
     // Registered passkeys list
-    if passkeys.is_empty() {
+    if let Some(text) = missing {
+        settings_card(ui, colors, |ui| {
+            ui.label(
+                egui::RichText::new(text)
+                    .font(font_id_from_style(st::normal_font))
+                    .color(colors.color("windowSubTextFg")),
+            );
+        });
+    } else if passkeys.is_empty() {
         settings_card(ui, colors, |ui| {
             ui.label(
                 egui::RichText::new(tr::lng_settings_passkeys_none_title())
@@ -223,10 +289,10 @@ pub fn render_passkeys_section(
             )
             .clicked()
             {
-                state.modal = PasskeysModal::ConfirmDelete {
+                state.open(PasskeysModal::ConfirmDelete {
                     id: entry.id.clone(),
                     name,
-                };
+                });
             }
         }
     }
@@ -249,7 +315,7 @@ pub fn render_passkeys_section(
         .clicked()
         {
             state.last_error = None;
-            state.modal = PasskeysModal::CreateInfo;
+            state.open(PasskeysModal::CreateInfo);
         }
     } else if !supported {
         let unsupported_label = tr::lng_settings_passkeys_none_button_unsupported();
@@ -292,7 +358,7 @@ pub fn render_passkeys_section(
         PasskeysModal::None => {}
         PasskeysModal::CreateInfo => {
             ui.add_space(8.0);
-            render_create_info_card(ui, state, backend, can_register, colors, &mut toast);
+            render_create_info_card(ui, state, backend, can_register, colors);
         }
         PasskeysModal::HybridQr { qr_uri } => {
             ui.add_space(8.0);
@@ -300,7 +366,7 @@ pub fn render_passkeys_section(
         }
         PasskeysModal::ConfirmDelete { id, name } => {
             ui.add_space(8.0);
-            render_confirm_delete_card(ui, state, backend, &id, &name, colors, &mut toast);
+            render_confirm_delete_card(ui, state, backend, &id, &name, colors);
         }
     }
 
@@ -334,7 +400,6 @@ fn render_create_info_card(
     backend: &mut dyn SettingsBackend,
     can_register: bool,
     colors: &dyn Colors,
-    toast: &mut Option<String>,
 ) {
     settings_card(ui, colors, |ui| {
         ui.label(
@@ -385,50 +450,24 @@ fn render_create_info_card(
             } else {
                 tr::lng_settings_passkeys_none_button_unsupported()
             };
+            // One at a time: both ask for the same registration.
+            let (creates, shows_qr) = (state.work.is_busy(CARD), state.work.is_busy(QR));
+            let style = RoundButtonStyle::default_active(colors);
             let clicked_create = ui
                 .add_enabled_ui(can_register, |ui| {
-                    RoundButton::new(&create_label, RoundButtonStyle::default_active(colors))
-                        .show(ui)
-                        .clicked()
+                    let enabled = can_register && !shows_qr;
+                    work::asking_button(ui, &create_label, style, creates, enabled, colors)
                 })
                 .inner;
             if clicked_create {
-                match backend.register_passkey() {
-                    Ok(entry) => {
-                        state.last_error = None;
-                        state.modal = PasskeysModal::None;
-                        *toast = Some(format!(
-                            "Passkey \"{}\" added.",
-                            PasskeysState::display_name(&entry)
-                        ));
-                    }
-                    Err(err) => {
-                        state.last_error =
-                            Some(tg_app_core::user_error::box_error("passkeys", &err));
-                        *toast = Some(tg_app_core::user_error::toast_error("passkeys", &err));
-                    }
-                }
+                state.register(backend);
             }
 
             ui.add_space(6.0);
-            if RoundButton::new(
-                &tr::lng_passkey_cable_register_title(),
-                RoundButtonStyle::default_light(colors),
-            )
-            .show(ui)
-            .clicked()
-            {
-                match backend.start_passkey_hybrid_qr() {
-                    Ok(qr_uri) => {
-                        state.last_error = None;
-                        state.modal = PasskeysModal::HybridQr { qr_uri };
-                    }
-                    Err(err) => {
-                        state.last_error =
-                            Some(tg_app_core::user_error::box_error("passkeys", &err));
-                        *toast = Some(tg_app_core::user_error::toast_error("passkeys", &err));
-                    }
-                }
+            let qr_label = tr::lng_passkey_cable_register_title();
+            let style = RoundButtonStyle::default_light(colors);
+            if work::asking_button(ui, &qr_label, style, shows_qr, !creates, colors) {
+                state.show_qr(backend);
             }
 
             ui.add_space(6.0);
@@ -436,7 +475,7 @@ fn render_create_info_card(
                 .show(ui)
                 .clicked()
             {
-                state.modal = PasskeysModal::None;
+                state.open(PasskeysModal::None);
             }
         });
     });
@@ -607,7 +646,7 @@ fn render_hybrid_qr_card(
                     });
             }
             PasskeyHybridQrStatus::Completed => {
-                state.modal = PasskeysModal::None;
+                state.open(PasskeysModal::None);
                 return;
             }
             PasskeyHybridQrStatus::Error(err) => {
@@ -639,7 +678,7 @@ fn render_hybrid_qr_card(
             .clicked()
         {
             backend.cancel_passkey_hybrid_qr();
-            state.modal = PasskeysModal::None;
+            state.open(PasskeysModal::None);
         }
     });
 }
@@ -651,7 +690,6 @@ fn render_confirm_delete_card(
     id: &str,
     name: &str,
     colors: &dyn Colors,
-    toast: &mut Option<String>,
 ) {
     settings_card(ui, colors, |ui| {
         ui.label(
@@ -679,29 +717,23 @@ fn render_confirm_delete_card(
             let attention = colors.color("attentionButtonFg");
             danger_style.text_bg = attention;
             danger_style.text_bg_over = attention;
-            if RoundButton::new(&tr::lng_box_delete(), danger_style)
-                .show(ui)
-                .clicked()
-            {
-                match backend.delete_passkey(id) {
-                    Ok(()) => {
-                        state.last_error = None;
-                        state.modal = PasskeysModal::None;
-                        *toast = Some(format!("Passkey \"{name}\" deleted."));
-                    }
-                    Err(err) => {
-                        state.last_error =
-                            Some(tg_app_core::user_error::box_error("passkeys", &err));
-                        *toast = Some(tg_app_core::user_error::toast_error("passkeys", &err));
-                    }
-                }
+            let deletes = state.work.is_busy(CARD);
+            if work::asking_button(
+                ui,
+                &tr::lng_box_delete(),
+                danger_style,
+                deletes,
+                true,
+                colors,
+            ) {
+                state.delete(backend, id.to_owned(), name.to_owned());
             }
             ui.add_space(6.0);
             if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
                 .show(ui)
                 .clicked()
             {
-                state.modal = PasskeysModal::None;
+                state.open(PasskeysModal::None);
             }
         });
     });
@@ -725,7 +757,14 @@ mod tests {
             tr::lng_settings_passkey_unknown()
         );
         let created = PasskeysState::format_subtitle(&entry);
-        assert!(created.contains("Jan 1, 2025"));
+        // `langDayOfMonthFull` of the local day.
+        let day_of = |at: i32| {
+            let day = tg_app_core::dates::local_date(at);
+            let (d, m) = (day.day.into(), day.month.into());
+            tg_app_core::dates::day_text(d, m, Some(day.year), true)
+        };
+        let day = day_of(1_735_689_600);
+        assert!(created.contains(&day), "{created} / {day}");
 
         let used_entry = PasskeyEntry {
             name: "Workstation Hello".to_owned(),
@@ -737,6 +776,6 @@ mod tests {
             "Workstation Hello"
         );
         let last_used = PasskeysState::format_subtitle(&used_entry);
-        assert!(last_used.contains("Feb 1, 2025"));
+        assert!(last_used.contains(&day_of(1_738_368_000)));
     }
 }

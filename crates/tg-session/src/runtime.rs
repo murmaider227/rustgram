@@ -252,6 +252,8 @@ pub enum SessionEvent {
     /// `updateStoriesStealthMode`, `updateStoryID`) live or via `updates.getDifference`
     /// (`api/api_updates.cpp:2947-2958`).
     StoryUpdate(Box<tl_enums::Update>),
+    /// Another device changed who may see or do something (`updatePrivacy`).
+    PrivacyChanged,
     /// Server pushed `updateNewAuthorization` (`api/api_updates.cpp:2366`).
     NewAuthorization(Box<tl_types::UpdateNewAuthorization>),
     /// Server pushed `updateNotifySettings` (`api/api_updates.cpp:2196-2201`).
@@ -359,6 +361,8 @@ pub enum LaneRequest {
     Forward(Box<tl_fns::messages::ForwardMessages>),
     /// `messages.sendMedia`.
     Media(Box<tl_fns::messages::SendMedia>),
+    /// `messages.sendMultiMedia`.
+    MultiMedia(Box<tl_fns::messages::SendMultiMedia>),
     /// `messages.sendScheduledMessages`.
     SendScheduled(Box<tl_fns::messages::SendScheduledMessages>),
     /// `messages.deleteScheduledMessages`.
@@ -371,13 +375,19 @@ impl LaneRequest {
     fn sent_random_id(&self) -> Option<i64> {
         match self {
             Self::Media(req) => Some(req.random_id),
-            Self::Forward(_) | Self::SendScheduled(_) | Self::DeleteScheduled(_) => None,
+            Self::Forward(_)
+            | Self::MultiMedia(_)
+            | Self::SendScheduled(_)
+            | Self::DeleteScheduled(_) => None,
         }
     }
 
     /// It makes new messages, which come back after a restart when it was not sent.
     const fn is_send(&self) -> bool {
-        matches!(self, Self::Forward(_) | Self::Media(_))
+        matches!(
+            self,
+            Self::Forward(_) | Self::Media(_) | Self::MultiMedia(_)
+        )
     }
 
     async fn invoke<C: RpcClient>(
@@ -387,6 +397,7 @@ impl LaneRequest {
         match self {
             Self::Forward(req) => rpc.invoke(&**req).await,
             Self::Media(req) => rpc.invoke(&**req).await,
+            Self::MultiMedia(req) => rpc.invoke(&**req).await,
             Self::SendScheduled(req) => rpc.invoke(&**req).await,
             Self::DeleteScheduled(req) => rpc.invoke(&**req).await,
         }
@@ -3723,6 +3734,9 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                         .session_events_tx
                         .send(SessionEvent::StoryUpdate(update));
                 }
+                UpdateEvent::PrivacyUpdated { .. } => {
+                    let _ = self.session_events_tx.send(SessionEvent::PrivacyChanged);
+                }
                 UpdateEvent::NewAuthorization(auth) => {
                     let _ = self
                         .session_events_tx
@@ -3823,8 +3837,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 | UpdateEvent::SentConvertedToScheduled { .. }
                 | UpdateEvent::QuickRepliesReloadNeeded
                 | UpdateEvent::QuickReplyMessagesReloadNeeded { .. }
-                | UpdateEvent::ShortcutIdChanged(_)
-                | UpdateEvent::PrivacyUpdated { .. } => {}
+                | UpdateEvent::ShortcutIdChanged(_) => {}
             }
         }
         if needs_dialog_refetch {

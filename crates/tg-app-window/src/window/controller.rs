@@ -23,13 +23,14 @@ use crate::window::deep_links::{
 use crate::window::layer_stack::{LayerAction, LayerStack, ModalBox};
 use crate::window::lock_widgets::{PasscodeLockAction, PasscodeLockWidget};
 use crate::window::main_menu::{MainMenu, MainMenuAccountItem, MainMenuAction, main_menu_bots};
-use crate::window::main_widget::{MainWidget, MainWidgetAction};
-use crate::window::section::{SectionShow, SettingsPage};
+use crate::window::main_widget::{MainWidget, MainWidgetAction, own_peer, show_info_page};
+use crate::window::section::{InfoTab, SectionShow, SettingsPage};
 use crate::window::security_policy::{
     ExternalLinkAction, build_hidden_link_confirm_box, build_launch_file_confirm_box,
     classify_launch_warning, evaluate_external_link,
 };
 use crate::window::session_controller::SessionController;
+use tg_app_core::info::later::read_or_wait;
 use tg_app_core::media::transfers::FileTarget;
 use tg_app_core::session_api::{AppSession, LinkQuestion};
 use tg_app_core::stand_in::backend::Backend;
@@ -125,6 +126,9 @@ enum WaitingLink {
     },
 }
 
+/// How long a link waits for the word about its Instant View before the browser opens it.
+const PAGE_WAIT: Duration = Duration::from_secs(3);
+
 /// Top-level window coordinator (`Window::Controller` + `MainWindow`).
 ///
 /// Generic over any [`AppSession`] implementation (defaults to [`MockSession`] for demo mode
@@ -167,6 +171,8 @@ pub struct WindowController {
     pending_overlay_requests: Vec<DeepLinkOverlayRequest>,
     /// The link that is opened when the server has answered, and the chat it was clicked in.
     waiting_link: Option<(LinkQuestion, WaitingLink, PeerId)>,
+    /// The code of a phone number on its way: the question, the number, the hash and the code.
+    waiting_phone_code: Option<(LinkQuestion, String, String, String)>,
     /// Logins the person agreed to, without an answer.
     waiting_logins: Vec<tg_app_info::boxes::click_handlers::UrlAuthWait>,
     pending_login_code: Option<String>,
@@ -187,6 +193,10 @@ pub struct WindowController {
     external_passcode_verifier:
         Option<tg_app_settings::settings::local_passcode::PasscodeVerifierFn>,
     shell_extras: WindowShellExtras,
+    /// Links that open once the server has said whether they have an Instant View.
+    waiting_pages: Vec<(String, Instant)>,
+    /// What the window itself asked the server for.
+    session_work: session_work::SessionWork,
     /// The whole chat list kept between frames for lookups by peer (TGB-2920).
     dialogs_snapshot: crate::window::dialogs_snapshot::DialogsSnapshot,
     native_hwnd: isize,
@@ -258,6 +268,7 @@ impl WindowController {
         settings: ShellSettings,
         settings_path: PathBuf,
     ) -> Self {
+        tg_app_core::dates::install();
         let theme_manager = settings.restored_theme_manager();
 
         let is_live = session_backend.is_live_session();
@@ -298,6 +309,7 @@ impl WindowController {
             pending_webview_requests: Vec::new(),
             pending_overlay_requests: Vec::new(),
             waiting_link: None,
+            waiting_phone_code: None,
             waiting_logins: Vec::new(),
             pending_login_code: None,
             pending_open_recent_calls: false,
@@ -314,6 +326,8 @@ impl WindowController {
             pending_update_prefs: None,
             external_passcode_verifier: None,
             shell_extras: WindowShellExtras::new(),
+            waiting_pages: Vec::new(),
+            session_work: session_work::SessionWork::default(),
             dialogs_snapshot: crate::window::dialogs_snapshot::DialogsSnapshot::default(),
             native_hwnd: 0,
             fallback_shortcuts: tg_app_settings::settings::shortcuts::ShortcutManager::new(),
@@ -521,6 +535,10 @@ impl WindowController {
                 DeepLinkOverlayRequest::OpenStory { .. } => {
                     self.layer_stack
                         .show_toast("Story viewer opened from link.");
+                }
+                DeepLinkOverlayRequest::ComposeStory => {
+                    self.layer_stack
+                        .show_toast("Posting stories is available in live mode.");
                 }
                 DeepLinkOverlayRequest::JoinCall { .. } => {
                     self.pending_open_recent_calls = true;
@@ -1055,6 +1073,7 @@ impl WindowController {
         self.pending_overlay_requests.clear();
         // They belong to the account that is left.
         self.waiting_link = None;
+        self.waiting_phone_code = None;
         self.waiting_logins.clear();
     }
 
@@ -1260,6 +1279,14 @@ impl WindowController {
     /// links that route as Telegram links are opened, anything else is dropped
     /// (`WebViewInstance::botHandleLocalUri`).
     pub fn open_bot_local_link(&mut self, url: &str) {
+        // A page may not start a login or ask for documents: the person clicked nothing here.
+        use crate::window::deep_links::{DeepLink, parse_deep_link};
+        if matches!(
+            parse_deep_link(url),
+            Some(DeepLink::OAuth { .. } | DeepLink::Passport(_))
+        ) {
+            return;
+        }
         self.open_link_routed(url, false, false, true);
     }
 
@@ -1332,6 +1359,9 @@ impl WindowController {
                 WaitingLink::Open { .. } => {}
             }
         }
+        for (url, since) in std::mem::take(&mut self.waiting_pages) {
+            self.open_page(url, since);
+        }
         let mut at = 0;
         while let Some(wait) = self.waiting_logins.get(at) {
             let bots: &mut dyn tg_app_core::bots::backend::BotsBackend = &mut *self.session_backend;
@@ -1345,13 +1375,49 @@ impl WindowController {
         }
     }
 
+    /// The server answered the code of a phone number. The box can be closed by now.
+    fn confirm_phone(
+        &mut self,
+        phone: &str,
+        phone_code_hash: &str,
+        code: &str,
+        ctx: &egui::Context,
+    ) {
+        let answer = self
+            .session_backend
+            .confirm_phone_code(phone_code_hash, code);
+        let asked = match self.box_host.top_kind_mut() {
+            Some(BoxKind::ConfirmPhoneCode(s)) if s.phone_code_hash == phone_code_hash => Some(s),
+            _ => None,
+        };
+        match (answer, asked) {
+            (Ok(true), asked) => {
+                if asked.is_some() {
+                    self.box_host.pop(ctx, &self.theme_manager);
+                }
+                let display = tg_app_info::boxes::confirm::format_display_phone(phone);
+                self.layer_stack.show_box(ModalBox::Inform {
+                    title: tg_lang::tr::lng_confirm_phone_title(),
+                    body: tg_lang::tr::lng_confirm_phone_success(&display),
+                });
+            }
+            (Ok(false), Some(asked)) => asked.show_server_error("PHONE_CODE_INVALID"),
+            (Ok(false), None) => self.layer_stack.show_toast(tg_lang::tr::lng_bad_code()),
+            (Err(err), Some(asked)) => asked.show_server_error(&err),
+            (Err(err), None) => self
+                .layer_stack
+                .show_toast(tg_app_core::user_error::toast_error("controller", &err)),
+        }
+    }
+
     /// Waits until every link that was opened has its answer. For tests: the window never waits.
     #[doc(hidden)]
     pub fn wait_link_answers(&mut self, limit: Duration) -> bool {
         let deadline = tg_app_core::clock::now() + limit;
         loop {
             self.take_link_answers();
-            if self.waiting_link.is_none() && self.waiting_logins.is_empty() {
+            let is_done = self.waiting_link.is_none() && self.waiting_logins.is_empty();
+            if is_done && self.waiting_pages.is_empty() {
                 return true;
             }
             if tg_app_core::clock::now() >= deadline {
@@ -1392,6 +1458,38 @@ impl WindowController {
         }
     }
 
+    /// Opens `url` as an Instant View when it has one, else in the browser. The server says which;
+    /// when it takes long, the browser does not wait for it.
+    fn open_page(&mut self, url: String, since: Instant) {
+        let (base_url, fragment) = split_fragment(url.trim());
+        let session: &dyn WebViewBackend = &*self.session_backend;
+        let (page, waits) = read_or_wait(
+            || session.fetch_iv_page(base_url, None),
+            Result::is_err,
+            || session.is_iv_page_loading(base_url),
+        );
+        match page {
+            Ok(Some(_)) => {
+                let request = WebViewHostRequest::OpenInstantView {
+                    url: base_url.to_owned(),
+                    webpage_id: None,
+                    fragment: fragment.map(ToOwned::to_owned),
+                };
+                self.pending_webview_requests.push(request);
+            }
+            Err(_)
+                if waits
+                    && tg_app_core::clock::now().saturating_duration_since(since) < PAGE_WAIT =>
+            {
+                // A second click on the same link opens it once.
+                if !self.waiting_pages.iter().any(|(waits, _)| *waits == url) {
+                    self.waiting_pages.push((url, since));
+                }
+            }
+            _ => self.queue_external_url(&url),
+        }
+    }
+
     fn open_answered_link(
         &mut self,
         url: &str,
@@ -1429,25 +1527,18 @@ impl WindowController {
                         );
                     }
                     ExternalLinkAction::OpenNow(validated) => {
-                        let (base_url, fragment) = split_fragment(validated.trim());
-                        if matches!(
-                            WebViewBackend::fetch_iv_page(&*self.session_backend, base_url, None),
-                            Ok(Some(_))
-                        ) {
-                            self.pending_webview_requests.push(
-                                WebViewHostRequest::OpenInstantView {
-                                    url: base_url.to_owned(),
-                                    webpage_id: None,
-                                    fragment: fragment.map(ToOwned::to_owned),
-                                },
-                            );
-                        } else {
-                            self.queue_external_url(&validated);
-                        }
+                        self.open_page(validated, tg_app_core::clock::now());
                     }
                 }
             }
             DeepLinkOutcome::Handled => {}
+            DeepLinkOutcome::OpenMyProfilePart(part) => {
+                if let Some(own) = own_peer(&*self.session_backend) {
+                    let info = self.main_widget.main_info_mut();
+                    show_info_page(info, own, InfoTab::MyProfile, &*self.session_backend);
+                    info.open_my_profile_part(part);
+                }
+            }
             DeepLinkOutcome::PrefillCompose { peer_id, text } => {
                 if self
                     .session
@@ -1534,21 +1625,14 @@ impl WindowController {
             }
             DeepLinkOutcome::OpenSetLanguageLink { url } => {
                 let settings_backend = self.session_backend.create_settings_backend();
-                match self.main_widget.open_set_language_link(
+                self.main_widget.open_set_language_link(
                     &url,
                     settings_backend,
                     self.theme_manager.embedded_type(),
                     self.theme_manager.accent(),
-                ) {
-                    Ok(_) => {
-                        if let Some(session) = self.session.as_mut() {
-                            session.show_settings(SettingsPage::Main);
-                        }
-                    }
-                    Err(err) => {
-                        self.layer_stack
-                            .show_toast(tg_app_core::user_error::toast_error("controller", &err));
-                    }
+                );
+                if let Some(session) = self.session.as_mut() {
+                    session.show_settings(SettingsPage::Main);
                 }
             }
             DeepLinkOutcome::ShowBox(kind) => {
@@ -2190,18 +2274,8 @@ impl WindowController {
                     &self.theme_manager,
                 );
             }
-            AppWebViewEvent::OpenInstantView {
-                url,
-                webpage_id,
-                fragment,
-            } => {
-                self.pending_webview_requests
-                    .push(WebViewHostRequest::OpenInstantView {
-                        url,
-                        webpage_id,
-                        fragment,
-                    });
-            }
+            // The webview host has opened it already.
+            AppWebViewEvent::OpenInstantView { .. } => {}
             AppWebViewEvent::OpenInvoice { slug } => {
                 self.open_link(&format!("tg://invoice?slug={slug}"));
             }
@@ -2252,6 +2326,7 @@ impl WindowController {
     /// stories strip at the top of the dialogs column.
     pub fn show_with_stories(&mut self, ui: &mut Ui, stories: Option<&mut AppStoriesHost>) {
         let ctx = ui.ctx().clone();
+        tg_ui::key_order::install(&ctx);
         let body_rect = ui.max_rect();
         self.session_backend.sync_cached_user();
         self.sync_system_dark_mode();
@@ -2359,7 +2434,7 @@ impl WindowController {
                     let embedded = self.theme_manager.embedded_type();
                     let accent = self.theme_manager.accent();
                     // SEC3-A A2: read receipts only while the user can see the chat.
-                    let chat_covered = !self.box_host.is_empty()
+                    let layer_shown = !self.box_host.is_empty()
                         || self.layer_stack.is_layer_shown()
                         || self.media_overlay.is_open()
                         || self.viewer_delete.is_some()
@@ -2368,6 +2443,7 @@ impl WindowController {
                             session.main_section(),
                             Some(crate::window::section::SectionMemento::Settings { .. })
                         );
+                    let chat_covered = layer_shown || tg_ui::over::is_covered(&ctx);
                     self.main_widget
                         .history_mut()
                         .inner_mut()
@@ -2377,9 +2453,14 @@ impl WindowController {
                                 chat_covered,
                             ),
                         );
+                    // The send files box is a page too, and takes more files.
+                    let files_box = tg_app_history::history::compose_boxes::FILES_BOX;
+                    let files_blocked =
+                        layer_shown || tg_ui::over::is_covered_besides(&ctx, files_box);
                     self.main_widget
                         .history_mut()
-                        .set_files_blocked(chat_covered);
+                        .set_files_blocked(files_blocked);
+                    self.main_widget.switcher_open = self.shell_extras.chat_switch.is_active();
                     let emitted = self.main_widget.show_with_stories(
                         ui,
                         session,
@@ -2514,6 +2595,20 @@ impl WindowController {
         if !locked {
             for event in self.main_widget.settle_profiles(&*self.session_backend) {
                 self.handle_info_wrap_event(event, &ctx);
+            }
+            if let Some((question, ..)) = &self.waiting_phone_code
+                && !self.session_backend.link_needs_time(question)
+                && let Some((_, phone, hash, code)) = self.waiting_phone_code.take()
+            {
+                self.confirm_phone(&phone, &hash, &code, &ctx);
+            }
+            for note in self.main_widget.settle_settings() {
+                self.show_toast(note);
+            }
+            if let Some(BoxKind::EmojiUserpic(state)) = self.box_host.top_kind_mut()
+                && !state.catalog_loaded
+            {
+                state.load_default_catalog(&*self.session_backend, false);
             }
         }
         self.apply_forward_single_choice(&ctx);
@@ -2682,6 +2777,10 @@ impl WindowController {
             }
             self.sync_separate_windows();
             self.take_link_answers();
+            self.settle_session_work(&ctx);
+            if !self.waiting_pages.is_empty() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
             // What the open chat has not shown: it looked before this frame's clicks, or no chat is
             // open (a chat muted or archived in the list).
             for failure in HistoryBackend::take_background_failures(&mut *self.session_backend) {
@@ -2739,6 +2838,9 @@ impl WindowController {
     }
 
     pub(crate) fn execute_close_command(&mut self, ctx: &egui::Context) {
+        if tg_ui::over::ask_back(ctx) {
+            return;
+        }
         if self.media_overlay.is_open() {
             self.media_overlay.close();
         } else if !self.box_host.is_empty() {
@@ -2771,7 +2873,10 @@ impl WindowController {
     }
 
     pub(crate) fn execute_escape_command(&mut self, ctx: &egui::Context) {
-        if self.media_overlay.is_open() || !self.box_host.is_empty() || self.viewer_delete.is_some()
+        if self.media_overlay.is_open()
+            || !self.box_host.is_empty()
+            || self.viewer_delete.is_some()
+            || self.shell_extras.chat_switch.is_active()
         {
             return;
         }
@@ -2780,7 +2885,9 @@ impl WindowController {
         }
         let now_secs = ctx.input(|i| i.time);
         if let Some(session) = self.session.as_mut() {
-            if self.main_widget.close_overlays_by_escape(session, now_secs) {
+            if self.main_widget.escape_in_chat(ctx, session)
+                || self.main_widget.close_overlays_by_escape(session, now_secs)
+            {
                 return;
             }
             session.show_back_from_stack(SectionShow::forward());
@@ -2795,14 +2902,6 @@ impl WindowController {
         !self.box_host.is_empty()
             || self.layer_stack.is_layer_shown()
             || self.viewer_delete.is_some()
-    }
-
-    pub(crate) fn execute_back_navigation(&mut self) {
-        if let Some(session) = self.session.as_mut()
-            && !self.main_widget.go_back_in_active_section(session)
-        {
-            session.show_back_from_stack(SectionShow::forward());
-        }
     }
 
     pub(crate) fn handle_chat_switch_tab(
@@ -2951,12 +3050,12 @@ impl WindowController {
                 self.choose_embedded_theme(kind, accent);
             }
             MainWidgetAction::ApplyLanguage(code) => {
-                let done = InfoBackend::set_language(&mut *self.session_backend, &code);
-                self.strings.refresh();
-                self.layer_stack.show_toast(match done {
-                    Ok(()) => format!("Language switched to '{code}'"),
-                    Err(err) => tg_app_core::user_error::refused_text("langpack.getLangPack", &err),
-                });
+                // The page asked the server already, and says so itself.
+                if InfoBackend::active_language(&*self.session_backend) == code {
+                    self.strings.refresh();
+                } else {
+                    self.switch_language(ctx, code);
+                }
             }
             MainWidgetAction::PeerUnavailable { reason, was_open } => {
                 if was_open {
@@ -3001,23 +3100,7 @@ impl WindowController {
             }
             // `Sticker::link`: the clicked sticker's pack (`StickerSetBox` for
             // `inputStickerSetID`); a failed lookup is "Sticker set not found." (TGB-3126).
-            MainWidgetAction::OpenStickerSet(set) => {
-                match self
-                    .session_backend
-                    .resolve_sticker_set_by_id(set.id, set.access_hash)
-                {
-                    Ok(preview) => self.box_host.push(
-                        ctx,
-                        BoxKind::StickerSet(
-                            tg_app_info::boxes::sticker_set::StickerSetBoxState::from_preview(
-                                preview,
-                            ),
-                        ),
-                        &self.theme_manager,
-                    ),
-                    Err(err) => self.show_user_error(tg_app_core::user_error::sticker_set(&err)),
-                }
-            }
+            MainWidgetAction::OpenStickerSet(set) => self.open_set_of_sticker(ctx, set),
             MainWidgetAction::OpenLink(url) => self.open_link(&url),
             MainWidgetAction::OpenFile {
                 peer_id,
@@ -3575,15 +3658,12 @@ impl WindowController {
                 );
             }
             InfoWrapEvent::OpenTerms => {
-                let tos = self.session_backend.terms_of_service();
-                self.box_host.push(
-                    ctx,
-                    BoxKind::TermsOfService(TermsOfServiceBoxState::new(tos)),
-                    &self.theme_manager,
-                );
+                let terms = TermsOfServiceBoxState::load(&*self.session_backend);
+                self.box_host
+                    .push(ctx, BoxKind::TermsOfService(terms), &self.theme_manager);
             }
             InfoWrapEvent::OpenPeerQr(pid) => {
-                if let Some(peer) = InfoBackend::peer_profile(&*self.session_backend, pid) {
+                if let Some(peer) = self.session_backend.person_profile(pid) {
                     self.box_host.push(
                         ctx,
                         BoxKind::PeerQr(
@@ -3594,7 +3674,7 @@ impl WindowController {
                 }
             }
             InfoWrapEvent::OpenEmojiUserpic(pid) => {
-                let peer = InfoBackend::peer_profile(&*self.session_backend, pid);
+                let peer = self.session_backend.person_profile(pid);
                 let title = peer
                     .as_ref()
                     .map_or_else(|| "Profile".to_owned(), |p| p.title.clone());
@@ -3644,6 +3724,37 @@ impl WindowController {
                     ),
                     &self.theme_manager,
                 );
+            }
+            InfoWrapEvent::OpenPeerStories(peer_id) => {
+                self.pending_overlay_requests
+                    .push(DeepLinkOverlayRequest::OpenStory {
+                        peer_id,
+                        story_id: None,
+                    });
+            }
+            InfoWrapEvent::ComposeStory => {
+                self.pending_overlay_requests
+                    .push(DeepLinkOverlayRequest::ComposeStory);
+            }
+            InfoWrapEvent::EditMyInfo => self.open_link("tg://settings/edit"),
+            InfoWrapEvent::OpenMyColor => {
+                self.handle_main_widget_action(MainWidgetAction::OpenEditSelfColor, ctx);
+            }
+            InfoWrapEvent::OpenEmojiStatus => {
+                let own = self.session_backend.saved_messages_peer_id();
+                self.handle_main_menu_action(MainMenuAction::SetEmojiStatus, own, ctx);
+            }
+            InfoWrapEvent::OpenUrl(url) => self.queue_external_url(&url),
+            InfoWrapEvent::OpenSavedChat { peer_id, chat } => {
+                if let Some(session) = self.session.as_mut() {
+                    self.main_widget.open_saved_chat(session, peer_id, chat);
+                }
+            }
+            InfoWrapEvent::SearchSavedTag(tag) => {
+                let own = self.session_backend.saved_messages_peer_id();
+                if let Some(session) = self.session.as_mut() {
+                    self.main_widget.search_saved_tag(session, own, tag);
+                }
             }
             InfoWrapEvent::OpenProfileStory { peer_id, story_id } => {
                 self.pending_overlay_requests
@@ -3725,50 +3836,6 @@ impl WindowController {
             }
             InfoWrapEvent::OpenAttachedStickers { media, media_label } => {
                 self.open_attached_stickers_modal(ctx, &media, &media_label);
-            }
-        }
-    }
-
-    /// Queries `messages.getAttachedStickers` via [`ChatHelpersBackend::get_attached_stickers`]
-    /// and pushes either `StickerSetBox` (single set), `AttachedStickersBox` (multiple sets),
-    /// or shows a `"Sticker set not found."` toast (`api/api_attached_stickers.cpp`).
-    pub fn open_attached_stickers_modal(
-        &mut self,
-        ctx: &egui::Context,
-        media: &tg_app_core::chat_helpers::backend::AttachedStickersMedia,
-        media_label: &str,
-    ) {
-        use tg_app_info::boxes::attached_stickers::{
-            AttachedStickersOutcome, classify_attached_stickers,
-        };
-        let sets = match self.session_backend.get_attached_stickers(media) {
-            Ok(sets) => sets,
-            Err(err) => {
-                self.show_user_error(tg_app_core::user_error::attached_stickers(&err));
-                return;
-            }
-        };
-        let outcome = classify_attached_stickers(sets, media_label, |only| {
-            self.session_backend
-                .resolve_sticker_set(&only.short_name, only.is_emoji)
-                .ok()
-        });
-        match outcome {
-            AttachedStickersOutcome::NotFound => {
-                self.show_user_error(tg_app_core::user_error::attached_stickers(
-                    "no attached sticker sets",
-                ));
-            }
-            AttachedStickersOutcome::SingleSet(st_box) => {
-                self.box_host
-                    .push(ctx, BoxKind::StickerSet(st_box), &self.theme_manager);
-            }
-            AttachedStickersOutcome::MultipleSets(list_box) => {
-                self.box_host.push(
-                    ctx,
-                    BoxKind::AttachedStickers(list_box),
-                    &self.theme_manager,
-                );
             }
         }
     }
@@ -3963,23 +4030,10 @@ impl WindowController {
                     }
                 }
                 ConfirmTag::JoinChatlist { slug, peers } => {
-                    match self.session_backend.join_chatlist_invite(&slug, &peers) {
-                        Ok(count) => self
-                            .layer_stack
-                            .show_toast(format!("Added folder with {count} chat(s)")),
-                        Err(err) => {
-                            self.show_user_error(tg_app_core::user_error::join_chatlist(&err))
-                        }
-                    }
+                    self.join_folder(ctx, slug, peers);
                 }
                 ConfirmTag::ApplyLanguage(code) => {
-                    if let Err(err) = InfoBackend::set_language(&mut *self.session_backend, &code) {
-                        self.show_user_error(tg_app_core::user_error::switch_language(&err));
-                    } else {
-                        self.strings.refresh();
-                        self.layer_stack
-                            .show_toast(format!("Language switched to '{code}'"));
-                    }
+                    self.switch_language(ctx, code);
                 }
                 ConfirmTag::ApplyGiftCode { slug, days } => {
                     match self.session_backend.apply_gift_code(&slug) {
@@ -4059,125 +4113,11 @@ impl WindowController {
                     }),
                 }
             }
-            BoxEvent::StickerSetOwnerAction(act) => {
-                match act {
-                    tg_app_info::boxes::sticker_set::StickerSetOwnerAction::RenamePack {
-                        set_id,
-                        short_name,
-                        new_title,
-                    } => match self.session_backend.rename_sticker_set_preview(
-                        set_id,
-                        &short_name,
-                        &new_title,
-                    ) {
-                        Ok(maybe_preview) => {
-                            let shown_title = maybe_preview
-                                .as_ref()
-                                .map(|p| p.title.clone())
-                                .unwrap_or(new_title);
-                            if let Some(preview) = maybe_preview
-                                && let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
-                            {
-                                st.apply_preview(preview);
-                            }
-                            self.layer_stack
-                                .show_toast(format!("Renamed sticker pack to \"{shown_title}\""));
-                        }
-                        Err(err) => self
-                            .show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
-                    },
-                    tg_app_info::boxes::sticker_set::StickerSetOwnerAction::ReorderSticker {
-                        set_id,
-                        short_name,
-                        document_id,
-                        new_position,
-                    } => match self.session_backend.change_sticker_position_preview(
-                        set_id,
-                        &short_name,
-                        document_id,
-                        new_position,
-                    ) {
-                        Ok(maybe_preview) => {
-                            if let Some(preview) = maybe_preview
-                                && let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
-                            {
-                                st.apply_preview(preview);
-                            }
-                            self.layer_stack.show_toast(format!(
-                                "Moved sticker to position #{}",
-                                new_position + 1
-                            ));
-                        }
-                        Err(err) => self
-                            .show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
-                    },
-                    tg_app_info::boxes::sticker_set::StickerSetOwnerAction::RemoveSticker {
-                        set_id,
-                        short_name,
-                        document_id,
-                    } => match self.session_backend.remove_sticker_from_set_preview(
-                        set_id,
-                        &short_name,
-                        document_id,
-                    ) {
-                        Ok(maybe_preview) => {
-                            if let Some(preview) = maybe_preview
-                                && let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
-                            {
-                                st.apply_preview(preview);
-                            }
-                            self.layer_stack.show_toast("Removed sticker from pack");
-                        }
-                        Err(err) => self
-                            .show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
-                    },
-                    tg_app_info::boxes::sticker_set::StickerSetOwnerAction::DeletePack {
-                        set_id,
-                        short_name,
-                    } => match self
-                        .session_backend
-                        .delete_sticker_set_preview(set_id, &short_name)
-                    {
-                        Ok(()) => {
-                            if let Some(BoxKind::StickerSet(st)) = self.box_host.top_kind_mut()
-                                && (st.set_id == set_id
-                                    || (!short_name.is_empty()
-                                        && st.short_name.eq_ignore_ascii_case(&short_name)))
-                            {
-                                self.box_host.pop_immediate();
-                            }
-                            self.layer_stack
-                                .show_toast(format!("Deleted sticker pack \"{short_name}\""));
-                        }
-                        Err(err) => self
-                            .show_user_error(tg_app_core::user_error::sticker_set_owner_edit(&err)),
-                    },
-                }
-            }
+            BoxEvent::StickerSetOwnerAction(action) => self.change_own_set(ctx, action),
             BoxEvent::AiToneToggleSave { tone, unsave } => {
-                let res = self
-                    .session_backend
-                    .as_compose_ai_backend()
-                    .ok_or_else(|| "AI compose styles are unavailable.".to_owned())
-                    .and_then(|ai| ai.save_ai_tone(&tone, unsave));
-                match res {
-                    Ok(()) => self.layer_stack.show_toast(if unsave {
-                        format!("Removed AI style \"{}\"", tone.title)
-                    } else {
-                        format!("Added AI style \"{}\"", tone.title)
-                    }),
-                    Err(err) => self.show_user_error(tg_app_core::user_error::save_ai_tone(
-                        &err, unsave, false,
-                    )),
-                }
+                self.toggle_ai_tone(ctx, tone, unsave);
             }
-            BoxEvent::AiToneNextExample => {
-                if let Some(BoxKind::PreviewAiTone(preview)) = self.box_host.top_kind_mut()
-                    && let Some(ai) = self.session_backend.as_compose_ai_backend()
-                {
-                    preview.load_next_example(ai);
-                }
-            }
+            BoxEvent::AiToneNextExample => self.next_ai_example(ctx),
             BoxEvent::UrlAuthResolved { data, choice } => {
                 let effect = tg_app_info::boxes::click_handlers::execute_url_auth_decision(
                     &mut *self.session_backend,
@@ -4187,8 +4127,9 @@ impl WindowController {
                 self.url_auth_done(effect);
             }
             BoxEvent::OpenPeerProfile(peer_id) => {
+                let own = own_peer(&*self.session_backend);
                 if let Some(session) = self.session.as_mut() {
-                    session.show_peer_info(peer_id, SectionShow::forward());
+                    session.show_person(peer_id, own, SectionShow::forward());
                 }
             }
             BoxEvent::OpenExternalUrl(url) => {
@@ -4234,46 +4175,21 @@ impl WindowController {
                 phone,
                 phone_code_hash,
                 code,
-            } => match self
-                .session_backend
-                .confirm_phone_code(&phone_code_hash, &code)
-            {
-                Ok(true) => {
-                    self.box_host.pop(ctx, &self.theme_manager);
-                    let display = tg_app_info::boxes::confirm::format_display_phone(&phone);
-                    self.layer_stack.show_box(ModalBox::Inform {
-                        title: tg_lang::tr::lng_confirm_phone_title(),
-                        body: tg_lang::tr::lng_confirm_phone_success(&display),
-                    });
+            } => {
+                let question = LinkQuestion::ConfirmPhone(phone_code_hash.clone(), code.clone());
+                if self.session_backend.link_needs_time(&question) {
+                    self.waiting_phone_code = Some((question, phone, phone_code_hash, code));
+                } else {
+                    self.confirm_phone(&phone, &phone_code_hash, &code, ctx);
                 }
-                Ok(false) => {
-                    if let Some(BoxKind::ConfirmPhoneCode(s)) = self.box_host.top_kind_mut() {
-                        s.show_server_error("PHONE_CODE_INVALID");
-                    }
-                }
-                Err(err) => {
-                    if let Some(BoxKind::ConfirmPhoneCode(s)) = self.box_host.top_kind_mut() {
-                        s.show_server_error(&err);
-                    } else {
-                        self.layer_stack
-                            .show_toast(tg_app_core::user_error::toast_error("controller", &err));
-                    }
-                }
-            },
+            }
             BoxEvent::OpenAttachedStickerSet {
                 set_id,
                 short_name,
                 title,
                 is_emoji,
             } => {
-                let preview = if !short_name.is_empty() {
-                    self.session_backend
-                        .resolve_sticker_set(&short_name, is_emoji)
-                        .ok()
-                } else {
-                    None
-                }
-                .unwrap_or_else(|| tg_app_core::session_api::StickerSetPreview {
+                let known = tg_app_core::session_api::StickerSetPreview {
                     set_id,
                     access_hash: 0,
                     title,
@@ -4284,11 +4200,8 @@ impl WindowController {
                     archived: false,
                     official: false,
                     items: Vec::new(),
-                });
-                let st_box =
-                    tg_app_info::boxes::sticker_set::StickerSetBoxState::from_preview(preview);
-                self.box_host
-                    .push(ctx, BoxKind::StickerSet(st_box), &self.theme_manager);
+                };
+                self.open_attached_set(ctx, known);
             }
             BoxEvent::LoadEmojiUserpicCatalog {
                 peer_id,
@@ -4444,9 +4357,10 @@ impl WindowController {
                     }
                     Some(EntityLink::MentionName(user_id)) => {
                         self.media_overlay.close();
+                        let own = own_peer(&*self.session_backend);
                         if let Some(session) = self.session.as_mut() {
                             let user = PeerId::from_user(user_id);
-                            session.show_peer_info(user, SectionShow::forward());
+                            session.show_person(user, own, SectionShow::forward());
                         }
                     }
                     // As a click in the chat: the command goes into the chat of the media.
@@ -4457,6 +4371,13 @@ impl WindowController {
                             self.send_caption_command(PeerId(peer_id), &command);
                         }
                     }
+                }
+            }
+            OverlayEvent::OpenSender(peer_id) => {
+                self.media_overlay.close();
+                let own = own_peer(&*self.session_backend);
+                if let Some(session) = self.session.as_mut() {
+                    session.show_person(PeerId(peer_id), own, SectionShow::forward());
                 }
             }
             OverlayEvent::ShowInChat { peer_id, msg_id } => {
@@ -4569,6 +4490,8 @@ impl WindowController {
                     }
                 }
                 tg_app_media::media::PlaybackSponsoredEvent::PromotePremium => {
+                    // The page would lie under the viewer.
+                    self.media_overlay.close();
                     self.pending_overlay_requests
                         .push(DeepLinkOverlayRequest::OpenPayments {
                             screen: tg_app_info::payments::PaymentsScreen::Premium,
@@ -4579,20 +4502,7 @@ impl WindowController {
                     self.open_link(tg_app_history::history::sponsored::ADS_PLATFORM_URL);
                 }
                 tg_app_media::media::PlaybackSponsoredEvent::Report { random_id } => {
-                    use tg_app_core::core_types::dto::sponsored::SponsoredReportOutcome;
-                    let told = HistoryBackend::as_layer233_extras_mut(&mut *self.session_backend)
-                        .map(|ex| match ex.report_sponsored_message(&random_id, &[]) {
-                            // Nothing is reported yet: the server asks what is wrong with the ad.
-                            Ok(SponsoredReportOutcome::ChooseOption { title, .. }) => title,
-                            Ok(_) => "Sponsored message reported".to_owned(),
-                            Err(err) => tg_app_core::user_error::refused_text(
-                                "messages.reportSponsoredMessage",
-                                &err,
-                            ),
-                        });
-                    if let Some(told) = told {
-                        self.layer_stack.show_toast(told);
-                    }
+                    self.report_video_ad(ctx, random_id);
                 }
                 tg_app_media::media::PlaybackSponsoredEvent::Closed { .. } => {}
             },
@@ -4648,7 +4558,7 @@ impl WindowController {
             MainMenuAction::MyProfile => {
                 self.layer_stack.close_main_menu();
                 if let Some(session) = self.session.as_mut() {
-                    session.show_peer_info(self_peer_id, SectionShow::forward());
+                    session.show_my_profile(self_peer_id);
                 }
             }
             MainMenuAction::NewGroup => {
@@ -4833,6 +4743,9 @@ impl WindowController {
         }
     }
 }
+
+#[path = "session_work.rs"]
+mod session_work;
 
 #[path = "forced_logout.rs"]
 mod forced_logout;

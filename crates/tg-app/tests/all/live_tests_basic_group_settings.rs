@@ -454,7 +454,7 @@ fn a_basic_group_is_not_offered_what_it_cannot_have() {
 
     click_topics(&mut harness);
     wait_screen(&mut harness, "the answer", |h| {
-        !h.state().ctrl.box_host().is_waiting()
+        !h.state().ctrl.box_host().is_waiting() && h.query_by_label(&hide_members).is_some()
     });
     for label in only_supergroups {
         harness.get_by_label(label);

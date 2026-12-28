@@ -82,20 +82,11 @@ impl Birthday {
         self.year.is_none_or(|y| (1900..=2100).contains(&y))
     }
 
-    /// Formats the birthday in human-readable form (e.g. `"May 14, 1995"` or `"May 14"`).
+    /// `Data::BirthdayText` of the settings: `"May 14, 1995"` or `"May 14"`, the month short.
     #[must_use]
     pub fn format_display(self) -> String {
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let month_name = MONTHS
-            .get(usize::from(self.month.saturating_sub(1)))
-            .copied()
-            .unwrap_or("Jan");
-        match self.year {
-            Some(year) => format!("{month_name} {}, {year}", self.day),
-            None => format!("{month_name} {}", self.day),
-        }
+        let year = self.year.map(i32::from);
+        crate::dates::day_text(self.day.into(), self.month.into(), year, false)
     }
 }
 
@@ -147,6 +138,8 @@ pub enum UsernameStatus {
     Current,
     /// Already taken by another account.
     Taken,
+    /// The server did not say whether it is free.
+    Unknown,
     /// Shorter than 5 characters.
     TooShort,
     /// Longer than 32 characters.
@@ -456,6 +449,47 @@ impl PrivacyRule {
         } else {
             format!("{base} ({})", parts.join(", "))
         }
+    }
+
+    /// This rule with only what somebody changed between `before` and `after`: the rest can have
+    /// been changed meanwhile, by an earlier click or by another device.
+    #[must_use]
+    pub fn with_change(mut self, before: &Self, after: &Self) -> Self {
+        fn list(now: &mut Vec<i64>, other: &mut Vec<i64>, before: &[i64], after: &[i64]) {
+            now.retain(|id| after.contains(id) || !before.contains(id));
+            for id in after.iter().filter(|id| !before.contains(id)) {
+                now.push(*id);
+                other.retain(|there| there != id);
+            }
+        }
+        const fn switch(now: &mut bool, before: bool, after: bool) {
+            if before != after {
+                *now = after;
+            }
+        }
+        if before.option != after.option {
+            self.option = after.option;
+        }
+        let (always, never) = (&mut self.always_allow, &mut self.never_allow);
+        list(always, never, &before.always_allow, &after.always_allow);
+        list(never, always, &before.never_allow, &after.never_allow);
+        switch(
+            &mut self.always_premiums,
+            before.always_premiums,
+            after.always_premiums,
+        );
+        switch(
+            &mut self.always_miniapps,
+            before.always_miniapps,
+            after.always_miniapps,
+        );
+        switch(
+            &mut self.never_miniapps,
+            before.never_miniapps,
+            after.never_miniapps,
+        );
+        self.normalize();
+        self
     }
 
     /// Ensures a peer ID is not in both `always_allow` and `never_allow` and removes duplicates.
@@ -820,7 +854,7 @@ impl std::fmt::Display for CloudPasswordError {
                 f.write_str("Password hint cannot be the same as the password.")
             }
             Self::InvalidEmail => f.write_str("Please enter a valid email address."),
-            Self::InvalidCode => f.write_str("Invalid verification code (mock code: 123456)."),
+            Self::InvalidCode => f.write_str("Invalid verification code."),
             Self::SuggestSecretReset => f.write_str(
                 "Telegram Passport secret could not be decrypted and must be reset before changing the password.",
             ),
@@ -1878,7 +1912,59 @@ pub enum SettingsRead {
     CloudPassword,
     /// [`SettingsBackend::scope_notifications`] of one scope.
     ScopeNotifications(NotifyScope),
+    /// [`SettingsBackend::global_privacy`].
+    GlobalPrivacy,
+    /// One of [`SettingsBackend::privacy_rules`].
+    Privacy(PrivacyKey),
+    /// [`SettingsBackend::web_authorizations`].
+    Websites,
+    /// [`SettingsBackend::saved_ringtones`].
+    Ringtones,
+    /// [`SettingsBackend::notification_events`].
+    NotificationEvents,
+    /// [`SettingsBackend::auto_download`].
+    AutoDownload,
+    /// [`SettingsBackend::suggests_frequent_contacts`].
+    TopPeers,
+    /// The bio and the birthday in [`SettingsBackend::profile`].
+    OwnProfile,
+    /// [`SettingsBackend::folders`] and [`SettingsBackend::folder_tags_enabled`].
+    Folders,
+    /// [`SettingsBackend::passkeys`].
+    Passkeys,
 }
+
+/// Work a page of the settings asks a session to run in the background.
+pub type SettingsJob = Box<dyn FnOnce(&mut dyn SettingsBackend) + Send>;
+
+/// Works of one queue run one after another, in the order of the clicks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsQueue {
+    /// Waits for nothing and holds up nothing: a question.
+    Alone,
+    /// Name, username, birthday and bio.
+    Profile,
+    /// Who may see and do what.
+    Privacy,
+    /// The two-step password.
+    Password,
+    /// Devices and websites.
+    Sessions,
+    /// Notifications and their sounds.
+    Notifications,
+    /// The chat folders and their links.
+    Folders,
+    /// The language of the program.
+    Language,
+    /// The passkeys.
+    Passkeys,
+    /// One person: the queue of their profile.
+    Person(i64),
+}
+
+/// The place of [`SettingsQueue::Language`] among the queues of the chats, for the boxes and the
+/// window: the last click counts, wherever it was. No chat has this number.
+pub const LANGUAGE_QUEUE: crate::stand_in::PeerId = crate::stand_in::PeerId(i64::MIN + 6);
 
 /// Trait abstracting all server-side Telegram settings operations.
 ///
@@ -1903,6 +1989,8 @@ pub trait SettingsBackend: Send {
 
     /// Returns the current user's profile info.
     fn profile(&self) -> ProfileInfo;
+    /// A page shows the bio or the birthday: they are read when they are not known.
+    fn need_own_profile(&self) {}
     /// Updates first and last name.
     fn update_name(&mut self, first_name: &str, last_name: &str) -> Result<(), String>;
     /// Updates user bio (`<= MAX_BIO_LEN`).
@@ -2004,6 +2092,33 @@ pub trait SettingsBackend: Send {
     fn settings_read_pending(&self, _read: SettingsRead) -> bool {
         false
     }
+
+    /// `true` while `read` did not come and nothing is known of it. It is asked for again, after a
+    /// longer pause every time.
+    fn settings_read_failed(&self, _read: SettingsRead) -> bool {
+        false
+    }
+
+    /// A page that shows `reads` was opened, or is open for a while: another device can have changed
+    /// them. What is known stays on screen until the new answer.
+    fn read_settings_again(&self, _reads: &[SettingsRead]) {}
+
+    /// Whether the account suggests frequent contacts; `None`: the session does not know it and the
+    /// page keeps what was clicked.
+    fn suggests_frequent_contacts(&self) -> Option<bool> {
+        None
+    }
+
+    /// Tells sessions apart: an answer goes only to the account that asked.
+    fn settings_account(&self) -> u64 {
+        0
+    }
+
+    /// Runs `job` on another thread. A session that has no server gives the job back: the caller
+    /// runs it at once. Pages use [`crate::info::later::Later::ask_settings`].
+    fn run_settings_work(&self, _queue: SettingsQueue, job: SettingsJob) -> Option<SettingsJob> {
+        Some(job)
+    }
     /// Verifies the current 2FA cloud password.
     fn verify_cloud_password(&self, password: &str) -> Result<(), CloudPasswordError>;
     /// Enables or changes the 2FA cloud password.
@@ -2020,7 +2135,7 @@ pub trait SettingsBackend: Send {
         code: &str,
     ) -> Result<CloudPasswordState, CloudPasswordError>;
     /// Cancels a pending unconfirmed recovery email.
-    fn cancel_recovery_email(&mut self) -> CloudPasswordState;
+    fn cancel_recovery_email(&mut self) -> Result<CloudPasswordState, CloudPasswordError>;
     /// Disables the 2FA cloud password after verifying the current password.
     fn disable_cloud_password(
         &mut self,
@@ -2090,11 +2205,11 @@ pub trait SettingsBackend: Send {
     /// Creates or updates a chat folder (assigns an ID if `folder.id == 0`).
     fn save_folder(&mut self, folder: ChatFolder) -> Result<ChatFolder, String>;
     /// Deletes a chat folder by ID.
-    fn delete_folder(&mut self, id: i32) -> bool;
+    fn delete_folder(&mut self, id: i32) -> Result<(), String>;
     /// Reorders chat folders by ID sequence.
     fn reorder_folders(&mut self, ids: &[i32]);
     /// Accepts a suggested folder by index and moves it into active folders.
-    fn accept_suggested_folder(&mut self, index: usize) -> Option<ChatFolder>;
+    fn accept_suggested_folder(&mut self, index: usize) -> Result<ChatFolder, String>;
     /// Exports a shareable invite link for `folder_id` (`chatlists.exportChatlistInvite`).
     fn export_folder_invite_link(
         &mut self,
@@ -2118,6 +2233,11 @@ pub trait SettingsBackend: Send {
     /// Returns all exported shareable invite links for folder `filter_id` (`chatlists.getExportedInvites`).
     fn folder_invite_links(&self, _filter_id: i32) -> Vec<FolderInviteLink> {
         Vec::new()
+    }
+
+    /// [`Self::folder_invite_links`] as the server has them now.
+    fn load_folder_invite_links(&self, filter_id: i32) -> Result<Vec<FolderInviteLink>, String> {
+        Ok(self.folder_invite_links(filter_id))
     }
 
     /// Creates a new shareable invite link for folder `filter_id` (`chatlists.exportChatlistInvite`).
@@ -2315,6 +2435,11 @@ pub trait SettingsBackend: Send {
     /// (`settings/settings_faq_suggestions.cpp`).
     fn fetch_faq_suggestions(&self, _faq_url: &str) -> Result<Vec<FaqEntry>, String> {
         Ok(Vec::new())
+    }
+
+    /// Whether the entries of [`Self::fetch_faq_suggestions`] are on their way.
+    fn are_faq_suggestions_loading(&self, _faq_url: &str) -> bool {
+        false
     }
 
     /// Fetches peers suggested to leave when removing a shared chat folder

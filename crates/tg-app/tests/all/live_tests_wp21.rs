@@ -945,7 +945,8 @@ fn sticker_set_box_deep_links_render_grid_and_install_remove_and_themes_bg_route
         (sent > 0).then_some(())
     });
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::InstallStickerSet::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::InstallStickerSet::CONSTRUCTOR_ID)),
         1
     );
     assert!(ChatHelpersBackend::is_set_installed(
@@ -959,8 +960,13 @@ fn sticker_set_box_deep_links_render_grid_and_install_remove_and_themes_bg_route
             .remove_sticker_set_preview(set_id as u64, "CosmicPack")
             .expect("remove_sticker_set_preview")
     );
+    crate::send_wait::wait_for("the request", || {
+        let sent = fake.invoked_count(tl_fns::messages::UninstallStickerSet::CONSTRUCTOR_ID);
+        (sent > 0).then_some(())
+    });
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::UninstallStickerSet::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::UninstallStickerSet::CONSTRUCTOR_ID)),
         1
     );
 

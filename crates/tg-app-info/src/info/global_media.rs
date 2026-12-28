@@ -18,6 +18,7 @@ use tg_ui::widgets::input_field::InputField;
 use crate::info::backend::{MediaItem, SharedMediaTab};
 use crate::info::media::MediaListWidget;
 use crate::info::values::{format_duration, format_file_size};
+use tg_app_core::history::backend::ListState;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 pub use tg_app_core::core_types::dto::global_media::*;
@@ -33,7 +34,7 @@ impl GlobalMediaSection {
         ui: &mut Ui,
         active_tab: &mut SharedMediaTab,
         search_query: &mut String,
-        page: &GlobalMediaPage,
+        (page, state): (&GlobalMediaPage, ListState),
         selected: &HashSet<(PeerId, i32)>,
         colors: &dyn Colors,
     ) -> Option<GlobalMediaAction> {
@@ -81,11 +82,20 @@ impl GlobalMediaSection {
             ui.add_space(36.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("No global {}", active_tab.label().to_lowercase()))
-                        .font(FontId::new(14.0, family_semibold()))
-                        .color(colors.color("windowBoldFg")),
+                    egui::RichText::new(
+                        if let Some(note) = crate::dialogs::search::search_note(state) {
+                            note
+                        } else {
+                            format!("No global {}", active_tab.label().to_lowercase())
+                        },
+                    )
+                    .font(FontId::new(14.0, family_semibold()))
+                    .color(colors.color("windowBoldFg")),
                 );
                 ui.add_space(4.0);
+                if state != ListState::Ready {
+                    return;
+                }
                 let hint = if search_query.trim().is_empty() {
                     "Shared media from all your chats will appear here.".to_owned()
                 } else {

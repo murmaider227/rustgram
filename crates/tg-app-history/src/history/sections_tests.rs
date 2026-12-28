@@ -806,7 +806,7 @@ fn scheduled_times_are_local() {
     let row = |after: i32| super::sections_ui::row_date(sent, sent + after);
     assert_eq!(row(60), "1:15");
     assert_eq!(row(3 * 86_400), "Tue");
-    assert_eq!(row(30 * 86_400), "Nov 24");
+    assert_eq!(row(30 * 86_400), "24.11.26");
     assert_eq!(super::sections_ui::row_date(0, sent), "");
 
     // A day of the calendar is the local one.

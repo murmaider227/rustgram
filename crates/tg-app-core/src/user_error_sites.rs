@@ -126,16 +126,8 @@ pub fn apply_gift_code(raw: &str) -> UserFacingError {
 /// chooser in tdesktop).
 #[must_use]
 pub fn already_premium_toast(until_unix: i32) -> UserFacingError {
-    let at = tg_history::datetime::LocalDateTime::from_unix_local(i64::from(until_unix.max(0)));
-    let date = format!(
-        "{:02}.{:02}.{:02}",
-        at.date.day,
-        at.date.month,
-        at.date.year.rem_euclid(100)
-    );
-    let time = tg_history::datetime::format_time_short(at);
     let about = tr::lng_gift_link_already_about(
-        &tr::lng_mediaview_date_time(&date, &time),
+        &crate::dates::date_time(until_unix.max(0)),
         &tr::lng_gift_link_already_link(),
     );
     toast(format!(

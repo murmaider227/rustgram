@@ -432,8 +432,9 @@ impl SignupStepState {
     }
 
     fn show_photo_picker_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let over = tg_ui::over::Over::page(ctx, "intro_photo_picker");
         let screen = ctx.content_rect();
-        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close = over.back();
 
         egui::Area::new(Id::unique("intro_photo_picker_backdrop"))
             .order(Order::Foreground)
@@ -442,7 +443,7 @@ impl SignupStepState {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen, 0.0, palette.layer_backdrop);
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     close = true;
                 }
             });
@@ -545,6 +546,8 @@ impl SignupStepState {
     ) -> Option<SignupStepAction> {
         let screen = ctx.content_rect();
         let mut emitted = None;
+        // It waits for an answer: Escape does not close it.
+        let _over = tg_ui::over::Over::page(ctx, "intro_terms_box");
 
         egui::Area::new(Id::unique("intro_terms_backdrop"))
             .order(Order::Foreground)

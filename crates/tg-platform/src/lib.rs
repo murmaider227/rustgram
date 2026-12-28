@@ -48,6 +48,7 @@ pub mod smtc;
 pub mod spellcheck;
 pub mod system_info;
 pub mod taskbar_buttons;
+pub mod time_format;
 pub mod translate_win;
 pub mod tray;
 pub mod url_policy;

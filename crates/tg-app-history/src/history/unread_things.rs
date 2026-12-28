@@ -12,8 +12,8 @@ use std::collections::VecDeque;
 
 use egui::accesskit::Role;
 use egui::{
-    Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Order, Pos2, Rect, Sense,
-    Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Id, Order, Pos2, Rect, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use tg_app_core::core_types::dto::engagement::{
     UNREAD_THINGS_PRELOAD_IF_LESS, UnreadThingsCounts, UnreadThingsKind, UnreadThingsScope,
@@ -447,6 +447,7 @@ impl HistoryUnreadThingsWidget {
         anchor_rect: Rect,
         colors: &HistoryColors,
     ) -> Option<UnreadThingsEvent> {
+        let over = tg_ui::over::Over::menu(ui.ctx(), ("tg_hist_unread_mark_all_popup", peer_id.0));
         let label = mark_all_read_label(kind);
         let galley = ui.painter().layout_no_wrap(
             label.clone(),
@@ -532,7 +533,7 @@ impl HistoryUnreadThingsWidget {
         }
 
         // Escape or click outside closes the menu.
-        let escape = ui.ctx().input(|i| i.key_pressed(Key::Escape));
+        let escape = over.back();
         let outside_click = ui.ctx().input(|i| {
             i.pointer.any_pressed()
                 && i.pointer

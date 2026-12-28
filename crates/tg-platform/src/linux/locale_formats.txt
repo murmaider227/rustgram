@@ -1,0 +1,525 @@
+# Short time and date of QLocale::system() by the name of the locale: Unicode CLDR 49 (Unicode-3.0 license), through Babel.
+# name	time	date	AM	PM. A country is here only when it differs from its language.
+aa	h:mm tt	dd/MM/yy	saaku	carra
+ab	HH:mm	dd.MM.yyyy
+ady	HH:mm	yyyy-MM-dd
+af	HH:mm	yyyy-MM-dd
+af_NA	h:mm tt	yyyy-MM-dd	vm.	nm.
+agq	HH:mm	d/M/yyyy
+ak	h:mm tt	d/M/yy	AN	ANW
+am	h:mm tt	dd/MM/yyyy	ጥዋት	ከሰዓት
+an	H:mm	d/M/yy
+ann	HH:mm	yyyy-MM-dd
+apc	HH:mm	yyyy-MM-dd
+ar	h:mm tt	d/M/yyyy	ص	م
+ar_IL	H:mm	d/M/yyyy
+ar_KM	HH:mm	d/M/yyyy
+ar_MA	HH:mm	d/M/yyyy
+arn	HH:mm	yyyy-MM-dd
+ary	HH:mm	yyyy-MM-dd
+as	tt h.mm	d-M-yyyy	পূৰ্বাহ্ন	অপৰাহ্ন
+asa	HH:mm	dd/MM/yyyy
+ast	HH:mm	d/M/yy
+az	HH:mm	dd.MM.yy
+ba	HH:mm	dd.MM.yyyy
+bal	hh:mm tt	d/M/yy	AM	PM
+bas	HH:mm	d/M/yyyy
+be	HH:mm	d.MM.yy
+bem	H:mm	dd/MM/yyyy
+bew	HH.mm	dd/MM/yy
+bez	HH:mm	dd/MM/yyyy
+bg	H:mm	d.MM.yy 'г'.
+bgc	h:mm tt	yyyy-MM-dd	AM	PM
+bgn	HH:mm	yyyy-MM-dd
+bho	h:mm tt	yyyy-MM-dd	AM	PM
+blo	HH:mm	M/d/yyyy
+blt	HH:mm	yyyy-MM-dd
+bm	HH:mm	d/M/yyyy
+bn	h:mm tt	d/M/yy	AM	PM
+bo	HH:mm	yyyy-MM-dd
+bo_IN	h:mm tt	yyyy-MM-dd	སྔ་དྲོ་	ཕྱི་དྲོ་
+bqi	H:mm	yyyy/M/d
+br	HH:mm	dd/MM/yyyy
+brh	HH:mm	d/MM/yyyy
+brx	tt नि h:mm	dd-MM-yyyy	फुं	बेलासे
+bs	HH:mm	d. M. yyyy.
+bss	HH:mm	yyyy-MM-dd
+bua	HH:mm	yyyy-MM-dd
+byn	h:mm tt	dd/MM/yy	ፋዱስ ጃብ	ፋዱስ ደምቢ
+ca	H:mm	d/M/yy
+cad	h:mm tt	M/d/yy	AM	PM
+cch	HH:mm	yy/MM/dd
+ccp	h:mm tt	d/M/yy	AM	PM
+ce	HH:mm	yyyy-MM-dd
+ceb	h:mm tt	M/d/yy	AM	PM
+cgg	HH:mm	dd/MM/yyyy
+cho	HH:mm	yyyy-MM-dd
+chr	h:mm tt	M/d/yy	ᏌᎾᎴ	ᏒᎯᏱᎢ
+cic	h:mm tt	M/d/yy	AM	PM
+ckb	h:mm tt	yyyy-MM-dd	ب.ن	د.ن
+ckb_IR	HH:mm	yyyy-MM-dd
+co	HH:mm	dd/MM/yyyy
+cop	h:mm tt	M/d/yy	ϧⲙ	ⲙⲙ
+cs	H:mm	dd.MM.yy
+csw	h:mm tt	yyyy-MM-dd	ᐊᒼ	ᐲᒼ
+cu	HH:mm	yyyy.MM.dd
+cv	HH:mm	yyyy.MM.dd
+cy	HH:mm	dd/MM/yy
+da	HH.mm	dd.MM.yyyy
+dav	HH:mm	dd/MM/yyyy
+de	HH:mm	dd.MM.yy
+dje	HH:mm	d/M/yyyy
+doi	h:mm tt	d/M/yy	सवेर	स’ञ
+dsb	H:mm	d.M.yy
+dua	HH:mm	d/M/yyyy
+dv	HH:mm	d-M-yy
+dyo	HH:mm	d/M/yyyy
+dz	ཆུ་ཚོད་ h སྐར་མ་ mm tt	yyyy-MM-dd	སྔ་ཆ་	ཕྱི་ཆ་
+ebu	HH:mm	dd/MM/yyyy
+ee	tt 'ga' h:mm	M/d/yy	ŋdi	ɣetrɔ
+ee_TG	HH:mm	M/d/yy
+el	h:mm tt	d/M/yy	π.μ.	μ.μ.
+en	h:mm tt	M/d/yy	AM	PM
+en_AE	h:mm tt	dd/MM/yyyy	AM	PM
+en_AG	h:mm tt	dd/MM/yyyy	am	pm
+en_AI	HH:mm	dd/MM/yyyy
+en_AT	HH:mm	dd/MM/yyyy
+en_AU	h:mm tt	d/M/yy	am	pm
+en_BB	h:mm tt	dd/MM/yyyy	am	pm
+en_BE	HH:mm	dd/MM/yy
+en_BI	HH:mm	M/d/yy
+en_BM	h:mm tt	dd/MM/yyyy	am	pm
+en_BS	h:mm tt	dd/MM/yyyy	am	pm
+en_BW	HH:mm	dd/MM/yy
+en_BZ	HH:mm	dd/MM/yy
+en_CA	h:mm tt	yyyy-MM-dd	a.m.	p.m.
+en_CC	HH:mm	dd/MM/yyyy
+en_CH	HH:mm	dd.MM.yyyy
+en_CK	HH:mm	dd/MM/yyyy
+en_CM	HH:mm	dd/MM/yyyy
+en_CX	HH:mm	dd/MM/yyyy
+en_CY	h:mm tt	dd/MM/yyyy	am	pm
+en_CZ	HH:mm	dd/MM/yyyy
+en_DE	HH:mm	dd/MM/yyyy
+en_DG	HH:mm	dd/MM/yyyy
+en_DK	HH.mm	dd/MM/yyyy
+en_DM	h:mm tt	dd/MM/yyyy	am	pm
+en_EE	HH:mm	dd/MM/yyyy
+en_ER	h:mm tt	dd/MM/yyyy	am	pm
+en_ES	HH:mm	dd/MM/yyyy
+en_FI	H.mm	dd/MM/yyyy
+en_FJ	h:mm tt	dd/MM/yyyy	am	pm
+en_FK	HH:mm	dd/MM/yyyy
+en_FM	h:mm tt	dd/MM/yyyy	am	pm
+en_FR	HH:mm	dd/MM/yyyy
+en_GB	HH:mm	dd/MM/yyyy
+en_GD	h:mm tt	dd/MM/yyyy	am	pm
+en_GE	HH:mm	dd/MM/yyyy
+en_GG	HH:mm	dd/MM/yyyy
+en_GH	h:mm tt	dd/MM/yyyy	am	pm
+en_GI	HH:mm	dd/MM/yyyy
+en_GM	h:mm tt	dd/MM/yyyy	am	pm
+en_GS	HH:mm	dd/MM/yyyy
+en_GY	h:mm tt	dd/MM/yyyy	am	pm
+en_HK	h:mm tt	d/M/yyyy	am	pm
+en_HU	HH:mm	dd/MM/yyyy
+en_ID	HH.mm	dd/MM/yyyy
+en_IE	HH:mm	dd/MM/yyyy
+en_IL	H:mm	dd/MM/yyyy
+en_IM	HH:mm	dd/MM/yyyy
+en_IN	h:mm tt	dd/MM/yy	AM	PM
+en_IO	HH:mm	dd/MM/yyyy
+en_IT	HH:mm	dd/MM/yyyy
+en_JE	HH:mm	dd/MM/yyyy
+en_JM	h:mm tt	d/M/yy	am	pm
+en_JP	H:mm	yyyy/MM/dd
+en_KE	HH:mm	dd/MM/yyyy
+en_KI	h:mm tt	dd/MM/yyyy	am	pm
+en_KN	h:mm tt	dd/MM/yyyy	am	pm
+en_KY	h:mm tt	dd/MM/yyyy	am	pm
+en_LC	h:mm tt	dd/MM/yyyy	am	pm
+en_LR	h:mm tt	dd/MM/yyyy	am	pm
+en_LS	h:mm tt	dd/MM/yyyy	am	pm
+en_LT	HH:mm	dd/MM/yyyy
+en_LV	HH:mm	dd/MM/yyyy
+en_MG	HH:mm	dd/MM/yyyy
+en_MO	h:mm tt	dd/MM/yyyy	am	pm
+en_MS	HH:mm	dd/MM/yyyy
+en_MT	HH:mm	dd/MM/yyyy
+en_MU	HH:mm	dd/MM/yyyy
+en_MV	HH:mm	d-M-yy
+en_MW	h:mm tt	dd/MM/yyyy	am	pm
+en_MY	h:mm tt	dd/MM/yyyy	am	pm
+en_NA	h:mm tt	dd/MM/yyyy	am	pm
+en_NF	HH:mm	dd/MM/yyyy
+en_NG	HH:mm	dd/MM/yyyy
+en_NL	HH:mm	dd/MM/yyyy
+en_NO	HH:mm	dd/MM/yyyy
+en_NR	HH:mm	dd/MM/yyyy
+en_NU	HH:mm	dd/MM/yyyy
+en_NZ	h:mm tt	dd/MM/yyyy	am	pm
+en_PG	h:mm tt	dd/MM/yyyy	am	pm
+en_PK	h:mm tt	dd/MM/yyyy	am	pm
+en_PL	HH:mm	dd/MM/yyyy
+en_PN	HH:mm	dd/MM/yyyy
+en_PT	HH:mm	dd/MM/yyyy
+en_PW	h:mm tt	dd/MM/yyyy	am	pm
+en_RO	HH:mm	dd/MM/yyyy
+en_RW	HH:mm	dd/MM/yyyy
+en_SB	h:mm tt	dd/MM/yyyy	am	pm
+en_SC	HH:mm	dd/MM/yyyy
+en_SD	h:mm tt	dd/MM/yyyy	am	pm
+en_SE	HH:mm	yyyy-MM-dd
+en_SG	h:mm tt	d/M/yy	am	pm
+en_SH	HH:mm	dd/MM/yyyy
+en_SI	HH:mm	dd/MM/yyyy
+en_SK	HH:mm	dd/MM/yyyy
+en_SL	h:mm tt	dd/MM/yyyy	am	pm
+en_SS	h:mm tt	dd/MM/yyyy	am	pm
+en_SX	HH:mm	dd/MM/yyyy
+en_SZ	h:mm tt	dd/MM/yyyy	am	pm
+en_TC	h:mm tt	dd/MM/yyyy	am	pm
+en_TK	HH:mm	dd/MM/yyyy
+en_TO	h:mm tt	dd/MM/yyyy	am	pm
+en_TT	h:mm tt	dd/MM/yyyy	am	pm
+en_TV	HH:mm	dd/MM/yyyy
+en_TZ	HH:mm	dd/MM/yyyy
+en_UA	HH:mm	dd/MM/yyyy
+en_UG	HH:mm	dd/MM/yyyy
+en_VC	h:mm tt	dd/MM/yyyy	am	pm
+en_VG	h:mm tt	dd/MM/yyyy	am	pm
+en_VU	h:mm tt	dd/MM/yyyy	am	pm
+en_WS	h:mm tt	dd/MM/yyyy	am	pm
+en_ZA	HH:mm	yyyy/MM/dd
+en_ZM	HH:mm	dd/MM/yyyy
+en_ZW	HH:mm	d/M/yyyy
+eo	HH:mm	yyyy-MM-dd
+es	H:mm	d/M/yy
+es_AR	HH:mm	d/M/yy
+es_BO	h:mm tt	d/M/yy	a. m.	p. m.
+es_BR	HH:mm	d/M/yy
+es_BZ	HH:mm	d/M/yy
+es_CL	HH:mm	dd-MM-yy
+es_CO	h:mm tt	d/MM/yy	a. m.	p. m.
+es_CR	h:mm tt	d/M/yy	a. m.	p. m.
+es_CU	h:mm tt	d/M/yy	a.m.	p.m.
+es_DO	h:mm tt	d/M/yy	a. m.	p. m.
+es_EC	h:mm tt	d/M/yy	a. m.	p. m.
+es_GT	h:mm tt	d/MM/yy	a. m.	p. m.
+es_HN	h:mm tt	d/M/yy	a. m.	p. m.
+es_MX	h:mm tt	dd/MM/yy	a.m.	p.m.
+es_NI	h:mm tt	d/M/yy	a. m.	p. m.
+es_PA	h:mm tt	MM/dd/yy	a. m.	p. m.
+es_PE	h:mm tt	d/MM/yy	a. m.	p. m.
+es_PH	h:mm tt	d/M/yy	a. m.	p. m.
+es_PR	h:mm tt	MM/dd/yy	a. m.	p. m.
+es_PY	HH:mm	d/M/yy
+es_SV	h:mm tt	d/M/yy	a. m.	p. m.
+es_US	h:mm tt	d/M/yyyy	a.m.	p.m.
+es_UY	HH:mm	d/M/yy
+es_VE	h:mm tt	d/M/yy	a. m.	p. m.
+et	HH:mm	dd.MM.yy
+eu	HH:mm	yy/M/d
+ewo	HH:mm	d/M/yyyy
+fa	H:mm	yyyy/M/d
+ff	HH:mm	d/M/yyyy
+fi	H.mm	d.M.yyyy
+fil	h:mm tt	M/d/yy	AM	PM
+fo	HH:mm	dd.MM.yy
+fr	HH:mm	dd/MM/yyyy
+fr_BE	HH:mm	d/MM/yy
+fr_CA	HH 'h' mm	yyyy-MM-dd
+fr_CH	HH:mm	dd.MM.yy
+fr_DJ	h:mm tt	dd/MM/yyyy	AM	PM
+fr_DZ	h:mm tt	dd/MM/yyyy	AM	PM
+fr_MR	h:mm tt	dd/MM/yyyy	AM	PM
+fr_SY	h:mm tt	dd/MM/yyyy	AM	PM
+fr_TD	h:mm tt	dd/MM/yyyy	AM	PM
+fr_TN	h:mm tt	dd/MM/yyyy	AM	PM
+fr_VU	h:mm tt	dd/MM/yyyy	AM	PM
+frr	HH:mm	dd/MM/yy
+fur	HH:mm	dd/MM/yy
+fy	HH:mm	dd-MM-yy
+ga	HH:mm	d/M/yy
+gaa	h:mm tt	M/d/yy	LB	SN
+gd	HH:mm	dd/MM/yyyy
+gez	h:mm tt	dd/MM/yy	ጽባሕ	ምሴት
+gl	HH:mm	dd/MM/yy
+gn	HH:mm	yyyy-MM-dd
+gsw	HH:mm	dd.MM.yy
+gu	hh:mm tt	d/M/yy	AM	PM
+guz	HH:mm	dd/MM/yyyy
+gv	HH:mm	dd/MM/yy
+ha	HH:mm	d/M/yy
+ha_GH	h:mm tt	d/M/yy	SF	YM
+haw	h:mm tt	d/M/yy	AM	PM
+he	H:mm	d.M.yyyy
+hi	h:mm tt	d/M/yy	am	pm
+hnj	HH:mm	yyyy-MM-dd
+hr	HH:mm	dd. MM. yyyy.
+hr_BA	HH:mm	d. M. yy.
+hrx	HH:mm	yyyy-MM-dd
+hsb	H:mm 'hodź'.	d.M.yy
+ht	HH:mm	yyyy-MM-dd
+hu	H:mm	yyyy. MM. dd.
+hy	HH:mm	dd.MM.yy
+ia	HH:mm	dd-MM-yyyy
+id	HH.mm	d/M/yy
+ie	HH:mm	d.M.yy
+ig	HH:mm	d/M/yy
+ii	HH:mm	yyyy-MM-dd
+io	HH:mm	yyyy-MM-dd
+is	HH:mm	d.M.yyyy
+isv	HH:mm	yyyy-MM-dd
+it	HH:mm	dd/MM/yy
+it_CH	HH:mm	dd.MM.yy
+iu	h:mm tt	MM/dd/yyyy	am	pm
+ja	H:mm	yyyy/MM/dd
+jbo	HH:mm	yyyy-MM-dd
+jgo	HH:mm	yyyy-MM-dd
+jmc	HH:mm	dd/MM/yyyy
+jv	HH:mm	dd-MM-yyyy
+ka	HH:mm	dd.MM.yy
+kaa	HH:mm	dd.MM.yy
+kab	h:mm tt	d/M/yyyy	n tufat	n tmeddit
+kaj	HH:mm	yy/MM/dd
+kam	HH:mm	dd/MM/yyyy
+kbd	HH:mm	yyyy-MM-dd
+kcg	HH:mm	yy/MM/dd
+kde	HH:mm	dd/MM/yyyy
+kea	HH:mm	dd/MM/yyyy
+kek	HH:mm	d/M/yy
+ken	HH:mm	yyyy-MM-dd
+kgp	HH:mm	dd/MM/yyyy
+khq	HH:mm	d/M/yyyy
+ki	HH:mm	dd/MM/yyyy
+kk	HH:mm	dd.MM.yy
+kkj	HH:mm	dd/MM yyyy
+kl	HH.mm	yyyy-MM-dd
+kln	HH:mm	dd/MM/yyyy
+km	h:mm tt	d/M/yy	AM	PM
+kn	hh:mm tt	d/M/yy	AM	PM
+ko	tt h:mm	yy. M. d.	오전	오후
+ko_CN	HH:mm	yy. M. d.
+kok	h:mm tt	d-M-yy	AM	PM
+kpe	h:mm tt	yyyy-MM-dd	AM	PM
+kpe_GN	HH:mm	yyyy-MM-dd
+ks	h:mm tt	M/d/yy	AM	PM
+ksb	HH:mm	dd/MM/yyyy
+ksf	HH:mm	d/M/yyyy
+ksh	HH:mm	d. M. yyyy
+ku	HH:mm	dd.MM.yyyy
+kw	HH:mm	dd/MM/yyyy
+kxv	h:mm tt	d/M/yy	am	pm
+ky	HH:mm	dd.MM.yy
+la	HH:mm	d M yyyy
+lag	HH:mm	dd/MM/yyyy
+lb	HH:mm	dd.MM.yy
+lg	HH:mm	dd/MM/yyyy
+lij	HH:mm	dd/MM/yy
+lkt	h:mm tt	M/d/yy	AM	PM
+lld	HH:mm	dd.MM.yy
+lmo	HH:mm	yyyy-MM-dd
+ln	HH:mm	d/M/yyyy
+lo	H:mm	d/M/yyyy
+lrc	HH:mm	yyyy-MM-dd
+lrc_IQ	h:mm tt	yyyy-MM-dd	AM	PM
+lt	HH:mm	yyyy-MM-dd
+ltg	HH:mm	yyyy-MM-dd
+lu	HH:mm	d/M/yyyy
+luo	HH:mm	dd/MM/yyyy
+luy	HH:mm	dd/MM/yyyy
+lv	HH:mm	dd.MM.yy
+lzz	HH:mm	yyyy-MM-dd
+mai	h:mm tt	d/M/yy	भोर	सांझ
+mas	HH:mm	dd/MM/yyyy
+mdf	HH:mm	yyyy-MM-dd
+mer	HH:mm	dd/MM/yyyy
+mfe	HH:mm	d/M/yyyy
+mg	HH:mm	yyyy-MM-dd
+mgh	HH:mm	dd/MM/yyyy
+mgo	HH:mm	yyyy-MM-dd
+mhn	HH:mm	yyyy-MM-dd
+mi	h:mm tt	dd-MM-yyyy	AM	PM
+mic	h:mm tt	yyyy-MM-dd	AM	PM
+mk	HH:mm	d.M.yyyy 'г'.
+ml	h:mm tt	d/M/yy	AM	PM
+mn	HH:mm	yyyy.MM.dd
+mni	h:mm tt	d/M/yy	নুমাং	PM
+moh	h:mm tt	yyyy-MM-dd	AM	PM
+mr	h:mm tt	d/M/yy	AM	PM
+mrh	HH:mm	yyyy-MM-dd
+ms	h:mm tt	d/MM/yy	PG	PTG
+ms_ID	HH.mm	dd/MM/yy
+mt	HH:mm	dd/MM/yyyy
+mua	HH:mm	d/M/yyyy
+mus	h:mm tt	M/d/yy	AM	PM
+mww	HH:mm	yyyy-MM-dd
+my	H:mm	d/M/yy
+myv	HH:mm	yyyy-MM-dd
+mzn	HH:mm	yyyy-MM-dd
+naq	h:mm tt	dd/MM/yyyy	ǁgoagas	ǃuias
+nb	HH:mm	dd.MM.yyyy
+nd	HH:mm	dd/MM/yyyy
+nds	'Kl'. H.mm	d.MM.yy
+ne	HH:mm	yy/M/d
+ne_IN	h:mm tt	yy/M/d	पूर्वाह्न	अपराह्न
+nl	HH:mm	dd-MM-yyyy
+nl_BE	HH:mm	d/MM/yyyy
+nmg	HH:mm	d/M/yyyy
+nn	HH:mm	dd.MM.yyyy
+nnh	HH:mm	dd/MM/yy
+no	HH:mm	dd.MM.yyyy
+nqo	HH:mm	yyyy-MM-dd
+nr	HH:mm	yyyy-MM-dd
+nso	HH:mm	yyyy-MM-dd
+nus	h:mm tt	d/MM/yyyy	RW	TŊ
+nv	HH:mm	yyyy-MM-dd
+ny	h:mm tt	yyyy-MM-dd	AM	PM
+nyn	HH:mm	dd/MM/yyyy
+oc	H'h'mm	dd/MM/yy
+oc_ES	H:mm	dd/MM/yy
+oka	HH:mm	yyyy-MM-dd
+om	h:mm tt	M/d/yy	WD	WB
+om_KE	HH:mm	M/d/yy
+or	h:mm tt	M/d/yy	AM	PM
+os	HH:mm	dd.MM.yy
+osa	h:mm tt	M/d/yy	AM	PM
+pa	h:mm tt	d/M/yy	AM	PM
+pap	HH:mm	dd-MM-yyyy
+pcm	HH:mm	dd/MM/yyyy
+pi	HH:mm	yyyy-MM-dd
+pis	HH:mm	yyyy-MM-dd
+pl	HH:mm	d.MM.yyyy
+pms	HH:mm	yyyy-MM-dd
+prg	HH:mm	dd.MM.yy
+ps	H:mm	yyyy/M/d
+ps_PK	h:mm tt	yyyy/M/d	غ.م	غ.و.
+pt	HH:mm	dd/MM/yyyy
+pt_AO	HH:mm	dd/MM/yy
+pt_CH	HH:mm	dd/MM/yy
+pt_CV	HH:mm	dd/MM/yy
+pt_GQ	HH:mm	dd/MM/yy
+pt_GW	HH:mm	dd/MM/yy
+pt_LU	HH:mm	dd/MM/yy
+pt_MO	h:mm tt	dd/MM/yy	a.m.	p.m.
+pt_MZ	HH:mm	dd/MM/yy
+pt_PT	HH:mm	dd/MM/yy
+pt_ST	HH:mm	dd/MM/yy
+pt_TL	HH:mm	dd/MM/yy
+qu	h:mm tt	d/M/yy	a.m.	p.m.
+quc	HH:mm	d/M/yy
+raj	h:mm tt	yyyy-MM-dd	AM	PM
+rhg	H:mm	yyyy-MM-dd
+rif	HH:mm	dd/MM/yyyy
+rm	HH:mm	dd-MM-yy
+rn	HH:mm	d/M/yyyy
+ro	HH:mm	dd.MM.yyyy
+rof	HH:mm	dd/MM/yyyy
+ru	HH:mm	dd.MM.yyyy
+rw	HH:mm	yyyy-MM-dd
+rwk	HH:mm	dd/MM/yyyy
+sa	h:mm tt	d/M/yy	AM	PM
+sah	HH:mm	yy/M/d
+saq	HH:mm	dd/MM/yyyy
+sat	h:mm tt	d/M/yy	AM	PM
+sbp	HH:mm	dd/MM/yyyy
+sc	HH:mm	dd/MM/yyyy
+scn	HH:mm	d/M/yy
+sd	h:mm tt	yyyy-MM-dd	صبح	شام
+sdh	HH:mm	yyyy-MM-dd
+se	HH:mm	yyyy-MM-dd
+se_FI	HH:mm	dd.MM.yyyy
+seh	HH:mm	d/M/yyyy
+ses	HH:mm	d/M/yyyy
+sg	HH:mm	d/M/yyyy
+sgs	HH:mm	yyyy-MM-dd
+shi	HH:mm	d/M/yyyy
+shn	HH:mm	yyyy-MM-dd
+si	HH:mm	yyyy-MM-dd
+sid	h:mm tt	dd/MM/yy	soodo	hawwaro
+sk	H:mm	d. M. yyyy
+skr	HH:mm	yyyy-MM-dd
+sl	HH:mm	d. M. yyyy
+sma	HH:mm	yyyy-MM-dd
+smj	HH:mm	yyyy-MM-dd
+smn	H.mm	d.M.yyyy
+sms	HH:mm	yyyy-MM-dd
+sn	HH:mm	yyyy-MM-dd
+so	h:mm tt	dd/MM/yy	GH	GD
+so_KE	HH:mm	dd/MM/yy
+sq	h:mm tt	d.M.yy	p.d.	m.d.
+sq_MK	HH:mm	d.M.yy
+sq_XK	HH:mm	d.M.yy
+sr	HH:mm	d. M. yyyy.
+ss	HH:mm	yyyy-MM-dd
+ss_SZ	h:mm tt	yyyy-MM-dd	AM	PM
+ssy	h:mm tt	dd/MM/yy	saaku	carra
+st	HH:mm	yyyy-MM-dd
+st_LS	h:mm tt	yyyy-MM-dd	AM	PM
+su	H.mm	d/M/yy
+sus	HH:mm	yyyy-MM-dd
+suz	HH:mm	yyyy-MM-dd
+sv	HH:mm	yyyy-MM-dd
+sv_AX	HH:mm	d.M.yyyy
+sv_FI	H.mm	d.M.yyyy
+sw	HH:mm	dd/MM/yyyy
+syr	h:mm tt	d-MM-yyyy	܏ܩܛ‌	܏ܒܛ‌
+szl	HH:mm	dd.MM.yyyy
+ta	h:mm tt	d/M/yy	AM	PM
+ta_LK	HH:mm	d/M/yy
+te	h:mm tt	d/M/yy	AM	PM
+teo	HH:mm	dd/MM/yyyy
+tg	HH:mm	dd/MM/yy
+th	HH:mm น.	d/M/yy
+ti	h:mm tt	M/d/yy	ቅ.ቀ.	ድ.ቀ.
+tig	h:mm tt	dd/MM/yy	AM	PM
+tk	HH:mm	dd.MM.yyyy
+tn	HH:mm	yyyy-MM-dd
+to	h:mm tt	d/M/yy	HH	EA
+tok	HH:mm	yyyy-MM-dd
+tpi	hh:mm tt	dd/MM/yy	AM	PM
+tr	HH:mm	d.MM.yyyy
+tr_CY	h:mm tt	d.MM.yyyy	ÖÖ	ÖS
+trv	h:mm tt	yyyy-MM-dd	AM	PM
+trw	h:mm tt	d/M/yy	پی ایم	پی پی
+ts	HH:mm	yyyy-MM-dd
+tt	H:mm	dd.MM.yyyy
+twq	HH:mm	d/M/yyyy
+tyv	HH:mm	yyyy-MM-dd
+tzm	HH:mm	dd/MM/yyyy
+ug	HH:mm	yyyy-MM-dd
+uk	HH:mm	dd.MM.yy
+ur	h:mm tt	d/M/yy	AM	PM
+uz	HH:mm	dd/MM/yy
+vai	h:mm tt	dd/MM/yyyy	AM	PM
+ve	HH:mm	yyyy-MM-dd
+vec	HH:mm	dd/MM/yy
+vi	HH:mm	d/M/yy
+vmw	HH:mm	yyyy-MM-dd
+vo	HH:mm	yyyy-MM-dd
+vun	HH:mm	dd/MM/yyyy
+wa	HH:mm	yyyy-MM-dd
+wae	HH:mm	yyyy-MM-dd
+wal	h:mm tt	dd/MM/yy	ማለዶ	ቃማ
+wbp	HH:mm	yyyy-MM-dd
+wo	HH:mm	dd-MM-yyyy
+xdq	HH:mm	yyyy-MM-dd
+xh	HH:mm	M/d/yy
+xnr	h:mm tt	d/M/yy	भ्यागा	दपेहरा/संजा
+xog	HH:mm	dd/MM/yyyy
+yav	HH:mm	d/M/yyyy
+yi	HH:mm	dd/MM/yy
+yo	H:m	d/M/yyyy
+yrl	HH:mm	dd/MM/yyyy
+yrl_CO	h:mm tt	dd/MM/yyyy	a. m.	p. m.
+yrl_VE	h:mm tt	dd/MM/yyyy	a. m.	p. m.
+yue	tth:mm	yyyy/M/d	上晝	下晝
+za	HH:mm	yyyy-MM-dd
+zgh	HH:mm	d/M/yyyy
+zh	HH:mm	yyyy/M/d
+zh_HK	tth:mm	d/M/yyyy	上午	下午
+zh_MO	tth:mm	d/M/yyyy	上午	下午
+zh_SG	tth:mm	dd/MM/yy	上午	下午
+zh_TW	tth:mm	yyyy/M/d	上午	下午
+zu	HH:mm	yyyy-MM-dd

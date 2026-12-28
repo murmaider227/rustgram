@@ -107,7 +107,7 @@ fn a_public_channel_opened_from_a_link_can_be_joined() {
         .expect("join");
     crate::send_wait::wait_actions(env.workspace.live_session_mut());
     let id = tl_fns::channels::JoinChannel::CONSTRUCTOR_ID;
-    assert_eq!(env.fake.invoked_count(id), 1);
+    assert_eq!(crate::common::reaches(1, || env.fake.invoked_count(id)), 1);
 }
 
 #[test]
@@ -644,15 +644,17 @@ fn a_refused_request_is_not_called_a_success() {
     settle(&mut harness);
     fake.enqueue_error(SetPrivacy::CONSTRUCTOR_ID, "PRIVACY_TOO_LONG");
     harness.get_by_label(&save).click();
-    harness.step();
-    harness.step();
+    // The card stays open and tells the error.
+    step_until(&mut harness, "no error in the card", |h| {
+        h.query_by_label("PRIVACY_TOO_LONG").is_some()
+    });
     let settings = harness
         .state_mut()
         .controller_mut()
         .main_widget_mut()
         .settings_mut();
-    let toasts = &settings.expect("settings").toasts;
-    assert_eq!(toasts.last_text(), Some("PRIVACY_TOO_LONG"));
+    let editor = &settings.expect("settings").privacy.editor;
+    assert!(matches!(editor, PrivacyEditor::EditRule { .. }));
 }
 
 #[test]
@@ -702,7 +704,10 @@ fn a_chat_with_scheduled_messages_has_a_button_that_opens_them() {
             topic_root_id: None,
         })
     );
-    assert_eq!(fake.invoked_count(GetScheduled::CONSTRUCTOR_ID), 1);
+    assert_eq!(
+        crate::common::reaches(1, || fake.invoked_count(GetScheduled::CONSTRUCTOR_ID)),
+        1
+    );
 }
 
 #[test]
@@ -1336,7 +1341,10 @@ fn a_track_of_the_saved_music_plays_and_the_next_one_follows() {
         h.query_by_label(first).is_some()
     });
     settle(&mut harness);
-    assert_eq!(fake.invoked_count(GetSavedMusic::CONSTRUCTOR_ID), 1);
+    assert_eq!(
+        crate::common::reaches(1, || fake.invoked_count(GetSavedMusic::CONSTRUCTOR_ID)),
+        1
+    );
     fake.enqueue_ok(
         tl_fns::upload::GetFile::CONSTRUCTOR_ID,
         &file_part(silence()),
@@ -1404,7 +1412,10 @@ fn the_numbers_of_a_profile_are_those_of_the_server() {
     let all = counts(&harness);
     assert_eq!((all.photos_videos, all.videos, all.voice), (1_500, 300, 8));
     assert_eq!((all.links, all.music, all.gifs), (0, 0, 0));
-    assert_eq!(fake.invoked_count(Counters::CONSTRUCTOR_ID), 1);
+    assert_eq!(
+        crate::common::reaches(1, || fake.invoked_count(Counters::CONSTRUCTOR_ID)),
+        1
+    );
     save_shot(&mut harness, "numbers");
     for text in ["1200 photos", "300 videos", "77 files"] {
         assert!(harness.query_by_label(text).is_some(), "{text}");
@@ -1530,10 +1541,13 @@ fn the_photos_of_a_paid_post_open_once_it_is_paid() {
     let ids: Vec<u64> = viewer.gallery().items().iter().map(|i| i.id.0).collect();
     assert_eq!(ids, [81, 82]);
     assert_eq!(viewer.gallery().current().map(|i| i.id.0), Some(82));
-    fake.enqueue_ok(
-        tl_fns::upload::GetFile::CONSTRUCTOR_ID,
-        &file_part(vec![1, 2, 3]),
-    );
+    // The viewer and the chat load pictures in the background too, and may ask first.
+    for _ in 0..8 {
+        fake.enqueue_ok(
+            tl_fns::upload::GetFile::CONSTRUCTOR_ID,
+            &file_part(vec![1, 2, 3]),
+        );
+    }
     let live = harness.state().live_session();
     let bytes = tg_app::media::backend::MediaBackend::load_bytes(
         live,

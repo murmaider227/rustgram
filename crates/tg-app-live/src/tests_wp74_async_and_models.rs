@@ -283,6 +283,7 @@ fn synthetic_sticker_set(
 
 #[test]
 fn sticker_media_cache_miss_returns_none_without_blocking_dedups_and_notifies_ui() {
+    let _background = crate::window_waits::as_background();
     let (fake, live, _rt) = start_live_harness();
     let set_id = 74_101i64;
     let doc_id = 74_201i64;
@@ -483,8 +484,7 @@ fn emoji_groups_fetches_server_mood_groups_and_caches_hash() {
         tl_fns::messages::GetEmojiGroups::CONSTRUCTOR_ID,
         &tl_enums::messages::EmojiGroups::NotModified,
     );
-    let refreshed = live
-        .refresh_emoji_groups(true)
+    let refreshed = crate::window_waits::in_background(|| live.refresh_emoji_groups(true))
         .expect("not-modified refresh");
     assert_eq!(refreshed, groups);
     let sent_force = fake.recorded_of(tl_fns::messages::GetEmojiGroups::CONSTRUCTOR_ID);

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tg_api::convert::{apply_tl_users_and_chats, input_peer_for, input_user_for, peer_id_from_tl};
+use tg_app_core::history::backend::ListState;
 use tg_app_core::history::sections_model::{InlineBotResult, InlineBotResultKind};
 use tg_data::{Peer, PeerId as DataPeerId, UserId as DataUserId};
 use tg_tl::{enums as tl_enums, functions as tl_fns};
@@ -28,6 +29,36 @@ fn resolved_bots_cache() -> &'static Mutex<HashMap<usize, ResolvedBotsCache>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+const INLINE_RESULTS: &str = "inline results";
+
+/// The results for `query`; none until they are here. While someone types only the last query goes
+/// out.
+pub(crate) fn shown_results(live: &LiveSession, bot: &str, query: &str) -> Vec<InlineBotResult> {
+    type Shown = (String, String, Vec<InlineBotResult>);
+    if crate::box_work::may_wait() {
+        return query_inline_bot(live, bot, query).unwrap_or_default();
+    }
+    let shown: Option<Shown> = live.peek_shown(INLINE_RESULTS);
+    if let Some((of, about, results)) = shown
+        && (of.as_str(), about.as_str()) == (bot, query)
+    {
+        return results;
+    }
+    let (bot, query) = (bot.to_owned(), query.to_owned());
+    live.ask_typed(INLINE_RESULTS, format!("{bot} {query}"), move |live| {
+        let results = query_inline_bot(live, &bot, &query)?;
+        let shown: Shown = (bot, query, results);
+        live.keep_shown(INLINE_RESULTS.to_owned(), shown);
+        Ok(())
+    });
+    Vec::new()
+}
+
+/// Whether [`shown_results`] is to be asked again.
+pub(crate) fn is_loading(live: &LiveSession, bot: &str, query: &str) -> bool {
+    live.typed_state(INLINE_RESULTS, &format!("{bot} {query}")) != ListState::Ready
+}
+
 /// Resolves `@bot_username` (local session cache first, then `contacts.resolveUsername`) and
 /// executes `messages.getInlineBotResults` for `query`, mapping the server's `messages.BotResults`
 /// into UI [`InlineBotResult`] rows for the history composer popup.
@@ -35,14 +66,14 @@ pub(crate) fn query_inline_bot(
     live: &LiveSession,
     bot_username: &str,
     query: &str,
-) -> Vec<InlineBotResult> {
+) -> Result<Vec<InlineBotResult>, String> {
     let uname = bot_username.trim().trim_start_matches('@');
     if uname.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let Some(bot_input_user) = resolve_bot_input_user(live, uname) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
     let peer = live.read_session(|session| {
@@ -64,7 +95,7 @@ pub(crate) fn query_inline_bot(
         Ok(resp) => resp,
         Err(err) => {
             warn!(bot = uname, error = %err, "messages.getInlineBotResults failed");
-            return Vec::new();
+            return Err(err.to_string());
         }
     };
 
@@ -75,10 +106,10 @@ pub(crate) fn query_inline_bot(
         });
     }
 
-    br.results
-        .iter()
+    let results = br.results.iter();
+    Ok(results
         .map(|res| map_tl_inline_result(uname, res))
-        .collect()
+        .collect())
 }
 
 fn resolve_bot_input_user(live: &LiveSession, uname: &str) -> Option<tl_enums::InputUser> {

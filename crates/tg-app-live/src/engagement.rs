@@ -38,11 +38,11 @@ use tracing::{debug, warn};
 
 use crate::chat_actions::{Change, Lane, Thing};
 use crate::convert::{
-    from_data_msg, from_data_peer, message_to_history_message, peer_display_title, to_data_msg,
-    to_data_peer,
+    from_data_msg, from_data_peer, message_to_history_message, to_data_msg, to_data_peer,
 };
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::message_actions::MOST_PARTS;
+use crate::preview_text::peer_real_name;
 use crate::session::LiveSession;
 use tg_app_core::history::backend::{
     ChatMigrationResult, EphemeralReportOption, EphemeralReportOutcome, ExportedMessageLinkInfo,
@@ -1548,7 +1548,7 @@ pub(crate) fn get_message_read_participants(
                 let user_peer = from_data_peer(data_pid);
                 let (name, username, color_index) = match session.peer(data_pid) {
                     Some(peer) => {
-                        let title = peer_display_title(session, data_pid);
+                        let title = peer_real_name(session, data_pid);
                         let uname = peer
                             .as_user()
                             .map(|u| u.usernames.username())

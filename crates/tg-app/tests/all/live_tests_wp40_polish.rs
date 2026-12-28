@@ -194,6 +194,8 @@ fn wp40_reaction_notifications_live_rpc_roundtrip_and_state() {
         ),
     );
 
+    let _ = SettingsBackend::notification_events(&live);
+    assert!(live.wait_settings_reads(std::time::Duration::from_secs(10)));
     let mut events = SettingsBackend::notification_events(&live);
     assert!(events.contact_joined);
     assert_eq!(events.message_reactions, ReactionsNotifyFrom::Contacts);
@@ -209,6 +211,7 @@ fn wp40_reaction_notifications_live_rpc_roundtrip_and_state() {
     ui_state.draft_from = ReactionsNotifyFrom::Contacts;
     assert!(ui_state.apply_picker(&mut events));
     events.show_reaction_previews = true;
+    events.contact_joined = false;
 
     // Save: account.setContactSignUpNotification + account.setReactionsNotifySettings.
     rpc.push_response(
@@ -229,9 +232,11 @@ fn wp40_reaction_notifications_live_rpc_roundtrip_and_state() {
     );
 
     SettingsBackend::set_notification_events(&mut live, events.clone());
+    assert!(live.flush_background_rpcs(std::time::Duration::from_secs(10)));
     let updated = SettingsBackend::notification_events(&live);
     assert_eq!(updated.poll_votes, ReactionsNotifyFrom::Contacts);
     assert!(updated.show_reaction_previews);
+    assert!(!updated.contact_joined);
 
     // Verify exact TL payload sent in SetReactionsNotifySettings.
     let calls = rpc.recorded();

@@ -104,6 +104,7 @@ fn file_answer(bytes: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_pack_opened_from_a_sticker_gets_a_picture_for_each_cell() {
+    let _background = crate::window_waits::as_background();
     let peer = DataPeerId::from_user(tg_data::UserId(PEER_ID as u64));
     let (rpc, mut live) = build_live(
         peer,

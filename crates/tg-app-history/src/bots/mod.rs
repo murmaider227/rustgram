@@ -429,6 +429,11 @@ impl BotsDemoScreen {
         self.show_at(ui, palette, show_close, now_ms)
     }
 
+    /// Closes the box over the page; `false` when there is none.
+    pub fn go_back(&mut self) -> bool {
+        self.active_modal.take().is_some()
+    }
+
     /// Renders the demo screen deterministically at `now_ms` (used by unit tests & screenshots).
     pub fn show_at(
         &mut self,
@@ -1615,8 +1620,10 @@ impl AppBotsHost {
 
     /// Drives the `Ctrl+Shift+K` keyboard shortcut and renders the floating overlay when open.
     pub fn update_and_render(ctx: &Context, palette: &Palette, _mode: ThemeMode) {
-        let toggle_pressed =
-            ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::K));
+        // The keys that open it close it too; an open one sees them only while it draws itself.
+        let toggled =
+            || ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::K));
+        let toggle_pressed = toggled();
 
         let state_arc = Self::get_or_init_state(ctx);
         let Ok(mut guard) = state_arc.lock() else {
@@ -1630,6 +1637,7 @@ impl AppBotsHost {
         }
 
         let screen_rect = ctx.content_rect();
+        let over = tg_ui::over::Over::page(ctx, "tg_bots_overlay");
         let panel_w = (screen_rect.width() * 0.68).clamp(520.0, 680.0);
         let panel_h = (screen_rect.height() - 48.0).max(520.0);
         let panel_pos = Pos2::new(
@@ -1637,7 +1645,7 @@ impl AppBotsHost {
             screen_rect.top() + 24.0,
         );
 
-        let mut close_requested = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close_requested = toggled();
 
         egui::Area::new(Id::unique("tg_bots_overlay_backdrop"))
             .order(Order::Middle)
@@ -1646,7 +1654,7 @@ impl AppBotsHost {
                 let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen_rect, CornerRadius::ZERO, palette.layer_backdrop);
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     close_requested = true;
                 }
             });
@@ -1663,6 +1671,9 @@ impl AppBotsHost {
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
                     if guard.screen.show(ui, palette, true) {
+                        close_requested = true;
+                    }
+                    if over.back() && !guard.screen.go_back() {
                         close_requested = true;
                     }
                 });

@@ -57,9 +57,9 @@ mod tests {
     fn all_style_files_and_counts_generated() {
         assert_eq!(STYLE_FILE_COUNT, 77);
         assert_eq!(STYLE_STRUCT_COUNT, 142);
-        assert_eq!(STYLE_VARIABLE_COUNT, 7054);
+        assert_eq!(STYLE_VARIABLE_COUNT, 7056);
         assert_eq!(PALETTE_COLOR_COUNT, 588);
-        assert_eq!(ICON_ASSET_COUNT, 2623);
+        assert_eq!(ICON_ASSET_COUNT, 2624);
     }
 
     #[test]
@@ -253,7 +253,7 @@ mod tests {
             }
         }
         assert_eq!(png_count, 776 * 3);
-        assert_eq!(svg_count, 295);
+        assert_eq!(svg_count, 296);
     }
 
     #[test]

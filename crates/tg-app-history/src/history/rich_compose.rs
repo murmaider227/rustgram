@@ -107,6 +107,16 @@ impl MentionAutocompleteState {
         }
     }
 
+    /// Hides the list until something else is written; `false` when it was not there.
+    pub fn dismiss(&mut self) -> bool {
+        let shown = !self.matches.is_empty();
+        if shown {
+            self.dismissed_query = Some(self.query.clone());
+            self.matches.clear();
+        }
+        shown
+    }
+
     /// Handles keyboard navigation (`ArrowUp`/`ArrowDown`/`Tab`/`Enter`/`Escape`) when visible.
     ///
     /// Returns the chosen [`MentionCandidate`] if confirmed.
@@ -114,12 +124,13 @@ impl MentionAutocompleteState {
         if self.matches.is_empty() {
             return None;
         }
+        if tg_ui::over::back_here(ctx) {
+            self.dismiss();
+            return None;
+        }
         let mut chosen = None;
         ctx.input_mut(|i| {
-            if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
-                self.dismissed_query = Some(self.query.clone());
-                self.matches.clear();
-            } else if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
                 self.selected_index = (self.selected_index + 1) % self.matches.len();
             } else if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
                 self.selected_index = if self.selected_index == 0 {
@@ -642,7 +653,10 @@ impl QuickReplyAutocompleteState {
             return None;
         }
         let mut chosen = None;
-        let mut dismissed = false;
+        if tg_ui::over::back_here(ctx) {
+            self.dismiss(compose_text);
+            return None;
+        }
         ctx.input_mut(|i| {
             if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
                 self.selected_index = (self.selected_index + 1) % self.matches.len();
@@ -652,18 +666,12 @@ impl QuickReplyAutocompleteState {
                 } else {
                     self.selected_index - 1
                 };
-            } else if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
-                dismissed = true;
             } else if i.consume_key(egui::Modifiers::NONE, Key::Tab)
                 || i.consume_key(egui::Modifiers::NONE, Key::Enter)
             {
                 chosen = self.matches.get(self.selected_index).cloned();
             }
         });
-        if dismissed {
-            self.dismiss(compose_text);
-            return None;
-        }
         if chosen.is_some() {
             self.clear();
         }

@@ -50,32 +50,35 @@ use tg_app_settings::settings::shortcuts::{KeyChord, ShortcutCommand, ShortcutMa
 /// Collects all normalized [`KeyChord`] key-press events from `ctx` for the current frame.
 #[must_use]
 pub fn collect_pressed_chords(ctx: &egui::Context) -> Vec<KeyChord> {
-    ctx.input(|i| {
-        let mut chords = Vec::new();
-        for ev in &i.events {
-            if let Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = ev
-                && let Some(chord) = KeyChord::from_egui_key(*key, *modifiers)
-            {
-                chords.push(chord);
-            }
-        }
-        chords
-    })
+    ctx.input(|i| pressed_chords(&i.events))
 }
 
-/// Resolves all [`ShortcutCommand`]s bound in `manager` that match key presses in `ctx`.
+fn pressed_chords(events: &[Event]) -> Vec<KeyChord> {
+    let mut chords = Vec::new();
+    for ev in events {
+        if let Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = ev
+            && let Some(chord) = KeyChord::from_egui_key(*key, *modifiers)
+        {
+            chords.push(chord);
+        }
+    }
+    chords
+}
+
+/// Resolves all [`ShortcutCommand`]s bound in `manager` that match key presses in `ctx`, also those
+/// that are for something over the window: "Quit" and "Lock" work everywhere.
 #[must_use]
 pub fn resolve_triggered_commands(
     manager: &ShortcutManager,
     ctx: &egui::Context,
 ) -> Vec<ShortcutCommand> {
     let mut commands = Vec::new();
-    for chord in collect_pressed_chords(ctx) {
+    for chord in pressed_chords(&tg_ui::over::all_keys(ctx)) {
         for cmd in manager.commands_for(&chord) {
             if !commands.contains(&cmd) {
                 commands.push(cmd);
@@ -98,11 +101,9 @@ pub fn dispatch_global_shortcuts(
         return;
     }
 
-    let (esc, alt_left, ctrl_tab, shift) = ctx.input(|i| {
+    let (ctrl_tab, shift) = ctx.input(|i| {
         let ctrl = i.modifiers.ctrl || i.modifiers.command;
         (
-            i.key_pressed(Key::Escape),
-            i.modifiers.alt && i.key_pressed(Key::ArrowLeft),
             ctrl && !i.modifiers.alt && i.key_pressed(Key::Tab),
             i.modifiers.shift,
         )
@@ -134,9 +135,9 @@ pub fn dispatch_global_shortcuts(
         return;
     }
 
-    // 3. Escape priority mirrors `MainWidget::eventFilter`:
-    //    MediaOverlay -> BoxHost -> LayerStack/MainMenu -> TabbedPanel/Autocomplete/Search/SubStack -> SessionController stack.
-    if esc {
+    // 3. Escape, Alt+Left and the Back button of the mouse, when nothing lies over the window
+    //    (`tg_ui::over`): TabbedPanel/Autocomplete/Search/SubStack -> SessionController stack.
+    if tg_ui::over::window_back(ctx) {
         controller.execute_escape_command(ctx);
         return;
     }
@@ -150,17 +151,11 @@ pub fn dispatch_global_shortcuts(
     }
 
     // Block background workspace shortcuts when a modal layer or box is open.
-    if controller.has_blocking_modal_open() {
+    if controller.has_blocking_modal_open() || tg_ui::over::has_keys(ctx) {
         return;
     }
 
-    // 5. Alt+Left Back navigation.
-    if alt_left {
-        controller.execute_back_navigation();
-        return;
-    }
-
-    // 6. Execute matched `ShortcutManager` commands.
+    // 5. Execute matched `ShortcutManager` commands.
     if !commands.is_empty() {
         // When both a folder command (`ShowAllChats`/`ShowFolder1..Last`) and a pinned-chat
         // command (`ChatPinned1..8`) share the same default chord (`Ctrl+1..8`), prefer folder
@@ -201,7 +196,23 @@ pub fn dispatch_global_shortcuts(
         }
     }
 
-    // 7. Ctrl+Tab / Ctrl+Shift+Tab recent-chat switcher overlay (with NextChat/PrevChat fallback).
+    // The list has the arrow keys while one searches in it, and while no chat has the keyboard.
+    let no_chat = controller
+        .session()
+        .is_some_and(|session| session.active_peer().is_zero() && session.main_section().is_none());
+    let list = controller.main_widget_mut().dialogs_mut();
+    let nobody = no_chat && ctx.memory(|m| m.focused()).is_none();
+    let list_has_keys =
+        !list.inner.is_context_menu_open() && (list.search_has_focus(ctx) || nobody);
+    if nobody && list_has_keys && ctx.input(|i| i.focused) && !egui::Popup::is_any_open(ctx) {
+        list.type_into_search(ctx);
+    }
+    if list_has_keys && let Some(key) = list.list_key(ctx) {
+        controller.dispatch_dialogs_shortcut_action(key, ctx, now_ms);
+        return;
+    }
+
+    // 6. Ctrl+Tab / Ctrl+Shift+Tab recent-chat switcher overlay (with NextChat/PrevChat fallback).
     if ctrl_tab {
         let active_peer = controller
             .session()
@@ -874,8 +885,8 @@ impl IntroProxyModal {
             return None;
         }
 
-        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-        if esc {
+        let over = tg_ui::over::Over::page(ctx, "tg_intro_proxy");
+        if over.back() {
             self.open = false;
             return Some(IntroProxyAction::Closed);
         }
@@ -897,7 +908,7 @@ impl IntroProxyModal {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen, CornerRadius::ZERO, palette.layer_backdrop);
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     action = Some(IntroProxyAction::Closed);
                 }
             });

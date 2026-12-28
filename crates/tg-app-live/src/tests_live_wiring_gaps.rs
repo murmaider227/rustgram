@@ -129,6 +129,15 @@ impl RpcClient for FakeRpcClient {
     }
 }
 
+/// The server is told in the background.
+fn wait_until(done: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < until, "nothing came");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn make_live() -> (tokio::runtime::Runtime, FakeRpcClient, LiveSession) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -277,7 +286,10 @@ fn mark_media_read_dm_sends_messages_read_message_contents_feeds_pts_and_clears_
     );
 
     let provider = live.playlist_provider();
-    provider.mark_media_read(DocumentId(8801), full_id);
+    crate::window_waits::while_drawing(|| {
+        provider.mark_media_read(DocumentId(8801), full_id);
+    });
+    wait_until(|| live.updates_common_pts() == 101);
 
     let reqs = rpc.take_requests::<tl_fns::messages::ReadMessageContents>();
     assert_eq!(reqs.len(), 1);
@@ -329,7 +341,13 @@ fn mark_media_read_channel_sends_channels_read_message_contents_and_clears_flag(
     rpc.enqueue_ok(tl_fns::channels::ReadMessageContents::CONSTRUCTOR_ID, &true);
 
     let provider = live.playlist_provider();
-    provider.mark_media_read(DocumentId(8802), full_id);
+    crate::window_waits::while_drawing(|| {
+        provider.mark_media_read(DocumentId(8802), full_id);
+    });
+    wait_until(|| {
+        !rpc.take_requests::<tl_fns::channels::ReadMessageContents>()
+            .is_empty()
+    });
 
     let reqs = rpc.take_requests::<tl_fns::channels::ReadMessageContents>();
     assert_eq!(reqs.len(), 1);
@@ -587,6 +605,7 @@ fn calls_backend_group_invite_candidates_returns_live_non_joined_members_and_con
 
 #[test]
 fn info_backend_chat_star_gift_notifications_toggles_and_syncs_with_saved_gifts() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = make_live();
     let ch_id = ChannelId(502);
     let ch_peer = DataPeerId::from_channel(ch_id);
@@ -687,6 +706,7 @@ fn info_backend_chat_star_gift_notifications_toggles_and_syncs_with_saved_gifts(
 
 #[test]
 fn account_get_saved_music_ids_sends_exact_hash_handles_not_modified_and_throttles() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = make_live();
 
     // First fetch sends hash = 0 (Api::CountHash of empty list).
@@ -762,6 +782,7 @@ fn account_get_saved_music_ids_sends_exact_hash_handles_not_modified_and_throttl
 
 #[test]
 fn messages_get_attach_menu_bot_fetches_ingests_users_and_upserts_store() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, live) = make_live();
     let bot_uid = 777u64;
 

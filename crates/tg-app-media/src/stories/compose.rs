@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use egui::{
-    Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
+    Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Margin, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use tg_data::{FullStoryId, PeerId, ReactionId, TimeId};
 use tg_stories::{Story, StoryArea, StoryPrivacy, SuggestedReaction, UrlArea, WeatherArea};
@@ -279,6 +279,10 @@ pub struct StoryPrivacyBox {
     /// Search filter inside the peer picker.
     pub search: String,
     just_opened: bool,
+    /// The open list is being saved.
+    pub(super) is_saving: bool,
+    /// Why the open list was not saved.
+    pub(super) error: Option<String>,
 }
 
 impl Default for StoryPrivacyBox {
@@ -294,6 +298,8 @@ impl Default for StoryPrivacyBox {
             editing_list: None,
             search: String::new(),
             just_opened: true,
+            is_saving: false,
+            error: None,
         }
     }
 }
@@ -653,7 +659,7 @@ impl StoryPrivacyBox {
 
         ui.horizontal(|ui| {
             if tg_app_core::ui_icons::back_button(ui, "Back").clicked() {
-                self.editing_list = None;
+                self.close_list();
                 return;
             }
             ui.label(
@@ -734,6 +740,11 @@ impl StoryPrivacyBox {
             });
 
         let selected_count = target_set.len();
+        if let Some(error) = &self.error {
+            ui.add_space(6.0);
+            let color = Color32::from_rgb(0xF0, 0x6A, 0x6A);
+            ui.label(RichText::new(error).size(12.0).color(color));
+        }
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -756,7 +767,10 @@ impl StoryPrivacyBox {
                 )
                 .fill(Color32::from_rgb(0x40, 0xA7, 0xE3))
                 .corner_radius(CornerRadius::same(6));
-                if ui.add(done_btn).clicked() {
+                if self.is_saving {
+                    super::boxes::paint_turning(ui, Color32::WHITE);
+                } else if ui.add(done_btn).clicked() {
+                    self.error = None;
                     if list_kind == PrivacyPeerListKind::CloseFriends {
                         outcome = StoryPrivacyOutcome::UpdateCloseFriends(
                             self.close_friends.iter().copied().collect(),
@@ -774,6 +788,13 @@ impl StoryPrivacyBox {
         outcome
     }
 
+    /// Closes the open list; one that is being saved is saved all the same.
+    pub(super) fn close_list(&mut self) {
+        self.editing_list = None;
+        self.is_saving = false;
+        self.error = None;
+    }
+
     /// Renders [`StoryPrivacyBox`] centered as a standalone modal over `viewport`.
     pub fn show_modal(
         &mut self,
@@ -781,6 +802,7 @@ impl StoryPrivacyBox {
         viewport: Rect,
         backend: &dyn StoriesBackend,
     ) -> StoryPrivacyOutcome {
+        let over = tg_ui::over::Over::page(ctx, "story_privacy_modal");
         let mut outcome = StoryPrivacyOutcome::None;
         let card_w = 410.0_f32.min(viewport.width() - 32.0);
         let backdrop_clicked = paint_modal_backdrop(ctx, viewport, "story_privacy_modal_backdrop")
@@ -799,7 +821,7 @@ impl StoryPrivacyBox {
                     }
                 });
             });
-        if backdrop_clicked
+        if over.beside(backdrop_clicked)
             && outcome == StoryPrivacyOutcome::None
             && !pointer_inside_rect(ctx, card_resp.response.rect)
         {
@@ -807,9 +829,9 @@ impl StoryPrivacyBox {
         }
         let was_just_opened = self.just_opened;
         self.just_opened = false;
-        if !was_just_opened && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if !was_just_opened && over.back() {
             if self.editing_list.is_some() {
-                self.editing_list = None;
+                self.close_list();
                 return StoryPrivacyOutcome::None;
             }
             return StoryPrivacyOutcome::Cancel;
@@ -1073,6 +1095,7 @@ impl StoryDraftsBox {
         backend: &dyn StoriesBackend,
         now_secs: TimeId,
     ) -> StoryDraftsOutcome {
+        let over = tg_ui::over::Over::page(ctx, "story_drafts_modal");
         let mut outcome = StoryDraftsOutcome::None;
         let card_w = 430.0_f32.min(viewport.width() - 32.0);
         let backdrop_clicked =
@@ -1091,7 +1114,7 @@ impl StoryDraftsBox {
                     }
                 });
             });
-        if backdrop_clicked
+        if over.beside(backdrop_clicked)
             && outcome == StoryDraftsOutcome::None
             && !pointer_inside_rect(ctx, card_resp.response.rect)
         {
@@ -1099,7 +1122,7 @@ impl StoryDraftsBox {
         }
         let was_just_opened = self.just_opened;
         self.just_opened = false;
-        if !was_just_opened && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if !was_just_opened && over.back() {
             return StoryDraftsOutcome::Close;
         }
         outcome
@@ -1169,6 +1192,10 @@ pub struct SendStoryBox {
     pub privacy_box: StoryPrivacyBox,
     /// Snapshot of `privacy_box` before entering the privacy editor so Cancel reverts edits.
     privacy_backup: Option<StoryPrivacyBox>,
+    /// The story as it was when the box opened.
+    opened_with: Option<Box<StoryDraft>>,
+    /// "Your changes won't be saved" is on the screen.
+    close_question: bool,
     /// Whether the privacy editor sub-screen is currently displayed.
     pub show_privacy_editor: bool,
     /// Attached interactive media areas.
@@ -1199,6 +1226,8 @@ pub struct SendStoryBox {
     pub draft_id: Option<u64>,
     /// Inline validation / load error message.
     pub error_message: Option<String>,
+    /// The story is being posted or saved.
+    pub(super) is_busy: bool,
     /// Cached preview texture for the selected photo.
     preview_texture: Option<TextureHandle>,
     preview_dirty: bool,
@@ -1222,6 +1251,8 @@ impl SendStoryBox {
             albums: Vec::new(),
             privacy_box: StoryPrivacyBox::from_input(&StoryPrivacyInput::default(), close_friends),
             privacy_backup: None,
+            opened_with: None,
+            close_question: false,
             show_privacy_editor: false,
             areas: StoryMediaAreasInput::default(),
             area_tab: MediaAreaEditorKind::Reaction,
@@ -1237,6 +1268,7 @@ impl SendStoryBox {
             draft_area_y_pct: 55.0,
             draft_id: None,
             error_message: None,
+            is_busy: false,
             preview_texture: None,
             preview_dirty: false,
             just_opened: true,
@@ -1534,7 +1566,9 @@ impl SendStoryBox {
                 )
                 .fill(Color32::from_rgb(0x40, 0xA7, 0xE3))
                 .corner_radius(CornerRadius::same(7));
-                if ui.add(submit_btn).clicked() {
+                if self.is_busy {
+                    super::boxes::paint_turning(ui, Color32::WHITE);
+                } else if ui.add(submit_btn).clicked() {
                     let limit = if backend.account_premium() {
                         STORY_CAPTION_LIMIT_PREMIUM
                     } else {
@@ -1584,6 +1618,10 @@ impl SendStoryBox {
         drafts_count: usize,
         now_secs: TimeId,
     ) -> SendStoryOutcome {
+        let over = tg_ui::over::Over::page(ctx, "send_story_modal");
+        if self.opened_with.is_none() {
+            self.opened_with = Some(Box::new(self.to_draft(0, 0)));
+        }
         let mut outcome = SendStoryOutcome::None;
         let card_w = 460.0_f32.min(viewport.width() - 32.0);
         let backdrop_clicked =
@@ -1602,18 +1640,25 @@ impl SendStoryBox {
                     }
                 });
             });
-        if backdrop_clicked
+        if over.beside(backdrop_clicked)
             && matches!(outcome, SendStoryOutcome::None)
             && !pointer_inside_rect(ctx, card_resp.response.rect)
         {
-            outcome = SendStoryOutcome::Close;
+            outcome = self.close_or_ask();
+        }
+        if self.close_question {
+            match crate::webview::rich_editor::show_close_question(ctx, "send_story_question") {
+                Some(true) => return SendStoryOutcome::Close,
+                Some(false) => self.close_question = false,
+                None => {}
+            }
         }
         let was_just_opened = self.just_opened;
         self.just_opened = false;
-        if !was_just_opened && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if !was_just_opened && over.back() {
             if self.show_privacy_editor {
                 if self.privacy_box.editing_list.is_some() {
-                    self.privacy_box.editing_list = None;
+                    self.privacy_box.close_list();
                 } else {
                     if let Some(mut prev) = self.privacy_backup.take() {
                         prev.close_friends = self.privacy_box.close_friends.clone();
@@ -1623,9 +1668,21 @@ impl SendStoryBox {
                 }
                 return SendStoryOutcome::None;
             }
-            return SendStoryOutcome::Close;
+            return self.close_or_ask();
         }
         outcome
+    }
+
+    /// Closes the box; with something in it that would be lost only after a question. A story that
+    /// is on its way comes back as a draft when it fails.
+    fn close_or_ask(&mut self) -> SendStoryOutcome {
+        let now = self.to_draft(0, 0);
+        let is_changed = self.opened_with.as_deref().is_some_and(|was| *was != now);
+        if self.is_busy || !is_changed {
+            return SendStoryOutcome::Close;
+        }
+        self.close_question = true;
+        SendStoryOutcome::None
     }
 
     fn refresh_preview_texture(&mut self, ctx: &egui::Context) {

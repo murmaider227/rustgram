@@ -11,12 +11,15 @@ use egui::{
 };
 use tg_lang::tr;
 use tg_stats::{
-    Boost, BoostPrepaidGiveaway, BoostsOverview, ChartPalette, boosts_overview_block,
-    lang_day_month,
+    Boost, BoostPrepaidGiveaway, BoostsListSlice, BoostsOverview, ChartPalette,
+    boosts_overview_block,
 };
 use tg_ui::tg_style::st;
 
-use crate::statistics::backend::{BoostStatusBundle, PeerDisplayInfo, StatsBackend};
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
+
+use crate::statistics::backend::{BoostStatusBundle, PeerDisplayInfo, StatsBackend, ask_stats};
 use crate::statistics::chart_widget::{to_color32, to_color32_alpha};
 use crate::statistics::sections::{
     paint_avatar, render_overview_block, render_section_divider, render_section_header,
@@ -65,10 +68,13 @@ pub fn format_boost_title(boost: &Boost, user: Option<&PeerDisplayInfo>) -> Stri
 #[must_use]
 pub fn format_boost_status(boost: &Boost, has_user: bool) -> String {
     if has_user || boost.credits > 0 {
-        tr::lng_boosts_list_status(&lang_day_month(boost.expires_at))
+        tr::lng_boosts_list_status(&tg_app_core::dates::day_of_month(boost.expires_at))
     } else {
         let months_label = tr::lng_months(boost.expires_after_months);
-        format!("{months_label} • {}", lang_day_month(boost.date))
+        format!(
+            "{months_label} • {}",
+            tg_app_core::dates::day_of_month(boost.date)
+        )
     }
 }
 
@@ -96,6 +102,13 @@ pub fn format_prepaid_giveaway_labels(
     }
 }
 
+const fn more_key(tab: BoostsListTab) -> &'static str {
+    match tab {
+        BoostsListTab::Boosts => "more boosts",
+        BoostsListTab::Gifts => "more gifts",
+    }
+}
+
 /// Stateful Boosts screen (`Info::Boosts::InnerWidget`).
 #[derive(Debug, Clone)]
 pub struct BoostsView {
@@ -105,6 +118,13 @@ pub struct BoostsView {
     pub active_tab: BoostsListTab,
     /// Status toast/feedback message (e.g. link copied or read-only giveaway notice).
     pub notice: Option<String>,
+    work: ViewWork<Self>,
+}
+
+impl HasWork for BoostsView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
 }
 
 impl BoostsView {
@@ -122,23 +142,47 @@ impl BoostsView {
             bundle,
             active_tab,
             notice: None,
+            work: ViewWork::default(),
         }
     }
 
-    /// Requests the next page of boosts or gifts from `backend` and appends it in place.
-    pub fn load_more(&mut self, backend: &dyn StatsBackend) {
-        let slice = match self.active_tab {
+    fn slice(&mut self, tab: BoostsListTab) -> &mut BoostsListSlice {
+        match tab {
             BoostsListTab::Boosts => &mut self.bundle.status.first_slice_boosts,
             BoostsListTab::Gifts => &mut self.bundle.status.first_slice_gifts,
-        };
+        }
+    }
+
+    /// Requests the next page of boosts or gifts from `backend` and appends it in place. Returns
+    /// what to tell when it did not come.
+    pub fn load_more(&mut self, backend: &dyn StatsBackend) -> Option<String> {
+        let tab = self.active_tab;
+        let slice = self.slice(tab);
         if slice.all_loaded {
-            return;
+            return None;
         }
-        if let Ok(next) = backend.load_more_boosts(&slice.token) {
-            slice.list.extend(next.list);
-            slice.all_loaded = next.all_loaded;
-            slice.token = next.token;
-        }
+        let token = slice.token.clone();
+        let from = token.clone();
+        ask_stats(
+            self,
+            backend,
+            Asks::List,
+            more_key(tab),
+            move |backend| backend.load_more_boosts(&from),
+            move |view, next| {
+                let next = match next {
+                    Ok(next) => next,
+                    Err(raw) => return Some(user_error::toast_error("boosts", &raw)),
+                };
+                let slice = view.slice(tab);
+                if slice.token == token {
+                    slice.list.extend(next.list);
+                    slice.all_loaded = next.all_loaded;
+                    slice.token = next.token;
+                }
+                None
+            },
+        )
     }
 
     /// Renders the complete Boosts screen and returns an optional toast message.
@@ -268,8 +312,9 @@ impl BoostsView {
                             }
                             BoostsListTab::Gifts => tr::lng_boosts_show_more_gifts(remaining_total),
                         };
-                        if render_show_more_button(ui, &more_label, palette) {
-                            self.load_more(backend);
+                        let loads = self.work.is_running(more_key(self.active_tab));
+                        if render_show_more_button(ui, &more_label, loads, palette) {
+                            toast = self.load_more(backend);
                         }
                     }
                 });

@@ -394,7 +394,7 @@ impl DraftFiles {
                     .is_some_and(|h| h.draft(key).is_some());
                 let field = key.is_local() || is_edit(key) || key == DraftKey::scheduled();
                 if field && !taken {
-                    session.set_draft(peer, key, from_stored(session, draft));
+                    session.set_draft(peer, key, from_stored(session, peer, draft));
                     restored = true;
                 }
             }
@@ -491,7 +491,9 @@ fn to_stored(session: &Session, peer: DataPeerId, key: DraftKey, draft: &Draft) 
             })
             .collect(),
         text: text.text,
-        reply_peer_id: reply.map_or(StoredPeerId::ZERO, |_| stored_peer(peer)),
+        reply_peer_id: reply.map_or(StoredPeerId::ZERO, |r| {
+            stored_peer(r.reply_to_peer_id.unwrap_or(peer))
+        }),
         reply_msg_id: reply.and_then(|r| r.reply_to_msg_id).map_or(0, |id| id.0),
         webpage: StoredWebPageDraft {
             removed: draft.webpage.removed,
@@ -533,7 +535,7 @@ fn to_stored(session: &Session, peer: DataPeerId, key: DraftKey, draft: &Draft) 
     }
 }
 
-fn from_stored(session: &Session, stored: &StoredDraft) -> Draft {
+fn from_stored(session: &Session, peer: DataPeerId, stored: &StoredDraft) -> Draft {
     let tags: Vec<TextTag> = stored
         .tags
         .iter()
@@ -562,6 +564,11 @@ fn from_stored(session: &Session, stored: &StoredDraft) -> Draft {
         text: ui_text_to_data_text(&text),
         reply: (stored.reply_msg_id != 0 || topic != 0).then(|| ReplyInfo {
             reply_to_msg_id: (stored.reply_msg_id != 0).then_some(DataMsgId(stored.reply_msg_id)),
+            // An answer to a message of the group this one was before.
+            reply_to_peer_id: Some(ui_peer(stored.reply_peer_id))
+                .filter(|other| stored.reply_msg_id != 0 && other.0 != 0)
+                .map(to_data_peer)
+                .filter(|other| *other != peer),
             top_msg_id: (topic != 0).then_some(DataMsgId(topic)),
             quote_offset: quote.as_ref().map(|_| details.quote_offset),
             quote_text: quote,

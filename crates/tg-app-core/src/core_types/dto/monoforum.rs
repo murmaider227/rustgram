@@ -1,6 +1,5 @@
 //! Pure channel direct messages (monoforum) & suggested-post DTOs.
 
-use crate::history::sections_model::ScheduleDateTime;
 use crate::stand_in::types::{MsgId, PeerId};
 
 /// Nanotons per 1 TON (`Ui::kNanosInOne`).
@@ -320,18 +319,13 @@ pub const fn monoforum_reply_required(
     !is_editing && is_monoforum_admin && !monoforum_disabled && !replying_to_same_peer
 }
 
-/// Formats an optional publish Unix timestamp (`"Any time"` or `"YYYY-MM-DD HH:MM"`).
+/// When a suggested post is to be published (`history_view_suggest_options.cpp`): `langDateTime`,
+/// or that any time will do.
 #[must_use]
 pub fn format_suggest_schedule_date(schedule_date: Option<i32>) -> String {
     match schedule_date.filter(|&ts| ts > 0) {
-        Some(ts) => {
-            let dt = ScheduleDateTime::from_unix_local(i64::from(ts));
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}",
-                dt.year, dt.month, dt.day, dt.hour, dt.minute
-            )
-        }
-        None => "Any time".to_owned(),
+        Some(ts) => crate::dates::date_time(ts),
+        None => tg_lang::tr::lng_suggest_options_date_any(),
     }
 }
 

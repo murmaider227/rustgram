@@ -30,8 +30,9 @@ use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_type
 
 use crate::background_sends::{MediaSend, MediaSource, action_place};
 use crate::bridge::LiveBridgeState;
-use crate::convert::{now_unix_i32, peer_display_title, to_data_peer, ui_text_to_tl_entities};
+use crate::convert::{now_unix_i32, to_data_peer, ui_text_to_tl_entities};
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::preview_text::peer_real_name;
 use crate::session::LiveSession;
 use crate::upload::SendMediaOptions;
 use tg_app_core::core_types::dto::compose_ai::{
@@ -1362,7 +1363,7 @@ impl LiveSession {
         )?;
         let _ = self.apply_updates_to_session(&updates);
 
-        let self_name = read_session(self, |s| peer_display_title(s, s.self_peer_id()));
+        let self_name = read_session(self, |s| peer_real_name(s, s.self_peer_id()));
         let updated_extras = with_wp28_state(self, |st| {
             let entry = st.poll_extras_cache.entry((peer_id, msg_id)).or_default();
             entry.open_answers = true;

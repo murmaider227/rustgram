@@ -75,6 +75,38 @@ pub(crate) fn home_in(session: &Session, id: tg_data::FullMsgId) -> tg_data::Ful
     }
 }
 
+/// The message `id` of the view of `peer`, as a reply in that chat names it: with the chat it is
+/// in when that is another one (`ReplyToForMTP`, `data/data_histories.cpp`: `reply_to_peer_id`).
+pub(crate) fn reply_target(
+    session: &Session,
+    peer: DataPeerId,
+    id: DataMsgId,
+) -> (Option<DataPeerId>, DataMsgId) {
+    let home = home_in(session, tg_data::FullMsgId::new(peer, id));
+    ((home.peer != peer).then_some(home.peer), home.msg)
+}
+
+/// The other way round: the message `reply` of chat `peer` answers, as the view of `peer` names
+/// it. `None` when that view does not show it.
+pub(crate) fn answered_in_view(
+    session: &Session,
+    peer: DataPeerId,
+    reply: &tg_data::ReplyInfo,
+) -> Option<MsgId> {
+    let id = reply.reply_to_msg_id?;
+    match reply.reply_to_peer_id {
+        Some(other) if other != peer => {
+            // A draft can be read before the session knows what the group was before.
+            let is_unknown = session.migrated_from(peer).is_none();
+            if is_unknown && peer.to_channel().is_some() && other.to_chat().is_some() {
+                return from_data_msg(id).to_old_part();
+            }
+            id_in_view(session, peer, other, id)
+        }
+        _ => Some(from_data_msg(id)),
+    }
+}
+
 /// Turns messages of the basic group into messages of the view of `shown`. A message whose id
 /// does not fit is left out.
 pub(crate) fn into_view(shown: PeerId, messages: Vec<HistoryMessage>) -> Vec<HistoryMessage> {
@@ -145,6 +177,29 @@ impl LiveSession {
             // No message has this id: the request fails instead of meeting another message.
             None => (peer_id, MsgId(0)),
         }
+    }
+
+    /// `reply`, made for a message of the view of `peer`, as the server knows it: a message of the
+    /// older part is named with its group. The quote stays.
+    pub(crate) fn reply_at_home(
+        &self,
+        peer: DataPeerId,
+        reply: Option<tg_tl::enums::InputReplyTo>,
+    ) -> Option<tg_tl::enums::InputReplyTo> {
+        let Some(tg_tl::enums::InputReplyTo::Message(mut message)) = reply else {
+            return reply;
+        };
+        if MsgId(message.reply_to_msg_id).is_old_part() {
+            let id = DataMsgId(i64::from(message.reply_to_msg_id));
+            self.read_session(|s| {
+                let (other, id) = reply_target(s, peer, id);
+                if let Some(other) = other {
+                    message.reply_to_msg_id = id.as_i32().unwrap_or(0);
+                    message.reply_to_peer_id = Some(tg_api::convert::input_peer_for(s, other));
+                }
+            });
+        }
+        Some(tg_tl::enums::InputReplyTo::Message(message))
     }
 
     /// The basic group behind `peer_id`, also when the view does not show it any more.

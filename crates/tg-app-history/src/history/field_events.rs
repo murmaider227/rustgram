@@ -156,16 +156,7 @@ impl HistoryWidget {
                 let mark = self.effect_watermark.entry(peer_id).or_default();
                 *mark = (*mark).max(sent_id);
             }
-            if self.effects_animations_enabled {
-                if !self.compose.effects.is_catalog_loaded() {
-                    let catalog = backend.available_effects();
-                    self.compose.effects.sync_catalog(catalog);
-                }
-                let lottie_json = backend.effect_lottie_json(eff_id);
-                self.compose
-                    .effects
-                    .trigger_effect(sent_id, eff_id, lottie_json, now_secs);
-            }
+            self.play_effects(vec![(sent_id, eff_id)], &*backend, now_secs);
         }
         if self.open_place.is_none() {
             self.start_send_flight(ui, peer_id, sent_id, &text, now_secs);
@@ -327,7 +318,7 @@ impl HistoryWidget {
                 let sent = self.send_now(*out, at, info, backend, now_secs);
                 if sent {
                     self.compose.clear_after_send();
-                    self.forget_sent_draft(backend);
+                    self.drop_used_draft(backend);
                 }
                 return sent;
             }
@@ -454,7 +445,7 @@ impl HistoryWidget {
                 match sent {
                     Some(Ok(())) => {
                         self.compose.clear_after_send();
-                        self.forget_sent_draft(backend);
+                        self.drop_used_draft(backend);
                         self.sent_without_text(rights_peer, at, now_unix, backend);
                         if self.open_place.is_none() {
                             self.reload_active_peer(backend);
@@ -864,6 +855,8 @@ impl HistoryWidget {
                             target.text.clone(),
                             target.preview_snippet(),
                         );
+                    } else {
+                        self.scroll_up_by_key();
                     }
                 }
                 ComposeEvent::ReplyNavigate(delta) => {

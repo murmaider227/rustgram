@@ -1774,6 +1774,9 @@ fn live_suggested_folders_and_chatlist_shareable_links_work_end_to_end() {
     }));
 
     // 1. Suggested folders via SettingsBackend (`messages.getSuggestedDialogFilters`)
+    // The page asks in every frame and shows them when they are there.
+    let _ = h.live.suggested_folders();
+    assert!(h.live.wait_for_lists(std::time::Duration::from_secs(10)));
     let suggested = h.live.suggested_folders();
     assert_eq!(suggested.len(), 1);
     assert_eq!(suggested[0].folder.title, "Unread");

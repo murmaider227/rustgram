@@ -439,10 +439,25 @@ impl LiveSession {
 
     /// Sends a folder as it is now (`messages.updateDialogFilter`).
     async fn ask_folder(&self, filter_id: i32) -> Result<Answer, String> {
+        let filter = {
+            let session = self.runtime().session().read().await;
+            session.filters().get(filter_id).cloned()
+        };
+        let filter = filter.ok_or_else(|| "The folder is gone.".to_owned())?;
+        let request = tl_fns::messages::UpdateDialogFilter {
+            id: filter_id,
+            filter: Some(self.folder_to_send(&filter).await?),
+        };
+        ask(self, request).await
+    }
+
+    /// A folder as the server takes it, with all of its chats.
+    pub(crate) async fn folder_to_send(
+        &self,
+        filter: &ChatFilter,
+    ) -> Result<tl_enums::DialogFilter, String> {
         let (mut folder, all_known) = {
             let session = self.runtime().session().read().await;
-            let filter = session.filters().get(filter_id);
-            let filter = filter.ok_or_else(|| "The folder is gone.".to_owned())?;
             let known = |filter: &ChatFilter| {
                 let mut chats = filter
                     .always
@@ -460,13 +475,29 @@ impl LiveSession {
             let there = there.invoke(&tl_fns::messages::GetDialogFilters {}).await;
             let tl_enums::messages::DialogFilters::DialogFilters(there) =
                 there.map_err(|e| e.to_string())?;
-            crate::session::fill_folder_peers(filter_id, &mut folder, &there.filters);
+            crate::session::fill_folder_peers(filter.id, &mut folder, &there.filters);
         }
-        let request = tl_fns::messages::UpdateDialogFilter {
-            id: filter_id,
-            filter: Some(folder),
-        };
-        ask(self, request).await
+        Ok(folder)
+    }
+
+    /// Changes the order of the folders.
+    pub(crate) fn order_folders(&self, after: Vec<i32>) {
+        let _click = self.chat_actions.click();
+        let order = |s: &Session| s.filters().list().iter().map(|f| f.id).collect::<Vec<_>>();
+        let before = self.read_session(order);
+        let show = |live: &Self, order: &[i32]| live.write_session(|s| s.apply_filter_order(order));
+        let change = Change::new(
+            Lane::ChatList,
+            ChatAction::Folder,
+            move |live| show(live, &after),
+            move |live| show(live, &before),
+            move |live| async move {
+                let session = live.runtime().session();
+                let order = order(&*session.read().await);
+                ask(&live, tl_fns::messages::UpdateDialogFiltersOrder { order }).await
+            },
+        );
+        self.act(change.of(Thing::FolderOrder).sends_the_screen());
     }
 
     /// Marks a chat as unread, or takes the mark away. The request goes through the queue of the

@@ -358,6 +358,7 @@ fn sample_chart_json() -> String {
 
 #[test]
 fn export_group_call_invite_speaker_and_listener() {
+    let _background = crate::window_waits::as_background();
     let (mut live, fake, group_peer, _alias, _invitees) = make_session();
     let self_peer = PeerId::from_user(10_001);
 
@@ -425,6 +426,7 @@ fn export_group_call_invite_speaker_and_listener() {
 
 #[test]
 fn invite_to_group_call_batches_by_ten_and_handles_partial_failure() {
+    let _background = crate::window_waits::as_background();
     let (mut live, fake, group_peer, _alias, invitees) = make_session();
     let self_peer = PeerId::from_user(10_001);
     live.join_group_call_with_id(group_peer, self_peer, CallId(777_010), 888_010, true, 1_000);
@@ -488,6 +490,7 @@ fn invite_to_group_call_batches_by_ten_and_handles_partial_failure() {
 
 #[test]
 fn save_default_group_call_join_as_encodes_peer_and_join_as() {
+    let _background = crate::window_waits::as_background();
     let (mut live, fake, group_peer, alias_channel, _invitees) = make_session();
 
     fake.enqueue_ok(
@@ -522,6 +525,7 @@ fn save_default_group_call_join_as_encodes_peer_and_join_as() {
 
 #[test]
 fn scheduled_group_call_toggle_subscription_and_start_now() {
+    let _background = crate::window_waits::as_background();
     let (mut live, fake, group_peer, _alias, _invitees) = make_session();
     let self_peer = PeerId::from_user(10_001);
     live.join_group_call_with_id(group_peer, self_peer, CallId(777_020), 888_020, true, 1_000);
@@ -600,6 +604,7 @@ fn scheduled_group_call_toggle_subscription_and_start_now() {
 
 #[test]
 fn delete_phone_call_history_loops_until_offset_zero_and_clears_messages() {
+    let _background = crate::window_waits::as_background();
     let (mut live, fake, _group_peer, _alias, invitees) = make_session();
     let remote_peer = DataPeerId::from_user(DataUserId(invitees[0].bare()));
 
@@ -677,6 +682,7 @@ fn delete_phone_call_history_loops_until_offset_zero_and_clears_messages() {
 
 #[test]
 fn reload_poll_results_applies_min_update_and_caches_poll_hash() {
+    let _background = crate::window_waits::as_background();
     let (mut live, fake, group_peer, _alias, _invitees) = make_session();
     let data_peer = DataPeerId::from_channel(tg_data::ChannelId(group_peer.bare()));
     let msg_id = MsgId(555);
@@ -872,6 +878,7 @@ fn reload_poll_results_applies_min_update_and_caches_poll_hash() {
 
 #[test]
 fn poll_stats_direct_async_and_error_graphs() {
+    let _background = crate::window_waits::as_background();
     let (live, fake, group_peer, _alias, _invitees) = make_session();
     let msg_id = MsgId(556);
 
@@ -958,4 +965,131 @@ fn poll_stats_direct_async_and_error_graphs() {
 
     // Sanity check we did not accidentally drop or skip calls.
     assert!(fake.recorded_calls().len() >= 4);
+}
+
+// =============================================================================
+// Calls and a slow server
+// =============================================================================
+
+mod slow_server {
+    use std::time::{Duration, Instant};
+
+    use super::super::tests_reply_targets::{
+        FakeRpcClient as SlowServer, PEER_ID, build_live, tl_message, tl_user_peer, wait_until,
+    };
+    use super::*;
+    use crate::window_waits::while_drawing;
+    use tg_app_core::history::backend::HistoryBackend;
+    use tg_app_core::info::later::{Later, Progress};
+
+    const SOON: Duration = Duration::from_secs(10);
+    const CALL: i64 = 777_030;
+
+    fn person() -> PeerId {
+        PeerId::from_user(PEER_ID as u64)
+    }
+
+    /// A session in a planned call.
+    fn in_planned_call() -> (SlowServer, LiveSession) {
+        let message = tl_message(10, tl_user_peer(PEER_ID), PEER_ID, "hello", None);
+        let peer = tg_data::PeerId::from_user(DataUserId(PEER_ID as u64));
+        let (rpc, mut live) = build_live(peer, vec![message]);
+        live.join_group_call_with_id(
+            PeerId::from_channel(500_001),
+            PeerId::from_user(100),
+            CallId(CALL as u64),
+            888_030,
+            true,
+            1_000,
+        );
+        rpc.set_handler(|ctor, body| {
+            let toggle = tl_fns::phone::ToggleGroupCallStartSubscription::CONSTRUCTOR_ID;
+            let start = tl_fns::phone::StartScheduledGroupCall::CONSTRUCTOR_ID;
+            if ctor == toggle {
+                let asked = tl_fns::phone::ToggleGroupCallStartSubscription::from_bytes(body);
+                let subscribed = asked.expect("request").subscribed;
+                return Some(call_is(Some(1_850_000_000), subscribed));
+            }
+            (ctor == start).then(|| call_is(None, false))
+        });
+        (rpc, live)
+    }
+
+    fn call_is(planned: Option<i32>, subscribed: bool) -> Vec<u8> {
+        let update = tl_types::UpdateGroupCall {
+            live_story: false,
+            peer: Some(tl_enums::Peer::Channel(tl_types::PeerChannel {
+                channel_id: 500_001,
+            })),
+            call: synthetic_group_call(CALL, 888_030, planned, subscribed),
+        };
+        tl_enums::Updates::Updates(tl_types::Updates {
+            updates: vec![tl_enums::Update::GroupCall(update)],
+            users: Vec::new(),
+            chats: Vec::new(),
+            date: 1_750_000_020,
+            seq: 0,
+        })
+        .to_bytes()
+    }
+
+    /// The server is asked as whom one can join: the call window is drawn meanwhile.
+    #[test]
+    fn the_calls_are_not_locked_while_the_server_answers() {
+        let (rpc, mut live) = in_planned_call();
+        rpc.hold();
+        let asked = |rpc: &SlowServer| !rpc.calls::<tl_fns::phone::GetGroupCallJoinAs>().is_empty();
+        let later = while_drawing(|| {
+            Later::ask_calls(&mut live, |calls| calls.join_as_candidates(person()))
+        });
+        assert!(wait_until(|| asked(&rpc)));
+        let started = Instant::now();
+        while_drawing(|| {
+            live.tick(2_000);
+            let _ = live.active_group_call_schedule_date();
+        });
+        assert!(started.elapsed() < Duration::from_secs(2), "it waited");
+        assert_eq!(later.poll_account(live.calls_account()), Progress::Waiting);
+        rpc.answer();
+        assert!(live.wait_box_work(SOON));
+    }
+
+    #[test]
+    fn a_reminder_shows_its_new_state_at_once_and_goes_back_after_a_refusal() {
+        let (rpc, mut live) = in_planned_call();
+        rpc.hold();
+        assert!(!live.active_group_call_schedule_subscribed());
+        while_drawing(|| live.toggle_group_call_start_subscription(true)).expect("clicked");
+        assert!(live.active_group_call_schedule_subscribed(), "at once");
+        rpc.answer();
+        assert!(live.wait_box_work(SOON));
+        assert!(live.active_group_call_schedule_subscribed());
+
+        rpc.set_handler(|_, _| None);
+        rpc.refuse_with(Some("GROUPCALL_INVALID"));
+        while_drawing(|| live.toggle_group_call_start_subscription(false)).expect("clicked");
+        assert!(live.wait_box_work(SOON));
+        assert!(live.active_group_call_schedule_subscribed(), "back");
+        assert_eq!(HistoryBackend::take_background_failures(&mut live).len(), 1);
+    }
+
+    #[test]
+    fn a_planned_call_is_started_once() {
+        let (rpc, mut live) = in_planned_call();
+        // The date of the call comes with the reminder.
+        while_drawing(|| live.toggle_group_call_start_subscription(true)).expect("clicked");
+        assert!(live.wait_box_work(SOON));
+        assert!(live.active_group_call_schedule_date().is_some());
+        rpc.hold();
+        while_drawing(|| {
+            live.start_scheduled_group_call().expect("clicked");
+            live.start_scheduled_group_call().expect("clicked twice");
+        });
+        rpc.answer();
+        assert!(live.wait_box_work(SOON));
+        let started = rpc.calls::<tl_fns::phone::StartScheduledGroupCall>();
+        assert_eq!(started.len(), 1);
+        assert_eq!(live.active_group_call_schedule_date(), None);
+        assert!(HistoryBackend::take_background_failures(&mut live).is_empty());
+    }
 }

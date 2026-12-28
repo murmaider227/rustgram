@@ -369,6 +369,17 @@ pub fn wait_until<S>(
     );
 }
 
+/// What `count` returns once it has reached `expected`, or after ten seconds.
+///
+/// Requests go out in the background: a count read right after some frames can be too early.
+pub fn reaches(expected: usize, count: impl Fn() -> usize) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while count() < expected && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    count()
+}
+
 /// Steps until all `WindowController` transition animations (`IntroWidget`, `SessionController`
 /// slides, `BoxHost` modal enters/fades, `TabbedPanel` slides) have finished.
 #[track_caller]

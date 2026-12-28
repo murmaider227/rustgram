@@ -1128,12 +1128,19 @@ fn wp72_live_fake_rpc_attached_stickers_no_paid_token_and_default_emojis() {
             document_id: vec![600_001, 600_002],
         }),
     );
-    let prof_box = EmojiUserpicBoxState::with_default_catalog(
+    // The box opens before the pictures come, and reads them again.
+    let loaded = |mut state: EmojiUserpicBoxState| {
+        assert!(live.wait_for_lists(std::time::Duration::from_secs(10)));
+        state.load_default_catalog(&live, false);
+        assert!(state.catalog_loaded);
+        state
+    };
+    let prof_box = loaded(EmojiUserpicBoxState::with_default_catalog(
         PeerId::from_user(820_001),
         "Self",
         DefaultEmojiCatalogKind::ProfilePhoto,
         &live,
-    );
+    ));
     assert_eq!(
         prof_box
             .suggested_emojis
@@ -1146,12 +1153,12 @@ fn wp72_live_fake_rpc_attached_stickers_no_paid_token_and_default_emojis() {
             DocumentId(500_003)
         ]
     );
-    let grp_box = EmojiUserpicBoxState::with_default_catalog(
+    let grp_box = loaded(EmojiUserpicBoxState::with_default_catalog(
         PeerId::from_channel(900_001),
         "Team",
         DefaultEmojiCatalogKind::GroupPhoto,
         &live,
-    );
+    ));
     assert_eq!(
         grp_box
             .suggested_emojis

@@ -9,8 +9,8 @@
 
 use egui::accesskit::Role;
 use egui::{
-    Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Order, Pos2, Rect,
-    ScrollArea, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo,
+    Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Id, Order, Pos2, Rect, ScrollArea,
+    Sense, Shape, Stroke, Ui, Vec2, WidgetInfo,
 };
 use tg_lang::tr;
 use tg_ui::fonts::{family_regular, family_semibold};
@@ -114,6 +114,7 @@ impl AboutCocoonBoxState {
         colors: &dyn Colors,
         paused_effects: bool,
     ) -> Option<AboutCocoonAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_about_cocoon_modal");
         let screen = ui.ctx().viewport_rect();
         let mut action = None;
         let mut backdrop_clicked = false;
@@ -176,7 +177,7 @@ impl AboutCocoonBoxState {
                     });
             });
 
-        if backdrop_clicked || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+        if over.beside(backdrop_clicked) || over.back() {
             action = Some(AboutCocoonAction::Close);
         }
         action

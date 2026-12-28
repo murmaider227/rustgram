@@ -640,6 +640,7 @@ impl PhoneStepState {
     }
 
     fn show_country_picker_modal(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let over = tg_ui::over::Over::page(ctx, "intro_country_picker");
         let screen = ctx.content_rect();
         egui::Area::new(Id::unique("intro_country_picker_backdrop"))
             .order(Order::Foreground)
@@ -648,7 +649,7 @@ impl PhoneStepState {
                 let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen, 0.0, palette.layer_backdrop);
-                if bg_resp.clicked() {
+                if over.beside(bg_resp.clicked()) {
                     self.picker_open = false;
                 }
             });
@@ -661,7 +662,7 @@ impl PhoneStepState {
         );
 
         let mut chosen: Option<(String, String, String)> = None;
-        let mut close_requested = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close_requested = over.back();
 
         egui::Area::new(Id::unique("intro_country_picker_box"))
             .order(Order::Tooltip)
@@ -835,7 +836,8 @@ pub(crate) fn show_simple_inform_modal(
     palette: &Palette,
 ) -> bool {
     let screen = ctx.content_rect();
-    let mut dismissed = ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter));
+    let over = tg_ui::over::Over::page(ctx, id_salt);
+    let mut dismissed = over.back() || ctx.input(|i| i.key_pressed(Key::Enter));
 
     egui::Area::new(Id::unique(format!("{id_salt}_backdrop")))
         .order(Order::Foreground)
@@ -844,7 +846,7 @@ pub(crate) fn show_simple_inform_modal(
             let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter()
                 .rect_filled(screen, 0.0, palette.layer_backdrop);
-            if resp.clicked() {
+            if over.beside(resp.clicked()) {
                 dismissed = true;
             }
         });

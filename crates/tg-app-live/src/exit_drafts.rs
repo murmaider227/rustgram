@@ -8,14 +8,14 @@
 
 use std::time::{Duration, Instant};
 
-use tg_data::{FullMsgId as DataFullMsgId, Message, MessageFlags, PeerId as DataPeerId};
+use tg_data::{FullMsgId as DataFullMsgId, Message, MessageFlags, PeerId as DataPeerId, Session};
 use tg_text::TextWithEntities;
 use tracing::warn;
 
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::sections_model::{ReplyQuote, ThreadKey};
 
-use crate::convert::{data_text_to_ui_text, from_data_msg, from_data_peer};
+use crate::convert::{data_text_to_ui_text, from_data_peer};
 use crate::kept_sends::UnsentNote;
 use crate::local_drafts::QUIT_WAIT;
 use crate::media::block_on_runtime;
@@ -33,11 +33,12 @@ pub(crate) struct Unsent {
 }
 
 /// The text of an unsent message with what it answers.
-pub(crate) fn draft_of(message: &Message) -> Option<RichThreadDraft> {
+pub(crate) fn draft_of(session: &Session, message: &Message) -> Option<RichThreadDraft> {
     let reply = message.reply_to.as_ref();
     Some(RichThreadDraft {
         text: data_text_to_ui_text(message.text()?),
-        reply_to: reply.and_then(|r| r.reply_to_msg_id).map(from_data_msg),
+        reply_to: reply
+            .and_then(|r| crate::old_part::answered_in_view(session, message.peer_id, r)),
         reply_quote: reply.and_then(|r| {
             let quote = data_text_to_ui_text(r.quote_text.as_ref()?);
             Some(ReplyQuote {
@@ -77,9 +78,13 @@ impl LiveSession {
         self.keep_unsent_in_chats(&mut note);
         self.save_unsent_note(note);
         self.save_text_after_late_articles();
-        if self.local_drafts.on_the_way() > 0 {
-            self.flush_background_rpcs(QUIT_WAIT);
-        }
+        // The last drafts, and switches of the settings that were clicked just before.
+        let wait = if self.local_drafts.on_the_way() > 0 {
+            QUIT_WAIT
+        } else {
+            QUIT_WAIT.saturating_sub(started.elapsed())
+        };
+        self.flush_background_rpcs(wait);
         if !self.flush_drafts(QUIT_WAIT) {
             warn!("unsent text is still being written at exit");
         }
@@ -108,7 +113,7 @@ impl LiveSession {
                     articles.push((id, maybe_sent));
                 } else if !sends.is_local_media(id)
                     && !forwards.is_forward_copy(id)
-                    && let Some(draft) = draft_of(message)
+                    && let Some(draft) = draft_of(s, message)
                     && !draft.text.text.is_empty()
                 {
                     texts.push(Unsent {

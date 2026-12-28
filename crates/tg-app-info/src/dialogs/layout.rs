@@ -23,7 +23,7 @@ use tg_history::{
     DialogRowStyle, DialogSendState, DialogsDateKind, FontMetrics, LocalDateTime,
     classify_dialogs_date, elide_text_right, format_unread_counter, layout_dialog_row,
 };
-use tg_lang::keys::{SimpleDate, day_of_month, day_of_week};
+use tg_lang::keys::day_of_week;
 use tg_ui::fonts::{family_regular, family_semibold, font_id_from_style};
 use tg_ui::icons::paint_style_icon;
 use tg_ui::stand_in::{Align, UnreadBadgeStyle};
@@ -240,45 +240,19 @@ impl ColorResolver for DialogColors<'_> {
 
 /// Formats a dialog timestamp like `Ui::FormatDialogsDate` (`ui/text/format_values.cpp:724-740`):
 /// the time (`"H:mm"`, `QLocale::ShortFormat`) for the same day or the last 20 hours, the localized
-/// weekday (`langDayOfWeek`) within a week, otherwise the localized date (`langDayOfMonth`).
+/// weekday (`langDayOfWeek`) within a week, otherwise the short date (`QLocale::ShortFormat`).
 #[must_use]
-pub fn format_localized_dialogs_date(
-    dt: LocalDateTime,
-    now: LocalDateTime,
-    use_24h: bool,
-) -> String {
+pub fn format_localized_dialogs_date(dt: LocalDateTime, now: LocalDateTime) -> String {
     match classify_dialogs_date(dt, now) {
-        DialogsDateKind::Time if use_24h => format_time_short(dt),
-        DialogsDateKind::Time => {
-            let suffix = if dt.hour < 12 { "AM" } else { "PM" };
-            let h12 = match dt.hour % 12 {
-                0 => 12,
-                h => h,
-            };
-            format!("{h12}:{:02} {suffix}", dt.minute)
-        }
+        DialogsDateKind::Time => format_time_short(dt),
         DialogsDateKind::Weekday => {
             // 1970-01-01 (day 0) was Thursday (ISO weekday 4); map to 1 = Mon .. 7 = Sun.
             let dt_days = dt.to_local_epoch_secs().div_euclid(86_400);
             let wd = (dt_days + 3).rem_euclid(7) as u8 + 1;
             tg_lang::with_current(|inst| day_of_week(inst, wd))
         }
-        DialogsDateKind::Date => localized_short_date(dt, now),
+        DialogsDateKind::Date => tg_app_core::dates::short_date(dt),
     }
-}
-
-fn localized_short_date(dt: LocalDateTime, now: LocalDateTime) -> String {
-    let d = SimpleDate {
-        year: dt.date.year,
-        month: dt.date.month,
-        day: dt.date.day,
-    };
-    let t = SimpleDate {
-        year: now.date.year,
-        month: now.date.month,
-        day: now.date.day,
-    };
-    tg_lang::with_current(|inst| day_of_month(inst, d, t))
 }
 
 fn pick_three_state(icon: ThreeStateIcon, active: bool, selected: bool) -> Icon {
@@ -306,8 +280,6 @@ pub struct RowPaintState {
     pub show_folder_tags: bool,
     /// Animation clock in seconds (for typing dots).
     pub anim_time_secs: f64,
-    /// Use 24-hour clock for timestamps.
-    pub use_24h: bool,
 }
 
 impl Default for RowPaintState {
@@ -319,7 +291,6 @@ impl Default for RowPaintState {
             dragging: false,
             show_folder_tags: false,
             anim_time_secs: 0.0,
-            use_24h: true,
         }
     }
 }
@@ -359,7 +330,7 @@ pub fn compute_item_layout(
     };
 
     let date_text = if item.last_message_id.0 != 0 || item.effective_draft().is_some() {
-        format_localized_dialogs_date(item.display_time(), now, state.use_24h)
+        format_localized_dialogs_date(item.display_time(), now)
     } else {
         String::new()
     };
@@ -1257,7 +1228,6 @@ pub fn paint_message_search_row(
     now: LocalDateTime,
     active: bool,
     selected: bool,
-    use_24h: bool,
     palette: &Palette,
     colors: &DialogColors<'_>,
 ) {
@@ -1312,7 +1282,7 @@ pub fn paint_message_search_row(
     let text_left = rect.left() + st::default_dialog_row.name_left.0 as f32;
     let right_edge = rect.right() - st::default_dialog_row.padding.right.0 as f32;
 
-    let date_text = format_localized_dialogs_date(msg.time, now, use_24h);
+    let date_text = format_localized_dialogs_date(msg.time, now);
     let date_font = font_id_from_style(st::dialogs_date_font);
     let date_w = measure_text_i32(painter, &date_text, date_font.clone()) as f32;
     painter.text(
@@ -2142,7 +2112,7 @@ pub fn measure_text_i32(painter: &Painter, text: &str, font_id: FontId) -> i32 {
 }
 
 /// Everything outside a row's own data that its measured text depends on: the fonts, the display
-/// scale and the language. Caches of measured or elided text are dropped when it changes.
+/// scale, the language and the time format. Caches of measured or elided text are dropped when it changes.
 ///
 /// egui has no counter of font changes (fonts registered in one frame apply from the next one),
 /// so the fonts are identified by the width of a probe string in the two chat-list families.
@@ -2151,6 +2121,7 @@ pub struct TextEpoch {
     font_probes: [u32; 2],
     pixels_per_point: u32,
     language: u64,
+    time_format: u64,
 }
 
 /// The [`TextEpoch`] of this frame.
@@ -2171,6 +2142,7 @@ pub fn text_epoch(painter: &Painter) -> TextEpoch {
         ],
         pixels_per_point: painter.pixels_per_point().to_bits(),
         language: tg_lang::global_generation(),
+        time_format: tg_history::time_format::generation(),
     }
 }
 

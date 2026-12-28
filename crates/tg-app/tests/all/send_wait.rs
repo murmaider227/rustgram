@@ -72,6 +72,14 @@ pub fn in_background<T: Send + 'static>(
     told.recv_timeout(Duration::from_secs(10)).expect("done")
 }
 
+/// What the window shows once the server has answered: the first read starts the request.
+pub fn once_loaded<T>(live: &tg_app::live::LiveSession, read: impl Fn() -> T) -> T {
+    let _ = read();
+    assert!(live.wait_for_lists(Duration::from_secs(20)));
+    wait_boxes(live);
+    read()
+}
+
 /// Waits until the server has answered everything boxes and clicks asked it for.
 pub fn wait_boxes(live: &tg_app::live::LiveSession) {
     assert!(live.wait_box_work(Duration::from_secs(10)));
@@ -104,4 +112,14 @@ pub fn wait_for<T>(what: &str, mut next: impl FnMut() -> Option<T>) -> T {
 /// The server's next answer to an edit, a poll or a forward.
 pub fn wait_submit(backend: &mut dyn HistoryBackend) -> FinishedSubmit {
     wait_for("the answer", || backend.take_finished_submits().pop())
+}
+
+/// Waits until the server has answered what a screen or a box asked in the background.
+pub fn wait_asked(live: &tg_app::live::LiveSession) {
+    assert!(live.wait_box_work(Duration::from_secs(10)));
+}
+
+/// Waits until the server has answered everything about stories.
+pub fn wait_stories(live: &tg_app::live::LiveSession) {
+    assert!(live.wait_stories(Duration::from_secs(10)));
 }

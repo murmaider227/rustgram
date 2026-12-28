@@ -315,6 +315,11 @@ fn auto_download_get_save_and_presets_sync() {
     );
 
     // First read fetches server presets and adopts Medium by default.
+    let _ = h.live.auto_download();
+    assert!(
+        h.live
+            .wait_settings_reads(std::time::Duration::from_secs(10))
+    );
     let current = h.live.auto_download();
     assert_eq!(
         current.bytes_limit(AutoDownloadSource::Private, AutoDownloadType::Photo),
@@ -388,6 +393,10 @@ fn auto_download_get_save_and_presets_sync() {
     h.live.set_auto_download(custom.clone());
     assert_eq!(h.live.auto_download(), custom);
     assert!(h.live.take_session_settings_dirty());
+    assert!(
+        h.live
+            .flush_background_rpcs(std::time::Duration::from_secs(10))
+    );
     assert_eq!(
         h.fake.recorded_calls()[0].0,
         tl_fns::account::SaveAutoDownloadSettings::CONSTRUCTOR_ID
@@ -431,6 +440,11 @@ fn global_privacy_default_ttl_and_sensitive_content_sync() {
         }),
     );
 
+    let _ = h.live.global_privacy();
+    assert!(
+        h.live
+            .wait_settings_reads(std::time::Duration::from_secs(10))
+    );
     let gp = h.live.global_privacy();
     assert!(gp.archive_and_mute_new);
     assert!(gp.keep_archived_folders);
@@ -524,6 +538,11 @@ fn global_privacy_default_ttl_and_sensitive_content_sync() {
             sensitive_enabled: false,
             sensitive_can_change: false,
         }),
+    );
+    let _ = h.live.global_privacy();
+    assert!(
+        h.live
+            .wait_settings_reads(std::time::Duration::from_secs(10))
     );
     let locked = h.live.global_privacy();
     assert!(!locked.sensitive_can_change);

@@ -6,10 +6,12 @@
 //! background are polled by the threads of the runtime. Nobody watches outside of tests.
 
 use std::cell::Cell;
+use std::future::Future;
 use std::sync::OnceLock;
 
 thread_local! {
     static DRAWS: Cell<bool> = const { Cell::new(false) };
+    static NAMED: Cell<u64> = const { Cell::new(0) };
 }
 
 static WATCH: OnceLock<fn(&'static str)> = OnceLock::new();
@@ -35,6 +37,26 @@ pub fn waits_for(request: &'static str) {
     if let Some(watch) = WATCH.get()
         && is_marked()
     {
+        NAMED.set(NAMED.get() + 1);
         watch(request);
     }
+}
+
+/// Runs `work`, for which this marked thread is going to wait. When it does not end at once and no
+/// request in it called [`waits_for`], as one that a task of the runtime sends, `work` itself is
+/// what is waited for: its name says where it was written.
+pub async fn watched<F: Future>(work: F) -> F::Output {
+    let mut work = std::pin::pin!(work);
+    let mut named = false;
+    std::future::poll_fn(move |cx| {
+        let before = NAMED.get();
+        let polled = work.as_mut().poll(cx);
+        named |= NAMED.get() != before;
+        if polled.is_pending() && !named {
+            named = true;
+            waits_for(std::any::type_name::<F>());
+        }
+        polled
+    })
+    .await
 }

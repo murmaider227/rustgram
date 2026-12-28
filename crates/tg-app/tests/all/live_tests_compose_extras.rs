@@ -2,6 +2,7 @@
 //!
 //! All tests run strictly against in-process `FakeRpcClient` and synthetic data.
 
+use crate::send_wait::once_loaded;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -523,13 +524,6 @@ fn build_live_fixture(
     )
 }
 
-/// What the window shows once the server has answered: the first read starts the request.
-fn once_loaded<T>(live: &LiveSession, read: impl Fn() -> T) -> T {
-    let _ = read();
-    assert!(live.wait_for_lists(std::time::Duration::from_secs(20)));
-    read()
-}
-
 // =============================================================================
 // 1. Send-As tests (`channels.getSendAs`, `messages.saveDefaultSendAs`)
 // =============================================================================
@@ -593,6 +587,7 @@ fn send_as_fetches_caches_saves_default_and_forwards_on_send() {
     rpc.enqueue_ok(tl_fns::messages::SaveDefaultSendAs::CONSTRUCTOR_ID, &true);
     live.save_default_send_as(chan_peer, PeerId::from_user(1000))
         .expect("save default send-as");
+    crate::send_wait::wait_boxes(&live);
     assert_eq!(
         live.default_send_as_peer(chan_peer),
         Some(PeerId::from_user(1000))
@@ -892,12 +887,33 @@ fn slow_mode_server_wait_error_updates_cooldown() {
         crate::send_wait::SendEnd::Failed(error) => assert!(error.is_some()),
         crate::send_wait::SendEnd::Sent(m) => panic!("unexpected success {m:?}"),
     }
-    let sm = once_loaded(&live, || live.slow_mode_state(chan_peer));
-    let rem = sm.remaining_secs(now_unix_i64());
+    // It is stored after the failed send is told.
+    let rem = crate::send_wait::wait_for("the cooldown", || {
+        let state = once_loaded(&live, || live.slow_mode_state(chan_peer));
+        Some(state.remaining_secs(now_unix_i64())).filter(|rem| *rem > 0)
+    });
     assert!(
         (35..=45).contains(&rem),
         "expected ~42s remaining, got {rem}"
     );
+}
+
+/// The settings of a group can be from before a message was refused: the wait it told stays.
+#[test]
+fn an_older_answer_does_not_end_the_wait_of_slow_mode() {
+    let (_rt, _rpc, live, chan_peer, _) = build_live_fixture(false);
+    let full = |next| {
+        let tl_enums::messages::ChatFull::ChatFull(full) =
+            synthetic_tl_channel_full(5001, Some(10), next, None, false);
+        full
+    };
+    let now = now_unix_i32();
+    live.apply_channel_full_response(chan_peer, &full(Some(now + 42)));
+    live.apply_channel_full_response(chan_peer, &full(None));
+    let left = live
+        .slow_mode_state(chan_peer)
+        .remaining_secs(i64::from(now));
+    assert_eq!(left, 42);
 }
 
 // =============================================================================
@@ -974,6 +990,13 @@ fn link_preview_resolves_debounces_and_sends_media_options() {
         &live,
     );
     assert!(!pending3);
+    // The answer comes in a later frame.
+    assert!(live.wait_for_lists(std::time::Duration::from_secs(20)));
+    assert!(!editor.sync_from_text_debounced(
+        "Check https://example.org/rust",
+        1_100 + LINK_PREVIEW_DEBOUNCE_MS,
+        &live,
+    ));
     let lp = editor.preview.clone().expect("preview resolved");
     assert_eq!(lp.site_name, "Example Docs");
     assert_eq!(lp.title, "Rust Guide");
@@ -1268,7 +1291,7 @@ fn available_reactions_cached_by_hash_and_not_modified() {
         ),
     );
 
-    let items = live.available_reactions();
+    let items = once_loaded(&live, || live.available_reactions());
     assert_eq!(items.len(), 2, "inactive reaction should be filtered");
     assert_eq!(items[0].emoji, "👍");
     assert!(!items[0].is_premium);
@@ -1510,7 +1533,7 @@ fn who_reacted_list_default_reaction_and_saved_reaction_tags() {
             },
         ),
     );
-    let tags = live.saved_reaction_tags(None);
+    let tags = once_loaded(&live, || live.saved_reaction_tags(None));
     assert_eq!(tags.len(), 1);
     assert_eq!(tags[0].emoji, "🔥");
     assert_eq!(tags[0].title.as_deref(), Some("Urgent"));
@@ -1521,7 +1544,7 @@ fn who_reacted_list_default_reaction_and_saved_reaction_tags() {
         tl_fns::messages::GetSavedReactionTags::CONSTRUCTOR_ID,
         &tl_enums::messages::SavedReactionTags::NotModified,
     );
-    let chips = live.search_tags();
+    let chips = crate::send_wait::in_background(&live, |live| live.search_tags());
     assert_eq!(chips.len(), 1);
     assert_eq!(chips[0].id, "🔥");
     assert_eq!(chips[0].label, "🔥 Urgent");

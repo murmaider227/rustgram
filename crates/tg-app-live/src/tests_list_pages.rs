@@ -416,7 +416,7 @@ fn person(id: i32) -> tl_enums::Peer {
 
 /// Chats in Saved Messages (`channel: None`) or people who wrote to a channel, by number; the
 /// higher the newer.
-fn dialogs_answer(ids: &[i32], total: usize, channel: bool) -> Vec<u8> {
+pub(super) fn dialogs_answer(ids: &[i32], total: usize, channel: bool) -> Vec<u8> {
     let chat = if channel {
         tl_group()
     } else {
@@ -510,6 +510,33 @@ fn saved_server(rpc: &FakeRpcClient, count: i32, channel: bool) -> Arc<AtomicBoo
         Some(dialogs_answer(&page, count as usize, channel))
     });
     broken
+}
+
+/// The list takes a new message before the rest of the session does: the person who comes with it is
+/// known by name all the same.
+#[test]
+fn a_saved_chat_that_is_new_here_has_its_name_at_once() {
+    let (rpc, live) = session();
+    let _ = saved_server(&rpc, 250, false);
+    live.saved_sublists(own());
+    wait(&live);
+    let mut news = tl_message(2_003, tl_user_peer(SELF_ID), SELF_ID, "kept", None);
+    if let tl_enums::Message::Message(news) = &mut news {
+        (news.date, news.saved_peer_id) = (DATE + 2_003, Some(person(3)));
+    }
+    let update = tl_enums::Updates::Updates(tl_types::Updates {
+        updates: vec![tl_enums::Update::NewMessage(tl_types::UpdateNewMessage {
+            message: news,
+            pts: 0,
+            pts_count: 0,
+        })],
+        users: vec![tl_user(5_003, "Person 3")],
+        chats: Vec::new(),
+        date: DATE,
+        seq: 0,
+    });
+    crate::history_sections::apply_updates_for_live_session(&live, &update);
+    assert_eq!(live.saved_sublists(own())[0].title, "Person 3");
 }
 
 #[test]
@@ -612,9 +639,15 @@ fn shared_media_is_loaded_to_its_end() {
     let (rpc, live) = session();
     let broken = Arc::new(AtomicBool::new(false));
     let bad = Arc::clone(&broken);
+    // The first answer waits until the test has seen that the list loads.
+    let held = Arc::new(AtomicBool::new(true));
+    let waits = Arc::clone(&held);
     rpc.set_handler(move |ctor, bytes| {
         if ctor != tl_fns::messages::Search::CONSTRUCTOR_ID {
             return None;
+        }
+        while waits.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
         }
         if bad.load(Ordering::SeqCst) {
             return Some(Vec::new());
@@ -653,6 +686,7 @@ fn shared_media_is_loaded_to_its_end() {
         (state().complete, state().next),
         (false, ListState::Loading)
     );
+    held.store(false, Ordering::SeqCst);
     wait(&live);
     assert_eq!(shown(), (261..=350).rev().collect::<Vec<_>>());
     assert_eq!((state().complete, state().next), (false, ListState::Ready));

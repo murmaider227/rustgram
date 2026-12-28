@@ -3,7 +3,8 @@
 //!
 //! Uses only synthetic/role peer names (no real people's names) and zero network traffic.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use egui::Color32;
 use tg_calls::call::{
@@ -29,8 +30,8 @@ use tg_voip::{
 
 use crate::calls::backend::{
     ActiveCallSnapshot, AudioDeviceOption, BackendSoundEvent, CallAudioSettings, CallPeerInfo,
-    CallsBackend, GroupCallSnapshot, GroupMemberView, JoinAsCandidate, RecentCallDirection,
-    RecentCallEntry, RtmpStreamInfo, from_calls_peer_id, to_calls_peer_id,
+    CallsBackend, CallsJob, GroupCallSnapshot, GroupMemberView, JoinAsCandidate,
+    RecentCallDirection, RecentCallEntry, RtmpStreamInfo, from_calls_peer_id, to_calls_peer_id,
 };
 use crate::calls::screen_picker::ScreenShareSource;
 use tg_app_core::stand_in::types::PeerId;
@@ -163,8 +164,60 @@ struct MockActiveGroup {
     snapshot: GroupCallSnapshot,
 }
 
+/// How the mock server answers what the call windows ask for in the background. A copy is about
+/// the same server.
+#[derive(Clone, Default)]
+pub struct MockCallsServer(Arc<Mutex<CallsServer>>);
+
+#[derive(Default)]
+struct CallsServer {
+    account: u64,
+    refusal: Option<String>,
+    /// Jobs wait here once the server is slow.
+    held: Option<VecDeque<CallsJob>>,
+}
+
+impl MockCallsServer {
+    fn lock(&self) -> MutexGuard<'_, CallsServer> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Answers only come with [`Self::answer_next`] from now on.
+    pub fn hold(&self) {
+        self.lock().held = Some(VecDeque::new());
+    }
+
+    /// Jobs without an answer.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.lock().held.as_ref().map_or(0, VecDeque::len)
+    }
+
+    /// Requests are refused with this text; `None`: they are done.
+    pub fn refuse_with(&self, error: Option<&str>) {
+        self.lock().refusal = error.map(str::to_owned);
+    }
+
+    /// Which account the session is of.
+    pub fn set_account(&self, account: u64) {
+        self.lock().account = account;
+    }
+
+    /// Runs the job that waits longest; `false` when none does.
+    pub fn answer_next(&self, backend: &mut dyn CallsBackend) -> bool {
+        let job = self.lock().held.as_mut().and_then(VecDeque::pop_front);
+        job.map(|job| job(backend)).is_some()
+    }
+
+    fn refused(&self) -> Result<(), String> {
+        self.lock().refusal.clone().map_or(Ok(()), Err)
+    }
+}
+
 /// Offline [`CallsBackend`] implementation simulating complete 1:1 and group call lifecycles.
 pub struct MockCallsBackend {
+    /// The server a test can slow down or let refuse.
+    pub server: MockCallsServer,
     self_peer: CallPeerInfo,
     peers: HashMap<PeerId, CallPeerInfo>,
     active_group_peers: Vec<CallPeerInfo>,
@@ -422,6 +475,7 @@ impl MockCallsBackend {
         ];
 
         Self {
+            server: MockCallsServer::default(),
             self_peer,
             peers,
             active_group_peers: vec![core_sync, release_radio],
@@ -703,6 +757,20 @@ impl MockCallsBackend {
 }
 
 impl CallsBackend for MockCallsBackend {
+    fn calls_account(&self) -> u64 {
+        self.server.lock().account
+    }
+
+    fn run_calls_work(&self, job: CallsJob) -> Option<CallsJob> {
+        match self.server.lock().held.as_mut() {
+            Some(jobs) => {
+                jobs.push_back(job);
+                None
+            }
+            None => Some(job),
+        }
+    }
+
     fn tick(&mut self, now_ms: u64) {
         // 1. Advance 1:1 call simulation through authentic `tg_calls::Call` transitions.
         if let Some(active) = self.active_call.as_mut() {
@@ -1698,6 +1766,7 @@ impl CallsBackend for MockCallsBackend {
         peer_id: PeerId,
         revoke: bool,
     ) -> Result<RtmpStreamInfo, String> {
+        self.server.refused()?;
         let suffix = if revoke { "revoked_key" } else { "demo_key" };
         Ok(RtmpStreamInfo {
             url: "rtmps://rtmp.example.test/s/".to_owned(),
@@ -1774,6 +1843,7 @@ impl CallsBackend for MockCallsBackend {
     }
 
     fn export_group_call_invite(&mut self, can_self_unmute: bool) -> Result<String, String> {
+        self.server.refused()?;
         let Some(group) = self.active_group.as_mut() else {
             return Err("No active group call".to_owned());
         };
@@ -1792,6 +1862,7 @@ impl CallsBackend for MockCallsBackend {
     }
 
     fn invite_to_group_call(&mut self, user_ids: &[PeerId]) -> Result<Vec<PeerId>, String> {
+        self.server.refused()?;
         let Some(group) = self.active_group.as_mut() else {
             return Err("No active group call".to_owned());
         };
@@ -1864,6 +1935,7 @@ impl CallsBackend for MockCallsBackend {
     }
 
     fn delete_phone_call_history(&mut self, revoke: bool) -> Result<usize, String> {
+        self.server.refused()?;
         let count = self.recent_calls.len();
         self.recent_calls.clear();
         self.cleared_history_calls.push(revoke);

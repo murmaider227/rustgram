@@ -5,6 +5,7 @@
 
 use egui::{Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use tg_app_core::media::transfers::Started;
+use tg_app_core::user_error;
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::stand_in::{Colors, InputFieldStyle, RoundButtonStyle};
@@ -13,13 +14,19 @@ use tg_ui::userpic::{EmptyUserpic, userpic_colors};
 use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
-use super::backend::{Birthday, MAX_BIO_LEN, ProfilePhotoUpload, SettingsBackend, UsernameStatus};
-use super::refused;
+use super::backend::{
+    Birthday, MAX_BIO_LEN, ProfilePhotoUpload, SettingsBackend, SettingsQueue, SettingsRead,
+    UsernameStatus, validate_username_syntax,
+};
 use super::strings;
 use super::widgets::{
     SettingsIconKind, paint_tinted_icon, settings_divider, settings_row, settings_row_pad_x,
     subsection_title,
 };
+use super::work::{self, CARD, Page, PageWork, Task, asking_button, lock_fields};
+
+const BIO: Task = ("bio", 0);
+const USERNAME_CHECK: Task = ("username check", 0);
 
 /// Active inline edit box inside My Account settings.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -67,6 +74,164 @@ pub struct InformationState {
     pub editor: InfoEditor,
     /// Last bio error, if any.
     pub bio_error: Option<String>,
+    /// The bio of the account when it was looked at last.
+    bio_seen: String,
+    /// The last name the server was asked for, and its answer.
+    username_checked: Option<(String, UsernameStatus)>,
+    work: PageWork<Self>,
+}
+
+impl Page for InformationState {
+    fn work(&mut self) -> &mut PageWork<Self> {
+        &mut self.work
+    }
+
+    fn show_error(&mut self, task: Task, text: String) {
+        if task == BIO {
+            self.bio_error = Some(text);
+            return;
+        }
+        match &mut self.editor {
+            InfoEditor::None => {}
+            InfoEditor::Name { error, .. }
+            | InfoEditor::Username { error, .. }
+            | InfoEditor::Birthday { error, .. }
+            | InfoEditor::Photo { error, .. } => *error = Some(text),
+        }
+    }
+}
+
+impl InformationState {
+    /// Shows another card, or none. What the one before saves goes on.
+    fn open(&mut self, editor: InfoEditor) {
+        self.work.forget(CARD);
+        self.username_checked = None;
+        self.editor = editor;
+    }
+
+    fn clear_error(&mut self) {
+        match &mut self.editor {
+            InfoEditor::None => {}
+            InfoEditor::Name { error, .. }
+            | InfoEditor::Username { error, .. }
+            | InfoEditor::Birthday { error, .. }
+            | InfoEditor::Photo { error, .. } => *error = None,
+        }
+    }
+
+    /// Saves what the open card shows.
+    fn save(
+        &mut self,
+        backend: &mut dyn SettingsBackend,
+        done: String,
+        ask: impl FnOnce(&mut dyn SettingsBackend) -> Result<(), String> + Send + 'static,
+    ) {
+        self.clear_error();
+        work::save(
+            self,
+            backend,
+            SettingsQueue::Profile,
+            CARD,
+            ask,
+            |state, (), is_open| {
+                if is_open {
+                    state.open(InfoEditor::None);
+                }
+                Some(done)
+            },
+        );
+    }
+
+    /// Reads the photo or the video and starts its upload, which tells its end by itself. The card
+    /// stays while the file is read.
+    fn upload_photo(
+        &mut self,
+        backend: &mut dyn SettingsBackend,
+        path: std::path::PathBuf,
+        start: Option<f64>,
+        fallback: bool,
+    ) {
+        self.clear_error();
+        let done = strings::PHOTO_UPDATED_TOAST;
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Alone,
+            CARD,
+            move |backend| {
+                let bytes =
+                    std::fs::read(&path).map_err(|e| format!("Could not read file: {e}"))?;
+                let name = path.file_name().and_then(|n| n.to_str());
+                let name = name.unwrap_or("avatar.jpg").to_owned();
+                let kind = path.extension().and_then(|e| e.to_str());
+                let kind = kind.map(str::to_ascii_lowercase).unwrap_or_default();
+                let upload = if matches!(kind.as_str(), "mp4" | "mov" | "webm" | "mkv") {
+                    ProfilePhotoUpload::video_avatar(name, bytes, start, fallback)
+                } else {
+                    ProfilePhotoUpload::static_photo(name, bytes, fallback)
+                };
+                backend
+                    .start_profile_photo(upload, done)
+                    .map_err(|raw| user_error::box_error("information", &raw))
+            },
+            move |state, started, is_open| match started {
+                Ok(started) => {
+                    if is_open {
+                        state.open(InfoEditor::None);
+                    }
+                    (started == Started::Done).then(|| done.to_owned())
+                }
+                Err(text) if is_open => {
+                    state.show_error(CARD, text);
+                    None
+                }
+                Err(text) => Some(text),
+            },
+        );
+    }
+
+    /// Whether `name` is free; `None` while the server is asked. One question is on its way at a
+    /// time, so only the last name of someone who types fast is asked for.
+    fn username_status(
+        &mut self,
+        name: &str,
+        current: &str,
+        backend: &mut dyn SettingsBackend,
+    ) -> Option<UsernameStatus> {
+        let syntax = validate_username_syntax(name);
+        if syntax != UsernameStatus::Available {
+            return Some(syntax);
+        }
+        if name
+            .trim()
+            .trim_start_matches('@')
+            .eq_ignore_ascii_case(current)
+        {
+            return Some(UsernameStatus::Current);
+        }
+        let is_known = |known: &Option<(String, UsernameStatus)>| {
+            known
+                .as_ref()
+                .filter(|(asked, _)| asked == name)
+                .map(|(_, status)| *status)
+        };
+        if let Some(status) = is_known(&self.username_checked) {
+            return Some(status);
+        }
+        let asked = name.to_owned();
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Alone,
+            USERNAME_CHECK,
+            move |backend| (backend.check_username(&asked), asked),
+            |state, (status, asked), _| {
+                state.username_checked = Some((asked, status));
+                None
+            },
+        );
+        is_known(&self.username_checked)
+    }
 }
 
 /// Output emitted by [`render_information_section`].
@@ -88,12 +253,20 @@ pub fn render_information_section(
     colors: &dyn Colors,
 ) -> InformationOutput {
     let mut out = InformationOutput::default();
+    backend.need_own_profile();
     let profile = backend.profile();
+    // Until the bio and the birthday are known nothing can be saved over them.
+    let missing = work::missing(backend, SettingsRead::OwnProfile);
     let pad_x = settings_row_pad_x();
-    if !state.bio_initialized {
-        state.bio_draft = profile.bio.clone();
+    // The bio can come after the page was opened: a field nobody touched follows it.
+    if !state.bio_initialized || state.bio_seen != profile.bio {
+        if !state.bio_initialized || state.bio_draft.trim() == state.bio_seen {
+            state.bio_draft = profile.bio.clone();
+        }
+        state.bio_seen = profile.bio.clone();
         state.bio_initialized = true;
     }
+    let bio_busy = state.work.is_busy(BIO);
 
     // Profile avatar + name cover (`st::settings_info_photo_*`).
     ui.add_space(st::settings_info_photo_top.scaled().max(12) as f32);
@@ -128,14 +301,14 @@ pub fn render_information_section(
             .on_hover_text(strings::CHANGE_PROFILE_PHOTO_TOOLTIP)
             .clicked()
         {
-            state.editor = InfoEditor::Photo {
+            state.open(InfoEditor::Photo {
                 color_index: profile.photo_color_index,
                 label: profile.photo_label.clone().unwrap_or_default(),
                 file_path: String::new(),
                 fallback: false,
                 video_start_ts: String::new(),
                 error: None,
-            };
+            });
         }
 
         ui.add_space(st::settings_info_name_skip.scaled().max(6) as f32);
@@ -184,6 +357,7 @@ pub fn render_information_section(
         let mut field_style = InputFieldStyle::default_input(colors);
         field_style.height_min = 42.0;
         field_style.height_max = 86.0;
+        lock_fields(ui, bio_busy || missing.is_some());
         InputField::multi_line(
             "settings_info_bio",
             &mut state.bio_draft,
@@ -194,28 +368,31 @@ pub fn render_information_section(
         .width(avail)
         .show(ui);
     });
-    if state.bio_draft.trim() != profile.bio {
+    if let Some(text) = &missing {
+        settings_divider(ui, Some(text), colors);
+    }
+    if missing.is_none() && state.bio_draft.trim() != profile.bio {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(pad_x);
-            if RoundButton::new(
+            if asking_button(
+                ui,
                 &tr::lng_settings_save(),
                 RoundButtonStyle::default_active(colors),
-            )
-            .enabled(remaining >= 0)
-            .show(ui)
-            .clicked()
-            {
-                match backend.update_bio(&state.bio_draft) {
-                    Ok(()) => {
-                        state.bio_error = None;
-                        out.toast = Some(strings::BIO_UPDATED_TOAST.to_owned());
-                    }
-                    Err(e) => {
-                        state.bio_error =
-                            Some(tg_app_core::user_error::box_error("information", &e))
-                    }
-                }
+                bio_busy,
+                remaining >= 0,
+                colors,
+            ) {
+                state.bio_error = None;
+                let bio = state.bio_draft.clone();
+                work::save(
+                    state,
+                    backend,
+                    SettingsQueue::Profile,
+                    BIO,
+                    move |backend| backend.update_bio(&bio),
+                    |_, (), _| Some(strings::BIO_UPDATED_TOAST.to_owned()),
+                );
             }
             ui.add_space(8.0);
             if RoundButton::new(
@@ -225,6 +402,7 @@ pub fn render_information_section(
             .show(ui)
             .clicked()
             {
+                state.work.forget(BIO);
                 state.bio_draft = profile.bio.clone();
                 state.bio_error = None;
             }
@@ -260,11 +438,11 @@ pub fn render_information_section(
     )
     .clicked()
     {
-        state.editor = InfoEditor::Name {
+        state.open(InfoEditor::Name {
             first_name: profile.first_name.clone(),
             last_name: profile.last_name.clone(),
             error: None,
-        };
+        });
     }
 
     let phone_display = if profile.phone_hidden {
@@ -311,15 +489,17 @@ pub fn render_information_section(
     )
     .clicked()
     {
-        state.editor = InfoEditor::Username {
+        state.open(InfoEditor::Username {
             input: profile.username.clone(),
             error: None,
-        };
+        });
     }
 
-    let birthday_val = profile
-        .birthday
-        .map_or_else(tr::lng_settings_birthday_add, Birthday::format_display);
+    let birthday_val = missing.clone().unwrap_or_else(|| {
+        profile
+            .birthday
+            .map_or_else(tr::lng_settings_birthday_add, Birthday::format_display)
+    });
     let birthday_label = tr::lng_settings_birthday_label();
     if settings_row(
         ui,
@@ -332,6 +512,7 @@ pub fn render_information_section(
         colors,
     )
     .clicked()
+        && missing.is_none()
     {
         let (day, month, year) = match profile.birthday {
             Some(b) => (
@@ -341,12 +522,12 @@ pub fn render_information_section(
             ),
             None => ("1".to_owned(), "1".to_owned(), String::new()),
         };
-        state.editor = InfoEditor::Birthday {
+        state.open(InfoEditor::Birthday {
             day,
             month,
             year,
             error: None,
-        };
+        });
     }
 
     if settings_row(
@@ -387,7 +568,39 @@ pub fn render_information_section(
     }
 
     ui.add_space(16.0);
+    out.toast = out.toast.or_else(|| work::take_note(state, backend));
     out
+}
+
+/// Why a username was not saved, in words (`UsernameEditor::updateFail`).
+fn username_error(raw: String) -> String {
+    if raw.contains("USERNAME_INVALID") {
+        tr::lng_username_invalid()
+    } else if [
+        "USERNAME_OCCUPIED",
+        "USERNAMES_UNAVAILABLE",
+        "USERNAME_PURCHASE_AVAILABLE",
+    ]
+    .iter()
+    .any(|name| raw.contains(name))
+    {
+        tr::lng_username_occupied()
+    } else {
+        raw
+    }
+}
+
+/// What a click in the open card does after it was drawn.
+enum CardClick {
+    Photo {
+        path: std::path::PathBuf,
+        start: Option<f64>,
+        fallback: bool,
+    },
+    Close,
+    Name(String, String),
+    Username(String),
+    Birthday(Option<Birthday>),
 }
 
 fn render_inline_editor(
@@ -401,7 +614,16 @@ fn render_inline_editor(
         return;
     }
 
-    let mut close = false;
+    let mut click = None;
+    let busy = state.work.is_busy(CARD);
+    let username_status = match &state.editor {
+        InfoEditor::Username { input, .. } if !busy => {
+            let input = input.clone();
+            let current = backend.profile().username;
+            state.username_status(&input, &current, backend)
+        }
+        _ => None,
+    };
     ui.add_space(8.0);
     super::widgets::settings_card(ui, colors, |ui| match &mut state.editor {
         InfoEditor::None => {}
@@ -416,22 +638,25 @@ fn render_inline_editor(
                     .color(colors.color("windowBoldFg")),
             );
             ui.add_space(6.0);
-            InputField::single_line(
-                "info_first_name",
-                first_name,
-                &tr::lng_signup_firstname(),
-                InputFieldStyle::default_input(colors),
-            )
-            .main_field()
-            .show(ui);
-            ui.add_space(6.0);
-            InputField::single_line(
-                "info_last_name",
-                last_name,
-                &tr::lng_signup_lastname(),
-                InputFieldStyle::default_input(colors),
-            )
-            .show(ui);
+            ui.scope(|ui| {
+                lock_fields(ui, busy);
+                InputField::single_line(
+                    "info_first_name",
+                    first_name,
+                    &tr::lng_signup_firstname(),
+                    InputFieldStyle::default_input(colors),
+                )
+                .main_field()
+                .show(ui);
+                ui.add_space(6.0);
+                InputField::single_line(
+                    "info_last_name",
+                    last_name,
+                    &tr::lng_signup_lastname(),
+                    InputFieldStyle::default_input(colors),
+                )
+                .show(ui);
+            });
             if let Some(msg) = error {
                 ui.add_space(4.0);
                 ui.label(
@@ -442,29 +667,22 @@ fn render_inline_editor(
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if RoundButton::new(
+                if asking_button(
+                    ui,
                     &tr::lng_settings_save(),
                     RoundButtonStyle::default_active(colors),
-                )
-                .show(ui)
-                .clicked()
-                {
-                    match backend.update_name(first_name, last_name) {
-                        Ok(()) => {
-                            out.toast = Some(strings::NAME_UPDATED_TOAST.to_owned());
-                            close = true;
-                        }
-                        Err(e) => {
-                            *error = Some(tg_app_core::user_error::box_error("information", &e))
-                        }
-                    }
+                    busy,
+                    true,
+                    colors,
+                ) {
+                    click = Some(CardClick::Name(first_name.clone(), last_name.clone()));
                 }
                 ui.add_space(8.0);
                 if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
                     .show(ui)
                     .clicked()
                 {
-                    close = true;
+                    click = Some(CardClick::Close);
                 }
             });
         }
@@ -475,25 +693,34 @@ fn render_inline_editor(
                     .color(colors.color("windowBoldFg")),
             );
             ui.add_space(6.0);
-            let status = backend.check_username(input);
             let is_err = matches!(
-                status,
-                UsernameStatus::Taken
-                    | UsernameStatus::TooShort
-                    | UsernameStatus::TooLong
-                    | UsernameStatus::InvalidChars
+                username_status,
+                Some(
+                    UsernameStatus::Taken
+                        | UsernameStatus::TooShort
+                        | UsernameStatus::TooLong
+                        | UsernameStatus::InvalidChars
+                )
             );
-            InputField::single_line(
-                "info_username",
-                input,
-                &tr::lng_settings_username_label(),
-                InputFieldStyle::default_input(colors),
-            )
-            .error(is_err)
-            .main_field()
-            .show(ui);
+            ui.scope(|ui| {
+                lock_fields(ui, busy);
+                InputField::single_line(
+                    "info_username",
+                    input,
+                    &tr::lng_settings_username_label(),
+                    InputFieldStyle::default_input(colors),
+                )
+                .error(is_err)
+                .main_field()
+                .show(ui);
+            });
             ui.add_space(4.0);
-            let (status_text, status_color) = match status {
+            // Nothing is said while the server is asked.
+            let (status_text, status_color) = match username_status.unwrap_or(UsernameStatus::Empty)
+            {
+                UsernameStatus::Empty if username_status.is_none() => {
+                    (String::new(), colors.color("windowSubTextFg"))
+                }
                 UsernameStatus::Empty => (
                     strings::USERNAME_REMOVE_HINT.to_owned(),
                     colors.color("windowSubTextFg"),
@@ -508,6 +735,10 @@ fn render_inline_editor(
                 UsernameStatus::Taken => {
                     (tr::lng_username_occupied(), colors.color("boxTextFgError"))
                 }
+                UsernameStatus::Unknown => (
+                    tg_app_core::user_error::no_answer_text(),
+                    colors.color("windowSubTextFg"),
+                ),
                 UsernameStatus::TooShort => {
                     (tr::lng_username_too_short(), colors.color("boxTextFgError"))
                 }
@@ -534,30 +765,22 @@ fn render_inline_editor(
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if RoundButton::new(
+                if asking_button(
+                    ui,
                     &tr::lng_settings_save(),
                     RoundButtonStyle::default_active(colors),
-                )
-                .enabled(!is_err)
-                .show(ui)
-                .clicked()
-                {
-                    match backend.update_username(input) {
-                        Ok(()) => {
-                            out.toast = Some(strings::USERNAME_SAVED_TOAST.to_owned());
-                            close = true;
-                        }
-                        Err(e) => {
-                            *error = Some(tg_app_core::user_error::box_error("information", &e))
-                        }
-                    }
+                    busy,
+                    !is_err,
+                    colors,
+                ) {
+                    click = Some(CardClick::Username(input.clone()));
                 }
                 ui.add_space(8.0);
                 if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
                     .show(ui)
                     .clicked()
                 {
-                    close = true;
+                    click = Some(CardClick::Close);
                 }
             });
         }
@@ -574,6 +797,7 @@ fn render_inline_editor(
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
+                lock_fields(ui, busy);
                 InputField::single_line(
                     "bday_day",
                     day,
@@ -611,13 +835,14 @@ fn render_inline_editor(
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if RoundButton::new(
+                if asking_button(
+                    ui,
                     &tr::lng_settings_save(),
                     RoundButtonStyle::default_active(colors),
-                )
-                .show(ui)
-                .clicked()
-                {
+                    busy,
+                    true,
+                    colors,
+                ) {
                     let parsed_day = day.trim().parse::<u8>().ok();
                     let parsed_month = month.trim().parse::<u8>().ok();
                     let parsed_year = if year.trim().is_empty() {
@@ -632,16 +857,7 @@ fn render_inline_editor(
                                 month: m,
                                 year: y,
                             };
-                            match backend.update_birthday(Some(b)) {
-                                Ok(()) => {
-                                    out.toast = Some(tr::lng_settings_birthday_saved());
-                                    close = true;
-                                }
-                                Err(e) => {
-                                    *error =
-                                        Some(tg_app_core::user_error::box_error("information", &e))
-                                }
-                            }
+                            click = Some(CardClick::Birthday(Some(b)));
                         }
                         _ => *error = Some(strings::BIRTHDAY_INVALID_ERROR.to_owned()),
                     }
@@ -651,20 +867,18 @@ fn render_inline_editor(
                     &tr::lng_settings_birthday_reset(),
                     RoundButtonStyle::attention_box(colors),
                 )
+                .enabled(!busy)
                 .show(ui)
                 .clicked()
                 {
-                    let done = backend.update_birthday(None);
-                    out.toast = refused("account.updateBirthday", done)
-                        .or_else(|| Some(strings::BIRTHDAY_REMOVED_TOAST.to_owned()));
-                    close = true;
+                    click = Some(CardClick::Birthday(None));
                 }
                 ui.add_space(8.0);
                 if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
                     .show(ui)
                     .clicked()
                 {
-                    close = true;
+                    click = Some(CardClick::Close);
                 }
             });
         }
@@ -748,50 +962,15 @@ fn render_inline_editor(
                 .show(ui)
                 .clicked()
                 {
-                    let trimmed_path = file_path.trim();
-                    if !trimmed_path.is_empty() {
-                        let path = std::path::Path::new(trimmed_path);
-                        match std::fs::read(path) {
-                            Ok(bytes) => {
-                                let name = path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("avatar.jpg")
-                                    .to_owned();
-                                let ext = path
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .map(str::to_ascii_lowercase)
-                                    .unwrap_or_default();
-                                let is_video =
-                                    matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv");
-                                let start_ts = video_start_ts.trim().parse::<f64>().ok();
-                                let upload = if is_video {
-                                    ProfilePhotoUpload::video_avatar(
-                                        name, bytes, start_ts, *fallback,
-                                    )
-                                } else {
-                                    ProfilePhotoUpload::static_photo(name, bytes, *fallback)
-                                };
-                                let done = strings::PHOTO_UPDATED_TOAST;
-                                match backend.start_profile_photo(upload, done) {
-                                    Ok(started) => {
-                                        *error = None;
-                                        if started == Started::Done {
-                                            out.toast = Some(done.to_owned());
-                                        }
-                                        close = true;
-                                    }
-                                    Err(e) => {
-                                        *error = Some(tg_app_core::user_error::box_error(
-                                            "information",
-                                            &e,
-                                        ))
-                                    }
-                                }
-                            }
-                            Err(e) => *error = Some(format!("Could not read file: {e}")),
-                        }
+                    // A file named in the other field is uploaded too.
+                    let is_file = |name: &&str| std::path::Path::new(name).is_file();
+                    let path = Some(file_path.trim()).filter(|path| !path.is_empty());
+                    if let Some(path) = path.or(Some(label.trim()).filter(is_file)) {
+                        click = Some(CardClick::Photo {
+                            path: path.into(),
+                            start: video_start_ts.trim().parse::<f64>().ok(),
+                            fallback: *fallback,
+                        });
                     } else {
                         let opt = if label.trim().is_empty() {
                             None
@@ -800,7 +979,7 @@ fn render_inline_editor(
                         };
                         backend.update_profile_photo(*color_index, opt);
                         out.toast = Some(strings::PHOTO_UPDATED_TOAST.to_owned());
-                        close = true;
+                        click = Some(CardClick::Close);
                     }
                 }
                 ui.add_space(8.0);
@@ -808,13 +987,37 @@ fn render_inline_editor(
                     .show(ui)
                     .clicked()
                 {
-                    close = true;
+                    click = Some(CardClick::Close);
                 }
             });
         }
     });
 
-    if close {
-        state.editor = InfoEditor::None;
+    match click {
+        None => {}
+        Some(CardClick::Close) => state.open(InfoEditor::None),
+        Some(CardClick::Photo {
+            path,
+            start,
+            fallback,
+        }) => state.upload_photo(backend, path, start, fallback),
+        Some(CardClick::Name(first, last)) => {
+            let done = strings::NAME_UPDATED_TOAST.to_owned();
+            state.save(backend, done, move |b| b.update_name(&first, &last));
+        }
+        Some(CardClick::Username(name)) => {
+            let done = strings::USERNAME_SAVED_TOAST.to_owned();
+            state.save(backend, done, move |b| {
+                b.update_username(&name).map_err(username_error)
+            });
+        }
+        Some(CardClick::Birthday(birthday)) => {
+            let done = if birthday.is_some() {
+                tr::lng_settings_birthday_saved()
+            } else {
+                strings::BIRTHDAY_REMOVED_TOAST.to_owned()
+            };
+            state.save(backend, done, move |b| b.update_birthday(birthday));
+        }
     }
 }

@@ -6,4 +6,5 @@ pub mod desktop;
 pub(crate) mod notifications;
 pub(crate) mod single_instance;
 pub(crate) mod system;
+pub(crate) mod time_format;
 pub(crate) mod tray;

@@ -18,6 +18,7 @@ pub mod media;
 pub mod reactions;
 pub mod selection;
 pub mod text_cut;
+pub mod time_format;
 
 pub use consts::{FontMetrics, LayoutConsts};
 pub use datetime::{CivilDate, LocalDateTime, Weekday};

@@ -222,8 +222,14 @@ pub enum LinkQuestion {
     WallPaper(String),
     /// The chats of a shared folder.
     Folder(String),
-    /// Whose contact this is.
-    ContactToken(String),
+    /// Whose contact this is, and the token that takes the fee for messages to them away.
+    ContactToken(String, Option<String>),
+    /// Taking the fee for messages to somebody away. Asked together with [`Self::ContactToken`].
+    FreeMessages(PeerId, String),
+    /// Sends a code to confirm a phone number: the hash of the link.
+    PhoneCode(String),
+    /// Confirms a phone number: the hash the server gave with the code, and the code.
+    ConfirmPhone(String, String),
 }
 
 /// Unified object-safe session contract consumed by [`crate::window::controller::WindowController`]
@@ -256,6 +262,18 @@ pub trait AppSession:
 
     /// Returns `&mut dyn Any` for optional mutable downcasting.
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+
+    /// Runs `job` on another thread, after the earlier ones about the same `chat`. A session that
+    /// has no server gives the job back: the caller runs it at once.
+    ///
+    /// The window uses [`crate::info::later::Later::ask_session`].
+    fn run_in_session(
+        &self,
+        _chat: Option<PeerId>,
+        job: crate::info::later::SessionJob,
+    ) -> Option<crate::info::later::SessionJob> {
+        Some(job)
+    }
 
     /// Synchronizes cached user / borrowed view state before rendering a frame.
     fn sync_cached_user(&mut self) {}

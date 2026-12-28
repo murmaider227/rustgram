@@ -15,11 +15,13 @@ use tg_data::{Channel, ChannelFlags, ChannelId, PeerUpdateFlags};
 use tg_tl::{Identifiable, enums as tl_enums, functions as tl_fns, types as tl_types};
 
 use super::live_tests_window_wiring::{LiveTestEnv, build_live_harness};
+use crate::common::wait_until;
 use tg_app::dialogs::backend::{DialogsBackend, FolderIconKind};
 use tg_app::history::sections_model::SubsectionTabsMode;
 use tg_app::history::sections_ui::HistorySectionKind;
 use tg_app::info::backend::InfoBackend;
 use tg_app::settings::SettingsSection;
+use tg_app::settings::folder_links::FolderLinksView;
 use tg_app::stand_in::types::{MsgId, PeerId};
 use tg_app::window::section::{SectionShow, SettingsPage};
 
@@ -87,6 +89,38 @@ fn wp36_live_window_folder_links_manager_tags_and_custom_icon() {
         &true,
     );
     fake.enqueue_ok(tl_fns::messages::UpdateDialogFilter::CONSTRUCTOR_ID, &true);
+    // The page changes nothing before it knows the folders of the account.
+    let work = tl_types::DialogFilter {
+        contacts: false,
+        non_contacts: false,
+        groups: false,
+        broadcasts: false,
+        bots: false,
+        exclude_muted: false,
+        exclude_read: false,
+        exclude_archived: false,
+        title_noanimate: false,
+        id: 2,
+        title: tl_enums::TextWithEntities::TextWithEntities(tl_types::TextWithEntities {
+            text: "Work".to_owned(),
+            entities: Vec::new(),
+        }),
+        emoticon: None,
+        color: None,
+        pinned_peers: Vec::new(),
+        include_peers: vec![tl_enums::InputPeer::User(tl_types::InputPeerUser {
+            user_id: alice.0,
+            access_hash: 1,
+        })],
+        exclude_peers: Vec::new(),
+    };
+    fake.enqueue_ok(
+        tl_fns::messages::GetDialogFilters::CONSTRUCTOR_ID,
+        &tl_enums::messages::DialogFilters::DialogFilters(tl_types::messages::DialogFilters {
+            tags_enabled: false,
+            filters: vec![tl_enums::DialogFilter::DialogFilter(work)],
+        }),
+    );
 
     let settings_backend = ws.controller().session_backend().create_settings_backend();
     let embedded = ws.controller().theme_manager().embedded_type();
@@ -104,6 +138,14 @@ fn wp36_live_window_folder_links_manager_tags_and_custom_icon() {
 
     let mut harness = build_live_harness(ws);
     settle_harness(&mut harness);
+    wait_until(&mut harness, 5, "the folders are known", |h| {
+        let backend = h.state().controller().session_backend();
+        !tg_app::settings::backend::SettingsBackend::settings_read_pending(
+            backend,
+            tg_app::settings::backend::SettingsRead::Folders,
+        )
+    });
+    harness.run_steps(3);
 
     // 1. Folder tags toggle -> `messages.toggleDialogFilterTags(enabled = true)` + live dialogs sync.
     assert!(
@@ -114,10 +156,15 @@ fn wp36_live_window_folder_links_manager_tags_and_custom_icon() {
     harness.step();
     harness.step();
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::ToggleDialogFilterTags::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::ToggleDialogFilterTags::CONSTRUCTOR_ID)),
         1,
         "the Show Folder Tags row must call messages.toggleDialogFilterTags"
     );
+    wait_until(&mut harness, 5, "the tags are on", |h| {
+        DialogsBackend::folder_tags_enabled(h.state().controller().session_backend())
+    });
+    harness.run_steps(3);
     assert!(
         DialogsBackend::folder_tags_enabled(harness.state().controller().session_backend()),
         "DialogsBackend::folder_tags_enabled must reflect toggled state live"
@@ -129,9 +176,19 @@ fn wp36_live_window_folder_links_manager_tags_and_custom_icon() {
         harness.step();
     }
     assert_eq!(
-        fake.invoked_count(tl_fns::chatlists::GetExportedInvites::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::chatlists::GetExportedInvites::CONSTRUCTOR_ID)),
         1
     );
+    let shown = |h: &egui_kittest::Harness<'_, tg_app::live::host::LiveActiveWorkspace>| {
+        let settings = h.state().controller().main_widget().settings();
+        let open = settings.and_then(|s| s.folders.links_box.as_ref());
+        open.map(|b| (b.links.len(), matches!(b.view, FolderLinksView::List)))
+    };
+    wait_until(&mut harness, 5, "the link is listed", |h| {
+        shown(h) == Some((1, true))
+    });
+    harness.run_steps(3);
     let loaded = harness
         .state()
         .controller()
@@ -159,10 +216,15 @@ fn wp36_live_window_folder_links_manager_tags_and_custom_icon() {
         harness.step();
     }
     assert_eq!(
-        fake.invoked_count(tl_fns::chatlists::EditExportedInvite::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::chatlists::EditExportedInvite::CONSTRUCTOR_ID)),
         1,
         "saving edited link must call chatlists.editExportedInvite"
     );
+    wait_until(&mut harness, 5, "the form is closed", |h| {
+        shown(h) == Some((1, true))
+    });
+    harness.run_steps(3);
 
     // 4. Delete -> Confirm Delete -> `chatlists.deleteExportedInvite(slug = "team_slug")`.
     harness.get_by_label("Delete").click();
@@ -174,9 +236,14 @@ fn wp36_live_window_folder_links_manager_tags_and_custom_icon() {
         harness.step();
     }
     assert_eq!(
-        fake.invoked_count(tl_fns::chatlists::DeleteExportedInvite::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::chatlists::DeleteExportedInvite::CONSTRUCTOR_ID)),
         1
     );
+    wait_until(&mut harness, 5, "the link is gone", |h| {
+        shown(h) == Some((0, true))
+    });
+    harness.run_steps(3);
     let remaining = harness
         .state()
         .controller()
@@ -218,10 +285,16 @@ fn wp36_live_window_folder_links_manager_tags_and_custom_icon() {
         harness.step();
     }
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::UpdateDialogFilter::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::UpdateDialogFilter::CONSTRUCTOR_ID)),
         1,
         "saving folder after choosing custom icon must call messages.updateDialogFilter"
     );
+    wait_until(&mut harness, 5, "the folder is saved", |h| {
+        let settings = h.state().controller().main_widget().settings();
+        settings.is_some_and(|s| s.folders.editing.is_none())
+    });
+    harness.run_steps(3);
     let sidebar_work_icon =
         DialogsBackend::chat_folders(harness.state().controller().session_backend())
             .into_iter()
@@ -423,7 +496,8 @@ fn wp36_live_window_forum_icons_subsection_tabs_and_peer_tags() {
     let mut harness = build_live_harness(ws);
     settle_harness(&mut harness);
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID)),
         1
     );
 
@@ -432,7 +506,8 @@ fn wp36_live_window_forum_icons_subsection_tabs_and_peer_tags() {
     harness.step();
     harness.step();
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::GetStickerSet::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::GetStickerSet::CONSTRUCTOR_ID)),
         1,
         "+ Topic must load default forum topic icons via messages.getStickerSet"
     );
@@ -532,7 +607,8 @@ fn wp36_live_window_forum_icons_subsection_tabs_and_peer_tags() {
         !h.state_mut().controller_mut().box_host_mut().is_waiting()
     });
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::EditChatParticipantRank::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::EditChatParticipantRank::CONSTRUCTOR_ID)),
         1,
         "saving EditPeerTag modal must invoke messages.editChatParticipantRank"
     );
@@ -652,7 +728,8 @@ fn wp36_live_window_self_forwards_tagger() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID)),
         1,
         "submitting forward in Saved Messages must invoke messages.forwardMessages"
     );
@@ -671,7 +748,8 @@ fn wp36_live_window_self_forwards_tagger() {
         (sent > 0).then_some(())
     });
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::SendReaction::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::SendReaction::CONSTRUCTOR_ID)),
         1,
         "clicking a tag in SelfForwardsTagger must invoke messages.sendReaction"
     );

@@ -326,7 +326,8 @@ fn apply_updates_users_chats(live: &LiveSession, updates: &tl_enums::Updates) {
 pub(crate) fn suggested_folders(live: &LiveSession) -> Vec<SuggestedFolder> {
     let already_loaded = with_chatlists_cache(live, |c| c.suggested_loaded);
     if !already_loaded {
-        let _ = live.fetch_suggested_folders();
+        let load = |live: &LiveSession| live.fetch_suggested_folders().map(drop);
+        live.load_named("suggested folders", load);
     }
     let existing_titles: Vec<String> = read_session(live, |s| {
         s.filters()
@@ -349,17 +350,17 @@ pub(crate) fn suggested_folders(live: &LiveSession) -> Vec<SuggestedFolder> {
 pub(crate) fn accept_suggested_folder(
     live: &mut LiveSession,
     index: usize,
-) -> Option<SettingsChatFolder> {
-    let visible = suggested_folders(live);
-    let chosen = visible.get(index)?.clone();
+) -> Result<SettingsChatFolder, String> {
+    let chosen = suggested_folders(live).into_iter().nth(index);
+    let chosen = chosen.ok_or_else(|| "The folder is not suggested any more.".to_owned())?;
     let mut draft = chosen.folder.clone();
     draft.id = 0;
-    let saved = live.save_folder(draft).ok()?;
+    let saved = live.save_folder(draft)?;
     with_chatlists_cache(live, |c| {
         c.suggested
             .retain(|item| !item.folder.title.eq_ignore_ascii_case(&chosen.folder.title));
     });
-    Some(saved)
+    Ok(saved)
 }
 
 // =============================================================================

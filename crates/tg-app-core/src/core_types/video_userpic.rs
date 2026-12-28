@@ -141,6 +141,12 @@ impl std::fmt::Debug for DialogVideoUserpic {
     }
 }
 
+impl Default for DialogVideoUserpic {
+    fn default() -> Self {
+        Self::new(PeerId::ZERO)
+    }
+}
+
 impl DialogVideoUserpic {
     /// Creates a new [`DialogVideoUserpic`] for `peer_id`.
     #[must_use]

@@ -1663,6 +1663,7 @@ impl AttachFilesBoxState {
         ui: &Ui,
         colors: &HistoryColors,
         entered: bool,
+        over: &tg_ui::over::Over,
     ) -> Option<AttachFilesAction> {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
@@ -1879,7 +1880,6 @@ impl AttachFilesBoxState {
                 }
             }
         }
-        let menu_was_open = self.look.menu_open();
         if let Some((of, at, below)) = menu {
             self.open_menu(&ctx, of, at, below);
         }
@@ -1899,10 +1899,7 @@ impl AttachFilesBoxState {
         if action.is_none() {
             action = self.send_if(entered, &ctx);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            && !menu_was_open
-            && !self.look.panel_open
-        {
+        if over.back() {
             action = Some(AttachFilesAction::Cancelled);
         }
         action

@@ -36,6 +36,7 @@ pub mod strings;
 pub mod theme_bridge;
 pub mod websites;
 pub mod widgets;
+pub mod work;
 
 use std::sync::{Arc, Mutex};
 
@@ -292,6 +293,10 @@ pub struct SettingsController {
     pub faq_suggestions: FaqSuggestionsState,
     /// Recent Settings searches (`settings_recent_searches.cpp`).
     pub recent_searches: RecentSettingsSearches,
+    /// Frames since the settings were drawn.
+    frames_hidden: u8,
+    /// The section whose values were asked for last, and when.
+    asked_for: Option<(SettingsSection, f64)>,
 }
 
 impl Default for SettingsController {
@@ -348,16 +353,17 @@ impl SettingsController {
             experimental: ExperimentalSettingsState::default(),
             faq_suggestions: FaqSuggestionsState::new(),
             recent_searches: RecentSettingsSearches::new(),
+            frames_hidden: 0,
+            asked_for: None,
         }
     }
 
-    /// Resolves a `tg://setlanguage?lang=...` or `t.me/setlanguage/...` link and navigates to
-    /// [`SettingsSection::Language`] with the resulting confirmation prompt (if any).
-    pub fn open_set_language_link(&mut self, url: &str) -> Result<bool, String> {
-        let prompt = self.backend.open_set_language_link(url)?;
-        self.language.pending_prompt = prompt;
+    /// Opens [`SettingsSection::Language`] and asks which language a `tg://setlanguage?lang=...` or
+    /// `t.me/setlanguage/...` link is about: the page shows the question when the answer is there.
+    pub fn open_set_language_link(&mut self, url: &str) {
         self.push_section(SettingsSection::Language);
-        Ok(self.language.pending_prompt.is_some())
+        self.language
+            .open_link(self.backend.as_mut(), url.to_owned());
     }
 
     /// Returns `true` after [`Self::set_update_snapshot`] has synced an initial updater snapshot.
@@ -461,7 +467,7 @@ impl SettingsController {
         if self.current_section() == SettingsSection::Folders {
             if let Some(links_box) = self.folders.links_box.as_mut() {
                 if !links_box.handle_escape() {
-                    self.folders.links_box = None;
+                    self.folders.close_links();
                 }
                 return true;
             }
@@ -569,6 +575,87 @@ impl SettingsController {
         }
     }
 
+    /// What the server answered to the pages, shown or not: the notes to show. The window asks in
+    /// every frame, also while the settings are closed.
+    pub fn settle(&mut self) -> Vec<String> {
+        // Asked between two frames of open settings too: they are closed when one had none.
+        self.frames_hidden = self.frames_hidden.saturating_add(1);
+        let is_password_shown =
+            self.frames_hidden <= 1 && self.section_stack.contains(&SettingsSection::CloudPassword);
+        if !is_password_shown {
+            self.cloud_password.close();
+        }
+        if self.frames_hidden > 1 {
+            self.asked_for = None;
+        }
+        let backend = self.backend.as_ref();
+        let notes = [
+            work::take_note(&mut self.information, backend),
+            work::take_note(&mut self.privacy, backend),
+            work::take_note(&mut self.cloud_password, backend),
+            work::take_note(&mut self.websites, backend),
+            work::take_note(&mut self.notifications, backend),
+            work::take_note(&mut self.folders, backend),
+            work::take_note(&mut self.language, backend),
+            work::take_note(&mut self.passkeys, backend),
+            work::take_note(&mut self.chat, backend),
+        ];
+        if self.frames_hidden > 1 || self.current_section() != SettingsSection::Folders {
+            // Nobody waits for the link any more: what was copied since stays.
+            self.folders.to_copy = None;
+        }
+        if self.passkeys.take_unwanted_qr() {
+            self.backend.cancel_passkey_hybrid_qr();
+        }
+        notes.into_iter().flatten().collect()
+    }
+
+    /// Asks the server for what the open section shows: when it is opened, and devices and websites
+    /// every minute (`kShortPollTimeout`). Another device can have changed it.
+    fn ask_again(&mut self, ctx: &egui::Context) {
+        use backend::{PrivacyKey, SettingsRead as Read};
+        const EVERY: f64 = 60.0;
+        let section = self.current_section();
+        let now = ctx.input(|i| i.time);
+        let is_polled = matches!(
+            section,
+            SettingsSection::ActiveSessions | SettingsSection::ConnectedWebsites
+        );
+        if let Some((asked, at)) = self.asked_for
+            && asked == section
+        {
+            if !is_polled {
+                return;
+            }
+            if now < at + EVERY {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(at + EVERY - now));
+                return;
+            }
+        }
+        self.asked_for = Some((section, now));
+        let reads = match section {
+            SettingsSection::PrivacySecurity => {
+                let mut reads = vec![
+                    Read::CloudPassword,
+                    Read::GlobalPrivacy,
+                    Read::BlockedUsers,
+                    Read::Websites,
+                    Read::ActiveSessions,
+                    Read::AccountTtl,
+                ];
+                reads.extend(PrivacyKey::ALL.map(Read::Privacy));
+                reads
+            }
+            SettingsSection::CloudPassword => vec![Read::CloudPassword],
+            SettingsSection::Information => vec![Read::OwnProfile],
+            SettingsSection::ActiveSessions => vec![Read::ActiveSessions],
+            SettingsSection::ConnectedWebsites => vec![Read::Websites],
+            SettingsSection::Notifications => vec![Read::NotificationEvents],
+            _ => return,
+        };
+        self.backend.read_settings_again(&reads);
+    }
+
     fn show_toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
         let Some(text) = tg_app_core::user_error::visible_toast_text(text.into()) else {
             return;
@@ -603,6 +690,8 @@ impl SettingsController {
     ) -> Option<SettingsAction> {
         let mut action: Option<SettingsAction> = None;
         let ctx = ui.ctx().clone();
+        self.frames_hidden = 0;
+        self.ask_again(&ctx);
 
         // Feed typed text events to secret code detector when no input widget has focus.
         if !ctx.egui_wants_keyboard_input() {
@@ -1057,6 +1146,8 @@ mod tests_proxy_note;
 mod tests_w8_loading;
 #[cfg(test)]
 mod tests_w8_scale;
+#[cfg(test)]
+mod tests_work;
 
 #[cfg(test)]
 mod tests {
@@ -1389,8 +1480,8 @@ mod tests {
         backend.reorder_folders(&ids);
         assert_eq!(backend.folders()[0].id, created.id);
 
-        assert!(backend.delete_folder(created.id));
-        assert!(backend.accept_suggested_folder(0).is_some());
+        assert!(backend.delete_folder(created.id).is_ok());
+        assert!(backend.accept_suggested_folder(0).is_ok());
     }
 
     #[test]

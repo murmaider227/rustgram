@@ -312,7 +312,22 @@ impl EmojiListWidget {
         self.color_picker = None;
     }
 
-    /// Handles keyboard navigation (`Arrow` keys, `Enter`, `Escape`) when the Emoji tab is active.
+    /// Escape closes the skin tones first, then clears the search; `false` when there is neither.
+    pub fn escape(&mut self) -> bool {
+        if self.color_picker.is_some() {
+            self.close_skin_tone_popup();
+            return true;
+        }
+        let searches = !self.search_query.is_empty() || self.active_group.is_some();
+        if searches {
+            self.search_query.clear();
+            self.active_group = None;
+            self.focused_index = None;
+        }
+        searches
+    }
+
+    /// Handles keyboard navigation (`Arrow` keys, `Enter`) when the Emoji tab is active.
     ///
     /// Returns `(consumed, optional_event)`.
     pub fn handle_keyboard(
@@ -320,21 +335,6 @@ impl EmojiListWidget {
         ctx: &egui::Context,
         backend: &mut dyn ChatHelpersBackend,
     ) -> (bool, Option<EmojiListEvent>) {
-        // Escape closes skin tone popup first, then clears search.
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.color_picker.is_some() {
-                self.close_skin_tone_popup();
-                return (true, None);
-            }
-            if !self.search_query.is_empty() || self.active_group.is_some() {
-                self.search_query.clear();
-                self.active_group = None;
-                self.focused_index = None;
-                return (true, None);
-            }
-            return (false, None);
-        }
-
         // Skin tone popup keyboard selection (Left/Right/Enter).
         if let Some(mut popup) = self.color_picker.clone() {
             let mut changed = false;

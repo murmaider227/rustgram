@@ -99,11 +99,18 @@ fn cached_system_utc_offset_secs(unix_secs: i64) -> i32 {
     })
 }
 
-/// Formats a message time like tdesktop's `QLocale::toString(time, QLocale::ShortFormat)` with a
-/// 24-hour system locale (`"H:mm"`, e.g. `"0:02"`, `"23:47"`).
+/// `QLocale::toString(time, QLocale::ShortFormat)` as the system writes it: `"0:02"`, `"23:47"`,
+/// `"11:47 PM"`.
 #[must_use]
 pub fn format_time_short(dt: LocalDateTime) -> String {
-    format!("{}:{:02}", dt.hour, dt.minute)
+    crate::time_format::current().time(dt)
+}
+
+/// `QLocale::toString(date, QLocale::ShortFormat)` as the system writes it: `"20.11.26"`,
+/// `"11/20/26"`.
+#[must_use]
+pub fn format_date_short(dt: LocalDateTime) -> String {
+    crate::time_format::current().date(dt)
 }
 
 /// Day of week (Monday = 1 .. Sunday = 7, matching Qt `QDate::dayOfWeek()`).

@@ -192,6 +192,8 @@ pub struct MockBackend {
     pub peer_mgmt: PeerManagementMockStore,
     /// WP-26 profile extras mock state (stories/albums, gifts, saved music, emoji userpic, reactions, verification).
     pub profile_extras: ProfileExtrasMockStore,
+    /// The own profile in place of the made-up one.
+    pub own_page: Option<tg_app_core::info::own_profile::OwnProfile>,
     /// WP-27 communities, managed bots, moderation, welcome messages, and anti-spam mock store.
     pub communities: CommunitiesMockStore,
     /// The server a test can slow down or let refuse.
@@ -1084,6 +1086,7 @@ impl MockBackend {
                 mock_peers::CHANNEL_RELEASES,
                 mock_peers::CHANNEL_DIGEST,
             ),
+            own_page: None,
             profile_extras: ProfileExtrasMockStore::new_for_peers(
                 mock_peers::SAVED_MESSAGES,
                 mock_peers::USER_MIRA,
@@ -2075,6 +2078,7 @@ impl InfoBackend for MockBackend {
     }
 
     fn set_language(&mut self, lang_code: &str) -> Result<(), String> {
+        self.server.refused()?;
         if self.languages.iter().any(|l| l.id == lang_code) {
             self.active_language = lang_code.to_owned();
             Ok(())
@@ -2345,6 +2349,54 @@ impl InfoBackend for MockBackend {
         Ok(self
             .profile_extras
             .stories_archive(peer_id, offset_id, limit))
+    }
+
+    fn own_profile(&self) -> Option<tg_app_core::info::own_profile::OwnProfile> {
+        if self.own_page.is_some() {
+            return self.own_page.clone();
+        }
+        let chat = self.peer_profile(mock_peers::SAVED_MESSAGES)?;
+        Some(self.profile_extras.own_profile(chat, "Robin Tester"))
+    }
+
+    fn saved_chats(&self, peer_id: PeerId) -> tg_app_core::info::own_profile::SavedChats {
+        crate::info::profile_extras_mock::ProfileExtrasMockStore::saved_chats(
+            peer_id,
+            &self.all_peers(),
+        )
+    }
+
+    fn saved_tags(&self, _peer_id: PeerId) -> Vec<tg_app_core::info::own_profile::SavedTag> {
+        let tag =
+            |emoji: &str, title: Option<&str>, count| tg_app_core::info::own_profile::SavedTag {
+                emoji: emoji.to_owned(),
+                title: title.map(str::to_owned),
+                count,
+            };
+        vec![
+            tag("\u{1F44D}", None, 12),
+            tag("\u{2764}", Some("Recipes"), 5),
+        ]
+    }
+
+    fn create_story_album(&mut self, peer_id: PeerId, title: &str) -> Result<i32, String> {
+        self.profile_extras.create_story_album(peer_id, title)
+    }
+
+    fn update_story_album(
+        &mut self,
+        peer_id: PeerId,
+        album_id: i32,
+        title: Option<&str>,
+        add: &[i32],
+        remove: &[i32],
+    ) -> Result<(), String> {
+        self.profile_extras
+            .update_story_album(peer_id, album_id, title, add, remove)
+    }
+
+    fn delete_story_album(&mut self, peer_id: PeerId, album_id: i32) -> Result<(), String> {
+        self.profile_extras.delete_story_album(peer_id, album_id)
     }
 
     fn peer_story_albums(&self, peer_id: PeerId) -> Result<Vec<ProfileStoryAlbum>, String> {

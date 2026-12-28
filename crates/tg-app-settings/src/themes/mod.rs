@@ -50,11 +50,15 @@ mod link;
 pub mod loaded;
 pub mod night_schedule;
 pub mod preview;
+mod saves;
 pub mod share_theme_picker;
 #[cfg(test)]
 mod tests_look;
 #[cfg(test)]
+mod tests_work;
+#[cfg(test)]
 mod tests_wp62;
+mod work;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -64,6 +68,7 @@ use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin, Modifiers,
     Order, Pos2, Rect, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
+use tg_app_core::history::backend::ListState;
 use tg_theme::{EmbeddedType, Palette, ThemeInstance, embedded_themes, prepare_embedded_palette};
 use tg_ui::theme::{Colors, ThemeManager};
 
@@ -211,12 +216,18 @@ pub struct ThemesStudio {
     saved_cloud_theme_ids: HashSet<u64>,
     /// Last `account.getThemes` cache hash.
     cloud_themes_hash: i64,
-    /// Last `account.getChatThemes` cache hash.
-    cloud_chat_themes_hash: i64,
     /// Last `account.getWallPapers` cache hash.
     cloud_wallpapers_hash: i64,
-    /// Whether initial cloud sync ran after attaching a backend.
-    cloud_loaded: bool,
+    /// What was asked of the server and is not answered, and how far the lists are.
+    work: work::StudioWork,
+    /// Chats whose wallpaper or theme is being saved.
+    saving_looks: saves::SavingLooks,
+    /// Files of patterns that came with the last list of wallpapers.
+    wanted_patterns: Vec<CloudDocumentRef>,
+    /// The number of the next save of a cloud theme.
+    next_save: u64,
+    /// The last note, when it says that something failed: it shows also over a closed studio.
+    told_failure: bool,
     /// Transient toast notification `(text, expires_at_ms)`.
     toast: Option<(String, i64)>,
     started_at: Instant,
@@ -271,9 +282,12 @@ impl ThemesStudio {
             cloud_themes: Vec::new(),
             saved_cloud_theme_ids: HashSet::new(),
             cloud_themes_hash: 0,
-            cloud_chat_themes_hash: 0,
             cloud_wallpapers_hash: 0,
-            cloud_loaded: false,
+            work: work::StudioWork::default(),
+            saving_looks: saves::SavingLooks::default(),
+            wanted_patterns: Vec::new(),
+            next_save: 1,
+            told_failure: false,
             toast: None,
             started_at: Instant::now(),
             panel_visuals: None,
@@ -354,9 +368,10 @@ impl ThemesStudio {
     /// Attaches a live [`ThemesBackend`] (e.g. `live.themes_backend()`), enabling cloud themes,
     /// chat themes, share themes, and cloud wallpapers across all studio tabs.
     pub fn set_backend(&mut self, backend: Arc<dyn ThemesBackend>) {
+        self.forget_questions();
+        self.cloud_themes_hash = 0;
+        self.cloud_wallpapers_hash = 0;
         self.backend = Some(backend);
-        self.cloud_loaded = false;
-        self.cloud_chat_themes_hash = 0;
         self.editor.cloud_save.cloud_connected = true;
         self.bg_picker.preview.cloud_synced = true;
         // The chat the demo previews with does not exist in an account. Chat themes and "Apply
@@ -370,14 +385,41 @@ impl ThemesStudio {
         self.share_theme_picker.reset_cloud_state();
     }
 
+    /// The chats and wallpapers of the account before: a click must not reach the chat with the same
+    /// person in another account.
+    fn forget_account(&mut self) {
+        if self.backend.is_none() {
+            return;
+        }
+        self.chat_background.clear_peers();
+        self.chat_theme_picker.forget_chats();
+        self.chat_theme_picker.peer_id = 0;
+        self.share_theme_picker.peer_id = 0;
+        self.bg_picker.forget_account();
+        self.cloud_themes.clear();
+        self.saved_cloud_theme_ids.clear();
+        if self.active_tab == ThemesTab::ChatThemes {
+            self.active_tab = ThemesTab::Previews;
+        }
+    }
+
+    /// What is being saved is still sent; the answers belong to an account that is gone.
+    fn forget_questions(&mut self) {
+        self.work = work::StudioWork::default();
+        self.saving_looks = saves::SavingLooks::default();
+        self.wanted_patterns.clear();
+        self.editor.cloud_save.saving = None;
+        self.share_theme_picker.saving = None;
+    }
+
     /// Detaches any live [`ThemesBackend`] and returns to offline local-only mode.
     pub fn clear_backend(&mut self) {
+        self.forget_questions();
+        self.forget_account();
         self.backend = None;
-        self.cloud_loaded = false;
         self.cloud_themes.clear();
         self.saved_cloud_theme_ids.clear();
         self.cloud_themes_hash = 0;
-        self.cloud_chat_themes_hash = 0;
         self.cloud_wallpapers_hash = 0;
         self.editor.cloud_save.cloud_connected = false;
         self.bg_picker.preview.cloud_synced = false;
@@ -400,11 +442,36 @@ impl ThemesStudio {
     /// per-chat themes (`messages.setChatTheme`), and shareable themes (`messages.setShareTheme`).
     pub fn set_target_peer(&mut self, peer_id: i64, peer_name: impl Into<String>) {
         let name = peer_name.into();
-        self.bg_picker.preview.target_peer = Some((peer_id, name.clone()));
+        let preview = &mut self.bg_picker.preview;
+        if preview
+            .target_peer
+            .as_ref()
+            .is_none_or(|(id, _)| *id != peer_id)
+        {
+            // "Set for both" was meant for the other chat.
+            preview.apply_for_both = false;
+        }
+        preview.target_peer = Some((peer_id, name.clone()));
         self.chat_theme_picker.peer_id = peer_id;
         self.chat_theme_picker.peer_name = name.clone();
-        self.share_theme_picker.peer_id = peer_id;
-        self.share_theme_picker.peer_name = name;
+        self.share_theme_picker.set_peer(peer_id, name);
+        self.read_chat_theme(peer_id);
+    }
+
+    /// Shows the theme the chat really has, for example one that was set on the phone.
+    fn read_chat_theme(&mut self, peer_id: i64) {
+        let Some(backend) = &self.backend else {
+            return;
+        };
+        if self.saving_looks.is_saving(peer_id) {
+            return;
+        }
+        let token = backend.chat_look(peer_id).theme_token;
+        let shown = self.chat_theme_picker.applied_token(peer_id).unwrap_or("");
+        if shown != token {
+            let choice = (!token.is_empty()).then_some(ChatThemeChoice::Emoticon(token));
+            self.chat_theme_picker.set_applied(peer_id, choice);
+        }
     }
 
     /// Returns the cloud themes currently loaded from `account.getThemes`.
@@ -419,80 +486,37 @@ impl ThemesStudio {
         self.cloud_themes = themes;
     }
 
-    /// Refreshes cloud themes (`account.getThemes`), per-chat emoji themes (`account.getChatThemes`),
-    /// and cloud wallpapers (`account.getWallPapers`) from the attached [`ThemesBackend`], and
-    /// best-effort hydrates unique gift themes, share-theme backdrops/peer colors, and SVG/`.tgv`
-    /// pattern bytes for cloud pattern wallpapers.
+    /// Lists everything the studio shows and waits for it: for tools. The studio itself loads
+    /// away from the thread that draws. Lists only some accounts have do not count as failures.
     pub fn refresh_cloud_catalogs(&mut self) -> Result<(), String> {
         let Some(backend) = self.backend.clone() else {
             return Err("No live ThemesBackend attached.".to_owned());
         };
         let mut errors = Vec::new();
-
-        match backend.get_themes(self.cloud_themes_hash) {
-            Ok(CloudThemesResult::Themes { hash, themes }) => {
-                self.cloud_themes_hash = hash;
-                self.saved_cloud_theme_ids = themes.iter().map(|t| t.theme.id).collect();
-                self.cloud_themes = themes;
+        for part in work::Part::ALL {
+            match work::ask_list(backend.as_ref(), part, self.list_hash(part)) {
+                Ok(listed) => self.put_list(listed),
+                Err(err) => {
+                    self.work.listed(part, false);
+                    if matches!(
+                        part,
+                        work::Part::Themes | work::Part::ChatThemes | work::Part::Wallpapers
+                    ) {
+                        errors.push(format!("{}: {err}", part.method()));
+                    }
+                }
             }
-            Ok(CloudThemesResult::NotModified) => {}
-            Err(err) => errors.push(format!("getThemes: {err}")),
         }
-
-        match self
-            .chat_theme_picker
-            .hydrate_from_backend(backend.as_ref())
-        {
-            Ok(_) => {
-                self.cloud_chat_themes_hash = self.chat_theme_picker.cloud_hash();
+        for document in std::mem::take(&mut self.wanted_patterns) {
+            if let Ok(bytes) = backend.download_wallpaper_bytes(&document) {
+                self.bg_picker.set_pattern(document.id, bytes);
             }
-            Err(err) => errors.push(format!("getChatThemes: {err}")),
         }
-
-        match backend.get_wallpapers(self.cloud_wallpapers_hash) {
-            Ok(CloudWallPapersResult::WallPapers { hash, wallpapers }) => {
-                self.cloud_wallpapers_hash = hash;
-                self.bg_picker.merge_cloud_wallpapers(&wallpapers);
-                let _ = self.bg_picker.hydrate_cloud_pattern_bytes(backend.as_ref());
-            }
-            Ok(CloudWallPapersResult::NotModified) => {}
-            Err(err) => errors.push(format!("getWallPapers: {err}")),
-        }
-
-        // Best-effort hydration of WP-58 / WP-62 extended catalogs so older tests that only
-        // enqueue getThemes/getChatThemes/getWallPapers continue passing without errors.
-        let _ = self
-            .chat_theme_picker
-            .hydrate_unique_gift_themes(backend.as_ref(), false);
-        let _ = self
-            .share_theme_picker
-            .hydrate_from_backend(backend.as_ref());
-
-        self.cloud_loaded = true;
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors.join("; "))
         }
-    }
-
-    /// Explicitly refreshes collectible unique-gift chat themes (`account.getUniqueGiftChatThemes`).
-    pub fn refresh_unique_gift_themes(&mut self, load_more: bool) -> Result<usize, String> {
-        let Some(backend) = self.backend.clone() else {
-            return Err("No live ThemesBackend attached.".to_owned());
-        };
-        self.chat_theme_picker
-            .hydrate_unique_gift_themes(backend.as_ref(), load_more)
-    }
-
-    /// Explicitly refreshes share-theme backdrops (`messages.getShareThemeBackdrops`) and
-    /// peer colors (`help.getPeerColors`, `help.getPeerProfileColors`).
-    pub fn refresh_share_theme_catalogs(&mut self) -> Result<usize, String> {
-        let Some(backend) = self.backend.clone() else {
-            return Err("No live ThemesBackend attached.".to_owned());
-        };
-        self.share_theme_picker
-            .hydrate_from_backend(backend.as_ref())
     }
 
     /// Saves (`unsave = false`) or removes (`unsave = true`) a cloud theme in the user's account
@@ -507,11 +531,7 @@ impl ThemesStudio {
             return Err("No live ThemesBackend attached.".to_owned());
         };
         backend.save_theme(theme_id, access_hash, unsave)?;
-        if unsave {
-            self.saved_cloud_theme_ids.remove(&theme_id);
-        } else {
-            self.saved_cloud_theme_ids.insert(theme_id);
-        }
+        self.keep_theme(theme_id, unsave);
         Ok(())
     }
 
@@ -526,15 +546,7 @@ impl ThemesStudio {
             &mut self.chat_background,
             backend.as_ref(),
         )?;
-        if let Some(slot) = self
-            .cloud_themes
-            .iter_mut()
-            .find(|t| t.theme.id == saved.theme.id)
-        {
-            *slot = saved.clone();
-        } else {
-            self.cloud_themes.insert(0, saved.clone());
-        }
+        self.put_own_theme(&saved);
         Ok(saved)
     }
 
@@ -545,58 +557,27 @@ impl ThemesStudio {
             return Err("No live ThemesBackend attached.".to_owned());
         };
         let is_dark = self.theme_manager.is_dark();
-        backend.install_theme(&CloudThemeInstallRequest {
-            dark: is_dark,
-            theme_id: (record.theme.id != 0).then_some((record.theme.id, record.theme.access_hash)),
-            slug: (!record.theme.slug.is_empty()).then(|| record.theme.slug.clone()),
-            base_theme: None,
-        })?;
-        let loaded = match link::load_cloud_theme(backend.as_ref(), record, is_dark) {
-            Ok(loaded) => loaded,
-            Err(link::LinkError::NoDesktop) => return Err(tg_lang::tr::lng_theme_no_desktop()),
-            Err(link::LinkError::Invalid) => return Err(tg_lang::tr::lng_theme_preview_invalid()),
-            Err(link::LinkError::Request(err)) => return Err(err),
-        };
-        self.editor
-            .import_from_bytes(
-                &loaded.saved.object.content,
-                &mut self.theme_manager,
-                &mut self.chat_background,
-            )
-            .map_err(|e| e.to_string())?;
-        self.app_theme = Some(if record.document.is_some() {
-            StudioThemeChange::Test(Box::new(loaded))
-        } else {
-            StudioThemeChange::Keep(Box::new(loaded))
-        });
-        self.editor.set_cloud(record.theme.clone());
-        self.preview_cache.invalidate("custom_live");
-        Ok(())
+        let loaded = link::load_cloud_theme(backend.as_ref(), record, is_dark)
+            .map_err(|failure| saves::theme_failure(&failure))?;
+        self.put_cloud_theme(record, loaded)?;
+        backend.install_theme(&saves::install_request(record, is_dark))
     }
 
     /// Installs a built-in embedded theme locally and notifies `account.installTheme` when live.
     pub fn install_embedded_theme(&mut self, kind: EmbeddedType) -> Result<(), String> {
+        self.put_embedded_theme(kind);
+        self.backend.as_ref().map_or(Ok(()), |backend| {
+            backend.install_theme(&saves::install_embedded_request(kind))
+        })
+    }
+
+    fn put_embedded_theme(&mut self, kind: EmbeddedType) {
         self.theme_manager.set_embedded(kind, None);
         self.chat_background.set_dark_mode(kind.is_dark());
         self.night_scheduler
             .sync_from_theme_manager(&self.theme_manager);
         self.editor = ThemeEditorState::from_theme_manager(&self.theme_manager);
-        if let Some(backend) = self.backend.clone() {
-            self.editor.cloud_save.cloud_connected = true;
-            let base = match kind {
-                EmbeddedType::Default => CloudBaseTheme::Classic,
-                EmbeddedType::DayBlue => CloudBaseTheme::Day,
-                EmbeddedType::Night => CloudBaseTheme::Tinted,
-                EmbeddedType::NightGreen => CloudBaseTheme::Night,
-            };
-            backend.install_theme(&CloudThemeInstallRequest {
-                dark: kind.is_dark(),
-                theme_id: None,
-                slug: None,
-                base_theme: Some(base),
-            })?;
-        }
-        Ok(())
+        self.editor.cloud_save.cloud_connected = self.backend.is_some();
     }
 
     /// Syncs the currently previewed background to Telegram (`account.uploadWallPaper` if it's
@@ -609,24 +590,10 @@ impl ThemesStudio {
         let Some(backend) = self.backend.clone() else {
             return Ok(());
         };
-        let mut record = self.bg_picker.preview.to_cloud_record();
-        let for_chat = matches!(scope, BackgroundApplyScope::SingleChat { .. });
-
-        if record.document.is_none()
-            && !record.is_no_file
-            && record.wallpaper.id == tg_theme::CUSTOM_BACKGROUND_ID
-            && let Some(jpeg) = self.bg_picker.preview.encode_custom_image_jpeg()
-        {
-            record = backend.upload_wallpaper(&jpeg, "image/jpeg", for_chat, &record)?;
-            self.bg_picker.preview.cloud_record = Some(record.clone());
-        }
-
-        match scope {
-            BackgroundApplyScope::AllChats => backend.install_wallpaper(&record),
-            BackgroundApplyScope::SingleChat { peer_id, for_both } => {
-                backend.set_chat_wallpaper(peer_id, Some(&record), for_both, false, None)
-            }
-        }
+        let request = self.background_request(scope);
+        let (uploaded, result) = request.send(backend.as_ref());
+        self.keep_uploaded(&request, uploaded);
+        result
     }
 
     /// Saves (`unsave = false`) or removes (`unsave = true`) the previewed wallpaper in cloud
@@ -705,6 +672,53 @@ impl ThemesStudio {
             return;
         };
         self.toast = Some((msg, now_ms + 3_000));
+        self.told_failure = false;
+    }
+
+    /// Shows what an answer brought.
+    fn tell(&mut self, note: work::Note) {
+        let now_ms = self.elapsed_ms();
+        // Nobody would hear of a failure if the next success took its place.
+        let hides_failure = self.told_failure
+            && !note.is_failure
+            && self
+                .toast
+                .as_ref()
+                .is_some_and(|(_, until)| now_ms < *until);
+        if hides_failure {
+            return;
+        }
+        self.show_toast(note.text, self.elapsed_ms());
+        self.told_failure = note.is_failure;
+    }
+
+    /// The studio was closed before a save failed: says so over the window.
+    fn show_late_failure(&mut self, ctx: &Context) {
+        let now_ms = self.elapsed_ms();
+        let Some((text, expires_at)) = self.toast.as_ref().filter(|_| self.told_failure) else {
+            return;
+        };
+        if now_ms >= *expires_at {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(
+            u64::try_from(expires_at - now_ms).unwrap_or_default(),
+        ));
+        egui::Area::new(Id::unique("tg_themes_late_failure"))
+            .order(Order::Tooltip)
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -48.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(0x1E, 0x24, 0x2B, 232))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.label(egui::RichText::new(text).size(12.0).color(Color32::WHITE));
+                    });
+            });
     }
 
     /// Elapsed milliseconds since construction.
@@ -737,6 +751,27 @@ impl ThemesStudio {
         self.bg_picker.load_default_emojis(chat_helpers, false)
     }
 
+    /// The tabs show what is asked for.
+    fn show_progress(&mut self) {
+        let picker = &mut self.chat_theme_picker;
+        let is_live = self.backend.is_some();
+        let state = |part| {
+            if is_live {
+                self.work.state(part)
+            } else {
+                ListState::Ready
+            }
+        };
+        picker.themes_state = state(work::Part::ChatThemes);
+        picker.gifts_state = state(work::Part::GiftThemes);
+        picker.loads_more_gifts = self.work.is_busy(work::Task::MoreGiftThemes);
+        self.share_theme_picker.backdrops_state = state(work::Part::Backdrops);
+        let preview = &mut self.bg_picker.preview;
+        preview.saves_to_cloud = self.work.is_busy(work::Task::SaveWallpaper);
+        // Until the wallpaper of a link is there nothing can be applied.
+        preview.waits_for_picture |= self.work.is_busy(work::Task::BackgroundLink);
+    }
+
     /// Renders the complete Theme Studio panel into `ui`. Returns `true` if Close was clicked.
     pub fn show(&mut self, ui: &mut Ui, show_close: bool) -> bool {
         let now_ms = self.elapsed_ms();
@@ -762,9 +797,10 @@ impl ThemesStudio {
         {
             let _ = self.bg_picker.load_default_emojis(ch, false);
         }
-        if self.backend.is_some() && !self.cloud_loaded {
-            let _ = self.refresh_cloud_catalogs();
-        }
+        let ctx = ui.ctx().clone();
+        self.settle();
+        self.load_lists(&ctx);
+        self.show_progress();
         self.apply_panel_visuals(ui);
         let mut closed = false;
         let palette_snap = self.theme_manager.palette().clone();
@@ -803,23 +839,16 @@ impl ThemesStudio {
                             if show_close && ui.button("Close").clicked() {
                                 closed = true;
                             }
+                            let refresh =
+                                egui::Button::new(if narrow { "Sync" } else { "Refresh Cloud" });
                             if self.backend.is_some()
-                                && ui
-                                    .button(if narrow { "Sync" } else { "Refresh Cloud" })
-                                    .clicked()
+                                && ui.add_enabled(!self.work.refreshing, refresh).clicked()
                             {
-                                match self.refresh_cloud_catalogs() {
-                                    Ok(()) => self.show_toast(
-                                        "Refreshed cloud themes & wallpapers".to_owned(),
-                                        now_ms,
-                                    ),
-                                    Err(err) => {
-                                        let _ = tg_app_core::user_error::theme_sync(
-                                            "account.getThemes",
-                                            &err,
-                                        );
-                                    }
+                                self.work.refreshing = true;
+                                for part in work::Part::ALL {
+                                    self.work.renew(part);
                                 }
+                                self.load_lists(&ctx);
                             }
                             let dark_label = if narrow {
                                 if self.theme_manager.is_dark() {
@@ -949,12 +978,9 @@ impl ThemesStudio {
             egui::UiBuilder::new().max_rect(body_rect),
             |ui| match self.active_tab {
                 ThemesTab::Editor => {
-                    let ed_out = self.editor.show_with_backend(
-                        ui,
-                        &mut self.theme_manager,
-                        &mut self.chat_background,
-                        self.backend.as_deref(),
-                    );
+                    let ed_out =
+                        self.editor
+                            .show(ui, &mut self.theme_manager, &mut self.chat_background);
                     if ed_out.palette_changed {
                         needs_visual_sync = true;
                         self.preview_cache.invalidate("custom_live");
@@ -967,36 +993,10 @@ impl ThemesStudio {
                         // `KeepFromEditor`: published, so it is the theme from now on.
                         self.app_theme = Some(StudioThemeChange::Keep(theme));
                     }
-                    if let Some(saved) = ed_out.saved_cloud_theme {
-                        if let Some(slot) = self
-                            .cloud_themes
-                            .iter_mut()
-                            .find(|t| t.theme.id == saved.theme.id)
-                        {
-                            *slot = saved.clone();
-                        } else {
-                            self.cloud_themes.insert(0, saved.clone());
-                        }
-                        pending_toast = ed_out.toast.or_else(|| {
-                            Some(format!(
-                                "Saved cloud theme '{}' (t.me/addtheme/{})",
-                                saved.theme.title, saved.theme.slug
-                            ))
-                        });
-                    } else if ed_out.save_cloud_requested {
-                        match self.save_current_cloud_theme() {
-                            Ok(saved) => {
-                                pending_toast = Some(format!(
-                                    "Saved cloud theme '{}' (t.me/addtheme/{})",
-                                    saved.theme.title, saved.theme.slug
-                                ));
-                            }
-                            Err(err) => {
-                                pending_toast =
-                                    tg_app_core::user_error::save_cloud_theme(&err).into_text();
-                            }
-                        }
-                    } else if ed_out.toast.is_some() {
+                    if ed_out.save_cloud_requested {
+                        self.start_cloud_save(&ctx);
+                    }
+                    if ed_out.toast.is_some() {
                         pending_toast = ed_out.toast;
                     }
                     if ed_out.close_requested {
@@ -1009,53 +1009,39 @@ impl ThemesStudio {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
+                                if self.backend.is_some()
+                                    && let Some(note) = chat_theme_picker::list_note(
+                                        self.work.state(work::Part::Wallpapers),
+                                    )
+                                {
+                                    ui.label(egui::RichText::new(note).size(11.5).color(sub_fg));
+                                }
+                                let target = self.bg_picker.preview.target_peer.as_ref();
+                                let before = target.map(|(id, _)| self.look(*id));
                                 let bg_out =
                                     self.bg_picker.show(ui, &mut self.chat_background, colors);
+                                let is_live = self.backend.is_some();
+                                let sends = is_live
+                                    && (bg_out.applied.is_some()
+                                        || bg_out.reset_peer_requested.is_some());
+                                let done = bg_out.toast.clone().unwrap_or_default();
                                 if let Some(scope) = bg_out.applied {
                                     self.preview_cache.invalidate("custom_live");
-                                    if let Err(err) = self.apply_preview_background_live(scope) {
-                                        pending_toast = tg_app_core::user_error::theme_sync(
-                                            "account.uploadWallPaper",
-                                            &err,
-                                        )
-                                        .into_text();
-                                    }
+                                    let before = before.clone().unwrap_or_default();
+                                    self.start_background(&ctx, scope, before, done.clone());
                                 }
                                 if bg_out.save_cloud_requested {
-                                    match self.save_preview_wallpaper_live(false) {
-                                        Ok(()) => {
-                                            pending_toast =
-                                                Some("Saved wallpaper to cloud".to_owned());
-                                        }
-                                        Err(err) => {
-                                            pending_toast = tg_app_core::user_error::theme_sync(
-                                                "account.saveWallPaper",
-                                                &err,
-                                            )
-                                            .into_text();
-                                        }
-                                    }
+                                    self.start_wallpaper_save(&ctx);
                                 }
-                                if let Some(peer_id) = bg_out.reset_peer_requested
-                                    && let Err(err) = self.reset_chat_wallpaper_live(peer_id)
-                                {
-                                    pending_toast = tg_app_core::user_error::theme_sync(
-                                        "messages.setChatWallPaper",
-                                        &err,
-                                    )
-                                    .into_text();
+                                if let Some(peer_id) = bg_out.reset_peer_requested {
+                                    let before = before.unwrap_or_default();
+                                    self.start_wallpaper_reset(&ctx, peer_id, before, done);
                                 }
-                                if let Some(removed) = bg_out.removed_cloud
-                                    && let Some(backend) = self.backend.clone()
-                                    && let Err(err) = backend.save_wallpaper(&removed, true)
-                                {
-                                    pending_toast = tg_app_core::user_error::theme_sync(
-                                        "account.saveWallPaper",
-                                        &err,
-                                    )
-                                    .into_text();
+                                if let Some(removed) = bg_out.removed_cloud {
+                                    self.start_wallpaper_removal(&ctx, removed);
                                 }
-                                if pending_toast.is_none() && bg_out.toast.is_some() {
+                                // What is sent is told when it is saved.
+                                if !sends && bg_out.toast.is_some() {
                                     pending_toast = bg_out.toast;
                                 }
                             });
@@ -1068,38 +1054,27 @@ impl ThemesStudio {
                         .show(ui, |ui| {
                             Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
                                 let dark = self.theme_manager.is_dark();
-                                let ct_out = self.chat_theme_picker.show_with_backend(
+                                let is_live = self.backend.is_some();
+                                let before = self.look(self.chat_theme_picker.peer_id);
+                                let ct_out = self.chat_theme_picker.show(
                                     ui,
                                     &mut self.chat_background,
                                     dark,
                                     colors,
-                                    self.backend.as_deref(),
                                 );
-                                if let Some((peer_id, ref choice)) = ct_out.applied_choice {
-                                    if let Err(err) =
-                                        self.apply_chat_theme_choice_live(peer_id, choice)
-                                    {
-                                        pending_toast = tg_app_core::user_error::theme_sync(
-                                            "messages.setChatTheme",
-                                            &err,
-                                        )
-                                        .into_text();
-                                    }
-                                } else if let Some((peer_id, ref token)) = ct_out.applied_token
-                                    && let Err(err) =
-                                        self.apply_chat_theme_live(peer_id, token.as_deref())
-                                {
-                                    pending_toast = tg_app_core::user_error::theme_sync(
-                                        "messages.setChatTheme",
-                                        &err,
-                                    )
-                                    .into_text();
+                                if ct_out.load_more_gifts {
+                                    self.start_more_gift_themes(&ctx);
+                                }
+                                let sends = is_live && ct_out.applied_choice.is_some();
+                                if let Some(change) = ct_out.applied_choice {
+                                    let done = ct_out.toast.clone().unwrap_or_default();
+                                    self.start_chat_theme(&ctx, change, before, done);
                                 }
                                 if let Some(peer) = ct_out.open_background_picker_for_peer {
-                                    self.bg_picker.preview.target_peer = Some(peer);
+                                    self.set_target_peer(peer.0, peer.1);
                                     self.active_tab = ThemesTab::Backgrounds;
                                 }
-                                if pending_toast.is_none() && ct_out.toast.is_some() {
+                                if !sends && ct_out.toast.is_some() {
                                     pending_toast = ct_out.toast;
                                 }
 
@@ -1116,9 +1091,14 @@ impl ThemesStudio {
                                     ui,
                                     colors,
                                     &gift_records,
-                                    self.backend.as_deref(),
+                                    is_live,
                                 );
-                                if pending_toast.is_none() && share_out.toast.is_some() {
+                                if let Some((peer_id, choice)) =
+                                    share_out.applied.filter(|_| is_live)
+                                {
+                                    let done = share_out.toast.unwrap_or_default();
+                                    self.start_share_theme(&ctx, peer_id, choice, done);
+                                } else if share_out.toast.is_some() {
                                     pending_toast = share_out.toast;
                                 }
                             });
@@ -1338,16 +1318,10 @@ impl ThemesStudio {
                     .color(bold_fg),
             );
             if !self.preview_show_custom && ui.button("Apply This Theme").clicked() {
-                match self.install_embedded_theme(self.preview_embedded) {
-                    Ok(()) => {
-                        self.app_theme = Some(StudioThemeChange::Embedded(self.preview_embedded));
-                        toast = Some(format!("Applied {:?} theme", self.preview_embedded));
-                    }
-                    Err(err) => {
-                        toast = tg_app_core::user_error::theme_sync("account.installTheme", &err)
-                            .into_text()
-                    }
-                }
+                let ctx = ui.ctx().clone();
+                self.start_embedded_theme(&ctx, self.preview_embedded);
+                self.app_theme = Some(StudioThemeChange::Embedded(self.preview_embedded));
+                toast = Some(format!("Applied {:?} theme", self.preview_embedded));
             }
         });
         ui.add_space(6.0);
@@ -1366,6 +1340,14 @@ impl ThemesStudio {
         );
 
         // Cloud themes catalog fetched via `account.getThemes`
+        let missing = self
+            .backend
+            .as_ref()
+            .and_then(|_| chat_theme_picker::list_note(self.work.state(work::Part::Themes)));
+        if let Some(note) = missing.filter(|_| self.cloud_themes.is_empty()) {
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new(note).size(12.0).color(sub_fg));
+        }
         if !self.cloud_themes.is_empty() {
             ui.add_space(14.0);
             ui.separator();
@@ -1398,12 +1380,17 @@ impl ThemesStudio {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Install").clicked() {
+                        let id = rec.theme.id;
+                        if self.work.theme_on_its_way() == Some(id) {
+                            ui.add(egui::Spinner::new().size(14.0).color(sub_fg));
+                        } else if ui.small_button("Install").clicked() {
                             install_candidate = Some(rec.clone());
                         }
                         if self.backend.is_some() {
                             let save_label = if is_saved { "Remove" } else { "Save" };
-                            if ui.small_button(save_label).clicked() {
+                            let is_free = !self.work.is_busy(work::Task::KeepTheme(id));
+                            let save = egui::Button::new(save_label).small();
+                            if ui.add_enabled(is_free, save).clicked() {
                                 toggle_save_candidate = Some((rec.clone(), is_saved));
                             }
                         }
@@ -1414,36 +1401,13 @@ impl ThemesStudio {
                 });
                 ui.add_space(4.0);
             }
+            let ctx = ui.ctx().clone();
             if let Some(rec) = install_candidate {
-                match self.install_cloud_theme(&rec) {
-                    Ok(()) => {
-                        toast = Some(format!("Installed cloud theme '{}'", rec.theme.title));
-                    }
-                    Err(err) => {
-                        toast = tg_app_core::user_error::theme_sync("account.installTheme", &err)
-                            .into_text();
-                    }
-                }
+                self.start_cloud_theme(&ctx, rec, false);
             } else if let Some((rec, unsave)) = toggle_save_candidate {
-                match self.save_cloud_theme_live(rec.theme.id, rec.theme.access_hash, unsave) {
-                    Ok(()) => {
-                        toast = Some(if unsave {
-                            format!("Removed cloud theme '{}'", rec.theme.title)
-                        } else {
-                            format!("Saved cloud theme '{}'", rec.theme.title)
-                        });
-                    }
-                    Err(err) => {
-                        toast = tg_app_core::user_error::theme_sync("account.saveTheme", &err)
-                            .into_text();
-                    }
-                }
+                self.start_keep_theme(&ctx, &rec, unsave);
             } else if let Some(rec) = edit_candidate {
-                let _ = self.install_cloud_theme(&rec);
-                self.editor
-                    .open_cloud_save_dialog(&self.theme_manager, rec.theme.id);
-                self.active_tab = ThemesTab::Editor;
-                toast = Some(format!("Editing cloud theme '{}'", rec.theme.title));
+                self.start_cloud_theme(&ctx, rec, true);
             }
         }
 
@@ -1570,9 +1534,19 @@ impl AppThemesHost {
     ) {
         let host = Self::get_or_init(ctx);
         if let Ok(mut guard) = host.lock() {
+            if guard.bound_session_key != Some(session_key) {
+                guard.studio.forget_account();
+            }
             guard.studio.set_backend(backend);
             guard.bound_session_key = Some(session_key);
         }
+    }
+
+    /// Waits until the wallpapers and themes that were saved are sent, before the program ends.
+    pub fn finish_saves(ctx: &Context, limit: std::time::Duration) -> bool {
+        let host = Self::get_or_init(ctx);
+        host.lock()
+            .map_or(true, |guard| guard.studio.work.finish(limit))
     }
 
     /// Returns the currently bound live session token, if any.
@@ -1697,6 +1671,7 @@ impl AppThemesHost {
         if let Ok(mut guard) = host.lock()
             && guard.open
             && guard.studio.active_tab == ThemesTab::Backgrounds
+            && !guard.studio.bg_picker.has_default_emojis()
         {
             let _ = guard.studio.hydrate_default_background_emojis(chat_helpers);
         }
@@ -1753,37 +1728,29 @@ impl AppThemesHost {
                     guard.studio.bg_picker.preview.set_config(cfg);
                 }
             } else if !slug_or_color.is_empty() {
-                if guard.studio.has_backend()
-                    && let Ok(list) =
-                        guard
-                            .studio
-                            .fetch_multi_wallpapers_live(&[WallPaperLookup::Slug(
-                                slug_or_color.to_owned(),
-                            )])
-                    && let Some(first) = list.into_iter().next()
-                {
-                    let mut wp = first.wallpaper.clone();
-                    if blur {
-                        wp.blurred = true;
-                    }
-                    if let Some(rot) = rotation {
-                        wp.rotation = (rot.rem_euclid(360) / 45) * 45;
-                    }
-                    if let Some(inten) = intensity {
-                        wp = wp.with_pattern_intensity(inten.clamp(-100, 100));
-                    }
-                    let cfg = BackgroundConfig {
-                        tiled: wp.is_pattern(),
-                        wallpaper: wp,
-                        motion: motion || first.motion,
-                        // Its own picture comes later.
-                        ..BackgroundConfig::of_theme()
+                if guard.studio.has_backend() {
+                    let put = move |studio: &mut ThemesStudio, first: CloudWallPaperRecord| {
+                        let mut wp = first.wallpaper.clone();
+                        if blur {
+                            wp.blurred = true;
+                        }
+                        if let Some(rot) = rotation {
+                            wp.rotation = (rot.rem_euclid(360) / 45) * 45;
+                        }
+                        if let Some(inten) = intensity {
+                            wp = wp.with_pattern_intensity(inten.clamp(-100, 100));
+                        }
+                        let cfg = BackgroundConfig {
+                            tiled: wp.is_pattern(),
+                            wallpaper: wp,
+                            motion: motion || first.motion,
+                            // Its own picture comes later.
+                            ..BackgroundConfig::of_theme()
+                        };
+                        let preview = &mut studio.bg_picker.preview;
+                        preview.set_config_with_cloud(cfg, Some(first));
                     };
-                    guard
-                        .studio
-                        .bg_picker
-                        .preview
-                        .set_config_with_cloud(cfg, Some(first));
+                    guard.studio.start_background_link(ctx, slug_or_color, put);
                 } else {
                     let mut wp = tg_theme::WallPaper::new(0);
                     wp.slug = slug_or_color.to_owned();
@@ -1823,9 +1790,6 @@ impl AppThemesHost {
             guard.open = true;
             let is_editing = guard.studio.active_tab == ThemesTab::Editor;
             guard.studio.night_scheduler.set_editing_theme(is_editing);
-            if guard.studio.has_backend() && !guard.studio.cloud_loaded {
-                let _ = guard.studio.refresh_cloud_catalogs();
-            }
         }
     }
 
@@ -1846,9 +1810,6 @@ impl AppThemesHost {
                 .studio
                 .night_scheduler
                 .set_editing_theme(tab == ThemesTab::Editor);
-            if guard.studio.has_backend() && !guard.studio.cloud_loaded {
-                let _ = guard.studio.refresh_cloud_catalogs();
-            }
         }
     }
 
@@ -1863,13 +1824,7 @@ impl AppThemesHost {
             guard.studio.pending_scroll_to_share_theme = true;
             guard.open = true;
             guard.studio.night_scheduler.set_editing_theme(false);
-            if guard.studio.has_backend() {
-                if !guard.studio.cloud_loaded {
-                    let _ = guard.studio.refresh_cloud_catalogs();
-                } else {
-                    let _ = guard.studio.refresh_share_theme_catalogs();
-                }
-            }
+            guard.studio.work.renew(work::Part::Backdrops);
         }
     }
 
@@ -1888,11 +1843,15 @@ impl AppThemesHost {
     /// Drives keyboard toggle (`Ctrl+Shift+Y`), polls OS dark-mode schedule via `tg-platform`,
     /// syncs the shared [`active_chat_background`], and renders the floating Theme Studio overlay.
     pub fn update_and_render(ctx: &Context, backdrop: Color32, divider: Color32) {
-        let toggle_pressed = ctx.input(|i| {
-            i.modifiers
-                .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
-                && i.key_pressed(Key::Y)
-        });
+        // The keys that open it close it too; an open one sees them only while it draws itself.
+        let toggled = || {
+            ctx.input(|i| {
+                i.modifiers
+                    .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
+                    && i.key_pressed(Key::Y)
+            })
+        };
+        let toggle_pressed = toggled();
 
         let state_arc = Self::get_or_init(ctx);
 
@@ -1923,8 +1882,10 @@ impl AppThemesHost {
         // preview theme; the window sets the shared flag from the app's theme.
         guard.sync_wallpapers(ctx);
         guard.show_link_box(ctx);
+        guard.studio.settle();
 
         if !guard.open {
+            guard.studio.show_late_failure(ctx);
             return;
         }
         guard.studio.load_preview_picture(ctx);
@@ -1943,7 +1904,8 @@ impl AppThemesHost {
             screen_rect.center().y - panel_h / 2.0,
         );
 
-        let mut close_requested = false;
+        let over = tg_ui::over::Over::page(ctx, "tg_themes_overlay");
+        let mut close_requested = toggled();
         egui::Area::new(Id::unique("tg_themes_overlay_backdrop"))
             .order(Order::Middle)
             .fixed_pos(screen_rect.min)
@@ -1951,7 +1913,7 @@ impl AppThemesHost {
                 let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen_rect, CornerRadius::ZERO, backdrop);
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     close_requested = true;
                 }
             });
@@ -1970,7 +1932,7 @@ impl AppThemesHost {
                 });
             });
 
-        if close_requested {
+        if close_requested || over.back() {
             guard.open = false;
             guard.studio.night_scheduler.set_editing_theme(false);
         }

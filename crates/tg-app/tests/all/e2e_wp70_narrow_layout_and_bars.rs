@@ -956,9 +956,8 @@ fn live_wp70_all_rpc_wire_roundtrip() {
         let _ = ch
             .search_emoji_sticker_sets("cat", false)
             .expect("search_emoji_sticker_sets");
-        let _ = ch
-            .load_old_featured_stickers(0, 10)
-            .expect("load_old_featured_stickers");
+        // The first read starts the request.
+        let _ = ch.load_old_featured_stickers(0, 10);
         assert!(
             ch.toggle_paid_reaction_privacy(chan_peer, MsgId(77), PaidReactionPrivacy::Anonymous,)
                 .expect("toggle_paid_reaction_privacy")
@@ -976,6 +975,7 @@ fn live_wp70_all_rpc_wire_roundtrip() {
     }
     // The searches and the privacy choice go out in the background: wait until they are answered.
     assert!(live.wait_panel_background_idle(std::time::Duration::from_secs(10)));
+    assert!(live.wait_for_lists(std::time::Duration::from_secs(10)));
     crate::send_wait::wait_actions(&live);
     crate::send_wait::wait_boxes(&live);
 

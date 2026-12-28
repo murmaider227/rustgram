@@ -254,6 +254,18 @@ impl SponsoredMessagesState {
         true
     }
 
+    /// The server did not hear of the view: the next one is told again.
+    pub fn forget_view(&mut self, random_id: &[u8]) {
+        self.last_view_ms.remove(random_id);
+        for list in self.lists.values_mut() {
+            for ad in &mut list.entries {
+                if ad.random_id == random_id {
+                    ad.viewed = false;
+                }
+            }
+        }
+    }
+
     /// Removes a sponsored entry by `random_id` (e.g. after report or local dismissal).
     pub fn remove_by_random_id(&mut self, random_id: &[u8]) -> bool {
         let mut removed = false;

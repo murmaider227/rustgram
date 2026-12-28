@@ -12,29 +12,22 @@ use egui::{
 };
 use qrcode::{Color as QrColor, QrCode};
 
-use crate::business::backend::BusinessBackend;
+use crate::business::BusinessScreen;
 use crate::business::model::{
     AWAY_START_TIME_MIN, AwaySchedule, AwayScheduleType, AwaySettings, BotLookupState,
-    BotSearchResult, BusinessChatLink, BusinessRecipientsType, BusinessShortcutId, BusinessUserRef,
-    CHAT_LINKS_LIMIT, ChatbotsPermissions, ChatbotsSettings, DEFAULT_NO_ACTIVITY_DAYS,
-    GREETING_PERIOD_CHOICES, GreetingSettings, WorkingInterval, chatbots_permission_groups,
+    BotSearchResult, BusinessChatLink, BusinessRecipientsType, BusinessUserRef, CHAT_LINKS_LIMIT,
+    ChatbotsPermissions, ChatbotsSettings, DEFAULT_NO_ACTIVITY_DAYS, GREETING_PERIOD_CHOICES,
+    GreetingSettings, WorkingInterval, chatbots_permission_groups,
 };
 use crate::business::ui_helpers::{
     BUSINESS_BLUE, BUSINESS_TEAL, PREMIUM_INDIGO, RecipientsPickerUiState, SUCCESS_GREEN,
-    business_section_intro, divider_caption, format_unix_datetime, paint_avatar, pill_button,
-    primary_button, radio_row, render_recipients_selector, section_divider, settings_toggle_row,
-    subsection_title, thin_divider, with_alpha,
+    asking_button, asking_pill, business_section_intro, divider_caption, format_unix_datetime,
+    paint_avatar, pill_button, radio_row, render_recipients_selector, section_divider,
+    settings_toggle_row, subsection_title, thin_divider, with_alpha,
 };
+use crate::business::work::{BusinessWork, Note, Task};
 use tg_app_core::stand_in::theme::Palette;
-
-/// Outgoing action from Greeting or Away screen when jumping into its `/hello` or `/away` shortcut.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AutomationAction {
-    /// Open the Shortcut Messages editor for the given shortcut ID.
-    EditShortcut(BusinessShortcutId),
-    /// Show a transient toast message.
-    Toast(String),
-}
+use tg_app_core::user_error::{self, UserFacingError};
 
 // -----------------------------------------------------------------------------
 // Greeting Messages (`settings_greeting.cpp`)
@@ -72,17 +65,23 @@ impl GreetingView {
         }
     }
 
+    /// Whether both forms say the same. The shortcut is looked up by its name, so it does not count.
+    pub(super) fn is_same_form(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && (!self.enabled
+                || self.no_activity_days == other.no_activity_days
+                    && self.settings.recipients == other.settings.recipients)
+    }
+
     /// Renders the Greeting Message screen.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         hello_msg_count: usize,
         available_users: &[BusinessUserRef],
-        backend: &mut dyn BusinessBackend,
+        asks: &mut BusinessWork,
         palette: &Palette,
-    ) -> Option<AutomationAction> {
-        let mut action = None;
-
+    ) {
         business_section_intro(
             ui,
             "HI",
@@ -101,14 +100,13 @@ impl GreetingView {
                     Some("Automatically greet new private chats."),
                     &mut self.enabled,
                     palette,
-                ) && let Some(msg) = self.save_to_backend(backend)
-                {
-                    action = Some(AutomationAction::Toast(msg));
+                ) {
+                    self.save(asks, false);
                 }
             });
 
         if !self.enabled {
-            return action;
+            return;
         }
 
         section_divider(ui, palette);
@@ -156,17 +154,7 @@ impl GreetingView {
                     palette.window_sub_text_fg,
                 );
                 if resp.clicked() {
-                    match backend.emplace_shortcut("hello") {
-                        Ok(sc) => {
-                            self.settings.shortcut_id = sc.id;
-                            action = Some(AutomationAction::EditShortcut(sc.id));
-                        }
-                        Err(e) => {
-                            action = Some(AutomationAction::Toast(
-                                tg_app_core::user_error::toast_error("automations", &e),
-                            ))
-                        }
-                    }
+                    open_shortcut(asks, "hello");
                 }
             });
 
@@ -185,7 +173,7 @@ impl GreetingView {
                     &mut self.picker_ui,
                     palette,
                 ) {
-                    let _ = self.save_to_backend(backend);
+                    self.save(asks, false);
                 }
             });
 
@@ -223,9 +211,7 @@ impl GreetingView {
                         .clicked()
                         {
                             self.no_activity_days = days;
-                            if let Some(msg) = self.save_to_backend(backend) {
-                                action = Some(AutomationAction::Toast(msg));
-                            }
+                            self.save(asks, false);
                         }
                     }
                 });
@@ -241,25 +227,26 @@ impl GreetingView {
         Frame::NONE
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
-                if primary_button(
+                if asking_button(
                     ui,
                     "Save Greeting Settings",
                     palette.window_bg_active,
                     palette.window_fg_active,
                     38.0,
-                )
-                .clicked()
-                    && let Some(msg) = self.save_to_backend(backend)
-                {
-                    action = Some(AutomationAction::Toast(msg));
+                    asks.is_busy(Task::Greeting),
+                ) {
+                    self.save(asks, true);
                 }
             });
-
-        action
     }
 
-    fn save_to_backend(&mut self, backend: &mut dyn BusinessBackend) -> Option<String> {
-        let payload = if self.enabled {
+    /// Saves the settings that are shown. A switch that is turned on before there is a message
+    /// waits for the message, unless the button of the form `was_clicked`.
+    pub(super) fn save(&self, asks: &mut BusinessWork, was_clicked: bool) {
+        if self.enabled && self.settings.shortcut_id <= 0 && !was_clicked {
+            return;
+        }
+        let settings = if self.enabled {
             GreetingSettings {
                 recipients: self.settings.recipients.clone(),
                 no_activity_days: self.no_activity_days,
@@ -268,17 +255,34 @@ impl GreetingView {
         } else {
             GreetingSettings::default()
         };
-        match backend.save_greeting_settings(payload) {
-            Ok(()) => Some(if self.enabled {
-                format!(
-                    "Greeting saved ({} days inactivity).",
-                    self.no_activity_days
-                )
-            } else {
-                "Greeting message disabled.".to_owned()
-            }),
-            Err(e) => tg_app_core::user_error::business_auto_message(&e).into_text(),
-        }
+        let told = if self.enabled {
+            format!(
+                "Greeting saved ({} days inactivity).",
+                self.no_activity_days
+            )
+        } else {
+            "Greeting message disabled.".to_owned()
+        };
+        asks.ask_again(
+            Task::Greeting,
+            move |backend| {
+                let result = backend.save_greeting_settings(settings.clone());
+                (settings, result)
+            },
+            move |host, (settings, result), is_newest| match result {
+                Ok(()) => {
+                    host.snapshot.greeting = settings;
+                    Note::done(told)
+                }
+                Err(raw) => {
+                    // The rest stays in the form, to be saved again.
+                    if is_newest && !(was_clicked && host.greeting_view.enabled) {
+                        host.greeting_view.enabled = host.snapshot.greeting.is_enabled();
+                    }
+                    Note::failure(user_error::business_auto_message(&raw), &raw)
+                }
+            },
+        );
     }
 }
 
@@ -324,17 +328,24 @@ impl AwayMessageView {
         }
     }
 
+    /// Whether both forms say the same. The shortcut is looked up by its name, so it does not count.
+    pub(super) fn is_same_form(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && (!self.enabled
+                || self.schedule == other.schedule
+                    && self.settings.recipients == other.settings.recipients
+                    && self.settings.offline_only == other.settings.offline_only)
+    }
+
     /// Renders the Away Message screen.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         away_msg_count: usize,
         available_users: &[BusinessUserRef],
-        backend: &mut dyn BusinessBackend,
+        asks: &mut BusinessWork,
         palette: &Palette,
-    ) -> Option<AutomationAction> {
-        let mut action = None;
-
+    ) {
         business_section_intro(
             ui,
             "ZZ",
@@ -353,14 +364,13 @@ impl AwayMessageView {
                     Some("Automatically reply during your away schedule."),
                     &mut self.enabled,
                     palette,
-                ) && let Some(msg) = self.save_to_backend(backend)
-                {
-                    action = Some(AutomationAction::Toast(msg));
+                ) {
+                    self.save(asks, false);
                 }
             });
 
         if !self.enabled {
-            return action;
+            return;
         }
 
         section_divider(ui, palette);
@@ -408,17 +418,7 @@ impl AwayMessageView {
                     palette.window_sub_text_fg,
                 );
                 if resp.clicked() {
-                    match backend.emplace_shortcut("away") {
-                        Ok(sc) => {
-                            self.settings.shortcut_id = sc.id;
-                            action = Some(AutomationAction::EditShortcut(sc.id));
-                        }
-                        Err(e) => {
-                            action = Some(AutomationAction::Toast(
-                                tg_app_core::user_error::toast_error("automations", &e),
-                            ))
-                        }
-                    }
+                    open_shortcut(asks, "away");
                 }
             });
 
@@ -557,25 +557,26 @@ impl AwayMessageView {
                 );
 
                 ui.add_space(12.0);
-                if primary_button(
+                if asking_button(
                     ui,
                     "Save Away Settings",
                     palette.window_bg_active,
                     palette.window_fg_active,
                     38.0,
-                )
-                .clicked()
-                    && let Some(msg) = self.save_to_backend(backend)
-                {
-                    action = Some(AutomationAction::Toast(msg));
+                    asks.is_busy(Task::Away),
+                ) {
+                    self.save(asks, true);
                 }
             });
-
-        action
     }
 
-    fn save_to_backend(&mut self, backend: &mut dyn BusinessBackend) -> Option<String> {
-        let payload = if self.enabled {
+    /// Saves the settings that are shown. A switch that is turned on before there is a message
+    /// waits for the message, unless the button of the form `was_clicked`.
+    pub(super) fn save(&self, asks: &mut BusinessWork, was_clicked: bool) {
+        if self.enabled && self.settings.shortcut_id <= 0 && !was_clicked {
+            return;
+        }
+        let settings = if self.enabled {
             AwaySettings {
                 recipients: self.settings.recipients.clone(),
                 schedule: self.schedule,
@@ -585,15 +586,64 @@ impl AwayMessageView {
         } else {
             AwaySettings::default()
         };
-        match backend.save_away_settings(payload) {
-            Ok(()) => Some(if self.enabled {
-                "Away message settings saved.".to_owned()
-            } else {
-                "Away message disabled.".to_owned()
-            }),
-            Err(e) => tg_app_core::user_error::business_auto_message(&e).into_text(),
-        }
+        let told = if self.enabled {
+            "Away message settings saved."
+        } else {
+            "Away message disabled."
+        };
+        asks.ask_again(
+            Task::Away,
+            move |backend| {
+                let result = backend.save_away_settings(settings.clone());
+                (settings, result)
+            },
+            move |host, (settings, result), is_newest| match result {
+                Ok(()) => {
+                    host.snapshot.away = settings;
+                    Note::done(told)
+                }
+                Err(raw) => {
+                    // The rest stays in the form, to be saved again.
+                    if is_newest && !(was_clicked && host.away_view.enabled) {
+                        host.away_view.enabled = host.snapshot.away.is_enabled();
+                    }
+                    Note::failure(user_error::business_auto_message(&raw), &raw)
+                }
+            },
+        );
     }
+}
+
+/// Opens the messages of the greeting or of the away message; the shortcut they are in is made
+/// first when there is none.
+fn open_shortcut(asks: &mut BusinessWork, name: &'static str) {
+    asks.ask(
+        Task::NewShortcut,
+        move |backend| backend.emplace_shortcut(name),
+        move |host, result, _| match result {
+            Ok(shortcut) => {
+                let id = shortcut.id;
+                let (screen, slot) = if name == "hello" {
+                    let slot = &mut host.greeting_view.settings.shortcut_id;
+                    (BusinessScreen::Greeting, slot)
+                } else {
+                    let slot = &mut host.away_view.settings.shortcut_id;
+                    (BusinessScreen::Away, slot)
+                };
+                *slot = id;
+                host.quick_replies_view.shortcuts.insert(id, shortcut);
+                // The person may have gone to another page meanwhile.
+                if host.active_screen() == screen {
+                    host.open_shortcut_editor(id);
+                }
+                None
+            }
+            Err(raw) => {
+                let text = user_error::toast_error("automations", &raw);
+                Note::failure(UserFacingError::Toast(text), &raw)
+            }
+        },
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -633,10 +683,10 @@ impl ChatbotsView {
         &mut self,
         ui: &mut Ui,
         available_users: &[BusinessUserRef],
-        backend: &mut dyn BusinessBackend,
+        asks: &mut BusinessWork,
         palette: &Palette,
-    ) -> Option<String> {
-        let mut toast = None;
+    ) {
+        let is_saving = asks.is_busy(Task::Chatbots);
 
         business_section_intro(
             ui,
@@ -685,27 +735,22 @@ impl ChatbotsView {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if pill_button(
+                                        if asking_pill(
                                             ui,
                                             "Disconnect",
                                             with_alpha(palette.attention_fg, 0.14),
                                             palette.attention_fg,
                                             None,
-                                        )
-                                        .clicked()
-                                        {
+                                            is_saving,
+                                        ) {
+                                            let before = self.settings.clone();
                                             self.settings.bot = None;
                                             self.settings.permissions =
                                                 ChatbotsPermissions::default();
                                             self.username_query.clear();
                                             self.search_result = BotSearchResult::default();
-                                            if backend.save_chatbots(self.settings.clone()).is_ok()
-                                            {
-                                                toast = Some(format!(
-                                                    "Disconnected @{}",
-                                                    bot.username
-                                                ));
-                                            }
+                                            let done = format!("Disconnected @{}", bot.username);
+                                            self.save(asks, Some(before), done);
                                         }
                                     },
                                 );
@@ -720,7 +765,15 @@ impl ChatbotsView {
                             .desired_width(ui.available_width()),
                     );
                     if resp.changed() {
-                        self.search_result = backend.search_business_bots(&self.username_query);
+                        self.search_result = BotSearchResult::default();
+                        search_bot(asks, self.username_query.clone());
+                    }
+                    if asks.is_busy(Task::BotSearch) {
+                        ui.label(
+                            egui::RichText::new(tg_lang::tr::lng_profile_loading())
+                                .size(12.0)
+                                .color(palette.window_sub_text_fg),
+                        );
                     }
                     ui.add_space(8.0);
 
@@ -782,25 +835,21 @@ impl ChatbotsView {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if pill_button(
+                                                    if asking_pill(
                                                         ui,
                                                         "Add",
                                                         palette.window_bg_active,
                                                         Color32::WHITE,
                                                         None,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        let name = cand.name.clone();
+                                                        is_saving,
+                                                    ) {
+                                                        let before = self.settings.clone();
+                                                        let done = format!(
+                                                            "{} connected as your business bot.",
+                                                            cand.name
+                                                        );
                                                         self.settings.bot = Some(cand);
-                                                        if backend
-                                                            .save_chatbots(self.settings.clone())
-                                                            .is_ok()
-                                                        {
-                                                            toast = Some(format!(
-                                                                "{name} connected as your business bot."
-                                                            ));
-                                                        }
+                                                        self.save(asks, Some(before), done);
                                                     }
                                                 },
                                             );
@@ -879,24 +928,77 @@ impl ChatbotsView {
                     ui.add_space(6.0);
                 }
 
-                if primary_button(
+                if asking_button(
                     ui,
                     "Save Chatbot Settings",
                     palette.window_bg_active,
                     palette.window_fg_active,
                     38.0,
-                )
-                .clicked()
-                {
-                    match backend.save_chatbots(self.settings.clone()) {
-                        Ok(()) => toast = Some("Chatbot permissions and access saved.".to_owned()),
-                        Err(e) => toast = tg_app_core::user_error::business_chatbot(&e).into_text(),
-                    }
+                    is_saving,
+                ) {
+                    let done = "Chatbot permissions and access saved.".to_owned();
+                    self.save(asks, None, done);
                 }
             });
-
-        toast
     }
+
+    /// Saves the settings that are shown. `before`: what to show again when the server refuses;
+    /// without it the form keeps what was set.
+    pub(super) fn save(
+        &self,
+        asks: &mut BusinessWork,
+        before: Option<ChatbotsSettings>,
+        done: String,
+    ) {
+        let settings = self.settings.clone();
+        asks.ask(
+            Task::Chatbots,
+            move |backend| {
+                let result = backend.save_chatbots(settings.clone());
+                (settings, result)
+            },
+            move |host, (settings, result), _| match result {
+                Ok(()) => {
+                    host.snapshot.chatbots = settings;
+                    Note::done(done)
+                }
+                Err(raw) => {
+                    if let Some(before) = before {
+                        // What was set meanwhile stays in the form.
+                        let form = &mut host.chatbots_view.settings;
+                        form.bot = before.bot;
+                        if form.permissions == settings.permissions {
+                            form.permissions = before.permissions;
+                        }
+                        if form.recipients == settings.recipients {
+                            form.recipients = before.recipients;
+                        }
+                    }
+                    Note::failure(user_error::business_chatbot(&raw), &raw)
+                }
+            },
+        );
+    }
+}
+
+/// Looks for the bot that is typed. What was typed meanwhile is looked for after it.
+pub(super) fn search_bot(asks: &mut BusinessWork, query: String) {
+    asks.ask(
+        Task::BotSearch,
+        move |backend| {
+            let found = backend.search_business_bots(&query);
+            (query, found)
+        },
+        |host, (query, found), _| {
+            let typed = &host.chatbots_view.username_query;
+            if *typed == query {
+                host.chatbots_view.search_result = found;
+            } else {
+                search_bot(&mut host.asks, typed.clone());
+            }
+            None
+        },
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -904,7 +1006,7 @@ impl ChatbotsView {
 // -----------------------------------------------------------------------------
 
 /// Draft state for Create / Edit Chat Link box (`EditChatLinkBox`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatLinkDraft {
     /// Existing URL when editing (`None` when creating a new link).
     pub editing_url: Option<String>,
@@ -942,7 +1044,7 @@ impl ChatLinksView {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        backend: &mut dyn BusinessBackend,
+        asks: &mut BusinessWork,
         palette: &Palette,
     ) -> Option<String> {
         let mut toast = None;
@@ -1013,9 +1115,11 @@ impl ChatLinksView {
                                     .size(11.5)
                                     .color(palette.window_sub_text_fg),
                             );
+                            let is_saving = asks.is_busy(Task::ChatLink);
                             ui.add(
                                 egui::TextEdit::multiline(&mut draft.message)
                                     .desired_rows(2)
+                                    .interactive(!is_saving)
                                     .hint_text(
                                         "Message text prefilled when a customer opens this link",
                                     )
@@ -1029,50 +1133,21 @@ impl ChatLinksView {
                             );
                             ui.add(
                                 egui::TextEdit::singleline(&mut draft.title)
+                                    .interactive(!is_saving)
                                     .hint_text("e.g. Instagram Bio, Packaging QR")
                                     .desired_width(ui.available_width()),
                             );
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
-                                if pill_button(
+                                if asking_pill(
                                     ui,
                                     "Save Link",
                                     palette.window_bg_active,
                                     palette.window_fg_active,
                                     None,
-                                )
-                                .clicked()
-                                {
-                                    let res = match &draft.editing_url {
-                                        Some(url) => backend.edit_chat_link(
-                                            url,
-                                            &draft.title,
-                                            &draft.message,
-                                        ),
-                                        None => {
-                                            backend.create_chat_link(&draft.title, &draft.message)
-                                        }
-                                    };
-                                    match res {
-                                        Ok(saved) => {
-                                            if let Some(existing) =
-                                                self.links.iter_mut().find(|l| l.link == saved.link)
-                                            {
-                                                *existing = saved;
-                                            } else {
-                                                self.links.insert(0, saved);
-                                            }
-                                            keep_open = false;
-                                            toast = Some("Chat link saved.".to_owned());
-                                        }
-                                        Err(e) => {
-                                            toast = tg_app_core::user_error::business_silent(
-                                                "account.editBusinessChatLink",
-                                                &e,
-                                            )
-                                            .into_text();
-                                        }
-                                    }
+                                    is_saving,
+                                ) {
+                                    save_link(asks, draft.clone());
                                 }
                                 if pill_button(
                                     ui,
@@ -1231,15 +1306,14 @@ impl ChatLinksView {
                                         message: item.message.clone(),
                                     });
                                 }
-                                if pill_button(
+                                if asking_pill(
                                     ui,
                                     "Delete",
                                     with_alpha(palette.attention_fg, 0.14),
                                     palette.attention_fg,
                                     None,
-                                )
-                                .clicked()
-                                {
+                                    asks.is_busy(Task::DeleteChatLink),
+                                ) {
                                     to_delete = Some(item.link.clone());
                                 }
                             });
@@ -1247,11 +1321,8 @@ impl ChatLinksView {
                     ui.add_space(6.0);
                 }
 
-                if let Some(url) = to_delete
-                    && backend.delete_chat_link(&url).is_ok()
-                {
-                    self.links.retain(|l| l.link != url);
-                    toast = Some("Chat link deleted.".to_owned());
+                if let Some(url) = to_delete {
+                    delete_link(asks, url);
                 }
             });
 
@@ -1266,6 +1337,63 @@ impl ChatLinksView {
 
         toast
     }
+}
+
+/// Saves a new or a changed link. The form closes when the server has it.
+pub(super) fn save_link(asks: &mut BusinessWork, draft: ChatLinkDraft) {
+    asks.ask(
+        Task::ChatLink,
+        move |backend| {
+            let result = match &draft.editing_url {
+                Some(url) => backend.edit_chat_link(url, &draft.title, &draft.message),
+                None => backend.create_chat_link(&draft.title, &draft.message),
+            };
+            (draft, result)
+        },
+        |host, (draft, result), _| {
+            let view = &mut host.chat_links_view;
+            match result {
+                Ok(saved) => {
+                    let mut links = view.links.iter_mut();
+                    if let Some(existing) = links.find(|link| link.link == saved.link) {
+                        *existing = saved;
+                    } else {
+                        view.links.insert(0, saved);
+                    }
+                    // Another form may be open by now.
+                    if view.draft.as_ref() == Some(&draft) {
+                        view.draft = None;
+                    }
+                    Note::done("Chat link saved.")
+                }
+                Err(raw) => {
+                    let site = "account.editBusinessChatLink";
+                    Note::failure(user_error::business_silent(site, &raw), &raw)
+                }
+            }
+        },
+    );
+}
+
+/// Deletes a link. It goes from the list when the server agreed.
+fn delete_link(asks: &mut BusinessWork, url: String) {
+    asks.ask(
+        Task::DeleteChatLink,
+        move |backend| {
+            let result = backend.delete_chat_link(&url);
+            (url, result)
+        },
+        |host, (url, result), _| match result {
+            Ok(()) => {
+                host.chat_links_view.links.retain(|link| link.link != url);
+                Note::done("Chat link deleted.")
+            }
+            Err(raw) => {
+                let site = "account.deleteBusinessChatLink";
+                Note::failure(user_error::business_silent(site, &raw), &raw)
+            }
+        },
+    );
 }
 
 fn paint_qr_preview(painter: &egui::Painter, rect: Rect, url: &str) {

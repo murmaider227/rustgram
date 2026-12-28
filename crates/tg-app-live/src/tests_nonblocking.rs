@@ -91,8 +91,11 @@ fn a_new_message_moves_its_chat_version_and_the_chat_list_version() {
         .expect("message");
         s.insert_message(msg);
     });
-    assert!(wait_until(|| live.chat_version(peer()) > chat0));
-    assert!(tg_app_core::dialogs::backend::DialogsBackend::dialogs_version(&live) > list0);
+    // Two counters, one after the other.
+    assert!(wait_until(|| {
+        live.chat_version(peer()) > chat0
+            && tg_app_core::dialogs::backend::DialogsBackend::dialogs_version(&live) > list0
+    }));
 }
 
 /// Chat with messages 50..=52 loaded at the bottom; the server holds 40..=49 before them and

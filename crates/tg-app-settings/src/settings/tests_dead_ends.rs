@@ -10,7 +10,7 @@ use tg_lang::tr;
 use super::mock::MockSettingsBackend;
 use super::{SettingsController, SettingsSection};
 
-const ONE_COLUMN: ColumnLayout = ColumnLayout {
+pub(super) const ONE_COLUMN: ColumnLayout = ColumnLayout {
     filters_width: 0,
     body_width: 520,
     dialogs_width: 0,

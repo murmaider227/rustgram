@@ -10,9 +10,10 @@ use egui::{
 use tg_lang::tr;
 use tg_payments::premium::{BoostStatus, GiveawayState, LevelLimits, PremiumSubscriptionOption};
 
+use crate::payments::asking::{asking_button, asking_pill};
 use crate::payments::backend::{
     BoostsGiveawayBundle, GiveawayInfoItem, PaymentsBackend, PremiumInvoicePreview,
-    PremiumPromoBundle,
+    PremiumPromoBundle, ask_payments,
 };
 use crate::payments::giveaways_ui::{CreateGiveawayPanel, ReplaceBoostPanel};
 use crate::payments::marketplace_backend::StarGiftsMarketplaceBackend;
@@ -22,6 +23,9 @@ use crate::payments::ui_helpers::{
     section_divider, subsection_title, thin_divider, with_alpha,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::stand_in::types::{MsgId, PeerId};
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 /// Telegram Premium promo view-model & renderer (`settings/sections/settings_premium.cpp`).
 pub struct PremiumView {
@@ -35,6 +39,13 @@ pub struct PremiumView {
     pub invoice_preview: Option<PremiumInvoicePreview>,
     /// Optional error returned when loading the read-only invoice preview.
     pub invoice_error: Option<String>,
+    work: ViewWork<Self>,
+}
+
+impl HasWork for PremiumView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
 }
 
 impl PremiumView {
@@ -47,7 +58,44 @@ impl PremiumView {
             expanded_feature: Some(0),
             invoice_preview: None,
             invoice_error: None,
+            work: ViewWork::default(),
         }
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+    }
+
+    fn preview(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        option: PremiumSubscriptionOption,
+    ) -> Option<String> {
+        ask_payments(
+            self,
+            backend,
+            Asks::List,
+            "preview",
+            move |backend| backend.preview_premium_invoice(&option),
+            |view, answer| match answer {
+                Ok(preview) => {
+                    let told = format!(
+                        "Loaded read-only invoice preview #{} ({}).",
+                        preview.form_id, preview.total_label
+                    );
+                    view.invoice_error = None;
+                    view.invoice_preview = Some(preview);
+                    Some(told)
+                }
+                Err(raw) => {
+                    view.invoice_preview = None;
+                    view.invoice_error = Some(user_error::box_error("premium", &raw));
+                    Some(user_error::toast_error("premium", &raw))
+                }
+            },
+        )
     }
 
     /// Returns the currently selected [`PremiumSubscriptionOption`], if any.
@@ -75,7 +123,7 @@ impl PremiumView {
     pub fn show_with_backend(
         &mut self,
         ui: &mut Ui,
-        backend: &dyn PaymentsBackend,
+        backend: &mut dyn PaymentsBackend,
         palette: &Palette,
     ) -> Option<String> {
         self.show_inner(ui, Some(backend), palette)
@@ -84,10 +132,10 @@ impl PremiumView {
     fn show_inner(
         &mut self,
         ui: &mut Ui,
-        backend: Option<&dyn PaymentsBackend>,
+        backend: Option<&mut dyn PaymentsBackend>,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
+        let mut toast = self.settle().pop();
 
         // Gradient hero header
         let header_w = ui.available_width().max(260.0);
@@ -233,25 +281,12 @@ impl PremiumView {
                 // Subscribe button loads a read-only `payments.getPaymentForm` invoice preview
                 // (never auto-purchasing).
                 let btn_label = self.subscribe_button_label();
-                if primary_button(ui, &btn_label, PREMIUM_PURPLE, Color32::WHITE, 40.0).clicked()
+                let (fill, fg) = (PREMIUM_PURPLE, Color32::WHITE);
+                if asking_button(ui, &self.work, "preview", &btn_label, fill, fg, 40.0).clicked()
                     && let Some(opt) = self.selected_option().cloned()
                 {
                     if let Some(be) = backend {
-                        match be.preview_premium_invoice(&opt) {
-                            Ok(preview) => {
-                                toast = Some(format!(
-                                    "Loaded read-only invoice preview #{} ({}).",
-                                    preview.form_id, preview.total_label
-                                ));
-                                self.invoice_error = None;
-                                self.invoice_preview = Some(preview);
-                            }
-                            Err(err) => {
-                                self.invoice_preview = None;
-                                self.invoice_error = Some(tg_app_core::user_error::box_error("premium", &err));
-                                toast = Some(tg_app_core::user_error::toast_error("premium", &err));
-                            }
-                        }
+                        toast = self.preview(be, opt);
                     } else {
                         let preview = PremiumInvoicePreview {
                             form_id: 0,
@@ -506,9 +541,32 @@ pub struct BoostsGiveawaysView {
     pub pending_boost_slot: Option<i32>,
     /// Optional inline error if `premium.applyBoost` failed.
     pub boost_error: Option<String>,
+    /// The channel, and the giveaway in it, the screen was opened for.
+    pub target: Option<(PeerId, Option<MsgId>)>,
+    work: ViewWork<Self>,
+}
+
+impl HasWork for BoostsGiveawaysView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+
+    fn settle(&mut self) -> Vec<String> {
+        let ends = self.work.take_ends();
+        let mut notes: Vec<String> = ends.into_iter().filter_map(|end| end(self)).collect();
+        notes.extend(self.create_giveaway.settle());
+        notes.extend(self.replace_boost.settle());
+        notes
+    }
 }
 
 impl BoostsGiveawaysView {
+    /// Takes back the question whether to boost; `false` when it is not asked.
+    pub(super) fn go_back(&mut self) -> bool {
+        self.boost_error = None;
+        self.pending_boost_slot.take().is_some()
+    }
+
     /// Creates a [`BoostsGiveawaysView`] from `bundle`.
     #[must_use]
     pub fn new(bundle: BoostsGiveawayBundle) -> Self {
@@ -521,7 +579,54 @@ impl BoostsGiveawaysView {
             show_replace_boost: false,
             pending_boost_slot: None,
             boost_error: None,
+            target: None,
+            work: ViewWork::default(),
         }
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle() && self.create_giveaway.is_settled() && self.replace_boost.is_settled()
+    }
+
+    fn boost(&mut self, backend: &mut dyn PaymentsBackend, slot: i32) -> Option<String> {
+        let title = self.bundle.channel_title.clone();
+        let target = self.target;
+        let name = title.clone();
+        ask_payments(
+            self,
+            backend,
+            Asks::Change,
+            "boost",
+            move |backend| {
+                if let Some((channel, giveaway)) = target {
+                    backend.set_boosts_target(channel, giveaway);
+                }
+                backend.apply_channel_boost(&title, &[slot])
+            },
+            move |view, answer| match answer {
+                Ok(updated) => {
+                    // Without a status only the slots came: the channel did not fall to level 0.
+                    if updated.boost_status == BoostStatus::default() {
+                        view.bundle.my_slots = updated.my_slots;
+                    } else {
+                        view.bundle = updated;
+                    }
+                    if view.pending_boost_slot == Some(slot) {
+                        view.pending_boost_slot = None;
+                    }
+                    view.boost_error = None;
+                    Some(format!("Boosted {name} using slot #{slot}."))
+                }
+                Err(raw) => {
+                    if view.pending_boost_slot == Some(slot) {
+                        view.boost_error = Some(user_error::box_error("premium", &raw));
+                    }
+                    Some(user_error::toast_error("premium", &raw))
+                }
+            },
+        )
     }
 
     /// Computes normalized progress (`0.0..=1.0`) toward the next boost level.
@@ -609,7 +714,7 @@ impl BoostsGiveawaysView {
         now: i32,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
+        let mut toast = self.settle().pop();
         let ov = self.bundle.boost_status.overview.clone();
         let target_progress = Self::boost_level_progress(&self.bundle.boost_status);
         let progress = if ui.style().animation_time <= 0.0 {
@@ -799,33 +904,18 @@ impl BoostsGiveawaysView {
                                     }
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        if pill_button(
+                                        if asking_pill(
                                             ui,
+                                            &self.work,
+                                            "boost",
                                             "Confirm Boost",
-                                            PREMIUM_PURPLE,
-                                            Color32::WHITE,
+                                            (PREMIUM_PURPLE, Color32::WHITE),
                                             None,
                                         )
                                         .clicked()
                                         {
-                                            if let Some(ref mut be) = payments {
-                                                match be.apply_channel_boost(
-                                                    &channel_title,
-                                                    &[slot_id],
-                                                ) {
-                                                    Ok(updated) => {
-                                                        self.bundle = updated;
-                                                        self.pending_boost_slot = None;
-                                                        self.boost_error = None;
-                                                        toast = Some(format!(
-                                                            "Boosted {channel_title} using slot #{slot_id}."
-                                                        ));
-                                                    }
-                                                    Err(err) => {
-                                                        self.boost_error = Some(tg_app_core::user_error::box_error("premium", &err));
-                                                        toast = Some(tg_app_core::user_error::toast_error("premium", &err));
-                                                    }
-                                                }
+                                            if let Some(ref mut backend) = payments {
+                                                toast = self.boost(&mut **backend, slot_id);
                                             } else {
                                                 self.boost_error = Some(
                                                     "Payments backend is unavailable to apply boost."
@@ -856,7 +946,11 @@ impl BoostsGiveawaysView {
         // Action toggles for Create Giveaway & Replace Boost boxes
         let mp_opt = marketplace.or_else(|| payments.and_then(|p| p.as_marketplace_backend()));
         if let Some(mp) = mp_opt {
-            let channel_title = self.bundle.channel_title.clone();
+            // Another channel or group can have the same title.
+            let channel = match self.target {
+                Some((channel, _)) => format!("peer:{}", channel.0),
+                None => self.bundle.channel_title.clone(),
+            };
             Frame::NONE
                 .inner_margin(Margin::symmetric(margin_h, 6))
                 .show(ui, |ui| {
@@ -912,9 +1006,7 @@ impl BoostsGiveawaysView {
 
                     if self.show_create_giveaway {
                         ui.add_space(8.0);
-                        if let Some(msg) =
-                            self.create_giveaway
-                                .show(ui, &channel_title, now, mp, palette)
+                        if let Some(msg) = self.create_giveaway.show(ui, &channel, now, mp, palette)
                         {
                             toast = Some(msg);
                         }
@@ -922,8 +1014,7 @@ impl BoostsGiveawaysView {
 
                     if self.show_replace_boost {
                         ui.add_space(8.0);
-                        if let Some(msg) = self.replace_boost.show(ui, &channel_title, mp, palette)
-                        {
+                        if let Some(msg) = self.replace_boost.show(ui, &channel, mp, palette) {
                             toast = Some(msg);
                         }
                     }

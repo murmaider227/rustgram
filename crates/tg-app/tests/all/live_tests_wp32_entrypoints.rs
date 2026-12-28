@@ -537,7 +537,8 @@ fn kittest_edit_bot_info_click_path_and_rpc() {
             .map(std::mem::discriminant)
     );
     assert_eq!(
-        fake.invoked_count(tl_fns::bots::GetBotInfo::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::bots::GetBotInfo::CONSTRUCTOR_ID)),
         1
     );
 
@@ -554,7 +555,8 @@ fn kittest_edit_bot_info_click_path_and_rpc() {
     box_answered(&mut harness);
 
     assert_eq!(
-        fake.invoked_count(tl_fns::bots::SetBotInfo::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::bots::SetBotInfo::CONSTRUCTOR_ID)),
         1
     );
     assert!(harness.state().box_host().is_empty());
@@ -668,15 +670,18 @@ fn kittest_moderate_messages_context_menu_and_rpc() {
     box_answered(&mut harness);
 
     assert_eq!(
-        fake.invoked_count(tl_fns::channels::DeleteMessages::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::channels::DeleteMessages::CONSTRUCTOR_ID)),
         1
     );
     assert_eq!(
-        fake.invoked_count(tl_fns::channels::ReportSpam::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::channels::ReportSpam::CONSTRUCTOR_ID)),
         1
     );
     assert_eq!(
-        fake.invoked_count(tl_fns::channels::EditBanned::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::channels::EditBanned::CONSTRUCTOR_ID)),
         1
     );
     assert!(harness.state().box_host().is_empty());
@@ -782,11 +787,13 @@ fn kittest_chat_import_menu_select_file_and_rpc() {
     box_answered(&mut harness);
 
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::CheckHistoryImport::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::CheckHistoryImport::CONSTRUCTOR_ID)),
         1
     );
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::CheckHistoryImportPeer::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::CheckHistoryImportPeer::CONSTRUCTOR_ID)),
         1
     );
     match harness.state().box_host().top_kind() {
@@ -803,11 +810,13 @@ fn kittest_chat_import_menu_select_file_and_rpc() {
     box_answered(&mut harness);
 
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::InitHistoryImport::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::InitHistoryImport::CONSTRUCTOR_ID)),
         1
     );
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::StartHistoryImport::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::StartHistoryImport::CONSTRUCTOR_ID)),
         1
     );
     match harness.state().box_host().top_kind() {
@@ -886,7 +895,8 @@ fn kittest_addstyle_deeplink_opens_preview_ai_tone_and_saves() {
 
     ctrl.open_link("tg://addstyle?slug=pirate_mode");
     assert_eq!(
-        fake.invoked_count(tl_fns::aicompose::GetTone::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::aicompose::GetTone::CONSTRUCTOR_ID)),
         1
     );
     match ctrl.box_host().top_kind() {
@@ -903,9 +913,14 @@ fn kittest_addstyle_deeplink_opens_preview_ai_tone_and_saves() {
 
     // Click "Next Example" -> invokes `aicompose.getToneExample`.
     harness.get_by_label("Next Example").click();
-    step_n(&mut harness, 3);
+    crate::send_wait::wait_screen(&mut harness, "the example", |harness| {
+        harness
+            .query_by_label_contains("Hoist the sails and ship it!")
+            .is_some()
+    });
     assert_eq!(
-        fake.invoked_count(tl_fns::aicompose::GetToneExample::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::aicompose::GetToneExample::CONSTRUCTOR_ID)),
         1
     );
     if let Some(BoxKind::PreviewAiTone(preview)) = harness.state().box_host().top_kind() {
@@ -917,9 +932,13 @@ fn kittest_addstyle_deeplink_opens_preview_ai_tone_and_saves() {
 
     // Click "Add Style" -> invokes `aicompose.saveTone` and pops modal.
     harness.get_by_label("Add Style").click();
-    step_n(&mut harness, 3);
+    crate::send_wait::wait_screen(&mut harness, "the end of the box", |harness| {
+        fake.invoked_count(tl_fns::aicompose::SaveTone::CONSTRUCTOR_ID) == 1
+            && harness.state().box_host().is_empty()
+    });
     assert_eq!(
-        fake.invoked_count(tl_fns::aicompose::SaveTone::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::aicompose::SaveTone::CONSTRUCTOR_ID)),
         1
     );
     assert!(harness.state().box_host().is_empty());
@@ -963,7 +982,8 @@ fn kittest_giftcode_deeplink_confirm_and_apply_rpc() {
 
     ctrl.open_link("https://t.me/giftcode/TEST_GIFT_90");
     assert_eq!(
-        fake.invoked_count(tl_fns::payments::CheckGiftCode::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::payments::CheckGiftCode::CONSTRUCTOR_ID)),
         1
     );
     match ctrl.box_host().top_kind() {
@@ -985,7 +1005,8 @@ fn kittest_giftcode_deeplink_confirm_and_apply_rpc() {
     harness.get_by_label("Redeem Gift").click();
     step_n(&mut harness, 3);
     assert_eq!(
-        fake.invoked_count(tl_fns::payments::ApplyGiftCode::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::payments::ApplyGiftCode::CONSTRUCTOR_ID)),
         1
     );
     assert!(harness.state().box_host().is_empty());
@@ -1013,7 +1034,8 @@ fn kittest_giftcode_deeplink_confirm_and_apply_rpc() {
     assert!(harness.state().box_host().is_empty());
     assert!(harness.state().layer_stack().is_layer_shown());
     assert_eq!(
-        fake.invoked_count(tl_fns::payments::ApplyGiftCode::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::payments::ApplyGiftCode::CONSTRUCTOR_ID)),
         1
     );
 
@@ -1092,8 +1114,14 @@ fn unique_gift_deeplink_routes_to_star_gifts_overlay() {
     payments_host
         .open_deep_link_request(PaymentsScreen::StarGifts, Some("PlushPepe-42"))
         .expect("unique gift opens");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while payments_host.is_waiting() && std::time::Instant::now() < deadline {
+        payments_host.settle();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     assert_eq!(
-        fake.invoked_count(tl_fns::payments::GetUniqueStarGift::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::payments::GetUniqueStarGift::CONSTRUCTOR_ID)),
         1
     );
     assert_eq!(payments_host.active_screen(), PaymentsScreen::StarGifts);
@@ -1147,7 +1175,8 @@ fn kittest_oauth_deeplink_request_accept_and_decline_rpc() {
 
     crate::send_wait::open_link(&mut ctrl, "tg://oauth?token=fake_oauth_tok_1");
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::RequestUrlAuth::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::RequestUrlAuth::CONSTRUCTOR_ID)),
         1
     );
     assert!(matches!(
@@ -1163,7 +1192,8 @@ fn kittest_oauth_deeplink_request_accept_and_decline_rpc() {
     crate::send_wait::link_answered(harness.state_mut());
 
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::AcceptUrlAuth::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::AcceptUrlAuth::CONSTRUCTOR_ID)),
         1
     );
     assert!(harness.state().box_host().is_empty());
@@ -1212,7 +1242,8 @@ fn kittest_oauth_deeplink_request_accept_and_decline_rpc() {
         (count > 0).then_some(())
     });
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::DeclineUrlAuth::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::DeclineUrlAuth::CONSTRUCTOR_ID)),
         1
     );
     assert!(harness.state().box_host().is_empty());
@@ -1272,7 +1303,8 @@ fn kittest_phone_and_bank_card_click_handlers() {
 
     ctrl.open_link("tel:+1 555 010 1234");
     assert_eq!(
-        fake.invoked_count(tl_fns::contacts::ResolvePhone::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::contacts::ResolvePhone::CONSTRUCTOR_ID)),
         1
     );
     match ctrl.box_host().top_kind() {
@@ -1328,7 +1360,8 @@ fn kittest_phone_and_bank_card_click_handlers() {
         .state_mut()
         .open_link("bankcard:4000 1234 5678 9010");
     assert_eq!(
-        fake.invoked_count(tl_fns::payments::GetBankCardData::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::payments::GetBankCardData::CONSTRUCTOR_ID)),
         1
     );
     match harness.state().box_host().top_kind() {

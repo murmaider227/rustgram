@@ -236,11 +236,23 @@ pub fn is_allowed_embed_url(url: &str, allowed_hosts: &[String]) -> bool {
     })
 }
 
-/// Formats a Unix timestamp (seconds) as a deterministic UTC long date string
-/// (e.g. `"November 22, 2026"`). Returns `None` for non-positive timestamps.
+static DATE_TEXT: std::sync::OnceLock<fn(i32) -> String> = std::sync::OnceLock::new();
+
+/// Installs `langDateTimeFull` of the program: this crate knows neither its language nor its time
+/// zone. The first one stays.
+pub fn set_date_text(text: fn(i32) -> String) {
+    let _ = DATE_TEXT.set(text);
+}
+
+/// The date of a page or a block (`DateText`, `iv/iv_rich_page.cpp`): what [`set_date_text`] says,
+/// and without it an English date in UTC (e.g. `"November 22, 2026"`). Returns `None` for
+/// non-positive timestamps.
 pub fn format_utc_date(unix_seconds: i32) -> Option<String> {
     if unix_seconds <= 0 {
         return None;
+    }
+    if let Some(text) = DATE_TEXT.get() {
+        return Some(text(unix_seconds));
     }
     let days = i64::from(unix_seconds).div_euclid(86_400);
     let (year, month, day) = civil_from_days(days);

@@ -175,6 +175,16 @@ impl TabbedPanel {
         self.anim_start = None;
     }
 
+    /// One step back: the search or a question in the panel, then the panel. `false` when it is
+    /// not open.
+    pub fn escape(&mut self, now_secs: f64) -> bool {
+        let open = self.is_open();
+        if open && !self.selector.escape() {
+            self.hide_animated(now_secs);
+        }
+        open
+    }
+
     /// Starts the animated hide transition (`TabbedPanel::hideAnimated`).
     pub fn hide_animated(&mut self, now_secs: f64) {
         if matches!(
@@ -353,6 +363,10 @@ impl TabbedPanel {
         }
         ensure_tdesktop_fonts(ctx);
         ctx.data_mut(|d| d.insert_temp(Id::unique(DOCKED_PANEL_FLAG), false));
+
+        // Over a box it comes before the box; in the chat it has its place in the order there.
+        let _over = tg_ui::over::is_covered(ctx)
+            .then(|| tg_ui::over::Over::strip(ctx, "tg_tabbed_panel_area"));
 
         let now = ctx.input(|i| i.time);
         let progress = self.current_progress(now);

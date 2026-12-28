@@ -226,6 +226,7 @@ impl MockBusinessBackend {
         ];
 
         let snapshot = BusinessOverviewSnapshot {
+            missing: Vec::new(),
             account_name: "Northwind Studio".to_owned(),
             account_username: "northwind_studio".to_owned(),
             account_phone_display: "+1 555 010 0199".to_owned(),

@@ -8,6 +8,7 @@
 //! `Telegram/SourceFiles/mtproto/mtp_instance.cpp` (`configLoadDone`), and
 //! `Telegram/SourceFiles/core/local_url_handlers.cpp` (`SetLanguage`).
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,9 @@ use tg_app_core::settings::backend::build_switch_confirmation_prompt;
 
 /// Default timeout for synchronous langpack RPC operations invoked from UI callbacks.
 const LANGPACK_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the strings of a language may take: less than the whole request, which would end in the
+/// middle of the switch.
+const LANGUAGE_LIMIT: Duration = Duration::from_secs(8);
 
 /// Outcome of handling a `tg://setlanguage` or `t.me/setlanguage/...` link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,10 +408,23 @@ impl LiveLangPackHandle {
     /// locks in English and persists to `tdata` so it is not offered again (`showOfferSwitchBox`
     /// cancel branch in `lang_cloud_manager.cpp:365-369`).
     pub fn dismiss_pending_prompt(&self) {
+        if let Ok(mut snap) = self.inner.snapshot.lock() {
+            snap.pending_prompt = None;
+        }
         let inner = Arc::clone(&self.inner);
-        block_on_runtime(self.inner.runtime.tokio_handle(), async move {
+        self.change_later(async move {
             dismiss_pending_prompt_async(&inner).await;
         });
+    }
+
+    /// Changes something here that has to wait while a language loads: the window does not wait.
+    fn change_later(&self, change: impl Future<Output = ()> + Send + 'static) {
+        let runtime = self.inner.runtime.tokio_handle();
+        if crate::box_work::may_wait() {
+            block_on_runtime(runtime, change);
+        } else {
+            runtime.spawn(change);
+        }
     }
 
     /// Async version of [`Self::dismiss_pending_prompt`].
@@ -434,7 +451,10 @@ impl LiveLangPackHandle {
     pub fn remove_recent_language(&self, lang_code: &str) {
         let inner = Arc::clone(&self.inner);
         let code = lang_code.to_owned();
-        block_on_runtime(self.inner.runtime.tokio_handle(), async move {
+        if let Ok(mut snap) = self.inner.snapshot.lock() {
+            snap.recent_languages.retain(|l| l.id != code);
+        }
+        self.change_later(async move {
             let mut core = inner.core.lock().await;
             core.recent_languages.retain(|l| l.id != code);
             if let Some(ref tdata) = core.tdata_dir
@@ -581,6 +601,46 @@ async fn fetch_languages_async(
     Ok(infos)
 }
 
+/// Switches with `switch` and waits for the strings. When they do not come the program keeps the
+/// language it had: the other one without its strings would be half English.
+async fn load_language(
+    core: &mut LiveLangPackCore,
+    client: &mut RpcLangCloudClient<ErasedRpcClient>,
+    switch: impl FnOnce(
+        &mut CloudManager,
+        &mut LangInstance,
+        &mut RpcLangCloudClient<ErasedRpcClient>,
+    ) -> Vec<CloudAction>,
+) -> Result<Vec<CloudAction>, String> {
+    let LiveLangPackCore {
+        manager, instance, ..
+    } = core;
+    let mut before = LangInstance::new();
+    before.copy_from(instance);
+    let mut actions = switch(manager, instance, client);
+    let loaded = tokio::time::timeout(LANGUAGE_LIMIT, client.poll_pending(manager, instance)).await;
+    let failure = match loaded {
+        Ok(Ok(more)) => {
+            actions.extend(more);
+            client.take_last_error()
+        }
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(_) => {
+            for pack in [Pack::Current, Pack::Base] {
+                manager.on_pack_request_failed(pack);
+            }
+            Some("the language did not load in time".to_owned())
+        }
+    };
+    match failure {
+        None => Ok(actions),
+        Some(error) => {
+            instance.copy_from(&before);
+            Err(error)
+        }
+    }
+}
+
 async fn apply_language_async(
     inner: &LiveLangPackInner,
     lang_code: &str,
@@ -612,51 +672,36 @@ async fn apply_language_async(
 
     // Look up the language descriptor in cached cloud languages, or fetch it via
     // `langpack.getLanguage` if not in the official list (e.g. unofficial/custom cloud pack).
-    let mut initial_actions = if let Some(info) = core.manager.find_language_info(code).cloned() {
-        let descriptor = info.to_language();
-        let LiveLangPackCore {
-            manager, instance, ..
-        } = &mut *core;
-        manager.switch_to_language(instance, &descriptor, &mut client)
-    } else if code == default_language_id() {
-        let default_lang = Language::default_english();
-        let LiveLangPackCore {
-            manager, instance, ..
-        } = &mut *core;
-        manager.switch_to_language(instance, &default_lang, &mut client)
-    } else {
-        let LiveLangPackCore {
-            manager, instance, ..
-        } = &mut *core;
-        manager.switch_to_language_id(instance, code, &mut client)
-    };
-
-    let polled_actions = {
-        let LiveLangPackCore {
-            manager, instance, ..
-        } = &mut *core;
-        client
-            .poll_pending(manager, instance)
-            .await
-            .map_err(|e| e.to_string())?
-    };
-    initial_actions.extend(polled_actions);
-
+    let known = core.manager.find_language_info(code);
+    let known = known.map(LangPackLanguageInfo::to_language);
+    let known = known.or_else(|| (code == default_language_id()).then(Language::default_english));
+    let switched = load_language(
+        &mut core,
+        &mut client,
+        |manager, instance, client| match &known {
+            Some(language) => manager.switch_to_language(instance, language, client),
+            None => manager.switch_to_language_id(instance, code, client),
+        },
+    );
+    let actions = switched.await;
     let reinit = client.take_reinit_requested();
-    let rpc_err = client.take_last_error();
-    let not_found = initial_actions
+    let actions = match actions {
+        Ok(actions) => actions,
+        Err(error) => {
+            refresh_snapshot(inner, &core, reinit);
+            return Err(error);
+        }
+    };
+    let not_found = actions
         .iter()
         .any(|a| matches!(a, CloudAction::LanguageNotFound));
-    process_cloud_actions(inner, &mut core, initial_actions, Some(code)).await;
+    process_cloud_actions(inner, &mut core, actions, Some(code)).await;
     sync_to_global_if_enabled(inner, &core.instance);
     refresh_snapshot(inner, &core, reinit);
     inner.bridge.notify_ui();
 
     if not_found {
         return Err(tr::lng_language_not_found());
-    }
-    if let Some(err) = rpc_err {
-        return Err(err);
     }
 
     Ok(Language {
@@ -836,9 +881,10 @@ async fn confirm_pending_prompt_async(
     let mut client = RpcLangCloudClient::new(rpc);
     let mut core = inner.core.lock().await;
 
-    let target_lang = match core.pending_prompt.take() {
+    let prompt = core.pending_prompt.take();
+    let target_lang = match &prompt {
         Some(LanguagePrompt::ConfirmLinkSwitch { info, .. }) => Some(info.to_language()),
-        Some(LanguagePrompt::SuggestedLanguage { language, .. }) => Some(language),
+        Some(LanguagePrompt::SuggestedLanguage { language, .. }) => Some(language.clone()),
         _ => None,
     };
 
@@ -847,25 +893,26 @@ async fn confirm_pending_prompt_async(
         return Ok(None);
     };
 
-    let actions = {
-        let LiveLangPackCore {
-            manager, instance, ..
-        } = &mut *core;
-        let mut acts = manager.finalize_switch(instance, &language, &mut client);
-        let polled = client
-            .poll_pending(manager, instance)
-            .await
-            .map_err(|e| e.to_string())?;
-        acts.extend(polled);
-        acts
-    };
-
+    let switched = load_language(&mut core, &mut client, |manager, instance, client| {
+        manager.finalize_switch(instance, &language, client)
+    });
+    let actions = switched.await;
     let reinit = client.take_reinit_requested();
-    process_cloud_actions(inner, &mut core, actions, Some(&language.id)).await;
-    sync_to_global_if_enabled(inner, &core.instance);
-    refresh_snapshot(inner, &core, reinit);
-    inner.bridge.notify_ui();
-    Ok(Some(language))
+    match actions {
+        Ok(actions) => {
+            process_cloud_actions(inner, &mut core, actions, Some(&language.id)).await;
+            sync_to_global_if_enabled(inner, &core.instance);
+            refresh_snapshot(inner, &core, reinit);
+            inner.bridge.notify_ui();
+            Ok(Some(language))
+        }
+        Err(error) => {
+            // The question stays for another try.
+            core.pending_prompt = prompt;
+            refresh_snapshot(inner, &core, reinit);
+            Err(error)
+        }
+    }
 }
 
 async fn dismiss_pending_prompt_async(inner: &LiveLangPackInner) {

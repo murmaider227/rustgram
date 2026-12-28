@@ -21,6 +21,12 @@ pub trait BusinessBackend: Send {
     /// Loads the full Telegram Business & Premium snapshot.
     fn load_overview(&self) -> Result<BusinessOverviewSnapshot, String>;
 
+    /// Whether the functions here wait for a server. Such a backend is asked on a thread of its
+    /// own.
+    fn asks_a_server(&self) -> bool {
+        false
+    }
+
     /// Toggles simulated Telegram Premium membership state (for testing Free vs Premium flows).
     fn set_premium_enabled(&mut self, enabled: bool) -> Result<(), String>;
 

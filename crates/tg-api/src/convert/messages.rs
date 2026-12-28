@@ -845,6 +845,7 @@ pub fn message_from_tl(tl_msg: &tl_enums::Message, self_id: UserId) -> Option<Me
                 reply_markup: None,
                 saved_peer_id: None,
                 restrictions: None,
+                factcheck: None,
             })
         }
         tl_enums::Message::Message(m) => {
@@ -962,6 +963,25 @@ pub fn message_from_tl(tl_msg: &tl_enums::Message, self_id: UserId) -> Option<Me
                 reply_markup,
                 saved_peer_id: m.saved_peer_id.as_ref().map(peer_id_from_tl),
                 restrictions: None,
+                factcheck: m.factcheck.as_ref().map(|note| {
+                    let tl_enums::FactCheck::FactCheck(note) = note;
+                    Box::new(tg_data::MessageFactcheck {
+                        country: note.country.clone(),
+                        text: note.text.as_ref().map(|text| {
+                            let tl_enums::TextWithEntities::TextWithEntities(text) = text;
+                            tg_data::TextWithEntities {
+                                text: text.text.clone(),
+                                entities: entities_from_tl_for_text(
+                                    &text.text,
+                                    &text.entities,
+                                    self_id,
+                                ),
+                            }
+                        }),
+                        hash: note.hash,
+                        need_check: note.need_check,
+                    })
+                }),
             };
             message.set_restrictions(super::peers::restriction_reasons_from_tl(
                 m.restriction_reason.as_deref(),

@@ -39,12 +39,15 @@ use tracing::{debug, warn};
 use crate::background_sends::{MediaSend, MediaSource, section_place};
 use crate::bridge::LiveBridgeState;
 use crate::convert::{
-    from_data_msg, from_data_peer, message_to_history_message, now_unix_i32, peer_display_title,
-    to_data_msg, to_data_peer, ui_text_to_data_text, ui_text_to_tl_entities,
+    from_data_msg, from_data_peer, message_to_history_message, now_unix_i32, to_data_msg,
+    to_data_peer, ui_text_to_data_text, ui_text_to_tl_entities,
 };
+use crate::history_sections::make_reply_to_message;
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::optimistic_send::SendResolution;
-use crate::session::{LiveSession, make_input_reply_to};
+use crate::optimistic_send::local_reply;
+use crate::preview_text::peer_real_name;
+use crate::session::LiveSession;
 use tg_app_core::core_types::misc::transform_dynamic_image;
 use tg_app_core::history::backend::{
     DocumentAttachment, HistoryBackend, HistoryMedia, HistoryMessage, MediaUploadStatus,
@@ -352,7 +355,7 @@ pub struct SendMediaOptions {
     /// Optional replied-to message id.
     pub reply_to: Option<MsgId>,
     /// Optional quoted passage within `reply_to`.
-    pub reply_quote: Option<String>,
+    pub reply_quote: Option<ReplyQuote>,
     /// Send silently without notification sound.
     pub silent: bool,
     /// Optional scheduled send Unix timestamp.
@@ -376,7 +379,7 @@ impl SendMediaOptions {
     pub(crate) fn of(action: &SendAction) -> Self {
         Self {
             reply_to: action.reply_to,
-            reply_quote: action.reply_quote.as_ref().map(|q| q.text.clone()),
+            reply_quote: action.reply_quote.clone(),
             silent: action.silent,
             schedule_date: action.schedule_date,
             send_as: action.send_as,
@@ -1957,7 +1960,7 @@ fn fallback_sent_history_message(
             id: from_data_msg(msg_id),
             peer_id,
             from_id: from_data_peer(self_pid),
-            sender_name: peer_display_title(s, self_pid),
+            sender_name: peer_real_name(s, self_pid),
             date_unix: now_unix_i32(),
             outgoing: true,
             is_post: false,
@@ -2240,20 +2243,16 @@ impl LiveSession {
         options: &SendMediaOptions,
     ) -> Result<(PeerId, Option<tl_enums::InputReplyTo>), String> {
         self.check_place(options.thread)?;
-        let quote = options.reply_quote.clone();
+        let quote = options.reply_quote.as_ref();
         Ok(match options.thread {
             None | Some(ThreadKey::Main(_)) => {
-                let reply = options.reply_to.map(|id| make_input_reply_to(id, quote));
-                (peer_id, reply)
-            }
-            thread => {
-                let quote = quote.map(|text| ReplyQuote {
-                    text,
-                    entities: Vec::new(),
-                    offset_utf16: 0,
+                let reply = self.read_session(|s| {
+                    let answered = options.reply_to?;
+                    Some(make_reply_to_message(answered.0, None, quote, s))
                 });
-                self.resolve_thread_send_target(peer_id, thread, options.reply_to, quote.as_ref())
+                (peer_id, self.reply_at_home(to_data_peer(peer_id), reply))
             }
+            thread => self.resolve_thread_send_target(peer_id, thread, options.reply_to, quote),
         })
     }
 
@@ -2346,7 +2345,8 @@ impl LiveSession {
         let local_id = self.sends.next_local_id();
         let local_full = DataFullMsgId::new(data_peer, local_id);
         let caption = ui_text_to_data_text(&options.caption);
-        let reply_to = options.reply_to;
+        let reply_to = options.reply_to.map(to_data_msg);
+        let reply_quote = options.reply_quote.clone();
         let silent = options.silent;
         let effect_id = options.effect_id;
         let random_id = send.random_id;
@@ -2364,10 +2364,7 @@ impl LiveSession {
                 .insert(MessageFlags::OUTGOING | MessageFlags::BEING_SENT);
             local.flags.set(MessageFlags::SILENT, silent);
             local.effect_id = effect_id.map(tg_data::EffectId);
-            local.reply_to = reply_to.map(|id| tg_data::ReplyInfo {
-                reply_to_msg_id: Some(to_data_msg(id)),
-                ..tg_data::ReplyInfo::default()
-            });
+            local.reply_to = local_reply(s, data_peer, reply_to, reply_quote.as_ref());
             s.register_random_id(random_id, local_full);
             s.insert_message(local);
             s.message(local_full)
@@ -2645,9 +2642,11 @@ impl LiveSession {
         let send_as = options
             .send_as
             .and_then(|pid| resolve_input_peer_sync(self, pid));
-        let reply_to = options
-            .reply_to
-            .map(|mid| make_input_reply_to(mid, options.reply_quote.clone()));
+        let quote = options.reply_quote.as_ref();
+        let reply_to = read_session_sync(self, |s| {
+            Some(make_reply_to_message(options.reply_to?.0, None, quote, s))
+        });
+        let reply_to = self.reply_at_home(to_data_peer(peer_id), reply_to);
 
         let has_per_item_caption = items.iter().any(|i| i.caption.is_some());
         let prepared_captions: Vec<(String, Vec<tl_enums::MessageEntity>)> =
@@ -2959,7 +2958,7 @@ pub(super) fn send_history_media_extended(
     let opts = SendMediaOptions {
         caption: request.text,
         reply_to: request.reply_to,
-        reply_quote: request.reply_quote.map(|q| q.text),
+        reply_quote: request.reply_quote,
         silent: request.silent,
         schedule_date: request.schedule_date,
         send_as: request.send_as,

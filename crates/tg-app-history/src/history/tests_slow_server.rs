@@ -13,20 +13,20 @@ use super::tests_tgb3161_corner_buttons::open_group_of_30;
 use super::tests_wp79_live_history::{FakeRpcClient, render_frame, start_live_fixture};
 use super::*;
 
-const SOON: Duration = Duration::from_secs(10);
-const TARGET: MsgId = MsgId(29);
+pub(super) const SOON: Duration = Duration::from_secs(10);
+pub(super) const TARGET: MsgId = MsgId(29);
 
-struct View {
+pub(super) struct View {
     _runtime: tokio::runtime::Runtime,
-    rpc: FakeRpcClient,
-    live: LiveSession,
-    group: PeerId,
-    ctx: Context,
-    widget: HistoryWidget,
-    now: f64,
+    pub(super) rpc: FakeRpcClient,
+    pub(super) live: LiveSession,
+    pub(super) group: PeerId,
+    pub(super) ctx: Context,
+    pub(super) widget: HistoryWidget,
+    pub(super) now: f64,
 }
 
-fn open_chat() -> View {
+pub(super) fn open_chat() -> View {
     let (runtime, rpc, live, _, group) = start_live_fixture(100);
     open_group_of_30(&rpc);
     let mut view = View {
@@ -45,13 +45,13 @@ fn open_chat() -> View {
 }
 
 impl View {
-    fn frame(&mut self) {
+    pub(super) fn frame(&mut self) {
         self.now += 0.05;
         let (live, group) = (&mut self.live, self.group);
         render_frame(&self.ctx, &mut self.widget, live, group, self.now, true);
     }
 
-    fn click(&mut self, event: InnerEvent) {
+    pub(super) fn click(&mut self, event: InnerEvent) {
         let info = self.live.peer_info(self.group).expect("group");
         let now_ms = (self.now * 1000.0) as u64;
         let ctx = self.ctx.clone();
@@ -68,12 +68,12 @@ impl View {
         assert!(action.is_none());
     }
 
-    fn message(&self) -> HistoryMessage {
+    pub(super) fn message(&self) -> HistoryMessage {
         let found = self.widget.find_loaded_message(TARGET);
         found.expect("loaded message").clone()
     }
 
-    fn toast(&self) -> Option<String> {
+    pub(super) fn toast(&self) -> Option<String> {
         self.widget
             .status_toast
             .as_ref()
@@ -81,7 +81,7 @@ impl View {
     }
 
     /// Frames until the note is on screen.
-    fn wait_for_toast(&mut self, wanted: &str) {
+    pub(super) fn wait_for_toast(&mut self, wanted: &str) {
         let deadline = std::time::Instant::now() + SOON;
         while !self.toast().is_some_and(|toast| toast.contains(wanted)) {
             let now = self.toast();

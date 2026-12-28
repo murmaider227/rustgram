@@ -411,6 +411,7 @@ impl Wp58Harness {
 
 #[test]
 fn peer_colors_and_profile_colors_hash_cache_and_levels() {
+    let _background = crate::window_waits::as_background();
     let h = Wp58Harness::start();
 
     h.rpc.enqueue_ok(
@@ -628,6 +629,7 @@ fn peer_colors_and_profile_colors_hash_cache_and_levels() {
 
 #[test]
 fn cloud_themes_save_install_and_unique_gift_chat_themes() {
+    let _background = crate::window_waits::as_background();
     let h = Wp58Harness::start();
 
     // Regression: `account.installTheme` always sets `format = Some("tdesktop")` even when
@@ -790,6 +792,7 @@ fn cloud_themes_save_install_and_unique_gift_chat_themes() {
 
 #[test]
 fn share_theme_backdrops_and_set_share_theme() {
+    let _background = crate::window_waits::as_background();
     let h = Wp58Harness::start();
 
     h.rpc.enqueue_ok(
@@ -956,6 +959,7 @@ fn share_theme_backdrops_and_set_share_theme() {
 
 #[test]
 fn channel_restrict_sponsored_messages_rpc() {
+    let _background = crate::window_waits::as_background();
     let h = Wp58Harness::start();
     let chan = Wp58Harness::channel_peer();
     h.live.set_stats_target_peer(chan);
@@ -1011,6 +1015,7 @@ fn channel_restrict_sponsored_messages_rpc() {
 
 #[test]
 fn chatlist_leave_suggestions_rpc() {
+    let _background = crate::window_waits::as_background();
     let h = Wp58Harness::start();
 
     let returned_peers = vec![
@@ -1054,6 +1059,7 @@ fn chatlist_leave_suggestions_rpc() {
 
 #[test]
 fn confirm_phone_code_and_error_handling() {
+    let _background = crate::window_waits::as_background();
     let mut h = Wp58Harness::start();
 
     h.rpc.enqueue_ok(
@@ -1121,6 +1127,7 @@ fn confirm_phone_code_and_error_handling() {
 
 #[test]
 fn confirm_bot_connection_and_support_contact_rpcs() {
+    let _background = crate::window_waits::as_background();
     let mut h = Wp58Harness::start();
 
     // Cached bot with access_hash -> single `account.confirmBotConnection` call
@@ -1396,6 +1403,7 @@ fn main_profile_tab_suggest_birthday_and_report_profile_photo_rpcs() {
 
 #[test]
 fn business_conformance_hours_location_intro_and_timezones() {
+    let _background = crate::window_waits::as_background();
     let mut h = Wp58Harness::start();
 
     // Seed `load_overview` responses (full user with business details + timezones)
@@ -1759,6 +1767,7 @@ fn business_conformance_hours_location_intro_and_timezones() {
 
 #[test]
 fn business_conformance_greeting_away_links_and_chatbots() {
+    let _background = crate::window_waits::as_background();
     let mut h = Wp58Harness::start();
 
     // 1. Greeting message: regression check (enabled with shortcut_id=0 must NOT clear server!)
@@ -2042,6 +2051,7 @@ fn business_conformance_greeting_away_links_and_chatbots() {
 /// A new quick reply exists only here until its first message (`ShortcutMessages::updateShortcuts`).
 #[test]
 fn a_new_quick_reply_stays_until_its_first_message_exists() {
+    let _background = crate::window_waits::as_background();
     type GetReplies = tl_fns::messages::GetQuickReplies;
     let mut h = Wp58Harness::start();
     let replies = |list: Vec<(i32, &str)>| {

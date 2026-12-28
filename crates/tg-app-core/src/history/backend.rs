@@ -1137,11 +1137,11 @@ impl HistoryMessage {
         truncate_chars(&combined, 72)
     }
 
-    /// Formats the `HH:MM` timestamp from `date_unix`.
+    /// The short time from `date_unix`.
     #[must_use]
     pub fn formatted_time(&self) -> String {
         let dt = tg_history::LocalDateTime::from_unix_local(i64::from(self.date_unix));
-        format!("{:02}:{:02}", dt.hour, dt.minute)
+        tg_history::datetime::format_time_short(dt)
     }
 }
 
@@ -1569,6 +1569,23 @@ pub struct ChatSearchPage {
 pub type PhotoReader = Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>;
 
 pub trait HistoryBackend: Send {
+    /// Tells sessions apart: an answer goes only to the account that asked.
+    fn chat_account(&self) -> u64 {
+        0
+    }
+
+    /// Runs `job` on another thread, after the earlier ones about the same `chat`. A session that
+    /// has no server gives the job back: the caller runs it at once.
+    ///
+    /// Views use [`crate::info::later::Later::ask_in_chat`].
+    fn run_in_chat(
+        &self,
+        _chat: Option<PeerId>,
+        job: crate::info::later::ChatJob,
+    ) -> Option<crate::info::later::ChatJob> {
+        Some(job)
+    }
+
     /// Version of what the read methods return for `peer`'s chat view (`peer_info`, the slices,
     /// pinned bar, typing, drafts, ...): it changes whenever their result may have changed, so a
     /// caller may keep the last result while the version stays the same. Read it *before* the
@@ -1828,6 +1845,11 @@ pub trait HistoryBackend: Send {
             Some(field) => self.load_local_field(field),
             None => self.load_rich_draft(place.thread),
         }
+    }
+
+    /// The quote a message that was not sent answers, with its formatting and its place.
+    fn quote_of_unsent(&self, _peer_id: PeerId, _msg_id: MsgId) -> Option<ReplyQuote> {
+        None
     }
 
     /// Drops the draft of `place` after its text was sent.
@@ -2264,6 +2286,11 @@ pub trait HistoryBackend: Send {
         Vec::new()
     }
 
+    /// Whether the entries of the admin log for `filter` are on their way.
+    fn admin_log_state(&self, _peer_id: PeerId, _filter: &AdminLogFilter) -> ListState {
+        ListState::Ready
+    }
+
     /// Returns administrators selectable in the Admin Log Filter box.
     fn admin_log_admins(&self, _peer_id: PeerId) -> Vec<AdminLogAdmin> {
         Vec::new()
@@ -2357,9 +2384,19 @@ pub trait HistoryBackend: Send {
         None
     }
 
+    /// Whether the preview of a link is on its way: it is asked for again then.
+    fn is_link_preview_loading(&self, _url: &str) -> bool {
+        false
+    }
+
     /// Resolves a link preview card for `url`.
     fn resolve_link_preview(&self, _url: &str) -> Option<LinkPreviewData> {
         None
+    }
+
+    /// Whether the results of an inline bot are on their way: they are asked for again then.
+    fn is_inline_query_loading(&self, _bot_username: &str, _query: &str) -> bool {
+        false
     }
 
     /// Queries an inline bot (`@bot_username query`) for results.
@@ -2476,6 +2513,11 @@ pub trait HistoryBackend: Send {
             total,
             next_offset,
         })
+    }
+
+    /// Whether the days of a month are on their way, or did not come.
+    fn calendar_state(&self, _peer_id: PeerId, _year: i32, _month: u32) -> ListState {
+        ListState::Ready
     }
 
     /// Loads per-day message counts & anchor message IDs for `(year, month)` inside `peer_id`
@@ -2644,6 +2686,11 @@ pub trait HistoryBackend: Send {
                 accent_rgb: e.accent_rgb,
             })
             .collect()
+    }
+
+    /// Whether the animation of an effect is on its way.
+    fn is_effect_loading(&self, _effect_id: u64) -> bool {
+        false
     }
 
     /// Returns a Lottie JSON payload for `effect_id` (downloaded from `effect_animation_id` /
@@ -3830,6 +3877,10 @@ pub trait Layer233ExtrasBackend {
 
     /// Returns the cached fact-check for `(peer_id, msg_id)`, if present.
     fn cached_factcheck(&self, peer_id: PeerId, msg_id: MsgId) -> Option<FactCheckData>;
+
+    /// The post is on screen: its fact check is asked for in the background when only its
+    /// existence is known (`Factchecks::requestFor`).
+    fn want_factcheck(&self, _peer_id: PeerId, _msg_id: MsgId) {}
 
     /// Returns whether the current account may edit fact-checks (`appConfig.can_edit_factcheck`).
     fn can_edit_factcheck_config(&self) -> bool;

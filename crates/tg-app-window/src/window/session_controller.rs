@@ -322,7 +322,12 @@ impl SessionController {
             }) {
                 self.stack.truncate(pos);
                 way = SectionWay::Backward;
-            } else if self.active_peer == peer_id {
+            } else if self.active_peer == peer_id
+                || matches!(
+                    self.main_section,
+                    Some(SectionMemento::PeerInfo { peer_id: p, .. }) if p == peer_id
+                )
+            {
                 way = if self.main_section.is_some() {
                     SectionWay::Backward
                 } else {
@@ -449,7 +454,10 @@ impl SessionController {
             self.save_current_in_stack(&memento, params.drop_same_from_stack);
         }
 
-        if let Some(peer) = memento.peer_id() {
+        // A page about somebody lies over the chat (`Info::LayerWidget`): the chat stays.
+        if !matches!(memento, SectionMemento::PeerInfo { .. })
+            && let Some(peer) = memento.peer_id()
+        {
             self.active_peer = peer;
         }
         self.main_section = Some(memento);
@@ -470,13 +478,31 @@ impl SessionController {
     ///
     /// Mirrors `SessionNavigation::showPeerInfo` + `MainWidget::showNewSection`.
     pub fn show_peer_info(&mut self, peer_id: PeerId, params: SectionShow) {
+        self.show_info_tab(peer_id, InfoTab::Overview, params);
+    }
+
+    /// Opens someone from a mention, a list of members or a name (`SessionNavigation::showPeerInfo`).
+    /// `own` is the own account: it is a person there, while [`Self::show_peer_info`] of it is
+    /// Saved Messages (`Info::Memento::Default`).
+    pub fn show_person(&mut self, peer_id: PeerId, own: Option<PeerId>, params: SectionShow) {
+        let tab = if own == Some(peer_id) {
+            InfoTab::Person
+        } else {
+            InfoTab::Overview
+        };
+        self.show_info_tab(peer_id, tab, params);
+    }
+
+    /// Opens "My Profile" (`Info::Stories::MakeMyProfile`), over the chat when there is room.
+    pub fn show_my_profile(&mut self, own: PeerId) {
+        self.show_info_layer(own, InfoTab::MyProfile);
+    }
+
+    fn show_info_tab(&mut self, peer_id: PeerId, tab: InfoTab, params: SectionShow) {
         if peer_id.is_zero() {
             return;
         }
-        let memento = SectionMemento::PeerInfo {
-            peer_id,
-            tab: InfoTab::Overview,
-        };
+        let memento = SectionMemento::PeerInfo { peer_id, tab };
         if self.can_show_third_section_without_resize() {
             self.columns.set_third_section_info_enabled(true);
             self.update_layout(self.last_layout.body_width + self.last_layout.filters_width);
@@ -508,15 +534,16 @@ impl SessionController {
     /// profile becomes the main section, which the window draws as `Info::LayerWidget` over the
     /// chat once it is at least `LayerWidget::MinimalSupportedWidth` wide.
     pub fn show_peer_info_layer(&mut self, peer_id: PeerId) {
+        self.show_info_layer(peer_id, InfoTab::Overview);
+    }
+
+    fn show_info_layer(&mut self, peer_id: PeerId, tab: InfoTab) {
         if peer_id.is_zero() {
             return;
         }
         // A layer does not slide the chat under it.
         self.show_section(
-            SectionMemento::PeerInfo {
-                peer_id,
-                tab: InfoTab::Overview,
-            },
+            SectionMemento::PeerInfo { peer_id, tab },
             SectionShow {
                 animated: false,
                 ..SectionShow::forward()

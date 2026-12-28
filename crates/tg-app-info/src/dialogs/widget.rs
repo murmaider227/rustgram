@@ -118,6 +118,9 @@ pub fn detect_dialogs_shortcut(
     ctx: &egui::Context,
     search_has_focus: bool,
 ) -> Option<DialogsShortcut> {
+    if tg_ui::over::back_here(ctx) {
+        return Some(DialogsShortcut::Escape);
+    }
     ctx.input(|i| {
         let ctrl = i.modifiers.ctrl || i.modifiers.command;
         let alt = i.modifiers.alt;
@@ -156,9 +159,6 @@ pub fn detect_dialogs_shortcut(
         }
         if alt && i.key_pressed(Key::ArrowUp) {
             return Some(DialogsShortcut::PrevChat);
-        }
-        if i.key_pressed(Key::Escape) {
-            return Some(DialogsShortcut::Escape);
         }
         if i.key_pressed(Key::ArrowDown) {
             return Some(DialogsShortcut::MoveDown);
@@ -246,6 +246,8 @@ pub struct DialogsPanel {
     folders: VersionedRead<Vec<ChatFolder>>,
     /// The search field drawn this frame, `None` when the search bar is not shown.
     search_field_rect: Option<Rect>,
+    /// The id of the search field, once it was drawn.
+    search_field_id: Option<Id>,
     /// The last search results, by request and [`DialogsBackend::search_version`] (TGB-2921).
     search_cache: Option<SearchCache>,
     /// Times [`DialogsBackend::search_dialogs`] ran for the search view and its keys.
@@ -301,6 +303,7 @@ impl DialogsPanel {
             request_search_focus: false,
             folders: VersionedRead::default(),
             search_field_rect: None,
+            search_field_id: None,
             search_cache: None,
             search_reads: 0,
         }
@@ -659,6 +662,90 @@ impl DialogsPanel {
         )
     }
 
+    /// Whether the search field has the keyboard (`Dialogs::Widget::searchHasFocus`).
+    #[must_use]
+    pub fn search_has_focus(&self, ctx: &egui::Context) -> bool {
+        self.search_field_id
+            .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+    }
+
+    /// [`Self::search_has_focus`] before the keys of this frame: egui takes the focus from a field
+    /// on Escape before anything is drawn.
+    #[must_use]
+    pub fn search_had_focus(&self, ctx: &egui::Context) -> bool {
+        self.search_field_id
+            .is_some_and(|id| ctx.memory(|m| m.had_focus_last_frame(id)))
+    }
+
+    /// The key of the list that was pressed, for [`Self::apply_shortcut`]
+    /// (`Dialogs::Widget::keyPressEvent`): arrows, page keys and Enter. Enter opens nothing before
+    /// something was searched for or chosen (`Dialogs::Widget::submit`).
+    #[must_use]
+    pub fn list_key(&self, ctx: &egui::Context) -> Option<DialogsShortcut> {
+        let key = ctx.input(|i| {
+            if i.modifiers.any() {
+                return None;
+            }
+            [
+                (Key::ArrowDown, DialogsShortcut::MoveDown),
+                (Key::ArrowUp, DialogsShortcut::MoveUp),
+                (Key::PageDown, DialogsShortcut::PageDown),
+                (Key::PageUp, DialogsShortcut::PageUp),
+                (Key::Enter, DialogsShortcut::ActivateSelected),
+            ]
+            .into_iter()
+            .find_map(|(key, shortcut)| i.key_pressed(key).then_some(shortcut))
+        })?;
+        let chosen = if self.search_active {
+            !self.search_query.trim().is_empty() || self.search_state.keyboard_index.is_some()
+        } else {
+            self.inner.keyboard_selected_peer().is_some()
+        };
+        (key != DialogsShortcut::ActivateSelected || chosen).then_some(key)
+    }
+
+    /// With no chat open what is typed is searched for (`Dialogs::Widget::redirectKeyToSearch`,
+    /// `redirectImeToSearch`). Call while nobody has the keyboard, before the list is drawn.
+    pub fn type_into_search(&self, ctx: &egui::Context) {
+        let (Some(field), Some(id)) = (self.search_field_rect, self.search_field_id) else {
+            return;
+        };
+        let typed = ctx.input_mut(|i| {
+            let mut typed = false;
+            i.events.retain(|event| match event {
+                // A space only gives the search the keyboard.
+                egui::Event::Text(text) if text == " " => {
+                    typed = true;
+                    false
+                }
+                egui::Event::Text(text) | egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                    typed |= text != "?" && text.chars().any(|c| !c.is_control());
+                    true
+                }
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. })
+                | egui::Event::Paste(text) => {
+                    typed |= !text.is_empty();
+                    true
+                }
+                _ => true,
+            });
+            typed
+        });
+        if typed {
+            ctx.memory_mut(|m| m.request_focus(id));
+        } else {
+            // The input method has to be on for the first letter already.
+            ctx.output_mut(|out| {
+                out.ime.get_or_insert(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Normal,
+                    rect: field,
+                    cursor_rect: field,
+                    should_interrupt_composition: false,
+                });
+            });
+        }
+    }
+
     /// The search field drawn on the last frame, `None` when the search bar was not shown.
     #[must_use]
     pub const fn search_field_rect(&self) -> Option<Rect> {
@@ -692,6 +779,7 @@ impl DialogsPanel {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
         let search_input_id = ui.scope_id().with("tg_dialogs_search_input");
+        self.search_field_id = Some(search_input_id);
         let search_has_focus = ui.ctx().memory(|m| m.has_focus(search_input_id));
 
         if enable_shortcuts
@@ -1194,8 +1282,10 @@ impl DialogsPanel {
                         let edit_w = (ui.available_width() - clear_w).max(40.0);
                         let resp = ui.add_sized(
                             Vec2::new(edit_w, 24.0),
+                            // Enter opens what was found, and the search goes on when nothing was.
                             TextEdit::singleline(&mut self.search_query)
                                 .id(input_id)
+                                .return_key(None)
                                 .frame(Frame::NONE)
                                 .align(egui::Align2::LEFT_CENTER)
                                 .hint_text(tg_lang::tr::lng_dlg_filter()),

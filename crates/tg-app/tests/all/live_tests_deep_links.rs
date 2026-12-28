@@ -359,7 +359,8 @@ fn live_resolve_username_and_phone_route_to_chat_and_prefill_text() {
         "Hello Dave"
     );
     assert_eq!(
-        fake.invoked_count(tl_fns::contacts::ResolveUsername::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::contacts::ResolveUsername::CONSTRUCTOR_ID)),
         1
     );
 
@@ -381,7 +382,8 @@ fn live_resolve_username_and_phone_route_to_chat_and_prefill_text() {
         PeerId::from_user(eva_uid as u64)
     );
     assert_eq!(
-        fake.invoked_count(tl_fns::contacts::ResolvePhone::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::contacts::ResolvePhone::CONSTRUCTOR_ID)),
         1
     );
 
@@ -554,7 +556,8 @@ fn live_addlist_stickers_theme_bg_giftcode_nft_iv_and_unknown_fallback() {
     );
     crate::send_wait::open_link(&mut ctrl, "https://t.me/addstickers/AnimalsPack");
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::GetStickerSet::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::GetStickerSet::CONSTRUCTOR_ID)),
         1
     );
 
@@ -576,7 +579,8 @@ fn live_addlist_stickers_theme_bg_giftcode_nft_iv_and_unknown_fallback() {
     );
     crate::send_wait::open_link(&mut ctrl, "https://t.me/addtheme/NordDark");
     assert_eq!(
-        fake.invoked_count(tl_fns::account::GetTheme::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::account::GetTheme::CONSTRUCTOR_ID)),
         1
     );
 
@@ -591,7 +595,8 @@ fn live_addlist_stickers_theme_bg_giftcode_nft_iv_and_unknown_fallback() {
     );
     crate::send_wait::open_link(&mut ctrl, "https://t.me/bg/forest_wp");
     assert_eq!(
-        fake.invoked_count(tl_fns::account::GetWallPaper::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::account::GetWallPaper::CONSTRUCTOR_ID)),
         1
     );
 
@@ -613,7 +618,8 @@ fn live_addlist_stickers_theme_bg_giftcode_nft_iv_and_unknown_fallback() {
     );
     ctrl.open_link("https://t.me/giftcode/GIFT_90D");
     assert_eq!(
-        fake.invoked_count(tl_fns::payments::CheckGiftCode::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::payments::CheckGiftCode::CONSTRUCTOR_ID)),
         1
     );
 
@@ -653,7 +659,8 @@ fn live_addlist_stickers_theme_bg_giftcode_nft_iv_and_unknown_fallback() {
     ctrl.open_link("tg://future_feature?x=1");
     assert!(ctrl.layer_stack().is_layer_shown());
     assert_eq!(
-        fake.invoked_count(tl_fns::help::GetDeepLinkInfo::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::help::GetDeepLinkInfo::CONSTRUCTOR_ID)),
         1
     );
 
@@ -728,7 +735,8 @@ fn live_media_forward_item_and_open_in_external_app_work() {
         (fake.invoked_count(ctor) > 0).then_some(())
     });
     assert_eq!(
-        fake.invoked_count(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::messages::ForwardMessages::CONSTRUCTOR_ID)),
         1
     );
 
@@ -786,13 +794,22 @@ fn live_setlanguage_and_proxy_links_route_to_settings_and_add_proxy_box() {
     );
     ctrl.open_link("https://t.me/setlanguage/klingon_dl");
     assert_eq!(
-        fake.invoked_count(tl_fns::langpack::GetLanguage::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::langpack::GetLanguage::CONSTRUCTOR_ID)),
         1
     );
     let settings = ctrl
         .main_widget_mut()
         .settings_mut()
         .expect("SettingsController initialized by setlanguage link");
+    // The question comes with the answer of the server.
+    for _ in 0..1000 {
+        settings.settle();
+        if settings.language.pending_prompt.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(
         settings.current_section(),
         tg_app::settings::SettingsSection::Language

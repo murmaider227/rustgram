@@ -11,6 +11,7 @@ use tg_tl::{
 
 use super::tests_reply_targets::{FakeRpcClient, PEER_ID, build_live, tl_message, tl_user_peer};
 use crate::LiveSession;
+use crate::window_waits::in_background;
 use tg_app_core::settings::backend::{NotifyScope, SettingsBackend, SettingsRead};
 
 /// Simulated round trip of the fake server.
@@ -198,7 +199,7 @@ fn the_list_stories_are_hidden_from_is_the_one_of_the_server() {
     assert_eq!(rpc.calls::<tl_fns::contacts::GetBlocked>().len(), 2);
 
     // The limit covers the whole old list, or the server would keep the rest of it.
-    live.save_stories_blocklist(&[]).expect("saved");
+    in_background(|| live.save_stories_blocklist(&[])).expect("saved");
     let saved = rpc.calls::<tl_fns::contacts::SetBlocked>();
     assert_eq!(saved[0].limit, 120);
     assert_eq!(live.stories_blocklist(), Some(Vec::new()));
@@ -253,6 +254,8 @@ fn someone_hidden_while_the_hidden_list_loads_stays_hidden() {
     std::thread::sleep(ROUND_TRIP / 4);
     let person = DataPeerId::from_user(DataUserId(PEER_ID as u64));
     live.set_viewer_stories_blocked(person, true);
+    assert!(live.is_viewer_stories_blocked(person), "at once");
+    assert!(live.wait_stories(Duration::from_secs(10)));
     assert!(hidden.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(wait_for_blocklist(&live), [person]);
     assert!(live.is_viewer_stories_blocked(person));
@@ -300,7 +303,8 @@ fn a_hidden_list_that_was_not_saved_is_read_again() {
     let seven = DataPeerId::from_user(DataUserId(7));
     assert_eq!(wait_for_blocklist(&live), [seven]);
     let person = DataPeerId::from_user(DataUserId(PEER_ID as u64));
-    assert_eq!(live.save_stories_blocklist(&[seven, person]), Ok(false));
+    let saved = in_background(|| live.save_stories_blocklist(&[seven, person]));
+    assert_eq!(saved, Ok(false));
     assert_eq!(live.stories_blocklist(), None, "it may be half saved");
     assert_eq!(wait_for_blocklist(&live), [seven]);
     assert_eq!(rpc.calls::<tl_fns::contacts::GetBlocked>().len(), 2);

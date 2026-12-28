@@ -11,12 +11,16 @@ use tg_lang::tr;
 use tg_stats::format::MINUS_SIGN;
 use tg_stats::{
     ChartPalette, ChartViewType, CreditsAmount, EarnHistoryEntry, EarnOverviewRow, credits_to_usd,
-    earn_chart_view_type, earn_overview_rows, format_credits_amount_decimal, lang_day_month,
-    lang_day_month_year, lang_detailed_day_month, major_part_credits, minor_part_credits,
+    earn_chart_view_type, earn_overview_rows, format_credits_amount_decimal, major_part_credits,
+    minor_part_credits,
 };
 use tg_ui::tg_style::st;
 
-use crate::statistics::backend::{BotEarnBundle, ChannelEarnBundle, StatsBackend};
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
+
+use crate::payments::asking::paint_turning;
+use crate::statistics::backend::{BotEarnBundle, ChannelEarnBundle, StatsBackend, ask_stats};
 use crate::statistics::chart_widget::{ChartWidgetState, to_color32, to_color32_alpha};
 use crate::statistics::sections::{
     render_section_divider, render_section_header, render_show_more_button,
@@ -51,20 +55,29 @@ pub fn format_earn_entry_date(entry: &EarnHistoryEntry) -> String {
     if entry.failed {
         format!(
             "{} — {}",
-            lang_detailed_day_month(entry.date),
+            earn_date(entry.date),
             tr::lng_channel_earn_history_failed()
         )
     } else if entry.ads_proceeds_to_date > 0 {
         format!(
             "{} — {}",
-            lang_day_month(entry.date),
-            lang_day_month_year(entry.ads_proceeds_to_date)
+            earn_date(entry.date),
+            earn_date(entry.ads_proceeds_to_date)
         )
     } else if entry.pending {
         tr::lng_channel_earn_history_pending()
     } else {
-        lang_detailed_day_month(entry.date)
+        earn_date(entry.date)
     }
+}
+
+/// `FormatDate` (`info_channel_earn_list.cpp`): `langDayOfMonth` and the time.
+fn earn_date(at: i64) -> String {
+    let time = tg_history::datetime::LocalDateTime::from_unix_local(at);
+    tr::lng_group_call_starts_short_date(
+        &tg_app_core::dates::day_of_month(at),
+        &tg_history::datetime::format_time_short(time),
+    )
 }
 
 /// Formats a signed TON or Stars history amount string (e.g. `"+6.57 TON"`, `"−15.00 TON"`, `"+1,450 ★"`).
@@ -102,12 +115,27 @@ pub struct WithdrawalPromptState {
     pub url_result: Option<String>,
     /// Last RPC or validation error message.
     pub error: Option<String>,
+    work: ViewWork<Self>,
+    /// Counts how often the card was opened or closed: a link belongs to the one that asked.
+    card: u64,
 }
+
+impl HasWork for WithdrawalPromptState {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+/// The link of a withdrawal.
+const LINK: &str = "link";
+/// The next page of the history.
+const MORE: &str = "more";
 
 impl WithdrawalPromptState {
     /// Opens the 2FA withdrawal card for TON (`ton = true`) or Stars (`ton = false`).
     pub fn open_for(&mut self, ton: bool, default_stars_amount: Option<i64>) {
         self.open = true;
+        self.card += 1;
         self.ton = ton;
         self.password.clear();
         self.amount_input = default_stars_amount
@@ -118,37 +146,56 @@ impl WithdrawalPromptState {
         self.error = None;
     }
 
-    /// Submits the 2FA password to `backend.request_revenue_withdrawal_url(...)`.
-    pub fn submit(&mut self, backend: &dyn StatsBackend, is_bot: bool) -> Result<String, String> {
-        let amount = if self.ton {
+    /// Closes the card. A link that still comes is not shown.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.card += 1;
+        self.password.clear();
+    }
+
+    /// Submits the 2FA password to `backend.request_revenue_withdrawal_url(...)`; the link or the
+    /// error is in the card when the server has answered. Returns what to tell.
+    pub fn submit(&mut self, backend: &dyn StatsBackend, is_bot: bool) -> Option<String> {
+        let trimmed = self.amount_input.trim();
+        let amount = if self.ton || trimmed.is_empty() {
             None
         } else {
-            let trimmed = self.amount_input.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                match trimmed.parse::<i64>() {
-                    Ok(v) if v > 0 => Some(v),
-                    _ => {
-                        let err = "Enter a positive Stars amount to withdraw.".to_owned();
-                        self.error = Some(tg_app_core::user_error::box_error("earn", &err));
-                        return Err(err);
-                    }
+            match trimmed.parse::<i64>() {
+                Ok(v) if v > 0 => Some(v),
+                _ => {
+                    let error = "Enter a positive Stars amount to withdraw.";
+                    self.error = Some(error.to_owned()); // local error: a check of one field
+                    return self.error.clone();
                 }
             }
         };
-        match backend.request_revenue_withdrawal_url(is_bot, self.ton, amount, &self.password) {
-            Ok(url) => {
-                self.password.clear();
-                self.error = None;
-                self.url_result = Some(url.clone());
-                Ok(url)
-            }
-            Err(err) => {
-                self.error = Some(tg_app_core::user_error::box_error("earn", &err));
-                Err(err)
-            }
-        }
+        let (ton, card) = (self.ton, self.card);
+        let password = self.password.clone();
+        ask_stats(
+            self,
+            backend,
+            Asks::Change,
+            LINK,
+            move |backend| backend.request_revenue_withdrawal_url(is_bot, ton, amount, &password),
+            move |prompt, link| {
+                let is_shown = prompt.card == card;
+                match link {
+                    Ok(link) if is_shown => {
+                        prompt.password.clear();
+                        prompt.error = None;
+                        prompt.url_result = Some(link);
+                        Some("Withdrawal URL generated.".to_owned())
+                    }
+                    Ok(_) => None,
+                    Err(raw) => {
+                        if is_shown {
+                            prompt.error = Some(user_error::withdrawal_failed(&raw));
+                        }
+                        Some(user_error::withdrawal_failed(&raw))
+                    }
+                }
+            },
+        )
     }
 
     fn show(
@@ -213,19 +260,17 @@ impl WithdrawalPromptState {
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Get Withdrawal Link").clicked() {
-                        match self.submit(backend, is_bot) {
-                            Ok(_) => {
-                                *toast = Some("Withdrawal URL generated.".to_owned());
-                            }
-                            Err(err) => {
-                                *toast = Some(tg_app_core::user_error::toast_error("earn", &err));
-                            }
-                        }
+                    let asks = self.work.is_running(LINK);
+                    let link = ui.add_enabled(!asks, egui::Button::new("Get Withdrawal Link"));
+                    if asks {
+                        let color = to_color32(palette.window_active_text_fg);
+                        paint_turning(ui, link.rect.center(), color);
+                    }
+                    if link.clicked() {
+                        *toast = self.submit(backend, is_bot);
                     }
                     if ui.button(tr::lng_cancel()).clicked() {
-                        self.open = false;
-                        self.password.clear();
+                        self.close();
                     }
                 });
 
@@ -272,6 +317,20 @@ pub struct ChannelEarnView {
     pub withdrawal_placeholder: Option<String>,
     /// Live 2FA withdrawal URL prompt state.
     pub withdrawal_prompt: WithdrawalPromptState,
+    work: ViewWork<Self>,
+}
+
+impl HasWork for ChannelEarnView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+
+    fn settle(&mut self) -> Vec<String> {
+        let ends = self.work.take_ends();
+        let mut notes: Vec<String> = ends.into_iter().filter_map(|end| end(self)).collect();
+        notes.extend(self.withdrawal_prompt.settle());
+        notes
+    }
 }
 
 impl ChannelEarnView {
@@ -323,6 +382,7 @@ impl ChannelEarnView {
             selected_entry: None,
             withdrawal_placeholder: None,
             withdrawal_prompt: WithdrawalPromptState::default(),
+            work: ViewWork::default(),
         }
     }
 
@@ -333,17 +393,35 @@ impl ChannelEarnView {
         }
     }
 
-    /// Loads the next page of TON transaction history through `backend`.
-    pub fn load_more_ton_history(&mut self, backend: &dyn StatsBackend) {
-        let slice = &mut self.bundle.ton.first_history_slice;
+    /// Loads the next page of TON transaction history through `backend`. Returns what to tell when
+    /// it did not come.
+    pub fn load_more_ton_history(&mut self, backend: &dyn StatsBackend) -> Option<String> {
+        let slice = &self.bundle.ton.first_history_slice;
         if slice.all_loaded {
-            return;
+            return None;
         }
-        if let Ok(next) = backend.load_more_channel_earn_history(&slice.token) {
-            slice.list.extend(next.list);
-            slice.all_loaded = next.all_loaded;
-            slice.token = next.token;
-        }
+        let token = slice.token.clone();
+        let from = token.clone();
+        ask_stats(
+            self,
+            backend,
+            Asks::List,
+            MORE,
+            move |backend| backend.load_more_channel_earn_history(&from),
+            move |view, next| {
+                let next = match next {
+                    Ok(next) => next,
+                    Err(raw) => return Some(user_error::toast_error("earn", &raw)),
+                };
+                let slice = &mut view.bundle.ton.first_history_slice;
+                if slice.token == token {
+                    slice.list.extend(next.list);
+                    slice.all_loaded = next.all_loaded;
+                    slice.token = next.token;
+                }
+                None
+            },
+        )
     }
 
     /// Renders the channel monetization screen and returns any toast notification.
@@ -526,8 +604,10 @@ impl ChannelEarnView {
 
                 if is_ton_tab && !all_loaded {
                     ui.add_space(4.0);
-                    if render_show_more_button(ui, &tr::lng_stories_show_more(), palette) {
-                        self.load_more_ton_history(backend);
+                    let label = tr::lng_stories_show_more();
+                    let loads = self.work.is_running(MORE);
+                    if render_show_more_button(ui, &label, loads, palette) {
+                        toast = self.load_more_ton_history(backend);
                     }
                 }
 
@@ -749,7 +829,7 @@ impl BotEarnView {
                         egui::RichText::new(format!(
                             "{}{}",
                             strings::NEXT_WITHDRAWAL_PREFIX,
-                            lang_detailed_day_month(self.bundle.credits.next_withdrawal_at)
+                            tg_app_core::dates::date_time(self.bundle.credits.next_withdrawal_at)
                         ))
                         .size(11.5)
                         .color(to_color32(palette.window_sub_text_fg)),

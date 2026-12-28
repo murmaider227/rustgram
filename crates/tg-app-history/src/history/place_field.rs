@@ -46,6 +46,16 @@ pub(super) enum ReadOnly {
     Button,
 }
 
+impl FieldState {
+    pub(super) const fn compose_ai_box_mut(&mut self) -> Option<&mut ComposeAiBoxState> {
+        self.compose_ai_box.as_mut()
+    }
+
+    pub(super) const fn inline_results_mut(&mut self) -> &mut InlineResultsPanel {
+        &mut self.inline_results
+    }
+}
+
 impl HistoryWidget {
     fn swap_field(&mut self, other: &mut FieldState) {
         use std::mem::swap;
@@ -124,6 +134,11 @@ impl HistoryWidget {
             closed |= std::mem::take(menu);
         }
         closed |= compose.link_dialog.take().is_some();
+        closed |= compose.mention_autocomplete.dismiss();
+        if compose.quick_reply_autocomplete.is_visible() {
+            compose.quick_reply_autocomplete.dismiss(&compose.text);
+            closed = true;
+        }
         if self.schedule_box.take().is_some() {
             // As its "Cancel": what waited for the time is back.
             if let Some(out) = self.waiting_for_time.take() {
@@ -208,6 +223,7 @@ impl HistoryWidget {
 
     /// Stores the draft and the unfinished edit in the field on screen, which is that of `place`.
     pub(super) fn save_field_of(&mut self, place: SendPlace, backend: &mut dyn HistoryBackend) {
+        self.finish_writing();
         if place.thread.peer_id().is_zero() {
             return;
         }
@@ -253,15 +269,11 @@ impl HistoryWidget {
 
     /// Before the section of the open place is painted: its field takes over what changed in the
     /// store and what the server refused.
-    pub(super) fn begin_field(
-        &mut self,
-        ctx: &egui::Context,
-        backend: &mut dyn HistoryBackend,
-        now_secs: f64,
-    ) {
+    pub(super) fn begin_field(&mut self, ui: &Ui, backend: &mut dyn HistoryBackend, now_secs: f64) {
+        let ctx = ui.ctx();
         self.field_shown = false;
-        self.last_compose_rect = Rect::NOTHING;
         let Some(open) = &self.open_place else {
+            self.last_compose_rect = Rect::NOTHING;
             return;
         };
         let place = open.place;
@@ -281,9 +293,22 @@ impl HistoryWidget {
             self.sync_open_edit(place, backend, ctx, now_ms);
         }
         self.name_the_reply();
-        if self.compose.send_as.selected.is_none() && !messages_in.is_zero() {
-            self.compose.send_as.selected = backend.default_send_as_peer(messages_in);
+        let field = self.compose.input_id(messages_in);
+        self.take_chat_keys(ui, field);
+        self.follow_send_as(messages_in, backend);
+    }
+
+    /// The server may refuse whom one chose to write as: the messages go out as who is saved.
+    pub(super) fn follow_send_as(&mut self, chat: PeerId, backend: &dyn HistoryBackend) {
+        if chat.is_zero() {
+            return;
         }
+        let saved = backend.default_send_as_peer(chat);
+        let send_as = &mut self.compose.send_as;
+        if send_as.selected.is_none() || send_as.saved != saved {
+            send_as.selected = saved;
+        }
+        send_as.saved = saved;
     }
 
     /// A reply that came with a draft knows its message by number only.
@@ -475,7 +500,12 @@ impl HistoryWidget {
             use_rich_inline_results: has_bots_backend,
             palette: look.palette,
         };
-        self.compose.covered = self.box_over_field();
+        let field = self.compose.input_id(rights_peer);
+        self.settle_focus(ui, field, true);
+        if self.take_attach_key() {
+            let files_for = super::file_entry::FilePlace::of(place);
+            self.attach_pressed(files_for, None, &*backend, ui.ctx(), now_secs);
+        }
         self.compose.waits_for_place = self.not_ready(&*backend).is_some();
         let events = self.compose.show_extended_with_bots(
             ui,
@@ -513,6 +543,9 @@ impl HistoryWidget {
 
     /// After the place was painted: keys that found no field do not wait for the next one.
     pub(super) fn end_field(&mut self) {
+        if !self.field_shown {
+            self.last_compose_rect = Rect::NOTHING;
+        }
         if self.open_place.is_some() && !self.field_shown && self.compose.is_recording() {
             self.pause_recording();
         }

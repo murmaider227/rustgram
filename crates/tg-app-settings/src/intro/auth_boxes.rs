@@ -6,8 +6,8 @@
 //! and `Telegram/SourceFiles/boxes/unconfirmed_auth_denied_box.cpp`.
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, Order, Pos2, RichText,
-    Sense, Stroke, Vec2,
+    Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, RichText, Sense,
+    Stroke, Vec2,
 };
 use tg_lang::tr;
 
@@ -118,6 +118,7 @@ impl PhoneBannedBoxState {
         ctx: &egui::Context,
         palette: &Palette,
     ) -> Option<PhoneBannedAction> {
+        let over = tg_ui::over::Over::page(ctx, "intro_phone_banned_box");
         let screen = ctx.content_rect();
         let mut action = None;
 
@@ -128,12 +129,12 @@ impl PhoneBannedBoxState {
                 let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen, 0.0, palette.layer_backdrop);
-                if bg_resp.clicked() {
+                if over.beside(bg_resp.clicked()) {
                     action = Some(PhoneBannedAction::Dismiss);
                 }
             });
 
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if over.back() {
             action = Some(PhoneBannedAction::Dismiss);
         }
 
@@ -290,6 +291,7 @@ impl UnconfirmedAuthDeniedBoxState {
     ///
     /// Returns `true` when the user dismisses the box after the countdown reaches `0`.
     pub fn show_modal(&mut self, ctx: &egui::Context, palette: &Palette) -> bool {
+        let over = tg_ui::over::Over::page(ctx, "intro_unconfirmed_auth_denied_box");
         let dt_ms = (ctx.input(|i| i.unstable_dt).clamp(0.0, 0.25) * 1_000.0).round() as u32;
         if self.remaining_secs > 0 {
             self.tick_ms(dt_ms);
@@ -308,12 +310,12 @@ impl UnconfirmedAuthDeniedBoxState {
                 let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen, 0.0, palette.layer_backdrop);
-                if bg_resp.clicked() && self.can_dismiss() {
+                if over.beside(bg_resp.clicked()) && self.can_dismiss() {
                     dismissed = true;
                 }
             });
 
-        if self.can_dismiss() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if self.can_dismiss() && over.back() {
             dismissed = true;
         }
 

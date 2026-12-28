@@ -114,6 +114,20 @@ impl WindowLists {
         self.notes.extend(notes);
     }
 
+    /// The keys for the suggestions over the field of `window`, before the field is drawn.
+    pub(super) fn take_suggestion_keys(
+        &mut self,
+        ui: &Ui,
+        window: &SavedChatWindow,
+        backend: &mut dyn HistoryBackend,
+    ) {
+        if let Some(view) = self.views.get_mut(&window.peer_id) {
+            let helpers = self.helpers.entry(window.peer_id).or_default();
+            self.notes
+                .extend(helpers.take_keys(ui.ctx(), view, backend));
+        }
+    }
+
     /// Whether `window` can close now. With a recording in it that is asked first
     /// (`Window::Controller` closes its section with `preventsClose`).
     pub(super) fn may_close(&mut self, window: &SavedChatWindow) -> bool {
@@ -148,8 +162,11 @@ impl WindowLists {
         let chords = super::shortcuts_wiring::collect_pressed_chords(ui.ctx());
         self.pressed
             .extend(chords.into_iter().map(|chord| (window.peer_id, chord)));
-        let (escape, now_secs) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.time));
-        if !escape {
+        if !tg_ui::over::window_back(ui.ctx()) {
+            return;
+        }
+        let now_secs = ui.input(|i| i.time);
+        if self.of(window).escape_selection(ui.ctx()) {
             return;
         }
         let helpers = self.helpers.entry(window.peer_id).or_default();
@@ -173,7 +190,10 @@ impl WindowLists {
         backend: &mut dyn HistoryBackend,
     ) -> Option<HistoryAction> {
         view.inner_mut().set_marking_as_read(
-            tg_app_history::history::marking_read::window_marking_as_read(ui.ctx(), false),
+            tg_app_history::history::marking_read::window_marking_as_read(
+                ui.ctx(),
+                tg_ui::over::is_covered(ui.ctx()),
+            ),
         );
         view.show_place(ui, whole, rect, place_of(window), look, backend)
     }
@@ -547,6 +567,29 @@ pub(super) mod tests {
         store
             .load_slice_around(peer_id, MsgId::SHOW_AT_END, 50, 0)
             .messages
+    }
+
+    #[test]
+    fn the_field_of_a_window_has_the_keyboard() {
+        let peer = PeerId::from_user(77);
+        let mut harness = stage(peer, false);
+        let write = |harness: &mut Harness<'static, Stage>, text: &str| {
+            harness.event(egui::Event::Text(text.to_owned()));
+            harness.step();
+            let view = harness.state_mut().0.field_of(peer.0).expect("a field");
+            view.compose_mut().text.clone()
+        };
+        // The others learn that one types when one does.
+        assert!(harness.state().1.typing_log().is_empty());
+        assert_eq!(write(&mut harness, "a"), "a");
+        assert_eq!(harness.state().1.typing_log().len(), 1);
+        // After an answer was chosen, and after a click among the messages.
+        menu(&mut harness, peer, OWN, "Reply");
+        assert_eq!(write(&mut harness, "b"), "ab");
+        let bubble = list(&harness, peer).last_painted_bubble_rect(OWN);
+        let beside = Pos2::new(24.0, bubble.expect("on screen").center().y);
+        click(&mut harness, beside, PointerButton::Primary);
+        assert_eq!(write(&mut harness, "c"), "abc");
     }
 
     #[test]

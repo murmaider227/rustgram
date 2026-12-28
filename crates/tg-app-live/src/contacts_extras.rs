@@ -51,6 +51,7 @@ use tg_app_core::core_types::dto::contacts_extras::{
 };
 use tg_app_core::info::backend::ProfilePhotoRef;
 use tg_app_core::info::values::Birthday as UiBirthday;
+use tg_app_core::settings::backend::SettingsQueue;
 use tg_app_core::stand_in::types::PeerId;
 
 /// Default timeout for synchronous WP-66 RPC calls.
@@ -73,6 +74,8 @@ struct ContactsExtrasState {
     birthdays_fetch_error: Option<String>,
     last_statuses_refresh_ms: Option<u64>,
     periodic_statuses_started: bool,
+    /// The sponsored people of the last search, and its words.
+    sponsored: Option<(String, Vec<SponsoredPeerInfo>)>,
 }
 
 struct StateEntry {
@@ -627,7 +630,25 @@ pub(crate) fn set_blocked_peers(
 
 /// Enables or disables top-peers suggestions via `contacts.toggleTopPeers`
 /// (`data/components/top_peers.cpp:195-216`) and syncs `search_and_info`'s top-peers cache.
+///
+/// A thread that draws shows the new state at once; it goes back with a note when the server did
+/// not agree.
 pub(crate) fn toggle_top_peers(live: &mut LiveSession, enabled: bool) -> Result<bool, String> {
+    if !crate::box_work::may_wait() {
+        crate::search_and_info::begin_top_peers_change(live, enabled);
+        let work = live.clone();
+        live.run_box_work(
+            crate::session::settings_queue(SettingsQueue::Privacy),
+            Box::new(move |_| {
+                let answer = invoke_rpc(&work, tl_fns::contacts::ToggleTopPeers { enabled });
+                crate::search_and_info::end_top_peers_change(&work, enabled, answer.is_ok());
+                if let Err(error) = answer {
+                    work.tell_setting_failed(error);
+                }
+            }),
+        );
+        return Ok(true);
+    }
     crate::search_and_info::set_top_peers_enabled_state(live, enabled);
     let ok = invoke_rpc(live, tl_fns::contacts::ToggleTopPeers { enabled })?;
     live.bridge_state().notify_ui();
@@ -743,6 +764,41 @@ pub(crate) fn spawn_periodic_contact_statuses_task(live: &LiveSession) {
             }
         }
     });
+}
+
+/// The kind of these searches, see [`LiveSession::ask_typed`].
+const SPONSORED: &str = "sponsored";
+
+/// What is known of [`sponsored_peers`]; a thread that draws does not wait for them.
+pub(crate) fn shown_sponsored_peers(
+    live: &LiveSession,
+    query: &str,
+) -> Result<Vec<SponsoredPeerInfo>, String> {
+    if crate::box_work::may_wait() {
+        return sponsored_peers(live, query);
+    }
+    let known = with_state(live, |st| {
+        let known = st.sponsored.as_ref().filter(|(words, _)| words == query);
+        known.map(|(_, found)| found.clone())
+    });
+    if known.is_none() {
+        let words = query.to_owned();
+        live.ask_typed(SPONSORED, query.to_owned(), move |live| {
+            let found = sponsored_peers(live, &words)?;
+            with_state(live, |st| st.sponsored = Some((words, found)));
+            Ok(())
+        });
+    }
+    Ok(known.unwrap_or_default())
+}
+
+/// Whether the sponsored people of `query` are not known yet.
+pub(crate) fn sponsored_peers_loading(live: &LiveSession, query: &str) -> bool {
+    with_state(live, |st| {
+        st.sponsored
+            .as_ref()
+            .is_none_or(|(words, _)| words != query)
+    })
 }
 
 /// Queries sponsored search peers via `contacts.getSponsoredPeers`

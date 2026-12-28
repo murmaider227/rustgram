@@ -10,8 +10,12 @@
 //! An answer is stored only while its read is still current: a local change made after the
 //! request went out ([`SettingsReads::invalidate`]) or a reset of every settings cache
 //! ([`SettingsReads::reset`]) makes it stale, so a late answer never overwrites newer state.
+//!
+//! A read that failed is not an answer: the screen says so, and it is read again after a pause
+//! that gets longer with every failure ([`retry_after`]).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tg_api::convert::apply_tl_users_and_chats;
@@ -19,8 +23,10 @@ use tg_tl::{enums as tl_enums, functions as tl_fns};
 use tracing::debug;
 
 use crate::convert::{authorization_from_tl, now_unix_i32, peer_to_settings_ref};
+use crate::list_loads::retry_after;
 use crate::session::LiveSession;
-use tg_app_core::settings::backend::{ActiveSession, PeerRef, SettingsRead};
+use tg_app_core::core_types::drawing_thread;
+use tg_app_core::settings::backend::{ActiveSession, PeerRef, PrivacyKey, SettingsRead};
 
 /// The reads in flight and what made their answers stale.
 #[derive(Debug, Default)]
@@ -28,6 +34,8 @@ pub(crate) struct SettingsReads {
     in_flight: HashSet<SettingsRead>,
     /// Reads answered at least once since the last [`Self::reset`].
     answered: HashSet<SettingsRead>,
+    /// Reads that did not come: when the last one ended, and how many in a row.
+    failed: HashMap<SettingsRead, (Instant, u32)>,
     generations: HashMap<SettingsRead, u64>,
     epoch: u64,
 }
@@ -47,19 +55,38 @@ impl SettingsReads {
         )
     }
 
-    /// Starts `read`, or `None` while it is already on its way.
-    fn begin(&mut self, read: SettingsRead) -> Option<ReadTicket> {
-        self.in_flight.insert(read).then(|| ReadTicket {
+    fn ticket(&self, read: SettingsRead) -> ReadTicket {
+        ReadTicket {
             read,
             generation: self.generation(read),
-        })
+        }
     }
 
-    fn finish(&mut self, ticket: ReadTicket) {
+    /// Starts `read`, or `None` while it is already on its way or failed a moment ago.
+    fn begin(&mut self, read: SettingsRead) -> Option<ReadTicket> {
+        let too_early = self
+            .failed
+            .get(&read)
+            .is_some_and(|(when, times)| when.elapsed() < retry_after(*times));
+        (!too_early && self.in_flight.insert(read)).then(|| self.ticket(read))
+    }
+
+    /// Ends a read. Returns the pause before the next one when it did not come.
+    fn finish(&mut self, ticket: ReadTicket, came: bool) -> Option<Duration> {
         self.in_flight.remove(&ticket.read);
-        if self.is_current(ticket) {
-            self.answered.insert(ticket.read);
+        if came {
+            self.failed.remove(&ticket.read);
+            if self.is_current(ticket) {
+                self.answered.insert(ticket.read);
+            }
+            return None;
         }
+        let failed = self
+            .failed
+            .entry(ticket.read)
+            .or_insert((Instant::now(), 0));
+        *failed = (Instant::now(), failed.1 + 1);
+        Some(retry_after(failed.1))
     }
 
     /// Whether the answer of `ticket` may still be stored.
@@ -73,16 +100,41 @@ impl SettingsReads {
         *self.generations.entry(read).or_default() += 1;
     }
 
+    /// The server may have something else than the screen shows: the value counts as unknown until
+    /// it was read again, which happens at once.
+    pub(crate) fn forget(&mut self, read: SettingsRead) {
+        self.invalidate(read);
+        self.answered.remove(&read);
+        self.failed.remove(&read);
+    }
+
     /// Every settings cache was dropped: answers on their way are stale and each screen shows
     /// its loading state again until its next answer.
     pub(crate) fn reset(&mut self) {
         self.epoch += 1;
         self.answered.clear();
+        self.failed.clear();
     }
 
     /// `true` while `read` has never been answered and is on its way.
     pub(crate) fn pending(&self, read: SettingsRead) -> bool {
-        self.in_flight.contains(&read) && !self.answered.contains(&read)
+        self.in_flight.contains(&read) && !self.answered.contains(&read) && !self.failed(read)
+    }
+
+    /// `true` while nothing is known of `read` because it did not come. It stays so while the read
+    /// is tried again: a try takes far longer than the pause.
+    pub(crate) fn failed(&self, read: SettingsRead) -> bool {
+        self.failed.contains_key(&read) && !self.answered.contains(&read)
+    }
+
+    /// The next look asks at once.
+    #[cfg(test)]
+    pub(crate) fn retry_now(&mut self) {
+        for (when, _) in self.failed.values_mut() {
+            if let Some(long_ago) = when.checked_sub(Duration::from_secs(3600)) {
+                *when = long_ago;
+            }
+        }
     }
 
     fn is_idle(&self) -> bool {
@@ -94,16 +146,26 @@ impl SettingsReads {
 struct FinishOnDrop {
     live: LiveSession,
     ticket: ReadTicket,
+    came: bool,
 }
 
 impl Drop for FinishOnDrop {
     fn drop(&mut self) {
+        let mut pause = None;
         if let Ok(mut c) = self.live.cache.lock() {
-            c.settings_reads.finish(self.ticket);
+            pause = c.settings_reads.finish(self.ticket, self.came);
         }
-        let bridge = self.live.bridge.state();
+        let bridge = Arc::clone(self.live.bridge_state());
         bridge.mark_views_changed();
         bridge.notify_ui();
+        // The window is drawn again when the next try is due, and reads the value.
+        if let Some(pause) = pause {
+            self.live.runtime.tokio_handle().spawn(async move {
+                tokio::time::sleep(pause).await;
+                bridge.mark_views_changed();
+                bridge.notify_ui();
+            });
+        }
     }
 }
 
@@ -113,7 +175,7 @@ impl LiveSession {
     pub(crate) fn spawn_settings_read(
         &self,
         read: SettingsRead,
-        load: impl FnOnce(&Self, ReadTicket) + Send + 'static,
+        load: impl FnOnce(&Self, ReadTicket) -> Result<(), String> + Send + 'static,
     ) {
         let Some(ticket) = self
             .cache
@@ -126,9 +188,102 @@ impl LiveSession {
         let live = self.clone();
         // The loaders reuse the blocking request helpers, so they run on the blocking pool.
         drop(self.runtime.tokio_handle().spawn_blocking(move || {
-            let guard = FinishOnDrop { live, ticket };
-            load(&guard.live, ticket);
+            let mut guard = FinishOnDrop {
+                live,
+                ticket,
+                came: false,
+            };
+            match load(&guard.live, ticket) {
+                Ok(()) => guard.came = true,
+                Err(error) => debug!(?read, %error, "a setting was not read"),
+            }
         }));
+    }
+
+    /// Reads a setting that is not known: a thread that draws gets it later, one that may wait
+    /// has it when this returns.
+    pub(crate) fn read_setting(
+        &self,
+        read: SettingsRead,
+        load: impl FnOnce(&Self, ReadTicket) -> Result<(), String> + Send + 'static,
+    ) {
+        if crate::box_work::may_wait() {
+            self.read_setting_now(read, load);
+        } else {
+            self.spawn_settings_read(read, load);
+        }
+    }
+
+    /// Reads a setting and waits for it.
+    pub(crate) fn read_setting_now(
+        &self,
+        read: SettingsRead,
+        load: impl FnOnce(&Self, ReadTicket) -> Result<(), String>,
+    ) {
+        let Ok(ticket) = self.cache.lock().map(|c| c.settings_reads.ticket(read)) else {
+            return;
+        };
+        let came = load(self, ticket).is_ok();
+        if let Ok(mut c) = self.cache.lock() {
+            // Another read of the same setting can be on its way: it ends by itself.
+            let in_flight = c.settings_reads.in_flight.contains(&read);
+            let _ = c.settings_reads.finish(ticket, came);
+            if in_flight {
+                c.settings_reads.in_flight.insert(read);
+            }
+        }
+    }
+
+    /// The next look at `reads` asks the server again; until its answer the last values stay. What
+    /// is on its way, or was changed here and is not sent yet, is new enough.
+    pub(crate) fn read_again(&self, reads: &[SettingsRead]) {
+        if !self.ui_rpc.is_idle() {
+            return;
+        }
+        let Ok(mut c) = self.cache.lock() else {
+            return;
+        };
+        for &read in reads {
+            if !c.settings_reads.in_flight.contains(&read) {
+                c.unread(read);
+            }
+        }
+        drop(c);
+        if reads.contains(&SettingsRead::Websites) {
+            crate::settings_extra::unread_websites(self);
+        }
+    }
+
+    /// Something of the settings was changed on another device: a page that shows it asks again.
+    pub fn settings_changed_elsewhere(&self, event: &tg_session::SessionEvent) {
+        use tg_session::SessionEvent as E;
+        match event {
+            E::PrivacyChanged => {
+                self.read_again(&PrivacyKey::ALL.map(SettingsRead::Privacy));
+            }
+            E::NewAuthorization(_) => self.read_again(&[SettingsRead::ActiveSessions]),
+            _ => {}
+        }
+    }
+
+    /// `read` is asked for again once everything that is queued now was sent: an answer from before
+    /// a later change would undo it on screen.
+    pub(crate) fn unread_after_queue(&self, read: SettingsRead) {
+        let live = self.clone();
+        self.ui_rpc.push(async move {
+            if let Ok(mut c) = live.cache.lock() {
+                c.settings_reads.invalidate(read);
+                c.unread(read);
+            }
+            live.bridge_state().notify_ui();
+        });
+    }
+
+    /// `true` while nothing is known of `read` because it did not come.
+    pub(crate) fn settings_read_failed_now(&self, read: SettingsRead) -> bool {
+        self.cache
+            .lock()
+            .is_ok_and(|c| c.settings_reads.failed(read))
     }
 
     /// `true` while `read` has never been answered and is on its way.
@@ -136,6 +291,26 @@ impl LiveSession {
         self.cache
             .lock()
             .is_ok_and(|c| c.settings_reads.pending(read))
+    }
+
+    /// Waits for `read` when it is on its way, not longer than `limit`.
+    pub(crate) fn wait_settings_read(&self, read: SettingsRead, limit: Duration) {
+        let started = Instant::now();
+        if self
+            .cache
+            .lock()
+            .is_ok_and(|c| c.settings_reads.in_flight.contains(&read))
+        {
+            drawing_thread::waits_for("settings_reads::wait_settings_read");
+        }
+        while started.elapsed() < limit
+            && self
+                .cache
+                .lock()
+                .is_ok_and(|c| c.settings_reads.in_flight.contains(&read))
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Waits until every Settings read started so far has been answered. Returns `false` after
@@ -154,44 +329,57 @@ impl LiveSession {
         }
     }
 
-    /// `account.getAuthorizations` (`Api::Authorizations::reload`). A failure is stored as an
-    /// empty list, so the screen does not ask again on every frame.
-    pub(crate) fn load_active_sessions(&self, ticket: ReadTicket) {
-        let answer = self.invoke_rpc(tl_fns::account::GetAuthorizations {});
-        let Ok(mut c) = self.cache.lock() else {
-            return;
-        };
-        if !c.settings_reads.is_current(ticket) {
-            return;
-        }
-        c.sessions_loaded = true;
-        match answer {
-            Ok(tl_enums::account::Authorizations::Authorizations(resp)) => {
-                c.active_sessions = resp
-                    .authorizations
-                    .iter()
-                    .map(|a| {
-                        let tl_enums::Authorization::Authorization(inner) = a;
-                        authorization_from_tl(inner)
-                    })
-                    .collect::<Vec<ActiveSession>>();
-                if resp.authorization_ttl_days > 0 {
-                    c.session_ttl_days = resp.authorization_ttl_days;
-                }
+    /// `account.getAuthorizations` (`Api::Authorizations::reload`).
+    pub(crate) fn load_active_sessions(&self, ticket: ReadTicket) -> Result<(), String> {
+        let tl_enums::account::Authorizations::Authorizations(resp) =
+            self.invoke_rpc(tl_fns::account::GetAuthorizations {})?;
+        if let Ok(mut c) = self.cache.lock()
+            && c.settings_reads.is_current(ticket)
+        {
+            c.sessions_loaded = true;
+            c.active_sessions = resp
+                .authorizations
+                .iter()
+                .map(|a| {
+                    let tl_enums::Authorization::Authorization(inner) = a;
+                    authorization_from_tl(inner)
+                })
+                .collect::<Vec<ActiveSession>>();
+            if resp.authorization_ttl_days > 0 {
+                c.session_ttl_days = resp.authorization_ttl_days;
             }
-            Err(err) => debug!(error = %err, "account.getAuthorizations failed"),
         }
+        Ok(())
     }
 
-    /// `account.getAccountTTL` (`Api::SelfDestruct::reload`); 180 days when it fails.
-    pub(crate) fn load_account_ttl(&self, ticket: ReadTicket) {
-        let days = match self.invoke_rpc(tl_fns::account::GetAccountTTL {}) {
-            Ok(tl_enums::AccountDaysTTL::AccountDaysTTL(ttl)) => ttl.days,
-            Err(err) => {
-                debug!(error = %err, "account.getAccountTTL failed");
-                180
-            }
-        };
+    /// `users.getFullUser` of the account itself (`UserData::updateFull`): the only place where the
+    /// server tells its bio and birthday.
+    pub(crate) fn load_own_profile(&self, ticket: ReadTicket) -> Result<(), String> {
+        let id = tl_enums::InputUser::Self_;
+        let tl_enums::users::UserFull::UserFull(full) =
+            self.invoke_rpc(tl_fns::users::GetFullUser { id })?;
+        if !self
+            .cache
+            .lock()
+            .is_ok_and(|c| c.settings_reads.is_current(ticket))
+        {
+            return Ok(());
+        }
+        self.write_session(|s| {
+            apply_tl_users_and_chats(s, &full.users, &full.chats);
+            tg_api::convert::apply_tl_user_full(s, &full.full_user);
+        });
+        if let Ok(mut c) = self.cache.lock() {
+            c.own_profile_loaded = true;
+        }
+        Ok(())
+    }
+
+    /// `account.getAccountTTL` (`Api::SelfDestruct::reload`).
+    pub(crate) fn load_account_ttl(&self, ticket: ReadTicket) -> Result<(), String> {
+        let tl_enums::AccountDaysTTL::AccountDaysTTL(ttl) =
+            self.invoke_rpc(tl_fns::account::GetAccountTTL {})?;
+        let days = ttl.days;
         if let Ok(mut c) = self.cache.lock()
             && c.settings_reads.is_current(ticket)
             && !c.account_ttl_loaded
@@ -199,59 +387,48 @@ impl LiveSession {
             c.account_ttl_loaded = true;
             c.account_ttl_days = days;
         }
+        Ok(())
     }
 
-    /// `contacts.getBlocked` (`Api::BlockedPeers::reload`); an empty list when it fails.
-    pub(crate) fn load_blocked_users(&self, ticket: ReadTicket) {
+    /// `contacts.getBlocked` (`Api::BlockedPeers::reload`).
+    pub(crate) fn load_blocked_users(&self, ticket: ReadTicket) -> Result<(), String> {
         let req = tl_fns::contacts::GetBlocked {
             my_stories_from: false,
             offset: 0,
             limit: 100,
         };
         let now = now_unix_i32();
-        let list: Vec<PeerRef> = match self.invoke_rpc(req) {
-            Ok(resp) => {
-                let (blocked, users, chats) = match resp {
-                    tl_enums::contacts::Blocked::Blocked(b) => (b.blocked, b.users, b.chats),
-                    tl_enums::contacts::Blocked::Slice(b) => (b.blocked, b.users, b.chats),
-                };
-                self.write_session(|s| {
-                    apply_tl_users_and_chats(s, &users, &chats);
-                    blocked
-                        .iter()
-                        .filter_map(|pb| {
-                            let tl_enums::PeerBlocked::PeerBlocked(inner) = pb;
-                            let pid = tg_api::convert::peer_id_from_tl(&inner.peer_id);
-                            s.peer(pid).map(|p| peer_to_settings_ref(p, now))
-                        })
-                        .collect()
-                })
-            }
-            Err(err) => {
-                debug!(error = %err, "contacts.getBlocked failed");
-                Vec::new()
-            }
+        let (blocked, users, chats) = match self.invoke_rpc(req)? {
+            tl_enums::contacts::Blocked::Blocked(b) => (b.blocked, b.users, b.chats),
+            tl_enums::contacts::Blocked::Slice(b) => (b.blocked, b.users, b.chats),
         };
+        let list: Vec<PeerRef> = self.write_session(|s| {
+            apply_tl_users_and_chats(s, &users, &chats);
+            blocked
+                .iter()
+                .filter_map(|pb| {
+                    let tl_enums::PeerBlocked::PeerBlocked(inner) = pb;
+                    let pid = tg_api::convert::peer_id_from_tl(&inner.peer_id);
+                    s.set_peer_blocked(pid, true);
+                    s.peer(pid).map(|p| peer_to_settings_ref(p, now))
+                })
+                .collect()
+        });
         if let Ok(mut c) = self.cache.lock()
             && c.settings_reads.is_current(ticket)
         {
             c.blocked_loaded = true;
             c.blocked_peers = list;
         }
+        Ok(())
     }
 
-    /// `account.getPassword` (`Core::CloudPasswordState` reload); the default state when it
-    /// fails.
-    pub(crate) fn load_cloud_password(&self, ticket: ReadTicket) {
-        let state = match self.invoke_rpc(tl_fns::account::GetPassword {}) {
-            Ok(tl_enums::account::Password::Password(pwd)) => {
-                crate::admin::cloud_password_state_from_tl(&pwd)
-            }
-            Err(err) => {
-                debug!(error = %err, "account.getPassword failed");
-                Default::default()
-            }
-        };
+    /// `account.getPassword` (`Core::CloudPasswordState` reload). While it does not come the
+    /// screen does not say that there is no password.
+    pub(crate) fn load_cloud_password(&self, ticket: ReadTicket) -> Result<(), String> {
+        let tl_enums::account::Password::Password(pwd) =
+            self.invoke_rpc(tl_fns::account::GetPassword {})?;
+        let state = crate::admin::cloud_password_state_from_tl(&pwd);
         if let Ok(mut c) = self.cache.lock()
             && c.settings_reads.is_current(ticket)
             && !c.cloud_password_loaded
@@ -259,6 +436,7 @@ impl LiveSession {
             c.cloud_password_loaded = true;
             c.cloud_password = state;
         }
+        Ok(())
     }
 }
 
@@ -273,7 +451,7 @@ mod tests {
         let ticket = reads.begin(read).expect("first start");
         assert!(reads.begin(read).is_none(), "one request at a time");
         assert!(reads.pending(read));
-        reads.finish(ticket);
+        assert_eq!(reads.finish(ticket, true), None);
         assert!(!reads.pending(read));
         assert!(reads.is_idle());
 
@@ -281,7 +459,37 @@ mod tests {
         reads.invalidate(read);
         let again = reads.begin(read).expect("second start");
         assert!(!reads.pending(read));
-        reads.finish(again);
+        reads.finish(again, true);
+    }
+
+    #[test]
+    fn a_read_that_failed_says_so_until_it_came_and_is_tried_less_and_less() {
+        let mut reads = SettingsReads::default();
+        let read = SettingsRead::CloudPassword;
+        for pause in [2, 4, 8] {
+            let ticket = reads.begin(read).expect("start");
+            assert_eq!(reads.pending(read), pause == 2, "first try only");
+            assert_eq!(
+                reads.finish(ticket, false),
+                Some(Duration::from_secs(pause))
+            );
+            assert!(reads.failed(read) && !reads.pending(read));
+            assert!(reads.begin(read).is_none(), "not at once");
+            reads.retry_now();
+        }
+        let ticket = reads.begin(read).expect("start");
+        reads.finish(ticket, true);
+        assert!(!reads.failed(read));
+
+        // A value that is known stays when it does not come again, but not a forgotten one.
+        let ticket = reads.begin(read).expect("start");
+        reads.finish(ticket, false);
+        assert!(!reads.failed(read));
+        reads.forget(read);
+        let ticket = reads.begin(read).expect("at once");
+        assert!(reads.pending(read));
+        reads.finish(ticket, false);
+        assert!(reads.failed(read));
     }
 
     #[test]
@@ -291,7 +499,7 @@ mod tests {
         let ticket = reads.begin(read).expect("start");
         reads.invalidate(read);
         assert!(!reads.is_current(ticket));
-        reads.finish(ticket);
+        reads.finish(ticket, true);
         assert!(reads.is_idle());
         assert!(!reads.answered.contains(&read));
 

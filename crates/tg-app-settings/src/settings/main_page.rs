@@ -689,7 +689,12 @@ pub fn render_main_settings_page_with_extras(
         )
         .clicked()
         {
-            out.navigate = Some(*target);
+            if *target == SettingsSection::Information {
+                // `Info::Stories::MakeMyProfile`; the photo above opens what is edited.
+                out.open_link = Some("tg://settings/my-profile".to_owned());
+            } else {
+                out.navigate = Some(*target);
+            }
         }
     }
 

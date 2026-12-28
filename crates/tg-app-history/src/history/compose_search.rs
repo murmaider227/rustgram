@@ -60,7 +60,17 @@ pub struct ComposeSearch {
     last_error: Option<String>,
 }
 
+/// The id of the field of the search in the chat.
+pub(crate) fn field_id() -> Id {
+    Id::unique("tg_compose_search_top").with("field")
+}
+
 impl ComposeSearch {
+    /// The field takes the keyboard when it is drawn next.
+    pub(crate) const fn take_focus(&mut self) {
+        self.focus_pending = true;
+    }
+
     /// Starts a fresh search with the field focused (`HistoryWidget::switchToSearch`).
     pub fn open(&mut self, query: &str) {
         *self = Self {
@@ -284,7 +294,7 @@ impl ComposeSearch {
         let input = ui.put(
             input_rect,
             TextEdit::singleline(&mut self.query)
-                .id(base.with("field"))
+                .id(field_id())
                 .frame(egui::Frame::NONE)
                 .background_color(Color32::TRANSPARENT)
                 .text_color(colors.text_fg)
@@ -299,10 +309,9 @@ impl ComposeSearch {
         if input.changed() {
             self.query_changed(now);
         }
-        let (enter, escape, f3, shift) = ui.input(|i| {
+        let (enter, f3, shift) = ui.input(|i| {
             (
                 i.key_pressed(Key::Enter),
-                i.key_pressed(Key::Escape),
                 i.key_pressed(Key::F3),
                 i.modifiers.shift,
             )
@@ -311,12 +320,8 @@ impl ComposeSearch {
             self.submit();
             input.request_focus();
         }
-        if escape {
-            if self.from_picker.is_some() {
-                self.from_picker = None;
-            } else {
-                event = Some(ComposeSearchEvent::Close);
-            }
+        if tg_ui::over::back_here(ui.ctx()) {
+            event = Some(ComposeSearchEvent::Close);
         }
         if f3 {
             // Mapped by the caller through `step` once the backend is at hand.
@@ -523,7 +528,8 @@ impl ComposeSearch {
             Vec2::new(280.0_f32.min(bar.width() - 20.0), height),
         );
         let mut chosen = None;
-        let mut keep = true;
+        let over = tg_ui::over::Over::menu(ui.ctx(), "tg_compose_search_from_picker");
+        let mut keep = !over.back();
         egui::Area::new(Id::unique("tg_compose_search_from_picker"))
             .order(egui::Order::Foreground)
             .fixed_pos(panel.min)

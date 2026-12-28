@@ -90,9 +90,10 @@ pub enum RichEditorAction {
 
 /// Asks whether to close the editor and lose the changes
 /// (`WindowHost::Impl::showCloseConfirmation`); `None` while there is no answer.
-fn show_close_question(ctx: &egui::Context) -> Option<bool> {
-    let mut answer = None;
-    egui::Modal::new(Id::unique("tg_rich_editor_close_question")).show(ctx, |ui| {
+pub(crate) fn show_close_question(ctx: &egui::Context, id: &str) -> Option<bool> {
+    let over = tg_ui::over::Over::page(ctx, id);
+    let mut answer = over.back().then_some(false);
+    egui::Modal::new(Id::unique(id)).show(ctx, |ui| {
         ui.set_max_width(320.0);
         ui.label(tr::lng_theme_editor_sure_close());
         ui.add_space(10.0);
@@ -567,6 +568,13 @@ impl RichEditorWindow {
         }
     }
 
+    /// Closes the box of a link or a formula; `false` when there is none.
+    fn close_prompt(&mut self) -> bool {
+        let open = std::mem::take(&mut self.link_prompt_open) || self.math_box.is_some();
+        self.close_math_box();
+        open
+    }
+
     /// Renders the editor as a floating `egui::Window` overlay (used inside `HistoryWidget`).
     ///
     /// The window stays open after a `Submit`: the host drops it once the server took the
@@ -582,6 +590,7 @@ impl RichEditorWindow {
         } else {
             "Rich Document Editor"
         };
+        let over = tg_ui::over::Over::page(ctx, "tg_rich_editor_window");
         let vp = ctx.viewport_rect();
         let default_w = (vp.width() * 0.78).clamp(520.0, 860.0);
         let default_h = (vp.height() * 0.80).clamp(420.0, 680.0);
@@ -598,11 +607,12 @@ impl RichEditorWindow {
             });
 
         let mut closed = false;
-        if !still_open || matches!(action, Some(RichEditorAction::Cancel)) {
+        let back = over.back() && !self.close_prompt();
+        if !still_open || back || matches!(action, Some(RichEditorAction::Cancel)) {
             closed = self.request_close();
         }
         if self.close_question {
-            match show_close_question(ctx) {
+            match show_close_question(ctx, "tg_rich_editor_close_question") {
                 Some(true) => {
                     self.open = false;
                     closed = true;

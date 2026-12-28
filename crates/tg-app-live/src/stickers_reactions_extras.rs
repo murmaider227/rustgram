@@ -44,6 +44,7 @@ use tracing::debug;
 use crate::bridge::LiveBridgeState;
 use crate::chat_actions::{Answer, Change, Lane, Thing};
 use crate::convert::{from_data_peer, to_data_msg, to_data_peer};
+use crate::list_loads::Wanted;
 use crate::media::block_on_runtime;
 use crate::session::LiveSession;
 use tg_app_core::chat_helpers::backend::{
@@ -52,6 +53,7 @@ use tg_app_core::chat_helpers::backend::{
     OLD_FEATURED_LOAD_LIMIT, OldFeaturedStickersPage, PaidReactionPrivacy, SearchStickerSetsResult,
     SearchStickersPage, SearchStickersRequest,
 };
+use tg_app_core::history::backend::ListState;
 use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
@@ -526,6 +528,10 @@ fn resolve_input_stickered_media(
 // 17 WP-67 Live RPC Methods on `LiveSession`
 // =============================================================================
 
+fn old_featured_name(offset: i32, limit: i32) -> String {
+    format!("older featured sets {offset} {limit}")
+}
+
 impl LiveSession {
     /// The page found before for `req`, and whether the server is to be asked.
     pub(crate) fn known_remote_stickers(
@@ -902,6 +908,104 @@ impl LiveSession {
         }
     }
 
+    /// [`Self::load_old_featured_stickers_live`] for the panel: an error while the page is not here,
+    /// see [`Self::old_featured_state_live`].
+    pub(crate) fn old_featured_page(
+        &self,
+        offset: i32,
+        limit: i32,
+    ) -> Result<OldFeaturedStickersPage, String> {
+        if crate::box_work::may_wait() || self.has_old_featured(offset, limit) {
+            return self.load_old_featured_stickers_live(offset, limit);
+        }
+        self.load_named(old_featured_name(offset, limit), move |live| {
+            live.load_old_featured_stickers_live(offset, limit)
+                .map(drop)
+        });
+        Err("The sets are not here yet.".to_owned())
+    }
+
+    /// Whether a page of older sets is on its way, or did not come.
+    pub(crate) fn old_featured_state_live(&self, offset: i32, limit: i32) -> ListState {
+        self.list_loads
+            .state(Wanted::Named(old_featured_name(offset, limit)))
+    }
+
+    /// Whether the page is here and not too old.
+    fn has_old_featured(&self, offset: i32, limit: i32) -> bool {
+        let limit = if limit > 0 {
+            limit
+        } else {
+            OLD_FEATURED_LOAD_LIMIT
+        };
+        let (state, now) = (state_for_live(self), now_ms_u64(self));
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let page = state.old_featured.get(&(offset.max(0), limit));
+        page.is_some_and(|page| !StickersSyncManager::update_needed(page.received_ms, now))
+    }
+
+    /// The tags that are suggested; empty until the server has told them.
+    pub(crate) fn default_tags_shown(
+        &self,
+        force: bool,
+    ) -> Result<DefaultTagReactionsResult, String> {
+        if crate::box_work::may_wait() {
+            return self.default_tag_reactions_live(force);
+        }
+        let shown = {
+            let (state, now) = (state_for_live(self), now_ms_u64(self));
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            let tags = &state.default_tag_reactions;
+            let until = tags
+                .received_ms
+                .saturating_add(REACTIONS_FULL_LIST_REFRESH_MS);
+            (tags.received_ms > 0 && now < until && !force).then(|| DefaultTagReactionsResult {
+                reactions: tags.reactions.clone(),
+                hash: tags.hash,
+                not_modified: false,
+            })
+        };
+        shown.ok_or_else(|| {
+            self.load_named("suggested tags", move |live| {
+                live.default_tag_reactions_live(force).map(drop)
+            });
+            "The tags are still loading.".to_owned()
+        })
+    }
+
+    /// [`Self::ensure_emoji_keywords_languages_refreshed`] in the background, when it is due.
+    pub(crate) fn refresh_keyword_languages(&self) {
+        let is_due = {
+            let (state, now) = (state_for_live(self), now_ms_u64(self));
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            let languages = self.keyword_languages();
+            state.emoji_keywords_languages.as_ref().is_none_or(|known| {
+                known.requested_codes != languages
+                    || now.saturating_sub(known.received_ms) >= EMOJI_KEYWORDS_REFRESH_MS
+            })
+        };
+        if is_due {
+            self.load_named("languages of emoji keywords", |live| {
+                live.ensure_emoji_keywords_languages_refreshed();
+                Ok(())
+            });
+        }
+    }
+
+    /// The languages in which emoji are searched for.
+    fn keyword_languages(&self) -> Vec<String> {
+        let code = self.langpack().active_language_code();
+        let mut languages = vec![if code.trim().is_empty() {
+            "en".to_owned()
+        } else {
+            code
+        }];
+        if !languages[0].eq_ignore_ascii_case("en") {
+            languages.push("en".to_owned());
+        }
+        languages
+    }
+
     /// `messages.clearRecentStickers` — clears cloud recent stickers (`attached = false`) or
     /// recent attached masks (`attached = true`) and updates the local `StickersStore`
     /// (`apiwrap.cpp:1747-1778`).
@@ -980,18 +1084,7 @@ impl LiveSession {
     /// Respects [`EMOJI_KEYWORDS_REFRESH_MS`] (1 hour) per active language list; on RPC failure
     /// caches the failed timestamp for that list so repeated keystrokes do not flood RPCs.
     pub(crate) fn ensure_emoji_keywords_languages_refreshed(&self) {
-        let active_lang = {
-            let code = self.langpack().active_language_code();
-            if code.trim().is_empty() {
-                "en".to_owned()
-            } else {
-                code
-            }
-        };
-        let mut lang_codes = vec![active_lang];
-        if !lang_codes.iter().any(|c| c.eq_ignore_ascii_case("en")) {
-            lang_codes.push("en".to_owned());
-        }
+        let lang_codes = self.keyword_languages();
         if let Err(err) = self.emoji_keywords_languages_live(&lang_codes, false) {
             debug!(error = %err, "auto messages.getEmojiKeywordsLanguages refresh failed");
             let state = state_for_live(self);
@@ -1012,6 +1105,35 @@ impl LiveSession {
         }
     }
 
+    /// The catalog that is here, however old. Empty when there is none.
+    pub(crate) fn known_emoji_catalog(&self, kind: DefaultEmojiCatalogKind) -> DefaultEmojiCatalog {
+        let state = state_for_live(self);
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = g.default_emoji_catalogs.get(&kind).cloned();
+        let entry = entry.unwrap_or_default();
+        DefaultEmojiCatalog {
+            document_ids: entry.document_ids,
+            hash: entry.hash,
+            not_modified: false,
+        }
+    }
+
+    /// The catalog that is here, unless it is time to ask for a newer one.
+    pub(crate) fn fresh_emoji_catalog(
+        &self,
+        kind: DefaultEmojiCatalogKind,
+    ) -> Option<DefaultEmojiCatalog> {
+        let now_ms = now_ms_u64(self);
+        let state = state_for_live(self);
+        let received_ms = {
+            let g = state.lock().unwrap_or_else(|e| e.into_inner());
+            g.default_emoji_catalogs.get(&kind)?.received_ms
+        };
+        let is_fresh =
+            received_ms > 0 && now_ms < received_ms.saturating_add(EMOJI_STATUSES_REFRESH_MS);
+        is_fresh.then(|| self.known_emoji_catalog(kind))
+    }
+
     /// `account.getDefaultProfilePhotoEmojis`, `account.getDefaultGroupPhotoEmojis`,
     /// `account.getDefaultBackgroundEmojis`, and `account.getChannelRestrictedStatusEmojis` —
     /// hash-cached default custom-emoji catalogs (`api/api_peer_photo.cpp:854-899`).
@@ -1022,23 +1144,10 @@ impl LiveSession {
     ) -> Result<DefaultEmojiCatalog, String> {
         let state = state_for_live(self);
         let now_ms = now_ms_u64(self);
-        let (should_fetch, prev_hash, cached) = {
-            let g = state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = g.default_emoji_catalogs.get(&kind) {
-                let fresh = entry.received_ms > 0
-                    && now_ms < entry.received_ms.saturating_add(EMOJI_STATUSES_REFRESH_MS);
-                (force || !fresh, entry.hash, Some(entry.clone()))
-            } else {
-                (true, 0, None)
-            }
-        };
-        if !should_fetch && let Some(entry) = cached {
-            return Ok(DefaultEmojiCatalog {
-                document_ids: entry.document_ids,
-                hash: entry.hash,
-                not_modified: false,
-            });
+        if let Some(catalog) = self.fresh_emoji_catalog(kind).filter(|_| !force) {
+            return Ok(catalog);
         }
+        let prev_hash = self.known_emoji_catalog(kind).hash;
 
         let resp = match kind {
             DefaultEmojiCatalogKind::ProfilePhoto => self

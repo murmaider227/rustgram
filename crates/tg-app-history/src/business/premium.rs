@@ -15,17 +15,18 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 
-use crate::business::backend::BusinessBackend;
 use crate::business::model::{
     ActiveEmojiStatus, BusinessOverviewSnapshot, EmojiStatusCategory, EmojiStatusDuration,
     EmojiStatusItem, PremiumFeatureEntry, PremiumLimitKind, PremiumLimitsData,
 };
 use crate::business::ui_helpers::{
     BUSINESS_GOLD, PREMIUM_INDIGO, PREMIUM_PINK, PREMIUM_PURPLE, SUCCESS_GREEN, SUCCESS_SURFACE,
-    paint_avatar, paint_horizontal_gradient, paint_star_emblem, pill_button, primary_button,
-    section_divider, subsection_title, thin_divider, with_alpha,
+    asking_button, asking_pill, paint_avatar, paint_horizontal_gradient, paint_star_emblem,
+    pill_button, primary_button, section_divider, subsection_title, thin_divider, with_alpha,
 };
+use crate::business::work::{BusinessWork, Note, Task};
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::user_error;
 
 /// Outgoing navigation action from [`PremiumSettingsView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,7 +515,7 @@ impl PremiumLimitsView {
         &mut self,
         ui: &mut Ui,
         snapshot: &mut BusinessOverviewSnapshot,
-        backend: &mut dyn BusinessBackend,
+        asks: &mut BusinessWork,
         palette: &Palette,
     ) -> Option<PremiumSettingsAction> {
         let mut action = None;
@@ -776,15 +777,14 @@ impl PremiumLimitsView {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if pill_button(
+                                                if asking_pill(
                                                     ui,
                                                     "Revoke",
                                                     with_alpha(palette.attention_fg, 0.14),
                                                     palette.attention_fg,
                                                     None,
-                                                )
-                                                .clicked()
-                                                {
+                                                    asks.is_busy(Task::RevokeLink),
+                                                ) {
                                                     revoke_id = Some(ch.id);
                                                 }
                                             },
@@ -793,13 +793,8 @@ impl PremiumLimitsView {
                                     ui.add_space(3.0);
                                 }
                             }
-                            if let Some(cid) = revoke_id
-                                && backend.revoke_public_link(cid).is_ok()
-                            {
-                                snapshot.public_link_channels.retain(|c| c.id != cid);
-                                action = Some(PremiumSettingsAction::Toast(
-                                    "Public link revoked.".to_owned(),
-                                ));
+                            if let Some(id) = revoke_id {
+                                revoke_link(asks, id);
                             }
                         }
 
@@ -808,26 +803,16 @@ impl PremiumLimitsView {
                             && !self.selected_inactive_channels.is_empty()
                         {
                             let n = self.selected_inactive_channels.len();
-                            if primary_button(
+                            if asking_button(
                                 ui,
                                 &format!("Leave {n} Inactive Channel(s)"),
                                 palette.attention_fg,
                                 Color32::WHITE,
                                 36.0,
-                            )
-                            .clicked()
-                            {
-                                let ids: Vec<i64> =
-                                    self.selected_inactive_channels.iter().copied().collect();
-                                if let Ok(left) = backend.leave_inactive_channels(&ids) {
-                                    snapshot
-                                        .inactive_channels
-                                        .retain(|ch| !ids.contains(&ch.id));
-                                    self.selected_inactive_channels.clear();
-                                    action = Some(PremiumSettingsAction::Toast(format!(
-                                        "Left {left} inactive channel(s)."
-                                    )));
-                                }
+                                asks.is_busy(Task::LeaveChannels),
+                            ) {
+                                let ids = self.selected_inactive_channels.iter().copied();
+                                leave_channels(asks, ids.collect());
                             }
                         } else if !snapshot.is_premium {
                             if primary_button(
@@ -917,7 +902,7 @@ impl EmojiStatusView {
         &mut self,
         ui: &mut Ui,
         snapshot: &mut BusinessOverviewSnapshot,
-        backend: &mut dyn BusinessBackend,
+        asks: &mut BusinessWork,
         palette: &Palette,
     ) -> Option<String> {
         let mut toast = None;
@@ -995,20 +980,18 @@ impl EmojiStatusView {
                                 status_id: None,
                                 duration: EmojiStatusDuration::Forever,
                             };
-                            if backend.set_emoji_status(next.clone()).is_ok() {
-                                snapshot.emoji_status = next;
-                                toast =
-                                    Some("Emoji status removed. Default star restored.".to_owned());
-                            }
+                            snapshot.emoji_status = next.clone();
+                            let done = "Emoji status removed. Default star restored.";
+                            save_status(asks, next, done.to_owned());
                         }
                         if let Some(prev) = self.previous_status.clone()
                             && pill_button(ui, "Undo", SUCCESS_SURFACE, SUCCESS_GREEN, None)
                                 .clicked()
-                            && backend.set_emoji_status(prev.clone()).is_ok()
                         {
-                            snapshot.emoji_status = prev;
+                            snapshot.emoji_status = prev.clone();
                             self.previous_status = None;
-                            toast = Some("Previous emoji status restored.".to_owned());
+                            let done = "Previous emoji status restored.".to_owned();
+                            save_status(asks, prev, done);
                         }
                     });
                 });
@@ -1179,14 +1162,13 @@ impl EmojiStatusView {
                                             status_id: Some(item.id),
                                             duration: self.duration,
                                         };
-                                        if backend.set_emoji_status(next.clone()).is_ok() {
-                                            snapshot.emoji_status = next;
-                                            toast = Some(format!(
-                                                "Emoji status set to \"{}\" ({}).",
-                                                item.name,
-                                                self.duration.label()
-                                            ));
-                                        }
+                                        snapshot.emoji_status = next.clone();
+                                        let done = format!(
+                                            "Emoji status set to \"{}\" ({}).",
+                                            item.name,
+                                            self.duration.label()
+                                        );
+                                        save_status(asks, next, done);
                                     }
                                 }
                             }
@@ -1198,6 +1180,73 @@ impl EmojiStatusView {
 
         toast
     }
+}
+
+/// Saves the status that is shown already. When the server refuses the last change, the status it
+/// has is shown again.
+pub(super) fn save_status(asks: &mut BusinessWork, status: ActiveEmojiStatus, done: String) {
+    asks.ask_again(
+        Task::EmojiStatus,
+        move |backend| {
+            let result = backend.set_emoji_status(status.clone());
+            (status, result)
+        },
+        move |host, (status, result), is_newest| match result {
+            Ok(()) => {
+                host.known_status = status;
+                Note::done(done)
+            }
+            Err(raw) => {
+                if is_newest {
+                    host.snapshot.emoji_status = host.known_status.clone();
+                    host.emoji_status_view.previous_status = None;
+                }
+                let site = "account.updateEmojiStatus";
+                Note::failure(user_error::business_silent(site, &raw), &raw)
+            }
+        },
+    );
+}
+
+fn revoke_link(asks: &mut BusinessWork, channel_id: i64) {
+    asks.ask(
+        Task::RevokeLink,
+        move |backend| backend.revoke_public_link(channel_id),
+        move |host, result, _| match result {
+            Ok(()) => {
+                let channels = &mut host.snapshot.public_link_channels;
+                channels.retain(|channel| channel.id != channel_id);
+                Note::done("Public link revoked.")
+            }
+            Err(raw) => {
+                let site = "channels.updateUsername";
+                Note::failure(user_error::business_silent(site, &raw), &raw)
+            }
+        },
+    );
+}
+
+fn leave_channels(asks: &mut BusinessWork, ids: Vec<i64>) {
+    asks.ask(
+        Task::LeaveChannels,
+        move |backend| {
+            let result = backend.leave_inactive_channels(&ids);
+            (ids, result)
+        },
+        |host, (ids, result), _| match result {
+            Ok(left) => {
+                let channels = &mut host.snapshot.inactive_channels;
+                channels.retain(|channel| !ids.contains(&channel.id));
+                let selected = &mut host.limits_view.selected_inactive_channels;
+                selected.retain(|id| !ids.contains(id));
+                Note::done(format!("Left {left} inactive channel(s)."))
+            }
+            Err(raw) => {
+                let site = "channels.leaveChannel";
+                Note::failure(user_error::business_silent(site, &raw), &raw)
+            }
+        },
+    );
 }
 
 fn paint_emoji_status_glyph(painter: &egui::Painter, rect: Rect, item: &EmojiStatusItem) {

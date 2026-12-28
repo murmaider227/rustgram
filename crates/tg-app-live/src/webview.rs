@@ -40,6 +40,7 @@ use tracing::debug;
 
 use crate::bots::{attach_menu_flags_for_bot, mark_attach_menu_bot_removed};
 use crate::convert::{now_unix_i32, peer_display_title, to_data_peer};
+use crate::list_loads::Wanted;
 use crate::media::{
     block_on_runtime, document_to_location, download_file_bytes, photo_to_location,
     with_rpc_timeout,
@@ -47,11 +48,12 @@ use crate::media::{
 use crate::session::LiveSession;
 use tg_app_core::core_types::misc::account_bot_storage_dir;
 use tg_app_core::core_types::misc::{build_webview_theme_params, tg_palette_for_mode};
+use tg_app_core::history::backend::ListState;
 use tg_app_core::stand_in::theme::ThemeMode;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::webview::backend::{
     BotInfo, IvPageBundle, PreparedInlineMessageInfo, WebViewBackend, WebViewBackendError,
-    WebViewLaunchInfo, WebViewRequest,
+    WebViewJob, WebViewLaunchInfo, WebViewRequest,
 };
 
 const WEBVIEW_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -967,26 +969,20 @@ impl LiveSession {
         self.wv_read_session(|s| {
             let pid = DataPeerId::from_user(DataUserId(bot_id));
             let title = peer_display_title(s, pid);
-            let (username, verified, attach_flag) = s
+            let (username, verified) = s
                 .peer(pid)
                 .and_then(Peer::as_user)
-                .map(|u| {
-                    (
-                        u.usernames.username().to_owned(),
-                        u.is_verified(),
-                        u.bot_info.as_ref().is_some_and(|b| b.supports_attach_menu),
-                    )
-                })
+                .map(|u| (u.usernames.username().to_owned(), u.is_verified()))
                 .unwrap_or_default();
-            let effective_attach = in_attach_menu || attach_flag;
             BotInfo {
                 id: bot_id,
                 username,
                 title,
                 verified,
-                in_attach_menu: effective_attach,
+                in_attach_menu,
                 in_main_menu,
-                allow_clipboard_read: effective_attach || in_main_menu,
+                // Not for a bot that only could be added to the menu.
+                allow_clipboard_read: in_attach_menu || in_main_menu,
                 is_game,
             }
         })
@@ -1456,17 +1452,11 @@ impl LiveSession {
                             reply_to: reply_to.clone(),
                             send_as: None,
                         };
-                        match rpc.invoke(&req).await {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                debug!(query_id, "messages.prolongWebView returned false; stopping loop");
-                                break;
-                            }
-                            Err(err) => {
-                                let inv: tg_api::rpc::InvocationError = err;
-                                debug!(query_id, error = %inv, "messages.prolongWebView failed; stopping loop");
-                                break;
-                            }
+                        // One request that failed must not end it: the window is still open
+                        // (`WebViewInstance::started`).
+                        if let Err(err) = rpc.invoke(&req).await {
+                            let err: tg_api::rpc::InvocationError = err;
+                            debug!(query_id, error = %err, "messages.prolongWebView failed");
                         }
                     }
                 }
@@ -1630,7 +1620,24 @@ fn map_prepared_rpc_error(err: WebViewBackendError) -> WebViewBackendError {
     }
 }
 
+/// The name of a page for [`LiveSession::load_named`].
+fn iv_page_name(url: &str) -> String {
+    format!("page {url}")
+}
+
 impl WebViewBackend for LiveSession {
+    fn run_webview_later(&mut self, job: WebViewJob) -> Option<WebViewJob> {
+        self.run_with_session(None, job, |job, live| job(live))
+    }
+
+    fn known_bot(&self, bot_id: u64) -> Option<BotInfo> {
+        Some(self.bot_info_for_webview(bot_id, false))
+    }
+
+    fn is_iv_page_loading(&self, url: &str) -> bool {
+        self.list_loads.state(Wanted::Named(iv_page_name(url))) == ListState::Loading
+    }
+
     fn fetch_iv_page(
         &self,
         url: &str,
@@ -1656,6 +1663,17 @@ impl WebViewBackend for LiveSession {
             }));
         }
 
+        if !crate::box_work::may_wait() {
+            let page = url.to_owned();
+            self.load_named(iv_page_name(url), move |live| {
+                let page = live.fetch_iv_page(&page, None);
+                page.map(drop).map_err(|error| error.to_string())
+            });
+            return Err(WebViewBackendError::new(
+                "NOT_LOADED",
+                "The page is not here yet.",
+            ));
+        }
         let tl_enums::messages::WebPage::WebPage(resp) =
             self.wv_invoke_rpc(tl_fns::messages::GetWebPage {
                 url: url.to_owned(),
@@ -1743,6 +1761,10 @@ impl WebViewBackend for LiveSession {
         Ok(self.finish_webview_launch(peer_id, bot_id, false, &resp))
     }
 
+    fn close_web_view(&mut self, query_id: u64) {
+        self.stop_prolong_web_view(query_id);
+    }
+
     fn send_web_app_data(
         &mut self,
         bot_id: u64,
@@ -1798,6 +1820,9 @@ impl WebViewBackend for LiveSession {
                     apply_tl_users_and_chats(session, &wv.users, &[]);
                 });
                 self.bridge_state().notify_ui();
+                // The channel asks for something first: nobody has joined.
+                let error = tg_api::RpcError::new(400, "JOIN_WEB_VIEW");
+                return Err(WebViewBackendError::new(&error.name, error.to_string()));
             }
         }
         Ok(())

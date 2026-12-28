@@ -12,6 +12,7 @@ use std::fmt;
 use egui::{Color32, Pos2, Rect, Ui, Vec2};
 use tg_app_core::info::backend::InfoBackend;
 use tg_app_core::info::later::{Later, Progress};
+use tg_app_core::settings::backend::LANGUAGE_QUEUE;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::user_error;
 use tg_ui::effects::InfiniteRadialAnimation;
@@ -351,6 +352,35 @@ impl BoxHost {
         self.settle(ctx, backend, colors, events, push);
     }
 
+    /// Switches to the language chosen in its box, which shows the old one again when the server
+    /// did not agree.
+    pub(super) fn switch_language(&mut self, backend: &mut dyn InfoBackend, code: String) {
+        let Some(top) = self.stack.last() else {
+            return;
+        };
+        let work = move |backend: &mut dyn InfoBackend| -> SwitchEnd {
+            let answer = backend.set_language(&code);
+            let active = backend.active_language();
+            Box::new(move |open| {
+                let Err(raw) = answer else {
+                    return vec![BoxEvent::LanguageChanged(code)];
+                };
+                if let Some(BoxKind::Language(open)) = open
+                    && open.selected_lang_id == code
+                {
+                    open.selected_lang_id = active;
+                }
+                let text = user_error::switch_language(&raw).into_text();
+                let text = text.unwrap_or_else(|| user_error::toast_error("language", &raw));
+                vec![BoxEvent::Toast(text)]
+            })
+        };
+        self.running.push(Running {
+            box_id: top.id.clone(),
+            work: Work::Switch(Later::ask(backend, Some(LANGUAGE_QUEUE), work)),
+        });
+    }
+
     /// Takes the answers that came since the last frame.
     pub(super) fn settle_running(
         &mut self,
@@ -481,6 +511,12 @@ pub(super) fn paint_waiting(ui: &Ui, center: Pos2, colors: &dyn Colors) {
 pub fn show_loading(ui: &mut Ui, colors: &dyn Colors) {
     let size = Vec2::new(ui.available_width(), 60.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    paint_waiting(ui, rect.center(), colors);
+}
+
+/// A turning circle in the place of a small button.
+pub fn show_waiting_button(ui: &mut Ui, colors: &dyn Colors) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
     paint_waiting(ui, rect.center(), colors);
 }
 

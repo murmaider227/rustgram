@@ -1748,6 +1748,29 @@ fn whom_to_send_as_is_the_same_in_a_topic_and_its_chat() {
     assert_eq!(compose.send_as.selected, Some(me));
 }
 
+/// The server refused the choice and the session went back: the field does not send on as the one
+/// who was refused.
+#[test]
+fn a_sender_who_was_refused_is_not_chosen_in_the_field() {
+    let mut harness = open(Place::Topic);
+    go_to(&mut harness, None);
+    let (me, club) = (PeerId(5), PeerId(77));
+    for before in [Some(me), None] {
+        let Stage { widget, store, .. } = harness.state_mut();
+        store.ext.default_send_as.insert(chat(), club);
+        widget.compose_mut().send_as.selected = Some(club);
+        harness.step();
+        let store = &mut harness.state_mut().store;
+        match before {
+            Some(before) => store.ext.default_send_as.insert(chat(), before),
+            None => store.ext.default_send_as.remove(&chat()),
+        };
+        harness.step();
+        let compose = harness.state_mut().widget.compose_mut();
+        assert_eq!(compose.send_as.selected, before);
+    }
+}
+
 #[test]
 fn the_text_under_forwards_is_sent_as_who_was_chosen() {
     let mut harness = open(Place::Topic);

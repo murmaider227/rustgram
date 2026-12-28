@@ -1122,6 +1122,11 @@ impl StoryViewerController {
         self.waiting_for_delta = 0;
         self.started = false;
         self.viewed = false;
+        // The box or menu went with the viewer.
+        self.layer_shown = false;
+        self.menu_shown = false;
+        self.tooltip_shown = false;
+        self.reply_active = false;
     }
 
     /// Signals that the story media has finished loading and is ready to play (`Controller::ready`).

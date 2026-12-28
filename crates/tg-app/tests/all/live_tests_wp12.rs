@@ -14,6 +14,7 @@
 //! All tests run strictly against `FakeRpcClient` and local `127.0.0.1` servers — zero real
 //! Telegram connections, zero real payment providers, and zero real people's names.
 
+use crate::send_wait::wait_asked;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -53,6 +54,7 @@ use tg_app::stand_in::types::{MsgId, PeerId};
 use tg_app::statistics::backend::StatsBackend;
 use tg_app::statistics::earn::WithdrawalPromptState;
 use tg_app::statistics::sections::MessageStatsView;
+use tg_app_core::view_work::HasWork;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -829,7 +831,10 @@ fn wp12_stars_revenue_withdrawal_url_computes_srp_for_ton_and_stars() {
     let mut prompt = WithdrawalPromptState::default();
     prompt.open_for(false, Some(2500));
     prompt.password = "test-2fa-pass".to_owned();
-    let stars_url = prompt.submit(&live, true).expect("Stars withdrawal URL");
+    prompt.submit(&live, true);
+    wait_asked(&live);
+    prompt.settle();
+    let stars_url = prompt.url_result.clone().expect("Stars withdrawal URL");
     assert_eq!(
         stars_url,
         "https://fragment.example.test/withdraw/stars_token"
@@ -1100,11 +1105,15 @@ fn wp12_calls_recording_rtmp_screen_picker_and_recent_calls_search() {
     );
     let mut rtmp_dialog = GroupRtmpDialog::default();
     rtmp_dialog.open_for(ch_peer, &mut live);
+    crate::send_wait::wait_boxes(&live);
+    rtmp_dialog.settle(&live);
     assert_eq!(
         rtmp_dialog.info.as_ref().map(|i| i.key.as_str()),
         Some("initial_stream_key_123")
     );
     rtmp_dialog.reload(&mut live, true);
+    crate::send_wait::wait_boxes(&live);
+    rtmp_dialog.settle(&live);
     assert_eq!(
         rtmp_dialog.info.as_ref().map(|i| i.key.as_str()),
         Some("rotated_stream_key_456")
@@ -1768,6 +1777,8 @@ fn wp12_stats_async_graph_and_message_story_public_forwards_pagination() {
     );
     let mut msg_view = MessageStatsView::new(bundle, &ChartPalette::light());
     msg_view.load_more_public_forwards(&live);
+    wait_asked(&live);
+    msg_view.settle();
     assert_eq!(msg_view.bundle.public_forwards.len(), 2);
     assert_eq!(
         msg_view.bundle.public_forwards[1].peer.title,
@@ -1830,4 +1841,32 @@ fn wp12_stats_async_graph_and_message_story_public_forwards_pagination() {
 
     // Silence unused import warnings for ChannelId/DataPeerId if needed.
     let _ = DataPeerId::from_channel(ChannelId(4001));
+}
+
+#[test]
+fn statistics_that_live_in_another_data_center_are_asked_for_there() {
+    type Page = tl_fns::stats::GetMegagroupStats;
+    let rpc = FakeRpcClient::new();
+    let group = synthetic_channel(4001, "Group", "group", false);
+    let (_rt, live) = make_live_session(rpc.clone(), 100, Vec::new(), vec![group]);
+    // What Telegram answers when `channelFull.stats_dc` is not known yet.
+    rpc.set_fallback(|dc, ctor, _| {
+        Err(InvocationError::Rpc(
+            if ctor == Page::CONSTRUCTOR_ID && dc != 4 {
+                tg_api::RpcError::new(303, "STATS_MIGRATE_4")
+            } else {
+                tg_api::RpcError::new(400, "CHAT_ADMIN_REQUIRED")
+            },
+        ))
+    });
+    live.set_stats_target_peer(PeerId::from_channel(4001));
+    let told = live.supergroup_statistics().expect_err("refused there");
+    assert!(told.contains("CHAT_ADMIN_REQUIRED"), "{told}");
+    let _ = live.supergroup_statistics();
+    let asked = rpc.recorded();
+    let asked = asked
+        .iter()
+        .filter(|call| call.ctor == Page::CONSTRUCTOR_ID);
+    let dcs: Vec<_> = asked.map(|call| call.dc_id).collect();
+    assert_eq!(dcs, [2, 4, 4], "and it is remembered");
 }

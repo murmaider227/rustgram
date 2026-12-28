@@ -6,6 +6,7 @@
 //! `Telegram/SourceFiles/lang/lang_cloud_manager.cpp`.
 
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Frame, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use tg_app_core::user_error;
 use tg_core::CoreSettings;
 use tg_lang::{
     Instance as LangInstance, LangPackLanguageInfo, Language, format_set_language_link, tr,
@@ -17,11 +18,12 @@ use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::checkbox::paint_radio_view;
 use tg_ui::widgets::input_field::InputField;
 
-use super::backend::{LanguagePrompt, SettingsBackend};
+use super::backend::{LanguagePrompt, SettingsBackend, SettingsQueue};
 use super::strings;
 use super::widgets::{
     paint_badge_pill, settings_divider, settings_row_pad_x, settings_toggle_row, subsection_title,
 };
+use super::work::{self, Page, PageWork, Task};
 
 /// Persistent UI state for the Language section (`LanguageBox`).
 #[derive(Debug, Clone, Default)]
@@ -36,6 +38,21 @@ pub struct LanguageState {
     pub link_input: String,
     /// Local confirmation/notice prompt override (synced with `SettingsBackend`).
     pub pending_prompt: Option<LanguagePrompt>,
+    /// The language the account switched to: the page takes it over in its next frame.
+    switched: Option<Language>,
+    work: PageWork<Self>,
+}
+
+/// Another language: the chosen one, or that of a link or a suggestion.
+const SWITCH: Task = ("switch", 0);
+const LINK: Task = ("link", 0);
+
+impl Page for LanguageState {
+    fn work(&mut self) -> &mut PageWork<Self> {
+        &mut self.work
+    }
+
+    fn show_error(&mut self, _task: Task, _text: String) {}
 }
 
 impl LanguageState {
@@ -49,7 +66,73 @@ impl LanguageState {
             active_lang_code: code,
             link_input: String::new(),
             pending_prompt: None,
+            switched: None,
+            work: PageWork::default(),
         }
+    }
+
+    /// Switches to `language`, or to the one the open question is about.
+    fn switch(
+        &mut self,
+        backend: &mut dyn SettingsBackend,
+        language: Language,
+        answers_question: bool,
+    ) {
+        let code = language.id.clone();
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Language,
+            SWITCH,
+            move |backend| {
+                if answers_question {
+                    backend.confirm_language_prompt()
+                } else {
+                    backend.apply_language(&code).map(Some)
+                }
+            },
+            move |page, answer, _| match answer {
+                Ok(name) => {
+                    if answers_question {
+                        page.pending_prompt = None;
+                        // The question was answered already.
+                        name.as_ref()?;
+                    }
+                    let name = name.filter(|name| !name.is_empty());
+                    let name = name.unwrap_or_else(|| language.name.clone());
+                    let title = tr::lng_settings_language();
+                    let note = format!("{title}: {name} ({})", language.id);
+                    page.switched = Some(language);
+                    Some(note)
+                }
+                Err(raw) => Some(user_error::toast_error("language", &raw)),
+            },
+        );
+    }
+
+    /// Asks which language `url` is about.
+    pub(super) fn open_link(&mut self, backend: &mut dyn SettingsBackend, url: String) {
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Language,
+            LINK,
+            move |backend| backend.open_set_language_link(&url),
+            |page, answer, _| match answer {
+                Ok(prompt) => {
+                    let note = prompt.is_none().then(tr::lng_languages);
+                    page.pending_prompt = prompt;
+                    note
+                }
+                Err(raw) => Some(user_error::toast_error("language", &raw)),
+            },
+        );
+    }
+
+    /// The question is closed.
+    fn dismiss(&mut self, backend: &mut dyn SettingsBackend) {
+        backend.dismiss_language_prompt();
+        self.pending_prompt = None;
     }
 }
 
@@ -170,8 +253,17 @@ pub fn render_language_section(
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
 ) -> Option<String> {
-    let mut toast = None;
+    let mut toast = work::take_note(state, backend);
     let pad_x = settings_row_pad_x();
+    if let Some(language) = state.switched.take() {
+        lang_instance.switch_to_id(&language);
+        // The strings came into the pack of the whole program.
+        tg_lang::with_current(|global| lang_instance.copy_from(global));
+        state.active_lang_code = language.id.clone();
+        state.selected_lang_code = language.id;
+        ui.ctx().request_repaint();
+    }
+    let switches = state.work.is_busy(SWITCH);
 
     let backend_active = backend.active_language_code();
     if state.active_lang_code.is_empty() {
@@ -211,16 +303,7 @@ pub fn render_language_section(
 
     // Render active confirmation / suggested-language card at the top of the Language screen.
     if let Some(prompt) = state.pending_prompt.clone() {
-        render_prompt_card(
-            ui,
-            &prompt,
-            pad_x,
-            state,
-            lang_instance,
-            backend,
-            colors,
-            &mut toast,
-        );
+        render_prompt_card(ui, &prompt, pad_x, state, backend, colors);
         ui.add_space(6.0);
     }
 
@@ -349,41 +432,21 @@ pub fn render_language_section(
         ui.add_space(pad_x);
         if pending_selection_differs {
             let apply_label = tr::lng_language_switch_apply();
-            if RoundButton::new(&apply_label, RoundButtonStyle::default_active(colors))
-                .show(ui)
-                .clicked()
-            {
-                let target_code = state.selected_lang_code.clone();
-                match backend.apply_language(&target_code) {
-                    Ok(display_name) => {
-                        if let Some(info) = all_languages
-                            .iter()
-                            .chain(recent_custom.iter())
-                            .find(|l| l.lang_code == target_code)
-                        {
-                            apply_language_switch(lang_instance, state, info);
-                        } else {
-                            state.active_lang_code = target_code.clone();
-                        }
-                        // Ensure the local settings `lang_instance` mirrors the global cloud pack.
-                        tg_lang::with_current(|global| lang_instance.copy_from(global));
-                        ui.ctx().request_repaint();
-                        let label = if display_name.is_empty() {
-                            target_code.clone()
-                        } else {
-                            display_name
-                        };
-                        toast = Some(format!(
-                            "{}: {} ({})",
-                            tr::lng_settings_language(),
-                            label,
-                            target_code
-                        ));
-                    }
-                    Err(err) => {
-                        toast = Some(tg_app_core::user_error::toast_error("language", &err));
-                    }
-                }
+            let style = RoundButtonStyle::default_active(colors);
+            if work::asking_button(ui, &apply_label, style, switches, true, colors) {
+                let code = state.selected_lang_code.clone();
+                let mut known = all_languages.iter().chain(&recent_custom);
+                let language = known
+                    .find(|l| l.lang_code == code)
+                    .map(LangPackLanguageInfo::to_language);
+                let language = language.unwrap_or_else(|| Language {
+                    id: code.clone(),
+                    plural_id: String::new(),
+                    base_id: String::new(),
+                    name: code.clone(),
+                    native_name: code,
+                });
+                state.switch(backend, language, false);
             }
             let cancel_label = tr::lng_cancel();
             if RoundButton::new(&cancel_label, RoundButtonStyle::default_light(colors))
@@ -409,26 +472,12 @@ pub fn render_language_section(
         )
         .width(input_w)
         .show(ui);
-        if RoundButton::new(
-            strings::LANG_OPEN_LINK_BTN,
-            RoundButtonStyle::default_light(colors),
-        )
-        .show(ui)
-        .clicked()
-        {
+        let style = RoundButtonStyle::default_light(colors);
+        let asks = state.work.is_busy(LINK);
+        if work::asking_button(ui, strings::LANG_OPEN_LINK_BTN, style, asks, true, colors) {
             let url = state.link_input.trim().to_owned();
             if !url.is_empty() {
-                match backend.open_set_language_link(&url) {
-                    Ok(Some(prompt)) => {
-                        state.pending_prompt = Some(prompt);
-                    }
-                    Ok(None) => {
-                        toast = Some(tr::lng_languages());
-                    }
-                    Err(err) => {
-                        toast = Some(tg_app_core::user_error::toast_error("language", &err));
-                    }
-                }
+                state.open_link(backend, url);
             }
         }
     });
@@ -474,12 +523,7 @@ pub fn render_language_section(
                 name: "Test X".to_owned(),
                 native_name: "Test X".to_owned(),
             };
-            let _ = backend.apply_language("#TEST_X");
-            lang_instance.switch_to_id(&test_lang);
-            tg_lang::with_current_mut(|global| global.switch_to_id(&test_lang));
-            state.active_lang_code = "#TEST_X".to_owned();
-            state.selected_lang_code = "#TEST_X".to_owned();
-            ui.ctx().request_repaint();
+            state.switch(backend, test_lang, false);
             toast = Some(strings::LANG_TEST_PSEUDO_TOAST.to_owned());
         }
     });
@@ -602,11 +646,10 @@ fn render_prompt_card(
     prompt: &LanguagePrompt,
     pad_x: f32,
     state: &mut LanguageState,
-    lang_instance: &mut LangInstance,
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
-    toast: &mut Option<String>,
 ) {
+    let switches = state.work.is_busy(SWITCH);
     ui.horizontal(|ui| {
         ui.add_space(pad_x);
         let card_w = (ui.available_width() - pad_x).max(220.0);
@@ -654,34 +697,9 @@ fn render_prompt_card(
                         );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if RoundButton::new(
-                                apply_label,
-                                RoundButtonStyle::default_active(colors),
-                            )
-                            .show(ui)
-                            .clicked()
-                            {
-                                match backend.confirm_language_prompt() {
-                                    Ok(applied) => {
-                                        apply_language_switch(lang_instance, state, info);
-                                        tg_lang::with_current(|global| {
-                                            lang_instance.copy_from(global);
-                                        });
-                                        state.pending_prompt = None;
-                                        ui.ctx().request_repaint();
-                                        let name = applied.unwrap_or_else(|| info.name.clone());
-                                        *toast = Some(format!(
-                                            "{}: {name} ({})",
-                                            tr::lng_settings_language(),
-                                            info.lang_code
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        *toast = Some(tg_app_core::user_error::toast_error(
-                                            "language", &err,
-                                        ));
-                                    }
-                                }
+                            let style = RoundButtonStyle::default_active(colors);
+                            if work::asking_button(ui, apply_label, style, switches, true, colors) {
+                                state.switch(backend, info.to_language(), true);
                             }
                             let cancel_label = tr::lng_cancel();
                             if RoundButton::new(
@@ -691,8 +709,7 @@ fn render_prompt_card(
                             .show(ui)
                             .clicked()
                             {
-                                backend.dismiss_language_prompt();
-                                state.pending_prompt = None;
+                                state.dismiss(backend);
                             }
                         });
                     }
@@ -714,8 +731,7 @@ fn render_prompt_card(
                             .show(ui)
                             .clicked()
                         {
-                            backend.dismiss_language_prompt();
-                            state.pending_prompt = None;
+                            state.dismiss(backend);
                         }
                     }
                     LanguagePrompt::AlreadyUsing { message, .. }
@@ -731,8 +747,7 @@ fn render_prompt_card(
                             .show(ui)
                             .clicked()
                         {
-                            backend.dismiss_language_prompt();
-                            state.pending_prompt = None;
+                            state.dismiss(backend);
                         }
                     }
                     LanguagePrompt::SuggestedLanguage {
@@ -752,33 +767,9 @@ fn render_prompt_card(
                             switch_cta.clone()
                         };
                         ui.horizontal(|ui| {
-                            if RoundButton::new(&cta, RoundButtonStyle::default_active(colors))
-                                .show(ui)
-                                .clicked()
-                            {
-                                match backend.confirm_language_prompt() {
-                                    Ok(applied) => {
-                                        lang_instance.switch_to_id(language);
-                                        tg_lang::with_current(|global| {
-                                            lang_instance.copy_from(global);
-                                        });
-                                        state.active_lang_code = language.id.clone();
-                                        state.selected_lang_code = language.id.clone();
-                                        state.pending_prompt = None;
-                                        ui.ctx().request_repaint();
-                                        let name = applied.unwrap_or_else(|| language.name.clone());
-                                        *toast = Some(format!(
-                                            "{}: {name} ({})",
-                                            tr::lng_settings_language(),
-                                            language.id
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        *toast = Some(tg_app_core::user_error::toast_error(
-                                            "language", &err,
-                                        ));
-                                    }
-                                }
+                            let style = RoundButtonStyle::default_active(colors);
+                            if work::asking_button(ui, &cta, style, switches, true, colors) {
+                                state.switch(backend, language.clone(), true);
                             }
                             let cancel_label = tr::lng_cancel();
                             if RoundButton::new(
@@ -788,8 +779,7 @@ fn render_prompt_card(
                             .show(ui)
                             .clicked()
                             {
-                                backend.dismiss_language_prompt();
-                                state.pending_prompt = None;
+                                state.dismiss(backend);
                             }
                         });
                     }

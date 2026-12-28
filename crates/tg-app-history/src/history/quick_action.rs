@@ -47,8 +47,6 @@ pub fn resolve_double_click_action(
         return None;
     }
     match configured {
-        // Nobody answers in the group that is no more (`CanSendReply`).
-        DoubleClickQuickAction::Reply if msg.id.is_old_part() => None,
         DoubleClickQuickAction::Reply => Some(HistoryQuickActionOutcome::Reply(msg.id)),
         DoubleClickQuickAction::React => {
             let emoji = if default_reaction.trim().is_empty() {

@@ -418,7 +418,8 @@ impl SuggestOptionsBoxState {
 
     /// Renders `SuggestOptionsBoxState`.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<SuggestOptionsBoxAction> {
-        let mut action = None;
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_suggest_options_box");
+        let mut action = over.back().then_some(SuggestOptionsBoxAction::Cancelled);
         let title = match self.mode {
             SuggestMode::New => "Suggest Post Offer",
             SuggestMode::Change => "Suggest Changes",
@@ -578,6 +579,10 @@ pub struct DeclineSuggestBoxState {
     pub msg_id: MsgId,
     /// Optional rejection comment text.
     pub reason: String,
+    /// The server is asked: only "Cancel" works.
+    pub is_busy: bool,
+    /// Why the post was not declined.
+    pub error: Option<String>,
 }
 
 impl DeclineSuggestBoxState {
@@ -587,12 +592,15 @@ impl DeclineSuggestBoxState {
         Self {
             msg_id,
             reason: String::new(),
+            is_busy: false,
+            error: None,
         }
     }
 
     /// Renders the decline confirmation modal.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<DeclineSuggestBoxAction> {
-        let mut action = None;
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_decline_suggest_box");
+        let mut action = over.back().then_some(DeclineSuggestBoxAction::Cancelled);
         egui::Window::new("Decline Suggested Post")
             .id(Id::unique("tg_decline_suggest_box"))
             .collapsible(false)
@@ -608,12 +616,18 @@ impl DeclineSuggestBoxState {
                         .desired_width(310.0),
                 );
                 tg_ui::widgets::input_field::focus_on_open(ui, &field);
+                if let Some(error) = &self.error {
+                    ui.label(egui::RichText::new(error).color(colors.attention_fg));
+                }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
                         action = Some(DeclineSuggestBoxAction::Cancelled);
                     }
-                    if ui
+                    if self.is_busy {
+                        let ui_colors = colors.ui_colors();
+                        tg_app_info::boxes::waits::show_waiting_button(ui, &ui_colors);
+                    } else if ui
                         .button(egui::RichText::new("Decline").color(colors.attention_fg))
                         .clicked()
                     {
@@ -640,6 +654,13 @@ pub enum MonoforumSectionAction {
     Back,
     /// Show a status toast message.
     Toast(String),
+    /// Accept or decline a suggested post.
+    Decide {
+        /// The post.
+        msg_id: MsgId,
+        /// What was chosen.
+        decision: SuggestApprovalDecision,
+    },
 }
 
 const PEOPLE_FAILED: &str = "The direct messages could not be loaded.";
@@ -1007,23 +1028,10 @@ impl MonoforumSectionWidget {
         {
             match ev {
                 DeclineSuggestBoxAction::ConfirmDecline { msg_id, comment } => {
-                    match backend.toggle_suggested_post_approval(
-                        monoforum_peer_id,
-                        msg_id,
-                        SuggestApprovalDecision::Reject { comment },
-                    ) {
-                        Ok(()) => {
-                            action = Some(MonoforumSectionAction::Toast(
-                                "Suggested post declined.".to_owned(),
-                            ));
-                        }
-                        Err(err) => {
-                            action = Some(MonoforumSectionAction::Toast(
-                                tg_app_core::user_error::toast_error("monoforum", &err),
-                            ));
-                        }
-                    }
-                    self.decline_box = None;
+                    decline_state.is_busy = true;
+                    decline_state.error = None;
+                    let decision = SuggestApprovalDecision::Reject { comment };
+                    action = Some(MonoforumSectionAction::Decide { msg_id, decision });
                 }
                 DeclineSuggestBoxAction::Cancelled => {
                     self.decline_box = None;
@@ -1034,7 +1042,7 @@ impl MonoforumSectionWidget {
         action
     }
 
-    /// A button of the offer under a message; returns what to tell the person.
+    /// A button of the offer under a message; returns the post that is accepted.
     pub(crate) fn offer_pressed(
         &mut self,
         pressed: SuggestCardAction,
@@ -1042,18 +1050,9 @@ impl MonoforumSectionWidget {
         is_admin: bool,
         now_unix: i32,
         backend: &mut dyn Layer233ExtrasBackend,
-    ) -> Option<String> {
+    ) -> Option<MsgId> {
         match pressed {
-            SuggestCardAction::Accept(id) => {
-                let decision = SuggestApprovalDecision::Approve {
-                    schedule_date: None,
-                };
-                let approved =
-                    backend.toggle_suggested_post_approval(monoforum_peer_id, id, decision);
-                return Some(
-                    approved.map_or_else(|error| error, |()| "Suggested post approved.".to_owned()),
-                );
-            }
+            SuggestCardAction::Accept(id) => return Some(id),
             SuggestCardAction::Decline(id) => {
                 self.decline_box = Some(DeclineSuggestBoxState::new(id));
             }
@@ -1190,7 +1189,7 @@ mod tests {
                     wide: false,
                 };
                 let rect = ui.max_rect();
-                widget.begin_field(ui.ctx(), backend, at);
+                widget.begin_field(ui, backend, at);
                 if let Some(open) = &mut widget.open_place {
                     open.place_field(rect, "");
                 }

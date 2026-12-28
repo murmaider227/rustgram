@@ -10,6 +10,14 @@
 //!
 //! Shared by [`crate::info::mock::MockBackend`] and [`tg_app_core::stand_in::mock_session::MockSession`].
 
+use tg_app_core::business::model::{
+    BusinessLocation, GeoPoint, SECONDS_PER_DAY, WorkingHours, WorkingInterval, WorkingIntervals,
+};
+use tg_app_core::history::backend::ListState;
+use tg_app_core::info::own_profile::{
+    CoverColors, CoverLook, OwnHours, OwnProfile, SavedChatRow, SavedChats,
+};
+
 use std::collections::HashMap;
 
 use tg_data::{CollectibleId, DocumentId, MsgId as DataMsgId};
@@ -18,6 +26,7 @@ use tg_payments::star_gifts::{
     UniqueGift, UniqueGiftAttribute, UniqueGiftBackdrop, UniqueGiftModel, UniqueGiftPattern,
 };
 
+use crate::info::backend::PeerProfile;
 use crate::info::backend::{
     ChatAvailableReactionsMode, EmojiUserpicRequest, PeerReactionsConfig, PeerUsername,
     PeerVerificationStatus, PersonalChannelOption, ProfileBalanceInfo, ProfileMainTab,
@@ -450,6 +459,148 @@ impl ProfileExtrasMockStore {
     #[must_use]
     pub fn story_albums(&self, peer_id: PeerId) -> Vec<ProfileStoryAlbum> {
         self.story_albums.get(&peer_id).cloned().unwrap_or_default()
+    }
+
+    /// Makes an album.
+    pub fn create_story_album(&mut self, peer_id: PeerId, title: &str) -> Result<i32, String> {
+        let albums = self.story_albums.entry(peer_id).or_default();
+        let album_id = albums.iter().map(|a| a.album_id).max().unwrap_or(0) + 1;
+        albums.push(ProfileStoryAlbum {
+            album_id,
+            title: title.to_owned(),
+            count: 0,
+        });
+        Ok(album_id)
+    }
+
+    /// Changes the name or the stories of an album.
+    pub fn update_story_album(
+        &mut self,
+        peer_id: PeerId,
+        album_id: i32,
+        title: Option<&str>,
+        add: &[i32],
+        remove: &[i32],
+    ) -> Result<(), String> {
+        let albums = self.story_albums.entry(peer_id).or_default();
+        let album = albums.iter_mut().find(|a| a.album_id == album_id);
+        let album = album.ok_or_else(|| "ALBUM_ID_INVALID".to_owned())?;
+        if let Some(title) = title {
+            title.clone_into(&mut album.title);
+        }
+        let lists = [&mut self.pinned_stories, &mut self.archived_stories];
+        for story in lists
+            .into_iter()
+            .filter_map(|l| l.get_mut(&peer_id))
+            .flatten()
+        {
+            if remove.contains(&story.id) {
+                story.album_ids.retain(|id| *id != album_id);
+            } else if add.contains(&story.id) && !story.album_ids.contains(&album_id) {
+                story.album_ids.push(album_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes an album.
+    pub fn delete_story_album(&mut self, peer_id: PeerId, album_id: i32) -> Result<(), String> {
+        let albums = self.story_albums.entry(peer_id).or_default();
+        albums.retain(|a| a.album_id != album_id);
+        Ok(())
+    }
+
+    /// The own account as a person: `chat` is its profile as Saved Messages.
+    #[must_use]
+    pub fn own_profile(&self, chat: PeerProfile, name: &str) -> OwnProfile {
+        let id = chat.id;
+        let colors = |bg: [u32; 2]| {
+            Some(CoverColors {
+                bg: bg.to_vec(),
+                story: vec![0x9B_E0_FF, 0xE3_F6_FF],
+            })
+        };
+        let stories = self.pinned_stories(id, 0, 100).stories;
+        let mut active_stories: Vec<i32> = stories.iter().map(|story| story.id).collect();
+        active_stories.sort_unstable();
+        let gifts = self.peer_saved_gifts(id, &PeerGiftsFilter::default());
+        let office = |day: i32| {
+            let start = day * SECONDS_PER_DAY;
+            WorkingInterval::new(start + 9 * 3600, start + 18 * 3600)
+        };
+        OwnProfile {
+            profile: PeerProfile {
+                title: name.to_owned(),
+                status: tg_lang::tr::lng_status_online(),
+                is_online: true,
+                premium: true,
+                birthday: chat.birthday.or(Some(Birthday {
+                    day: 14,
+                    month: 3,
+                    year: Some(1994),
+                })),
+                ..chat
+            },
+            look: CoverLook {
+                day: colors([0x3F_7C_C4, 0x5E_A3_E6]),
+                night: colors([0x2B_4F_7C, 0x3F_6F_A8]),
+                pattern_emoji_id: None,
+                rating_level: Some(12),
+                story_ring: active_stories.iter().map(|_| false).collect(),
+                video_photo_id: None,
+            },
+            has_photo: true,
+            phone_hidden: false,
+            hours: Some(OwnHours {
+                hours: WorkingHours {
+                    intervals: WorkingIntervals {
+                        list: (0..5).map(office).collect(),
+                    },
+                    timezone_id: "Europe/London".to_owned(),
+                },
+                utc_offset: Some(0),
+            }),
+            location: Some(BusinessLocation {
+                address: "12 Harbour Street, Demo City".to_owned(),
+                point: Some(GeoPoint {
+                    lat: 50.45,
+                    lon: 30.52,
+                }),
+            }),
+            note: String::new(),
+            active_stories,
+            gifts_count: u32::try_from(gifts.total_count).unwrap_or(0),
+            state: ListState::Ready,
+        }
+    }
+
+    /// The page of Saved Messages with a chat for each of `peers`.
+    #[must_use]
+    pub fn saved_chats(own: PeerId, peers: &[PeerProfile]) -> SavedChats {
+        let notes = SavedChatRow {
+            peer_id: own,
+            title: "My Notes".to_owned(),
+            preview: "Buy film for the camera".to_owned(),
+            date: "14:22".to_owned(),
+            is_my_notes: true,
+            is_pinned: true,
+        };
+        let others = peers.iter().filter(|peer| peer.id != own).take(6);
+        let others = others.zip(["11:05", "Sat", "Fri", "Thu", "18.11.26", "02.11.26"]);
+        let others = others.map(|(peer, date)| SavedChatRow {
+            peer_id: peer.id,
+            title: peer.title.clone(),
+            preview: format!("Saved from {}", peer.title),
+            date: date.to_owned(),
+            is_my_notes: false,
+            is_pinned: false,
+        });
+        let rows: Vec<_> = std::iter::once(notes).chain(others).collect();
+        SavedChats {
+            total: Some(rows.len()),
+            rows,
+            state: ListState::Ready,
+        }
     }
 
     /// Returns stories belonging to `album_id` for `peer_id`.

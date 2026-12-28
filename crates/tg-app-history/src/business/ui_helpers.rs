@@ -423,6 +423,45 @@ pub fn primary_button(
     resp
 }
 
+/// A [`primary_button`] that asks the server; `true` when it was clicked. While it `turns` the
+/// text gives way to a circle and a click does nothing.
+pub fn asking_button(
+    ui: &mut Ui,
+    label: &str,
+    fill: Color32,
+    fg: Color32,
+    height: f32,
+    turns: bool,
+) -> bool {
+    if !turns {
+        return primary_button(ui, label, fill, fg, height).clicked();
+    }
+    let button = |ui: &mut Ui| primary_button(ui, "", fill, fg, height).rect;
+    let rect = ui.add_enabled_ui(false, button).inner;
+    let circle = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+    egui::Spinner::new().color(fg).paint_at(ui, circle);
+    false
+}
+
+/// A [`pill_button`] that asks the server, see [`asking_button`].
+pub fn asking_pill(
+    ui: &mut Ui,
+    label: &str,
+    bg: Color32,
+    fg: Color32,
+    border: Option<Color32>,
+    turns: bool,
+) -> bool {
+    if !turns {
+        return pill_button(ui, label, bg, fg, border).clicked();
+    }
+    let button = |ui: &mut Ui| pill_button(ui, label, bg, Color32::TRANSPARENT, border).rect;
+    let rect = ui.add_enabled_ui(false, button).inner;
+    let circle = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
+    egui::Spinner::new().color(fg).paint_at(ui, circle);
+    false
+}
+
 /// Draws a compact pill button sized to fit `label`.
 pub fn pill_button(
     ui: &mut Ui,
@@ -514,47 +553,13 @@ pub fn business_section_intro(
         });
 }
 
-/// Formats a Unix timestamp as `DD Mon YYYY, HH:MM` UTC without external chrono dependencies.
+/// The time an away message starts or ends (`settings_away_message.cpp`, `langDateTime`).
 #[must_use]
 pub fn format_unix_datetime(ts: i32) -> String {
     if ts <= 0 {
         return "—".to_owned();
     }
-    let secs = i64::from(ts);
-    let days = secs.div_euclid(86_400);
-    let day_secs = secs.rem_euclid(86_400);
-    let hour = day_secs / 3_600;
-    let minute = (day_secs % 3_600) / 60;
-    let (year, month, day) = civil_from_days(days);
-    let month_name = match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        _ => "Dec",
-    };
-    format!("{day:02} {month_name} {year}, {hour:02}:{minute:02}")
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
+    tg_app_core::dates::date_time(ts)
 }
 
 // -----------------------------------------------------------------------------

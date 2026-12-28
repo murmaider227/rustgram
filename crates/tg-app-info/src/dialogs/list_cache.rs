@@ -279,7 +279,6 @@ struct RowTextKey {
     width: i32,
     narrow: bool,
     show_folder_tags: bool,
-    use_24h: bool,
     /// How the row's date is written, and for a full date the day it is written on.
     date: Option<(DialogsDateKind, Option<CivilDate>)>,
 }
@@ -299,7 +298,6 @@ impl RowTextKey {
             width: width.round() as i32,
             narrow: state.narrow,
             show_folder_tags: state.show_folder_tags,
-            use_24h: state.use_24h,
             date,
         }
     }

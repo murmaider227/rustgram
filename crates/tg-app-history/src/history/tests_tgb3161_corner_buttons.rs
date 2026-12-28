@@ -3,15 +3,17 @@
 //! (`HistoryWidget::unreadCountUpdated`, `CornerButtons::updateJumpDownVisibility` /
 //! `updateUnreadThingsVisibility`, `history_view_corner_buttons.cpp:460-527`).
 
+use std::time::{Duration, Instant};
+
 use egui::Context;
 use tg_app_core::core_types::dto::engagement::{UnreadThingsKind, UnreadThingsScope};
 use tg_app_core::history::backend::HistoryBackend;
-use tg_app_core::stand_in::types::MsgId;
+use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_live::session::LiveSession;
 use tg_tl::{Identifiable, enums as tl_enums, functions as tl_fns, types as tl_types};
 
 use super::tests_wp79_live_history::{
-    FakeRpcClient, render_frame, start_live_fixture, tl_text_message, wait_for_generation_above,
+    FakeRpcClient, render_frame, start_live_fixture, tl_text_message,
 };
 use crate::history::HistoryWidget;
 
@@ -68,7 +70,11 @@ pub(super) fn open_group_of_30(rpc: &FakeRpcClient) {
 
 /// Pushes `updateNewChannelMessage` #`id` (after #30) and waits until the session has it.
 pub(super) fn deliver(rpc: &FakeRpcClient, live: &LiveSession, id: i32, mentions_me: bool) {
-    let gen_before = live.bridge_state().generation();
+    let mentions = || {
+        let scope = UnreadThingsScope::history(PeerId::from_channel(GROUP_ID.cast_unsigned()));
+        live.unread_things_counts(scope).mentions
+    };
+    let expected = mentions() + i32::from(mentions_me);
     rpc.push_update(tl_enums::Updates::Updates(tl_types::Updates {
         updates: vec![tl_enums::Update::NewChannelMessage(
             tl_types::UpdateNewChannelMessage {
@@ -82,7 +88,22 @@ pub(super) fn deliver(rpc: &FakeRpcClient, live: &LiveSession, id: i32, mentions
         date: 1_795_342_000 + id,
         seq: 0,
     }));
-    wait_for_generation_above(live, gen_before);
+    // Other updates of the session come meanwhile: it is this message that has to be there.
+    let full_id = tg_data::FullMsgId::new(
+        tg_data::PeerId::from_channel(tg_data::ChannelId(GROUP_ID.cast_unsigned())),
+        tg_data::MsgId(id.into()),
+    );
+    let session = live.runtime();
+    let is_here = || {
+        let read = session.session().read();
+        let session = session.tokio_handle().block_on(read);
+        session.message(full_id).is_some()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !is_here() || mentions() != expected {
+        assert!(Instant::now() < deadline, "message #{id} did not come in");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -231,6 +252,11 @@ fn a_mention_after_marking_all_read_shows_the_button_again() {
     assert_eq!(live.unread_things_counts(scope).mentions, 0);
 
     deliver(&rpc, &live, 32, true);
+    // The answer to the read is a change too: `deliver` may have waited for that one only.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while live.unread_things_counts(scope).mentions == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     assert_eq!(
         live.unread_things_counts(scope).mentions,
         1,

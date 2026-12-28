@@ -318,6 +318,7 @@ fn synthetic_ringtone_doc(
 
 #[test]
 fn settings_extra_web_authorizations_load_disconnect_and_block() {
+    let _background = crate::window_waits::as_background();
     let (fake, mut live) = start_live_session();
 
     let bot_a = synthetic_tl_user(900_001, "Atlas Docs Bot", "atlas_docs_bot", false, true);
@@ -413,6 +414,7 @@ fn settings_extra_web_authorizations_load_disconnect_and_block() {
 
 #[test]
 fn settings_extra_saved_ringtones_not_modified_save_and_upload() {
+    let _background = crate::window_waits::as_background();
     let (fake, mut live) = start_live_session();
 
     // 1. Initial getSavedRingtones

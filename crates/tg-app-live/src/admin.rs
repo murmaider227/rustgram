@@ -27,7 +27,6 @@ use tg_export::{
 };
 use tg_passport::controller::{parse_password_kdf_algo, srp_check_to_tl};
 use tg_tl::{Identifiable, RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
-use tracing::warn;
 
 use crate::bridge::LiveBridgeState;
 use crate::convert::{from_data_peer, to_data_peer};
@@ -1039,8 +1038,16 @@ fn map_cloud_password_api_error(err: tg_api::ApiError) -> CloudPasswordError {
             }
         }
         tg_api::ApiError::ServerError(msg) => CloudPasswordError::Server(msg),
+        // The connection broke: that says nothing about the password.
+        error @ tg_api::ApiError::Invocation(_) => CloudPasswordError::Server(error.to_string()),
         _ => CloudPasswordError::WrongPassword,
     }
+}
+
+/// No answer in time. It says nothing about the password or the code.
+fn password_timed_out() -> CloudPasswordError {
+    let seconds = ADMIN_RPC_TIMEOUT.as_secs();
+    CloudPasswordError::Server(format!("request timed out after {seconds}s"))
 }
 
 fn compute_current_srp_check(
@@ -1083,7 +1090,7 @@ pub(crate) fn verify_cloud_password(
     match res {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(err)) => Err(map_cloud_password_api_error(err)),
-        Err(_) => Err(CloudPasswordError::WrongPassword),
+        Err(_) => Err(password_timed_out()),
     }
 }
 
@@ -1141,7 +1148,7 @@ pub(crate) fn set_cloud_password(
     let outcome = match res {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(err)) => return Err(map_cloud_password_api_error(err)),
-        Err(_) => return Err(CloudPasswordError::WrongPassword),
+        Err(_) => return Err(password_timed_out()),
     };
     let refreshed = cloud_password_state_from_api(&outcome.state, outcome.unconfirmed_code_length);
     live.bridge_state().notify_ui();
@@ -1173,7 +1180,7 @@ pub(crate) fn set_recovery_email(
     let outcome = match res {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(err)) => return Err(map_cloud_password_api_error(err)),
-        Err(_) => return Err(CloudPasswordError::WrongPassword),
+        Err(_) => return Err(password_timed_out()),
     };
     let refreshed = cloud_password_state_from_api(&outcome.state, outcome.unconfirmed_code_length);
     live.bridge_state().notify_ui();
@@ -1202,7 +1209,7 @@ pub(crate) fn confirm_recovery_email(
     let api_state = match res {
         Ok(Ok(state)) => state,
         Ok(Err(err)) => return Err(map_cloud_password_api_error(err)),
-        Err(_) => return Err(CloudPasswordError::InvalidCode),
+        Err(_) => return Err(password_timed_out()),
     };
     let refreshed = cloud_password_state_from_api(&api_state, 0);
     live.bridge_state().notify_ui();
@@ -1225,7 +1232,7 @@ pub(crate) fn resend_recovery_email(
     let api_state = match res {
         Ok(Ok(state)) => state,
         Ok(Err(err)) => return Err(map_cloud_password_api_error(err)),
-        Err(_) => return Err(CloudPasswordError::Server("TIMEOUT".to_owned())),
+        Err(_) => return Err(password_timed_out()),
     };
     let refreshed = cloud_password_state_from_api(&api_state, 0);
     live.bridge_state().notify_ui();
@@ -1234,7 +1241,9 @@ pub(crate) fn resend_recovery_email(
 
 /// Cancels a pending unconfirmed 2FA recovery email via `account.cancelPasswordEmail`
 /// (`CloudPassword::cancelEmail`, `api/api_cloud_password.cpp:109-126`).
-pub(crate) fn cancel_recovery_email(live: &mut LiveSession) -> CloudPasswordState {
+pub(crate) fn cancel_recovery_email(
+    live: &mut LiveSession,
+) -> Result<CloudPasswordState, CloudPasswordError> {
     let rpc = live.runtime().rpc().clone();
     let res = block_on_runtime(live.runtime().tokio_handle(), async move {
         tokio::time::timeout(ADMIN_RPC_TIMEOUT, async move {
@@ -1245,14 +1254,11 @@ pub(crate) fn cancel_recovery_email(live: &mut LiveSession) -> CloudPasswordStat
     });
     let state = match res {
         Ok(Ok(api_state)) => cloud_password_state_from_api(&api_state, 0),
-        Ok(Err(err)) => {
-            warn!(error = %err, "account.cancelPasswordEmail / reload failed");
-            CloudPasswordState::default()
-        }
-        Err(_) => CloudPasswordState::default(),
+        Ok(Err(err)) => return Err(map_cloud_password_api_error(err)),
+        Err(_) => return Err(password_timed_out()),
     };
     live.bridge_state().notify_ui();
-    state
+    Ok(state)
 }
 
 /// Disables the 2FA cloud password via `account.updatePasswordSettings` with empty new hash
@@ -1273,7 +1279,7 @@ pub(crate) fn disable_cloud_password(
     let outcome = match res {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(err)) => return Err(map_cloud_password_api_error(err)),
-        Err(_) => return Err(CloudPasswordError::WrongPassword),
+        Err(_) => return Err(password_timed_out()),
     };
     let refreshed = cloud_password_state_from_api(&outcome.state, outcome.unconfirmed_code_length);
     live.bridge_state().notify_ui();
@@ -1304,7 +1310,7 @@ pub(crate) fn reset_cloud_password(
             CloudPasswordResetOutcome::FailedWait { retry_date }
         }
         Ok(Err(err)) => return Err(map_cloud_password_api_error(err)),
-        Err(_) => return Err(CloudPasswordError::Server("TIMEOUT".to_owned())),
+        Err(_) => return Err(password_timed_out()),
     };
     live.bridge_state().notify_ui();
     Ok(outcome)
@@ -1326,7 +1332,7 @@ pub(crate) fn decline_cloud_password_reset(
     let api_state = match res {
         Ok(Ok(state)) => state,
         Ok(Err(err)) => return Err(map_cloud_password_api_error(err)),
-        Err(_) => return Err(CloudPasswordError::Server("TIMEOUT".to_owned())),
+        Err(_) => return Err(password_timed_out()),
     };
     let refreshed = cloud_password_state_from_api(&api_state, 0);
     live.bridge_state().notify_ui();

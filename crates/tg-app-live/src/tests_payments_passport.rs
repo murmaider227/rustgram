@@ -377,7 +377,7 @@ fn make_live_session() -> (
     (runtime, rpc, live)
 }
 
-fn sample_saved_gift_tl(id: i64, msg_id: i32, slug: &str) -> tl_enums::SavedStarGift {
+pub(super) fn sample_saved_gift_tl(id: i64, msg_id: i32, slug: &str) -> tl_enums::SavedStarGift {
     tl_enums::SavedStarGift::SavedStarGift(tl_types::SavedStarGift {
         name_hidden: false,
         unsaved: false,
@@ -504,6 +504,7 @@ fn now_secs() -> i32 {
 
 #[test]
 fn live_wp55_star_gifts_rpcs_and_collections_hash_and_gift_stars_options() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = make_live_session();
 
     // 1. check_can_send_gift (Ok & Fail)
@@ -746,6 +747,7 @@ fn live_wp55_star_gifts_rpcs_and_collections_hash_and_gift_stars_options() {
 
 #[test]
 fn live_wp55_passport_config_and_full_srp_save_accept_roundtrip() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = make_live_session();
     let password = b"passport-live-pass";
 
@@ -1012,6 +1014,7 @@ impl tg_payments::providers::HttpClient for FakeStripe {
 
 #[test]
 fn the_saved_card_chosen_after_a_new_one_is_the_card_that_pays() {
+    let _background = crate::window_waits::as_background();
     let (_runtime, rpc, mut live) = make_live_session();
     live.set_payment_http_client(Arc::new(FakeStripe));
     rpc.enqueue_ok(
@@ -1043,6 +1046,12 @@ fn the_saved_card_chosen_after_a_new_one_is_the_card_that_pays() {
 
     // The person changes their mind: "Saved Card: Mastercard *4444", then back to the new one.
     for (chosen, saved) in [("saved-1", true), (new_card.title.as_str(), false)] {
+        // A refusal: a payment without an answer would not be tried with another card.
+        rpc.enqueue_rpc_err(
+            tl_fns::payments::SendPaymentForm::CONSTRUCTOR_ID,
+            400,
+            "PAYMENT_FAILED",
+        );
         let _ = live.submit_payment_form("slug", 77, None, 0, chosen, false);
         let sent = rpc.recorded_of(tl_fns::payments::SendPaymentForm::CONSTRUCTOR_ID);
         let sent = tl_fns::payments::SendPaymentForm::from_bytes(sent.last().expect("a payment"))
@@ -1098,6 +1107,7 @@ fn news_channel() -> tg_app_core::stand_in::types::PeerId {
 
 #[test]
 fn a_paid_post_never_costs_more_than_the_button_said() {
+    let _background = crate::window_waits::as_background();
     let (_runtime, rpc, mut live) = make_live_session();
     rpc.enqueue_ok(
         tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID,
@@ -1114,6 +1124,7 @@ fn a_paid_post_never_costs_more_than_the_button_said() {
 
 #[test]
 fn a_paid_post_opens_and_is_called_paid_even_when_the_balance_does_not_load() {
+    let _background = crate::window_waits::as_background();
     let (runtime, rpc, mut live) = make_live_session();
     rpc.enqueue_ok(
         tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID,
@@ -1177,4 +1188,159 @@ fn join_under_a_basic_group_joins_no_channel_with_the_same_number() {
         rpc.recorded_of(tl_fns::channels::JoinChannel::CONSTRUCTOR_ID)
             .is_empty()
     );
+}
+
+/// Sees what a provider of card payments is asked.
+struct SpyShop(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tg_payments::providers::HttpClient for SpyShop {
+    fn send(
+        &self,
+        req: &tg_payments::providers::HttpRequest,
+    ) -> Result<tg_payments::providers::HttpResponse, tg_payments::providers::HttpTransportError>
+    {
+        let keys = req.headers.iter().map(|(_, value)| value.clone());
+        self.0.lock().unwrap().extend(keys);
+        FakeStripe.send(req)
+    }
+}
+
+#[test]
+fn a_card_goes_to_the_shop_of_its_invoice_when_another_one_was_opened_since() {
+    let _background = crate::window_waits::as_background();
+    let (_runtime, rpc, mut live) = make_live_session();
+    let asked = Arc::default();
+    live.set_payment_http_client(Arc::new(SpyShop(Arc::clone(&asked))));
+    for (link, key) in [("first", "pk_first"), ("second", "pk_second")] {
+        let mut form = payment_form_with_saved_card();
+        if let tl_enums::payments::PaymentForm::PaymentForm(form) = &mut form {
+            form.saved_credentials = None;
+            form.native_params = Some(tl_enums::DataJSON::DataJSON(tl_types::DataJSON {
+                data: format!(
+                    r#"{{"publishable_key":"{key}","need_country":false,"need_zip":false}}"#
+                ),
+            }));
+        }
+        rpc.enqueue_ok(tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID, &form);
+        // The first one was closed, and its answer may come last.
+        live.load_checkout_form(link).expect("form");
+    }
+    let card = tg_payments::card::UncheckedCardDetails {
+        number: "4242 4242 4242 4242".to_owned(),
+        cvc: "123".to_owned(),
+        expire_year: 2030,
+        expire_month: 12,
+        ..Default::default()
+    };
+    live.use_checkout("first");
+    let card = live.tokenize_test_card(&card, false).expect("token");
+    let asked = asked.lock().unwrap().join(" ");
+    assert!(
+        asked.contains("pk_first") && !asked.contains("pk_second"),
+        "{asked}"
+    );
+    rpc.enqueue_rpc_err(
+        tl_fns::payments::SendPaymentForm::CONSTRUCTOR_ID,
+        400,
+        "PAYMENT_FAILED",
+    );
+    let told = live.submit_payment_form("first", 77, None, 0, &card.title, false);
+    assert!(told.expect_err("refused").contains("PAYMENT_FAILED"));
+}
+
+#[test]
+fn an_old_password_is_asked_for_again() {
+    let _background = crate::window_waits::as_background();
+    let (_runtime, rpc, mut live) = make_live_session();
+    rpc.enqueue_ok(
+        tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID,
+        &payment_form_with_saved_card(),
+    );
+    let bundle = live.load_checkout_form("slug").expect("form");
+    let told = live
+        .submit_payment_form(&bundle.invoice_id, 77, None, 0, "saved-1", false)
+        .expect_err("the password is gone");
+    assert!(told.contains("again"), "{told}");
+}
+
+#[derive(Default)]
+struct PassportScreen {
+    work: tg_app_core::view_work::ViewWork<Self>,
+    came: Vec<Result<tg_app_core::payments::backend::PassportSessionBundle, String>>,
+}
+
+impl tg_app_core::view_work::HasWork for PassportScreen {
+    fn work(&mut self) -> &mut tg_app_core::view_work::ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+#[test]
+fn passport_forms_of_two_bots_open_in_the_background_and_do_not_mix() {
+    use tg_app_core::payments::backend::ask_passport;
+    use tg_app_core::view_work::{Asks, HasWork};
+    let (_rt, rpc, mut live) = make_live_session();
+    let mut screen = PassportScreen::default();
+    crate::window_waits::while_drawing(|| {
+        for bot in ["first", "second"] {
+            rpc.enqueue_ok(
+                tl_fns::help::GetPassportConfig::CONSTRUCTOR_ID,
+                &tl_enums::help::PassportConfig::NotModified,
+            );
+            rpc.enqueue_ok(
+                tl_fns::account::GetAuthorizationForm::CONSTRUCTOR_ID,
+                &tl_enums::account::AuthorizationForm::AuthorizationForm(
+                    tl_types::account::AuthorizationForm {
+                        required_types: Vec::new(),
+                        values: Vec::new(),
+                        errors: Vec::new(),
+                        users: Vec::new(),
+                        privacy_policy_url: None,
+                    },
+                ),
+            );
+            rpc.enqueue_ok(
+                tl_fns::account::GetPassword::CONSTRUCTOR_ID,
+                &sample_password_tl(b"pass", 901, true),
+            );
+            let request = tg_passport::types::FormRequest::new(
+                DataUserId::from_tl(100_003),
+                r#"{"data":["phone_number"],"v":1}"#,
+                &format!("https://{bot}.example.invalid/cb"),
+                "key",
+                "nonce",
+            );
+            let note = ask_passport(
+                &mut screen,
+                &mut live,
+                Asks::List,
+                bot,
+                move |backend| {
+                    backend.configure_form_request(request);
+                    backend.load_authorization_form("passport_bot")
+                },
+                |screen, form| {
+                    screen.came.push(form);
+                    None
+                },
+            );
+            assert_eq!(note, None);
+            assert!(live.wait_box_work(std::time::Duration::from_secs(10)));
+        }
+        screen.settle();
+    });
+    let numbers: Vec<u64> = screen
+        .came
+        .iter()
+        .map(|form| form.as_ref().expect("a form").number)
+        .collect();
+    assert_ne!(numbers[0], numbers[1]);
+    // The person says no to the first one, which is still on another screen.
+    let _background = crate::window_waits::as_background();
+    live.use_passport_form(numbers[0]);
+    let url = live.decline_authorization().expect("declined");
+    assert!(url.contains("first.example"), "{url}");
+    live.use_passport_form(numbers[1]);
+    let url = live.decline_authorization().expect("declined");
+    assert!(url.contains("second.example"), "{url}");
 }

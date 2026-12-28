@@ -7,6 +7,8 @@
 
 use tg_data::rights::{ChatAdminRights, ChatBannedRights};
 
+use crate::core_types::video_userpic::VideoUserpicFetch;
+use crate::info::own_profile::{OwnProfile, SavedChats, SavedTag};
 use crate::info::values::{Birthday, UsernameAvailability};
 use crate::media::transfers::Started;
 use crate::stand_in::types::PeerId;
@@ -1180,6 +1182,10 @@ impl DownloadEntry {
     }
 }
 
+/// The error of a list that is on its way for the first time; any other one means that it did not
+/// come and is asked for again.
+pub const STILL_LOADING: &str = "still loading";
+
 /// Data backend contract for all Info/Profile screens and Peer/Utility boxes.
 ///
 /// Implemented by [`crate::info::mock::MockBackend`] for standalone development, tests,
@@ -1204,6 +1210,67 @@ pub trait InfoBackend: Send {
 
     /// Returns the full profile for `peer_id`, if present.
     fn peer_profile(&self, peer_id: PeerId) -> Option<PeerProfile>;
+
+    /// The own account as a person: [`Self::peer_profile`] of it is the chat Saved Messages. What
+    /// is not here yet is asked for in the background (`updateFullForced`).
+    fn own_profile(&self) -> Option<OwnProfile> {
+        None
+    }
+
+    /// [`Self::peer_profile`], with the own account as a person.
+    fn person_profile(&self, peer_id: PeerId) -> Option<PeerProfile> {
+        let profile = self.peer_profile(peer_id)?;
+        if profile.kind != InfoPeerKind::SavedMessages {
+            return Some(profile);
+        }
+        let own = self.own_profile().filter(|own| own.profile.id == peer_id);
+        Some(own.map_or(profile, |own| own.profile))
+    }
+
+    /// The frames of the video photo of a profile (`Ui::VideoUserpicPlayer`).
+    fn profile_video_frames(&self, _peer_id: PeerId, _photo_id: i64) -> VideoUserpicFetch {
+        VideoUserpicFetch::Failed
+    }
+
+    /// The chats in Saved Messages as far as they are loaded; reading them starts the first request.
+    fn saved_chats(&self, _peer_id: PeerId) -> SavedChats {
+        SavedChats::default()
+    }
+
+    /// The end of [`Self::saved_chats`] comes near: asks for the next page.
+    fn load_more_saved_chats(&self, _peer_id: PeerId) {}
+
+    /// The tags of Saved Messages.
+    fn saved_tags(&self, _peer_id: PeerId) -> Vec<SavedTag> {
+        Vec::new()
+    }
+
+    /// The preview of a story of a list that was read before.
+    fn story_thumb(&self, _peer_id: PeerId, _story_id: i32) -> SharedMediaThumb {
+        SharedMediaThumb::Unavailable
+    }
+
+    /// Makes an album of stories (`stories.createAlbum`) and returns its id.
+    fn create_story_album(&mut self, _peer_id: PeerId, _title: &str) -> Result<i32, String> {
+        Err("Story albums are not available.".to_owned())
+    }
+
+    /// Changes the name or the stories of an album (`stories.updateAlbum`).
+    fn update_story_album(
+        &mut self,
+        _peer_id: PeerId,
+        _album_id: i32,
+        _title: Option<&str>,
+        _add: &[i32],
+        _remove: &[i32],
+    ) -> Result<(), String> {
+        Err("Story albums are not available.".to_owned())
+    }
+
+    /// Deletes an album, its stories stay (`stories.deleteAlbum`).
+    fn delete_story_album(&mut self, _peer_id: PeerId, _album_id: i32) -> Result<(), String> {
+        Err("Story albums are not available.".to_owned())
+    }
 
     /// Returns all known peers (for share, forward, and linked discussion pickers).
     fn all_peers(&self) -> Vec<PeerProfile>;
@@ -1643,6 +1710,15 @@ pub trait InfoBackend: Send {
         Ok(format!(
             "Messages and media from the export archive will be imported into {title}."
         ))
+    }
+
+    /// Whether what [`Self::global_media`] shows is on its way, or did not come.
+    fn global_media_state(
+        &self,
+        _tab: SharedMediaTab,
+        _query: &str,
+    ) -> crate::history::backend::ListState {
+        crate::history::backend::ListState::Ready
     }
 
     /// Uploads and starts a chat history import (`initHistoryImport`, `uploadImportedMedia`,

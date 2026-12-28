@@ -34,8 +34,10 @@ use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_type
 use crate::bridge::LiveBridgeState;
 use crate::convert::{peer_display_title, to_data_peer};
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::preview_text::peer_real_name;
 use crate::session::LiveSession;
 use tg_app_core::history::backend::BusinessBotBarState;
+use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::info::backend::{
     ChatAvailableReactionsMode, EmojiUserpicRequest, PeerReactionsConfig, PeerVerificationStatus,
     ProfileMainTab, ProfilePeerGiftsPage, ProfilePhotoRef, ProfileStoriesPage, ProfileStoryAlbum,
@@ -56,7 +58,11 @@ struct ProfileExtrasLiveState {
     reactions: HashMap<PeerId, PeerReactionsConfig>,
     verifications: HashMap<(PeerId, PeerId), PeerVerificationStatus>,
     business_bots: HashMap<PeerId, BusinessBotBarState>,
+    /// What the server has while a click is on its way.
+    confirmed_bots: crate::box_work::Confirmed<Option<BusinessBotBarState>>,
     main_profile_tabs: HashMap<PeerId, ProfileMainTab>,
+    /// The media of the stories in the lists that were read, for their previews.
+    story_media: HashMap<(PeerId, i32), tg_data::MessageMedia>,
 }
 
 struct ExtrasStateEntry {
@@ -258,6 +264,8 @@ fn parse_tl_stories_page(
     for item in inner.stories {
         if let tl_enums::StoryItem::StoryItem(st) = item {
             let (is_video, duration_secs) = story_media_video_duration(&st.media);
+            let media = tg_api::convert::message_media_from_tl(&st.media);
+            keep_story_media(live, peer_id, st.id, media);
             let views_count = st
                 .views
                 .map(|tl_enums::StoryViews::StoryViews(v)| v.views_count.max(0) as u32)
@@ -289,6 +297,65 @@ fn parse_tl_stories_page(
         stories,
         pinned_to_top,
     }
+}
+
+/// Keeps the media of a story for its preview.
+pub(crate) fn keep_story_media(
+    live: &LiveSession,
+    peer: PeerId,
+    story: i32,
+    media: tg_data::MessageMedia,
+) {
+    with_extras_state(live, |state| state.story_media.insert((peer, story), media));
+}
+
+/// What [`keep_story_media`] kept.
+pub(crate) fn kept_story_media(
+    live: &LiveSession,
+    peer: PeerId,
+    story: i32,
+) -> Option<tg_data::MessageMedia> {
+    with_extras_state(live, |state| state.story_media.get(&(peer, story)).cloned())
+}
+
+/// Makes an album (`stories.createAlbum`) and returns its id.
+pub fn create_story_album(live: &LiveSession, peer: PeerId, title: &str) -> Result<i32, String> {
+    let peer = input_peer(live, peer).ok_or("Peer not found.")?;
+    let request = tl_fns::stories::CreateAlbum {
+        peer,
+        title: title.to_owned(),
+        stories: Vec::new(),
+    };
+    let tl_enums::StoryAlbum::StoryAlbum(album) = invoke_rpc(live, request)?;
+    Ok(album.album_id)
+}
+
+/// Changes the name or the stories of an album (`stories.updateAlbum`).
+pub fn update_story_album(
+    live: &LiveSession,
+    peer: PeerId,
+    album_id: i32,
+    title: Option<&str>,
+    add: &[i32],
+    remove: &[i32],
+) -> Result<(), String> {
+    let peer = input_peer(live, peer).ok_or("Peer not found.")?;
+    let ids = |ids: &[i32]| (!ids.is_empty()).then(|| ids.to_vec());
+    let request = tl_fns::stories::UpdateAlbum {
+        peer,
+        album_id,
+        title: title.map(str::to_owned),
+        delete_stories: ids(remove),
+        add_stories: ids(add),
+        order: None,
+    };
+    invoke_rpc(live, request).map(drop)
+}
+
+/// Deletes an album; its stories stay (`stories.deleteAlbum`).
+pub fn delete_story_album(live: &LiveSession, peer: PeerId, album_id: i32) -> Result<(), String> {
+    let peer = input_peer(live, peer).ok_or("Peer not found.")?;
+    invoke_rpc(live, tl_fns::stories::DeleteAlbum { peer, album_id }).map(drop)
 }
 
 fn story_media_video_duration(media: &tl_enums::MessageMedia) -> (bool, u32) {
@@ -387,7 +454,7 @@ fn saved_gift_to_received_item(saved: &SavedStarGift, session: &Session) -> Rece
     let sender_name = if saved.anonymous || saved.from_id == DataPeerId::ZERO {
         "Anonymous".to_owned()
     } else {
-        peer_display_title(session, saved.from_id)
+        peer_real_name(session, saved.from_id)
     };
     let artwork_kind = if saved.info.unique.is_some() {
         "gem"
@@ -587,7 +654,7 @@ pub fn upload_emoji_userpic(
                 None
             }
         };
-        let _ = invoke_rpc(
+        let tl_enums::photos::Photo::Photo(resp) = invoke_rpc(
             live,
             tl_fns::photos::UploadProfilePhoto {
                 fallback: false,
@@ -598,6 +665,12 @@ pub fn upload_emoji_userpic(
                 video_emoji_markup: Some(markup),
             },
         )?;
+        write_session(live, |s| {
+            if let Some(photo) = tg_api::convert::photo_from_tl(&resp.photo) {
+                s.cache_photo(photo);
+            }
+            apply_tl_users_and_chats(s, &resp.users, &[]);
+        });
     }
     live.bridge_state().notify_ui();
     Ok(())
@@ -1034,13 +1107,7 @@ pub fn toggle_business_bot_paused(
     peer_id: PeerId,
     paused: bool,
 ) -> Result<(), String> {
-    let Some(peer) = input_peer(live, peer_id) else {
-        return Err("Peer not found.".to_owned());
-    };
-    let _ = invoke_rpc(
-        live,
-        tl_fns::account::ToggleConnectedBotPaused { peer, paused },
-    )?;
+    send_business_bot_paused(live, peer_id, paused)?;
     with_extras_state(live, |st| {
         if let Some(bot) = st.business_bots.get_mut(&peer_id) {
             bot.paused = paused;
@@ -1050,16 +1117,65 @@ pub fn toggle_business_bot_paused(
     Ok(())
 }
 
-/// Disconnects the Business bot from `peer_id` via `account.disablePeerConnectedBot`.
-pub fn disable_business_bot(live: &LiveSession, peer_id: PeerId) -> Result<(), String> {
+fn send_business_bot_paused(
+    live: &LiveSession,
+    peer_id: PeerId,
+    paused: bool,
+) -> Result<(), String> {
     let Some(peer) = input_peer(live, peer_id) else {
         return Err("Peer not found.".to_owned());
     };
-    let _ = invoke_rpc(live, tl_fns::account::DisablePeerConnectedBot { peer })?;
+    let _ = invoke_rpc(
+        live,
+        tl_fns::account::ToggleConnectedBotPaused { peer, paused },
+    )?;
+    Ok(())
+}
+
+/// Pauses or resumes the Business bot in `peer_id`, or takes it away (`None`): shown at once, and
+/// put back to what the server has, with a note, when it did not agree, unless something else was
+/// clicked since.
+pub(crate) fn change_business_bot(live: &LiveSession, peer_id: PeerId, paused: Option<bool>) {
+    let clicked = with_extras_state(live, |st| {
+        let before = st.business_bots.get(&peer_id).cloned();
+        match (paused, st.business_bots.get_mut(&peer_id)) {
+            (Some(paused), Some(bot)) => bot.paused = paused,
+            _ => drop(st.business_bots.remove(&peer_id)),
+        }
+        st.confirmed_bots.clicked(peer_id, before);
+        st.business_bots.get(&peer_id).cloned()
+    });
+    live.bridge_state().notify_ui();
+    live.do_later(peer_id, ChatAction::BusinessBot, move |live| {
+        let answer = match paused {
+            Some(paused) => send_business_bot_paused(live, peer_id, paused),
+            None => send_business_bot_disabled(live, peer_id),
+        };
+        let took = answer.is_ok().then_some(clicked);
+        with_extras_state(live, |st| {
+            if let Some(Some(before)) = st.confirmed_bots.answered(peer_id, took) {
+                st.business_bots.insert(peer_id, before);
+            }
+        });
+        answer
+    });
+}
+
+/// Disconnects the Business bot from `peer_id` via `account.disablePeerConnectedBot`.
+pub fn disable_business_bot(live: &LiveSession, peer_id: PeerId) -> Result<(), String> {
+    send_business_bot_disabled(live, peer_id)?;
     with_extras_state(live, |st| {
         st.business_bots.remove(&peer_id);
     });
     live.bridge_state().notify_ui();
+    Ok(())
+}
+
+fn send_business_bot_disabled(live: &LiveSession, peer_id: PeerId) -> Result<(), String> {
+    let Some(peer) = input_peer(live, peer_id) else {
+        return Err("Peer not found.".to_owned());
+    };
+    let _ = invoke_rpc(live, tl_fns::account::DisablePeerConnectedBot { peer })?;
     Ok(())
 }
 

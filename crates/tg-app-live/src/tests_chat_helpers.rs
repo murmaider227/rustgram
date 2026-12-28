@@ -750,6 +750,7 @@ fn test_faved_and_recent_stickers_mutations() {
 
 #[test]
 fn test_featured_stickers_and_read_featured_stickers() {
+    let _background = crate::window_waits::as_background();
     let (fake, live) = start_live_harness();
     let feat_id = 30_001i64;
     let cover_doc =
@@ -1134,6 +1135,7 @@ fn test_saved_gifs_save_gif_and_at_gif_inline_search() {
 
 #[test]
 fn test_custom_emoji_sets_and_get_custom_emoji_documents_batching() {
+    let _background = crate::window_waits::as_background();
     let (fake, live) = start_live_harness();
     let emoji_set_id = 70_001i64;
     let emoji_hdr = synthetic_sticker_set(
@@ -1313,6 +1315,10 @@ fn test_settings_backend_sticker_sets_archive_and_remove() {
         ),
     );
 
+    let _ = SettingsBackend::sticker_sets(&live);
+    let limit = std::time::Duration::from_secs(20);
+    assert!(live.wait_panel_background_idle(limit));
+    assert!(live.wait_for_lists(limit));
     let sets = SettingsBackend::sticker_sets(&live);
     assert_eq!(sets.len(), 3);
     let active = sets
@@ -1355,6 +1361,7 @@ fn test_settings_backend_sticker_sets_archive_and_remove() {
 
 #[test]
 fn test_chat_mention_candidates_channel_search_local_members_and_bot_commands() {
+    let _background = crate::window_waits::as_background();
     let (fake, mut live) = start_live_harness();
 
     // 1. Seed a supergroup channel + a recent local message author in Session.
@@ -1589,6 +1596,7 @@ fn test_chat_mention_candidates_channel_search_local_members_and_bot_commands() 
 
 #[test]
 fn test_sticker_media_downloads_tgs_and_static_and_caches() {
+    let _background = crate::window_waits::as_background();
     let (fake, live) = start_live_harness();
     let set_id = 91_001i64;
     let tgs_doc = synthetic_sticker_doc(9101, set_id, 123, "✨", "application/x-tgsticker", false);
@@ -2022,6 +2030,7 @@ fn test_supergroup_full_channel_bot_commands_and_mentions() {
 
 #[test]
 fn test_read_featured_stickers_retains_unread_on_rpc_failure_and_recovers() {
+    let _background = crate::window_waits::as_background();
     let (fake, live) = start_live_harness();
     let feat_id = 31_001i64;
     let cover_doc = synthetic_sticker_doc(3101, feat_id, 456, "🌟", "image/webp", false);

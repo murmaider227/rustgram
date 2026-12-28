@@ -2,7 +2,7 @@
 //!
 //! All sample users, sessions, folders, and stickers use strictly fictional placeholder names.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use tg_lang::LangPackLanguageInfo;
@@ -17,8 +17,8 @@ use super::backend::{
     MAX_FOLDER_LINK_TITLE_LEN, NotificationEventsSettings, NotifyException, NotifyScope,
     PasskeyEntry, PasskeyHybridQrStatus, PeerRef, PrivacyKey, PrivacyOption, PrivacyRule,
     ProfileInfo, ProxyCheckStatus, SESSION_TTL_OPTIONS, SavedRingtone, ScopeNotifySettings,
-    SettingsBackend, SettingsRead, StickerSetInfo, SuggestedFolder, UsernameStatus,
-    WebAuthorization, validate_username_syntax,
+    SettingsBackend, SettingsJob, SettingsQueue, SettingsRead, StickerSetInfo, SuggestedFolder,
+    UsernameStatus, WebAuthorization, validate_username_syntax,
 };
 
 #[derive(Clone)]
@@ -34,6 +34,55 @@ impl std::fmt::Debug for CableScannerSlot {
 
 /// Mock verification code accepted by [`MockSettingsBackend::confirm_recovery_email`].
 pub const MOCK_EMAIL_CONFIRM_CODE: &str = "123456";
+
+/// How the mock server answers what the pages ask for in the background.
+#[derive(Clone, Default)]
+pub struct MockSettingsServer {
+    /// Which account the session is of.
+    pub account: u64,
+    /// Every change is refused with this text.
+    pub refusal: Option<String>,
+    /// Jobs wait here from [`Self::hold`] on.
+    held: Option<Arc<Mutex<VecDeque<SettingsJob>>>>,
+}
+
+impl std::fmt::Debug for MockSettingsServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockSettingsServer")
+            .field("account", &self.account)
+            .field("refusal", &self.refusal)
+            .field("waiting", &self.waiting())
+            .finish()
+    }
+}
+
+impl MockSettingsServer {
+    /// Answers only come with [`MockSettingsBackend::answer_next`] from now on.
+    pub fn hold(&mut self) {
+        self.held = Some(Arc::default());
+    }
+
+    /// Jobs without an answer.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        let jobs = self.held.as_ref().and_then(|jobs| jobs.lock().ok());
+        jobs.map_or(0, |jobs| jobs.len())
+    }
+
+    fn take(&self, job: SettingsJob) -> Option<SettingsJob> {
+        match self.held.as_ref().map(|jobs| jobs.lock()) {
+            Some(Ok(mut jobs)) => {
+                jobs.push_back(job);
+                None
+            }
+            _ => Some(job),
+        }
+    }
+
+    fn refused(&self) -> Result<(), String> {
+        self.refusal.clone().map_or(Ok(()), Err)
+    }
+}
 
 /// Stateful in-memory [`SettingsBackend`] implementation with realistic fictional data.
 #[derive(Debug, Clone)]
@@ -78,6 +127,11 @@ pub struct MockSettingsBackend {
     active_cable_eid_key: Option<[u8; tg_platform::webauthn::CABLE_EID_KEY_LEN]>,
     /// Reads reported as still loading (TGB-3105), like a live backend before its first answer.
     pending_reads: HashSet<SettingsRead>,
+    failed_reads: HashSet<SettingsRead>,
+    /// The server a test can slow down or let refuse.
+    pub server: MockSettingsServer,
+    /// What opened pages asked for again.
+    pub asked_again: Arc<Mutex<Vec<SettingsRead>>>,
 }
 
 impl Default for MockSettingsBackend {
@@ -607,6 +661,9 @@ impl MockSettingsBackend {
             proxy_settings: tg_core::SettingsProxy::new(),
             proxy_checks: Vec::new(),
             pending_reads: HashSet::new(),
+            failed_reads: HashSet::new(),
+            server: MockSettingsServer::default(),
+            asked_again: Arc::default(),
             web_authorizations: vec![
                 WebAuthorization {
                     hash: 0x5EED_0001,
@@ -736,6 +793,18 @@ impl MockSettingsBackend {
             self.pending_reads.remove(&read);
         }
     }
+
+    /// Runs the job that waits longest; `false` when none does.
+    pub fn answer_next(&mut self) -> bool {
+        let jobs = self.server.held.clone();
+        let job = jobs.and_then(|jobs| jobs.lock().ok()?.pop_front());
+        job.map(|job| job(self)).is_some()
+    }
+
+    /// Marks `read` as one the server did not send.
+    pub fn set_read_failed(&mut self, read: SettingsRead) {
+        self.failed_reads.insert(read);
+    }
 }
 
 impl SettingsBackend for MockSettingsBackend {
@@ -743,11 +812,30 @@ impl SettingsBackend for MockSettingsBackend {
         self.pending_reads.contains(&read)
     }
 
+    fn settings_read_failed(&self, read: SettingsRead) -> bool {
+        self.failed_reads.contains(&read)
+    }
+
+    fn read_settings_again(&self, reads: &[SettingsRead]) {
+        if let Ok(mut asked) = self.asked_again.lock() {
+            asked.extend(reads);
+        }
+    }
+
+    fn settings_account(&self) -> u64 {
+        self.server.account
+    }
+
+    fn run_settings_work(&self, _queue: SettingsQueue, job: SettingsJob) -> Option<SettingsJob> {
+        self.server.take(job)
+    }
+
     fn profile(&self) -> ProfileInfo {
         self.profile.clone()
     }
 
     fn update_name(&mut self, first_name: &str, last_name: &str) -> Result<(), String> {
+        self.server.refused()?;
         let first = first_name.trim();
         let last = last_name.trim();
         if first.is_empty() {
@@ -762,6 +850,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn update_bio(&mut self, bio: &str) -> Result<(), String> {
+        self.server.refused()?;
         let trimmed = bio.trim();
         if trimmed.chars().count() > MAX_BIO_LEN {
             return Err(format!("Bio must be at most {MAX_BIO_LEN} characters."));
@@ -790,6 +879,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn update_username(&mut self, username: &str) -> Result<(), String> {
+        self.server.refused()?;
         let trimmed = username.trim().strip_prefix('@').unwrap_or(username.trim());
         match self.check_username(trimmed) {
             UsernameStatus::Empty => {
@@ -800,7 +890,9 @@ impl SettingsBackend for MockSettingsBackend {
                 self.profile.username = trimmed.to_owned();
                 Ok(())
             }
-            UsernameStatus::Taken => Err("Sorry, this username is already taken.".to_owned()),
+            UsernameStatus::Taken | UsernameStatus::Unknown => {
+                Err("Sorry, this username is already taken.".to_owned())
+            }
             UsernameStatus::TooShort => {
                 Err("A username must have at least 5 characters.".to_owned())
             }
@@ -815,6 +907,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn update_birthday(&mut self, birthday: Option<Birthday>) -> Result<(), String> {
+        self.server.refused()?;
         if let Some(b) = birthday
             && !b.is_valid()
         {
@@ -846,6 +939,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn set_privacy_rule(&mut self, key: PrivacyKey, mut rule: PrivacyRule) -> Result<(), String> {
+        self.server.refused()?;
         if !key.allows_nobody() && rule.option == PrivacyOption::Nobody {
             rule.option = PrivacyOption::Contacts;
         }
@@ -859,6 +953,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn set_global_privacy(&mut self, settings: GlobalPrivacySettings) -> Result<(), String> {
+        self.server.refused()?;
         self.global_privacy = settings;
         Ok(())
     }
@@ -924,6 +1019,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn block_peer(&mut self, peer_id: i64) -> Result<(), String> {
+        self.server.refused()?;
         if !self.blocked_ids.contains(&peer_id) {
             self.blocked_ids.push(peer_id);
         }
@@ -931,6 +1027,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn unblock_peer(&mut self, peer_id: i64) -> Result<(), String> {
+        self.server.refused()?;
         self.blocked_ids.retain(|&id| id != peer_id);
         Ok(())
     }
@@ -995,10 +1092,10 @@ impl SettingsBackend for MockSettingsBackend {
         Ok(self.cloud_password.clone())
     }
 
-    fn cancel_recovery_email(&mut self) -> CloudPasswordState {
+    fn cancel_recovery_email(&mut self) -> Result<CloudPasswordState, CloudPasswordError> {
         self.pending_email_raw = None;
         self.cloud_password.unconfirmed_email_pattern.clear();
-        self.cloud_password.clone()
+        Ok(self.cloud_password.clone())
     }
 
     fn disable_cloud_password(
@@ -1069,6 +1166,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn save_folder(&mut self, mut folder: ChatFolder) -> Result<ChatFolder, String> {
+        self.server.refused()?;
         folder.title = folder.title.trim().to_owned();
         if !folder.is_valid() {
             return Err(
@@ -1088,10 +1186,14 @@ impl SettingsBackend for MockSettingsBackend {
         Ok(folder)
     }
 
-    fn delete_folder(&mut self, id: i32) -> bool {
+    fn delete_folder(&mut self, id: i32) -> Result<(), String> {
+        self.server.refused()?;
         let before = self.folders.len();
         self.folders.retain(|f| f.id != id);
-        self.folders.len() < before
+        let was_there = self.folders.len() < before;
+        was_there
+            .then_some(())
+            .ok_or_else(|| "The folder is gone.".to_owned())
     }
 
     fn reorder_folders(&mut self, ids: &[i32]) {
@@ -1109,12 +1211,13 @@ impl SettingsBackend for MockSettingsBackend {
         self.folders = reordered;
     }
 
-    fn accept_suggested_folder(&mut self, index: usize) -> Option<ChatFolder> {
+    fn accept_suggested_folder(&mut self, index: usize) -> Result<ChatFolder, String> {
+        self.server.refused()?;
         if index >= self.suggested_folders.len() {
-            return None;
+            return Err("The folder is not suggested any more.".to_owned());
         }
         let suggested = self.suggested_folders.remove(index);
-        self.save_folder(suggested.folder).ok()
+        self.save_folder(suggested.folder)
     }
 
     fn export_folder_invite_link(
@@ -1123,6 +1226,7 @@ impl SettingsBackend for MockSettingsBackend {
         title: &str,
         _peers: &[i64],
     ) -> Result<String, String> {
+        self.server.refused()?;
         let slug: String = title
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
@@ -1141,6 +1245,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn set_folder_tags_enabled(&mut self, enabled: bool) -> Result<bool, String> {
+        self.server.refused()?;
         self.folder_tags_enabled = enabled;
         Ok(true)
     }
@@ -1158,6 +1263,7 @@ impl SettingsBackend for MockSettingsBackend {
         title: &str,
         peers: &[i64],
     ) -> Result<FolderInviteLink, String> {
+        self.server.refused()?;
         let seq = self.next_folder_link_seq;
         self.next_folder_link_seq = self.next_folder_link_seq.saturating_add(1);
         let slug = format!("f{filter_id}link{seq}");
@@ -1207,6 +1313,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn delete_folder_invite_link(&mut self, filter_id: i32, slug: &str) -> Result<bool, String> {
+        self.server.refused()?;
         let Some(list) = self.folder_links.get_mut(&filter_id) else {
             return Ok(false);
         };
@@ -1243,6 +1350,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn apply_language(&mut self, lang_code: &str) -> Result<String, String> {
+        self.server.refused()?;
         if lang_code == "#TEST_X" || lang_code == "#TEST_0" {
             let descriptor = tg_lang::Language {
                 id: lang_code.to_owned(),
@@ -1275,6 +1383,7 @@ impl SettingsBackend for MockSettingsBackend {
         &mut self,
         url: &str,
     ) -> Result<Option<super::backend::LanguagePrompt>, String> {
+        self.server.refused()?;
         let Some(parsed) = tg_lang::parse_set_language_link(url) else {
             return Err(format!("Invalid language link: {url}"));
         };
@@ -1397,6 +1506,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn disconnect_website(&mut self, hash: u64, block_bot: bool) -> Result<bool, String> {
+        self.server.refused()?;
         let Some(pos) = self.web_authorizations.iter().position(|w| w.hash == hash) else {
             return Ok(false);
         };
@@ -1408,6 +1518,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn disconnect_all_websites(&mut self) -> Result<usize, String> {
+        self.server.refused()?;
         let count = self.web_authorizations.len();
         self.web_authorizations.clear();
         Ok(count)
@@ -1418,6 +1529,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn save_ringtone(&mut self, id: i64, unsave: bool) -> Result<(), String> {
+        self.server.refused()?;
         if unsave {
             self.saved_ringtones.retain(|r| r.id != id);
         }

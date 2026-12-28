@@ -59,11 +59,15 @@ pub mod summary_header;
 pub mod text_bridge;
 pub use tg_app_core::history::theme;
 mod bot_waits;
+mod box_questions;
+mod chat_work;
 mod field_events;
+mod field_focus;
 mod place_field;
 pub mod recording;
 mod submitted;
 pub mod todo;
+mod topic_work;
 pub mod unread_things;
 mod unsent;
 pub mod user_errors;
@@ -185,6 +189,10 @@ mod tests_shortcuts;
 #[cfg(test)]
 mod tests_silent_server;
 #[cfg(test)]
+mod tests_slow_boxes;
+#[cfg(test)]
+mod tests_slow_reports;
+#[cfg(test)]
 mod tests_slow_server;
 #[cfg(test)]
 mod tests_spoiler_snap;
@@ -278,6 +286,7 @@ use crate::business::model::{
     QuickReplyShortcut,
 };
 use crate::business::premium::{PremiumLimitsView, PremiumSettingsAction};
+use crate::business::work::BusinessWork;
 use crate::history::backend::{
     DocumentAttachment, HistoryBackend, HistoryMedia, HistoryMessage, HistoryPeerInfo,
     PhotoAttachment, PinnedMessageSummary, SendMessageExtended, SendMessageRequest, SendPlace,
@@ -659,6 +668,9 @@ pub struct HistoryWidget {
     desk: attach_desk::FileDesk,
     files_frame: file_entry::EntryFrame,
     files_blocked: bool,
+    field_focus: field_focus::FieldFocus,
+    /// A menu outside of the chat is open.
+    menu_elsewhere: bool,
     /// Edits and clipboard pictures of stashed files, by chat.
     stashed_work: HashMap<PeerId, compose_stash::StashedWork>,
     delete_box: Option<DeleteConfirmBoxState>,
@@ -702,11 +714,7 @@ pub struct HistoryWidget {
     saved_gifs_count: usize,
     /// Embedded `business::premium::PremiumLimitsView` modal opened when a history action
     /// exceeds caption length or saved GIFs limits.
-    premium_limits_modal: Option<(
-        PremiumLimitsView,
-        BusinessOverviewSnapshot,
-        MockBusinessBackend,
-    )>,
+    premium_limits_modal: Option<(PremiumLimitsView, BusinessOverviewSnapshot, BusinessWork)>,
     // Bot chat widgets & state (`crates/tg-app/src/bots/`)
     reply_keyboard: ReplyKeyboardWidget,
     inline_results: InlineResultsPanel,
@@ -716,6 +724,12 @@ pub struct HistoryWidget {
     chat_callbacks: Vec<PendingHistoryCallback>,
     /// Buttons of bots that wait for their answers, in whichever chat they are.
     bot_waits: Vec<bot_waits::BotWait>,
+    /// What else the server was asked for from this view.
+    chat_work: chat_work::ChatWork,
+    /// Links to messages as the server gave them.
+    message_links: std::collections::HashMap<(PeerId, MsgId), String>,
+    /// Counts what was chosen in the translate bar: only the last choice is shown.
+    chat_translations: u64,
     bot_commands_open: bool,
     bot_commands_opened_by_slash: bool,
     bot_commands_dismissed_for: Option<String>,
@@ -745,6 +759,8 @@ pub struct HistoryWidget {
     about_sponsored_box: Option<sponsored::AboutSponsoredBoxState>,
     report_sponsored_box: Option<sponsored::ReportSponsoredBoxState>,
     edit_factcheck_box: Option<factcheck::EditFactCheckBoxState>,
+    /// Counts the clicks in boxes: an answer belongs to the box that waits for its click.
+    box_clicks: u64,
     calendar_box: Option<CalendarBoxState>,
     edit_caption_box: Option<edit_caption::EditCaptionBoxState>,
     monoforum_section: monoforum::MonoforumSectionWidget,
@@ -754,6 +770,8 @@ pub struct HistoryWidget {
     active_widget_host: Option<tg_app_media::webview::widget_host::LiveWidgetHost>,
     active_widget_title: String,
     active_widget_query_status: Option<String>,
+    /// Counts the widgets that were opened.
+    widget_number: u64,
     widget_helper_path: Option<std::path::PathBuf>,
     // Decorative UI effects (`tg-ui::effects::{thanos, fly}`) & Draw-to-Reply (`tg-editor`)
     thanos_effect: tg_ui::effects::ThanosEffect,
@@ -804,6 +822,8 @@ pub struct HistoryWidget {
     /// newly arrived) trigger Lottie message-effect playback; history loaded on open or by
     /// scrolling up never replays effects.
     effect_watermark: HashMap<PeerId, MsgId>,
+    /// Effects of messages of a chat whose animation is still on its way.
+    effects_to_play: Vec<(PeerId, MsgId, u64)>,
     /// Peer currently showing inline Report Spam confirmation inside the contact status bar.
     contact_status_report_confirm_peer: Option<PeerId>,
 }
@@ -917,6 +937,8 @@ impl HistoryWidget {
             desk: attach_desk::FileDesk::default(),
             files_frame: file_entry::EntryFrame::default(),
             files_blocked: false,
+            field_focus: field_focus::FieldFocus::default(),
+            menu_elsewhere: false,
             stashed_work: HashMap::new(),
             delete_box: None,
             report_box: None,
@@ -947,11 +969,14 @@ impl HistoryWidget {
             saved_gifs_count: 0,
             premium_limits_modal: None,
             reply_keyboard: ReplyKeyboardWidget::new(),
-            inline_results: InlineResultsPanel::new(),
+            inline_results: InlineResultsPanel::default(),
             callback_cache: CallbackAnswerCache::new(),
             pending_callbacks: Vec::new(),
             chat_callbacks: Vec::new(),
             bot_waits: Vec::new(),
+            chat_work: chat_work::ChatWork::default(),
+            message_links: std::collections::HashMap::new(),
+            chat_translations: 0,
             bot_commands_open: false,
             bot_commands_opened_by_slash: false,
             bot_commands_dismissed_for: None,
@@ -973,6 +998,7 @@ impl HistoryWidget {
             about_sponsored_box: None,
             report_sponsored_box: None,
             edit_factcheck_box: None,
+            box_clicks: 0,
             calendar_box: None,
             edit_caption_box: None,
             monoforum_section: monoforum::MonoforumSectionWidget::default(),
@@ -981,6 +1007,7 @@ impl HistoryWidget {
             active_widget_host: None,
             active_widget_title: String::new(),
             active_widget_query_status: None,
+            widget_number: 0,
             widget_helper_path: None,
             thanos_effect: tg_ui::effects::ThanosEffect::new(),
             pending_dissolve: None,
@@ -1014,6 +1041,7 @@ impl HistoryWidget {
             geo_provider: None,
             bot_location_pending: None,
             effect_watermark: HashMap::new(),
+            effects_to_play: Vec::new(),
             contact_status_report_confirm_peer: None,
         }
     }
@@ -1673,13 +1701,15 @@ impl HistoryWidget {
         ));
     }
 
-    /// Opens `EditFactCheckBox` for `msg_id`.
+    /// Opens `EditFactCheckBox` for `msg_id` of `peer_id`.
     pub fn open_edit_factcheck_box(
         &mut self,
+        peer_id: PeerId,
         msg_id: MsgId,
         current: Option<&factcheck::FactCheckData>,
     ) {
         self.edit_factcheck_box = Some(factcheck::EditFactCheckBoxState::new(
+            peer_id,
             msg_id,
             current,
             factcheck::FACTCHECK_DEFAULT_LENGTH_LIMIT,
@@ -2023,6 +2053,11 @@ impl HistoryWidget {
                     for effect in &mut self.compose.effects.active_effects {
                         if effect.msg_id == local_id {
                             effect.msg_id = sent_id;
+                        }
+                    }
+                    for (_, msg_id, _) in &mut self.effects_to_play {
+                        if *msg_id == local_id {
+                            *msg_id = sent_id;
                         }
                     }
                     if message.extra.reply_markup.is_some() {
@@ -2447,15 +2482,16 @@ impl HistoryWidget {
             text.append_ref(&message.text);
         }
         let reply_to = first.reply.as_ref().map(|r| r.reply_to_msg_id);
-        let reply_quote = first
-            .reply
-            .as_ref()
-            .and_then(|r| r.quote_text.clone())
-            .map(|quote| tg_app_core::history::sections_model::ReplyQuote {
+        let shown_quote = || {
+            let quote = first.reply.as_ref()?.quote_text.clone()?;
+            Some(tg_app_core::history::sections_model::ReplyQuote {
                 text: quote,
                 entities: Vec::new(),
                 offset_utf16: 0,
-            });
+            })
+        };
+        let quote = backend.quote_of_unsent(peer_id, first.id);
+        let reply_quote = quote.or_else(shown_quote);
         let ids: Vec<MsgId> = messages.iter().map(|m| m.id).collect();
         self.compose.restore_refused(text, reply_to, reply_quote);
         let _ = backend.delete_messages(peer_id, &ids, false);
@@ -2465,6 +2501,14 @@ impl HistoryWidget {
     /// The text of the field went out as a message.
     fn forget_sent_draft(&mut self, backend: &mut dyn HistoryBackend) {
         backend.forget_place_draft(self.field_place());
+        self.draft_sync.saved(self.compose.current_rich_draft());
+    }
+
+    /// The text of the field went out with something whose request does not clear the draft: a
+    /// caption, a sticker or a command for what was typed, a result with a time. The server would
+    /// give the text back after the next start, and it would be sent twice.
+    fn drop_used_draft(&mut self, backend: &mut dyn HistoryBackend) {
+        backend.save_place_draft(self.field_place(), None);
         self.draft_sync.saved(self.compose.current_rich_draft());
     }
 
@@ -2584,7 +2628,7 @@ impl HistoryWidget {
         &mut self,
         msg_id: MsgId,
         peer_info: &HistoryPeerInfo,
-        backend: &dyn HistoryBackend,
+        backend: &mut dyn HistoryBackend,
         now_secs: f64,
     ) {
         let peer_id = peer_info.summary.id;
@@ -2606,17 +2650,11 @@ impl HistoryWidget {
         } else {
             None
         };
-        match backend.message_reactions_list(peer_id, msg_id, None, None, PEER_LIST_PAGE_LIMIT) {
-            Ok(page) => {
-                let modal = ReactionsListWidget::new(peer_id, msg_id, summary, page)
-                    .with_moderation(can_moderate)
-                    .with_paid_privacy(paid_privacy);
-                self.who_reacted_modal = Some(modal);
-            }
-            Err(err) => {
-                self.show_user_error(tg_app_core::user_error::reactions_list(&err), now_secs)
-            }
-        }
+        let modal = ReactionsListWidget::loading(peer_id, msg_id, summary)
+            .with_moderation(can_moderate)
+            .with_paid_privacy(paid_privacy);
+        self.who_reacted_modal = Some(modal);
+        self.ask_reactors(None, None, backend, now_secs);
     }
 
     fn thanos_policy(&self) -> tg_ui::effects::ThanosPolicy {
@@ -2708,7 +2746,8 @@ impl HistoryWidget {
         let _ = mock_be.set_premium_enabled(self.is_premium);
         if let Ok(mut snap) = mock_be.load_overview() {
             snap.is_premium = self.is_premium;
-            self.premium_limits_modal = Some((PremiumLimitsView::new(kind), snap, mock_be));
+            let asks = BusinessWork::new(Box::new(mock_be));
+            self.premium_limits_modal = Some((PremiumLimitsView::new(kind), snap, asks));
         }
     }
 
@@ -2911,6 +2950,8 @@ impl HistoryWidget {
         let now_ms_u64 = now_ms.max(0) as u64;
         let rect = ui.max_rect();
         self.settle_submits(backend, now_secs);
+        self.settle_chat_work(backend, now_secs);
+        self.ask_pages_again(ui.ctx(), backend, now_secs);
         self.tell_of_doubt(peer_id, &*backend, now_secs);
         self.autosave_article(backend, ui.ctx(), now_secs);
 
@@ -2931,7 +2972,7 @@ impl HistoryWidget {
             let shown = place.and_then(|place| place.thread).map(SendPlace::thread);
             self.change_place(shown, backend);
             self.begin_place(ui.ctx());
-            self.begin_field(ui.ctx(), backend, now_secs);
+            self.begin_field(ui, backend, now_secs);
             self.begin_files(ui, rect, place, backend, now_secs);
             let field_height = self.field_height(rect.width());
             let look = place_list::PlaceLook {
@@ -2962,6 +3003,9 @@ impl HistoryWidget {
                     monoforum::MonoforumSectionAction::Toast(msg) => {
                         self.show_toast(msg, now_secs);
                     }
+                    monoforum::MonoforumSectionAction::Decide { msg_id, decision } => {
+                        self.decide_on_post((mf_peer, msg_id), decision, backend, now_secs);
+                    }
                 }
             }
             self.paint_status_toast(ui, rect, now_secs);
@@ -2983,7 +3027,7 @@ impl HistoryWidget {
                 palette,
                 wide: is_chat_wide,
             };
-            self.begin_field(ui.ctx(), backend, now_secs);
+            self.begin_field(ui, backend, now_secs);
             self.begin_files(ui, rect, place, backend, now_secs);
             let read_only = self.why_read_only(&*backend);
             let compose = &self.compose;
@@ -3020,6 +3064,7 @@ impl HistoryWidget {
                     })
                 }
                 HistorySectionKind::ForumTopics { peer_id: sp } => {
+                    self.begin_topics(sp);
                     self.forum_topics.show(ui, rect, sp, backend, &colors)
                 }
                 HistorySectionKind::ForumTopicHistory {
@@ -3063,6 +3108,7 @@ impl HistoryWidget {
                 .or(field);
             self.end_field();
             self.end_files(ui, place, &colors, backend, now_secs);
+            let sec_action = sec_action.and_then(|sa| self.topic_action(sa, backend, now_secs));
             if let Some(sa) = sec_action {
                 match sa {
                     HistorySectionAction::Back => self.active_section = None,
@@ -3082,6 +3128,10 @@ impl HistoryWidget {
                     HistorySectionAction::Refused { sent_to, error } => {
                         self.show_section_refusal(sent_to, &error, &*backend, now_secs);
                     }
+                    // Done above.
+                    HistorySectionAction::CreateTopic { .. }
+                    | HistorySectionAction::SaveTopic { .. }
+                    | HistorySectionAction::ToggleTopicClosed { .. } => {}
                 }
             }
             self.paint_status_toast(ui, rect, now_secs);
@@ -3128,6 +3178,8 @@ impl HistoryWidget {
                 self.waiting_for_time = None;
                 self.discard_box = None;
                 self.cancel_edit_box = false;
+                // Its days are messages of the chat it was opened in.
+                self.calendar_box = None;
                 self.close_message_boxes();
             }
             // Only the chat on screen keeps its messages loaded (`History::unloadBlocks`).
@@ -3136,6 +3188,7 @@ impl HistoryWidget {
             }
             backend.set_history_open(peer_id, true);
             self.active_peer = peer_id;
+            self.field_opened();
             self.first_page.is_here();
             self.stop_flights();
             self.pinned_bar_index = 0;
@@ -3194,6 +3247,7 @@ impl HistoryWidget {
         self.begin_files(ui, rect, Some(FilePlace::chat(peer_id)), backend, now_secs);
         self.give_back_to_field(SendPlace::scheduled(peer_id, None), backend, now_secs);
         self.sync_draft(SendPlace::chat(peer_id), backend, now_ms_u64);
+        self.follow_send_as(peer_id, backend);
         self.restore_forward_bar(peer_id, backend, now_secs);
         self.sync_open_edit(SendPlace::chat(peer_id), backend, ui.ctx(), now_ms_u64);
 
@@ -3318,6 +3372,9 @@ impl HistoryWidget {
 
         let mut action = None;
 
+        let field = self.compose.input_id(peer_id);
+        self.take_chat_keys(ui, field);
+
         // Tick pending simulated async inline-button callbacks so spinners complete cleanly.
         if let Some(cb_act) = self.tick_pending_bot_callbacks(backend, now_secs, now_ms_u64) {
             action = Some(cb_act);
@@ -3342,7 +3399,12 @@ impl HistoryWidget {
         let top_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
         let top_event = if self.inner.selected_count() > 0 {
-            paint_selection_top_bar(ui, top_rect, self.inner.selected_count(), &colors)
+            paint_selection_top_bar(ui, top_rect, self.inner.selected_count(), &colors).or_else(
+                || {
+                    self.deletes_selected(ui.ctx())
+                        .then_some(TopBarEvent::DeleteSelected)
+                },
+            )
         } else if self.search_open {
             // `ComposeSearch`'s top bar replaces the chat's top bar while searching.
             if self
@@ -3659,35 +3721,10 @@ impl HistoryWidget {
             ) {
                 match tr_act {
                     TranslateBarAction::TranslateChat(lang) => {
-                        let msg_ids: Vec<MsgId> = self
-                            .inner
-                            .messages()
-                            .iter()
-                            .filter(|m| !m.is_service() && !m.text.text.trim().is_empty())
-                            .map(|m| m.id)
-                            .collect();
-                        match backend.translate_messages_batch(peer_id, &msg_ids, &lang) {
-                            Ok(pairs) => {
-                                for (mid, tr_text) in pairs {
-                                    if let Some(mut copy) = self.find_loaded_message(mid).cloned() {
-                                        copy.extra.translated_text = Some((lang.clone(), tr_text));
-                                        self.inner.update_message_in_place(copy);
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                self.translate_bar.translated = false;
-                                self.show_user_error(
-                                    tg_app_core::user_error::chat_silent(
-                                        "messages.translateText",
-                                        &err,
-                                    ),
-                                    now_secs,
-                                );
-                            }
-                        }
+                        self.translate_chat(peer_id, lang, backend, now_secs);
                     }
                     TranslateBarAction::ShowOriginal => {
+                        self.chat_translations += 1;
                         let ids: Vec<MsgId> = self
                             .inner
                             .messages()
@@ -3744,23 +3781,7 @@ impl HistoryWidget {
                     TranslateBarAction::ChangeTargetLanguage(lang) => {
                         backend.set_target_translation_language(lang.clone());
                         if self.translate_bar.translated {
-                            let msg_ids: Vec<MsgId> = self
-                                .inner
-                                .messages()
-                                .iter()
-                                .filter(|m| !m.is_service() && !m.text.text.trim().is_empty())
-                                .map(|m| m.id)
-                                .collect();
-                            if let Ok(pairs) =
-                                backend.translate_messages_batch(peer_id, &msg_ids, &lang)
-                            {
-                                for (mid, tr_text) in pairs {
-                                    if let Some(mut copy) = self.find_loaded_message(mid).cloned() {
-                                        copy.extra.translated_text = Some((lang.clone(), tr_text));
-                                        self.inner.update_message_in_place(copy);
-                                    }
-                                }
-                            }
+                            self.translate_chat(peer_id, lang, backend, now_secs);
                         }
                     }
                 }
@@ -3800,12 +3821,10 @@ impl HistoryWidget {
                             Some(sponsored::AboutSponsoredBoxState::new(self.is_premium));
                     }
                     sponsored::SponsoredBannerAction::OpenReport(random_id) => {
-                        if let Ok(outcome) = ex.report_sponsored_message(&random_id, &[]) {
-                            self.report_sponsored_box =
-                                Some(sponsored::ReportSponsoredBoxState::from_outcome(
-                                    random_id, outcome,
-                                ));
-                        }
+                        self.report_sponsored_box = Some(
+                            sponsored::ReportSponsoredBoxState::asking(random_id.clone()),
+                        );
+                        self.report_ad(random_id, Vec::new(), backend, now_secs);
                     }
                     sponsored::SponsoredBannerAction::HideAds => {
                         if ex.set_sponsored_hidden(true).is_ok() {
@@ -3917,7 +3936,10 @@ impl HistoryWidget {
                         HistorySectionAction::Toast(msg) => self.show_toast(msg, now_secs),
                         HistorySectionAction::Back
                         | HistorySectionAction::JumpToMessage { .. }
-                        | HistorySectionAction::Refused { .. } => {}
+                        | HistorySectionAction::Refused { .. }
+                        | HistorySectionAction::CreateTopic { .. }
+                        | HistorySectionAction::SaveTopic { .. }
+                        | HistorySectionAction::ToggleTopicClosed { .. } => {}
                     }
                 }
             }
@@ -4347,8 +4369,17 @@ impl HistoryWidget {
             use_rich_inline_results: has_bots_backend,
             palette,
         };
-        self.compose.covered = self.box_over_field();
         self.field_shown = !self.search_open && !bot_start && peer_info.summary.can_send;
+        if self.search_open {
+            self.settle_search_focus(ui.ctx());
+        } else {
+            let usable = self.field_shown && !self.shows_article_draft(peer_id, backend, now_secs);
+            self.settle_focus(ui, field, usable);
+            if self.take_attach_key() && usable {
+                let files_for = FilePlace::chat(peer_id);
+                self.attach_pressed(files_for, None, &*backend, ui.ctx(), now_secs);
+            }
+        }
         let compose_events = if self.search_open {
             let members = || backend.chat_mention_candidates(peer_id);
             let can_choose_from =
@@ -4579,19 +4610,7 @@ impl HistoryWidget {
         // Detect newly received messages with `effect_id` and trigger Lottie playback once per message.
         let new_effects =
             take_new_effect_messages(&mut self.effect_watermark, peer_id, self.inner.messages());
-        if self.effects_animations_enabled && !new_effects.is_empty() {
-            if !self.compose.effects.is_catalog_loaded() {
-                self.compose
-                    .effects
-                    .sync_catalog(backend.available_effects());
-            }
-            for (mid, eff_id) in new_effects {
-                let lottie_json = backend.effect_lottie_json(eff_id);
-                self.compose
-                    .effects
-                    .trigger_effect(mid, eff_id, lottie_json, now_secs);
-            }
-        }
+        self.play_effects(new_effects, &*backend, now_secs);
         self.show_effects_and_picker(ui, list_rect, peer_id, &colors, backend, now_secs);
 
         // 8c. Compose, message-action, and bot modal boxes.
@@ -5317,11 +5336,19 @@ impl HistoryWidget {
         let compose_text = self.compose.text.clone();
         if let Some(bots_be) = backend.as_bots_backend_mut() {
             if compose_text != self.last_inline_compose_text {
-                self.last_inline_compose_text = compose_text.clone();
-                if let Some(parsed) = parse_bot_inline_query(&compose_text, None)
-                    && let Some((bot_id, canonical_username)) =
-                        bots_be.resolve_inline_bot(&parsed.username)
-                {
+                let parsed = parse_bot_inline_query(&compose_text, None);
+                let (bot, waits) = parsed.map_or((None, false), |parsed| {
+                    tg_app_core::info::later::read_or_wait(
+                        || bots_be.resolve_inline_bot(&parsed.username),
+                        Option::is_none,
+                        || bots_be.is_inline_bot_loading(&parsed.username),
+                    )
+                });
+                // Nobody knows yet who is meant: the same text is looked at again.
+                if !waits {
+                    self.last_inline_compose_text.clone_from(&compose_text);
+                }
+                if let Some((bot_id, canonical_username)) = bot {
                     let matched = self.inline_results.sync_from_compose_text(
                         &compose_text,
                         bot_id,
@@ -5351,10 +5378,12 @@ impl HistoryWidget {
             }
         }
 
+        self.ask_inline_bot(backend, now_secs);
+
         self.compose.bot_popup_active =
             self.inline_results.should_render() || self.bot_commands_open || self.bot_attach_open;
 
-        let escape_pressed = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+        let escape_pressed = self.compose.bot_popup_active && tg_ui::over::back_here(ui.ctx());
 
         // 3. Render active popup inside a foreground Area anchored cleanly above `compose_rect`.
         if self.inline_results.should_render() {
@@ -5383,6 +5412,8 @@ impl HistoryWidget {
                                 .show(ui, panel_w, panel_size.y, palette, bots_be);
                     });
             }
+            // The next page, when the list was scrolled to its end.
+            self.ask_inline_bot(backend, now_secs);
             if let Some(ev) = inline_ev {
                 match ev {
                     InlineResultsEvent::SendResult { bot_id, result } => {
@@ -5490,7 +5521,8 @@ impl HistoryWidget {
                 }
             }
         } else if self.bot_attach_open {
-            if escape_pressed {
+            let over = tg_ui::over::Over::menu(ui.ctx(), ("tg_hist_bot_attach", peer_id.0));
+            if escape_pressed || over.back() {
                 self.bot_attach_open = false;
                 return None;
             }
@@ -5616,7 +5648,8 @@ impl HistoryWidget {
         now_secs: f64,
     ) -> Option<HistoryAction> {
         let mut modal = self.bot_modal.take()?;
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        let over = tg_ui::over::Over::page(ui.ctx(), ("tg_hist_bot_modal", peer_id.0));
+        if over.back() {
             return None;
         }
         let candidates = backend
@@ -5719,12 +5752,20 @@ impl HistoryWidget {
                 None
             }
             BotModalOutcome::PollSubmitted(poll) => {
-                let ok = backend
-                    .as_bots_backend_mut()
-                    .is_some_and(|b| b.send_poll(to_bot_peer(peer_id), &poll).is_ok());
-                if ok {
-                    self.reload_active_peer(backend);
-                    self.show_toast("Poll sent to chat", now_secs);
+                let poll = tg_app_core::history::sections_model::CreatePollRequest {
+                    question: poll.question,
+                    options: poll.options,
+                    is_anonymous: true,
+                    multiple_choice: false,
+                    is_quiz: poll.is_quiz,
+                    correct_option: poll.correct_option,
+                    explanation: None,
+                    silent: false,
+                    schedule_date: None,
+                };
+                let out = Outgoing::Poll(Box::new((poll, None)), None);
+                if let Some(info) = backend.peer_info(peer_id) {
+                    self.send_out(out, &info, backend, now_secs);
                 }
                 None
             }
@@ -6159,22 +6200,7 @@ impl HistoryWidget {
                             self.list_mut().update_message_in_place(copy);
                         }
                     } else {
-                        let lang = backend.target_translation_language();
-                        match backend.translate_message(peer_id, msg_id, &lang) {
-                            Ok(tr) => {
-                                if let Some(mut copy) = self.find_loaded_message(msg_id).cloned() {
-                                    copy.extra.translated_text = Some((lang, tr));
-                                    self.list_mut().update_message_in_place(copy);
-                                }
-                            }
-                            Err(err) => self.show_user_error(
-                                tg_app_core::user_error::chat_silent(
-                                    "messages.translateText",
-                                    &err,
-                                ),
-                                now_secs,
-                            ),
-                        }
+                        self.translate_message((peer_id, msg_id), backend, now_secs);
                     }
                 }
                 InnerEvent::OpenTranslateModal(msg_id) => {
@@ -6211,7 +6237,7 @@ impl HistoryWidget {
                     }
                 }
                 InnerEvent::Report(msg_ids) => {
-                    self.report_box = Some(ReportMessageBoxState::new(msg_ids));
+                    self.report_box = Some(ReportMessageBoxState::new(peer_id, msg_ids));
                 }
                 InnerEvent::BlockFromReplies {
                     msg_id,
@@ -6257,42 +6283,13 @@ impl HistoryWidget {
                     }
                 }
                 InnerEvent::ReportMessageReaction(msg_id) => {
-                    // The report names one person (`Api::ReportReaction`): who it is about is
-                    // chosen in the list, unless only one other person reacted.
-                    let Some(reaction_peer_id) =
-                        inner::only_other_reactor(backend, peer_id, msg_id)
-                    else {
-                        self.open_who_reacted(msg_id, peer_info, backend, now_secs);
-                        continue;
-                    };
-                    if let Some(ch) = backend.as_chat_helpers_backend() {
-                        match ch.report_reaction(peer_id, msg_id, reaction_peer_id) {
-                            Ok(_) => self.show_toast(tg_lang::tr::lng_report_spam_done(), now_secs),
-                            Err(err) => self.show_user_error(
-                                tg_app_core::user_error::report_reaction(&err),
-                                now_secs,
-                            ),
-                        }
-                    }
+                    // The report names one person (`Api::ReportReaction`).
+                    let act = Self::report_reaction_of;
+                    self.with_only_reactor((peer_id, msg_id), backend, now_secs, act);
                 }
                 InnerEvent::RemoveParticipantReactions { msg_id } => {
-                    let Some(resolved_participant) =
-                        inner::only_other_reactor(backend, peer_id, msg_id)
-                    else {
-                        self.open_who_reacted(msg_id, peer_info, backend, now_secs);
-                        continue;
-                    };
-                    if let Some(ch) = backend.as_chat_helpers_backend_mut() {
-                        match ch.delete_participant_reactions(peer_id, resolved_participant) {
-                            Ok(_) => {
-                                self.show_toast("Removed participant reactions", now_secs);
-                            }
-                            Err(err) => self.show_user_error(
-                                tg_app_core::user_error::delete_participant_reactions(&err),
-                                now_secs,
-                            ),
-                        }
-                    }
+                    let act = Self::delete_reactions_of;
+                    self.with_only_reactor((peer_id, msg_id), backend, now_secs, act);
                 }
                 InnerEvent::OpenSeenBy { msg_id, readers } => {
                     let ref_now_unix = self
@@ -6332,23 +6329,7 @@ impl HistoryWidget {
                     self.show_toast(msg, now_secs);
                 }
                 InnerEvent::CopyMessageLink(msg_id) => {
-                    let is_album = self
-                        .find_loaded_message(msg_id)
-                        .is_some_and(|m| matches!(m.media, Some(HistoryMedia::Album(_))));
-                    let exported =
-                        if matches!(peer_info.summary.kind, PeerKind::Channel | PeerKind::Group) {
-                            backend
-                                .export_message_link(peer_id, msg_id, is_album, false)
-                                .ok()
-                                .map(|info| info.link)
-                                .filter(|s| !s.is_empty())
-                        } else {
-                            None
-                        };
-                    let link =
-                        exported.unwrap_or_else(|| format!("{}/{}", peer_info.link_base, msg_id.0));
-                    ctx.copy_text(link.clone());
-                    self.show_toast(format!("Copied link: {link}"), now_secs);
+                    self.copy_message_link(ctx, peer_info, msg_id, backend, now_secs);
                 }
                 InnerEvent::OpenMessageAuthor(author) => {
                     if author.is_deleted {
@@ -6361,18 +6342,9 @@ impl HistoryWidget {
                     if let Some(msg) = self.find_loaded_message(msg_id)
                         && let Some(HistoryMedia::Poll(ref poll)) = msg.media
                     {
-                        let poll_clone = poll.clone();
-                        match backend.poll_votes(peer_id, msg_id, None, None, PEER_LIST_PAGE_LIMIT)
-                        {
-                            Ok(page) => {
-                                self.poll_voters_modal =
-                                    Some(PollVotersWidget::new(peer_id, msg_id, poll_clone, page));
-                            }
-                            Err(err) => self.show_user_error(
-                                tg_app_core::user_error::poll_votes(&err),
-                                now_secs,
-                            ),
-                        }
+                        let modal = PollVotersWidget::loading(peer_id, msg_id, poll.clone());
+                        self.poll_voters_modal = Some(modal);
+                        self.ask_voters(None, None, backend, now_secs);
                     }
                 }
                 InnerEvent::RetractPollVote(msg_id) => {
@@ -6512,58 +6484,18 @@ impl HistoryWidget {
                     let current = backend
                         .as_layer233_extras()
                         .and_then(|ex| ex.cached_factcheck(peer_id, msg_id));
-                    self.open_edit_factcheck_box(msg_id, current.as_ref());
+                    self.open_edit_factcheck_box(peer_id, msg_id, current.as_ref());
                 }
                 InnerEvent::ToggleTranscribe {
                     msg_id,
                     duration_secs,
                     is_round_video,
                 } => {
-                    match backend.toggle_transcribe_audio(
-                        peer_id,
-                        msg_id,
-                        duration_secs,
-                        is_round_video,
-                    ) {
-                        TranscribeToggleOutcome::Ready {
-                            trial_toast: Some(msg),
-                            ..
-                        } => self.show_toast(msg, now_secs),
-                        TranscribeToggleOutcome::PremiumRequired { .. } => {
-                            self.show_toast(
-                                "Weekly free transcriptions used up. Subscribe to Telegram Premium for unlimited voice-to-text.",
-                                now_secs,
-                            );
-                        }
-                        // The trial length check before any request
-                        // (`history_view_transcribe_button.cpp:398-410`).
-                        TranscribeToggleOutcome::TooLong { .. } => {
-                            self.show_toast(tg_lang::tr::lng_audio_transcribe_long(), now_secs);
-                        }
-                        // A failed request shows its text in the bubble, not a toast.
-                        TranscribeToggleOutcome::Failed(err) => {
-                            self.show_user_error(
-                                tg_app_core::user_error::transcribe_audio(&err),
-                                now_secs,
-                            );
-                        }
-                        _ => {}
-                    }
+                    let voice = (duration_secs, is_round_video);
+                    self.toggle_transcribe((peer_id, msg_id), voice, backend, now_secs);
                 }
                 InnerEvent::RateTranscribe { msg_id, good } => {
-                    if backend
-                        .rate_transcribed_audio(peer_id, msg_id, good)
-                        .is_ok()
-                    {
-                        self.show_toast(
-                            if good {
-                                "Thanks for your positive transcription feedback!"
-                            } else {
-                                "Thanks for your transcription feedback!"
-                            },
-                            now_secs,
-                        );
-                    }
+                    self.rate_transcription((peer_id, msg_id), good, backend, now_secs);
                 }
                 InnerEvent::OpenWidget(msg_id) => {
                     if let Some(msg) = self.find_loaded_message(msg_id).cloned()
@@ -6590,6 +6522,7 @@ impl HistoryWidget {
                         self.active_widget_title = w.title.clone();
                         self.active_widget_query_status = None;
                         self.active_widget_host = Some(host);
+                        self.widget_number += 1;
                     }
                 }
                 InnerEvent::OpenInvoice { msg_id, invoice_id } => {
@@ -6674,6 +6607,7 @@ impl HistoryWidget {
         }
 
         if let Some(ref mut widget_host) = self.active_widget_host {
+            let mut asks = Vec::new();
             let mut close_widget = false;
             let mut run_query = false;
             let mut poll_public = false;
@@ -6712,23 +6646,11 @@ impl HistoryWidget {
                         data,
                         wallet,
                     } => {
-                        if let Ok(outcome) =
-                            backend.widget_query(w_peer, w_msg, data.as_bytes(), wallet)
-                        {
-                            self.active_widget_query_status = Some(
-                                outcome
-                                    .answer
-                                    .result
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{:?}", outcome.failure)),
-                            );
-                            let _ = widget_host.send_host_message(
-                                &tg_tgw::HostToRendererMsg::QueryAnswer {
-                                    request_id,
-                                    outcome,
-                                },
-                            );
-                        }
+                        asks.push(box_questions::WidgetAsk::Query {
+                            request_id,
+                            data: data.into_bytes(),
+                            with_wallet: wallet,
+                        });
                     }
                     tg_tgw::RendererToHostMsg::Stopped { reason } => {
                         widget_host.state_machine.fail(reason);
@@ -6738,6 +6660,8 @@ impl HistoryWidget {
             }
 
             let w_state = widget_host.state();
+            let over = tg_ui::over::Over::page(ui.ctx(), "tg_sandboxed_widget");
+            close_widget |= over.back();
             let w_title = self.active_widget_title.clone();
             let w_status = self.active_widget_query_status.clone();
             egui::Window::new(format!("Sandboxed Widget — {w_title}"))
@@ -6766,50 +6690,22 @@ impl HistoryWidget {
                     });
                 });
             if run_query {
-                match backend.widget_query(w_peer, w_msg, b"ping", false) {
-                    Ok(outcome) => {
-                        self.active_widget_query_status = Some(
-                            outcome
-                                .answer
-                                .result
-                                .clone()
-                                .unwrap_or_else(|| format!("{:?}", outcome.failure)),
-                        );
-                        let _ = widget_host.send_host_message(
-                            &tg_tgw::HostToRendererMsg::QueryAnswer {
-                                request_id: 0,
-                                outcome,
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        self.active_widget_query_status =
-                            Some(tg_app_core::user_error::box_error("history", &err));
-                    }
-                }
+                asks.push(box_questions::WidgetAsk::Query {
+                    request_id: 0,
+                    data: b"ping".to_vec(),
+                    with_wallet: false,
+                });
             }
             if poll_public {
-                match backend.widget_poll_public_data(w_peer, w_msg, 0) {
-                    Ok(tg_tgw::PublicDataPollResult::Updated { data, .. }) => {
-                        self.active_widget_query_status = Some(format!("Public data: {data}"));
-                        let _ = widget_host.send_host_message(&tg_tgw::HostToRendererMsg::Data {
-                            chat_data: None,
-                            public_data: Some(data),
-                        });
-                    }
-                    Ok(tg_tgw::PublicDataPollResult::NotModified { period_ms }) => {
-                        self.active_widget_query_status =
-                            Some(format!("Not modified (next poll {}s)", period_ms / 1000));
-                    }
-                    Err(err) => {
-                        self.active_widget_query_status =
-                            Some(tg_app_core::user_error::box_error("history", &err));
-                    }
-                }
+                asks.push(box_questions::WidgetAsk::PublicData);
             }
             if close_widget {
                 widget_host.close();
                 self.active_widget_host = None;
+                self.widget_number += 1;
+            }
+            for ask in asks {
+                self.ask_for_widget((w_peer, w_msg), ask, backend, now_secs);
             }
             if let Some(toast) = toast_to_show {
                 self.show_toast(toast, now_secs);
@@ -6958,18 +6854,19 @@ impl HistoryWidget {
         if let Some(ref mut box_state) = self.report_box
             && let Some(ev) = box_state.show(ui, colors)
         {
-            if let ReportMessageAction::Submit {
-                msg_ids,
-                reason,
-                comment,
-            } = ev
-                && backend
-                    .report_messages(peer_id, &msg_ids, reason, &comment)
-                    .is_ok()
-            {
-                self.show_toast(format!("Reported ({})", reason.label()), now_secs);
+            match ev {
+                ReportMessageAction::Submit {
+                    msg_ids,
+                    reason,
+                    comment,
+                } => {
+                    let peer_id = box_state.peer_id;
+                    self.report_shown((peer_id, msg_ids), reason, comment, backend, now_secs);
+                }
+                ReportMessageAction::Cancelled => {
+                    self.report_box = None;
+                }
             }
-            self.report_box = None;
         }
 
         if let Some(ref mut box_state) = self.block_from_replies_box
@@ -7077,11 +6974,7 @@ impl HistoryWidget {
         {
             match ev {
                 sponsored::ReportSponsoredBoxAction::ChooseOption { random_id, option } => {
-                    if let Some(ex) = backend.as_layer233_extras_mut()
-                        && let Ok(outcome) = ex.report_sponsored_message(&random_id, &option)
-                    {
-                        box_state.apply_outcome(outcome);
-                    }
+                    self.report_ad(random_id, option, backend, now_secs);
                 }
                 sponsored::ReportSponsoredBoxAction::Close => {
                     self.report_sponsored_box = None;
@@ -7092,7 +6985,11 @@ impl HistoryWidget {
         if in_chat
             && let Some(ref mut box_state) = self.calendar_box
             && let Some(ev) = box_state.show_in_history(ui, colors, |pid, y, m| {
-                backend.search_results_calendar(pid, y, m)
+                tg_app_core::info::later::read_list(
+                    || backend.search_results_calendar(pid, y, m),
+                    Result::is_err,
+                    || backend.calendar_state(pid, y, m),
+                )
             })
         {
             if let CalendarBoxAction::JumpToDate { msg_id, .. } = ev {
@@ -7144,39 +7041,23 @@ impl HistoryWidget {
         if let Some(ref mut box_state) = self.edit_factcheck_box
             && let Some(ev) = box_state.show(ui, colors)
         {
-            match ev {
-                factcheck::EditFactCheckBoxAction::Save { msg_id, text } => {
-                    if let Some(ex) = backend.as_layer233_extras_mut() {
-                        match ex.edit_factcheck(peer_id, msg_id, text) {
-                            Ok(_) => self.show_toast("Fact-check saved", now_secs),
-                            Err(err) => self.show_user_error(
-                                tg_app_core::user_error::factcheck(&err),
-                                now_secs,
-                            ),
-                        }
-                    }
-                }
+            let new_text = match ev {
+                factcheck::EditFactCheckBoxAction::Save { msg_id, text } => Some((msg_id, text)),
                 factcheck::EditFactCheckBoxAction::Remove { msg_id } => {
-                    if let Some(ex) = backend.as_layer233_extras_mut() {
-                        match ex.edit_factcheck(
-                            peer_id,
-                            msg_id,
-                            tg_text::TextWithEntities::simple(""),
-                        ) {
-                            Ok(_) => self.show_toast("Fact-check removed", now_secs),
-                            Err(err) => self.show_user_error(
-                                tg_app_core::user_error::factcheck(&err),
-                                now_secs,
-                            ),
-                        }
-                    }
+                    Some((msg_id, tg_text::TextWithEntities::simple("")))
                 }
-                factcheck::EditFactCheckBoxAction::Cancelled => {}
+                factcheck::EditFactCheckBoxAction::Cancelled => None,
+            };
+            if let Some((msg_id, text)) = new_text {
+                let peer_id = box_state.peer_id;
+                self.write_fact_check((peer_id, msg_id), text, backend, now_secs);
+            } else {
+                self.edit_factcheck_box = None;
             }
-            self.edit_factcheck_box = None;
         }
         if let Some(mut jr_box) = self.join_requests_box.take() {
             let mut keep_open = true;
+            let over = tg_ui::over::Over::page(ui.ctx(), "tg_hist_join_requests_modal");
             let ui_colors = colors.ui_colors();
             let modal_w = 400.0_f32.min((ui.ctx().content_rect().width() - 32.0).max(260.0));
             egui::Area::new(egui::Id::unique("tg_hist_join_requests_modal"))
@@ -7241,7 +7122,7 @@ impl HistoryWidget {
                                 });
                         });
                 });
-            if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            if over.back() {
                 keep_open = false;
             }
             if keep_open {
@@ -7250,9 +7131,7 @@ impl HistoryWidget {
         }
 
         // Embedded Telegram Premium Limits modal (`business::premium::PremiumLimitsView`).
-        if let Some((ref mut limits_view, ref mut snap, ref mut biz_backend)) =
-            self.premium_limits_modal
-        {
+        if let Some((ref mut limits_view, ref mut snap, ref mut asks)) = self.premium_limits_modal {
             let screen = ui.ctx().content_rect();
             let modal_w = (screen.width() - 48.0).clamp(360.0, 520.0);
             let modal_h = (screen.height() - 64.0).clamp(380.0, 560.0);
@@ -7260,7 +7139,8 @@ impl HistoryWidget {
                 screen.center().x - modal_w * 0.5,
                 screen.center().y - modal_h * 0.5,
             );
-            let mut close_modal = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+            let over = tg_ui::over::Over::page(ui.ctx(), "tg_hist_premium_limits_modal");
+            let mut close_modal = over.back();
             let mut toast_msg = None;
 
             egui::Area::new(egui::Id::unique("tg_hist_premium_limits_backdrop"))
@@ -7270,7 +7150,7 @@ impl HistoryWidget {
                     let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                     ui.painter()
                         .rect_filled(screen, CornerRadius::ZERO, palette.layer_backdrop);
-                    if resp.clicked() {
+                    if over.beside(resp.clicked()) {
                         close_modal = true;
                     }
                 });
@@ -7309,7 +7189,7 @@ impl HistoryWidget {
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     if let Some(PremiumSettingsAction::Toast(msg)) =
-                                        limits_view.show(ui, snap, biz_backend, palette)
+                                        limits_view.show(ui, snap, asks, palette)
                                     {
                                         toast_msg = Some(msg);
                                     }
@@ -7338,34 +7218,14 @@ impl HistoryWidget {
             match act {
                 Some(ReactionsListAction::Close) => {}
                 Some(ReactionsListAction::SelectFilter(filter)) => {
-                    match backend.message_reactions_list(
-                        modal.peer_id,
-                        modal.msg_id,
-                        filter.as_deref(),
-                        None,
-                        PEER_LIST_PAGE_LIMIT,
-                    ) {
-                        Ok(page) => modal.apply_filter_page(filter, page),
-                        Err(err) => {
-                            modal.error = tg_app_core::user_error::reactions_list(&err).into_text()
-                        }
-                    }
+                    modal.select(filter.clone());
                     self.who_reacted_modal = Some(modal);
+                    self.ask_reactors(filter, None, backend, now_secs);
                 }
                 Some(ReactionsListAction::LoadMore(cursor)) => {
-                    match backend.message_reactions_list(
-                        modal.peer_id,
-                        modal.msg_id,
-                        modal.active_filter.as_deref(),
-                        Some(&cursor),
-                        PEER_LIST_PAGE_LIMIT,
-                    ) {
-                        Ok(page) => modal.append_page(page),
-                        Err(err) => {
-                            modal.error = tg_app_core::user_error::reactions_list(&err).into_text()
-                        }
-                    }
+                    let filter = modal.active_filter.clone();
                     self.who_reacted_modal = Some(modal);
+                    self.ask_reactors(filter, Some(cursor), backend, now_secs);
                 }
                 Some(ReactionsListAction::OpenPeer(target_peer)) => {
                     out_action = Some(HistoryAction::OpenPeerProfile(target_peer));
@@ -7454,13 +7314,7 @@ impl HistoryWidget {
         let modal_palette = colors.ui_colors();
 
         if let Some(mut modal) = self.translate_box.take() {
-            let outcome = if let Some(ai_be) = backend.as_compose_ai_backend() {
-                modal.show(ui, ai_be, &modal_palette)
-            } else {
-                let mut fallback = tg_app_info::boxes::compose_ai::MockComposeAiStore::new();
-                modal.show(ui, &mut fallback, &modal_palette)
-            };
-            match outcome {
+            match modal.show(ui, &modal_palette) {
                 Some(TranslateBoxAction::Copy(text)) => {
                     ui.ctx().copy_text(text);
                     self.show_toast("Translation copied", now_secs);
@@ -7471,13 +7325,7 @@ impl HistoryWidget {
         }
 
         if let Some(mut modal) = self.compose_ai_box.take() {
-            let outcome = if let Some(ai_be) = backend.as_compose_ai_backend() {
-                modal.show(ui, ai_be, &modal_palette)
-            } else {
-                let mut fallback = tg_app_info::boxes::compose_ai::MockComposeAiStore::new();
-                modal.show(ui, &mut fallback, &modal_palette)
-            };
-            match outcome {
+            match modal.show(ui, &modal_palette) {
                 Some(ComposeAiBoxAction::Apply(applied)) => {
                     self.compose.text = applied.text.clone();
                     self.compose.rich_edit.set_text_with_entities(applied);
@@ -7503,24 +7351,12 @@ impl HistoryWidget {
         }
 
         if let Some(mut modal) = self.sticker_creator_box.take() {
-            let outcome = if let Some(sc_be) = backend.as_sticker_creator_backend() {
-                modal.show(ui, sc_be, &modal_palette)
-            } else {
-                let mut fallback =
-                    tg_app_info::boxes::sticker_creator::MockStickerCreatorStore::new();
-                modal.show(ui, &mut fallback, &modal_palette)
-            };
-            match outcome {
-                Some(StickerCreatorAction::Saved(summary)) => {
-                    self.show_toast(
-                        format!("Saved to sticker pack \"{}\"", summary.title),
-                        now_secs,
-                    );
-                }
+            match modal.show(ui, &modal_palette) {
                 Some(StickerCreatorAction::Cancelled) => {}
                 None => self.sticker_creator_box = Some(modal),
             }
         }
+        self.ask_for_boxes(backend, now_secs);
 
         if let Some(mut modal) = self.self_destruct_box.take() {
             let outcome = if let Some(sd_be) = backend.as_self_destruct_backend() {
@@ -7546,69 +7382,27 @@ impl HistoryWidget {
             match act {
                 Some(PollVotersAction::Close) => {}
                 Some(PollVotersAction::SelectOption(opt_idx)) => {
-                    match backend.poll_votes(
-                        modal.peer_id,
-                        modal.msg_id,
-                        opt_idx,
-                        None,
-                        PEER_LIST_PAGE_LIMIT,
-                    ) {
-                        Ok(page) => modal.apply_option_page(opt_idx, page),
-                        Err(err) => {
-                            modal.error = tg_app_core::user_error::poll_votes(&err).into_text()
-                        }
-                    }
+                    modal.select(opt_idx);
                     self.poll_voters_modal = Some(modal);
+                    self.ask_voters(opt_idx, None, backend, now_secs);
                 }
                 Some(PollVotersAction::LoadMore(cursor)) => {
-                    match backend.poll_votes(
-                        modal.peer_id,
-                        modal.msg_id,
-                        modal.active_option,
-                        Some(&cursor),
-                        PEER_LIST_PAGE_LIMIT,
-                    ) {
-                        Ok(page) => modal.append_page(page),
-                        Err(err) => {
-                            modal.error = tg_app_core::user_error::poll_votes(&err).into_text()
-                        }
-                    }
+                    let option = modal.active_option;
                     self.poll_voters_modal = Some(modal);
+                    self.ask_voters(option, Some(cursor), backend, now_secs);
                 }
                 Some(PollVotersAction::OpenPeer(target_peer)) => {
                     out_action = Some(HistoryAction::OpenPeerProfile(target_peer));
                 }
                 Some(PollVotersAction::ReloadResults) => {
-                    match backend.reload_poll_results(modal.peer_id, modal.msg_id) {
-                        Ok(Some(updated)) => {
-                            if let Some(mut copy) = self.find_loaded_message(modal.msg_id).cloned()
-                            {
-                                copy.media = Some(HistoryMedia::Poll(updated.clone()));
-                                self.list_mut().update_message_in_place(copy);
-                            }
-                            modal.apply_poll_results(updated);
-                            self.show_toast("Poll results refreshed", now_secs);
-                        }
-                        Ok(None) => {
-                            self.show_toast("Poll results up to date", now_secs);
-                        }
-                        Err(err) => {
-                            modal.error =
-                                tg_app_core::user_error::reload_poll_results(&err).into_text()
-                        }
-                    }
+                    let of_poll = (modal.peer_id, modal.msg_id);
                     self.poll_voters_modal = Some(modal);
+                    self.reload_poll(of_poll, backend, now_secs);
                 }
                 Some(PollVotersAction::LoadStats { dark }) => {
-                    match backend.poll_stats(modal.peer_id, modal.msg_id, dark) {
-                        Ok(graph) => modal.apply_poll_stats(graph, dark),
-                        Err(err) => {
-                            modal.show_stats = true;
-                            modal.stats_error =
-                                Some(tg_app_core::user_error::poll_stats_label(&err));
-                        }
-                    }
+                    let of_poll = (modal.peer_id, modal.msg_id);
                     self.poll_voters_modal = Some(modal);
+                    self.ask_poll_stats(of_poll, dark, backend, now_secs);
                 }
                 None => {
                     self.poll_voters_modal = Some(modal);

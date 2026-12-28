@@ -9,8 +9,8 @@
 use std::sync::{Arc, Mutex};
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Margin, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use tg_emoji::EmojiTextureCache;
 use tg_lang::tr;
@@ -27,8 +27,8 @@ use tg_app_core::history::backend::{
     MessageReactionsPage, PollAttachment, PollVoterEntry, PollVotesPage, ReactionCounter,
     ReactionPeerEntry,
 };
-use tg_app_core::history::sections_model::ScheduleDateTime;
 use tg_app_core::history::theme::HistoryColors;
+use tg_app_core::info::later::PageLoad;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_core::ui_icons::{paint_close_cross, paint_select_check, paint_star};
 
@@ -74,6 +74,18 @@ fn paint_reaction_glyph(
 
 /// Default page size requested for reactions list and poll voters pagination.
 pub const PEER_LIST_PAGE_LIMIT: usize = 50;
+
+/// The note in the place of rows that are still on their way.
+fn paint_loading(ui: &mut Ui, colors: &HistoryColors) {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new(tr::lng_contacts_loading())
+                .size(13.0)
+                .color(colors.sub_text_fg),
+        );
+    });
+}
 
 // ---------------------------------------------------------------------------
 // 1. Who-Reacted List UI (`messages.getMessageReactionsList`)
@@ -126,6 +138,8 @@ pub struct ReactionsListWidget {
     pub can_moderate: bool,
     /// Peer ID whose inline moderation actions menu is currently expanded, if any.
     pub active_row_menu: Option<PeerId>,
+    /// How the loading of the shown page goes.
+    pub load: PageLoad,
 }
 
 impl ReactionsListWidget {
@@ -154,7 +168,22 @@ impl ReactionsListWidget {
             paid_privacy: has_paid.then_some(PaidReactionPrivacy::Default),
             can_moderate: false,
             active_row_menu: None,
+            load: PageLoad::default(),
         }
+    }
+
+    /// The list while its first page is on its way.
+    #[must_use]
+    pub fn loading(peer_id: PeerId, msg_id: MsgId, summary: Vec<ReactionCounter>) -> Self {
+        let mut list = Self::new(peer_id, msg_id, summary, MessageReactionsPage::default());
+        list.load = PageLoad::on_its_way();
+        list
+    }
+
+    /// Shows the tab of `filter`, whose first page was asked for.
+    pub fn select(&mut self, filter: Option<String>) {
+        self.apply_filter_page(filter, MessageReactionsPage::default());
+        self.load.asked();
     }
 
     /// Configures initial paid-reaction leaderboard privacy state for this modal.
@@ -203,6 +232,7 @@ impl ReactionsListWidget {
         self.entries = page.entries;
         self.next_offset = page.next_offset;
         self.error = None;
+        self.load.came();
     }
 
     /// Appends a paginated page returned for `next_offset`.
@@ -219,6 +249,7 @@ impl ReactionsListWidget {
         }
         self.next_offset = page.next_offset;
         self.error = None;
+        self.load.came();
     }
 
     /// Returns total reaction count across the message summary (falling back to `total_count`).
@@ -403,9 +434,13 @@ impl ReactionsListWidget {
         ui.add_space(6.0);
         ui.separator();
 
-        if let Some(ref err) = self.error {
+        if let Some(ref err) = self.error
+            && self.entries.is_empty()
+        {
             ui.add_space(8.0);
             ui.label(RichText::new(err).size(12.5).color(colors.attention_fg));
+        } else if self.entries.is_empty() && self.load.is_waiting() {
+            paint_loading(ui, colors);
         } else if self.entries.is_empty() {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
@@ -499,6 +534,18 @@ impl ReactionsListWidget {
                     if let Some(ref cursor) = self.next_offset {
                         ui.add_space(6.0);
                         ui.vertical_centered(|ui| {
+                            if self.load.is_waiting() {
+                                ui.label(
+                                    RichText::new(tr::lng_contacts_loading())
+                                        .size(12.5)
+                                        .color(colors.sub_text_fg),
+                                );
+                                return;
+                            }
+                            if let Some(error) = &self.error {
+                                let error = RichText::new(error).size(12.5);
+                                ui.label(error.color(colors.attention_fg));
+                            }
                             if ui
                                 .button(
                                     RichText::new("Load more...")
@@ -530,6 +577,7 @@ impl ReactionsListWidget {
         ui: &mut Ui,
         colors: &HistoryColors,
     ) -> Option<ReactionsListAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), ("tg_who_reacted_modal", self.msg_id.0));
         let mut action = None;
         let screen = ui.ctx().viewport_rect();
         let modal_w = (screen.width() - 48.0).clamp(320.0, 420.0);
@@ -549,7 +597,7 @@ impl ReactionsListWidget {
                     CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                 );
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     action = Some(ReactionsListAction::Close);
                 }
             });
@@ -572,7 +620,7 @@ impl ReactionsListWidget {
                     });
             });
 
-        if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+        if over.back() {
             action = Some(ReactionsListAction::Close);
         }
 
@@ -630,6 +678,8 @@ pub struct PollVotersWidget {
     pub stats_chart: Option<ChartWidgetState>,
     /// Optional error message if loading poll stats failed.
     pub stats_error: Option<String>,
+    /// How the loading of the shown page goes.
+    pub load: PageLoad,
 }
 
 impl PollVotersWidget {
@@ -653,7 +703,22 @@ impl PollVotersWidget {
             show_stats: false,
             stats_chart: None,
             stats_error: None,
+            load: PageLoad::default(),
         }
+    }
+
+    /// The list while its first page is on its way.
+    #[must_use]
+    pub fn loading(peer_id: PeerId, msg_id: MsgId, poll: PollAttachment) -> Self {
+        let mut list = Self::new(peer_id, msg_id, poll, PollVotesPage::default());
+        list.load = PageLoad::on_its_way();
+        list
+    }
+
+    /// Shows the tab of an answer, whose first page was asked for.
+    pub fn select(&mut self, option: Option<usize>) {
+        self.apply_option_page(option, PollVotesPage::default());
+        self.load.asked();
     }
 
     /// Replaces poll metadata after `messages.getPollResults` reloads counts/options.
@@ -701,6 +766,7 @@ impl PollVotersWidget {
         self.voters = page.voters;
         self.next_offset = page.next_offset;
         self.error = None;
+        self.load.came();
     }
 
     /// Appends a paginated page returned for `next_offset`.
@@ -717,6 +783,7 @@ impl PollVotersWidget {
         }
         self.next_offset = page.next_offset;
         self.error = None;
+        self.load.came();
     }
 
     /// Renders the poll voters list contents inside `ui`.
@@ -806,9 +873,6 @@ impl PollVotersWidget {
                 colors,
             ) {
                 self.show_stats = true;
-                if self.stats_chart.is_none() {
-                    action = Some(PollVotersAction::LoadStats { dark: is_dark });
-                }
             }
         });
         ui.add_space(6.0);
@@ -820,7 +884,7 @@ impl PollVotersWidget {
                 ui.label(RichText::new(err).size(12.5).color(colors.attention_fg));
                 ui.add_space(6.0);
                 if ui.button("Retry").clicked() {
-                    action = Some(PollVotersAction::LoadStats { dark: is_dark });
+                    self.stats_error = None;
                 }
             } else if let Some(ref mut chart_widget) = self.stats_chart {
                 let chart_palette = if is_dark {
@@ -836,6 +900,8 @@ impl PollVotersWidget {
                         chart_widget.show(ui, &NoopPollStatsBackend, &chart_palette, now_ms);
                     });
             } else {
+                // Asked in every frame until the answer is there.
+                action = Some(PollVotersAction::LoadStats { dark: is_dark });
                 ui.add_space(20.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
@@ -893,9 +959,13 @@ impl PollVotersWidget {
         ui.add_space(6.0);
         ui.separator();
 
-        if let Some(ref err) = self.error {
+        if let Some(ref err) = self.error
+            && self.voters.is_empty()
+        {
             ui.add_space(8.0);
             ui.label(RichText::new(err).size(12.5).color(colors.attention_fg));
+        } else if self.voters.is_empty() && self.load.is_waiting() {
+            paint_loading(ui, colors);
         } else if self.voters.is_empty() {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
@@ -919,6 +989,18 @@ impl PollVotersWidget {
                     if let Some(ref cursor) = self.next_offset {
                         ui.add_space(6.0);
                         ui.vertical_centered(|ui| {
+                            if self.load.is_waiting() {
+                                ui.label(
+                                    RichText::new(tr::lng_contacts_loading())
+                                        .size(12.5)
+                                        .color(colors.sub_text_fg),
+                                );
+                                return;
+                            }
+                            if let Some(error) = &self.error {
+                                let error = RichText::new(error).size(12.5);
+                                ui.label(error.color(colors.attention_fg));
+                            }
                             if ui
                                 .button(
                                     RichText::new("Load more...")
@@ -939,6 +1021,7 @@ impl PollVotersWidget {
 
     /// Renders this widget inside a centered modal overlay above the chat column.
     pub fn show_modal(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<PollVotersAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), ("tg_poll_voters_modal", self.msg_id.0));
         let mut action = None;
         let screen = ui.ctx().viewport_rect();
         let max_w = if self.show_stats { 500.0 } else { 440.0 };
@@ -959,7 +1042,7 @@ impl PollVotersWidget {
                     CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                 );
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     action = Some(PollVotersAction::Close);
                 }
             });
@@ -982,7 +1065,7 @@ impl PollVotersWidget {
                     });
             });
 
-        if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+        if over.back() {
             action = Some(PollVotersAction::Close);
         }
 
@@ -1347,8 +1430,8 @@ fn format_peer_subtitle(username: Option<&str>, date_unix: i32) -> String {
         parts.push(format!("@{u}"));
     }
     if date_unix > 0 {
-        let dt = ScheduleDateTime::from_unix_local(i64::from(date_unix));
-        parts.push(dt.format_display());
+        let now = tg_app_core::dates::now_unix();
+        parts.push(tg_app_core::dates::read_date_at(date_unix, now));
     }
     parts.join(" · ")
 }

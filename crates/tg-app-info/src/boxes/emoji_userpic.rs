@@ -15,6 +15,7 @@ use egui::{
     Vec2, WidgetInfo,
 };
 use tg_app_core::chat_helpers::backend::{ChatHelpersBackend, DefaultEmojiCatalogKind};
+use tg_app_core::history::backend::ListState;
 use tg_emoji::EmojiTextureCache;
 use tg_lang::tr;
 use tg_ui::fonts::{family_regular, family_semibold, font_id_from_style};
@@ -150,6 +151,8 @@ pub struct EmojiUserpicBoxState {
     pub suggested_emojis: Vec<SuggestedEmojiEntry>,
     /// Whether `default_emoji_catalog` has been queried at least once.
     pub catalog_loaded: bool,
+    /// How far the server's suggestions are.
+    pub catalog_state: ListState,
     /// Optional non-fatal error message if fetching the server catalog failed.
     pub catalog_error: Option<String>,
     /// Selected emoji document ID (`videoSizeEmojiMarkup.emoji_id`).
@@ -188,6 +191,7 @@ impl EmojiUserpicBoxState {
             catalog_kind,
             suggested_emojis: Vec::new(),
             catalog_loaded: false,
+            catalog_state: ListState::Ready,
             catalog_error: None,
             emoji_id: first.emoji_id,
             emoji_glyph: first.glyph.to_owned(),
@@ -215,8 +219,10 @@ impl EmojiUserpicBoxState {
     /// Loads default suggested emojis from `chat_helpers` (`account.getDefaultProfilePhotoEmojis`
     /// or `account.getDefaultGroupPhotoEmojis`, matching `info_profile_top_bar.cpp:1798-1800`).
     pub fn load_default_catalog(&mut self, chat_helpers: &dyn ChatHelpersBackend, force: bool) {
-        self.catalog_loaded = true;
-        match chat_helpers.default_emoji_catalog(self.catalog_kind, force) {
+        let answer = chat_helpers.default_emoji_catalog(self.catalog_kind, force);
+        self.catalog_state = chat_helpers.default_emoji_catalog_state(self.catalog_kind);
+        self.catalog_loaded = self.catalog_state == ListState::Ready;
+        match answer {
             Ok(catalog) => {
                 let fallback_table = match self.catalog_kind {
                     DefaultEmojiCatalogKind::GroupPhoto => &SUGGESTED_GROUP_GLYPHS,
@@ -500,6 +506,16 @@ impl EmojiUserpicBoxState {
 
         // 4. Server-suggested default emoji catalog (`account.getDefaultProfilePhotoEmojis` /
         //    `account.getDefaultGroupPhotoEmojis`)
+        let note = match self.catalog_state {
+            ListState::Ready => None,
+            ListState::Loading => Some(tr::lng_profile_loading()),
+            ListState::Failed => Some("Not loaded. Trying again soon.".to_owned()),
+        };
+        if let Some(note) = note {
+            let note = egui::RichText::new(note).size(12.0);
+            ui.label(note.color(colors.color("windowSubTextFg")));
+            ui.add_space(4.0);
+        }
         if !self.suggested_emojis.is_empty() {
             let section_lbl = match self.catalog_kind {
                 DefaultEmojiCatalogKind::GroupPhoto => "Suggested for Group",

@@ -668,8 +668,12 @@ impl SettingsView {
 
         // Inline format popup menu when toggled open.
         if self.format_menu_open {
+            let over = tg_ui::over::Over::menu(ui.ctx(), "tg_export_format_popup");
+            if over.back() {
+                self.format_menu_open = false;
+            }
             let popup_pos = Pos2::new(fmt_btn_rect.min.x, fmt_btn_rect.max.y + 4.0);
-            egui::Area::new(egui::Id::unique("tg_export_format_popup"))
+            let area = egui::Area::new(egui::Id::unique("tg_export_format_popup"))
                 .order(egui::Order::Tooltip)
                 .fixed_pos(popup_pos)
                 .show(ui.ctx(), |ui| {
@@ -719,6 +723,9 @@ impl SettingsView {
                             }
                         });
                 });
+            if over.clicked_elsewhere(area.response.rect) {
+                self.format_menu_open = false;
+            }
         }
 
         // Date range `"From: {from}, to: {till}"` clickable pickers (`export_view_settings.cpp:359-556`).
@@ -974,44 +981,23 @@ pub fn weekday_mon0(year: i32, month: u32, day: u32) -> usize {
     (days + 3).rem_euclid(7) as usize
 }
 
-/// English full month name for `month` in `1..=12`.
-#[must_use]
-pub const fn month_name(month: u32) -> &'static str {
-    match month {
-        1 => "January",
-        2 => "February",
-        3 => "March",
-        4 => "April",
-        5 => "May",
-        6 => "June",
-        7 => "July",
-        8 => "August",
-        9 => "September",
-        10 => "October",
-        11 => "November",
-        12 => "December",
-        _ => "January",
-    }
-}
-
-/// Formats a [`TimeId`] date as `"January 15, 2026"` (`langDayOfMonthFull`).
+/// The first or the last day of an export (`export_view_settings.cpp`, `langDayOfMonthFull`).
 #[must_use]
 pub fn format_date_long(ts: TimeId) -> String {
-    let (y, m, d, _, _, _) = local_civil(ts);
-    format!("{} {d}, {y}", month_name(m))
+    tg_app_core::dates::day_of_month_full(ts)
 }
 
-/// Formats a [`TimeId`] local time as `"HH:MM"`.
+/// The local time of a [`TimeId`].
 #[must_use]
 pub fn format_time_short(ts: TimeId) -> String {
     let (_, _, _, h, min, _) = local_civil(ts);
-    format!("{h:02}:{min:02}")
+    tg_app_core::dates::time_of_day(h, min)
 }
 
-/// Formats a [`TimeId`] as `"January 15, 2026 at 14:30"` (`langDateTimeFull`).
+/// When an export can begin (`export_view_panel_controller.cpp`, `langDateTimeFull`).
 #[must_use]
 pub fn format_date_time_full(ts: TimeId) -> String {
-    format!("{} at {}", format_date_long(ts), format_time_short(ts))
+    tg_app_core::dates::date_time_full(ts)
 }
 
 /// Strips the time-of-day component from `ts`, keeping local 00:00:00 (`removeTime` in `export_view_settings.cpp:439`).
@@ -1156,10 +1142,9 @@ impl DatePickerState {
                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                 |ui| {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{} {}",
-                            month_name(self.view_month),
-                            self.view_year
+                        egui::RichText::new(tg_app_core::dates::month_of_year(
+                            self.view_year,
+                            self.view_month,
                         ))
                         .size(14.5)
                         .strong()
@@ -1178,7 +1163,7 @@ impl DatePickerState {
         let cell_h = 32.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            for wd in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
+            for wd in tg_app_core::dates::week_days() {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(cell_w, 22.0), Sense::hover());
                 ui.painter().text(
                     r.center(),
@@ -1322,8 +1307,8 @@ impl TimePickerState {
         );
         ui.label(
             egui::RichText::new(format!(
-                "Selected time: {:02}:{:02}",
-                self.hour, self.minute
+                "Selected time: {}",
+                tg_app_core::dates::time_of_day(self.hour, self.minute)
             ))
             .size(13.0)
             .color(palette.window_sub_text_fg),

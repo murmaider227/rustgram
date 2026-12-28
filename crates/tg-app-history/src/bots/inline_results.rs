@@ -65,13 +65,49 @@ pub struct InlineResultsPanel {
     pub page_loads: usize,
     /// Whether the panel is open.
     pub visible: bool,
+    /// It calls the backend by itself, which holds up whoever shows it. Without this the request
+    /// waits in [`Self::take_question`], and the answer comes with [`Self::answered`].
+    asks_itself: bool,
+    question: Option<GetInlineBotResultsRequest>,
 }
 
 impl InlineResultsPanel {
-    /// Creates an empty, hidden [`InlineResultsPanel`].
+    /// Creates an empty, hidden [`InlineResultsPanel`] that asks its backend by itself.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            asks_itself: true,
+            ..Self::default()
+        }
+    }
+
+    /// The request that has to go to the bot now, once.
+    pub const fn take_question(&mut self) -> Option<GetInlineBotResultsRequest> {
+        self.question.take()
+    }
+
+    /// Takes the answer to a request of [`Self::take_question`], unless something else is asked by
+    /// now.
+    pub fn answered(
+        &mut self,
+        request: &GetInlineBotResultsRequest,
+        answer: Result<InlineResultsPage, String>,
+    ) {
+        if !self.controller.is_waiting_for(request) {
+            return;
+        }
+        match answer {
+            Ok(page) => {
+                self.apply_page(page);
+            }
+            Err(err) => self.failed(err),
+        }
+    }
+
+    fn failed(&mut self, err: String) {
+        self.controller.on_request_failed();
+        let _ = tg_app_core::user_error::inline_query(&err);
+        self.last_error = Some(err); // local error: a failed-state flag, never drawn
     }
 
     /// Parses compose text (`@bot query`) and feeds changes into [`InlineQueryController`],
@@ -160,15 +196,17 @@ impl InlineResultsPanel {
         req: &GetInlineBotResultsRequest,
         backend: &mut dyn BotsBackend,
     ) -> bool {
+        if !self.asks_itself {
+            self.question = Some(req.clone());
+            return false;
+        }
         match backend.query_inline_results(req) {
             Ok(page) => {
                 self.apply_page(page);
                 true
             }
             Err(err) => {
-                self.controller.on_request_failed();
-                let _ = tg_app_core::user_error::inline_query(&err);
-                self.last_error = Some(err); // local error: a failed-state flag, never drawn
+                self.failed(err);
                 false
             }
         }

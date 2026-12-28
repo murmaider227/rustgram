@@ -174,12 +174,21 @@ pub enum StatsPeerKind {
 /// The error of a screen that does not exist for the chosen chat.
 pub const STATS_NOT_AVAILABLE: &str = "There are no statistics of this kind for this chat.";
 
+/// Work a session is asked to run in the background ([`StatsBackend::run_stats_later`]).
+pub type StatsJob = Box<dyn FnOnce(&dyn StatsBackend) + Send>;
+
 /// Data provider abstraction for all statistics, boosts, and monetization views.
 ///
 /// Decouples the `egui` statistics UI from live MTProto / `tg-api` transport so
 /// screens can be exercised against [`crate::statistics::mock::MockStatsBackend`]
 /// or wired to real Telegram API requests later.
 pub trait StatsBackend: Send + Sync {
+    /// Runs `job` in the background with a backend of its own that keeps to the chosen chat, or
+    /// gives it back: then it runs at once.
+    fn run_stats_later(&self, job: StatsJob) -> Option<StatsJob> {
+        Some(job)
+    }
+
     /// The kind of the chosen chat; `None` offers every screen (the demo).
     fn stats_peer_kind(&self) -> Option<StatsPeerKind> {
         None
@@ -256,4 +265,9 @@ pub trait StatsBackend: Send + Sync {
     fn restrict_sponsored_messages(&self, _restricted: bool) -> Result<(), String> {
         Err("Sponsored messages toggle is not supported by this backend.".to_owned())
     }
+}
+
+crate::asks_server! {
+    /// Asks a statistics backend for a view that goes on ([`crate::view_work`]).
+    pub fn ask_stats, &dyn StatsBackend, run_stats_later
 }

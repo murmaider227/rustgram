@@ -9,7 +9,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::color::{ChartPalette, Color};
-use crate::format::{CREDITS_CURRENCY, EM_DASH, UtcDateTime, lang_day_month};
+use crate::format::{CREDITS_CURRENCY, EM_DASH, lang_day_month, time_label};
 use crate::segment_tree::{ChartValue, SegmentTree};
 
 /// Upper bound on precomputed X-axis labels (65536 days is ~179 years; hourly, ~7 years).
@@ -496,8 +496,7 @@ impl StatisticalChart {
             let label = if safe_step == 1.0 {
                 format!("{i:02}:00")
             } else if safe_step < ONE_DAY_MS {
-                let dt = UtcDateTime::from_unix_seconds(r);
-                format!("{:02}:{:02}", dt.hour, dt.minute)
+                time_label(r)
             } else {
                 lang_day_month(r)
             };

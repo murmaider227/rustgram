@@ -403,7 +403,10 @@ fn pagination_scroll_anchor_jump_highlight_and_selection_extraction() {
         item_index: idx,
         text: FlatSelectionEndpoint::new(0, false),
     };
-    assert_eq!(format_date_separator(1_795_255_200), "November 21");
+    assert_eq!(
+        format_date_separator(1_795_255_200, 1_795_341_600),
+        "November 21"
+    );
 }
 
 #[test]

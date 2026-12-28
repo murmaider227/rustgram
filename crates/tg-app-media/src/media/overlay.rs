@@ -316,6 +316,8 @@ impl ControlsFade {
 pub enum OverlayEvent {
     /// User closed the viewer (`Esc`, close button, or backdrop click).
     Closed,
+    /// The name of the sender was clicked: this person's profile.
+    OpenSender(i64),
     /// User clicked "Show in Chat".
     ShowInChat {
         /// Chat peer ID.
@@ -1399,7 +1401,8 @@ impl MediaOverlayWidget {
         }
 
         // Handle keyboard shortcuts (`OverlayWidget::handleKeyPress`).
-        self.handle_keyboard(ctx, backend, world_now_ms, &mut events);
+        let over = tg_ui::over::Over::page(ctx, "tg_media_view_overlay");
+        self.handle_keyboard(ctx, &over, backend, world_now_ms, &mut events);
         if !self.open {
             return events;
         }
@@ -2015,13 +2018,13 @@ impl MediaOverlayWidget {
     fn handle_keyboard(
         &mut self,
         ctx: &egui::Context,
+        over: &tg_ui::over::Over,
         backend: &dyn MediaBackend,
         world_now_ms: i64,
         events: &mut Vec<OverlayEvent>,
     ) {
         let is_video = matches!(self.content, ActiveContent::Video { .. });
         let (
-            esc,
             left,
             right,
             space,
@@ -2041,7 +2044,6 @@ impl MediaOverlayWidget {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let alt = i.modifiers.alt;
             (
-                i.key_pressed(Key::Escape),
                 i.key_pressed(Key::ArrowLeft),
                 i.key_pressed(Key::ArrowRight),
                 i.key_pressed(Key::Space),
@@ -2060,7 +2062,9 @@ impl MediaOverlayWidget {
             )
         });
 
-        if esc {
+        // Alt+Left goes to the timestamp before in a video that has them.
+        let to_timestamp = is_video && alt && left && !self.controls.timestamps.is_empty();
+        if !to_timestamp && over.back() {
             if self.more_menu_open {
                 self.more_menu_open = false;
             } else if self.ocr.active {
@@ -2387,12 +2391,27 @@ impl MediaOverlayWidget {
         );
         if let Some(name_rect) = footer.name_rect {
             let name = ellipsize_single_line(ui, &item.sender_name, &normal, name_rect.width());
+            let mut ink = idle;
+            if let Some(sender) = backend.item_sender(item) {
+                let id = Id::unique("mv_footer_name");
+                let resp = ui.interact(name_rect, id, Sense::click());
+                resp.widget_info(|| WidgetInfo::labeled(Role::Link, true, &item.sender_name));
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ink = with_opacity(fg, control_opacity(true));
+                }
+                if resp.clicked() {
+                    events.push(OverlayEvent::OpenSender(sender));
+                    self.close();
+                    return;
+                }
+            }
             painter.with_clip_rect(name_rect).text(
                 name_rect.min,
                 Align2::LEFT_TOP,
                 name,
                 normal.clone(),
-                idle,
+                ink,
             );
         }
         if let Some(separator) = footer.separator_rect {

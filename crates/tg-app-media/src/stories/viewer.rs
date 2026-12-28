@@ -11,7 +11,8 @@
 //! - `Telegram/SourceFiles/media/stories/media_stories_recent_views.cpp`
 //! - `Telegram/SourceFiles/media/stories/media_stories_sibling.cpp`
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Painter, Pos2, Rect, RichText,
@@ -27,7 +28,9 @@ use tg_stories::{
 
 use crate::stories::areas::{paint_story_areas, reaction_display_text};
 use crate::stories::backend::{PeerProfile, StoriesBackend};
-use crate::stories::boxes::{StoryModalBox, StoryModalOutcome, ViewsFilter, show_story_modal};
+use crate::stories::boxes::{
+    StoryModalBox, StoryModalOutcome, ViewsFilter, show_waiting_story_modal,
+};
 use crate::stories::layout::{
     FULL_CONTENT_FADE, SIBLING_FADE, SIBLING_FADE_OVER, SIBLING_SCALE_OVER, STORIES_RADIUS,
     SiblingCardLayout, ViewerLayout, compute_slider_segments, format_compact_count,
@@ -35,6 +38,9 @@ use crate::stories::layout::{
 };
 use crate::stories::media_loader::StoryMediaCache;
 use crate::stories::strip::paint_avatar_circle;
+use tg_app_core::stories::backend::ask_stories;
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 /// Quick reactions offered in the story reaction picker strip.
 pub const QUICK_REACTIONS: &[&str] = &[
@@ -57,6 +63,16 @@ pub const HOLD_TO_PAUSE_THRESHOLD_MS: i64 = 180;
 pub struct StoryViewerOverlay {
     controller: StoryViewerController,
     reply_draft: String,
+    /// The field of the reply had the keyboard when it was drawn last.
+    reply_has_focus: bool,
+    /// The menu lay over the story when this frame began: a click only closes it.
+    under_menu: bool,
+    /// The story the reply is for.
+    draft_of: Option<FullStoryId>,
+    /// Replies to other stories that were typed or not sent.
+    other_drafts: HashMap<FullStoryId, String>,
+    /// The server is asked for Stealth Mode.
+    waits_for_stealth: bool,
     reaction_picker_open: bool,
     header_menu_open: bool,
     volume: f64,
@@ -77,7 +93,22 @@ pub struct StoryViewerOverlay {
     last_shown_peer: Option<PeerId>,
     views_loaded_limit: usize,
     pending_video_stream: Option<crate::media::VideoStreamDescriptor>,
+    /// What the server was asked for.
+    work: ViewWork<Self>,
+    /// Counts the boxes and stories that were opened: an answer belongs to the one that asked.
+    opened: u64,
+    /// Counts the replies: several can be on their way.
+    replies: u64,
 }
+
+impl HasWork for StoryViewerOverlay {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+/// The question of the open box.
+const BOX: &str = "box";
 
 impl Default for StoryViewerOverlay {
     fn default() -> Self {
@@ -92,6 +123,11 @@ impl StoryViewerOverlay {
         Self {
             controller: StoryViewerController::new(),
             reply_draft: String::new(),
+            reply_has_focus: false,
+            under_menu: false,
+            draft_of: None,
+            other_drafts: HashMap::new(),
+            waits_for_stealth: false,
             reaction_picker_open: false,
             header_menu_open: false,
             volume: 0.85,
@@ -110,6 +146,179 @@ impl StoryViewerOverlay {
             last_shown_peer: None,
             views_loaded_limit: VIEWS_MENU_ADD_PER_PAGE,
             pending_video_stream: None,
+            work: ViewWork::default(),
+            opened: 0,
+            replies: 0,
+        }
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+    }
+
+    /// Changes when a story or box is opened or closed.
+    pub(super) const fn times_opened(&self) -> u64 {
+        self.opened
+    }
+
+    /// Asks with the open box: it stays until the answer and closes when the server agreed. `done`
+    /// tells what to say then.
+    fn ask_box<T: Send + 'static>(
+        &mut self,
+        backend: &mut dyn StoriesBackend,
+        now_ms: i64,
+        work: impl FnOnce(&mut dyn StoriesBackend) -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut Self, T) -> String + Send + 'static,
+    ) -> bool {
+        self.ask_box_or(backend, now_ms, work, done, |_| {})
+    }
+
+    /// [`Self::ask_box`]; `failed` changes the box that is still open.
+    fn ask_box_or<T: Send + 'static>(
+        &mut self,
+        backend: &mut dyn StoriesBackend,
+        now_ms: i64,
+        work: impl FnOnce(&mut dyn StoriesBackend) -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut Self, T) -> String + Send + 'static,
+        failed: impl FnOnce(&mut Self) + Send + 'static,
+    ) -> bool {
+        let opened = self.opened;
+        let note = ask_stories(
+            self,
+            backend,
+            Asks::Change,
+            BOX,
+            work,
+            move |view, answer| {
+                Some(match answer {
+                    Ok(answer) => {
+                        if view.opened == opened {
+                            view.close_box(now_ms);
+                        }
+                        done(view, answer)
+                    }
+                    // The box stays with what was chosen and typed.
+                    Err(raw) => {
+                        if view.opened == opened {
+                            failed(view);
+                        }
+                        user_error::box_error("stories", &raw)
+                    }
+                })
+            },
+        );
+        let is_done = note.is_some();
+        if let Some(note) = note {
+            self.show_toast(note, now_ms);
+        }
+        // A session without a server has answered: the box closes as before.
+        !is_done
+    }
+
+    fn close_box(&mut self, now_ms: i64) {
+        self.modal = None;
+        self.opened += 1;
+        self.controller.set_layer_shown(false, now_ms);
+    }
+
+    fn send_reply(
+        &mut self,
+        backend: &mut dyn StoriesBackend,
+        story: FullStoryId,
+        text: String,
+        now_secs: TimeId,
+        now_ms: i64,
+    ) {
+        self.replies += 1;
+        let key = format!("reply {}", self.replies);
+        let sent = text.clone();
+        let note = ask_stories(
+            self,
+            backend,
+            Asks::Beside,
+            &key,
+            move |backend| backend.send_story_reply(story, &sent, now_secs),
+            move |view, answer| match answer {
+                Ok(()) => Some("Reply sent".to_owned()),
+                Err(raw) => {
+                    // The text is back, unless something else is typed by now.
+                    if view.draft_of == Some(story) {
+                        if view.reply_draft.is_empty() {
+                            view.reply_draft = text;
+                        }
+                    } else {
+                        view.other_drafts.entry(story).or_insert(text);
+                    }
+                    let reason = user_error::box_error("stories", &raw);
+                    Some(format!("The reply was not sent: {reason}"))
+                }
+            },
+        );
+        if let Some(note) = note {
+            self.show_toast(note, now_ms);
+        }
+    }
+
+    /// The field holds the reply to the story on screen, and to no other one.
+    fn change_draft(&mut self, shown: FullStoryId) {
+        if self.draft_of == Some(shown) {
+            return;
+        }
+        let typed = std::mem::take(&mut self.reply_draft);
+        if let Some(before) = self.draft_of.replace(shown)
+            && !typed.trim().is_empty()
+        {
+            self.other_drafts.insert(before, typed);
+        }
+        self.reply_draft = self.other_drafts.remove(&shown).unwrap_or_default();
+    }
+
+    fn put_reply_aside(&mut self) {
+        let typed = std::mem::take(&mut self.reply_draft);
+        if let Some(story) = self.draft_of.take()
+            && !typed.trim().is_empty()
+        {
+            self.other_drafts.insert(story, typed);
+        }
+    }
+
+    /// Takes the text for the clipboard.
+    pub(super) fn take_copied(&mut self) -> Option<String> {
+        self.copy_requested.take()
+    }
+
+    /// The server refused something: maybe Stealth Mode.
+    pub(super) fn refused(&mut self) {
+        self.waits_for_stealth = false;
+    }
+
+    /// Fetches the link of `story` and puts it on the clipboard; `told` makes the note.
+    fn copy_link(
+        &mut self,
+        backend: &mut dyn StoriesBackend,
+        story: FullStoryId,
+        now_ms: i64,
+        told: fn(&str) -> String,
+    ) {
+        let note = ask_stories(
+            self,
+            backend,
+            Asks::List,
+            "link",
+            move |backend| backend.export_story_link(story),
+            move |view, link| {
+                let Some(link) = link else {
+                    return Some("This story has no link.".to_owned());
+                };
+                let note = told(&link);
+                view.copy_requested = Some(link);
+                Some(note)
+            },
+        );
+        if let Some(note) = note {
+            self.show_toast(note, now_ms);
         }
     }
 
@@ -213,11 +422,15 @@ impl StoryViewerOverlay {
             .controller
             .show(store, story_id, context, cfg, now_secs, now_ms);
         if opened {
-            self.controller.ready(now_ms);
-            self.reply_draft.clear();
+            if backend.load_story_media(story_id).is_some() {
+                self.controller.ready(now_ms);
+            }
+            self.put_reply_aside();
+            self.waits_for_stealth = false;
             self.reaction_picker_open = false;
             self.header_menu_open = false;
             self.modal = None;
+            self.opened += 1;
             self.last_shown_peer = Some(story_id.peer);
             self.flush_store_actions(store, backend, now_secs, now_ms);
         }
@@ -279,9 +492,13 @@ impl StoryViewerOverlay {
         self.controller.close(store);
         media_cache.clear_active_video();
         self.modal = None;
+        self.opened += 1;
         self.header_menu_open = false;
         self.reaction_picker_open = false;
-        self.reply_draft.clear();
+        self.reply_has_focus = false;
+        // The reply is there again when the story is opened again.
+        self.put_reply_aside();
+        self.waits_for_stealth = false;
         self.press_started_ms = None;
         self.press_started_pos = None;
     }
@@ -303,6 +520,13 @@ impl StoryViewerOverlay {
         // Sync window focus state into controller pause state machine.
         let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.controller.set_window_active(window_focused, now_ms);
+
+        for note in self.settle() {
+            self.show_toast(note, now_ms);
+        }
+        if let Some(text) = self.copy_requested.take() {
+            ctx.copy_text(text);
+        }
 
         // Expire transient toast banner.
         if let Some((_, until_ms)) = &self.toast_text
@@ -344,18 +568,22 @@ impl StoryViewerOverlay {
             return;
         };
 
+        self.change_draft(shown_id);
+
         // Track peer transition for sibling slide effect.
         if self.last_shown_peer != Some(shown_id.peer) {
             self.last_shown_peer = Some(shown_id.peer);
         }
 
         // Handle keyboard navigation when no text field / modal consumes input.
+        let over = tg_ui::over::Over::page(ctx, "tg_stories_viewer_overlay");
+        self.under_menu = !over.is_new() && !over.is_top();
         if self.modal.is_none() && !ctx.egui_wants_keyboard_input() {
             let cfg_now = self.viewer_config_for(backend, shown_id.peer);
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                if self.header_menu_open {
-                    self.header_menu_open = false;
-                    self.controller.set_menu_shown(false, now_ms);
+            if over.back() {
+                if std::mem::take(&mut self.reply_has_focus) {
+                    // `Controller::unfocusReply`: egui took the keyboard from the field already.
+                    self.controller.set_reply_active(false, now_ms);
                 } else if self.reaction_picker_open {
                     self.reaction_picker_open = false;
                     self.controller.set_reply_active(false, now_ms);
@@ -428,7 +656,7 @@ impl StoryViewerOverlay {
                 );
 
                 // Close when clicking outer backdrop (`Controller::closeByClickAt`).
-                if bg_resp.clicked()
+                if over.beside(bg_resp.clicked())
                     && let Some(pos) = bg_resp.interact_pointer_pos()
                     && layout.close_by_click_at(pos)
                     && self.modal.is_none()
@@ -567,7 +795,6 @@ impl StoryViewerOverlay {
                 .jump_for(store, delta, cfg_nav, now_secs, now_ms)
             {
                 self.sibling_slide_offset = if delta > 0 { 64.0 } else { -64.0 };
-                self.controller.ready(now_ms);
             }
         } else if let Some(delta) = subjump_delta {
             let cfg_nav = self.viewer_config_for(backend, shown_id.peer);
@@ -576,13 +803,17 @@ impl StoryViewerOverlay {
                 .subjump_for(store, delta, cfg_nav, now_secs, now_ms)
             {
                 close_requested = true;
-            } else {
-                self.controller.ready(now_ms);
             }
         }
 
         if open_views_requested {
             self.open_views_box(store, backend, now_secs, now_ms);
+        }
+
+        if self.waits_for_stealth && store.stealth_mode().is_active(now_secs) {
+            self.waits_for_stealth = false;
+            self.close_box(now_ms);
+            self.show_toast("Stealth Mode enabled for 25 minutes", now_ms);
         }
 
         // Render active modal box (ViewsStats / StealthMode / Share / Report / ConfirmDelete).
@@ -597,7 +828,11 @@ impl StoryViewerOverlay {
                     }
                 })
                 .unwrap_or_default();
-            let outcome = show_story_modal(
+            // The people who saw the story may still be on their way.
+            let loads =
+                matches!(modal, StoryModalBox::ViewsStats { .. }) && store.is_loading_views();
+            let waits = self.work.is_running(BOX) || self.waits_for_stealth;
+            let outcome = show_waiting_story_modal(
                 ctx,
                 viewport,
                 &mut modal,
@@ -605,6 +840,7 @@ impl StoryViewerOverlay {
                 store.stealth_mode(),
                 backend,
                 now_secs,
+                waits || loads,
             );
             let keep_open =
                 self.handle_modal_outcome(outcome, &modal, store, backend, now_secs, now_ms);
@@ -614,7 +850,7 @@ impl StoryViewerOverlay {
             if keep_open {
                 self.modal = Some(modal);
             } else {
-                self.controller.set_layer_shown(false, now_ms);
+                self.close_box(now_ms);
             }
         }
 
@@ -671,8 +907,13 @@ impl StoryViewerOverlay {
         match &story.media {
             StoryMedia::Photo(_) | StoryMedia::VideoStream(_) => {
                 media_cache.clear_active_video();
-                if let Some(asset) = backend.load_story_media(shown_id) {
-                    let _ = media_cache.ensure_photo(ctx, shown_id, &asset);
+                // A picture that is not here yet is not seen: its time starts when it is
+                // (`OverlayWidget::paintTransformedStaticContent` calls `_stories->ready()`).
+                let is_here = backend
+                    .load_story_media(shown_id)
+                    .is_some_and(|asset| media_cache.ensure_photo(ctx, shown_id, &asset).is_some());
+                if is_here || self.controller.is_video_stream() {
+                    self.controller.ready(now_ms);
                 }
                 if !self.controller.is_video_stream() {
                     self.controller.tick(store, cfg, now_secs, now_ms);
@@ -680,6 +921,7 @@ impl StoryViewerOverlay {
             }
             StoryMedia::Video { silent, .. } => {
                 if let Some(asset) = backend.load_story_media(shown_id) {
+                    self.controller.ready(now_ms);
                     if let Some(video) = media_cache.ensure_video(
                         Some(ctx),
                         shown_id,
@@ -707,6 +949,7 @@ impl StoryViewerOverlay {
             }
             StoryMedia::Unsupported => {
                 media_cache.clear_active_video();
+                self.controller.ready(now_ms);
                 self.controller.tick(store, cfg, now_secs, now_ms);
             }
         }
@@ -728,7 +971,9 @@ impl StoryViewerOverlay {
                     return true;
                 }
                 ViewerEvent::StoryShown { id, .. } => {
-                    self.controller.ready(now_ms);
+                    if backend.load_story_media(id).is_some() {
+                        self.controller.ready(now_ms);
+                    }
                     if let Ok(story) = store.lookup(id)
                         && !matches!(story.media, StoryMedia::Video { .. })
                     {
@@ -1098,7 +1343,7 @@ impl StoryViewerOverlay {
         }
 
         // Handle press-and-hold vs quick tap on the content canvas.
-        if self.modal.is_none() {
+        if self.modal.is_none() && !self.under_menu {
             if resp.is_pointer_button_down_on() {
                 if self.press_started_ms.is_none() {
                     self.press_started_ms = Some(now_ms);
@@ -1397,6 +1642,7 @@ impl StoryViewerOverlay {
         let cfg = self.viewer_config_for(backend, story.peer_id);
         let mut close_menu = false;
 
+        let over = tg_ui::over::Over::menu(ctx, "story_viewer_header_menu");
         let menu_pos = Pos2::new(header_rect.right() - 210.0, header_rect.bottom() + 4.0);
         let area = egui::Area::new(Id::unique("story_viewer_header_menu"))
             .order(egui::Order::Tooltip)
@@ -1416,9 +1662,10 @@ impl StoryViewerOverlay {
                         if story.has_direct_link(peer_ctx, now_secs)
                             && ui.button("Copy story link").clicked()
                         {
-                            if let Some(link) = backend.export_story_link(story.full_id()) {
-                                ctx.copy_text(link.clone());
-                                self.show_toast(format!("Copied {link}"), now_ms);
+                            let told = |link: &str| format!("Copied {link}");
+                            self.copy_link(backend, story.full_id(), now_ms, told);
+                            if let Some(link) = self.copy_requested.take() {
+                                ctx.copy_text(link);
                             }
                             close_menu = true;
                         }
@@ -1496,14 +1743,7 @@ impl StoryViewerOverlay {
                     });
             });
 
-        if ctx.input(|i| i.pointer.any_pressed())
-            && !area
-                .response
-                .rect
-                .contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO)))
-        {
-            close_menu = true;
-        }
+        close_menu |= over.back() || over.clicked_elsewhere(area.response.rect);
         if close_menu {
             self.header_menu_open = false;
             self.controller.set_menu_shown(false, now_ms);
@@ -1826,6 +2066,7 @@ impl StoryViewerOverlay {
                                     .text_color(Color32::WHITE),
                             );
                             let focused = edit_resp.has_focus();
+                            self.reply_has_focus = focused;
                             self.controller
                                 .set_reply_active(focused || self.reaction_picker_open, now_ms);
 
@@ -1844,12 +2085,8 @@ impl StoryViewerOverlay {
                                 .corner_radius(CornerRadius::same(14));
                                 if ui.add(send_btn).clicked() || send_now {
                                     let text = std::mem::take(&mut self.reply_draft);
-                                    if backend
-                                        .send_story_reply(story.full_id(), &text, now_secs)
-                                        .is_ok()
-                                    {
-                                        self.show_toast("Reply sent", now_ms);
-                                    }
+                                    let story = story.full_id();
+                                    self.send_reply(backend, story, text, now_secs, now_ms);
                                     self.controller.set_reply_active(false, now_ms);
                                 }
                             } else if likes_enabled {
@@ -2020,8 +2257,9 @@ impl StoryViewerOverlay {
                     self.controller
                         .setup_stealth_mode(store, now_secs, backend.account_premium());
                 self.flush_store_actions(store, backend, now_secs, now_ms);
-                self.show_toast("Stealth Mode enabled for 25 minutes", now_ms);
-                false
+                // The story plays only when the server agreed: it would count as seen otherwise.
+                self.waits_for_stealth = true;
+                true
             }
             StoryModalOutcome::ToggleMockPremium => {
                 if !backend.supports_mock_premium_toggle() {
@@ -2053,47 +2291,81 @@ impl StoryViewerOverlay {
                 targets,
                 comment,
             } => {
-                if backend.share_story(story_id, &targets, &comment).is_ok() {
-                    self.show_toast(
-                        format!(
-                            "Story shared with {} {}",
-                            targets.len(),
-                            if targets.len() == 1 { "chat" } else { "chats" }
-                        ),
-                        now_ms,
-                    );
-                }
-                false
+                let count = targets.len();
+                let failed = Arc::new(Mutex::new(Vec::new()));
+                let told = Arc::clone(&failed);
+                self.ask_box_or(
+                    backend,
+                    now_ms,
+                    move |backend| {
+                        let mut first = None;
+                        let mut failed = Vec::new();
+                        for target in targets {
+                            if let Err(raw) = backend.share_story(story_id, &[target], &comment) {
+                                first.get_or_insert((target, raw));
+                                failed.push(target);
+                            }
+                        }
+                        let others = failed.len().saturating_sub(1);
+                        *told.lock().unwrap_or_else(PoisonError::into_inner) = failed;
+                        let Some((peer, raw)) = first else {
+                            return Ok(());
+                        };
+                        if count == 1 {
+                            return Err(raw);
+                        }
+                        let reason = user_error::box_error("stories", &raw);
+                        let name = backend.peer_profile(peer).name;
+                        let others = match others {
+                            0 => String::new(),
+                            count => format!(" and {count} more"),
+                        };
+                        Err(format!(
+                            "The story was not shared with {name}{others}: {reason}"
+                        ))
+                    },
+                    move |_, ()| {
+                        let chats = if count == 1 { "chat" } else { "chats" };
+                        format!("Story shared with {count} {chats}")
+                    },
+                    move |view| {
+                        // The others have it: the next click does not send it to them again.
+                        let failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(StoryModalBox::Share { selected, .. }) = &mut view.modal {
+                            selected.retain(|peer| failed.contains(peer));
+                        }
+                    },
+                )
             }
             StoryModalOutcome::CopyStoryLink(story_id) => {
-                if let Some(link) = backend.export_story_link(story_id) {
-                    self.copy_requested = Some(link.clone());
-                    self.show_toast(format!("Link copied: {link}"), now_ms);
-                }
+                self.copy_link(backend, story_id, now_ms, |link| {
+                    format!("Link copied: {link}")
+                });
                 false
             }
-            StoryModalOutcome::SubmitReport { story_id, reason } => {
-                match backend.report_story(story_id, &reason) {
-                    Ok(_) => self.show_toast(format!("Story reported ({reason})"), now_ms),
-                    Err(err) => {
-                        if let Some(text) =
-                            tg_app_core::user_error::error_type_toast("stories.report", &err)
-                                .into_text()
-                        {
-                            self.show_toast(text, now_ms);
-                        }
-                    }
-                }
-                false
-            }
-            StoryModalOutcome::ConfirmDelete(_story_id) => {
-                if let Some(shown) = self.controller.shown_id() {
-                    let cfg = self.viewer_config_for(backend, shown.peer);
+            StoryModalOutcome::SubmitReport { story_id, reason } => self.ask_box(
+                backend,
+                now_ms,
+                move |backend| {
+                    let answer = backend.report_story(story_id, &reason);
+                    answer.map(|()| reason)
+                },
+                |_, reason| format!("Story reported ({reason})"),
+            ),
+            StoryModalOutcome::ConfirmDelete(asked) => {
+                if self.controller.shown_id() == Some(asked) {
+                    let cfg = self.viewer_config_for(backend, asked.peer);
                     self.controller
                         .delete_confirmed(store, cfg, now_secs, now_ms);
-                    self.flush_store_actions(store, backend, now_secs, now_ms);
-                    self.show_toast("Story deleted", now_ms);
+                } else {
+                    // The viewer went on to another story under the box.
+                    let peer_ctx = store.peer_meta(asked.peer).ctx;
+                    if store.lookup(asked).is_ok_and(|s| s.can_delete(peer_ctx)) {
+                        store.delete_list(&[asked]);
+                    }
                 }
+                self.flush_store_actions(store, backend, now_secs, now_ms);
+                self.show_toast("Story deleted", now_ms);
                 false
             }
         }
@@ -2402,3 +2674,7 @@ impl VideoTexExt for StoryMediaCache {
         self.active_video_texture(story_id)
     }
 }
+
+#[cfg(test)]
+#[path = "viewer_tests.rs"]
+mod tests;

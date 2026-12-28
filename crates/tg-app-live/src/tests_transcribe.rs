@@ -208,6 +208,7 @@ fn make_user(id: i64, name: &str, is_self: bool, premium: bool) -> tl_types::Use
 
 #[test]
 fn transcribe_pending_to_final_update_and_rate_flow() {
+    let _background = crate::window_waits::as_background();
     let rpc = FakeTranscribeRpc::new();
     let (mut live, peer_id) = build_live_session_with_peer(rpc.clone(), 4242, false);
     let msg_id = MsgId(501);
@@ -309,6 +310,7 @@ fn transcribe_pending_to_final_update_and_rate_flow() {
 
 #[test]
 fn transcribe_premium_trial_limits_cooldown_and_too_long() {
+    let _background = crate::window_waits::as_background();
     let rpc = FakeTranscribeRpc::new();
     let (mut live, peer_id) = build_live_session_with_peer(rpc.clone(), 5555, false);
 

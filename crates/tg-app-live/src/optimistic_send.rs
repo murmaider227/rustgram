@@ -30,7 +30,7 @@ use tokio::sync::oneshot;
 
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::backend::{HistoryLiveUpdate, HistoryMedia, HistoryMessage};
-use tg_app_core::history::sections_model::ThreadKey;
+use tg_app_core::history::sections_model::{ReplyQuote, ThreadKey};
 
 use crate::article_saves::Article;
 use crate::convert::{
@@ -72,8 +72,8 @@ pub(crate) struct SendResolution {
 pub(crate) struct QueuedSendExtras {
     /// Reply target (same chat).
     pub reply_to_msg_id: Option<DataMsgId>,
-    /// Quoted part of the reply target (`text`, UTF-16 offset).
-    pub reply_quote: Option<(String, i32)>,
+    /// Quoted part of the reply target.
+    pub reply_quote: Option<ReplyQuote>,
     /// Effect id for the local message and the resolution.
     pub effect_id: Option<u64>,
     /// Peer the message is sent as, when that is not the user.
@@ -349,6 +349,7 @@ impl OptimisticSends {
     ) {
         let local_ids: Vec<DataMsgId> = chunks.iter().map(|c| c.local_id.msg).collect();
         let random_ids: Vec<i64> = chunks.iter().map(|c| c.random_id).collect();
+        let reply_to = live.reply_at_home(peer, reply_to);
         let runtime = &live.runtime;
         let bridge = live.bridge.state();
         let turns = &live.submits.turns;
@@ -446,7 +447,7 @@ impl crate::LiveSession {
                 {
                     continue;
                 }
-                let Some(part) = draft_of(message) else {
+                let Some(part) = draft_of(s, message) else {
                     continue;
                 };
                 draft.text.append(part.text);
@@ -525,6 +526,29 @@ pub(crate) fn sent_ids(
         .collect()
 }
 
+/// What a local message of the chat `peer` answers, as the message of the server will say it.
+pub(crate) fn local_reply(
+    session: &Session,
+    peer: DataPeerId,
+    answered: Option<DataMsgId>,
+    quote: Option<&ReplyQuote>,
+) -> Option<ReplyInfo> {
+    let (other, id) = crate::old_part::reply_target(session, peer, answered?);
+    Some(ReplyInfo {
+        reply_to_msg_id: Some(id),
+        reply_to_peer_id: other,
+        quote: quote.is_some(),
+        quote_text: quote.map(|quote| {
+            crate::convert::ui_text_to_data_text(&tg_text::TextWithEntities {
+                text: quote.text.clone(),
+                entities: quote.entities.clone(),
+            })
+        }),
+        quote_offset: quote.map(|quote| quote.offset_utf16),
+        ..ReplyInfo::default()
+    })
+}
+
 /// The local message of `chunk` while it is being sent.
 pub(crate) fn local_message(
     session: &Session,
@@ -554,16 +578,12 @@ pub(crate) fn local_message(
         .flags
         .set(MessageFlags::INVERT_MEDIA, options.invert_media);
     local.effect_id = extras.effect_id.map(EffectId);
-    local.reply_to = extras.reply_to_msg_id.map(|id| ReplyInfo {
-        reply_to_msg_id: Some(id),
-        quote: extras.reply_quote.is_some(),
-        quote_text: extras
-            .reply_quote
-            .as_ref()
-            .map(|(text, _)| tg_data::TextWithEntities::new(text.clone(), Vec::new())),
-        quote_offset: extras.reply_quote.as_ref().map(|(_, offset)| *offset),
-        ..ReplyInfo::default()
-    });
+    local.reply_to = local_reply(
+        session,
+        peer,
+        extras.reply_to_msg_id,
+        extras.reply_quote.as_ref(),
+    );
     local
 }
 

@@ -190,3 +190,33 @@ fn the_card_of_another_profile_is_not_touched_by_a_late_answer() {
         assert_eq!(draft.error, None, "the error is about somebody else");
     }
 }
+
+/// The stories of an album are being saved when their page is left.
+#[test]
+fn what_became_of_an_album_is_told_after_its_page_was_left() {
+    use crate::info::wrap_widget::InfoSection;
+    let own = mock_peers::SAVED_MESSAGES;
+    let album = InfoSection::AlbumStories {
+        peer_id: own,
+        album_id: 1,
+    };
+    let archive = InfoSection::Stories {
+        peer_id: own,
+        archive: true,
+    };
+    for refusal in [None, Some(NO_ANSWER.to_owned())] {
+        let (mut profile, mut backend) = profile();
+        profile.show_my_profile_root(own);
+        profile.push_section(album);
+        profile.ask_card(Card::AlbumStories, &mut backend, own, move |backend| {
+            backend.update_story_album(own, 1, None, &[1], &[])?;
+            Ok("Album saved".to_owned())
+        });
+        assert!(profile.go_back());
+        profile.push_section(archive);
+        backend.server.refusal.clone_from(&refusal);
+        assert!(backend.answer_next());
+        assert_eq!(told(&profile.settle(&backend)).len(), 1, "{refusal:?}");
+        assert_eq!(profile.current_section(), archive, "another page stays");
+    }
+}

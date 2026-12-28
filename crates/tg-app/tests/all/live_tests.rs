@@ -780,6 +780,8 @@ fn live_session_peer_info_and_settings_rpcs() {
             users: Vec::new(),
         }),
     );
+    let _ = h.live.privacy_rule(PrivacyKey::LastSeen);
+    assert!(h.live.wait_settings_reads(Duration::from_secs(10)));
     let rule = h.live.privacy_rule(PrivacyKey::LastSeen);
     assert_eq!(rule.option, PrivacyOption::Contacts);
 
@@ -4220,10 +4222,11 @@ fn live_session_bots_backend_all_rpcs() {
             seq: 5,
         }),
     );
-    let sent_inline = h
-        .live
-        .send_inline_result(bot_id, bot_peer, &page.results[0])
-        .expect("send_inline_result");
+    let result = page.results[0].clone();
+    let sent_inline = crate::send_wait::in_background(&h.live, move |live| {
+        live.send_inline_result(bot_id, bot_peer, &result)
+    })
+    .expect("send_inline_result");
     assert_eq!(sent_inline.id.msg, BotMsgId(201));
 
     // 6. Attach menu bots: getAttachMenuBots + toggleBotInAttachMenu
@@ -4262,6 +4265,8 @@ fn live_session_bots_backend_all_rpcs() {
         .toggle_attach_menu_bot(bot_id, AttachMenuToggleState::Removed)
         .expect("toggle_attach_menu_bot");
     assert!(updated_store.bots[0].inactive);
+    crate::send_wait::wait_asked(&h.live);
+    assert!(h.live.load_attach_menu().bots[0].inactive);
 
     // 7. Game scores: setGameScore + getGameHighScores
     h.fake.enqueue_ok(
@@ -4666,9 +4671,11 @@ fn live_session_webview_backend_all_rpcs_and_instant_view() {
     });
     h.fake
         .enqueue_ok(tl_fns::messages::GetWebPage::CONSTRUCTOR_ID, &iv_webpage);
-    let bundle = h
-        .live
-        .fetch_iv_page("https://telegra.ph/Rustgram-Live-IV", None)
+    let read = || {
+        h.live
+            .fetch_iv_page("https://telegra.ph/Rustgram-Live-IV", None)
+    };
+    let bundle = crate::send_wait::once_loaded(&h.live, read)
         .expect("fetch_iv_page")
         .expect("expected Some(IvPageBundle)");
     assert_eq!(bundle.page.id, 99_123);

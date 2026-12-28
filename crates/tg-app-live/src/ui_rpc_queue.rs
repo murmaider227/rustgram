@@ -72,7 +72,6 @@ impl UiRpcQueue {
     }
 
     /// `true` when every queued job has run.
-    #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
         let queued = self.progress.queued.load(Ordering::Acquire);
         self.progress
@@ -81,17 +80,19 @@ impl UiRpcQueue {
             .is_ok_and(|finished| *finished >= queued)
     }
 
-    /// Waits (blocking, with a time limit) until every job queued so far has run. Only for tests
-    /// and shutdown paths: the UI never waits for the queue.
+    /// Waits (blocking, with a time limit) until every job has run, also those the jobs queue. Only
+    /// for tests and shutdown paths: the UI never waits for the queue.
     pub(crate) fn wait_idle(&self, limit: Duration) -> bool {
-        let target = self.progress.queued.load(Ordering::Acquire);
+        let queued = &self.progress.queued;
         let Ok(finished) = self.progress.finished.lock() else {
             return false;
         };
         self.progress
             .job_done
-            .wait_timeout_while(finished, limit, |finished| *finished < target)
-            .is_ok_and(|(finished, _)| *finished >= target)
+            .wait_timeout_while(finished, limit, |finished| {
+                *finished < queued.load(Ordering::Acquire)
+            })
+            .is_ok_and(|(finished, _)| *finished >= queued.load(Ordering::Acquire))
     }
 }
 

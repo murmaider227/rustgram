@@ -28,7 +28,11 @@ use tg_stats::{
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::tg_style::st;
 
-use crate::statistics::backend::StatsBackend;
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
+
+use crate::payments::asking::paint_turning;
+use crate::statistics::backend::{StatsBackend, ask_stats};
 use crate::statistics::{paint_stats_icon, strings};
 
 /// Main chart canvas height in logical pixels (`st::statisticsChartHeight`).
@@ -348,6 +352,9 @@ pub struct ZoomedSubChart {
     pub widget: ChartWidgetState,
 }
 
+/// The day a chart is asked for.
+const ZOOM: &str = "zoom";
+
 /// Complete interactive state of a Telegram statistics chart widget (`Statistic::ChartWidget`).
 #[derive(Debug, Clone)]
 pub struct ChartWidgetState {
@@ -391,6 +398,13 @@ pub struct ChartWidgetState {
     last_chart_rect: RectF,
     /// Hovered pie slice line ID when locally zoomed into Pie mode.
     hovered_pie_line_id: Option<i32>,
+    work: ViewWork<Self>,
+}
+
+impl HasWork for ChartWidgetState {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
 }
 
 impl ChartWidgetState {
@@ -478,6 +492,7 @@ impl ChartWidgetState {
             last_width: 480.0,
             last_chart_rect: RectF::new(0.0, 0.0, 480.0, f64::from(STATISTICS_CHART_HEIGHT)),
             hovered_pie_line_id: None,
+            work: ViewWork::default(),
         }
     }
 
@@ -660,17 +675,35 @@ impl ChartWidgetState {
             return Err(strings::ZOOM_NO_TOKEN.to_owned());
         }
         let x_ts = self.chart.x[x_index];
-        let graph = backend.load_zoom_graph(&self.zoom_token, x_ts)?;
+        let token = self.zoom_token.clone();
+        let palette = *palette;
+        // The last point that was clicked counts.
+        ask_stats(
+            self,
+            backend,
+            Asks::List,
+            ZOOM,
+            move |backend| backend.load_zoom_graph(&token, x_ts),
+            move |chart, graph| {
+                match graph {
+                    Ok(graph) => chart.show_zoomed(graph, x_ts, &palette),
+                    Err(raw) => chart.zoom_error = Some(user_error::box_error("stats", &raw)),
+                }
+                None
+            },
+        );
+        self.zoom_error.clone().map_or(Ok(()), Err)
+    }
+
+    fn show_zoomed(&mut self, graph: StatisticalGraph, x_ts: f64, palette: &ChartPalette) {
         if !graph.error.is_empty() {
-            self.zoom_error = Some(graph.error.clone());
-            return Err(graph.error);
+            self.zoom_error = Some(graph.error);
+            return;
         }
         if graph.chart.is_empty() {
-            let msg = strings::ZOOM_EMPTY_CHART.to_owned();
-            self.zoom_error = Some(msg.clone());
-            return Err(msg);
+            self.zoom_error = Some(strings::ZOOM_EMPTY_CHART.to_owned());
+            return;
         }
-
         let meta = ZoomedChartState::from_loaded(
             &self.chart,
             &self.title,
@@ -693,7 +726,6 @@ impl ChartWidgetState {
             meta,
             widget: child,
         }));
-        Ok(())
     }
 
     /// Exits remote zoom or animates back from local pie zoom.
@@ -827,6 +859,7 @@ impl ChartWidgetState {
         palette: &ChartPalette,
         now_ms: i64,
     ) {
+        self.settle();
         if self.tick(now_ms) {
             ui.ctx().request_repaint();
         }
@@ -887,7 +920,13 @@ impl ChartWidgetState {
             ui.add_space(6.0);
 
             // 2. Main interactive chart canvas + rulers + bottom captions + details popup
+            let top = ui.cursor().top();
             let zoom_request_idx = self.paint_chart_area(ui, avail_w, palette, now_ms);
+            if self.work.is_running(ZOOM) {
+                let area =
+                    Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+                paint_turning(ui, area.center(), to_color32(palette.window_active_text_fg));
+            }
             if let Some(x_idx) = zoom_request_idx {
                 let _ = self.trigger_zoom(x_idx, backend, palette, now_ms);
                 ui.ctx().request_repaint();

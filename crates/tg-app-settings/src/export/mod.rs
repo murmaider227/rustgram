@@ -55,7 +55,7 @@ pub use settings_view::{
     apply_from_time, apply_till_date, apply_till_time, can_start_export, civil_to_unix,
     days_in_month, display_export_path, format_date_long, format_date_time_full,
     format_short_label, format_size_limit_label, format_time_short, index_by_size_limit,
-    is_default_export_path, is_leap_year, local_civil_to_unix, month_name, remove_time_of_day,
+    is_default_export_path, is_leap_year, local_civil_to_unix, remove_time_of_day,
     should_show_media_section, size_limit_by_index, today_civil_date, weekday_mon0,
 };
 pub use top_bar::{ExportTopBar, TOP_BAR_HEIGHT};
@@ -191,6 +191,16 @@ pub fn render_export_modal(
     let Some(mut modal) = manager.modal().cloned() else {
         return;
     };
+
+    let over = tg_ui::over::Over::page(ctx, "tg_export_modal");
+    if over.back() {
+        match modal {
+            ExportModal::Inform { .. } => manager.dismiss_inform_modal(),
+            ExportModal::SuggestStart { .. } => manager.dismiss_suggest_start(),
+            _ => manager.clear_modal(),
+        }
+        return;
+    }
 
     // Dimming backdrop inside `bounds`.
     Area::new(Id::unique("tg_export_modal_backdrop"))
@@ -620,14 +630,13 @@ impl AppExportHost {
     /// renders the persistent `ExportTopBar` while running, and renders the floating Export panel
     /// and any child modal boxes.
     pub fn update_and_render(ctx: &Context, palette: &Palette, theme_mode: ThemeMode) {
-        let (open_full, open_single, esc_pressed, now_secs) = ctx.input(|i| {
+        let (open_full, open_single, now_secs) = ctx.input(|i| {
             let chord = i
                 .modifiers
                 .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT);
             (
                 chord && i.key_pressed(Key::E),
                 chord && i.key_pressed(Key::H),
-                i.key_pressed(Key::Escape),
                 i.time,
             )
         });
@@ -678,11 +687,8 @@ impl AppExportHost {
         }
 
         // 2. Floating Export panel (`364x480` per `st::exportPanelSize`).
-        if guard.manager.is_panel_visible() && esc_pressed && guard.manager.modal().is_none() {
-            guard.manager.close_or_hide_panel();
-        }
-
         if guard.manager.is_panel_visible() {
+            let over = tg_ui::over::Over::page(ctx, "tg_export_panel");
             let panel_w = EXPORT_PANEL_WIDTH.min((screen_rect.width() - 32.0).max(280.0));
             let panel_h = EXPORT_PANEL_HEIGHT.min((screen_rect.height() - 48.0).max(320.0));
             let panel_pos = Pos2::new(
@@ -701,7 +707,7 @@ impl AppExportHost {
                         CornerRadius::ZERO,
                         palette.layer_backdrop,
                     );
-                    if resp.clicked() && guard.manager.modal().is_none() {
+                    if over.beside(resp.clicked()) {
                         guard.manager.close_or_hide_panel();
                     }
                 });
@@ -721,6 +727,9 @@ impl AppExportHost {
                         );
                     });
                 });
+            if over.back() {
+                guard.manager.close_or_hide_panel();
+            }
 
             if guard.manager.modal().is_some() {
                 render_export_modal(

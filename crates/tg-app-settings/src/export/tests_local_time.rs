@@ -30,8 +30,8 @@ fn labels_show_the_local_date_and_time() {
     // 2025-03-14 22:30 UTC is 2025-03-15 01:30 at UTC+3.
     let ts = civil_to_unix(2025, 3, 14, 22, 30, 0);
     assert_eq!(format_date_long(ts), "March 15, 2025");
-    assert_eq!(format_time_short(ts), "01:30");
-    assert_eq!(format_date_time_full(ts), "March 15, 2025 at 01:30");
+    assert_eq!(format_time_short(ts), "1:30");
+    assert_eq!(format_date_time_full(ts), "March 15, 2025 at 1:30");
     assert_eq!(
         TimePickerState::from_timestamp(ts),
         TimePickerState {
@@ -65,7 +65,7 @@ fn picked_day_is_local_midnight_and_reads_back_as_that_day() {
     let picked = local_civil_to_unix(2025, 3, 15, 0, 0, 0);
     assert_eq!(picked, civil_to_unix(2025, 3, 15, 5, 0, 0));
     assert_eq!(format_date_long(picked), "March 15, 2025");
-    assert_eq!(format_time_short(picked), "00:00");
+    assert_eq!(format_time_short(picked), "0:00");
     let state = DatePickerState::for_limit(picked, 0, 0);
     assert_eq!(state.highlighted, (2025, 3, 15));
 }

@@ -253,6 +253,15 @@ impl TabbedSelector {
         self.indicator_from + (self.indicator_to - self.indicator_from) * p
     }
 
+    /// Escape ends what was begun in the open tab; `false` when nothing was and the panel closes.
+    pub fn escape(&mut self) -> bool {
+        match self.active_tab {
+            SelectorTab::Emoji => self.emoji_list.escape(),
+            SelectorTab::Stickers => self.stickers_list.escape(),
+            SelectorTab::Gifs => self.gifs_list.escape(),
+        }
+    }
+
     /// Processes keyboard shortcuts for tab switching (`Alt+1/2/3`, `Ctrl+Tab`) and delegates
     /// grid navigation to the active tab widget.
     pub fn handle_keyboard(
@@ -261,6 +270,12 @@ impl TabbedSelector {
         backend: &mut dyn ChatHelpersBackend,
     ) -> Vec<ChatHelpersEvent> {
         let mut events = Vec::new();
+        if tg_ui::over::back_here(ctx) {
+            if !self.escape() {
+                events.push(ChatHelpersEvent::CloseRequested);
+            }
+            return events;
+        }
         let now = ctx.input(|i| i.time);
 
         // Tab shortcuts: Alt+1/2/3 or Ctrl+Tab
@@ -293,32 +308,25 @@ impl TabbedSelector {
             return events;
         }
 
-        let consumed = match self.active_tab {
+        match self.active_tab {
             SelectorTab::Emoji => {
-                let (used, ev) = self.emoji_list.handle_keyboard(ctx, backend);
+                let (_, ev) = self.emoji_list.handle_keyboard(ctx, backend);
                 if let Some(EmojiListEvent::Chosen(emoji)) = ev {
                     events.push(ChatHelpersEvent::EmojiChosen { emoji });
                 }
-                used
             }
             SelectorTab::Stickers => {
-                let (used, ev) = self.stickers_list.handle_keyboard(ctx, backend);
+                let (_, ev) = self.stickers_list.handle_keyboard(ctx, backend);
                 if let Some(ev) = ev {
                     events.push(map_sticker_event(ev));
                 }
-                used
             }
             SelectorTab::Gifs => {
-                let (used, ev) = self.gifs_list.handle_keyboard(ctx, backend);
+                let (_, ev) = self.gifs_list.handle_keyboard(ctx, backend);
                 if let Some(GifsListEvent::Chosen { gif_id, title }) = ev {
                     events.push(ChatHelpersEvent::GifChosen { gif_id, title });
                 }
-                used
             }
-        };
-
-        if !consumed && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            events.push(ChatHelpersEvent::CloseRequested);
         }
 
         events

@@ -11,16 +11,17 @@ use egui::{
     Align2, CornerRadius, CursorIcon, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
 
-use crate::business::backend::BusinessBackend;
 use crate::business::model::{
     BusinessShortcutId, QUICK_REPLIES_LIMIT, QuickReplyAttachment, QuickReplyShortcut,
     SHORTCUT_MESSAGES_LIMIT, SHORTCUT_NAME_LIMIT, match_slash_quick_replies, valid_shortcut_name,
 };
 use crate::business::ui_helpers::{
-    SUCCESS_GREEN, business_section_intro, pill_button, primary_button, section_divider,
-    subsection_title, thin_divider, with_alpha,
+    SUCCESS_GREEN, asking_button, asking_pill, business_section_intro, pill_button,
+    section_divider, subsection_title, thin_divider, with_alpha,
 };
+use crate::business::work::{BusinessWork, Note, Task};
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::user_error;
 
 /// The shortcut called `name` (`LookupShortcutId`).
 #[must_use]
@@ -135,20 +136,21 @@ impl QuickRepliesView {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        backend: &mut dyn BusinessBackend,
+        asks: &mut BusinessWork,
         palette: &Palette,
     ) -> Option<String> {
         if let Some(shortcut_id) = self.active_shortcut_id {
-            self.show_shortcut_editor(ui, shortcut_id, backend, palette)
+            self.show_shortcut_editor(ui, shortcut_id, asks, palette);
+            None
         } else {
-            self.show_shortcuts_list(ui, backend, palette)
+            self.show_shortcuts_list(ui, asks, palette)
         }
     }
 
     fn show_shortcuts_list(
         &mut self,
         ui: &mut Ui,
-        backend: &mut dyn BusinessBackend,
+        asks: &mut BusinessWork,
         palette: &Palette,
     ) -> Option<String> {
         let mut toast = None;
@@ -237,35 +239,22 @@ impl QuickRepliesView {
                                 );
                             }
                             ui.add_space(6.0);
-                            if pill_button(
+                            if asking_pill(
                                 ui,
                                 "Create & Edit Messages",
                                 palette.window_bg_active,
                                 palette.window_fg_active,
                                 None,
-                            )
-                            .clicked()
-                            {
+                                asks.is_busy(Task::NewShortcut),
+                            ) {
                                 let candidate = self.new_shortcut_name.trim().to_owned();
-                                if !valid_shortcut_name(&candidate) {
+                                if valid_shortcut_name(&candidate) {
+                                    create_shortcut(asks, candidate);
+                                } else {
                                     self.shortcut_name_error = Some(
                                         "Use 1-32 letters, numbers, or underscores (no spaces)."
                                             .to_owned(),
                                     );
-                                } else {
-                                    match backend.emplace_shortcut(&candidate) {
-                                        Ok(sc) => {
-                                            let id = sc.id;
-                                            self.shortcuts.insert(id, sc);
-                                            self.new_shortcut_name.clear();
-                                            self.creating_shortcut = false;
-                                            self.shortcut_name_error = None;
-                                            self.open_shortcut(id);
-                                            toast = Some(format!("Created shortcut /{candidate}"));
-                                        }
-                                        // local error: name and count checks, no request
-                                        Err(e) => self.shortcut_name_error = Some(e), // local error: see above
-                                    }
                                 }
                             }
                         });
@@ -358,11 +347,8 @@ impl QuickRepliesView {
                 if let Some(id) = open_id {
                     self.open_shortcut(id);
                 }
-                if let Some(id) = delete_id
-                    && backend.remove_shortcut(id).is_ok()
-                {
-                    self.shortcuts.remove(&id);
-                    toast = Some("Quick reply shortcut removed.".to_owned());
+                if let Some(id) = delete_id {
+                    remove_shortcut(asks, id, "Quick reply shortcut removed.".to_owned());
                 }
             });
 
@@ -519,13 +505,12 @@ impl QuickRepliesView {
         &mut self,
         ui: &mut Ui,
         shortcut_id: BusinessShortcutId,
-        backend: &mut dyn BusinessBackend,
+        asks: &mut BusinessWork,
         palette: &Palette,
-    ) -> Option<String> {
-        let mut toast = None;
+    ) {
         let Some(shortcut) = self.shortcuts.get(&shortcut_id).cloned() else {
             self.active_shortcut_id = None;
-            return None;
+            return;
         };
 
         // Top shortcut action bar
@@ -556,19 +541,17 @@ impl QuickRepliesView {
                         .color(palette.window_bold_fg),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if pill_button(
+                        let is_changing = asks.is_busy(Task::Shortcut(shortcut_id));
+                        if asking_pill(
                             ui,
                             "Delete",
                             with_alpha(palette.attention_fg, 0.14),
                             palette.attention_fg,
                             None,
-                        )
-                        .clicked()
-                            && backend.remove_shortcut(shortcut_id).is_ok()
-                        {
-                            self.shortcuts.remove(&shortcut_id);
-                            self.active_shortcut_id = None;
-                            toast = Some(format!("Deleted /{}", shortcut.name));
+                            is_changing,
+                        ) {
+                            let done = format!("Deleted /{}", shortcut.name);
+                            remove_shortcut(asks, shortcut_id, done);
                         }
                         if pill_button(
                             ui,
@@ -595,27 +578,15 @@ impl QuickRepliesView {
                                 .desired_width((ui.available_width() - 90.0).max(120.0)),
                         );
                         tg_ui::widgets::input_field::focus_on_open(ui, &field);
-                        if pill_button(
+                        if asking_pill(
                             ui,
                             "Save",
                             palette.window_bg_active,
                             palette.window_fg_active,
                             None,
-                        )
-                        .clicked()
-                        {
-                            match backend.rename_shortcut(shortcut_id, &self.rename_draft) {
-                                Ok(updated) => {
-                                    self.shortcuts.insert(shortcut_id, updated.clone());
-                                    self.renaming_shortcut = false;
-                                    self.shortcut_name_error = None;
-                                    toast = Some(format!("Renamed shortcut to /{}", updated.name));
-                                }
-                                Err(e) => {
-                                    self.shortcut_name_error =
-                                        tg_app_core::user_error::rename_quick_reply(&e).into_text();
-                                }
-                            }
+                            asks.is_busy(Task::Shortcut(shortcut_id)),
+                        ) {
+                            rename_shortcut(asks, shortcut_id, self.rename_draft.clone());
                         }
                     });
                     if let Some(ref err) = self.shortcut_name_error {
@@ -690,40 +661,16 @@ impl QuickRepliesView {
                                     }
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
-                                        if pill_button(
+                                        if asking_pill(
                                             ui,
                                             "Save Edit",
                                             palette.window_bg_active,
                                             palette.window_fg_active,
                                             None,
-                                        )
-                                        .clicked()
-                                            && let Some((mid, draft)) = self.editing_message.take()
+                                            asks.is_busy(Task::Message(msg.id)),
+                                        ) && let Some((id, text)) = self.editing_message.clone()
                                         {
-                                            match backend.edit_shortcut_message(
-                                                shortcut_id,
-                                                mid,
-                                                &draft,
-                                            ) {
-                                                Ok(updated) => {
-                                                    if let Some(sc) =
-                                                        self.shortcuts.get_mut(&shortcut_id)
-                                                        && let Some(slot) = sc
-                                                            .messages
-                                                            .iter_mut()
-                                                            .find(|m| m.id == mid)
-                                                    {
-                                                        *slot = updated;
-                                                    }
-                                                    toast = Some(
-                                                        "Shortcut message updated.".to_owned(),
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    toast = tg_app_core::user_error::edit_quick_reply_message(&e)
-                                                        .into_text();
-                                                }
-                                            }
+                                            edit_message(asks, shortcut_id, id, text);
                                         }
                                         if pill_button(
                                             ui,
@@ -753,25 +700,12 @@ impl QuickRepliesView {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui
-                                                    .small_button(
-                                                        egui::RichText::new("Delete")
-                                                            .color(palette.attention_fg),
-                                                    )
-                                                    .clicked()
-                                                    && backend
-                                                        .delete_shortcut_message(
-                                                            shortcut_id,
-                                                            msg.id,
-                                                        )
-                                                        .is_ok()
-                                                {
-                                                    if let Some(sc) =
-                                                        self.shortcuts.get_mut(&shortcut_id)
-                                                    {
-                                                        sc.messages.retain(|m| m.id != msg.id);
-                                                    }
-                                                    toast = Some("Message deleted.".to_owned());
+                                                let label = egui::RichText::new("Delete")
+                                                    .color(palette.attention_fg);
+                                                let delete = egui::Button::new(label).small();
+                                                let is_free = !asks.is_busy(Task::Message(msg.id));
+                                                if ui.add_enabled(is_free, delete).clicked() {
+                                                    delete_message(asks, shortcut_id, msg.id);
                                                 }
                                                 if ui.small_button("Edit").clicked() {
                                                     self.editing_message =
@@ -801,35 +735,181 @@ impl QuickRepliesView {
                         .desired_width(ui.available_width()),
                 );
                 ui.add_space(8.0);
-                if primary_button(
+                if asking_button(
                     ui,
                     "Add Message to Quick Reply",
                     palette.window_bg_active,
                     palette.window_fg_active,
                     36.0,
-                )
-                .clicked()
-                {
-                    match backend.add_shortcut_message(
-                        shortcut_id,
-                        &self.editor_message_draft,
-                        self.editor_attachment,
-                    ) {
-                        Ok(msg) => {
-                            if let Some(sc) = self.shortcuts.get_mut(&shortcut_id) {
-                                sc.messages.push(msg);
-                            }
-                            self.editor_message_draft.clear();
-                            self.editor_attachment = QuickReplyAttachment::None;
-                            toast = Some("Message added to shortcut.".to_owned());
-                        }
-                        Err(e) => toast = tg_app_core::user_error::quick_reply_send(&e).into_text(),
-                    }
+                    asks.is_busy(Task::AddMessage(shortcut_id)),
+                ) {
+                    let text = self.editor_message_draft.clone();
+                    add_message(asks, shortcut_id, text, self.editor_attachment);
                 }
             });
-
-        toast
     }
+}
+
+/// Makes a shortcut and opens it. Until its first message the server does not know it.
+fn create_shortcut(asks: &mut BusinessWork, name: String) {
+    asks.ask(
+        Task::NewShortcut,
+        move |backend| {
+            let result = backend.emplace_shortcut(&name);
+            (name, result)
+        },
+        |host, (name, result), _| {
+            let view = &mut host.quick_replies_view;
+            match result {
+                Ok(shortcut) => {
+                    let id = shortcut.id;
+                    view.shortcuts.insert(id, shortcut);
+                    // The form may have been closed, or be about another name by now.
+                    if view.creating_shortcut && view.new_shortcut_name.trim() == name {
+                        view.new_shortcut_name.clear();
+                        view.creating_shortcut = false;
+                        view.open_shortcut(id);
+                    }
+                    Note::done(format!("Created shortcut /{name}"))
+                }
+                // local error: name and count checks, no request
+                Err(e) => {
+                    view.shortcut_name_error = Some(e); // local error: see above
+                    None
+                }
+            }
+        },
+    );
+}
+
+fn remove_shortcut(asks: &mut BusinessWork, id: BusinessShortcutId, done: String) {
+    asks.ask(
+        Task::Shortcut(id),
+        move |backend| backend.remove_shortcut(id),
+        move |host, result, _| match result {
+            Ok(()) => {
+                let view = &mut host.quick_replies_view;
+                view.shortcuts.remove(&id);
+                if view.active_shortcut_id == Some(id) {
+                    view.active_shortcut_id = None;
+                }
+                Note::done(done)
+            }
+            Err(raw) => {
+                let site = "messages.deleteQuickReplyShortcut";
+                Note::failure(user_error::business_silent(site, &raw), &raw)
+            }
+        },
+    );
+}
+
+/// Gives a shortcut another name. The field stays with what was typed until the server agreed.
+fn rename_shortcut(asks: &mut BusinessWork, id: BusinessShortcutId, name: String) {
+    asks.ask(
+        Task::Shortcut(id),
+        move |backend| {
+            let result = backend.rename_shortcut(id, &name);
+            (name, result)
+        },
+        move |host, (name, result), _| {
+            let view = &mut host.quick_replies_view;
+            let is_open = view.renaming_shortcut && view.active_shortcut_id == Some(id);
+            match result {
+                Ok(updated) => {
+                    let done = format!("Renamed shortcut to /{}", updated.name);
+                    view.shortcuts.insert(id, updated);
+                    if is_open && view.rename_draft == name {
+                        view.renaming_shortcut = false;
+                        view.shortcut_name_error = None;
+                    }
+                    Note::done(done)
+                }
+                Err(raw) => {
+                    let note = Note::failure(user_error::rename_quick_reply(&raw), &raw)?;
+                    if is_open {
+                        view.shortcut_name_error = Some(note.text);
+                        return None;
+                    }
+                    Some(note)
+                }
+            }
+        },
+    );
+}
+
+/// Changes a message. Its text stays in the field until the server agreed.
+fn edit_message(asks: &mut BusinessWork, shortcut: BusinessShortcutId, id: i32, text: String) {
+    asks.ask(
+        Task::Message(id),
+        move |backend| {
+            let result = backend.edit_shortcut_message(shortcut, id, &text);
+            (text, result)
+        },
+        move |host, (text, result), _| match result {
+            Ok(updated) => {
+                let view = &mut host.quick_replies_view;
+                if let Some(sc) = view.shortcuts.get_mut(&shortcut)
+                    && let Some(slot) = sc.messages.iter_mut().find(|m| m.id == id)
+                {
+                    *slot = updated;
+                }
+                if view.editing_message == Some((id, text)) {
+                    view.editing_message = None;
+                }
+                Note::done("Shortcut message updated.")
+            }
+            Err(raw) => Note::failure(user_error::edit_quick_reply_message(&raw), &raw),
+        },
+    );
+}
+
+fn delete_message(asks: &mut BusinessWork, shortcut: BusinessShortcutId, id: i32) {
+    asks.ask(
+        Task::Message(id),
+        move |backend| backend.delete_shortcut_message(shortcut, id),
+        move |host, result, _| match result {
+            Ok(()) => {
+                if let Some(sc) = host.quick_replies_view.shortcuts.get_mut(&shortcut) {
+                    sc.messages.retain(|m| m.id != id);
+                }
+                Note::done("Message deleted.")
+            }
+            Err(raw) => {
+                let site = "messages.deleteQuickReplyMessages";
+                Note::failure(user_error::business_silent(site, &raw), &raw)
+            }
+        },
+    );
+}
+
+/// Adds a message. What was typed goes from the field when the server has it.
+pub(super) fn add_message(
+    asks: &mut BusinessWork,
+    shortcut: BusinessShortcutId,
+    text: String,
+    attachment: QuickReplyAttachment,
+) {
+    asks.ask(
+        Task::AddMessage(shortcut),
+        move |backend| {
+            let result = backend.add_shortcut_message(shortcut, &text, attachment);
+            (text, result)
+        },
+        move |host, (text, result), _| match result {
+            Ok(message) => {
+                let view = &mut host.quick_replies_view;
+                if let Some(sc) = view.shortcuts.get_mut(&shortcut) {
+                    sc.messages.push(message);
+                }
+                if view.editor_message_draft == text {
+                    view.editor_message_draft.clear();
+                    view.editor_attachment = QuickReplyAttachment::None;
+                }
+                Note::done("Message added to shortcut.")
+            }
+            Err(raw) => Note::failure(user_error::quick_reply_send(&raw), &raw),
+        },
+    );
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {

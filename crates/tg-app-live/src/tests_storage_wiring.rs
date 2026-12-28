@@ -423,6 +423,7 @@ impl LiveStorageTestHarness {
 
 #[test]
 fn wp59_emoji_sets_cloud_blob_atomic_swap_sha256_and_zip_slip_rollback() {
+    let _background = crate::window_waits::as_background();
     let h = LiveStorageTestHarness::new();
     let sets_root = h.tmp.path().join("emoji_sets");
     let mut mgr = EmojiSetsManager::new(sets_root.clone());

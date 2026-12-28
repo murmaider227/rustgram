@@ -820,6 +820,17 @@ impl InlineQueryController {
         self.in_flight
     }
 
+    /// Whether the answer to `request` is what this waits for. The person can have typed on, or
+    /// chosen another bot or chat, since it was sent.
+    pub fn is_waiting_for(&self, request: &GetInlineBotResultsRequest) -> bool {
+        let offset = self.current_entry().map_or("", |entry| &entry.next_offset);
+        self.in_flight
+            && self.bot_id == Some(request.bot_id)
+            && self.peer_id == Some(request.peer_id)
+            && self.active_query == request.query
+            && offset == request.offset
+    }
+
     /// Returns the cached entry for the active query, if any.
     pub fn current_entry(&self) -> Option<&InlineCacheEntry> {
         self.cache.get(&self.active_query)

@@ -290,3 +290,79 @@ fn l8_location_settings_event_is_not_reported_as_unsupported() {
         Some(tg_lang::tr::lng_open_link_unsupported().as_str())
     );
 }
+
+#[test]
+fn a_page_starts_no_login_and_asks_for_no_documents() {
+    let ctx = egui::Context::default();
+    let mut ctrl = controller();
+    let passport = "bot_id=5&scope=id&public_key=k&payload=p";
+    for uri in [
+        "https://t.me/oauth?startapp=token".to_owned(),
+        "tg://resolve?domain=oauth&startapp=token".to_owned(),
+        format!("https://t.me/telegrampassport?{passport}"),
+        format!("tg://passport?{passport}"),
+    ] {
+        ctrl.handle_webview_event(AppWebViewEvent::OpenTelegramLink { uri }, &ctx);
+        assert!(ctrl.box_host().is_empty());
+        assert!(ctrl.waiting_link.is_none());
+        assert!(ctrl.take_deep_link_overlay_requests().is_empty());
+    }
+}
+
+#[test]
+fn an_article_that_a_page_opens_is_opened_once() {
+    let ctx = egui::Context::default();
+    let mut ctrl = controller();
+    let event = AppWebViewEvent::OpenInstantView {
+        url: "https://example.com/post".to_owned(),
+        webpage_id: None,
+        fragment: None,
+    };
+    ctrl.handle_webview_event(event, &ctx);
+    assert!(
+        ctrl.take_webview_requests().is_empty(),
+        "its window opened it"
+    );
+}
+
+/// `PasscodeLockWidget::setInnerFocus`: Escape does not take the keyboard from the only field.
+#[test]
+fn the_lock_has_the_keyboard_again_after_escape() {
+    let mut ctrl = WindowController::with_session(
+        MockSession::new(true),
+        ShellSettings {
+            local_passcode: Some("4242".to_owned()),
+            ..ShellSettings::default()
+        },
+        std::env::temp_dir().join("rustgram_lock_escape.json"),
+    );
+    ctrl.setup_passcode_lock();
+    let ctx = egui::Context::default();
+    let mut frame = |events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| ctrl.show(ui));
+        out.textures_delta.clear();
+        ctrl.is_passcode_locked()
+    };
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(vec![]);
+    frame(vec![]);
+    frame(vec![key(egui::Key::Escape)]);
+    frame(vec![]);
+    frame(vec![egui::Event::Text("4242".to_owned())]);
+    frame(vec![key(egui::Key::Enter)]);
+    assert!(!frame(vec![]), "the passcode went nowhere");
+}

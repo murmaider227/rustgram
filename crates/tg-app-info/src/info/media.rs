@@ -1044,7 +1044,7 @@ pub(crate) fn decode_shared_media_thumb(bytes: &[u8]) -> Option<image::RgbaImage
 /// Decodes (once per context) the thumbnail of shared-media item `msg_id` into a texture plus the
 /// UV rect of its centred square. Full bytes go through [`decode_shared_media_thumb`]; stripped
 /// previews (`0x01 ...`, at most 255x255 by format) through `tg_media::image::inline`.
-fn shared_media_thumb_texture(
+pub(super) fn shared_media_thumb_texture(
     ctx: &egui::Context,
     msg_id: i32,
     thumb: &SharedMediaThumb,

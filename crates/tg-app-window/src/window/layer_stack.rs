@@ -7,8 +7,8 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Area, CornerRadius, Frame, Id, Key, Layout, Margin, Order, RichText, Stroke, TextEdit,
-    Ui, Vec2,
+    Align, Area, CornerRadius, Frame, Id, Layout, Margin, Order, RichText, Stroke, TextEdit, Ui,
+    Vec2,
 };
 
 use tg_app_core::stand_in::strings::Strings;
@@ -267,22 +267,26 @@ impl LayerStack {
 
         if !self.boxes.is_empty() {
             let screen = ctx.content_rect();
+            // Those under the top one are not drawn, but they are there.
+            let last = self.boxes.len() - 1;
+            for under in 0..last {
+                drop(tg_ui::over::Over::page(ctx, ("tg_modal_box", under)));
+            }
+            let over = tg_ui::over::Over::page(ctx, ("tg_modal_box", last));
+            let back = over.back();
             // Dimming scrim.
-            let mut close_requested = false;
+            let mut close_requested = back;
             Area::new(Id::unique("tg_layer_backdrop"))
                 .order(Order::Middle)
                 .fixed_pos(screen.min)
                 .show(ctx, |ui| {
                     let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                     ui.painter().rect_filled(rect, 0.0, palette.layer_backdrop);
-                    if resp.clicked() {
+                    if over.beside(resp.clicked()) {
                         close_requested = true;
                     }
                 });
 
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                close_requested = true;
-            }
             // Escape and the scrim never close a box that refuses it; its own button does.
             if self.boxes.last().is_some_and(|top| !top.closes_by_escape()) {
                 close_requested = false;
@@ -309,6 +313,7 @@ impl LayerStack {
                                     connection_status,
                                     proxy_enabled,
                                     self.live_mode,
+                                    back,
                                 );
                                 if emitted.is_some() {
                                     action = emitted;
@@ -410,6 +415,7 @@ fn box_text_style() -> tg_ui::style::TextStyle {
     tg_ui::style::TextStyle::box_label()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_modal_box(
     ui: &mut Ui,
     modal: &mut ModalBox,
@@ -418,6 +424,7 @@ fn render_modal_box(
     connection_status: ConnectionStatus,
     proxy_enabled: bool,
     live_mode: bool,
+    back: bool,
 ) -> (Option<LayerAction>, bool) {
     let mut action = None;
     let mut dismiss = false;
@@ -503,7 +510,7 @@ fn render_modal_box(
             let left = keep_theme_seconds_left(
                 tg_app_core::clock::now().saturating_duration_since(*started),
             );
-            if left <= 0 || ui.input(|i| i.key_pressed(Key::Escape)) {
+            if left <= 0 || back {
                 return (Some(LayerAction::RevertTheme), true);
             }
             ui.ctx().request_repaint_after(Duration::from_millis(100));

@@ -597,7 +597,7 @@ fn sample_tl_unique_star_gift(slug: &str) -> tl_enums::payments::UniqueStarGift 
     })
 }
 
-fn sample_tl_user_full(user_id: i64) -> tl_enums::users::UserFull {
+pub(super) fn sample_tl_user_full(user_id: i64) -> tl_enums::users::UserFull {
     tl_enums::users::UserFull::UserFull(tl_types::users::UserFull {
         full_user: tl_enums::UserFull::UserFull(tl_types::UserFull {
             bot_profile_widget: None,
@@ -1003,8 +1003,11 @@ fn deep_link_payments_forwarding_invoice_passport_and_unique_gift_in_live_and_de
             .and_then(|h| h.active_invoice_target()),
         Some("live_inv_42")
     );
+    crate::send_wait::wait_asked(harness.state().live_session());
+    harness.step();
     assert_eq!(
-        fake.invoked_count(tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID)),
         1
     );
 
@@ -1019,7 +1022,8 @@ fn deep_link_payments_forwarding_invoice_passport_and_unique_gift_in_live_and_de
         Some(PaymentsScreen::Passport)
     );
     assert_eq!(
-        fake.invoked_count(tl_fns::account::GetAuthorizationForm::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::account::GetAuthorizationForm::CONSTRUCTOR_ID)),
         1
     );
 
@@ -1028,6 +1032,8 @@ fn deep_link_payments_forwarding_invoice_passport_and_unique_gift_in_live_and_de
         .state_mut()
         .controller_mut()
         .open_link("https://t.me/nft/PlushPepe-1");
+    harness.step();
+    crate::send_wait::wait_asked(harness.state().live_session());
     harness.step();
     assert_eq!(
         harness.state().payments_host().map(|h| h.active_screen()),
@@ -1042,7 +1048,8 @@ fn deep_link_payments_forwarding_invoice_passport_and_unique_gift_in_live_and_de
         "live unique gift deep link must open UniqueSlugDetail modal"
     );
     assert_eq!(
-        fake.invoked_count(tl_fns::payments::GetUniqueStarGift::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::payments::GetUniqueStarGift::CONSTRUCTOR_ID)),
         1
     );
 
@@ -1239,7 +1246,8 @@ fn clicking_invoice_and_paid_media_bubbles_opens_checkout_and_unlock_in_demo_and
             Some("live_bubble_slug")
         );
         assert_eq!(
-            fake.invoked_count(tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID),
+            crate::common::reaches(1, || fake
+                .invoked_count(tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID)),
             1
         );
 
@@ -1643,9 +1651,15 @@ fn checklist_channel_dms_and_folder_invite_export_work_in_demo_and_live_mode() {
         harness.step();
         harness.step();
         assert_eq!(
-            fake.invoked_count(tl_fns::chatlists::ExportChatlistInvite::CONSTRUCTOR_ID),
+            crate::common::reaches(1, || fake
+                .invoked_count(tl_fns::chatlists::ExportChatlistInvite::CONSTRUCTOR_ID)),
             1
         );
+        // The answer comes a moment after the request.
+        crate::common::wait_until(&mut harness, 5, "the link is shown", |h| {
+            let settings = h.state().controller().main_widget().settings();
+            settings.is_some_and(|s| s.folders.last_exported_link.is_some())
+        });
         let exported = harness
             .state()
             .controller()

@@ -361,11 +361,31 @@ pub struct ReportedStoryRecord {
     pub reason: String,
 }
 
+/// Work a session is asked to run in the background ([`StoriesBackend::run_stories_later`]).
+pub type StoriesJob = Box<dyn FnOnce(&mut dyn StoriesBackend) + Send>;
+
 /// Backend contract decoupling the stories UI from MTProto / `tg-api` transport.
 ///
 /// The UI drives [`StoriesStore`] and [`tg_stories::StoryViewerController`], then drains
 /// [`StoriesAction`] values and hands them to [`StoriesBackend::execute_actions`].
 pub trait StoriesBackend {
+    /// Runs `job` away from the thread that draws. A session without a server gives it back, to be
+    /// run at once.
+    fn run_stories_later(&mut self, job: StoriesJob) -> Option<StoriesJob> {
+        Some(job)
+    }
+
+    /// Whether answers come later ([`Self::run_stories_later`]) or at once.
+    fn answers_later(&self) -> bool {
+        false
+    }
+
+    /// What the server refused since the last call: reactions, deletions and so on are shown as
+    /// done at once.
+    fn take_notes(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Returns the signed-in account's `PeerId`.
     fn self_peer_id(&self) -> PeerId;
 
@@ -485,4 +505,9 @@ pub trait StoriesBackend {
     fn save_stories_blocklist(&mut self, _peers: &[PeerId]) -> Result<bool, String> {
         Err("Saving stories blocklist is not supported by this backend.".to_owned())
     }
+}
+
+crate::asks_server! {
+    /// Asks a stories backend for a view that goes on ([`crate::view_work`]).
+    pub fn ask_stories, &mut dyn StoriesBackend, run_stories_later
 }

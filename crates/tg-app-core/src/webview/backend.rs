@@ -133,11 +133,31 @@ pub struct PreparedInlineMessageInfo {
     pub allowed_peer_types: Vec<InlineChatType>,
 }
 
+/// Work a session is asked to run in the background ([`WebViewBackend::run_webview_later`]).
+pub type WebViewJob = Box<dyn FnOnce(&mut dyn WebViewBackend) + Send>;
+
+crate::asks_server! {
+    /// Asks a session for a Mini App or an Instant View window that goes on
+    /// ([`crate::view_work`]).
+    pub fn ask_web, &mut dyn WebViewBackend, run_webview_later
+}
+
 /// Data and RPC abstraction backing both Instant View and Bot Mini App windows.
 ///
 /// Production code will implement this over `tg-api`; tests and offline previews use
 /// [`crate::webview::mock::MockWebViewBackend`].
 pub trait WebViewBackend {
+    /// Runs `job` in the background with a backend of its own, or gives it back: then it runs at
+    /// once.
+    fn run_webview_later(&mut self, job: WebViewJob) -> Option<WebViewJob> {
+        Some(job)
+    }
+
+    /// What is known here about a bot: its window opens before the server has answered.
+    fn known_bot(&self, _bot_id: u64) -> Option<BotInfo> {
+        None
+    }
+
     /// Fetches an Instant View page for `url` (and optional known `webpage_id`).
     ///
     /// Returns `Ok(None)` when the URL has no Instant View representation and should fall back
@@ -148,11 +168,19 @@ pub trait WebViewBackend {
         webpage_id: Option<i64>,
     ) -> Result<Option<IvPageBundle>, WebViewBackendError>;
 
+    /// Whether the page of [`Self::fetch_iv_page`] is on its way: it is read again then.
+    fn is_iv_page_loading(&self, _url: &str) -> bool {
+        false
+    }
+
     /// Requests a Mini App launch URL and metadata for a bot.
     fn request_web_view(
         &mut self,
         request: WebViewRequest,
     ) -> Result<WebViewLaunchInfo, WebViewBackendError>;
+
+    /// The window of the Mini App was closed: its query is not kept alive any more.
+    fn close_web_view(&mut self, _query_id: u64) {}
 
     /// Sends Mini App service data (`messages.sendWebViewData`) back to the bot.
     fn send_web_app_data(

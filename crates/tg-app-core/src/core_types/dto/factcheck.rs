@@ -137,6 +137,13 @@ impl FactCheckBatcher {
         peer_changed
     }
 
+    /// The fact check of `item_id` is another one now: it can be asked for again.
+    pub fn ask_again(&mut self, item_id: FullMsgId) {
+        if !self.pending_set.contains(&item_id) {
+            self.requested_ever.remove(&item_id);
+        }
+    }
+
     /// Removes a deleted item from pending and in-flight queues (`factchecks.cpp:62-69`).
     pub fn on_item_removed(&mut self, item_id: FullMsgId) {
         self.pending_set.remove(&item_id);

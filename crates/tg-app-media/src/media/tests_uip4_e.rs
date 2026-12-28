@@ -84,9 +84,12 @@ fn landscape_png(tint: u8) -> Vec<u8> {
     out.into_inner()
 }
 
+const SENDER: i64 = 77;
+
 struct ChatBackend {
     items: Vec<MediaItem>,
     inner: MockMediaBackend,
+    sender: Option<i64>,
 }
 
 impl ChatBackend {
@@ -94,6 +97,7 @@ impl ChatBackend {
         Self {
             items: vec![photo(1, None, "Sample landscape photo")],
             inner: MockMediaBackend::new(),
+            sender: Some(SENDER),
         }
     }
 
@@ -105,6 +109,7 @@ impl ChatBackend {
                 photo(13, Some(ALBUM), ""),
             ],
             inner: MockMediaBackend::new(),
+            sender: Some(SENDER),
         }
     }
 }
@@ -132,6 +137,9 @@ impl MediaBackend for ChatBackend {
         Ok(())
     }
     fn show_in_chat(&self, _peer_id: i64, _msg_id: i32) {}
+    fn item_sender(&self, _item: &MediaItem) -> Option<i64> {
+        self.sender
+    }
     fn open_in_external_app(&self, _item: MediaRef) -> anyhow::Result<PathBuf> {
         Ok(PathBuf::from("x"))
     }
@@ -311,6 +319,30 @@ fn footer_date_opens_the_message_in_chat() {
             msg_id: 1
         }
     )));
+}
+
+/// `Over::Name`: the viewer closes and the profile of the sender opens.
+#[test]
+fn the_name_in_the_footer_opens_the_sender() {
+    let _guard = lock();
+    let size = Vec2::new(1440.0, 900.0);
+    let mut h = harness(ChatBackend::single(), &[1], size, 1_200);
+    let name = ChatBackend::single().items[0].sender_name.clone();
+    h.get_by_label(&name).click();
+    h.run_steps(2);
+    assert!(!h.state().overlay.is_open());
+    let events = &h.state().events;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, OverlayEvent::OpenSender(SENDER)))
+    );
+
+    // Who hides behind a forward cannot be opened.
+    let mut backend = ChatBackend::single();
+    backend.sender = None;
+    let h = harness(backend, &[1], size, 1_200);
+    assert!(h.query_by_label(&name).is_none());
 }
 
 #[test]

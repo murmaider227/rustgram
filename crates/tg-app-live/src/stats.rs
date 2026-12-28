@@ -38,16 +38,16 @@ use tokio::sync::RwLock;
 use tracing::debug;
 
 use crate::convert::{
-    avatar_rgb_for_color_index, initials_from_name, peer_display_title, peer_primary_username,
-    to_data_peer,
+    avatar_rgb_for_color_index, initials_from_name, peer_primary_username, to_data_peer,
 };
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::preview_text::peer_real_name;
 use crate::session::LiveSession;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::statistics::backend::{
     BoostStatusBundle, BotEarnBundle, ChannelEarnBundle, ChannelStatsBundle, MessageStatsBundle,
     PeerDisplayInfo, PublicForwardRow, RecentPostPreview, STATS_NOT_AVAILABLE, StatsBackend,
-    StatsPeerKind, SupergroupStatsBundle,
+    StatsJob, StatsPeerKind, SupergroupStatsBundle,
 };
 
 /// Default timeout for synchronous statistics RPCs triggered from UI trait methods.
@@ -73,7 +73,6 @@ const DEFAULT_RESTRICT_SPONSORED_LEVEL_MIN: i32 = 50;
 struct LiveStatsState {
     target_peer: Option<DataPeerId>,
     stats_dc_by_peer: HashMap<DataPeerId, i32>,
-    last_stats_dc: Option<i32>,
 }
 
 struct StatsRegistryEntry {
@@ -489,7 +488,7 @@ pub fn earn_history_slice_from_tl(
             let provider = match &tx.peer {
                 tl_enums::StarsTransactionPeer::StarsTransactionPeer(p) => {
                     let pid = tg_stories::peer_id_from_tl(&p.peer);
-                    peer_display_title(session, pid)
+                    peer_real_name(session, pid)
                 }
                 tl_enums::StarsTransactionPeer::Fragment => "Fragment".to_owned(),
                 tl_enums::StarsTransactionPeer::AppStore => "App Store".to_owned(),
@@ -556,7 +555,7 @@ fn peer_to_display_info(session: &Session, peer_id: DataPeerId) -> PeerDisplayIn
             avatar_rgb: avatar_rgb_for_color_index(tg_data::decide_color_index(peer_id)),
         };
     };
-    let title = peer_display_title(session, peer_id);
+    let title = peer_real_name(session, peer_id);
     let subtitle = peer_primary_username(peer)
         .map(|u| format!("@{u}"))
         .unwrap_or_default();
@@ -603,10 +602,20 @@ impl LiveSession {
     /// Returns the currently selected statistics target peer, if any.
     #[must_use]
     pub fn stats_target_peer(&self) -> Option<PeerId> {
-        stats_state_for(self)
-            .lock()
-            .ok()
-            .and_then(|g| g.target_peer.map(|p| PeerId(p.0)))
+        self.stats_target().map(|p| PeerId(p.0))
+    }
+
+    /// The chat the question in this thread is about: another one may have been opened meanwhile.
+    fn stats_target(&self) -> Option<DataPeerId> {
+        self.stats_target.unwrap_or_else(|| {
+            let state = stats_state_for(self);
+            state.lock().ok().and_then(|g| g.target_peer)
+        })
+    }
+
+    /// The DC that has the graphs of the chat.
+    fn graphs_dc(&self) -> Option<i32> {
+        self.stats_target().and_then(|peer| self.stats_dc_for(peer))
     }
 
     /// Overrides the statistics DC ID for `peer_id` (matching Telegram's `channelFull.stats_dc`).
@@ -650,14 +659,34 @@ impl LiveSession {
         R: tg_tl::RemoteCall + Send + Sync + 'static,
         R::Return: Send + 'static,
     {
-        let rpc = self.runtime().rpc().clone();
-        let target_dc = dc_id.filter(|&d| d > 0).unwrap_or_else(|| rpc.main_dc_id());
-        block_on_runtime(self.runtime().tokio_handle(), async move {
-            with_rpc_timeout(STATS_RPC_TIMEOUT, async move {
-                rpc.invoke_in_dc(target_dc, &req).await
+        let main_dc = self.runtime().rpc().main_dc_id();
+        let target_dc = dc_id.filter(|&d| d > 0).unwrap_or(main_dc);
+        let req = Arc::new(req);
+        let ask = |dc| {
+            let rpc = self.runtime().rpc().clone();
+            let req = Arc::clone(&req);
+            block_on_runtime(self.runtime().tokio_handle(), async move {
+                with_rpc_timeout(STATS_RPC_TIMEOUT, async move {
+                    rpc.invoke_in_dc(dc, &*req).await
+                })
+                .await
             })
-            .await
-        })
+        };
+        let answer = ask(target_dc);
+        // The statistics of this channel live elsewhere (`channelFull.stats_dc`), and nobody has
+        // told it yet.
+        let moved = answer.as_ref().err().and_then(|raw| {
+            let error = tg_api::RpcError::find_in_text(raw)?;
+            let dc = error.name.strip_prefix("STATS_MIGRATE");
+            dc.and(error.value).and_then(|dc| i32::try_from(dc).ok())
+        });
+        let Some(dc) = moved.filter(|&dc| dc != target_dc) else {
+            return answer;
+        };
+        if let Some(peer) = self.stats_target() {
+            self.set_stats_dc_id(PeerId(peer.0), dc);
+        }
+        ask(dc)
     }
 
     fn stats_dc_for(&self, peer_id: DataPeerId) -> Option<i32> {
@@ -665,12 +694,6 @@ impl LiveSession {
             .lock()
             .ok()
             .and_then(|g| g.stats_dc_by_peer.get(&peer_id).copied())
-    }
-
-    fn remember_last_stats_dc(&self, dc_id: Option<i32>) {
-        if let Ok(mut g) = stats_state_for(self).lock() {
-            g.last_stats_dc = dc_id;
-        }
     }
 
     /// Resolves a `StatsGraphAsync` token via `stats.loadAsyncGraph(token, x = None)`.
@@ -743,10 +766,7 @@ impl LiveSession {
     fn resolve_broadcast_channel(
         &self,
     ) -> Result<(DataPeerId, tl_enums::InputChannel, PeerDisplayInfo), String> {
-        let explicit = stats_state_for(self)
-            .lock()
-            .ok()
-            .and_then(|g| g.target_peer);
+        let explicit = self.stats_target();
         self.read_session_stats(|s| {
             let pick = explicit
                 .and_then(|pid| s.peer(pid))
@@ -768,10 +788,7 @@ impl LiveSession {
     fn resolve_megagroup_channel(
         &self,
     ) -> Result<(DataPeerId, tl_enums::InputChannel, PeerDisplayInfo), String> {
-        let explicit = stats_state_for(self)
-            .lock()
-            .ok()
-            .and_then(|g| g.target_peer);
+        let explicit = self.stats_target();
         self.read_session_stats(|s| {
             let pick = explicit
                 .and_then(|pid| s.peer(pid))
@@ -802,10 +819,7 @@ impl LiveSession {
         ),
         String,
     > {
-        let explicit = stats_state_for(self)
-            .lock()
-            .ok()
-            .and_then(|g| g.target_peer);
+        let explicit = self.stats_target();
         self.read_session_stats(|s| {
             let pick = explicit
                 .and_then(|pid| s.peer(pid))
@@ -834,10 +848,7 @@ impl LiveSession {
     fn resolve_bot_peer(
         &self,
     ) -> Result<(DataPeerId, tl_enums::InputPeer, PeerDisplayInfo), String> {
-        let explicit = stats_state_for(self)
-            .lock()
-            .ok()
-            .and_then(|g| g.target_peer);
+        let explicit = self.stats_target();
         self.read_session_stats(|s| {
             let pick = explicit
                 .and_then(|pid| s.peer(pid))
@@ -961,7 +972,23 @@ impl LiveSession {
     }
 }
 
+/// Whether the server did not answer, or could not: the same question may work later.
+fn has_no_answer(raw: &str) -> bool {
+    match tg_api::RpcError::find_in_text(raw) {
+        Some(error) => error.code >= 500 || error.is_flood_error(),
+        None => raw.contains("timed out"),
+    }
+}
+
 impl StatsBackend for LiveSession {
+    fn run_stats_later(&self, job: StatsJob) -> Option<StatsJob> {
+        let target = self.stats_target();
+        self.run_with_session(None, job, move |job, live| {
+            live.stats_target = Some(target);
+            job(live);
+        })
+    }
+
     fn stats_peer_kind(&self) -> Option<StatsPeerKind> {
         let target = self.stats_target_peer();
         Some(self.read_session_stats(|s| {
@@ -981,7 +1008,6 @@ impl StatsBackend for LiveSession {
     fn channel_statistics(&self) -> Result<ChannelStatsBundle, String> {
         let (peer_id, input_channel, peer_info) = self.resolve_broadcast_channel()?;
         let dc_id = self.stats_dc_for(peer_id);
-        self.remember_last_stats_dc(dc_id);
 
         let req = tl_fns::stats::GetBroadcastStats {
             dark: false,
@@ -989,6 +1015,7 @@ impl StatsBackend for LiveSession {
         };
         let tl_enums::stats::BroadcastStats::BroadcastStats(resp) =
             self.invoke_stats_rpc(dc_id, req)?;
+        let dc_id = self.stats_dc_for(peer_id);
 
         let (mut stats, recent_interactions) = broadcast_stats_from_tl(&resp);
         self.hydrate_channel_graphs(dc_id, &mut stats);
@@ -1041,7 +1068,6 @@ impl StatsBackend for LiveSession {
     fn supergroup_statistics(&self) -> Result<SupergroupStatsBundle, String> {
         let (peer_id, input_channel, peer_info) = self.resolve_megagroup_channel()?;
         let dc_id = self.stats_dc_for(peer_id);
-        self.remember_last_stats_dc(dc_id);
 
         let req = tl_fns::stats::GetMegagroupStats {
             dark: false,
@@ -1049,6 +1075,7 @@ impl StatsBackend for LiveSession {
         };
         let tl_enums::stats::MegagroupStats::MegagroupStats(resp) =
             self.invoke_stats_rpc(dc_id, req)?;
+        let dc_id = self.stats_dc_for(peer_id);
 
         let users = self.write_session_stats(|s| {
             apply_tl_users_and_chats(s, &resp.users, &[]);
@@ -1068,7 +1095,6 @@ impl StatsBackend for LiveSession {
     fn message_statistics(&self, message_id: i32) -> Result<MessageStatsBundle, String> {
         let (peer_id, input_channel, peer_info) = self.resolve_broadcast_channel()?;
         let dc_id = self.stats_dc_for(peer_id);
-        self.remember_last_stats_dc(dc_id);
 
         let req = tl_fns::stats::GetMessageStats {
             dark: false,
@@ -1077,6 +1103,7 @@ impl StatsBackend for LiveSession {
         };
         let tl_enums::stats::MessageStats::MessageStats(resp) =
             self.invoke_stats_rpc(dc_id, req)?;
+        let dc_id = self.stats_dc_for(peer_id);
         let message_interaction_graph =
             self.resolve_async_graph(dc_id, statistical_graph_from_tl(&resp.views_graph));
         let reactions_by_emotion_graph = self.resolve_async_graph(
@@ -1155,6 +1182,8 @@ impl StatsBackend for LiveSession {
                 Ok(tl_enums::stats::PublicForwards::PublicForwards(pf)) => {
                     self.parse_public_forwards(pf)
                 }
+                // All forwards would count as private.
+                Err(err) if has_no_answer(&err) => return Err(err),
                 Err(err) => {
                     debug!(message_id, error = %err, "stats.getMessagePublicForwards failed");
                     (0, Vec::new(), String::new())
@@ -1198,7 +1227,6 @@ impl StatsBackend for LiveSession {
         let (peer_id, input_peer, _input_channel, _is_mg, peer_info) =
             self.resolve_any_channel()?;
         let dc_id = self.stats_dc_for(peer_id);
-        self.remember_last_stats_dc(dc_id);
 
         let req = tl_fns::stats::GetStoryStats {
             dark: false,
@@ -1206,6 +1234,7 @@ impl StatsBackend for LiveSession {
             id: story_id,
         };
         let tl_enums::stats::StoryStats::StoryStats(resp) = self.invoke_stats_rpc(dc_id, req)?;
+        let dc_id = self.stats_dc_for(peer_id);
         let message_interaction_graph =
             self.resolve_async_graph(dc_id, statistical_graph_from_tl(&resp.views_graph));
         let reactions_by_emotion_graph = self.resolve_async_graph(
@@ -1247,6 +1276,7 @@ impl StatsBackend for LiveSession {
                 Ok(tl_enums::stats::PublicForwards::PublicForwards(pf)) => {
                     self.parse_public_forwards(pf)
                 }
+                Err(err) if has_no_answer(&err) => return Err(err),
                 Err(err) => {
                     debug!(story_id, error = %err, "stats.getStoryPublicForwards failed");
                     (0, Vec::new(), String::new())
@@ -1294,10 +1324,7 @@ impl StatsBackend for LiveSession {
         if zoom_token.is_empty() {
             return Err("Chart does not support remote zoom".to_owned());
         }
-        let dc_id = stats_state_for(self)
-            .lock()
-            .ok()
-            .and_then(|g| g.last_stats_dc);
+        let dc_id = self.graphs_dc();
         let x = if x_timestamp > 0.0 && x_timestamp.is_finite() {
             Some(x_timestamp.round() as i64)
         } else {
@@ -1378,12 +1405,11 @@ impl StatsBackend for LiveSession {
     fn channel_earn(&self) -> Result<ChannelEarnBundle, String> {
         let (peer_id, input_peer, input_channel, _is_mg, peer_info) = self.resolve_any_channel()?;
         let dc_id = self.stats_dc_for(peer_id);
-        self.remember_last_stats_dc(dc_id);
 
         // TON ad revenue (`payments.getStarsRevenueStats(ton = true)`, Layer 233 successor to
         // `stats.getBroadcastRevenueStats`).
         let ton_res = self.invoke_stats_rpc(
-            dc_id,
+            None,
             tl_fns::payments::GetStarsRevenueStats {
                 dark: false,
                 ton: true,
@@ -1392,13 +1418,22 @@ impl StatsBackend for LiveSession {
         );
         // Stars revenue (`payments.getStarsRevenueStats(ton = false)`).
         let stars_res = self.invoke_stats_rpc(
-            dc_id,
+            None,
             tl_fns::payments::GetStarsRevenueStats {
                 dark: false,
                 ton: false,
                 peer: input_peer.clone(),
             },
         );
+
+        // Without an answer the page would show half of the money as if there was no more.
+        for answer in [&ton_res, &stars_res] {
+            if let Err(raw) = answer
+                && has_no_answer(raw)
+            {
+                return Err(raw.clone());
+            }
+        }
 
         let (mut ton, can_view_currency, ton_withdrawal_enabled) = match ton_res {
             Ok(tl_enums::payments::StarsRevenueStats::StarsRevenueStats(d)) => {
@@ -1532,11 +1567,10 @@ impl StatsBackend for LiveSession {
     fn bot_earn(&self) -> Result<BotEarnBundle, String> {
         let (peer_id, input_peer, peer_info) = self.resolve_bot_peer()?;
         let dc_id = self.stats_dc_for(peer_id);
-        self.remember_last_stats_dc(dc_id);
 
         let tl_enums::payments::StarsRevenueStats::StarsRevenueStats(stats_resp) = self
             .invoke_stats_rpc(
-                dc_id,
+                None,
                 tl_fns::payments::GetStarsRevenueStats {
                     dark: false,
                     ton: false,
@@ -1627,10 +1661,7 @@ impl StatsBackend for LiveSession {
         if token.is_empty() {
             return Err("Async graph token is empty.".to_owned());
         }
-        let dc_id = stats_state_for(self)
-            .lock()
-            .ok()
-            .and_then(|g| g.last_stats_dc);
+        let dc_id = self.graphs_dc();
         let req = tl_fns::stats::LoadAsyncGraph {
             token: token.to_owned(),
             x: None,

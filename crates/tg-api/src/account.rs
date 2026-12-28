@@ -524,13 +524,18 @@ impl CloudPasswordManager {
     }
 
     /// Cancels a pending unconfirmed 2FA recovery email (`account.cancelPasswordEmail`,
-    /// `api/api_cloud_password.cpp:109-126`). Always reloads state afterward.
+    /// `api/api_cloud_password.cpp:109-126`). Always reloads state afterward; an error while the
+    /// email still waits for its code.
     pub async fn cancel_password_email<C: RpcClient>(
         &mut self,
         rpc: &C,
     ) -> Result<CloudPasswordState, ApiError> {
-        let _ = rpc.invoke(&tl_fns::account::CancelPasswordEmail).await;
-        self.reload(rpc).await
+        let cancelled = rpc.invoke(&tl_fns::account::CancelPasswordEmail).await;
+        let state = self.reload(rpc).await?;
+        match cancelled {
+            Err(error) if !state.unconfirmed_pattern.is_empty() => Err(map_rpc(error)),
+            _ => Ok(state),
+        }
     }
 
     /// Requests a 2FA password recovery email code (`auth.requestPasswordRecovery`,

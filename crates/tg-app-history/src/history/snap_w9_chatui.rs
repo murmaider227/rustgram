@@ -224,7 +224,6 @@ fn tgb3136_previews() {
             now,
             false,
             false,
-            true,
             &palette,
             &dialog_colors,
         );

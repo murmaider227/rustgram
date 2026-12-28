@@ -1877,8 +1877,10 @@ pub struct ActiveEmojiStatus {
 }
 
 /// Complete snapshot of Business & Premium state loaded into the host.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BusinessOverviewSnapshot {
+    /// Parts the server did not tell. Their fields here are empty or old.
+    pub missing: Vec<BusinessFeatureKey>,
     /// Profile display name (synthetic).
     pub account_name: String,
     /// Account username without `@`.

@@ -958,6 +958,18 @@ impl StoriesStore {
         }
     }
 
+    /// Whether the stories of `peer_id` are on their way.
+    #[must_use]
+    pub fn is_requesting_peer(&self, peer_id: PeerId) -> bool {
+        self.requesting_peer_stories.contains(&peer_id)
+    }
+
+    /// Whether a page of the people who saw a story is on its way.
+    #[must_use]
+    pub const fn is_loading_views(&self) -> bool {
+        self.views_request_in_flight
+    }
+
     /// Marks `stories.getPeerStories` as failed, removing `peer_id` from both strips.
     pub fn fail_peer_stories(&mut self, peer_id: PeerId) {
         self.requesting_peer_stories.remove(&peer_id);

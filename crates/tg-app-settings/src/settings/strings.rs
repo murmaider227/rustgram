@@ -351,3 +351,6 @@ pub const LANG_TEST_PSEUDO_TOAST: &str = "Switched tg-lang to #TEST_X pseudo-loc
 /// Scale controls Rustgram copy.
 pub const SCALE_DEFAULT_TITLE: &str = "Default interface scale";
 pub const SCALE_PREVIEW_SENDER: &str = "Alex Rivera";
+
+/// Something the server did not send; it is asked for again.
+pub const READ_FAILED: &str = "Not loaded. Trying again soon.";

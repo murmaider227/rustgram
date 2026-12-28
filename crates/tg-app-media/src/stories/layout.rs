@@ -513,30 +513,16 @@ pub fn format_temperature(millicelsius: i32, celsius: bool) -> String {
 /// (`media_stories_header.cpp:204-246`).
 #[must_use]
 pub fn format_story_timestamp(when: TimeId, now: TimeId) -> String {
-    let diff = (now - when).max(0);
-    let minutes = diff / 60;
+    let ago = now.saturating_sub(when).max(0);
+    let (minutes, hours) = (ago / 60, ago / 3600);
     if minutes == 0 {
-        return "just now".to_owned();
-    }
-    if minutes < 60 {
-        return format!("{minutes}m ago");
-    }
-    let hours = diff / 3600;
-    if hours < 12 {
-        return format!("{hours}h ago");
-    }
-    let when_day = when.div_euclid(86_400);
-    let now_day = now.div_euclid(86_400);
-    let tod = when.rem_euclid(86_400);
-    let hh = tod / 3600;
-    let mm = (tod % 3600) / 60;
-    if when_day == now_day {
-        format!("today at {hh:02}:{mm:02}")
-    } else if when_day + 1 == now_day {
-        format!("yesterday at {hh:02}:{mm:02}")
+        tg_lang::tr::lng_mediaview_just_now()
+    } else if minutes < 60 {
+        tg_lang::tr::lng_mediaview_minutes_ago(minutes)
+    } else if hours < 12 {
+        tg_lang::tr::lng_mediaview_hours_ago(hours)
     } else {
-        let days_ago = (now_day - when_day).max(2);
-        format!("{days_ago}d ago")
+        tg_app_core::dates::near_date_time_at(when, now)
     }
 }
 

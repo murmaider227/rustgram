@@ -355,6 +355,7 @@ fn make_live_rich_harness() -> (
 
 #[test]
 fn live_send_and_edit_rich_message_request_shape_with_fake_rpc() {
+    let _background = crate::window_waits::as_background();
     let (self_uid, peer_uid, peer_id, fake, _rt, mut live) = make_live_rich_harness();
 
     // 1. Author a rich document via EditorState and serialize with FinalSubmit + InMemoryMediaResolver.

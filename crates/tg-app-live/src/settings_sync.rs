@@ -252,6 +252,10 @@ pub fn upload_profile_photo_live(
     };
 
     live.write_session(|s| {
+        // First the photo: whoever sees the new one can open and delete it.
+        if let Some(photo) = tg_api::convert::photo_from_tl(&resp.photo) {
+            s.cache_photo(photo);
+        }
         apply_tl_users_and_chats(s, &resp.users, &[]);
     });
 
@@ -508,6 +512,20 @@ pub fn auto_download_from_stored(
 /// Lazily loads server auto-download presets via `account.getAutoDownloadSettings` and
 /// returns the active [`AutoDownloadSettings`].
 pub fn fetch_auto_download_live(live: &LiveSession) -> AutoDownloadSettings {
+    if !crate::box_work::may_wait() {
+        let known = live.cache.lock().map(|c| {
+            let known = c.auto_download_loaded || c.auto_download_fetching;
+            (known, c.auto_download.clone())
+        });
+        let (known, cached) = known.unwrap_or_default();
+        if !known {
+            live.spawn_settings_read(SettingsRead::AutoDownload, |live, _| {
+                let _ = fetch_auto_download_live(live);
+                Ok(())
+            });
+        }
+        return cached;
+    }
     // While one request is in flight (the startup warm-up sends it), other callers get the
     // cached values instead of a second request that would block the UI thread until the
     // connection is ready; the window repaints when the reply is applied.
@@ -544,6 +562,10 @@ pub fn fetch_auto_download_live(live: &LiveSession) -> AutoDownloadSettings {
 
     match live.invoke_rpc(tl_fns::account::GetAutoDownloadSettings {}) {
         Ok(tl_enums::account::AutoDownloadSettings::AutoDownloadSettings(resp)) => {
+            // A change made meanwhile is newer.
+            let (from_tdata, cached) = live.cache.lock().map_or((from_tdata, cached), |c| {
+                (c.auto_download_from_tdata, c.auto_download.clone())
+            });
             let tl_enums::AutoDownloadSettings::AutoDownloadSettings(low_tl) = resp.low;
             let tl_enums::AutoDownloadSettings::AutoDownloadSettings(med_tl) = resp.medium;
             let tl_enums::AutoDownloadSettings::AutoDownloadSettings(high_tl) = resp.high;
@@ -599,9 +621,10 @@ pub fn save_auto_download_live(live: &mut LiveSession, settings: AutoDownloadSet
         high: preset == AutoDownloadPreset::High,
         settings: auto_download_to_tl(&settings),
     };
-    if let Err(err) = live.invoke_rpc(req) {
-        debug!(error = %err, "account.saveAutoDownloadSettings failed");
-    }
+    // They hold on this computer whatever the server says.
+    live.queue_background_rpc(req, |error| {
+        debug!(%error, "account.saveAutoDownloadSettings failed");
+    });
     if let Ok(mut c) = live.cache.lock() {
         c.auto_download_loaded = true;
         c.auto_download_from_tdata = true;
@@ -704,24 +727,26 @@ pub fn set_content_settings_live(
     Ok(())
 }
 
-/// Fetches combined global privacy (`account.getGlobalPrivacySettings`), default auto-delete
-/// TTL (`messages.getDefaultHistoryTTL`), and sensitive content (`account.getContentSettings`).
+/// Combined global privacy (`account.getGlobalPrivacySettings`), default auto-delete TTL
+/// (`messages.getDefaultHistoryTTL`), and sensitive content (`account.getContentSettings`): what
+/// is known, and read in the background when it is not.
 pub fn fetch_global_privacy_live(live: &LiveSession) -> GlobalPrivacySettings {
-    let cached = live
-        .cache
-        .lock()
-        .ok()
-        .filter(|c| c.global_privacy_loaded)
-        .map(|c| c.global_privacy.clone());
-    if let Some(gp) = cached {
-        return gp;
+    if !live.cache.lock().is_ok_and(|c| c.global_privacy_loaded) {
+        live.read_setting(SettingsRead::GlobalPrivacy, load_global_privacy);
     }
+    live.cache
+        .lock()
+        .map(|c| c.global_privacy.clone())
+        .unwrap_or_default()
+}
 
+/// The three requests of [`fetch_global_privacy_live`] go out together. The settings are known only
+/// when all of them came: they are saved together.
+fn load_global_privacy(live: &LiveSession, ticket: ReadTicket) -> Result<(), String> {
     let mut out = GlobalPrivacySettings::default();
     let mut extra = GlobalPrivacyExtra::default();
+    let mut failed = None;
 
-    // The three requests go out together: the Privacy section's first frame waits for one round
-    // trip instead of three.
     let rpc = live.runtime().rpc().clone();
     let (global, ttl, content) = block_on_runtime(live.runtime().tokio_handle(), async move {
         let global = spawn_rpc(
@@ -758,7 +783,7 @@ pub fn fetch_global_privacy_live(live: &LiveSession) -> GlobalPrivacySettings {
             extra.disallowed_gifts = resp.disallowed_gifts;
         }
         Err(err) => {
-            debug!(error = %err, "account.getGlobalPrivacySettings failed");
+            failed = Some(err);
         }
     }
 
@@ -767,7 +792,7 @@ pub fn fetch_global_privacy_live(live: &LiveSession) -> GlobalPrivacySettings {
             out.global_ttl_seconds = resp.period.max(0);
         }
         Err(err) => {
-            debug!(error = %err, "messages.getDefaultHistoryTTL failed");
+            failed = Some(err);
         }
     }
 
@@ -777,16 +802,21 @@ pub fn fetch_global_privacy_live(live: &LiveSession) -> GlobalPrivacySettings {
             out.sensitive_can_change = resp.sensitive_can_change;
         }
         Err(err) => {
-            debug!(error = %err, "account.getContentSettings failed");
+            failed = Some(err);
         }
     }
 
-    if let Ok(mut c) = live.cache.lock() {
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    if let Ok(mut c) = live.cache.lock()
+        && c.settings_reads.is_current(ticket)
+    {
         c.global_privacy_loaded = true;
-        c.global_privacy = out.clone();
+        c.global_privacy = out;
         c.global_privacy_extra = Some(extra);
     }
-    out
+    Ok(())
 }
 
 /// Saves changed global privacy fields across `account.setGlobalPrivacySettings`,
@@ -795,6 +825,7 @@ pub fn save_global_privacy_live(
     live: &mut LiveSession,
     settings: GlobalPrivacySettings,
 ) -> Result<(), String> {
+    // The settings the server has, not the ones a page was drawn with, are changed.
     let (was_loaded, prev, extra) = live
         .cache
         .lock()
@@ -914,7 +945,7 @@ pub fn save_global_privacy_live(
             }
             Err(_) => {
                 warn!("account.setGlobalPrivacySettings timed out");
-                refused = Some("timed out".to_owned());
+                refused = Some("request timed out".to_owned());
             }
         }
     }
@@ -954,8 +985,17 @@ pub fn save_global_privacy_live(
     }
 
     if let Ok(mut c) = live.cache.lock() {
+        c.settings_reads.invalidate(SettingsRead::GlobalPrivacy);
         c.global_privacy_loaded = true;
         c.global_privacy = effective;
+        if refused
+            .as_deref()
+            .is_some_and(crate::session::got_no_answer)
+        {
+            // The server may have changed them all the same: it is asked.
+            c.global_privacy_loaded = false;
+            c.settings_reads.forget(SettingsRead::GlobalPrivacy);
+        }
     }
     live.bridge.state().notify_ui();
     refused.map_or(Ok(()), Err)
@@ -1114,15 +1154,17 @@ pub fn fetch_scope_notify_live(live: &LiveSession, scope: NotifyScope) -> ScopeN
     }
     live.spawn_settings_read(
         SettingsRead::ScopeNotifications(scope),
-        move |live, ticket| {
-            load_scope_notify(live, scope, ticket);
-        },
+        move |live, ticket| load_scope_notify(live, scope, ticket),
     );
     last.unwrap_or_default()
 }
 
 /// The background part of [`fetch_scope_notify_live`]: both requests go out at once.
-fn load_scope_notify(live: &LiveSession, scope: NotifyScope, ticket: ReadTicket) {
+fn load_scope_notify(
+    live: &LiveSession,
+    scope: NotifyScope,
+    ticket: ReadTicket,
+) -> Result<(), String> {
     let need_exceptions = live
         .cache
         .lock()
@@ -1161,25 +1203,16 @@ fn load_scope_notify(live: &LiveSession, scope: NotifyScope, ticket: ReadTicket)
         c.settings_reads.is_current(ticket) && !c.scope_notify_loaded.contains(&scope)
     });
     if !current {
-        return;
+        return Ok(());
     }
 
     let now = now_unix_i32();
-    let mut parsed = match settings {
-        Ok(tl_enums::PeerNotifySettings::PeerNotifySettings(resp)) => {
-            let parsed = notify_settings_from_tl(&resp);
-            let data = peer_notify_settings_from_tl(
-                &tl_enums::PeerNotifySettings::PeerNotifySettings(resp),
-            );
-            let data_scope = notify_scope_to_data_scope(scope);
-            live.write_session(|session| session.set_notify_default(data_scope, Some(data), now));
-            parsed
-        }
-        Err(err) => {
-            debug!(?scope, error = %err, "account.getNotifySettings failed");
-            ScopeNotifySettings::default()
-        }
-    };
+    let tl_enums::PeerNotifySettings::PeerNotifySettings(resp) = settings?;
+    let mut parsed = notify_settings_from_tl(&resp);
+    let data =
+        peer_notify_settings_from_tl(&tl_enums::PeerNotifySettings::PeerNotifySettings(resp));
+    let data_scope = notify_scope_to_data_scope(scope);
+    live.write_session(|session| session.set_notify_default(data_scope, Some(data), now));
     match exceptions {
         Some(Ok(updates)) => apply_notify_exceptions_updates(live, updates, now),
         Some(Err(err)) => debug!(?scope, error = %err, "account.getNotifyExceptions failed"),
@@ -1195,6 +1228,63 @@ fn load_scope_notify(live: &LiveSession, scope: NotifyScope, ticket: ReadTicket)
         c.notify_exceptions_loaded.insert(scope);
         c.scope_notify.insert(scope, parsed);
         c.notify_settings_version = c.notify_settings_version.wrapping_add(1);
+    }
+    Ok(())
+}
+
+/// Notifications of a scope or of one chat in it were not changed: what is shown is read again.
+fn scope_not_changed(live: &LiveSession, scope: NotifyScope, error: String) {
+    live.unread_after_queue(SettingsRead::ScopeNotifications(scope));
+    live.tell_setting_failed(error);
+}
+
+/// The notifications of one chat before a change, and what they were changed to.
+struct ChatNotify {
+    before: DataPeerNotifySettings,
+    was_muted: bool,
+    was_exception: bool,
+    sent: DataPeerNotifySettings,
+}
+
+/// The settings of a chat and whether it is muted.
+fn chat_notify(live: &LiveSession, peer: DataPeerId) -> (DataPeerNotifySettings, bool) {
+    live.read_session(|session| {
+        let settings = session.peer(peer).map(|p| p.common().notify.clone());
+        let muted = session.history(peer).is_some_and(|history| history.muted);
+        (settings.unwrap_or_default(), muted)
+    })
+}
+
+impl ChatNotify {
+    fn new(live: &LiveSession, peer: DataPeerId, sent: DataPeerNotifySettings) -> Self {
+        let (before, was_muted) = chat_notify(live, peer);
+        let was_exception = live
+            .cache
+            .lock()
+            .is_ok_and(|c| c.notify_exception_peers.contains(&peer));
+        Self {
+            before,
+            was_muted,
+            was_exception,
+            sent,
+        }
+    }
+}
+
+fn put_chat_notify_back(live: &LiveSession, peer: DataPeerId, change: ChatNotify) {
+    if chat_notify(live, peer).0 != change.sent {
+        return;
+    }
+    live.write_session(|session| {
+        if let Some(peer) = session.peer_mut(peer) {
+            peer.common_mut().notify = change.before;
+        }
+        session.set_history_muted(peer, change.was_muted);
+    });
+    if !change.was_exception
+        && let Ok(mut c) = live.cache.lock()
+    {
+        c.notify_exception_peers.remove(&peer);
     }
 }
 
@@ -1218,15 +1308,28 @@ pub fn save_scope_notify_live(
         })
         .unwrap_or_default();
 
-    // tdesktop applies notify settings locally and sends them without waiting, with no
-    // rollback (`Data::NotifySettings::defaultUpdate` / `update`): every request below goes
-    // through the ordered background queue (TGB-3104).
+    // tdesktop applies notify settings locally and sends them without waiting
+    // (`Data::NotifySettings::defaultUpdate` / `update`): every request below goes through the
+    // ordered background queue (TGB-3104). A failure is told, and the settings are read again.
+    let not_changed = || {
+        let live = live.clone();
+        move |error| scope_not_changed(&live, scope, error)
+    };
+    // The exceptions are read as a list: a chat that is not in it keeps what it has here. So its own
+    // settings go back first, unless they were changed again.
+    let chat_not_changed = |peer: DataPeerId, before: ChatNotify| {
+        let live = live.clone();
+        move |error| {
+            put_chat_notify_back(&live, peer, before);
+            scope_not_changed(&live, scope, error);
+        }
+    };
     live.queue_background_rpc(
         tl_fns::account::UpdateNotifySettings {
             peer: notify_scope_to_tl(scope),
             settings: notify_settings_to_tl(&settings),
         },
-        move |error| warn!(?scope, %error, "account.updateNotifySettings (scope) failed"),
+        not_changed(),
     );
     let data_scope = notify_scope_to_data_scope(scope);
     let data_default = scope_settings_to_data(&settings);
@@ -1266,9 +1369,14 @@ pub fn save_scope_notify_live(
                     },
                 ),
             };
-            live.queue_background_rpc(req, move |error| {
-                warn!(peer = raw_peer_id, %error, "account.updateNotifySettings (exception) failed");
-            });
+            let data_peer = to_data_peer(pid);
+            let sent = DataPeerNotifySettings {
+                mute_until: Some(mute_until),
+                sound: (!exc.sound.is_empty()).then(|| exc.sound.clone()),
+                ..chat_notify(live, data_peer).0
+            };
+            let before = ChatNotify::new(live, data_peer, sent);
+            live.queue_background_rpc(req, chat_not_changed(data_peer, before));
         }
         let data_peer = to_data_peer(pid);
         live.write_session(|session| {
@@ -1306,9 +1414,9 @@ pub fn save_scope_notify_live(
                     },
                 ),
             };
-            live.queue_background_rpc(req, move |error| {
-                warn!(peer = removed_id, %error, "account.updateNotifySettings (reset exception) failed");
-            });
+            let data_peer = to_data_peer(pid);
+            let before = ChatNotify::new(live, data_peer, DataPeerNotifySettings::default());
+            live.queue_background_rpc(req, chat_not_changed(data_peer, before));
         }
         let data_peer = to_data_peer(pid);
         live.write_session(|session| {

@@ -14,19 +14,24 @@ pub mod colors;
 pub mod communities_mock;
 pub mod community;
 pub mod cover;
+mod cover_look;
 pub mod downloads;
 pub mod global_media;
+mod hours;
 pub mod media;
 pub mod members;
 pub mod mock;
 pub mod mute_menu;
+mod my_page;
 pub mod peer_mgmt_mock;
 pub mod profile_controls;
 pub mod profile_extras_mock;
 pub mod profile_tabs;
 mod profile_work;
 pub mod reactions_list;
+mod saved_page;
 pub mod similar_channels;
+mod story_grid;
 pub mod strings;
 pub mod top_bar;
 pub use tg_app_core::info::values;
@@ -36,6 +41,8 @@ pub mod wrap_widget;
 mod tests;
 #[cfg(test)]
 mod tests_media_pages;
+#[cfg(test)]
+mod tests_own_page;
 #[cfg(test)]
 mod tests_profile_work;
 #[cfg(test)]
@@ -65,7 +72,7 @@ pub use balance_pill::{
 };
 pub use birthday_effect::{
     BIRTHDAY_EFFECT_DURATION_SECS, CONFETTI_PALETTE, ProfileBirthdayEffect, birthday_age,
-    current_utc_ymd, is_birthday_today,
+    current_local_ymd, is_birthday_today,
 };
 pub use colors::InfoColors;
 pub use cover::{CoverAction, ProfileCover};
@@ -77,6 +84,7 @@ pub use global_media::{
 pub use media::{MediaDateSection, MediaListAction, MediaListWidget, MediaProvider};
 pub use members::{CommonGroupsSection, MembersAction, MembersSection};
 pub use mock::{ForwardRecord, MockBackend, SubmittedReport, mock_peers};
+pub use my_page::MyProfilePart;
 pub use profile_controls::{
     PersonalChannelAction, PersonalChannelSection, ReportProfilePhotoDraft,
     ReportProfilePhotoOutcome, SuggestBirthdayDraft, SuggestBirthdayOutcome,
@@ -187,7 +195,11 @@ impl InfoWidget {
 
 fn info_tab_to_shared(tab: &InfoTab) -> SharedMediaTab {
     match tab {
-        InfoTab::Overview | InfoTab::Media | InfoTab::Downloads => SharedMediaTab::PhotosVideos,
+        InfoTab::Overview
+        | InfoTab::Media
+        | InfoTab::Downloads
+        | InfoTab::MyProfile
+        | InfoTab::Person => SharedMediaTab::PhotosVideos,
         InfoTab::Files => SharedMediaTab::Files,
         InfoTab::Links => SharedMediaTab::Links,
     }

@@ -31,6 +31,8 @@ use crate::chat_helpers::emoji_list_widget::{
 };
 use crate::chat_helpers::gift_box_pack::{GiftBoxPack, GiftBoxPackKind};
 use crate::chat_helpers::paint_helper_icon;
+use tg_app_core::history::backend::ListState;
+use tg_app_core::info::later::read_list;
 use tg_app_core::stand_in::theme::Palette;
 
 /// Sticker grid columns in the 345px panel (`floor((345 - 22) / 64) = 5`).
@@ -521,6 +523,8 @@ pub struct StickersListWidget {
     old_featured_total_count: Option<i32>,
     old_featured_exhausted: bool,
     old_featured_error: Option<String>,
+    /// The next page of older sets is on its way: it is asked for until it is here.
+    old_featured_waits: bool,
     columns: usize,
     // Search row emoji group + header remove-set confirmation + footer settings button.
     active_group: Option<usize>,
@@ -760,9 +764,19 @@ impl StickersListWidget {
 
     /// Loads the next page of older featured sticker sets via `messages.getOldFeaturedStickers`.
     pub fn load_more_old_featured(&mut self, backend: &dyn ChatHelpersBackend) {
-        match backend
-            .load_old_featured_stickers(self.old_featured_next_offset, OLD_FEATURED_LOAD_LIMIT)
-        {
+        let offset = self.old_featured_next_offset;
+        let (page, state) = read_list(
+            || backend.load_old_featured_stickers(offset, OLD_FEATURED_LOAD_LIMIT),
+            Result::is_err,
+            || backend.old_featured_state(offset, OLD_FEATURED_LOAD_LIMIT),
+        );
+        self.old_featured_waits = state != ListState::Ready;
+        match page {
+            Err(_) if state == ListState::Loading => self.old_featured_error = None,
+            Err(_) if state == ListState::Failed => {
+                self.old_featured_error =
+                    Some("The sets could not be loaded.\nTrying again soon.".to_owned());
+            }
             Ok(page) => {
                 for id in &page.set_ids {
                     if !self.old_featured_set_ids.contains(id) {
@@ -798,32 +812,31 @@ impl StickersListWidget {
         &mut self.media_cache
     }
 
-    /// Handles keyboard navigation (`Arrow` keys, `Enter`, `Escape`).
+    /// Escape takes back a question first, then clears the search; `false` when there is neither.
+    pub fn escape(&mut self) -> bool {
+        if std::mem::take(&mut self.confirm_clear_recent) {
+            self.clear_recent_error = None;
+            return true;
+        }
+        if self.confirm_remove_set.take().is_some() {
+            return true;
+        }
+        let searches = !self.search_query.is_empty() || self.active_group.is_some();
+        if searches {
+            self.search_query.clear();
+            self.active_group = None;
+            self.clear_remote_search_state();
+            self.focused_index = None;
+        }
+        searches
+    }
+
+    /// Handles keyboard navigation (`Arrow` keys, `Enter`).
     pub fn handle_keyboard(
         &mut self,
         ctx: &egui::Context,
         backend: &mut dyn ChatHelpersBackend,
     ) -> (bool, Option<StickersListEvent>) {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.confirm_clear_recent {
-                self.confirm_clear_recent = false;
-                self.clear_recent_error = None;
-                return (true, None);
-            }
-            if self.confirm_remove_set.is_some() {
-                self.confirm_remove_set = None;
-                return (true, None);
-            }
-            if !self.search_query.is_empty() || self.active_group.is_some() {
-                self.search_query.clear();
-                self.active_group = None;
-                self.clear_remote_search_state();
-                self.focused_index = None;
-                return (true, None);
-            }
-            return (false, None);
-        }
-
         let left = ctx.input(|i| i.key_pressed(Key::ArrowLeft));
         let right = ctx.input(|i| i.key_pressed(Key::ArrowRight));
         let up = ctx.input(|i| i.key_pressed(Key::ArrowUp));
@@ -1223,7 +1236,19 @@ impl StickersListWidget {
                                                     .color(palette.attention_fg),
                                             );
                                         }
-                                        if !self.old_featured_exhausted {
+                                        if self.old_featured_waits {
+                                            self.load_more_old_featured(backend);
+                                        }
+                                        if self.old_featured_waits {
+                                            ui.add_space(6.0);
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(tr::lng_contacts_loading())
+                                                        .size(12.0)
+                                                        .color(palette.window_sub_text_fg),
+                                                );
+                                            });
+                                        } else if !self.old_featured_exhausted {
                                             ui.add_space(6.0);
                                             let btn_text = match self.old_featured_total_count {
                                                 Some(total)

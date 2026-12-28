@@ -832,7 +832,7 @@ fn live_resale_auctions_and_crafting_rpcs() {
             updates: empty_updates(),
         }),
     );
-    live.buy_resale_star_gift("AuroraGem-10", "", false, "Nice!")
+    live.buy_resale_star_gift("AuroraGem-10", "", CreditsAmount::stars(450), "Nice!")
         .expect("buy_resale_star_gift");
 
     // 2. Auctions: active auctions, single state, acquired gifts, place bid

@@ -7,6 +7,7 @@
 //! and `Telegram/SourceFiles/boxes/filters/edit_filter_links.cpp`.
 
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use tg_app_core::user_error;
 use tg_core::CoreSettings;
 use tg_core::settings::ChatsFiltersTabsMode;
 use tg_lang::tr;
@@ -17,17 +18,20 @@ use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
 use super::folder_links::{
-    FolderLinksAction, FolderLinksBoxState, folder_tag_color32, paint_folder_color_swatch,
+    FolderLinksAction, FolderLinksBoxState, FolderLinksView, LinksAsk, folder_tag_color32,
+    paint_folder_color_swatch,
 };
 
 use super::backend::{
-    ChatFolder, FOLDER_TAG_COLORS, FolderIcon, MAX_FOLDER_TITLE_LEN, SettingsBackend,
+    ChatFolder, FOLDER_TAG_COLORS, FolderIcon, FolderInviteLink, MAX_FOLDER_TITLE_LEN,
+    SettingsBackend, SettingsQueue, SettingsRead,
 };
 use super::strings;
 use super::widgets::{
     paint_tinted_icon, settings_card, settings_checkbox_row, settings_divider, settings_radio_row,
     settings_row_pad_x, settings_toggle_row, subsection_title,
 };
+use super::work::{self, CARD, Page, PageWork, Task};
 
 /// Number of icons per row in `Ui::FilterIconPanel` (`kIconsPerRow = 6`).
 pub const FILTER_ICON_PANEL_COLUMNS: usize = 6;
@@ -47,6 +51,314 @@ pub struct FoldersState {
     pub last_deleted: Option<ChatFolder>,
     /// Most recently exported shareable folder link `(folder_id, url)`.
     pub last_exported_link: Option<(i32, String)>,
+    /// A link that came: it is copied while the page is still there.
+    pub(super) to_copy: Option<String>,
+    work: PageWork<Self>,
+}
+
+const RESTORE: Task = ("restore", 0);
+const TAGS: Task = ("tags", 0);
+/// The form of a link: a new one or a changed one.
+const LINK: Task = ("link", 0);
+/// Checking a shared folder for new chats, and adding them.
+const NEW_CHATS: Task = ("new chats", 0);
+const LINKS: Task = ("links", 0);
+
+const fn deleting(folder: i32) -> Task {
+    ("delete", folder as i64)
+}
+
+impl Page for FoldersState {
+    fn work(&mut self) -> &mut PageWork<Self> {
+        &mut self.work
+    }
+
+    fn show_error(&mut self, task: Task, text: String) {
+        if task == CARD {
+            self.editor_error = Some(text);
+        } else if let Some(links) = self.links_box.as_mut() {
+            links.error = Some(text);
+        }
+    }
+}
+
+impl FoldersState {
+    pub(super) fn close_editor(&mut self) {
+        self.work.forget(CARD);
+        self.editing = None;
+        self.editor_error = None;
+        self.icon_panel_open = false;
+    }
+
+    fn edit(&mut self, folder: ChatFolder) {
+        self.close_editor();
+        self.editing = Some(folder);
+    }
+
+    /// The links of `folder`, asked for anew.
+    fn open_links(&mut self, folder: ChatFolder) {
+        self.close_links();
+        self.links_box = Some(FolderLinksBoxState::new(
+            folder.id,
+            folder.title,
+            folder.shareable,
+            folder.included_peers,
+        ));
+    }
+
+    pub(super) fn close_links(&mut self) {
+        for task in [LINK, NEW_CHATS, LINKS] {
+            self.work.forget(task);
+        }
+        self.links_box = None;
+    }
+
+    /// The open links, when they are of the folder that was asked about.
+    fn links_of(&mut self, folder: i32) -> Option<&mut FolderLinksBoxState> {
+        self.links_box.as_mut().filter(|b| b.filter_id == folder)
+    }
+
+    fn save(&mut self, backend: &mut dyn SettingsBackend, folder: ChatFolder) {
+        self.editor_error = None;
+        work::save(
+            self,
+            backend,
+            SettingsQueue::Folders,
+            CARD,
+            move |backend| backend.save_folder(folder),
+            |page, saved, is_open| {
+                if is_open {
+                    page.close_editor();
+                }
+                Some(format!("{}: '{}'", tr::lng_settings_save(), saved.title))
+            },
+        );
+    }
+
+    fn restore(&mut self, backend: &mut dyn SettingsBackend, deleted: ChatFolder) {
+        let restored = ChatFolder { id: 0, ..deleted };
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Folders,
+            RESTORE,
+            move |backend| backend.save_folder(restored),
+            |page, answer, _| match answer {
+                Ok(_) => {
+                    page.last_deleted = None;
+                    Some(strings::FOLDERS_RESTORED_TOAST.to_owned())
+                }
+                Err(raw) => Some(user_error::toast_error("folders", &raw)),
+            },
+        );
+    }
+
+    pub(super) fn delete(&mut self, backend: &mut dyn SettingsBackend, folder: ChatFolder) {
+        let id = folder.id;
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Folders,
+            deleting(id),
+            move |backend| backend.delete_folder(id),
+            move |page, answer, _| {
+                if let Err(raw) = answer {
+                    return Some(user_error::toast_error("folders", &raw));
+                }
+                if page.editing.as_ref().is_some_and(|open| open.id == id) {
+                    page.close_editor();
+                }
+                let note = format!("{}: '{}'", tr::lng_filters_remove_yes(), folder.title);
+                page.last_deleted = Some(folder);
+                Some(note)
+            },
+        );
+    }
+
+    /// Adds the suggested folder with this name: the list may be another one by then.
+    fn accept(&mut self, backend: &mut dyn SettingsBackend, index: usize, title: String) {
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Folders,
+            ("suggested", index as i64),
+            move |backend| {
+                let suggested = backend.suggested_folders();
+                let place = suggested.iter().position(|s| s.folder.title == title);
+                backend.accept_suggested_folder(place.unwrap_or(usize::MAX))
+            },
+            |_, answer, _| {
+                Some(match answer {
+                    Ok(added) => {
+                        format!("{}: '{}'", tr::lng_filters_recommended_add(), added.title)
+                    }
+                    Err(raw) => user_error::toast_error("folders", &raw),
+                })
+            },
+        );
+    }
+
+    fn show_tags(&mut self, backend: &mut dyn SettingsBackend, enabled: bool) {
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Folders,
+            TAGS,
+            move |backend| backend.set_folder_tags_enabled(enabled),
+            move |_, answer, _| match answer {
+                Ok(_) if enabled => Some("Folder tags enabled".to_owned()),
+                Ok(_) => Some("Folder tags disabled".to_owned()),
+                Err(raw) => user_error::toggle_folder_tags(&raw).into_text(),
+            },
+        );
+    }
+
+    fn export_link(&mut self, backend: &mut dyn SettingsBackend, folder: ChatFolder) {
+        let id = folder.id;
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Folders,
+            ("export", i64::from(id)),
+            move |backend| {
+                backend.export_folder_invite_link(id, &folder.title, &folder.included_peers)
+            },
+            move |page, answer, _| match answer {
+                Ok(url) => {
+                    page.last_exported_link = Some((id, url.clone()));
+                    page.to_copy = Some(url.clone());
+                    Some(format!("Folder invite link copied: {url}"))
+                }
+                Err(raw) => user_error::export_chatlist_invite(&raw).into_text(),
+            },
+        );
+    }
+
+    /// What was clicked among the links of `folder`.
+    fn change_links(
+        &mut self,
+        backend: &mut dyn SettingsBackend,
+        folder: i32,
+        action: FolderLinksAction,
+    ) {
+        let queue = SettingsQueue::Folders;
+        // `None`: the links did not load.
+        let shown = move |page: &mut Self, links: Option<Vec<FolderInviteLink>>| {
+            if let Some(open) = page.links_of(folder) {
+                open.loaded = true;
+                open.links = links.unwrap_or_else(|| std::mem::take(&mut open.links));
+            }
+        };
+        match action {
+            FolderLinksAction::Close => self.close_links(),
+            FolderLinksAction::Load => work::ask(
+                self,
+                backend,
+                queue,
+                LINKS,
+                move |backend| backend.load_folder_invite_links(folder),
+                move |page, answer, _| {
+                    if let Err(raw) = &answer
+                        && let Some(open) = page.links_of(folder)
+                    {
+                        open.error = Some(user_error::box_error("folder links", raw));
+                    }
+                    shown(page, answer.ok());
+                    None
+                },
+            ),
+            FolderLinksAction::Create { title, peers } => work::save(
+                self,
+                backend,
+                queue,
+                LINK,
+                move |backend| {
+                    let link = backend.create_folder_invite_link(folder, &title, &peers)?;
+                    Ok((link.url, backend.folder_invite_links(folder)))
+                },
+                move |page, (url, links), is_open| {
+                    shown(page, Some(links));
+                    if !is_open {
+                        return Some(format!("Folder link created: {url}"));
+                    }
+                    if let Some(open) = page.links_of(folder) {
+                        open.show_list();
+                    }
+                    page.to_copy = Some(url.clone());
+                    Some(format!("Folder link created & copied: {url}"))
+                },
+            ),
+            FolderLinksAction::Edit { slug, title, peers } => work::save(
+                self,
+                backend,
+                queue,
+                LINK,
+                move |backend| {
+                    let (title, peers) = (Some(title.as_str()), Some(peers.as_slice()));
+                    backend.edit_folder_invite_link(folder, &slug, title, peers)?;
+                    Ok(backend.folder_invite_links(folder))
+                },
+                move |page, links, is_open| {
+                    shown(page, Some(links));
+                    if is_open && let Some(open) = page.links_of(folder) {
+                        open.show_list();
+                    }
+                    Some("Folder invite link updated".to_owned())
+                },
+            ),
+            FolderLinksAction::Delete(slug) => {
+                let number = slug
+                    .bytes()
+                    .fold(0, |n: i64, b| n.wrapping_mul(31).wrapping_add(i64::from(b)));
+                work::save(
+                    self,
+                    backend,
+                    queue,
+                    ("delete link", number),
+                    move |backend| {
+                        backend.delete_folder_invite_link(folder, &slug)?;
+                        Ok(backend.folder_invite_links(folder))
+                    },
+                    move |page, links, _| {
+                        shown(page, Some(links));
+                        Some("Folder invite link deleted".to_owned())
+                    },
+                );
+            }
+            FolderLinksAction::CheckForChats => work::save(
+                self,
+                backend,
+                queue,
+                NEW_CHATS,
+                move |backend| backend.check_folder_updates(folder),
+                move |page, missing, is_open| {
+                    let open = page.links_of(folder).filter(|_| is_open)?;
+                    open.error = None;
+                    open.selected_update_peers.clone_from(&missing);
+                    open.pending_update_peers = (!missing.is_empty()).then_some(missing);
+                    (open.pending_update_peers.is_none())
+                        .then(|| "Shared folder is already up to date.".to_owned())
+                },
+            ),
+            FolderLinksAction::AddChats(chats) => {
+                let count = chats.len();
+                work::save(
+                    self,
+                    backend,
+                    queue,
+                    NEW_CHATS,
+                    move |backend| backend.join_folder_updates(folder, &chats),
+                    move |page, (), _| {
+                        if let Some(open) = page.links_of(folder) {
+                            open.pending_update_peers = None;
+                            open.selected_update_peers.clear();
+                        }
+                        Some(format!("Added {count} chat(s) from shared folder"))
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// Output emitted by [`render_folders_section`].
@@ -106,6 +418,11 @@ pub fn render_folders_section(
     let mut out = FoldersOutput::default();
     let pad_x = settings_row_pad_x();
     let folders = backend.folders();
+    let missing = work::missing(backend, SettingsRead::Folders);
+    out.toast = work::take_note(state, backend);
+    if let Some(link) = state.to_copy.take() {
+        ui.ctx().copy_text(link);
+    }
 
     // Intro banner + Create Folder button.
     ui.add_space(10.0);
@@ -130,22 +447,20 @@ pub fn render_folders_section(
             .show(ui)
             .clicked()
             {
-                state.editing = Some(ChatFolder::default());
-                state.editor_error = None;
+                state.edit(ChatFolder::default());
             }
             if let Some(deleted) = state.last_deleted.clone() {
                 ui.add_space(8.0);
                 let restore_lbl = format!("{} '{}'", strings::STICKERS_RESTORE_BTN, deleted.title);
-                if RoundButton::new(&restore_lbl, RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    let mut restored = deleted;
-                    restored.id = 0;
-                    if backend.save_folder(restored).is_ok() {
-                        state.last_deleted = None;
-                        out.toast = Some(strings::FOLDERS_RESTORED_TOAST.to_owned());
-                    }
+                if work::asking_button(
+                    ui,
+                    &restore_lbl,
+                    RoundButtonStyle::default_light(colors),
+                    state.work.is_busy(RESTORE),
+                    true,
+                    colors,
+                ) {
+                    state.restore(backend, deleted);
                 }
             }
         });
@@ -154,7 +469,7 @@ pub fn render_folders_section(
     // Inline EditFilterBox when creating or editing a folder.
     if state.editing.is_some() {
         ui.add_space(8.0);
-        render_edit_filter_box(ui, state, backend, colors, &mut out);
+        render_edit_filter_box(ui, state, backend, colors);
     }
 
     settings_divider(ui, None, colors);
@@ -165,7 +480,7 @@ pub fn render_folders_section(
         ui.horizontal(|ui| {
             ui.add_space(pad_x);
             ui.label(
-                egui::RichText::new(strings::FOLDERS_EMPTY)
+                egui::RichText::new(missing.as_deref().unwrap_or(strings::FOLDERS_EMPTY))
                     .font(font_id_from_style(st::normal_font))
                     .color(colors.color("windowSubTextFg")),
             );
@@ -396,27 +711,12 @@ pub fn render_folders_section(
                 && export_target.is_none()
                 && links_target.is_none()
             {
-                state.editing = Some(folder.clone());
-                state.editor_error = None;
-                state.icon_panel_open = false;
+                state.edit(folder.clone());
             }
         }
 
         if let Some(target) = export_target {
-            match backend.export_folder_invite_link(
-                target.id,
-                &target.title,
-                &target.included_peers,
-            ) {
-                Ok(url) => {
-                    ui.ctx().copy_text(url.clone());
-                    state.last_exported_link = Some((target.id, url.clone()));
-                    out.toast = Some(format!("Folder invite link copied: {url}"));
-                }
-                Err(err) => {
-                    out.toast = tg_app_core::user_error::export_chatlist_invite(&err).into_text();
-                }
-            }
+            state.export_link(backend, target);
         }
 
         if let Some((_, ref url)) = state.last_exported_link {
@@ -432,12 +732,7 @@ pub fn render_folders_section(
         }
 
         if let Some(target) = links_target {
-            state.links_box = Some(FolderLinksBoxState::new(
-                target.id,
-                target.title,
-                target.shareable,
-                target.included_peers,
-            ));
+            state.open_links(target);
         }
 
         if let Some((a, b)) = reorder_swap {
@@ -445,18 +740,8 @@ pub fn render_folders_section(
             ids.swap(a, b);
             backend.reorder_folders(&ids);
         }
-        if let Some(target) = delete_target
-            && backend.delete_folder(target.id)
-        {
-            state.last_deleted = Some(target.clone());
-            if state.editing.as_ref().is_some_and(|e| e.id == target.id) {
-                state.editing = None;
-            }
-            out.toast = Some(format!(
-                "{}: '{}'",
-                tr::lng_filters_remove_yes(),
-                target.title
-            ));
+        if let Some(target) = delete_target {
+            state.delete(backend, target);
         }
     }
 
@@ -495,10 +780,8 @@ pub fn render_folders_section(
             });
             ui.add_space(6.0);
         }
-        if let Some(idx) = accept_idx
-            && let Some(added) = backend.accept_suggested_folder(idx)
-        {
-            out.toast = Some(format!("{add_lbl}: '{}'", added.title));
+        if let Some(idx) = accept_idx {
+            state.accept(backend, idx, suggested[idx].folder.title.clone());
         }
     }
 
@@ -512,21 +795,10 @@ pub fn render_folders_section(
         Some("Display colored folder name tags on chats in your chat list"),
         None,
         &mut tags_enabled,
-        true,
+        missing.is_none() && !state.work.is_busy(TAGS),
         colors,
     ) {
-        match backend.set_folder_tags_enabled(tags_enabled) {
-            Ok(_) => {
-                out.toast = Some(if tags_enabled {
-                    "Folder tags enabled".to_owned()
-                } else {
-                    "Folder tags disabled".to_owned()
-                });
-            }
-            Err(err) => {
-                out.toast = tg_app_core::user_error::toggle_folder_tags(&err).into_text();
-            }
-        }
+        state.show_tags(backend, tags_enabled);
     }
 
     settings_divider(ui, None, colors);
@@ -585,17 +857,22 @@ pub fn render_folders_section(
     }
 
     // Multi-link invite manager modal overlay (`boxes/folder_links.rs`).
-    let mut close_links = false;
-    if let Some(ref mut links_box) = state.links_box
-        && let Some(act) = links_box.show_modal(ui, backend, colors)
-    {
-        match act {
-            FolderLinksAction::Close => close_links = true,
-            FolderLinksAction::Toast(msg) => out.toast = Some(msg),
+    if let Some(links_box) = state.links_box.as_mut() {
+        if matches!(links_box.view, FolderLinksView::List) {
+            // The form was left before its answer.
+            state.work.forget(LINK);
         }
-    }
-    if close_links {
-        state.links_box = None;
+        links_box.asks = LinksAsk {
+            list: state.work.is_busy(LINKS),
+            form: state.work.is_busy(LINK),
+            chats: state.work.is_busy(NEW_CHATS),
+        };
+        let folder = links_box.filter_id;
+        let (action, copied) = links_box.show_modal(ui, backend, colors);
+        out.toast = out.toast.take().or(copied);
+        if let Some(action) = action {
+            state.change_links(backend, folder, action);
+        }
     }
 
     ui.add_space(16.0);
@@ -607,11 +884,13 @@ fn render_edit_filter_box(
     state: &mut FoldersState,
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
-    out: &mut FoldersOutput,
 ) {
     let contacts = backend.contacts();
     let mut close = false;
     let mut save_candidate: Option<ChatFolder> = None;
+    let mut export_target: Option<ChatFolder> = None;
+    let mut links_target: Option<ChatFolder> = None;
+    let busy = state.work.is_busy(CARD);
 
     if let Some(draft) = &mut state.editing {
         settings_card(ui, colors, |ui| {
@@ -627,196 +906,199 @@ fn render_edit_filter_box(
             );
             ui.add_space(6.0);
 
-            ui.horizontal(|ui| {
-                // Current icon button that opens/toggles `FilterIconPanel` (`ui/filter_icon_panel.cpp`).
-                let (icon_btn_rect, icon_btn_resp) =
-                    ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
-                icon_btn_resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::Button,
-                        true,
-                        format!("Choose Folder Icon ({})", draft.icon.label()),
+            ui.scope(|ui| {
+                work::lock_fields(ui, busy);
+                ui.horizontal(|ui| {
+                    // Current icon button that opens/toggles `FilterIconPanel` (`ui/filter_icon_panel.cpp`).
+                    let (icon_btn_rect, icon_btn_resp) =
+                        ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+                    icon_btn_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            true,
+                            format!("Choose Folder Icon ({})", draft.icon.label()),
+                        )
+                    });
+                    if icon_btn_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let tile_bg = if state.icon_panel_open {
+                        colors.color("windowBgActive")
+                    } else if icon_btn_resp.hovered() {
+                        colors.color("windowBgOver")
+                    } else {
+                        colors.color("lightButtonBgOver")
+                    };
+                    ui.painter()
+                        .rect_filled(icon_btn_rect, CornerRadius::same(8), tile_bg);
+                    let icon_tint = if state.icon_panel_open {
+                        Color32::WHITE
+                    } else {
+                        colors.color("windowActiveTextFg")
+                    };
+                    paint_tinted_icon(
+                        ui.painter(),
+                        icon_btn_rect.shrink(6.0),
+                        folder_style_icon(draft.icon),
+                        colors,
+                        Some(icon_tint),
+                    );
+                    if icon_btn_resp.on_hover_text("Choose Folder Icon").clicked() {
+                        state.icon_panel_open = !state.icon_panel_open;
+                    }
+
+                    ui.add_space(6.0);
+                    InputField::single_line(
+                        "folder_edit_title",
+                        &mut draft.title,
+                        &tr::lng_filters_new_name(),
+                        InputFieldStyle::default_input(colors),
                     )
+                    .max_length(MAX_FOLDER_TITLE_LEN)
+                    .main_field()
+                    .show(ui);
                 });
-                if icon_btn_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+
+                // `Ui::FilterIconPanel` (6-column x 5-row custom folder icon grid).
+                if state.icon_panel_open {
+                    ui.add_space(6.0);
+                    if let Some(chosen) = render_filter_icon_panel(ui, draft.icon, colors) {
+                        draft.icon = chosen;
+                        state.icon_panel_open = false;
+                    }
                 }
-                let tile_bg = if state.icon_panel_open {
-                    colors.color("windowBgActive")
-                } else if icon_btn_resp.hovered() {
-                    colors.color("windowBgOver")
-                } else {
-                    colors.color("lightButtonBgOver")
-                };
-                ui.painter()
-                    .rect_filled(icon_btn_rect, CornerRadius::same(8), tile_bg);
-                let icon_tint = if state.icon_panel_open {
-                    Color32::WHITE
-                } else {
-                    colors.color("windowActiveTextFg")
-                };
-                paint_tinted_icon(
-                    ui.painter(),
-                    icon_btn_rect.shrink(6.0),
-                    folder_style_icon(draft.icon),
-                    colors,
-                    Some(icon_tint),
+
+                // Folder Tag Color swatch row (`0..7` + none).
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Tag Color")
+                        .font(font_id_from_style(st::semibold_font))
+                        .color(colors.color("windowActiveTextFg")),
                 );
-                if icon_btn_resp.on_hover_text("Choose Folder Icon").clicked() {
-                    state.icon_panel_open = !state.icon_panel_open;
-                }
-
-                ui.add_space(6.0);
-                InputField::single_line(
-                    "folder_edit_title",
-                    &mut draft.title,
-                    &tr::lng_filters_new_name(),
-                    InputFieldStyle::default_input(colors),
-                )
-                .max_length(MAX_FOLDER_TITLE_LEN)
-                .main_field()
-                .show(ui);
-            });
-
-            // `Ui::FilterIconPanel` (6-column x 5-row custom folder icon grid).
-            if state.icon_panel_open {
-                ui.add_space(6.0);
-                if let Some(chosen) = render_filter_icon_panel(ui, draft.icon, colors) {
-                    draft.icon = chosen;
-                    state.icon_panel_open = false;
-                }
-            }
-
-            // Folder Tag Color swatch row (`0..7` + none).
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Tag Color")
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowActiveTextFg")),
-            );
-            ui.horizontal(|ui| {
-                let (none_rect, none_resp) =
-                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                if none_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                paint_folder_color_swatch(
-                    ui.painter(),
-                    none_rect,
-                    None,
-                    draft.color_index.is_none(),
-                    colors.color("windowSubTextFg"),
-                );
-                if none_resp.on_hover_text("No tag color").clicked() {
-                    draft.color_index = None;
-                }
-                for &(idx, _hex, name) in &FOLDER_TAG_COLORS {
-                    let (sw_rect, sw_resp) =
+                ui.horizontal(|ui| {
+                    let (none_rect, none_resp) =
                         ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                    if sw_resp.hovered() {
+                    if none_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     paint_folder_color_swatch(
                         ui.painter(),
-                        sw_rect,
-                        Some(folder_tag_color32(idx)),
-                        draft.color_index == Some(idx),
-                        colors.color("windowBoldFg"),
+                        none_rect,
+                        None,
+                        draft.color_index.is_none(),
+                        colors.color("windowSubTextFg"),
                     );
-                    if sw_resp.on_hover_text(name).clicked() {
-                        draft.color_index = Some(idx);
+                    if none_resp.on_hover_text("No tag color").clicked() {
+                        draft.color_index = None;
                     }
-                }
-            });
-
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(tr::lng_filters_include())
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowActiveTextFg")),
-            );
-            settings_checkbox_row(
-                ui,
-                &mut draft.include_contacts,
-                &tr::lng_filters_type_contacts(),
-                true,
-                colors,
-            );
-            settings_checkbox_row(
-                ui,
-                &mut draft.include_non_contacts,
-                &tr::lng_filters_type_non_contacts(),
-                true,
-                colors,
-            );
-            settings_checkbox_row(
-                ui,
-                &mut draft.include_groups,
-                &tr::lng_filters_type_groups(),
-                true,
-                colors,
-            );
-            settings_checkbox_row(
-                ui,
-                &mut draft.include_channels,
-                &tr::lng_filters_type_channels(),
-                true,
-                colors,
-            );
-            settings_checkbox_row(
-                ui,
-                &mut draft.include_bots,
-                &tr::lng_filters_type_bots(),
-                true,
-                colors,
-            );
-
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(tr::lng_filters_exclude())
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowActiveTextFg")),
-            );
-            settings_checkbox_row(
-                ui,
-                &mut draft.exclude_muted,
-                &tr::lng_filters_type_no_muted(),
-                true,
-                colors,
-            );
-            settings_checkbox_row(
-                ui,
-                &mut draft.exclude_read,
-                &tr::lng_filters_type_no_read(),
-                true,
-                colors,
-            );
-            settings_checkbox_row(
-                ui,
-                &mut draft.exclude_archived,
-                &tr::lng_filters_type_no_archived(),
-                true,
-                colors,
-            );
-
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(strings::FOLDERS_INCLUDED_CHATS_SPECIFIC)
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowActiveTextFg")),
-            );
-            ui.horizontal_wrapped(|ui| {
-                for peer in &contacts {
-                    let mut included = draft.included_peers.contains(&peer.id);
-                    if ui.checkbox(&mut included, &peer.name).changed() {
-                        if included {
-                            draft.included_peers.push(peer.id);
-                            draft.excluded_peers.retain(|&id| id != peer.id);
-                        } else {
-                            draft.included_peers.retain(|&id| id != peer.id);
+                    for &(idx, _hex, name) in &FOLDER_TAG_COLORS {
+                        let (sw_rect, sw_resp) =
+                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        if sw_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        paint_folder_color_swatch(
+                            ui.painter(),
+                            sw_rect,
+                            Some(folder_tag_color32(idx)),
+                            draft.color_index == Some(idx),
+                            colors.color("windowBoldFg"),
+                        );
+                        if sw_resp.on_hover_text(name).clicked() {
+                            draft.color_index = Some(idx);
                         }
                     }
-                }
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(tr::lng_filters_include())
+                        .font(font_id_from_style(st::semibold_font))
+                        .color(colors.color("windowActiveTextFg")),
+                );
+                settings_checkbox_row(
+                    ui,
+                    &mut draft.include_contacts,
+                    &tr::lng_filters_type_contacts(),
+                    true,
+                    colors,
+                );
+                settings_checkbox_row(
+                    ui,
+                    &mut draft.include_non_contacts,
+                    &tr::lng_filters_type_non_contacts(),
+                    true,
+                    colors,
+                );
+                settings_checkbox_row(
+                    ui,
+                    &mut draft.include_groups,
+                    &tr::lng_filters_type_groups(),
+                    true,
+                    colors,
+                );
+                settings_checkbox_row(
+                    ui,
+                    &mut draft.include_channels,
+                    &tr::lng_filters_type_channels(),
+                    true,
+                    colors,
+                );
+                settings_checkbox_row(
+                    ui,
+                    &mut draft.include_bots,
+                    &tr::lng_filters_type_bots(),
+                    true,
+                    colors,
+                );
+
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(tr::lng_filters_exclude())
+                        .font(font_id_from_style(st::semibold_font))
+                        .color(colors.color("windowActiveTextFg")),
+                );
+                settings_checkbox_row(
+                    ui,
+                    &mut draft.exclude_muted,
+                    &tr::lng_filters_type_no_muted(),
+                    true,
+                    colors,
+                );
+                settings_checkbox_row(
+                    ui,
+                    &mut draft.exclude_read,
+                    &tr::lng_filters_type_no_read(),
+                    true,
+                    colors,
+                );
+                settings_checkbox_row(
+                    ui,
+                    &mut draft.exclude_archived,
+                    &tr::lng_filters_type_no_archived(),
+                    true,
+                    colors,
+                );
+
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(strings::FOLDERS_INCLUDED_CHATS_SPECIFIC)
+                        .font(font_id_from_style(st::semibold_font))
+                        .color(colors.color("windowActiveTextFg")),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for peer in &contacts {
+                        let mut included = draft.included_peers.contains(&peer.id);
+                        if ui.checkbox(&mut included, &peer.name).changed() {
+                            if included {
+                                draft.included_peers.push(peer.id);
+                                draft.excluded_peers.retain(|&id| id != peer.id);
+                            } else {
+                                draft.included_peers.retain(|&id| id != peer.id);
+                            }
+                        }
+                    }
+                });
             });
 
             if let Some(err) = &state.editor_error {
@@ -829,18 +1111,14 @@ fn render_edit_filter_box(
             }
 
             ui.add_space(10.0);
-            let mut export_current = false;
-            let mut open_links_for_draft: Option<ChatFolder> = None;
             ui.horizontal(|ui| {
                 let save_btn_lbl = if draft.id == 0 {
                     tr::lng_filters_create_button()
                 } else {
                     tr::lng_settings_save()
                 };
-                if RoundButton::new(&save_btn_lbl, RoundButtonStyle::default_active(colors))
-                    .show(ui)
-                    .clicked()
-                {
+                let style = RoundButtonStyle::default_active(colors);
+                if work::asking_button(ui, &save_btn_lbl, style, busy, true, colors) {
                     save_candidate = Some(draft.clone());
                 }
                 if draft.id > 0 {
@@ -852,7 +1130,7 @@ fn render_edit_filter_box(
                     .show(ui)
                     .clicked()
                     {
-                        export_current = true;
+                        export_target = Some(draft.clone());
                     }
                     ui.add_space(8.0);
                     if RoundButton::new(
@@ -862,7 +1140,7 @@ fn render_edit_filter_box(
                     .show(ui)
                     .clicked()
                     {
-                        open_links_for_draft = Some(draft.clone());
+                        links_target = Some(draft.clone());
                     }
                 }
                 ui.add_space(8.0);
@@ -873,50 +1151,20 @@ fn render_edit_filter_box(
                     close = true;
                 }
             });
-            if export_current {
-                match backend.export_folder_invite_link(
-                    draft.id,
-                    &draft.title,
-                    &draft.included_peers,
-                ) {
-                    Ok(url) => {
-                        ui.ctx().copy_text(url.clone());
-                        state.last_exported_link = Some((draft.id, url.clone()));
-                        out.toast = Some(format!("Folder invite link copied: {url}"));
-                    }
-                    Err(err) => {
-                        state.editor_error =
-                            Some(tg_app_core::user_error::box_error("folders", &err));
-                    }
-                }
-            }
-            if let Some(target) = open_links_for_draft {
-                state.links_box = Some(FolderLinksBoxState::new(
-                    target.id,
-                    target.title,
-                    target.shareable,
-                    target.included_peers,
-                ));
-            }
         });
     }
 
-    if let Some(candidate) = save_candidate {
-        match backend.save_folder(candidate) {
-            Ok(saved) => {
-                out.toast = Some(format!("{}: '{}'", tr::lng_settings_save(), saved.title));
-                close = true;
-            }
-            Err(err) => {
-                state.editor_error = Some(tg_app_core::user_error::box_error("folders", &err))
-            }
-        }
+    if let Some(folder) = export_target {
+        state.export_link(backend, folder);
     }
-
+    if let Some(folder) = links_target {
+        state.open_links(folder);
+    }
+    if let Some(candidate) = save_candidate {
+        state.save(backend, candidate);
+    }
     if close {
-        state.editing = None;
-        state.editor_error = None;
-        state.icon_panel_open = false;
+        state.close_editor();
     }
 }
 

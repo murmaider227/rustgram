@@ -173,9 +173,12 @@ pub fn render_sessions_section(
     // 2. Active sessions list.
     subsection_title(ui, &tr::lng_sessions_other_header(), colors);
     // `SessionsContent::paintEvent`: "Loading..." until `account.getAuthorizations` answers.
-    let loading = backend.settings_read_pending(SettingsRead::ActiveSessions);
+    let failed = backend.settings_read_failed(SettingsRead::ActiveSessions);
+    let loading = failed || backend.settings_read_pending(SettingsRead::ActiveSessions);
     if loading || others.is_empty() {
-        let text = if loading {
+        let text = if failed {
+            strings::READ_FAILED.to_owned()
+        } else if loading {
             tr::lng_contacts_loading()
         } else {
             strings::NO_OTHER_SESSIONS.to_owned()
@@ -269,7 +272,11 @@ pub fn render_sessions_section(
     // 3. Auto-terminate old sessions (`SelfDestructionBox::Type::Sessions`).
     subsection_title(ui, strings::AUTO_TERMINATE_SESSIONS_TITLE, colors);
     let mut ttl_days = backend.session_ttl_days();
-    let ttl_str = format_ttl_days(ttl_days);
+    let ttl_str = if loading {
+        String::new()
+    } else {
+        format_ttl_days(ttl_days)
+    };
     if settings_row(
         ui,
         strings::IF_INACTIVE_FOR_LABEL,
@@ -281,6 +288,7 @@ pub fn render_sessions_section(
         colors,
     )
     .clicked()
+        && !loading
     {
         state.editing_ttl = !state.editing_ttl;
     }

@@ -221,6 +221,7 @@ fn make_full_sticker_set(
 
 #[test]
 fn sticker_pack_owner_actions_send_exact_tl_rpcs_and_refresh_store() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = make_live_session();
     let set_id: i64 = 77_001;
     let set_ah: i64 = 99_001;
@@ -390,6 +391,7 @@ fn sticker_pack_owner_actions_send_exact_tl_rpcs_and_refresh_store() {
 
 #[test]
 fn sticker_pack_owner_not_modified_reply_falls_back_to_get_sticker_set_refresh() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = make_live_session();
     let set_id: i64 = 77_002;
     let set_ah: i64 = 99_002;

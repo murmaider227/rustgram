@@ -163,13 +163,10 @@ fn already_premium_gift_code_toast_has_the_date() {
         panic!("{shown:?}");
     };
     let at = tg_history::datetime::LocalDateTime::from_unix_local(1_798_126_200);
-    let expected = format!(
-        "{:02}.{:02}.{:02} at {}",
-        at.date.day,
-        at.date.month,
-        at.date.year.rem_euclid(100),
-        tg_history::datetime::format_time_short(at)
-    );
+    // With the year when this runs in another one.
+    let day = format!("Dec {}", at.date.day);
+    let expected = format!(" at {}", tg_history::datetime::format_time_short(at));
+    assert!(text.contains(&day), "{text} / {day}");
     assert!(
         text.starts_with(&tr::lng_gift_link_already_title()),
         "{text}"

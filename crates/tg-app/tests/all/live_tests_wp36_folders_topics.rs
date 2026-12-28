@@ -621,6 +621,7 @@ fn wp36_self_forwards_tagger_rpcs_and_state() {
     let updated = HistoryBackend::update_saved_reaction_tag(&mut h.live, "🔥", Some("Urgent"))
         .expect("update_saved_reaction_tag");
     assert!(updated);
+    crate::send_wait::wait_boxes(&h.live);
     let tag_req: tl_fns::messages::UpdateSavedReactionTag = h.fake.last_request();
     assert_eq!(tag_req.title.as_deref(), Some("Urgent"));
     assert!(matches!(

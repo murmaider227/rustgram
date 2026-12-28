@@ -4,6 +4,8 @@
 //! - `Telegram/SourceFiles/boxes/sticker_creator_box.cpp`
 //! - `Telegram/SourceFiles/api/api_stickers_creator.cpp`
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::path::Path;
 
 use egui::{Color32, CornerRadius, ScrollArea, TextEdit, Ui};
@@ -36,7 +38,7 @@ impl<T: Colors + ?Sized> StickerCreatorColorsExt for T {
     }
 }
 
-use crate::boxes::compose_ai::{paint_accent_button, show_modal_card};
+use crate::boxes::compose_ai::{cancel_row, paint_accent_button, show_modal_card};
 
 // ---------------------------------------------------------------------------
 // Constants (matching `api_stickers_creator.cpp` & `sticker_creator_box.cpp`)
@@ -57,8 +59,6 @@ pub enum StickerTargetMode {
 /// Outcome emitted by [`StickerCreatorBoxState::show`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StickerCreatorAction {
-    /// Sticker set was created or updated.
-    Saved(OwnedStickerSetSummary),
     /// User cancelled.
     Cancelled,
 }
@@ -92,7 +92,30 @@ pub struct StickerCreatorBoxState {
     pub error: Option<String>,
     /// Whether owned sets have been fetched for current `kind`.
     pub sets_loaded: bool,
+    /// Tells the boxes apart: an answer goes only to the one that asked.
+    pub number: u64,
+    /// The sticker is being saved: only what closes the box works.
+    pub is_busy: bool,
+    /// "Save" was clicked.
+    wants_save: bool,
+    /// "Suggest" or "Check" was clicked.
+    name_question: Option<CreatorQuestion>,
 }
+
+/// What [`StickerCreatorBoxState`] asks the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatorQuestion {
+    /// The own sets of the chosen kind.
+    Sets,
+    /// The sticker is saved.
+    Save,
+    /// A short name for the title.
+    Suggest,
+    /// Whether the short name is free.
+    Check,
+}
+
+static LAST_CREATOR: AtomicU64 = AtomicU64::new(0);
 
 impl Default for StickerCreatorBoxState {
     fn default() -> Self {
@@ -120,6 +143,40 @@ impl StickerCreatorBoxState {
             short_name_available: None,
             error: None,
             sets_loaded: false,
+            number: LAST_CREATOR.fetch_add(1, Ordering::Relaxed),
+            is_busy: false,
+            wants_save: false,
+            name_question: None,
+        }
+    }
+
+    /// What has to be asked now.
+    pub fn question(&mut self) -> Option<CreatorQuestion> {
+        if self.is_busy {
+            return None;
+        }
+        // Nobody has seen yet which pack is chosen while the list of them is on its way.
+        let is_target_known =
+            self.sets_loaded || self.target_mode == StickerTargetMode::CreateNewPack;
+        if std::mem::take(&mut self.wants_save) && is_target_known {
+            self.is_busy = true;
+            return Some(CreatorQuestion::Save);
+        }
+        self.name_question
+            .take()
+            .or_else(|| (!self.sets_loaded).then_some(CreatorQuestion::Sets))
+    }
+
+    /// Takes the own sets a copy of the box got.
+    pub fn sets_came(&mut self, copy: Self) {
+        if copy.kind == self.kind && !self.sets_loaded {
+            self.owned_sets = copy.owned_sets;
+            self.selected_set_index = copy.selected_set_index;
+            // Without a set there is nothing to add to. What was chosen meanwhile stays.
+            if self.owned_sets.is_empty() {
+                self.target_mode = StickerTargetMode::CreateNewPack;
+            }
+            self.sets_loaded = true;
         }
     }
 
@@ -134,6 +191,39 @@ impl StickerCreatorBoxState {
         self.asset = Some(prepared);
         self.error = None;
         Ok(())
+    }
+
+    /// Asks for a short name, or whether the typed one is free.
+    pub fn ask_name(&mut self, question: CreatorQuestion, backend: &mut dyn StickerCreatorBackend) {
+        let answer = if question == CreatorQuestion::Suggest {
+            let name = backend.suggest_sticker_short_name(&self.new_title);
+            name.map(|name| {
+                self.new_short_name = name;
+                true
+            })
+        } else {
+            backend.check_sticker_short_name(&self.new_short_name)
+        };
+        self.short_name_available = match &answer {
+            Ok(free) => Some(*free),
+            Err(_) if question == CreatorQuestion::Check => Some(false),
+            Err(_) => self.short_name_available,
+        };
+        self.error = match answer {
+            Ok(true) => None,
+            Ok(false) => Some("Short name is already taken.".to_owned()),
+            Err(err) => Some(tg_app_core::user_error::box_error("sticker creator", &err)),
+        };
+    }
+
+    /// Takes what [`Self::ask_name`] got for a copy that was made of `asked`. Something else was
+    /// typed since: that stays.
+    pub fn name_came(&mut self, asked: (&str, &str), copy: Self) {
+        if asked == (&self.new_title, &self.new_short_name) {
+            self.new_short_name = copy.new_short_name;
+            self.short_name_available = copy.short_name_available;
+            self.error = copy.error;
+        }
     }
 
     /// Loads owned sets from `backend` when `sets_loaded` is false.
@@ -218,16 +308,16 @@ impl StickerCreatorBoxState {
     }
 
     /// Renders the `StickerCreatorBox` modal.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        backend: &mut dyn StickerCreatorBackend,
-        colors: &dyn Colors,
-    ) -> Option<StickerCreatorAction> {
-        self.ensure_sets_loaded(backend);
+    pub fn show(&mut self, ui: &mut Ui, colors: &dyn Colors) -> Option<StickerCreatorAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_sticker_creator_modal");
         let mut action = None;
+        let mut closes = false;
 
         show_modal_card(ui, "tg_sticker_creator_modal", 430.0, colors, |ui| {
+            if self.is_busy {
+                closes = cancel_row(ui, colors);
+                ui.disable();
+            }
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("Sticker Creator")
@@ -261,7 +351,6 @@ impl StickerCreatorBoxState {
                         self.sets_loaded = false;
                         let sample = generate_sample_sticker_rgba(5, k.max_side());
                         self.asset = prepare_static_sticker_image(&sample, k).ok();
-                        self.ensure_sets_loaded(backend);
                     }
                 }
             });
@@ -364,7 +453,13 @@ impl StickerCreatorBoxState {
 
             match self.target_mode {
                 StickerTargetMode::AddToExisting => {
-                    if self.owned_sets.is_empty() {
+                    if !self.sets_loaded {
+                        ui.label(
+                            egui::RichText::new(tg_lang::tr::lng_contacts_loading())
+                                .size(12.0)
+                                .color(colors.window_sub_text_fg()),
+                        );
+                    } else if self.owned_sets.is_empty() {
                         ui.label(
                             egui::RichText::new(
                                 "You do not own any packs of this type yet. Switch to Create New Pack.",
@@ -407,38 +502,10 @@ impl StickerCreatorBoxState {
                                 .hint_text("Short link name (e.g. my_custom_pack)"),
                         );
                         if ui.small_button("Suggest").clicked() {
-                            match backend.suggest_sticker_short_name(&self.new_title) {
-                                Ok(s) => {
-                                    self.new_short_name = s;
-                                    self.short_name_available = Some(true);
-                                    self.error = None;
-                                }
-                                Err(err) => {
-                                    self.error = Some(tg_app_core::user_error::box_error(
-                                        "sticker creator",
-                                        &err,
-                                    ))
-                                }
-                            }
+                            self.name_question = Some(CreatorQuestion::Suggest);
                         }
                         if ui.small_button("Check").clicked() {
-                            match backend.check_sticker_short_name(&self.new_short_name) {
-                                Ok(avail) => {
-                                    self.short_name_available = Some(avail);
-                                    self.error = if avail {
-                                        None
-                                    } else {
-                                        Some("Short name is already taken.".to_owned())
-                                    };
-                                }
-                                Err(err) => {
-                                    self.short_name_available = Some(false);
-                                    self.error = Some(tg_app_core::user_error::box_error(
-                                        "sticker creator",
-                                        &err,
-                                    ));
-                                }
-                            }
+                            self.name_question = Some(CreatorQuestion::Check);
                         }
                     });
                     if let Some(avail) = self.short_name_available {
@@ -490,10 +557,8 @@ impl StickerCreatorBoxState {
                         StickerTargetMode::AddToExisting => "Add Sticker",
                         StickerTargetMode::CreateNewPack => "Create Pack",
                     };
-                    if paint_accent_button(ui, submit_label, colors)
-                        && let Ok(summary) = self.submit(backend)
-                    {
-                        action = Some(StickerCreatorAction::Saved(summary));
+                    if paint_accent_button(ui, submit_label, colors) {
+                        self.wants_save = true;
                     }
                     ui.add_space(8.0);
                     if ui.button("Cancel").clicked() {
@@ -503,9 +568,45 @@ impl StickerCreatorBoxState {
             });
         });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if closes || over.back() {
             action = Some(StickerCreatorAction::Cancelled);
         }
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Add Sticker" while the own packs are on their way: the first pack would get the sticker,
+    /// and nobody has seen which one that is.
+    #[test]
+    fn a_sticker_is_not_added_to_a_pack_nobody_has_seen() {
+        let mut open = StickerCreatorBoxState::new(StickerSetKind::Regular);
+        assert_eq!(open.target_mode, StickerTargetMode::AddToExisting);
+        open.wants_save = true;
+        assert_eq!(open.question(), Some(CreatorQuestion::Sets));
+        assert!(!open.is_busy);
+
+        let mut copy = open.clone();
+        copy.owned_sets = vec![OwnedStickerSetSummary {
+            id: 1,
+            access_hash: 2,
+            short_name: "work".to_owned(),
+            title: "Work".to_owned(),
+            count: 3,
+            kind: StickerSetKind::Regular,
+        }];
+        open.sets_came(copy);
+        assert_eq!(open.question(), None, "the click is over");
+        open.wants_save = true;
+        assert_eq!(open.question(), Some(CreatorQuestion::Save));
+
+        // A new pack needs no list.
+        let mut open = StickerCreatorBoxState::new(StickerSetKind::Regular);
+        open.target_mode = StickerTargetMode::CreateNewPack;
+        open.wants_save = true;
+        assert_eq!(open.question(), Some(CreatorQuestion::Save));
     }
 }

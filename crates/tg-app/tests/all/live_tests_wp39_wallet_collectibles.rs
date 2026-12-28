@@ -815,7 +815,13 @@ fn wp39_fragment_get_collectible_info_fake_rpc_and_modal() {
         format!("{} TON", format_ton(1_500_000_000))
     );
     assert_eq!(format_collectible_fiat_amount("USD", 12_345), "$123.45");
-    assert_eq!(format_collectible_date(1_700_000_000), "Nov 14, 2023");
+    // `langDateTime`, in the zone of the machine.
+    let bought = tg_history::datetime::LocalDateTime::from_unix_local(1_700_000_000);
+    let time = tg_history::datetime::format_time_short(bought);
+    assert_eq!(
+        format_collectible_date(1_700_000_000),
+        format!("Nov {}, 2023 at {time}", bought.date.day)
+    );
 
     // 3. Render `CollectibleInfoBoxState` inside `BoxHost` and verify peer profile rendering.
     let ctx = Context::default();

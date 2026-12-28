@@ -1100,6 +1100,7 @@ impl StoriesStrip {
         hidden_count: usize,
         actions: &mut Vec<StoriesStripAction>,
     ) {
+        let over = tg_ui::over::Over::menu(ctx, "stories_strip_context_menu");
         let profile = backend.peer_profile(peer_id);
         let mut close_menu = false;
 
@@ -1195,7 +1196,7 @@ impl StoriesStrip {
                 .response
                 .rect
                 .contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO)));
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || outside_click {
+        if over.back() || outside_click {
             close_menu = true;
         }
         if close_menu {

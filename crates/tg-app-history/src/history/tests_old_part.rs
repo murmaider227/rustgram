@@ -64,7 +64,7 @@ fn items_of(message: &HistoryMessage, can_delete: bool) -> Vec<String> {
 /// `HistoryInner::showContextMenu` for a message of a deactivated group.
 #[test]
 fn the_menu_of_an_old_message_offers_what_the_old_group_allows() {
-    let gone = ["reply", "reply_quote", "pin", "copy_link", "moderate"];
+    let gone = ["pin", "copy_link", "moderate"];
     let new = items_of(&message(MsgId(2), "hi"), true);
     let mut own = message(old(2), "hi");
     let of_old = items_of(&own, true);
@@ -72,7 +72,15 @@ fn the_menu_of_an_old_message_offers_what_the_old_group_allows() {
         assert!(new.iter().any(|i| i == id), "{id} for a new message");
         assert!(!of_old.iter().any(|i| i == id), "{id} for an old message");
     }
-    for id in ["copy_text", "forward", "delete", "report", "select"] {
+    for id in [
+        "reply",
+        "reply_quote",
+        "copy_text",
+        "forward",
+        "delete",
+        "report",
+        "select",
+    ] {
         assert!(of_old.iter().any(|i| i == id), "{id} for an old message");
     }
     // Everyone may delete a message of a basic group, for themselves.
@@ -87,9 +95,9 @@ fn the_menu_of_an_old_message_offers_what_the_old_group_allows() {
 }
 
 #[test]
-fn nobody_answers_an_old_message_by_double_click_or_keys() {
+fn a_double_click_answers_an_old_message_and_the_keys_pass_it_by() {
     let of = |id| resolve_double_click_action(DoubleClickQuickAction::Reply, &message(id, "a"), "");
-    assert!(of(old(2)).is_none());
+    assert!(of(old(2)).is_some());
     assert!(of(MsgId(2)).is_some());
     let react =
         resolve_double_click_action(DoubleClickQuickAction::React, &message(old(2), "a"), "");

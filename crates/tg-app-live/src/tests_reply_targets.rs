@@ -160,7 +160,7 @@ impl RpcClient for FakeRpcClient {
 pub(super) const SELF_ID: i64 = 100;
 pub(super) const PEER_ID: i64 = 200;
 const OLD_AUTHOR_ID: i64 = 300;
-const GROUP_ID: i64 = 700;
+pub(super) const GROUP_ID: i64 = 700;
 const BROADCAST_ID: i64 = 800;
 
 fn group_peer() -> PeerId {

@@ -444,6 +444,9 @@ pub struct LiveBridgeState {
     /// Set when story updates were dropped because the queue was full; the stories lists should
     /// be reloaded from the server ([`Self::take_story_updates_overflowed`]).
     pub story_updates_overflowed: AtomicBool,
+    /// Beginnings of the names under which views keep what is out of date now
+    /// ([`crate::LiveSession::read_shown`]).
+    old_shown: Mutex<Vec<String>>,
 }
 
 impl Default for LiveBridgeState {
@@ -473,6 +476,7 @@ impl LiveBridgeState {
             notify_peer_requests: Mutex::default(),
             versions: ViewVersions::default(),
             story_updates_overflowed: AtomicBool::new(false),
+            old_shown: Mutex::new(Vec::new()),
         }
     }
 
@@ -737,6 +741,22 @@ impl LiveBridgeState {
         guard.drain(..).collect()
     }
 
+    /// What views keep under names that begin with `name` is out of date: it is read again when it
+    /// is shown.
+    pub(crate) fn mark_shown_old(&self, name: String) {
+        let old = self.old_shown.lock();
+        let mut old = old.unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !old.contains(&name) {
+            old.push(name);
+        }
+    }
+
+    /// Takes the names of [`Self::mark_shown_old`].
+    pub(crate) fn take_shown_old(&self) -> Vec<String> {
+        let old = self.old_shown.lock();
+        std::mem::take(&mut *old.unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     /// Drains all queued story updates received via [`SessionEvent::StoryUpdate`].
     pub fn drain_story_updates(&self) -> Vec<tl_enums::Update> {
         let Ok(mut guard) = self.story_updates.lock() else {
@@ -880,8 +900,14 @@ impl LiveRuntimeBridge {
                                 crate::history_sections::messages_skipped(&session_events, None);
                                 crate::history_sections::lists_skipped(&session_events, None);
                             }
+                            SessionEvent::UserFullRefreshNeeded { user_id } => {
+                                let own = session_events.read().await.self_peer_id();
+                                let user = DataPeerId::from_user(*user_id);
+                                crate::own_profile::tell_user_change(&state_events, user, own);
+                            }
                             SessionEvent::StoryUpdate(_) => {
                                 if let SessionEvent::StoryUpdate(update) = ev {
+                                    crate::own_profile::tell_story_change(&state_events, &update);
                                     state_events.push_story_update(*update);
                                     state_events.notify_ui();
                                 }
@@ -930,7 +956,7 @@ async fn tell_places(
     state: &Arc<LiveBridgeState>,
     event: &ChangeEvent,
 ) {
-    use crate::history_sections::{message_added, message_deleted, topic_changed};
+    use crate::history_sections::{message_added, message_deleted, message_edited, topic_changed};
     if let &ChangeEvent::TopicUpdated {
         peer_id, root_id, ..
     } = event
@@ -958,6 +984,8 @@ async fn tell_places(
         if !message_added(session, id).await {
             look_for_unheard(session, state, id);
         }
+    } else if flags.contains(MessageUpdateFlags::EDITED) {
+        message_edited(session, id).await;
     }
 }
 
@@ -980,6 +1008,15 @@ fn look_for_unheard(
             state.notify_ui();
         }
     });
+}
+
+/// Whether a message tells about a gift that is on a profile.
+fn is_about_gift(message: &tg_data::Message) -> bool {
+    use tg_data::ServiceAction::{StarGift, StarGiftUnique};
+    let tg_data::MessageContent::Service(action) = &message.content else {
+        return false;
+    };
+    matches!(**action, StarGift { .. } | StarGiftUnique { .. })
 }
 
 async fn handle_change_event(
@@ -1023,6 +1060,12 @@ async fn handle_change_event(
                 });
             } else if flags.contains(MessageUpdateFlags::NEW_ADDED) {
                 state.record_message_added(id.peer, id.msg);
+                if flags.contains(MessageUpdateFlags::NEW_UNREAD) {
+                    let session = session_lock.read().await;
+                    if session.message(id).is_some_and(is_about_gift) {
+                        crate::own_profile::tell_new_gift(state, session.self_peer_id());
+                    }
+                }
                 // Only messages that arrived as live updates (`NewMessageType::Unread`) and are
                 // still unread may notify (`History::newItemAdded`, `history/history.cpp:1688-1699`);
                 // history slices, dialogs pages and the startup catch-up never do.

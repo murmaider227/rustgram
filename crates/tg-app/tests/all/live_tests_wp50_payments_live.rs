@@ -713,6 +713,10 @@ fn wp50_stars_subscription_cancel_and_renew_via_live_rpc() {
     // Press "Cancel Subscription" button.
     harness.get_by_label("Cancel Subscription").click();
     harness.run_steps(2);
+    crate::send_wait::wait_asked(&harness.state().1);
+    harness.run_steps(2);
+    crate::send_wait::wait_asked(&harness.state().1);
+    harness.run_steps(2);
 
     assert_eq!(
         rpc.count_ctor(tl_fns::payments::ChangeStarsSubscription::CONSTRUCTOR_ID),
@@ -740,6 +744,10 @@ fn wp50_stars_subscription_cancel_and_renew_via_live_rpc() {
     harness.run_steps(2);
 
     harness.get_by_label("Renew Subscription").click();
+    harness.run_steps(2);
+    crate::send_wait::wait_asked(&harness.state().1);
+    harness.run_steps(2);
+    crate::send_wait::wait_asked(&harness.state().1);
     harness.run_steps(2);
 
     assert_eq!(
@@ -830,6 +838,8 @@ fn wp50_premium_subscribe_preview_and_boost_channel_confirm() {
     // Click Subscribe CTA -> requests read-only `payments.getPaymentForm`, NEVER submits payment!
     let sub_label = prem_harness.state().0.subscribe_button_label();
     prem_harness.get_by_label(&sub_label).click();
+    prem_harness.run_steps(2);
+    crate::send_wait::wait_asked(&prem_harness.state().1);
     prem_harness.run_steps(2);
 
     assert_eq!(
@@ -966,6 +976,10 @@ fn wp50_premium_subscribe_preview_and_boost_channel_confirm() {
 
     boost_harness.get_by_label("Confirm Boost").click();
     boost_harness.run_steps(2);
+    crate::send_wait::wait_asked(&boost_harness.state().1);
+    boost_harness.run_steps(2);
+    crate::send_wait::wait_asked(&boost_harness.state().1);
+    boost_harness.run_steps(2);
 
     assert_eq!(
         rpc.count_ctor(tl_fns::premium::ApplyBoost::CONSTRUCTOR_ID),
@@ -1081,6 +1095,10 @@ fn wp50_auction_bid_giveaway_confirm_and_placeholder_cleanup() {
 
     auction_harness.get_by_label("Confirm 950 Stars").click();
     auction_harness.run_steps(2);
+    crate::send_wait::wait_asked(&auction_harness.state().1);
+    auction_harness.run_steps(2);
+    crate::send_wait::wait_asked(&auction_harness.state().1);
+    auction_harness.run_steps(2);
 
     assert_eq!(
         rpc.count_ctor(tl_fns::payments::SendStarsForm::CONSTRUCTOR_ID),
@@ -1168,6 +1186,8 @@ fn wp50_auction_bid_giveaway_confirm_and_placeholder_cleanup() {
         ),
     );
     gw_harness.get_by_label("Confirm & Prepare Invoice").click();
+    gw_harness.run_steps(2);
+    crate::send_wait::wait_asked(&gw_harness.state().1);
     gw_harness.run_steps(2);
 
     assert_eq!(

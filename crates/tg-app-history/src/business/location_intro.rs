@@ -9,17 +9,18 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 
-use crate::business::backend::BusinessBackend;
 use crate::business::model::{
     BusinessLocation, CHAT_INTRO_DESCRIPTION_LIMIT, CHAT_INTRO_TITLE_LIMIT, ChatIntro, GeoPoint,
     IntroStickerOption,
 };
 use crate::business::ui_helpers::{
-    BUSINESS_GOLD, BUSINESS_TEAL, PREMIUM_PURPLE, business_section_intro, divider_caption,
-    paint_star_emblem, pill_button, primary_button, section_divider, settings_toggle_row,
+    BUSINESS_GOLD, BUSINESS_TEAL, PREMIUM_PURPLE, asking_button, business_section_intro,
+    divider_caption, paint_star_emblem, pill_button, section_divider, settings_toggle_row,
     subsection_title, with_alpha,
 };
+use crate::business::work::{BusinessWork, Note, Task};
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::user_error;
 
 // -----------------------------------------------------------------------------
 // Business Location (`settings_location.cpp`)
@@ -45,15 +46,8 @@ impl LocationView {
         }
     }
 
-    /// Renders the Business Location editor and returns an optional toast notification.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        backend: &mut dyn BusinessBackend,
-        palette: &Palette,
-    ) -> Option<String> {
-        let mut toast = None;
-
+    /// Renders the Business Location editor.
+    pub fn show(&mut self, ui: &mut Ui, asks: &mut BusinessWork, palette: &Palette) {
         business_section_intro(
             ui,
             "PIN",
@@ -131,54 +125,58 @@ impl LocationView {
                 }
 
                 ui.add_space(12.0);
-                if primary_button(
+                let is_saving = asks.is_busy(Task::Location);
+                if asking_button(
                     ui,
                     "Save Location",
                     palette.window_bg_active,
                     palette.window_fg_active,
                     38.0,
-                )
-                .clicked()
-                {
-                    match backend.save_location(self.location.clone()) {
-                        Ok(()) => toast = Some("Business location saved.".to_owned()),
-                        Err(e) => {
-                            toast = tg_app_core::user_error::business_silent(
-                                "account.updateBusinessLocation",
-                                &e,
-                            )
-                            .into_text()
-                        }
-                    }
+                    is_saving,
+                ) {
+                    save_location(asks, self.location.clone(), None);
                 }
                 if self.location.is_set() {
                     ui.add_space(6.0);
-                    if primary_button(
+                    if asking_button(
                         ui,
                         "Remove Location",
                         with_alpha(palette.attention_fg, 0.14),
                         palette.attention_fg,
                         34.0,
-                    )
-                    .clicked()
-                    {
-                        self.location = BusinessLocation::default();
-                        match backend.save_location(BusinessLocation::default()) {
-                            Ok(()) => toast = Some("Business location cleared.".to_owned()),
-                            Err(e) => {
-                                toast = tg_app_core::user_error::business_silent(
-                                    "account.updateBusinessLocation",
-                                    &e,
-                                )
-                                .into_text()
-                            }
-                        }
+                        is_saving,
+                    ) {
+                        let shown = std::mem::take(&mut self.location);
+                        save_location(asks, BusinessLocation::default(), Some(shown));
                     }
                 }
             });
-
-        toast
     }
+}
+
+/// Saves the place. `removed`: what the form showed before it was cleared, to be shown again when
+/// the server refuses.
+pub(super) fn save_location(
+    asks: &mut BusinessWork,
+    location: BusinessLocation,
+    removed: Option<BusinessLocation>,
+) {
+    asks.ask(
+        Task::Location,
+        move |backend| backend.save_location(location),
+        move |host, result, _| match result {
+            Ok(()) if removed.is_some() => Note::done("Business location cleared."),
+            Ok(()) => Note::done("Business location saved."),
+            Err(raw) => {
+                let view = &mut host.location_view;
+                if let Some(removed) = removed.filter(|_| !view.location.is_set()) {
+                    view.location = removed;
+                }
+                let site = "account.updateBusinessLocation";
+                Note::failure(user_error::business_silent(site, &raw), &raw)
+            }
+        },
+    );
 }
 
 fn paint_stylized_map_preview(painter: &egui::Painter, rect: Rect, pt: GeoPoint) {
@@ -301,14 +299,7 @@ impl ChatIntroView {
     }
 
     /// Renders the Start Page editor with live chat-canvas preview card.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        backend: &mut dyn BusinessBackend,
-        palette: &Palette,
-    ) -> Option<String> {
-        let mut toast = None;
-
+    pub fn show(&mut self, ui: &mut Ui, asks: &mut BusinessWork, palette: &Palette) {
         // Live empty-chat preview (`PreviewWrap` / `AboutView` in `settings_chat_intro.cpp`)
         let preview_w = ui.available_width().max(260.0);
         let (canvas_rect, _) = ui.allocate_exact_size(Vec2::new(preview_w, 196.0), Sense::hover());
@@ -540,54 +531,53 @@ impl ChatIntroView {
         Frame::NONE
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
-                if primary_button(
+                let is_saving = asks.is_busy(Task::Intro);
+                if asking_button(
                     ui,
                     "Save Start Page",
                     palette.window_bg_active,
                     palette.window_fg_active,
                     38.0,
-                )
-                .clicked()
-                {
-                    match backend.save_chat_intro(self.intro.clone()) {
-                        Ok(()) => toast = Some("Start page saved.".to_owned()),
-                        Err(e) => {
-                            toast = tg_app_core::user_error::business_silent(
-                                "account.updateBusinessIntro",
-                                &e,
-                            )
-                            .into_text()
-                        }
-                    }
+                    is_saving,
+                ) {
+                    save_intro(asks, self.intro.clone(), None);
                 }
                 if self.intro.is_set() {
                     ui.add_space(6.0);
-                    if primary_button(
+                    if asking_button(
                         ui,
                         "Reset Start Page",
                         with_alpha(palette.attention_fg, 0.14),
                         palette.attention_fg,
                         34.0,
-                    )
-                    .clicked()
-                    {
-                        self.intro = ChatIntro::default();
-                        match backend.save_chat_intro(ChatIntro::default()) {
-                            Ok(()) => toast = Some("Start page reset to default.".to_owned()),
-                            Err(e) => {
-                                toast = tg_app_core::user_error::business_silent(
-                                    "account.updateBusinessIntro",
-                                    &e,
-                                )
-                                .into_text()
-                            }
-                        }
+                        is_saving,
+                    ) {
+                        let shown = std::mem::take(&mut self.intro);
+                        save_intro(asks, ChatIntro::default(), Some(shown));
                     }
                 }
             });
-
-        toast
     }
+}
+
+/// Saves the start page. `removed`: see [`save_location`].
+fn save_intro(asks: &mut BusinessWork, intro: ChatIntro, removed: Option<ChatIntro>) {
+    asks.ask(
+        Task::Intro,
+        move |backend| backend.save_chat_intro(intro),
+        move |host, result, _| match result {
+            Ok(()) if removed.is_some() => Note::done("Start page reset to default."),
+            Ok(()) => Note::done("Start page saved."),
+            Err(raw) => {
+                let view = &mut host.chat_intro_view;
+                if let Some(removed) = removed.filter(|_| !view.intro.is_set()) {
+                    view.intro = removed;
+                }
+                let site = "account.updateBusinessIntro";
+                Note::failure(user_error::business_silent(site, &raw), &raw)
+            }
+        },
+    );
 }
 
 fn truncate_chars(s: &mut String, max_chars: usize) {

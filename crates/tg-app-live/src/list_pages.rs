@@ -149,6 +149,22 @@ pub(crate) async fn topic_changed(
     }
 }
 
+/// The session has the new text of a message. When it is the last one of a topic, the topic shows
+/// it: what the update itself put there may have been replaced by the text from before.
+pub(crate) async fn message_edited(session: &Arc<RwLock<Session>>, id: tg_data::FullMsgId) {
+    let Some(state) = known_sections_state(session) else {
+        return;
+    };
+    let session = session.read().await;
+    let topics = session.forum(id.peer).into_iter();
+    let mut topics = topics.flat_map(|forum| forum.topics.values());
+    if let Some(topic) = topics.find(|topic| topic.top_message_id == Some(id.msg))
+        && let Ok(mut state) = state.lock()
+    {
+        show_topic(&mut state, &session, id.peer, topic.root_id);
+    }
+}
+
 /// Takes one topic of a loaded list from the session.
 fn show_topic(
     state: &mut LiveHistorySectionsState,

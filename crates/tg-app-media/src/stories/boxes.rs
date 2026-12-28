@@ -164,8 +164,25 @@ pub fn filter_story_views<'a>(
         .collect()
 }
 
+/// A turning circle: the server is asked.
+pub(crate) fn paint_turning(ui: &mut Ui, color: Color32) {
+    struct One(Color32);
+    impl tg_ui::stand_in::Colors for One {
+        fn get(&self, _name: &str) -> Option<Color32> {
+            Some(self.0)
+        }
+    }
+    let style = tg_ui::stand_in::InfiniteRadialAnimationStyle::box_loading(&One(color));
+    let size = Vec2::new(ui.available_width().min(200.0), style.size.height + 4.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let circle = Rect::from_center_size(
+        rect.center(),
+        Vec2::new(style.size.width, style.size.height),
+    );
+    tg_ui::effects::InfiniteRadialAnimation::new(style).paint(ui.ctx(), ui.painter(), circle);
+}
+
 /// Renders the active [`StoryModalBox`] centered inside `viewport`.
-#[allow(clippy::too_many_arguments)]
 pub fn show_story_modal(
     ctx: &egui::Context,
     viewport: Rect,
@@ -175,6 +192,33 @@ pub fn show_story_modal(
     backend: &dyn StoriesBackend,
     now_secs: TimeId,
 ) -> StoryModalOutcome {
+    let waits = false;
+    show_waiting_story_modal(
+        ctx,
+        viewport,
+        modal,
+        views_snapshot,
+        stealth_mode,
+        backend,
+        now_secs,
+        waits,
+    )
+}
+
+/// [`show_story_modal`] while the box waits for the server (`waits`): it says so with a turning
+/// circle, and it can only be closed.
+#[allow(clippy::too_many_arguments)]
+pub fn show_waiting_story_modal(
+    ctx: &egui::Context,
+    viewport: Rect,
+    modal: &mut StoryModalBox,
+    views_snapshot: &StoryViews,
+    stealth_mode: StealthMode,
+    backend: &dyn StoriesBackend,
+    now_secs: TimeId,
+    waits: bool,
+) -> StoryModalOutcome {
+    let over = tg_ui::over::Over::page(ctx, "story_modal_box");
     let mut outcome = StoryModalOutcome::None;
 
     // Dimming backdrop over the viewer.
@@ -186,7 +230,7 @@ pub fn show_story_modal(
             let (rect, resp) = ui.allocate_exact_size(viewport.size(), Sense::click());
             ui.painter()
                 .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 145));
-            if resp.clicked() {
+            if over.beside(resp.clicked()) {
                 outcome = StoryModalOutcome::Close;
             }
         });
@@ -250,13 +294,18 @@ pub fn show_story_modal(
                             show_confirm_delete_box(ui, *story_id)
                         }
                     };
-                    if inner_out != StoryModalOutcome::None {
+                    if waits {
+                        ui.add_space(8.0);
+                        paint_turning(ui, Color32::from_rgb(0x54, 0xC3, 0xF3));
+                    }
+                    let counts = !waits || inner_out == StoryModalOutcome::Close;
+                    if inner_out != StoryModalOutcome::None && counts {
                         outcome = inner_out;
                     }
                 });
         });
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if over.back() {
         return StoryModalOutcome::Close;
     }
 

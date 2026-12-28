@@ -218,10 +218,13 @@ impl PopupMenuState {
 
         // Escape dismisses menu; Up/Down navigates enabled items.
         let mut trigger_selected = false;
+        let over = crate::over::Over::menu(ctx, id);
+        if over.back() {
+            self.open = false;
+            return None;
+        }
         ctx.input(|i| {
-            if i.key_pressed(Key::Escape) {
-                self.open = false;
-            } else if i.key_pressed(Key::ArrowDown) {
+            if i.key_pressed(Key::ArrowDown) {
                 self.move_selection(items, 1);
             } else if i.key_pressed(Key::ArrowUp) {
                 self.move_selection(items, -1);
@@ -229,9 +232,6 @@ impl PopupMenuState {
                 trigger_selected = true;
             }
         });
-        if !self.open {
-            return None;
-        }
 
         let menu_st = &style.menu;
         let has_any_icon = items.iter().any(|it| match it {

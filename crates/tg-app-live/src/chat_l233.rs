@@ -22,9 +22,8 @@ use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tokio::sync::{RwLock, broadcast};
 use tracing::debug;
 
-use crate::convert::{
-    data_text_to_ui_text, now_unix_i32, peer_display_title, to_data_msg, to_data_peer,
-};
+use crate::convert::{data_text_to_ui_text, now_unix_i32, to_data_msg, to_data_peer};
+use crate::preview_text::peer_real_name;
 use crate::read_metrics::{FinalizedReadMetric, ReadMetricsBatcher, send_read_metrics_live};
 use crate::session::LiveSession;
 use tg_app_core::core_types::dto::compose_stash::{
@@ -148,7 +147,7 @@ fn ensure_updates_listener(
                             false
                         }
                     };
-                    if changed {
+                    if crate::payments::take_pushed_balance(&bridge_state, &updates) || changed {
                         bridge_state.notify_ui();
                     }
                 }
@@ -182,6 +181,7 @@ pub fn apply_updates_for_live_session_at(
             false
         }
     });
+    let changed = crate::payments::take_pushed_balance(live.bridge_state(), updates) || changed;
     if changed {
         live.bridge_state().notify_ui();
     }
@@ -455,7 +455,7 @@ pub fn streamed_draft_messages_live(
         };
         let _ = drafts.expire_stale(now_ms);
         drafts.to_history_messages(root_id, |from_pid| {
-            peer_display_title(session, to_data_peer(from_pid))
+            peer_real_name(session, to_data_peer(from_pid))
         })
     })
 }

@@ -440,6 +440,7 @@ fn make_wp60_harness() -> Wp60Harness {
 
 #[test]
 fn compose_rich_message_with_ai_round_trip_and_diff() {
+    let _background = crate::window_waits::as_background();
     let mut h = make_wp60_harness();
 
     // Build a multi-block RichPage with bold/italic entities, code, and math.
@@ -677,6 +678,7 @@ fn compose_rich_message_with_ai_round_trip_and_diff() {
 
 #[test]
 fn compose_rich_message_with_ai_surfaces_flood_and_premium_errors() {
+    let _background = crate::window_waits::as_background();
     let mut h = make_wp60_harness();
     let sample = RichPage {
         blocks: vec![RichBlock::paragraph("Hello rich AI")],
@@ -721,6 +723,7 @@ fn compose_rich_message_with_ai_surfaces_flood_and_premium_errors() {
 
 #[test]
 fn translate_rich_message_by_ids_inline_pages_batching_and_errors() {
+    let _background = crate::window_waits::as_background();
     let mut h = make_wp60_harness();
 
     // 1. Translate by `(peer_id, msg_ids)` with `tone`.
@@ -874,6 +877,7 @@ fn translate_rich_message_by_ids_inline_pages_batching_and_errors() {
 
 #[test]
 fn paid_messages_revenue_and_toggle_exception_dm_and_monoforum() {
+    let _background = crate::window_waits::as_background();
     let mut h = make_wp60_harness();
 
     // 1. 1:1 DM `account.getPaidMessagesRevenue` (`parent_peer = None`).
@@ -972,6 +976,7 @@ fn paid_messages_revenue_and_toggle_exception_dm_and_monoforum() {
 
 #[test]
 fn get_requirements_to_contact_variants_batching_and_session_flags() {
+    let _background = crate::window_waits::as_background();
     let h = make_wp60_harness();
 
     // Seed 105 synthetic users in session to exercise the 100-user batch boundary (`kPerRequest = 100`).
@@ -1071,6 +1076,7 @@ fn get_requirements_to_contact_variants_batching_and_session_flags() {
 
 #[test]
 fn tg_iv_get_rich_message_hydration_and_round_trip_conformance() {
+    let _background = crate::window_waits::as_background();
     let h = make_wp60_harness();
 
     // RichMessage with heading, formatted paragraph, blockquote, code, math, and an extra user.
@@ -1187,6 +1193,7 @@ fn tg_iv_get_rich_message_hydration_and_round_trip_conformance() {
 
 #[test]
 fn tg_tgw_live_widget_query_poll_edit_and_incoming_dm_conformance() {
+    let _background = crate::window_waits::as_background();
     let mut h = make_wp60_harness();
 
     // Seed two messages sharing `widget_id = 88_001` in `Session`.

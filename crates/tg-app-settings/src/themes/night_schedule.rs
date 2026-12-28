@@ -63,7 +63,7 @@ impl NightScheduleMode {
 #[must_use]
 pub fn format_minutes_hhmm(minutes: u16) -> String {
     let clamped = minutes % 1440;
-    format!("{:02}:{:02}", clamped / 60, clamped % 60)
+    tg_app_core::dates::time_of_day((clamped / 60).into(), (clamped % 60).into())
 }
 
 /// Result returned when polling or updating [`NightModeScheduler`].

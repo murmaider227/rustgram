@@ -3,9 +3,10 @@
 //! Port of `Data::RestrictionError` (`data/data_chat_participant_status.cpp`).
 
 use tg_app_core::history::file_sending::FileSendRights;
-use tg_app_core::history::sections_model::{ScheduleDateTime, ThreadKey};
+use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::PeerId;
 use tg_data::{ChatBannedRights, Peer, RestrictionCheckResult, SendCheckContext};
+use tg_history::datetime::{LocalDateTime, format_date_short, format_time_short};
 use tg_lang::tr;
 
 use crate::convert::to_data_peer;
@@ -75,9 +76,8 @@ fn rights_of(peer: &Peer, ctx: SendCheckContext) -> FileSendRights {
         Some(if tg_data::is_restricted_forever(until) {
             (notes.explicit)()
         } else {
-            let at = ScheduleDateTime::from_unix_local(i64::from(until));
-            let date = format!("{:02}.{:02}.{}", at.day, at.month, at.year);
-            (notes.until)(&date, &format!("{:02}:{:02}", at.hour, at.minute))
+            let at = LocalDateTime::from_unix_local(i64::from(until));
+            (notes.until)(&format_date_short(at), &format_time_short(at))
         })
     };
     FileSendRights {
@@ -160,7 +160,7 @@ mod tests {
             })
         };
         // The note has the local time of the reader.
-        let end = ScheduleDateTime {
+        let end = tg_app_core::history::sections_model::ScheduleDateTime {
             year: 2033,
             month: 3,
             day: 1,
@@ -169,7 +169,7 @@ mod tests {
         };
         assert_eq!(
             mine(i32::try_from(end.to_unix_local()).expect("before 2038")).files,
-            Some(tr::lng_restricted_send_files_until("01.03.2033", "09:05"))
+            Some(tr::lng_restricted_send_files_until("01.03.33", "9:05"))
         );
         assert_eq!(mine(0).files, Some(tr::lng_restricted_send_files()));
     }

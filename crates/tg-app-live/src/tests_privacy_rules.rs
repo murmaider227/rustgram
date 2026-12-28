@@ -19,6 +19,7 @@ use tg_tl::{
 
 use super::tests_reply_targets::test_runtime_config;
 use crate::LiveSession;
+use crate::window_waits::once_loaded;
 
 /// Fake server: every request takes `delay`; `account.getPrivacy` answers "everybody" (or fails
 /// when `fail`), anything else fails.
@@ -77,6 +78,8 @@ impl RpcClient for PrivacyServer {
     fn set_main_dc_id(&self, _dc_id: DcId) {}
 }
 
+const SOON: Duration = Duration::from_secs(10);
+
 fn live_with(server: &PrivacyServer) -> LiveSession {
     let runtime = SessionRuntime::start(
         DataUserId(100),
@@ -102,6 +105,7 @@ fn a_failed_privacy_key_is_not_requested_again_on_every_frame() {
     for _frame in 0..3 {
         let rules = live.privacy_rules();
         assert_eq!(rules.len(), PrivacyKey::ALL.len());
+        assert!(live.wait_settings_reads(SOON));
     }
     assert_eq!(
         server.calls.load(Ordering::SeqCst),
@@ -112,7 +116,7 @@ fn a_failed_privacy_key_is_not_requested_again_on_every_frame() {
     // Reopening the screen (the caches are invalidated) asks again.
     live.invalidate_settings_caches();
     server.fail.store(false, Ordering::SeqCst);
-    let rules = live.privacy_rules();
+    let rules = once_loaded(&live, || live.privacy_rules());
     assert_eq!(
         server.calls.load(Ordering::SeqCst),
         2 * PrivacyKey::ALL.len()
@@ -134,8 +138,10 @@ fn the_privacy_section_asks_for_all_keys_at_once() {
     let live = live_with(&server);
 
     let started = Instant::now();
-    let rules = live.privacy_rules();
+    let _ = live.privacy_rules();
     let first_frame = started.elapsed();
+    assert!(first_frame < round_trip, "the window does not wait");
+    let rules = once_loaded(&live, || live.privacy_rules());
     eprintln!(
         "privacy_rules() first frame: {first_frame:?} for {} keys, {round_trip:?} round trip",
         PrivacyKey::ALL.len()
@@ -174,6 +180,8 @@ fn the_global_privacy_requests_go_out_together() {
         "fetch_global_privacy_live first frame: {:?}, {round_trip:?} round trip",
         started.elapsed()
     );
+    assert!(started.elapsed() < round_trip, "the window does not wait");
+    assert!(live.wait_settings_reads(SOON));
     let asked = server.other.lock().map(|o| o.len()).unwrap_or_default();
     assert_eq!(asked, 3);
     assert_eq!(

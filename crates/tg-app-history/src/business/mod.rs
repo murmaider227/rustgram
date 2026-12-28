@@ -26,7 +26,10 @@ pub mod mock;
 pub use tg_app_core::business::model;
 pub mod premium;
 pub mod quick_replies;
+#[cfg(test)]
+mod tests_work;
 pub mod ui_helpers;
+pub mod work;
 pub mod working_hours;
 
 use std::sync::{Arc, Mutex};
@@ -37,9 +40,7 @@ use egui::{
     Order, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 
-use crate::business::automations::{
-    AutomationAction, AwayMessageView, ChatLinksView, ChatbotsView, GreetingView,
-};
+use crate::business::automations::{AwayMessageView, ChatLinksView, ChatbotsView, GreetingView};
 use crate::business::backend::BusinessBackend;
 use crate::business::hub::{BusinessHubAction, BusinessHubView};
 use crate::business::location_intro::{ChatIntroView, LocationView};
@@ -108,76 +109,68 @@ impl BusinessScreen {
 /// Multi-screen Telegram Business & Telegram Premium controller with navigation stack,
 /// lazy sub-screen views, backend persistence, and toast feedback.
 pub struct BusinessScreenHost {
-    backend: Box<dyn BusinessBackend>,
+    /// What was asked and is not answered.
+    pub(crate) asks: work::BusinessWork,
+    load: work::OverviewLoad,
+    /// The emoji status the server has.
+    pub(crate) known_status: model::ActiveEmojiStatus,
+    /// The last note says that something failed: it is told also after the pages were closed.
+    told_failure: bool,
     started_at: Instant,
-    snapshot: BusinessOverviewSnapshot,
+    pub(crate) snapshot: BusinessOverviewSnapshot,
     active_screen: BusinessScreen,
     back_stack: Vec<BusinessScreen>,
-    working_hours_view: WorkingHoursView,
-    location_view: LocationView,
-    chat_intro_view: ChatIntroView,
-    quick_replies_view: QuickRepliesView,
-    greeting_view: GreetingView,
-    away_view: AwayMessageView,
-    chatbots_view: ChatbotsView,
-    chat_links_view: ChatLinksView,
+    pub(crate) working_hours_view: WorkingHoursView,
+    pub(crate) location_view: LocationView,
+    pub(crate) chat_intro_view: ChatIntroView,
+    pub(crate) quick_replies_view: QuickRepliesView,
+    pub(crate) greeting_view: GreetingView,
+    pub(crate) away_view: AwayMessageView,
+    pub(crate) chatbots_view: ChatbotsView,
+    pub(crate) chat_links_view: ChatLinksView,
     premium_view: PremiumSettingsView,
-    limits_view: PremiumLimitsView,
-    emoji_status_view: EmojiStatusView,
+    pub(crate) limits_view: PremiumLimitsView,
+    pub(crate) emoji_status_view: EmojiStatusView,
     toast_message: Option<(String, i64)>,
     pending_open_payments_premium: bool,
 }
 
 impl BusinessScreenHost {
-    /// Creates a new [`BusinessScreenHost`] backed by `backend`.
-    ///
-    /// # Errors
-    /// Returns an error if the initial [`BusinessBackend::load_overview`] fails.
-    pub fn try_new(backend: Box<dyn BusinessBackend>) -> Result<Self, String> {
-        let snapshot = backend.load_overview()?;
-        let working_hours_view =
-            WorkingHoursView::new(snapshot.details.hours.clone(), snapshot.timezones.clone());
-        let location_view = LocationView::new(snapshot.details.location.clone());
-        let chat_intro_view = ChatIntroView::new(
-            snapshot.details.intro.clone(),
-            snapshot.intro_stickers.clone(),
-        );
-        let quick_replies_view = QuickRepliesView::new(snapshot.shortcuts.clone());
-        let greeting_view = GreetingView::new(snapshot.greeting.clone());
-        let away_view = AwayMessageView::new(snapshot.away.clone());
-        let chatbots_view = ChatbotsView::new(snapshot.chatbots.clone());
-        let chat_links_view = ChatLinksView::new(
-            snapshot.chat_links.clone(),
-            snapshot.account_username.clone(),
-        );
-
-        Ok(Self {
-            backend,
+    /// The pages of `backend`. They open at once and show that they load.
+    #[must_use]
+    pub fn new(backend: Box<dyn BusinessBackend>) -> Self {
+        let mut host = Self {
+            asks: work::BusinessWork::new(backend),
+            load: work::OverviewLoad::default(),
+            known_status: model::ActiveEmojiStatus::default(),
+            told_failure: false,
             started_at: Instant::now(),
-            snapshot,
+            snapshot: BusinessOverviewSnapshot::default(),
             active_screen: BusinessScreen::Hub,
             back_stack: Vec::new(),
-            working_hours_view,
-            location_view,
-            chat_intro_view,
-            quick_replies_view,
-            greeting_view,
-            away_view,
-            chatbots_view,
-            chat_links_view,
+            working_hours_view: WorkingHoursView::new(Default::default(), Vec::new()),
+            location_view: LocationView::new(Default::default()),
+            chat_intro_view: ChatIntroView::new(Default::default(), Vec::new()),
+            quick_replies_view: QuickRepliesView::new(Default::default()),
+            greeting_view: GreetingView::new(Default::default()),
+            away_view: AwayMessageView::new(Default::default()),
+            chatbots_view: ChatbotsView::new(Default::default()),
+            chat_links_view: ChatLinksView::new(Vec::new(), String::new()),
             premium_view: PremiumSettingsView::new(),
             limits_view: PremiumLimitsView::default(),
             emoji_status_view: EmojiStatusView::new(),
             toast_message: None,
             pending_open_payments_premium: false,
-        })
+        };
+        host.refresh_snapshot();
+        host.settle();
+        host
     }
 
     /// Creates a [`BusinessScreenHost`] pre-wired to the offline [`MockBusinessBackend`].
     #[must_use]
     pub fn with_mock() -> Self {
-        Self::try_new(Box::new(MockBusinessBackend::new()))
-            .expect("MockBusinessBackend::load_overview is infallible")
+        Self::new(Box::new(MockBusinessBackend::new()))
     }
 
     /// Returns the currently active [`BusinessScreen`].
@@ -267,30 +260,263 @@ impl BusinessScreenHost {
         self.toast_message = Some((msg, now_ms + 3_000));
     }
 
+    /// Asks for the overview. When it is on its way already, and may be older than what was saved
+    /// since, it is asked for once more after it.
     fn refresh_snapshot(&mut self) {
-        if let Ok(fresh) = self.backend.load_overview() {
-            self.quick_replies_view
-                .sync_shortcuts(fresh.shortcuts.clone());
-            // `Greeting::save` and `AwayMessage::save` look the shortcut up by its name: its id
-            // changes with the first message.
-            for (name, id) in [
-                ("hello", &mut self.greeting_view.settings.shortcut_id),
-                ("away", &mut self.away_view.settings.shortcut_id),
-            ] {
-                if !fresh.shortcuts.contains_key(id)
-                    && let Some(found) = quick_replies::shortcut_id_by_name(&fresh.shortcuts, name)
-                {
-                    *id = found;
+        if self.asks.is_busy(work::Task::Overview) {
+            self.load.is_old = true;
+            return;
+        }
+        self.asks.ask(
+            work::Task::Overview,
+            |backend| backend.load_overview(),
+            |host, answer, _| {
+                match answer {
+                    Ok(fresh) => {
+                        host.load.answered(fresh.missing.is_empty());
+                        host.put_overview(fresh);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "the business overview did not load");
+                        host.load.answered(false);
+                    }
                 }
+                if std::mem::take(&mut host.load.is_old) {
+                    host.refresh_snapshot();
+                }
+                None
+            },
+        );
+    }
+
+    /// Shows what the server has. A page takes it over as long as nobody changed its form: another
+    /// device can have changed it, or a save whose answer was lost was done after all. After that
+    /// the form belongs to the person.
+    fn put_overview(&mut self, mut fresh: BusinessOverviewSnapshot) {
+        // What was known and did not come this time is still known.
+        let lost = std::mem::take(&mut fresh.missing);
+        for key in lost {
+            if !self.load.is_here || self.snapshot.missing.contains(&key) {
+                fresh.missing.push(key);
+                continue;
             }
-            self.snapshot = fresh;
+            match key {
+                BusinessFeatureKey::BusinessBots => {
+                    fresh.chatbots = self.snapshot.chatbots.clone();
+                }
+                BusinessFeatureKey::ChatLinks => {
+                    fresh.chat_links = self.snapshot.chat_links.clone();
+                }
+                BusinessFeatureKey::QuickReplies => {
+                    fresh.shortcuts = self.snapshot.shortcuts.clone();
+                }
+                BusinessFeatureKey::BusinessHours => {
+                    fresh.timezones = self.snapshot.timezones.clone();
+                }
+                _ => {}
+            }
+        }
+        let is_new = |key| {
+            let was_here = self.load.is_here && !self.snapshot.missing.contains(&key);
+            !was_here && !fresh.missing.contains(&key)
+        };
+        let is_first = !self.load.is_here;
+        let old = &self.snapshot;
+        let is_busy = |task| self.asks.is_busy(task);
+
+        let hours = WorkingHoursView::new(old.details.hours.clone(), old.timezones.clone());
+        if is_first
+            || is_new(BusinessFeatureKey::BusinessHours)
+            || fresh.details.hours != old.details.hours
+                && !is_busy(work::Task::Hours)
+                && self.working_hours_view.is_same_form(&hours)
+        {
+            self.working_hours_view =
+                WorkingHoursView::new(fresh.details.hours.clone(), fresh.timezones.clone());
+        }
+        let location = LocationView::new(old.details.location.clone());
+        if is_first
+            || !is_busy(work::Task::Location) && self.location_view.location == location.location
+        {
+            self.location_view = LocationView::new(fresh.details.location.clone());
+        }
+        if is_first {
+            self.chat_intro_view =
+                ChatIntroView::new(fresh.details.intro.clone(), fresh.intro_stickers.clone());
+        }
+        let greeting = GreetingView::new(old.greeting.clone());
+        if is_first
+            || fresh.greeting != old.greeting
+                && !is_busy(work::Task::Greeting)
+                && self.greeting_view.is_same_form(&greeting)
+        {
+            self.greeting_view = GreetingView::new(fresh.greeting.clone());
+        }
+        let away = AwayMessageView::new(old.away.clone());
+        if is_first
+            || fresh.away != old.away
+                && !is_busy(work::Task::Away)
+                && self.away_view.is_same_form(&away)
+        {
+            self.away_view = AwayMessageView::new(fresh.away.clone());
+        }
+        let bots = ChatbotsView::new(old.chatbots.clone());
+        let bots_known = !fresh.missing.contains(&BusinessFeatureKey::BusinessBots);
+        if is_new(BusinessFeatureKey::BusinessBots) {
+            self.chatbots_view = ChatbotsView::new(fresh.chatbots.clone());
+        } else if bots_known && !is_busy(work::Task::Chatbots) {
+            let new = ChatbotsView::new(fresh.chatbots.clone()).settings;
+            let form = &mut self.chatbots_view.settings;
+            if *form == bots.settings {
+                *form = new;
+            } else {
+                // Which bot reads the chats is not a matter of the form.
+                form.bot = new.bot;
+            }
+        }
+        if is_new(BusinessFeatureKey::ChatLinks) {
+            self.chat_links_view =
+                ChatLinksView::new(fresh.chat_links.clone(), fresh.account_username.clone());
+        } else if !fresh.missing.contains(&BusinessFeatureKey::ChatLinks)
+            && !is_busy(work::Task::ChatLink)
+            && !is_busy(work::Task::DeleteChatLink)
+        {
+            self.chat_links_view.links.clone_from(&fresh.chat_links);
+        }
+        self.load.is_here = true;
+        self.quick_replies_view
+            .sync_shortcuts(fresh.shortcuts.clone());
+        // `Greeting::save` and `AwayMessage::save` look the shortcut up by its name: its id
+        // changes with the first message.
+        let waited = (
+            self.greeting_view.settings.shortcut_id <= 0,
+            self.away_view.settings.shortcut_id <= 0,
+        );
+        for (name, id) in [
+            ("hello", &mut self.greeting_view.settings.shortcut_id),
+            ("away", &mut self.away_view.settings.shortcut_id),
+        ] {
+            if !fresh.shortcuts.contains_key(id)
+                && let Some(found) = quick_replies::shortcut_id_by_name(&fresh.shortcuts, name)
+            {
+                *id = found;
+            }
+        }
+        // What was clicked since then stays: its answer comes after this one.
+        self.known_status = fresh.emoji_status.clone();
+        if self.asks.is_busy(work::Task::EmojiStatus) {
+            fresh.emoji_status = self.snapshot.emoji_status.clone();
+        }
+        if self.asks.is_busy(work::Task::Sponsored) {
+            fresh.sponsored_disabled = self.snapshot.sponsored_disabled;
+        }
+        self.snapshot = fresh;
+        // A switch that was turned on before there was a message: now there is one.
+        let view = &self.greeting_view;
+        if waited.0
+            && view.settings.shortcut_id > 0
+            && view.enabled
+            && !self.snapshot.greeting.is_enabled()
+        {
+            view.save(&mut self.asks, false);
+        }
+        let view = &self.away_view;
+        if waited.1
+            && view.settings.shortcut_id > 0
+            && view.enabled
+            && !self.snapshot.away.is_enabled()
+        {
+            view.save(&mut self.asks, false);
+        }
+    }
+
+    /// The pages were opened again: another device can have changed something since.
+    pub fn reopened(&mut self) {
+        self.refresh_snapshot();
+    }
+
+    /// Waits until everything that was saved is sent, before the program ends.
+    pub fn finish(&self, limit: std::time::Duration) -> bool {
+        self.asks.finish(limit)
+    }
+
+    /// Takes the answers that came. Returns whether there were any.
+    fn take_answers(&mut self) -> bool {
+        let came = self.asks.take();
+        let any = !came.is_empty();
+        for (task, end, is_newest) in came {
+            let is_here = end.is_some();
+            let note = match end {
+                Some(end) => end(self, is_newest),
+                None if task == work::Task::Overview => {
+                    self.load.answered(false);
+                    None
+                }
+                None => Some(work::Note {
+                    text: tg_app_core::user_error::no_answer_text(),
+                    is_failure: true,
+                }),
+            };
+            if let Some(note) = note {
+                self.show_toast(note.text, self.now_ms());
+                self.told_failure = note.is_failure;
+            }
+            // The pages show what the server made of it.
+            let changes = !matches!(task, work::Task::Overview | work::Task::BotSearch);
+            if is_here && changes {
+                self.refresh_snapshot();
+            }
+        }
+        any
+    }
+
+    /// Takes the answers that came. The window calls it in every frame, also while the pages are
+    /// closed.
+    pub fn settle(&mut self) {
+        // A backend without a server has answered what an answer asked.
+        while self.take_answers() {}
+    }
+
+    /// What failed after the pages were closed, for the window to tell.
+    #[must_use]
+    pub fn take_late_failure(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.told_failure) {
+            return None;
+        }
+        self.toast_message.take().map(|(text, _)| text)
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.started_at.elapsed().as_millis().min(i64::MAX as u128) as i64
+    }
+
+    /// What a page says instead of something the server has not told: that it loads, or that it
+    /// did not come and is asked for again.
+    fn missing(&self) -> Option<String> {
+        let part = match self.active_screen {
+            BusinessScreen::Chatbots => Some(BusinessFeatureKey::BusinessBots),
+            BusinessScreen::ChatLinks => Some(BusinessFeatureKey::ChatLinks),
+            // Without the time zones the hours of the day mean nothing.
+            BusinessScreen::WorkingHours => Some(BusinessFeatureKey::BusinessHours),
+            BusinessScreen::QuickReplies | BusinessScreen::Greeting | BusinessScreen::Away => {
+                Some(BusinessFeatureKey::QuickReplies)
+            }
+            _ => None,
+        };
+        let is_here =
+            self.load.is_here && !part.is_some_and(|part| self.snapshot.missing.contains(&part));
+        if is_here {
+            None
+        } else if self.load.has_failed() {
+            Some("Not loaded. Trying again soon.".to_owned())
+        } else {
+            Some(tg_lang::tr::lng_profile_loading())
         }
     }
 
     /// Renders the Business & Premium panel using wall-clock elapsed time.
     pub fn show(&mut self, ui: &mut Ui, palette: &Palette, show_close: bool) -> bool {
-        let now_ms = self.started_at.elapsed().as_millis().min(i64::MAX as u128) as i64;
-        self.show_at(ui, palette, show_close, now_ms)
+        self.show_at(ui, palette, show_close, self.now_ms())
     }
 
     /// Renders the panel at an explicit timestamp `now_ms` (deterministic for tests & screenshots).
@@ -301,6 +527,12 @@ impl BusinessScreenHost {
         show_close: bool,
         now_ms: i64,
     ) -> bool {
+        self.asks.set_window(ui.ctx());
+        self.settle();
+        if self.load.is_due(ui.ctx()) {
+            self.refresh_snapshot();
+        }
+        let missing = self.missing();
         let mut closed = false;
         let rect = ui.max_rect();
         ui.painter()
@@ -441,7 +673,6 @@ impl BusinessScreenHost {
         let body_rect = Rect::from_min_max(Pos2::new(rect.left(), tab_rect.bottom()), rect.max);
         let mut pending_toast: Option<String> = None;
         let mut pending_push: Option<BusinessScreen> = None;
-        let mut pending_shortcut: Option<BusinessShortcutId> = None;
         let mut pending_limits_kind: Option<PremiumLimitKind> = None;
         let mut pending_toggle_premium: Option<bool> = None;
         let mut pending_toggle_sponsored: Option<bool> = None;
@@ -451,6 +682,14 @@ impl BusinessScreenHost {
                 .id_salt(("tg_business_scroll", format!("{:?}", self.active_screen)))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if let Some(text) = missing {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            let text = egui::RichText::new(text).size(13.0);
+                            ui.label(text.color(palette.window_sub_text_fg));
+                        });
+                        return;
+                    }
                     match self.active_screen {
                         BusinessScreen::Hub => {
                             if let Some(act) = BusinessHubView::show(ui, &self.snapshot, palette) {
@@ -478,23 +717,17 @@ impl BusinessScreenHost {
                             }
                         }
                         BusinessScreen::WorkingHours => {
-                            pending_toast =
-                                self.working_hours_view
-                                    .show(ui, self.backend.as_mut(), palette);
+                            self.working_hours_view.show(ui, &mut self.asks, palette);
                         }
                         BusinessScreen::Location => {
-                            pending_toast =
-                                self.location_view.show(ui, self.backend.as_mut(), palette);
+                            self.location_view.show(ui, &mut self.asks, palette);
                         }
                         BusinessScreen::ChatIntro => {
-                            pending_toast =
-                                self.chat_intro_view
-                                    .show(ui, self.backend.as_mut(), palette);
+                            self.chat_intro_view.show(ui, &mut self.asks, palette);
                         }
                         BusinessScreen::QuickReplies => {
                             pending_toast =
-                                self.quick_replies_view
-                                    .show(ui, self.backend.as_mut(), palette);
+                                self.quick_replies_view.show(ui, &mut self.asks, palette);
                         }
                         BusinessScreen::Greeting => {
                             let hello_count = self
@@ -503,20 +736,13 @@ impl BusinessScreenHost {
                                 .values()
                                 .find(|s| s.name == "hello")
                                 .map_or(0, |s| s.count());
-                            if let Some(act) = self.greeting_view.show(
+                            self.greeting_view.show(
                                 ui,
                                 hello_count,
                                 &self.snapshot.available_users,
-                                self.backend.as_mut(),
+                                &mut self.asks,
                                 palette,
-                            ) {
-                                match act {
-                                    AutomationAction::EditShortcut(id) => {
-                                        pending_shortcut = Some(id);
-                                    }
-                                    AutomationAction::Toast(msg) => pending_toast = Some(msg),
-                                }
-                            }
+                            );
                         }
                         BusinessScreen::Away => {
                             let away_count = self
@@ -525,33 +751,24 @@ impl BusinessScreenHost {
                                 .values()
                                 .find(|s| s.name == "away")
                                 .map_or(0, |s| s.count());
-                            if let Some(act) = self.away_view.show(
+                            self.away_view.show(
                                 ui,
                                 away_count,
                                 &self.snapshot.available_users,
-                                self.backend.as_mut(),
+                                &mut self.asks,
                                 palette,
-                            ) {
-                                match act {
-                                    AutomationAction::EditShortcut(id) => {
-                                        pending_shortcut = Some(id);
-                                    }
-                                    AutomationAction::Toast(msg) => pending_toast = Some(msg),
-                                }
-                            }
+                            );
                         }
                         BusinessScreen::Chatbots => {
-                            pending_toast = self.chatbots_view.show(
+                            self.chatbots_view.show(
                                 ui,
                                 &self.snapshot.available_users,
-                                self.backend.as_mut(),
+                                &mut self.asks,
                                 palette,
                             );
                         }
                         BusinessScreen::ChatLinks => {
-                            pending_toast =
-                                self.chat_links_view
-                                    .show(ui, self.backend.as_mut(), palette);
+                            pending_toast = self.chat_links_view.show(ui, &mut self.asks, palette);
                         }
                         BusinessScreen::Premium => {
                             if let Some(act) = self.premium_view.show(ui, &self.snapshot, palette) {
@@ -580,7 +797,7 @@ impl BusinessScreenHost {
                             if let Some(act) = self.limits_view.show(
                                 ui,
                                 &mut self.snapshot,
-                                self.backend.as_mut(),
+                                &mut self.asks,
                                 palette,
                             ) {
                                 match act {
@@ -596,7 +813,7 @@ impl BusinessScreenHost {
                             pending_toast = self.emoji_status_view.show(
                                 ui,
                                 &mut self.snapshot,
-                                self.backend.as_mut(),
+                                &mut self.asks,
                                 palette,
                             );
                         }
@@ -605,40 +822,36 @@ impl BusinessScreenHost {
                 });
         });
 
-        if let Some(val) = pending_toggle_sponsored
-            && self.backend.set_sponsored_disabled(val).is_ok()
-        {
-            self.snapshot.sponsored_disabled = val;
-            pending_toast = Some(if val {
-                "Sponsored messages hidden.".to_owned()
-            } else {
-                "Sponsored messages visible.".to_owned()
-            });
+        if let Some(is_hidden) = pending_toggle_sponsored {
+            self.save_sponsored(is_hidden);
         }
-        if let Some(val) = pending_toggle_premium
-            && self.backend.set_premium_enabled(val).is_ok()
-        {
-            self.snapshot.is_premium = val;
-            pending_toast = Some(if val {
-                "Simulated Telegram Premium: Active.".to_owned()
-            } else {
-                "Simulated Telegram Premium: Free tier.".to_owned()
-            });
+        if let Some(val) = pending_toggle_premium {
+            self.asks.ask(
+                work::Task::Premium,
+                move |backend| backend.set_premium_enabled(val),
+                move |host, result, _| {
+                    result.ok()?;
+                    host.snapshot.is_premium = val;
+                    work::Note::done(if val {
+                        "Simulated Telegram Premium: Active."
+                    } else {
+                        "Simulated Telegram Premium: Free tier."
+                    })
+                },
+            );
         }
         if let Some(kind) = pending_limits_kind {
             self.limits_view.active_kind = kind;
         }
-        if let Some(sc_id) = pending_shortcut {
-            self.open_shortcut_editor(sc_id);
-        } else if let Some(next) = pending_push {
+        if let Some(next) = pending_push {
             self.push_screen(next);
-        }
-        if pending_toast.is_some() {
-            self.refresh_snapshot();
         }
         if let Some(msg) = pending_toast {
             self.show_toast(msg, now_ms);
+            self.told_failure = false;
         }
+        // A backend without a server has answered already.
+        self.settle();
 
         // Transient bottom toast banner
         if let Some((ref text, expires_at)) = self.toast_message {
@@ -663,10 +876,36 @@ impl BusinessScreenHost {
                     Color32::WHITE,
                 );
                 ui.ctx().request_repaint();
+                // It is told: not again after the pages are closed.
+                self.told_failure = false;
             }
         }
 
         closed
+    }
+
+    /// The switch shows the new state at once, and goes back when the server refuses it.
+    fn save_sponsored(&mut self, is_hidden: bool) {
+        self.snapshot.sponsored_disabled = is_hidden;
+        self.asks.ask_again(
+            work::Task::Sponsored,
+            move |backend| backend.set_sponsored_disabled(is_hidden),
+            move |host, result, is_newest| match result {
+                Ok(()) => work::Note::done(if is_hidden {
+                    "Sponsored messages hidden."
+                } else {
+                    "Sponsored messages visible."
+                }),
+                Err(raw) => {
+                    if is_newest {
+                        // The overview that is asked for now tells what the server has.
+                        host.snapshot.sponsored_disabled = !is_hidden;
+                    }
+                    let site = "account.toggleSponsoredMessages";
+                    work::Note::failure(tg_app_core::user_error::business_silent(site, &raw), &raw)
+                }
+            },
+        );
     }
 }
 
@@ -787,11 +1026,15 @@ impl AppBusinessHost {
 
     /// Drives keyboard toggle (`Ctrl+Shift+B`) and renders the floating Business & Premium panel.
     pub fn update_and_render(ctx: &Context, palette: &Palette, _theme_mode: ThemeMode) {
-        let toggle_pressed = ctx.input(|i| {
-            i.modifiers
-                .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
-                && i.key_pressed(Key::B)
-        });
+        // The keys that open it close it too; an open one sees them only while it draws itself.
+        let toggled = || {
+            ctx.input(|i| {
+                i.modifiers
+                    .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
+                    && i.key_pressed(Key::B)
+            })
+        };
+        let toggle_pressed = toggled();
 
         let state_arc = Self::get_or_init_state(ctx);
 
@@ -801,11 +1044,13 @@ impl AppBusinessHost {
         if toggle_pressed {
             guard.open = !guard.open;
         }
+        guard.screen_host.settle();
         if !guard.open {
             return;
         }
 
         let screen_rect = ctx.content_rect();
+        let over = tg_ui::over::Over::page(ctx, "tg_business_overlay");
         let panel_w = (screen_rect.width() * 0.62).clamp(460.0, 640.0);
         let panel_h = (screen_rect.height() - 48.0).max(440.0);
         let panel_pos = Pos2::new(
@@ -813,7 +1058,7 @@ impl AppBusinessHost {
             screen_rect.top() + 24.0,
         );
 
-        let mut close_requested = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close_requested = toggled();
         egui::Area::new(Id::unique("tg_business_overlay_backdrop"))
             .order(Order::Middle)
             .fixed_pos(screen_rect.min)
@@ -821,7 +1066,7 @@ impl AppBusinessHost {
                 let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen_rect, CornerRadius::ZERO, palette.layer_backdrop);
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     close_requested = true;
                 }
             });
@@ -839,6 +1084,9 @@ impl AppBusinessHost {
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
                     if guard.screen_host.show(ui, palette, true) {
+                        close_requested = true;
+                    }
+                    if over.back() && !guard.screen_host.go_back() {
                         close_requested = true;
                     }
                     if guard.screen_host.take_open_payments_premium() {
@@ -908,11 +1156,11 @@ mod tests {
         assert_eq!(view.active_shortcut_id, None);
 
         // The greeting and the away message know only the id from before the first message.
-        let mut host =
-            BusinessScreenHost::try_new(Box::new(MockBusinessBackend::new())).expect("host");
+        let mut host = BusinessScreenHost::with_mock();
         host.greeting_view.settings.shortcut_id = -1;
         host.away_view.settings.shortcut_id = -2;
         host.refresh_snapshot();
+        host.settle();
         let id = |name| quick_replies::shortcut_id_by_name(&host.snapshot.shortcuts, name);
         assert_eq!(Some(host.greeting_view.settings.shortcut_id), id("hello"));
         assert_eq!(Some(host.away_view.settings.shortcut_id), id("away"));
@@ -1554,15 +1802,15 @@ mod tests {
             .with_size(Vec2::new(520.0, 700.0))
             .allow_missing_glyphs()
             .build_ui_state(
-                |ui, (view, backend): &mut (LocationView, MockBusinessBackend)| {
-                    view.show(ui, backend, &Palette::day());
+                |ui, (view, asks): &mut (LocationView, work::BusinessWork)| {
+                    view.show(ui, asks, &Palette::day());
                 },
                 (
                     LocationView::new(BusinessLocation {
                         address: "Main street 1".to_owned(),
                         point: None,
                     }),
-                    MockBusinessBackend::new(),
+                    work::BusinessWork::new(Box::new(MockBusinessBackend::new())),
                 ),
             );
         harness.step();

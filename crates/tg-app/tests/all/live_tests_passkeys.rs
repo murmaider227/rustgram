@@ -260,6 +260,7 @@ fn live_passkeys_list_register_delete_and_hybrid_qr_over_fake_rpc() {
     assert!(live.can_register_passkey());
 
     live.refresh_passkeys();
+    assert!(live.wait_settings_reads(std::time::Duration::from_secs(10)));
     let initial = live.passkeys();
     assert_eq!(initial.len(), 1);
     assert_eq!(initial[0].id, "pk_existing");

@@ -417,6 +417,7 @@ fn encode_test_png(w: u32, h: u32) -> Vec<u8> {
 
 #[test]
 fn uploader_small_photo_and_document_part_sizes_ordering_and_md5() {
+    let _background = crate::window_waits::as_background();
     let h = UploadTestHarness::start();
 
     h.fake.set_dynamic_handler(Arc::new(|ctor, _raw| {
@@ -509,6 +510,7 @@ fn uploader_small_photo_and_document_part_sizes_ordering_and_md5() {
 
 #[test]
 fn uploader_big_file_above_10mb_uses_save_big_file_part_without_md5() {
+    let _background = crate::window_waits::as_background();
     let h = UploadTestHarness::start();
 
     h.fake.set_dynamic_handler(Arc::new(|ctor, _raw| {
@@ -569,6 +571,7 @@ fn uploader_big_file_above_10mb_uses_save_big_file_part_without_md5() {
 
 #[test]
 fn uploader_retries_flood_wait_and_file_part_missing_and_honors_cancellation() {
+    let _background = crate::window_waits::as_background();
     assert_eq!(parse_missing_file_part("FILE_PART_0_MISSING"), Some(0));
     assert_eq!(parse_missing_file_part("FILE_PART_17_MISSING"), Some(17));
     assert_eq!(parse_missing_file_part("FLOOD_WAIT_5"), None);
@@ -692,6 +695,7 @@ fn uploader_retries_flood_wait_and_file_part_missing_and_honors_cancellation() {
 
 #[test]
 fn send_media_supports_all_media_kinds_caption_entities_reply_silent_and_schedule() {
+    let _background = crate::window_waits::as_background();
     let h = UploadTestHarness::start();
     let next_msg_id = Arc::new(AtomicUsize::new(400));
     let self_uid = h.self_uid;
@@ -1000,6 +1004,7 @@ fn send_media_supports_all_media_kinds_caption_entities_reply_silent_and_schedul
 
 #[test]
 fn album_upload_uses_upload_media_then_send_multi_media_with_caption_entities() {
+    let _background = crate::window_waits::as_background();
     let h = UploadTestHarness::start();
     let self_uid = h.self_uid;
     let bob_uid = h.bob_uid;
@@ -1204,6 +1209,7 @@ fn album_upload_uses_upload_media_then_send_multi_media_with_caption_entities() 
 
 #[test]
 fn terms_of_service_fetches_real_body_and_accepts_revision() {
+    let _background = crate::window_waits::as_background();
     let h = UploadTestHarness::start();
     let tos_id_json = r#"{"country":"XX","min_age":false,"terms_key":"terms_v2"}"#;
     let tos_body = "You must be at least 16 years old and follow the community rules.";
@@ -1279,6 +1285,7 @@ fn terms_of_service_fetches_real_body_and_accepts_revision() {
 
 #[test]
 fn copy_media_to_clipboard_and_forward_from_media_overlay() {
+    let _background = crate::window_waits::as_background();
     let h = UploadTestHarness::start();
     let photo_id = 91_234u64;
     let png_bytes = encode_test_png(6, 4);
@@ -1454,6 +1461,7 @@ fn copy_media_to_clipboard_and_forward_from_media_overlay() {
 
 #[test]
 fn story_upload_sends_photo_and_video_with_all_fields_and_tracks_pending_uploads() {
+    let _background = crate::window_waits::as_background();
     let h = UploadTestHarness::start();
     let self_data_peer = DataPeerId::from_user(DataUserId::from_tl(h.self_uid));
     let bob_data_peer = DataPeerId::from_user(DataUserId::from_tl(h.bob_uid));

@@ -149,11 +149,21 @@ pub struct StarRefOverviewBundle {
     pub sort: SuggestedStarRefSort,
 }
 
+/// Work a session is asked to run in the background
+/// ([`StarGiftsMarketplaceBackend::run_gifts_later`]).
+pub type GiftsJob = Box<dyn FnOnce(&mut dyn StarGiftsMarketplaceBackend) + Send>;
+
 /// Decoupled backend trait for Star Gifts marketplace, collections, auctions, crafting,
 /// giveaways, boost replacement, and Stars Affiliate Programs.
 ///
 /// Implementations MUST NOT initiate real payments.
 pub trait StarGiftsMarketplaceBackend: Send {
+    /// Runs `job` away from the thread that draws. A session without a server gives it back, to be
+    /// run at once.
+    fn run_gifts_later(&mut self, job: GiftsJob) -> Option<GiftsJob> {
+        Some(job)
+    }
+
     /// Loads a filtered/sorted page of saved Star Gifts and collections for `peer_name`
     /// (`payments.getSavedStarGifts` + `payments.getStarGiftCollections`).
     fn load_peer_gifts(
@@ -246,12 +256,13 @@ pub trait StarGiftsMarketplaceBackend: Send {
         resell_amount: CreditsAmount,
     ) -> Result<String, String>;
 
-    /// Purchases a resale listing via `inputInvoiceStarGiftResale` (mock/fake only).
+    /// Purchases a resale listing via `inputInvoiceStarGiftResale`, for `price` only: Stars or TON,
+    /// as the button said.
     fn buy_resale_star_gift(
         &mut self,
         slug: &str,
         recipient: &str,
-        ton: bool,
+        price: CreditsAmount,
         message: &str,
     ) -> Result<String, String>;
 
@@ -404,4 +415,9 @@ pub trait StarGiftsMarketplaceBackend: Send {
     ) -> Result<bool, String> {
         Err("Toggling channel Star Gift notifications is not supported by this backend.".to_owned())
     }
+}
+
+crate::asks_server! {
+    /// Asks the gifts backend for a view that goes on ([`crate::view_work`]).
+    pub fn ask_gifts, &mut dyn StarGiftsMarketplaceBackend, run_gifts_later
 }

@@ -7,7 +7,6 @@ use egui::{
     Ui, Vec2,
 };
 
-use crate::business::backend::BusinessBackend;
 use crate::business::model::{
     IN_NEXT_DAY_MAX, SECONDS_PER_DAY, Timezone, WEEKDAY_NAMES, WorkingHours, WorkingInterval,
     WorkingIntervals, extract_day_intervals, find_closest_timezone_id, format_day_time,
@@ -17,7 +16,9 @@ use crate::business::ui_helpers::{
     BUSINESS_GOLD, SUCCESS_GREEN, business_section_intro, pill_button, primary_button, radio_row,
     section_divider, settings_toggle_row, subsection_title, thin_divider, with_alpha,
 };
+use crate::business::work::{BusinessWork, Note, Task};
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::user_error;
 
 /// Active day interval editor state (`EditDayBox`).
 #[derive(Debug, Clone)]
@@ -50,8 +51,14 @@ impl WorkingHoursView {
     pub fn new(mut hours: WorkingHours, mut timezones: Vec<Timezone>) -> Self {
         timezones.sort_by(|a, b| a.utc_offset.cmp(&b.utc_offset).then(a.name.cmp(&b.name)));
         let enabled = hours.is_enabled();
+        // The zone of this computer (`Timezones::closestId`).
+        let here = tg_history::datetime::local_utc_offset_secs(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |now| now.as_secs() as i64),
+        );
         if !timezones.iter().any(|tz| tz.id == hours.timezone_id)
-            && let Some(closest) = find_closest_timezone_id(&timezones, -5 * 3600)
+            && let Some(closest) = find_closest_timezone_id(&timezones, here)
         {
             hours.timezone_id = closest;
         }
@@ -63,6 +70,13 @@ impl WorkingHoursView {
             choosing_timezone: false,
             timezone_filter: String::new(),
         }
+    }
+
+    /// Whether both forms say the same.
+    pub(super) fn is_same_form(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && (!self.enabled || self.hours.normalized() == other.hours.normalized())
+            && self.editing_day.is_none()
     }
 
     /// Returns the display label `(UTC±H:MM) Name` for the currently chosen timezone.
@@ -139,30 +153,45 @@ impl WorkingHoursView {
         }
     }
 
-    /// Persists current opening hours through `backend`.
-    pub fn save_to_backend(&self, backend: &mut dyn BusinessBackend) -> Result<String, String> {
-        let payload = if self.enabled {
+    /// Saves the opening hours that are shown; `done` comes before what is told then. When the
+    /// server refuses the last change, the switch shows again what the server has.
+    fn save(&self, asks: &mut BusinessWork, done: &str) {
+        let hours = if self.enabled {
             self.hours.normalized()
         } else {
             WorkingHours::default()
         };
-        backend.save_working_hours(payload)?;
-        Ok(if self.enabled {
-            "Opening hours saved.".to_owned()
+        let told = if self.enabled {
+            format!("{done}Opening hours saved.")
         } else {
             "Opening hours hidden from profile.".to_owned()
-        })
+        };
+        asks.ask_again(
+            Task::Hours,
+            move |backend| {
+                let result = backend.save_working_hours(hours.clone());
+                (hours, result)
+            },
+            move |host, (hours, result), is_newest| match result {
+                Ok(()) => {
+                    host.snapshot.details.hours = hours;
+                    Note::done(told)
+                }
+                Err(raw) => {
+                    if is_newest {
+                        // The hours stay in the form, to be saved again.
+                        let known = &host.snapshot.details.hours;
+                        host.working_hours_view.enabled = known.is_enabled();
+                    }
+                    let text = user_error::toast_error("working hours", &raw);
+                    Note::failure(user_error::UserFacingError::Toast(text), &raw)
+                }
+            },
+        );
     }
 
-    /// Renders the Opening Hours editor UI and returns an optional toast notification.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        backend: &mut dyn BusinessBackend,
-        palette: &Palette,
-    ) -> Option<String> {
-        let mut toast = None;
-
+    /// Renders the Opening Hours editor UI.
+    pub fn show(&mut self, ui: &mut Ui, asks: &mut BusinessWork, palette: &Palette) {
         business_section_intro(
             ui,
             "HR",
@@ -194,17 +223,12 @@ impl WorkingHoursView {
                             .collect();
                         self.hours.intervals = WorkingIntervals::new(list).normalized();
                     }
-                    match self.save_to_backend(backend) {
-                        Ok(msg) => toast = Some(msg),
-                        Err(e) => {
-                            toast = Some(tg_app_core::user_error::toast_error("working hours", &e))
-                        }
-                    }
+                    self.save(asks, "");
                 }
             });
 
         if !self.enabled {
-            return toast;
+            return;
         }
 
         section_divider(ui, palette);
@@ -231,9 +255,7 @@ impl WorkingHoursView {
                                     7 * SECONDS_PER_DAY,
                                 )])
                                 .normalized();
-                            if let Ok(msg) = self.save_to_backend(backend) {
-                                toast = Some(format!("Set 24/7 schedule. {msg}"));
-                            }
+                            self.save(asks, "Set 24/7 schedule. ");
                         }
                         if pill_button(
                             ui,
@@ -253,9 +275,7 @@ impl WorkingHoursView {
                                 })
                                 .collect();
                             self.hours.intervals = WorkingIntervals::new(list).normalized();
-                            if let Ok(msg) = self.save_to_backend(backend) {
-                                toast = Some(format!("Applied Mon-Fri 09:00-18:00. {msg}"));
-                            }
+                            self.save(asks, "Applied Mon-Fri 09:00-18:00. ");
                         }
                     });
                 });
@@ -372,16 +392,12 @@ impl WorkingHoursView {
                         if is_editing_this {
                             self.open_day_editor(day_index);
                         }
-                        if let Ok(msg) = self.save_to_backend(backend) {
-                            toast = Some(msg);
-                        }
+                        self.save(asks, "");
                     }
 
                     // Inline EditDayBox card right below the selected day row
                     if is_editing_this {
-                        if let Some(msg) = self.show_day_editor_card(ui, backend, palette) {
-                            toast = Some(msg);
-                        }
+                        self.show_day_editor_card(ui, asks, palette);
                         ui.add_space(6.0);
                     }
 
@@ -462,15 +478,7 @@ impl WorkingHoursView {
                             if let Some(new_id) = picked {
                                 self.hours.timezone_id = new_id;
                                 self.choosing_timezone = false;
-                                match self.save_to_backend(backend) {
-                                    Ok(msg) => toast = Some(msg),
-                                    Err(e) => {
-                                        toast = Some(tg_app_core::user_error::toast_error(
-                                            "working hours",
-                                            &e,
-                                        ))
-                                    }
-                                }
+                                self.save(asks, "");
                             }
                         });
                 }
@@ -488,30 +496,19 @@ impl WorkingHoursView {
                     if self.editing_day.is_some() {
                         self.apply_day_editor();
                     }
-                    match self.save_to_backend(backend) {
-                        Ok(msg) => toast = Some(msg),
-                        Err(e) => {
-                            toast = Some(tg_app_core::user_error::toast_error("working hours", &e))
-                        }
-                    }
+                    self.save(asks, "");
                 }
             });
-
-        toast
     }
 
-    fn show_day_editor_card(
-        &mut self,
-        ui: &mut Ui,
-        backend: &mut dyn BusinessBackend,
-        palette: &Palette,
-    ) -> Option<String> {
-        let mut toast = None;
+    fn show_day_editor_card(&mut self, ui: &mut Ui, asks: &mut BusinessWork, palette: &Palette) {
         let mut save_clicked = false;
         let mut cancel_clicked = false;
         let mut add_clicked = false;
 
-        let editor = self.editing_day.as_mut()?;
+        let Some(editor) = self.editing_day.as_mut() else {
+            return;
+        };
 
         Frame::NONE
             .fill(palette.window_bg_over)
@@ -699,13 +696,9 @@ impl WorkingHoursView {
         }
         if save_clicked {
             self.apply_day_editor();
-            match self.save_to_backend(backend) {
-                Ok(msg) => toast = Some(msg),
-                Err(e) => toast = Some(tg_app_core::user_error::toast_error("working hours", &e)),
-            }
+            self.save(asks, "");
         } else if cancel_clicked {
             self.editing_day = None;
         }
-        toast
     }
 }

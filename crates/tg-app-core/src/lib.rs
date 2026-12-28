@@ -3,11 +3,13 @@
 
 pub mod clock;
 pub mod core_types;
+pub mod dates;
 pub mod session_api;
 pub mod stand_in;
 pub mod ui_icons;
 pub mod ui_toast;
 pub mod user_error;
+pub mod view_work;
 
 pub mod bots {
     pub mod backend;
@@ -37,6 +39,7 @@ pub mod history {
 pub mod info {
     pub mod backend;
     pub mod later;
+    pub mod own_profile;
     pub mod values;
 }
 pub mod media {

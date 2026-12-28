@@ -6,9 +6,7 @@
 //! `Telegram/SourceFiles/boxes/edit_caption_box.cpp`, and
 //! `Telegram/SourceFiles/api/api_editing.cpp`.
 
-use egui::{
-    Align2, Color32, CornerRadius, FontId, Id, Key, Rect, Sense, Stroke, TextEdit, Ui, Vec2,
-};
+use egui::{Align2, Color32, CornerRadius, FontId, Id, Rect, Sense, Stroke, TextEdit, Ui, Vec2};
 use tg_text::TextWithEntities;
 
 use crate::business::model::PremiumLimitsData;
@@ -32,6 +30,8 @@ pub struct EditCaptionBoxState {
     pub supports_spoiler: bool,
     /// Editable caption text (markdown supported on submit).
     pub caption: String,
+    /// The caption as it is in the message.
+    original_caption: String,
     /// Render caption above media (`invert_media`).
     pub invert_media: bool,
     /// Media spoiler veil toggle.
@@ -78,6 +78,7 @@ impl EditCaptionBoxState {
             msg_id: msg.id,
             media_summary,
             supports_spoiler,
+            original_caption: msg.text.text.clone(),
             caption: msg.text.text.clone(),
             invert_media: false,
             spoiler: false,
@@ -132,6 +133,7 @@ impl EditCaptionBoxState {
 
     /// Renders the Edit-Caption modal centered over the history window.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<EditCaptionAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_edit_caption_box");
         let mut action = None;
         let full = ui.ctx().content_rect();
         let mut clicked_outside = false;
@@ -327,13 +329,16 @@ impl EditCaptionBoxState {
             });
 
         if action.is_none() {
-            let escaped = ui.ctx().input(|i| i.key_pressed(Key::Escape));
-            let outside = clicked_outside
+            let escaped = over.back();
+            let outside = over.beside(clicked_outside)
                 && ui
                     .ctx()
                     .pointer_interact_pos()
                     .is_none_or(|p| !card_rect.contains(p));
-            if escaped || outside {
+            // While it saves it stays: "Cancel" closes it all the same.
+            // `setCloseByOutsideClick`: a click beside it does not throw away what was changed.
+            let changed = self.caption != self.original_caption || self.replacement_media.is_some();
+            if !self.saving && (escaped || (outside && !changed)) {
                 action = Some(EditCaptionAction::Cancelled);
             }
         }

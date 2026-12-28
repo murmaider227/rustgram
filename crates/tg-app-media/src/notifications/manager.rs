@@ -1238,7 +1238,9 @@ impl NotificationSystem {
         if self.manager_type != ManagerType::Default {
             return Vec::new();
         }
+        let over = tg_ui::over::Over::own_window(ctx, "tg_notifications");
         let actions = self.custom_popups.show_egui(ctx, palette, now_ms);
+        drop(over);
         for action in &actions {
             if focus.passcode_locked {
                 if matches!(action, PopupAction::HideAll) {

@@ -4,8 +4,7 @@
 //! and `Telegram/SourceFiles/boxes/filters/edit_filter_links.h`.
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Id, Key, Pos2, Rect, ScrollArea, Sense, Stroke, Ui,
-    Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
@@ -18,6 +17,7 @@ use tg_ui::widgets::input_field::InputField;
 use crate::settings::backend::{
     FolderInviteLink, MAX_FOLDER_LINK_TITLE_LEN, PeerRef, SettingsBackend,
 };
+use crate::settings::work;
 
 /// Active subview inside [`FolderLinksBoxState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,8 +49,41 @@ pub enum FolderLinksView {
 pub enum FolderLinksAction {
     /// Close the multi-link manager dialog.
     Close,
-    /// Show a status toast message.
-    Toast(String),
+    /// Ask for the links.
+    Load,
+    /// Make a link to these chats.
+    Create {
+        /// Its name.
+        title: String,
+        /// Its chats.
+        peers: Vec<i64>,
+    },
+    /// Change a link.
+    Edit {
+        /// Which one.
+        slug: String,
+        /// Its new name.
+        title: String,
+        /// Its new chats.
+        peers: Vec<i64>,
+    },
+    /// Delete the link with this slug.
+    Delete(String),
+    /// Ask which chats came to the shared folder.
+    CheckForChats,
+    /// Join these chats of the shared folder.
+    AddChats(Vec<i64>),
+}
+
+/// What the server is asked about the links and did not answer yet.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LinksAsk {
+    /// The list.
+    pub(super) list: bool,
+    /// The form of a link that is being saved.
+    pub(super) form: bool,
+    /// New chats of the shared folder.
+    pub(super) chats: bool,
 }
 
 /// Stateful Multi-Link Manager for a chat folder (`boxes/filters/edit_filter_links.cpp`).
@@ -78,8 +111,7 @@ pub struct FolderLinksBoxState {
     pub selected_update_peers: Vec<i64>,
     /// Inline validation or RPC error message.
     pub error: Option<String>,
-    /// Suppresses the in-frame `Key::Escape` check when `WindowController` already handled it.
-    skip_escape_frame: bool,
+    pub(super) asks: LinksAsk,
 }
 
 impl FolderLinksBoxState {
@@ -103,8 +135,13 @@ impl FolderLinksBoxState {
             pending_update_peers: None,
             selected_update_peers: Vec::new(),
             error: None,
-            skip_escape_frame: false,
+            asks: LinksAsk::default(),
         }
+    }
+
+    pub(super) fn show_list(&mut self) {
+        self.view = FolderLinksView::List;
+        self.error = None;
     }
 
     /// Handles `Escape` from an outer controller (`SettingsController::pop_section`).
@@ -113,7 +150,6 @@ impl FolderLinksBoxState {
         if !matches!(self.view, FolderLinksView::List) {
             self.view = FolderLinksView::List;
             self.error = None;
-            self.skip_escape_frame = true;
             true
         } else {
             false
@@ -128,24 +164,17 @@ impl FolderLinksBoxState {
             .add_button(BoxButton::default_btn("close", tr::lng_close()))
     }
 
-    /// Reloads links from `backend.folder_invite_links(self.filter_id)`.
-    pub fn refresh(&mut self, backend: &dyn SettingsBackend) {
-        self.links = backend.folder_invite_links(self.filter_id);
-        self.loaded = true;
-    }
-
-    /// Renders the dialog as a centered modal overlay (called from `settings/folders.rs`).
+    /// Renders the dialog as a centered modal overlay (called from `settings/folders.rs`). Returns
+    /// what was clicked, and a note to show.
     pub fn show_modal(
         &mut self,
         ui: &mut Ui,
         backend: &mut dyn SettingsBackend,
         colors: &dyn Colors,
-    ) -> Option<FolderLinksAction> {
-        if !self.loaded {
-            self.refresh(backend);
-        }
-
+    ) -> (Option<FolderLinksAction>, Option<String>) {
+        let over = tg_ui::over::Over::page(ui.ctx(), ("tg_folder_links_modal", self.filter_id));
         let mut action = None;
+        let mut note = None;
         let screen = ui.ctx().viewport_rect();
 
         // Dimmed backdrop.
@@ -159,7 +188,7 @@ impl FolderLinksBoxState {
                     CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(0, 0, 0, 120),
                 );
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     action = Some(FolderLinksAction::Close);
                 }
             });
@@ -176,38 +205,30 @@ impl FolderLinksBoxState {
                     .show(ui, |ui| {
                         ui.set_width(430.0);
                         ui.set_max_height((screen.height() - 80.0).max(320.0));
-                        if let Some(ev) = self.show_body(ui, backend, colors) {
-                            action = Some(ev);
-                        }
+                        let (clicked, copied) = self.show_body(ui, backend, colors);
+                        action = clicked.or(action.take());
+                        note = copied;
                     });
             });
 
-        if self.skip_escape_frame {
-            self.skip_escape_frame = false;
-        } else if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
-            if !matches!(self.view, FolderLinksView::List) {
-                self.view = FolderLinksView::List;
-                self.error = None;
-            } else {
-                action = Some(FolderLinksAction::Close);
-            }
+        if over.back() && !self.handle_escape() {
+            action = Some(FolderLinksAction::Close);
         }
 
-        action
+        (action, note)
     }
 
-    /// Renders the dialog body (links list, create/edit subview, and joined-folder updates).
+    /// Renders the dialog body (links list, create/edit subview, and joined-folder updates), and
+    /// returns what [`Self::show_modal`] does.
     pub fn show_body(
         &mut self,
         ui: &mut Ui,
         backend: &mut dyn SettingsBackend,
         colors: &dyn Colors,
-    ) -> Option<FolderLinksAction> {
-        if !self.loaded {
-            self.refresh(backend);
-        }
+    ) -> (Option<FolderLinksAction>, Option<String>) {
         let contacts = backend.contacts();
-        let mut action = None;
+        let mut action = (!self.loaded && !self.asks.list).then_some(FolderLinksAction::Load);
+        let mut note = None;
 
         // Header
         ui.horizontal(|ui| {
@@ -228,7 +249,8 @@ impl FolderLinksBoxState {
                 if matches!(self.view, FolderLinksView::List)
                     && ui.small_button("Refresh").clicked()
                 {
-                    self.refresh(backend);
+                    self.error = None;
+                    action = Some(FolderLinksAction::Load);
                 }
             });
         });
@@ -236,9 +258,9 @@ impl FolderLinksBoxState {
 
         match self.view.clone() {
             FolderLinksView::List => {
-                if let Some(ev) = self.show_list_view(ui, &contacts, backend, colors) {
-                    action = Some(ev);
-                }
+                let (clicked, copied) = self.show_list_view(ui, &contacts, colors);
+                action = clicked.or(action);
+                note = copied;
             }
             FolderLinksView::Create {
                 mut title,
@@ -272,38 +294,17 @@ impl FolderLinksBoxState {
                         if selected_peers.is_empty() {
                             self.error =
                                 Some("Select at least one chat to include in the link.".to_owned());
-                            self.view = FolderLinksView::Create {
-                                title,
-                                selected_peers,
-                            };
                         } else {
-                            match backend.create_folder_invite_link(
-                                self.filter_id,
-                                &clean_title,
-                                &selected_peers,
-                            ) {
-                                Ok(created) => {
-                                    ui.ctx().copy_text(created.url.clone());
-                                    self.refresh(backend);
-                                    self.view = FolderLinksView::List;
-                                    self.error = None;
-                                    action = Some(FolderLinksAction::Toast(format!(
-                                        "Folder link created & copied: {}",
-                                        created.url
-                                    )));
-                                }
-                                Err(err) => {
-                                    self.error = Some(tg_app_core::user_error::box_error(
-                                        "folder links",
-                                        &err,
-                                    ));
-                                    self.view = FolderLinksView::Create {
-                                        title,
-                                        selected_peers,
-                                    };
-                                }
-                            }
+                            self.error = None;
+                            action = Some(FolderLinksAction::Create {
+                                title: clean_title,
+                                peers: selected_peers.clone(),
+                            });
                         }
+                        self.view = FolderLinksView::Create {
+                            title,
+                            selected_peers,
+                        };
                     }
                 }
             }
@@ -343,41 +344,20 @@ impl FolderLinksBoxState {
                         if selected_peers.is_empty() {
                             self.error =
                                 Some("Select at least one chat to keep in the link.".to_owned());
-                            self.view = FolderLinksView::Edit {
-                                slug,
-                                url,
-                                title,
-                                selected_peers,
-                            };
                         } else {
-                            match backend.edit_folder_invite_link(
-                                self.filter_id,
-                                &slug,
-                                Some(&clean_title),
-                                Some(&selected_peers),
-                            ) {
-                                Ok(_updated) => {
-                                    self.refresh(backend);
-                                    self.view = FolderLinksView::List;
-                                    self.error = None;
-                                    action = Some(FolderLinksAction::Toast(
-                                        "Folder invite link updated".to_owned(),
-                                    ));
-                                }
-                                Err(err) => {
-                                    self.error = Some(tg_app_core::user_error::box_error(
-                                        "folder links",
-                                        &err,
-                                    ));
-                                    self.view = FolderLinksView::Edit {
-                                        slug,
-                                        url,
-                                        title,
-                                        selected_peers,
-                                    };
-                                }
-                            }
+                            self.error = None;
+                            action = Some(FolderLinksAction::Edit {
+                                slug: slug.clone(),
+                                title: clean_title,
+                                peers: selected_peers.clone(),
+                            });
                         }
+                        self.view = FolderLinksView::Edit {
+                            slug,
+                            url,
+                            title,
+                            selected_peers,
+                        };
                     }
                 }
             }
@@ -392,17 +372,17 @@ impl FolderLinksBoxState {
             );
         }
 
-        action
+        (action, note)
     }
 
     fn show_list_view(
         &mut self,
         ui: &mut Ui,
         contacts: &[PeerRef],
-        backend: &mut dyn SettingsBackend,
         colors: &dyn Colors,
-    ) -> Option<FolderLinksAction> {
+    ) -> (Option<FolderLinksAction>, Option<String>) {
         let mut action = None;
+        let mut note = None;
 
         ui.label(
             egui::RichText::new(
@@ -431,32 +411,15 @@ impl FolderLinksBoxState {
             }
             if self.shareable {
                 ui.add_space(8.0);
-                if RoundButton::new(
+                if work::asking_button(
+                    ui,
                     "Check for New Chats",
                     RoundButtonStyle::default_light(colors),
-                )
-                .show(ui)
-                .clicked()
-                {
-                    match backend.check_folder_updates(self.filter_id) {
-                        Ok(missing) => {
-                            if missing.is_empty() {
-                                self.pending_update_peers = None;
-                                self.selected_update_peers.clear();
-                                action = Some(FolderLinksAction::Toast(
-                                    "Shared folder is already up to date.".to_owned(),
-                                ));
-                            } else {
-                                self.selected_update_peers = missing.clone();
-                                self.pending_update_peers = Some(missing);
-                            }
-                            self.error = None;
-                        }
-                        Err(err) => {
-                            self.error =
-                                Some(tg_app_core::user_error::box_error("folder links", &err))
-                        }
-                    }
+                    self.asks.chats,
+                    true,
+                    colors,
+                ) {
+                    action = Some(FolderLinksAction::CheckForChats);
                 }
             }
         });
@@ -494,30 +457,16 @@ impl FolderLinksBoxState {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if RoundButton::new(
+                        if work::asking_button(
+                            ui,
                             "Add Selected Chats",
                             RoundButtonStyle::default_active(colors),
-                        )
-                        .show(ui)
-                        .clicked()
-                        {
+                            self.asks.chats,
+                            !self.selected_update_peers.is_empty(),
+                            colors,
+                        ) {
                             let chosen = self.selected_update_peers.clone();
-                            match backend.join_folder_updates(self.filter_id, &chosen) {
-                                Ok(()) => {
-                                    self.pending_update_peers = None;
-                                    self.selected_update_peers.clear();
-                                    action = Some(FolderLinksAction::Toast(format!(
-                                        "Added {} chat(s) from shared folder",
-                                        chosen.len()
-                                    )));
-                                }
-                                Err(err) => {
-                                    self.error = Some(tg_app_core::user_error::box_error(
-                                        "folder links",
-                                        &err,
-                                    ))
-                                }
-                            }
+                            action = Some(FolderLinksAction::AddChats(chosen));
                         }
                         ui.add_space(6.0);
                         if ui.button("Dismiss").clicked() {
@@ -531,8 +480,15 @@ impl FolderLinksBoxState {
 
         // Exported invite links list
         if self.links.is_empty() {
+            let text = if self.asks.list || !self.loaded {
+                tr::lng_profile_loading()
+            } else if self.error.is_some() {
+                String::new()
+            } else {
+                "No invite links created for this folder yet.".to_owned()
+            };
             ui.label(
-                egui::RichText::new("No invite links created for this folder yet.")
+                egui::RichText::new(text)
                     .font(font_id_from_style(st::normal_font))
                     .color(colors.color("windowSubTextFg")),
             );
@@ -616,7 +572,7 @@ impl FolderLinksBoxState {
 
             if let Some(url) = copy_url {
                 ui.ctx().copy_text(url.clone());
-                action = Some(FolderLinksAction::Toast(format!("Copied: {url}")));
+                note = Some(format!("Copied: {url}"));
             }
             if let Some(link) = edit_link {
                 self.confirm_delete_slug = None;
@@ -630,17 +586,7 @@ impl FolderLinksBoxState {
             }
             if let Some(slug) = delete_slug {
                 self.confirm_delete_slug = None;
-                match backend.delete_folder_invite_link(self.filter_id, &slug) {
-                    Ok(_) => {
-                        self.refresh(backend);
-                        action = Some(FolderLinksAction::Toast(
-                            "Folder invite link deleted".to_owned(),
-                        ));
-                    }
-                    Err(err) => {
-                        self.error = Some(tg_app_core::user_error::box_error("folder links", &err))
-                    }
-                }
+                action = Some(FolderLinksAction::Delete(slug));
             }
         }
 
@@ -654,7 +600,7 @@ impl FolderLinksBoxState {
             }
         });
 
-        action
+        (action, note)
     }
 
     fn show_editor_form(
@@ -667,83 +613,87 @@ impl FolderLinksBoxState {
         colors: &dyn Colors,
     ) -> EditorOutcome {
         let mut outcome = EditorOutcome::None;
+        let busy = self.asks.form;
 
-        if let Some(url) = existing_url {
-            ui.label(
-                egui::RichText::new(url)
-                    .font(font_id_from_style(st::normal_font))
-                    .color(colors.color("windowActiveTextFg")),
-            );
-            ui.add_space(6.0);
-        }
-
-        InputField::single_line(
-            "folder_link_title_input",
-            title,
-            "Link name (optional, up to 32 chars)",
-            InputFieldStyle::default_input(colors),
-        )
-        .max_length(MAX_FOLDER_LINK_TITLE_LEN)
-        .show(ui);
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("Included chats ({})", selected_peers.len()))
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowActiveTextFg")),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let all_selected =
-                    !contacts.is_empty() && contacts.iter().all(|c| selected_peers.contains(&c.id));
-                let toggle_lbl = if all_selected {
-                    "Deselect All"
-                } else {
-                    "Select All"
-                };
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(82.0, 20.0), Sense::click());
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    toggle_lbl,
-                    egui::FontId::new(11.5, tg_ui::fonts::family_semibold()),
-                    colors.color("windowActiveTextFg"),
+        ui.scope(|ui| {
+            work::lock_fields(ui, busy);
+            if let Some(url) = existing_url {
+                ui.label(
+                    egui::RichText::new(url)
+                        .font(font_id_from_style(st::normal_font))
+                        .color(colors.color("windowActiveTextFg")),
                 );
-                if resp.clicked() {
-                    if all_selected {
-                        selected_peers.clear();
-                    } else {
-                        *selected_peers = contacts.iter().map(|c| c.id).collect();
-                    }
-                }
-            });
-        });
+                ui.add_space(6.0);
+            }
 
-        ScrollArea::vertical()
-            .id_salt(("tg_folder_link_peers", self.filter_id))
-            .max_height(180.0)
-            .show(ui, |ui| {
-                for peer in contacts {
-                    let mut checked = selected_peers.contains(&peer.id);
-                    let lbl = if peer.username.is_empty() {
-                        peer.name.clone()
+            InputField::single_line(
+                "folder_link_title_input",
+                title,
+                "Link name (optional, up to 32 chars)",
+                InputFieldStyle::default_input(colors),
+            )
+            .max_length(MAX_FOLDER_LINK_TITLE_LEN)
+            .show(ui);
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Included chats ({})", selected_peers.len()))
+                        .font(font_id_from_style(st::semibold_font))
+                        .color(colors.color("windowActiveTextFg")),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let all_selected = !contacts.is_empty()
+                        && contacts.iter().all(|c| selected_peers.contains(&c.id));
+                    let toggle_lbl = if all_selected {
+                        "Deselect All"
                     } else {
-                        format!("{} (@{})", peer.name, peer.username)
+                        "Select All"
                     };
-                    if ui.checkbox(&mut checked, lbl).changed() {
-                        if checked {
-                            if !selected_peers.contains(&peer.id) {
-                                selected_peers.push(peer.id);
-                            }
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(82.0, 20.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        toggle_lbl,
+                        egui::FontId::new(11.5, tg_ui::fonts::family_semibold()),
+                        colors.color("windowActiveTextFg"),
+                    );
+                    if resp.clicked() {
+                        if all_selected {
+                            selected_peers.clear();
                         } else {
-                            selected_peers.retain(|&id| id != peer.id);
+                            *selected_peers = contacts.iter().map(|c| c.id).collect();
                         }
                     }
-                }
+                });
             });
+
+            ScrollArea::vertical()
+                .id_salt(("tg_folder_link_peers", self.filter_id))
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    for peer in contacts {
+                        let mut checked = selected_peers.contains(&peer.id);
+                        let lbl = if peer.username.is_empty() {
+                            peer.name.clone()
+                        } else {
+                            format!("{} (@{})", peer.name, peer.username)
+                        };
+                        if ui.checkbox(&mut checked, lbl).changed() {
+                            if checked {
+                                if !selected_peers.contains(&peer.id) {
+                                    selected_peers.push(peer.id);
+                                }
+                            } else {
+                                selected_peers.retain(|&id| id != peer.id);
+                            }
+                        }
+                    }
+                });
+        });
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -752,10 +702,8 @@ impl FolderLinksBoxState {
             } else {
                 "Create Link".to_owned()
             };
-            if RoundButton::new(&save_lbl, RoundButtonStyle::default_active(colors))
-                .show(ui)
-                .clicked()
-            {
+            let style = RoundButtonStyle::default_active(colors);
+            if work::asking_button(ui, &save_lbl, style, busy, true, colors) {
                 outcome = EditorOutcome::Save;
             }
             ui.add_space(8.0);

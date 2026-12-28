@@ -50,7 +50,7 @@ use tg_app_core::chat_helpers::backend::{
 use tg_app_core::core_types::dto::rich_compose::MentionCandidate;
 use tg_app_core::core_types::erased_rpc::ErasedRpcClient;
 use tg_app_core::dialogs::backend::DialogsBackend;
-use tg_app_core::history::backend::{HistoryMedia, StickerAttachment, VideoAttachment};
+use tg_app_core::history::backend::{HistoryMedia, ListState, StickerAttachment, VideoAttachment};
 use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::settings::backend::StickerSetInfo;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
@@ -433,6 +433,8 @@ pub(crate) struct LiveChatHelpersInner {
     last_recent_update_ms: i64,
     last_recent_attached_update_ms: i64,
     last_faved_update_ms: i64,
+    /// Counts the clicks on the stars of stickers.
+    fave_clicks: u64,
     last_featured_update_ms: i64,
     last_featured_emoji_update_ms: i64,
     last_archived_stickers_update_ms: i64,
@@ -475,6 +477,7 @@ impl LiveChatHelpersInner {
             last_recent_update_ms: 0,
             last_recent_attached_update_ms: 0,
             last_faved_update_ms: 0,
+            fave_clicks: 0,
             last_featured_update_ms: 0,
             last_featured_emoji_update_ms: 0,
             last_archived_stickers_update_ms: 0,
@@ -554,6 +557,10 @@ enum PanelRefresh {
     SavedGifs,
     /// `messages.getEmojiGroups`.
     EmojiGroups,
+    /// `messages.getEmojiStickers` and the sets that are new or changed.
+    EmojiSets,
+    /// `messages.getArchivedStickers` for stickers and emoji.
+    Archived,
 }
 
 impl PanelRefresh {
@@ -568,6 +575,11 @@ impl PanelRefresh {
             }
             Self::Featured => needed(g.last_featured_update_ms),
             Self::SavedGifs => needed(g.last_saved_gifs_update_ms),
+            Self::EmojiSets => needed(g.last_custom_emoji_update_ms),
+            Self::Archived => {
+                needed(g.last_archived_stickers_update_ms)
+                    || needed(g.last_archived_emoji_update_ms)
+            }
             Self::EmojiGroups => {
                 g.last_emoji_groups_update_ms == 0
                     || now_ms.saturating_sub(g.last_emoji_groups_update_ms)
@@ -586,6 +598,11 @@ impl PanelRefresh {
             }
             Self::Featured => g.last_featured_update_ms = 0,
             Self::SavedGifs => g.last_saved_gifs_update_ms = 0,
+            Self::EmojiSets => g.last_custom_emoji_update_ms = 0,
+            Self::Archived => {
+                g.last_archived_stickers_update_ms = 0;
+                g.last_archived_emoji_update_ms = 0;
+            }
             Self::EmojiGroups => {}
         }
     }
@@ -1154,6 +1171,10 @@ impl LiveSession {
     /// Starts `job` on a background thread when its cache is due and it is not already running.
     /// The panels' getters call this every frame; when nothing is due it only checks the state.
     fn start_panel_refresh(&self, job: PanelRefresh) {
+        if crate::box_work::may_wait() {
+            self.run_panel_refresh(job);
+            return;
+        }
         let state = Arc::clone(self.ch_state());
         let epoch = {
             let Ok(mut g) = state.inner.lock() else {
@@ -1193,6 +1214,11 @@ impl LiveSession {
             PanelRefresh::Featured => self.refresh_featured_stickers(false),
             PanelRefresh::SavedGifs => self.refresh_saved_gifs(false),
             PanelRefresh::EmojiGroups => self.refresh_emoji_groups(false).map(|_| ()),
+            PanelRefresh::EmojiSets => self.refresh_custom_emoji_sets(false),
+            PanelRefresh::Archived => {
+                let stickers = self.refresh_archived_stickers(false, false);
+                stickers.and(self.refresh_archived_stickers(true, false))
+            }
         };
         if let Err(err) = result {
             debug!(error = %err, ?job, "panel refresh failed");
@@ -2571,13 +2597,10 @@ impl LiveSession {
         let input_doc = match self.resolve_input_document(doc_id) {
             Some(doc) => doc,
             None => {
-                let _ = self.refresh_all_stickers(false);
-                self.resolve_input_document(doc_id).ok_or_else(|| {
-                    format!(
-                        "Sticker document {} metadata or file reference is not loaded.",
-                        doc_id.0
-                    )
-                })?
+                // The window does not wait for it: the set is here for the next try.
+                self.start_panel_refresh(PanelRefresh::MyStickers);
+                self.resolve_input_document(doc_id)
+                    .ok_or_else(|| "The sticker is still loading. Try again.".to_owned())?
             }
         };
         let shown = self.shown_sticker(doc_id);
@@ -2620,13 +2643,9 @@ impl LiveSession {
         let input_doc = match self.resolve_input_document(doc_id) {
             Some(doc) => doc,
             None => {
-                let _ = self.refresh_saved_gifs(false);
-                self.resolve_input_document(doc_id).ok_or_else(|| {
-                    format!(
-                        "GIF document {} metadata or file reference is not loaded.",
-                        doc_id.0
-                    )
-                })?
+                self.start_panel_refresh(PanelRefresh::SavedGifs);
+                self.resolve_input_document(doc_id)
+                    .ok_or_else(|| "The GIF is still loading. Try again.".to_owned())?
             }
         };
         let shown = self.shown_gif(doc_id);
@@ -2737,6 +2756,16 @@ impl LiveSession {
         set_id: u64,
         short_name: &str,
     ) -> Result<bool, String> {
+        if !crate::box_work::may_wait() {
+            let short_name = short_name.to_owned();
+            self.do_later(OWN_LISTS, ChatAction::AddStickerSet, move |live| match live
+                .install_sticker_set_by_id_or_slug(set_id, &short_name)?
+            {
+                true => Ok(()),
+                false => Err("The set was not added.".to_owned()),
+            });
+            return Ok(true);
+        }
         if set_id != 0 && ChatHelpersBackend::install_sticker_set(self, StickerSetId(set_id)) {
             return Ok(true);
         }
@@ -2770,7 +2799,19 @@ impl LiveSession {
         let input = tl_enums::InputStickerSet::ShortName(tl_types::InputStickerSetShortName {
             short_name: short_name.to_owned(),
         });
-        let ok = self.ch_invoke_rpc(tl_fns::messages::UninstallStickerSet { stickerset: input })?;
+        let request = tl_fns::messages::UninstallStickerSet { stickerset: input };
+        if !crate::box_work::may_wait() {
+            self.do_later(
+                OWN_LISTS,
+                ChatAction::RemoveStickerSet,
+                move |live| match live.ch_invoke_rpc(request)? {
+                    true => Ok(()),
+                    false => Err("The server refused.".to_owned()),
+                },
+            );
+            return Ok(true);
+        }
+        let ok = self.ch_invoke_rpc(request)?;
         if ok {
             self.bridge_state().notify_ui();
         }
@@ -3439,7 +3480,7 @@ impl ChatHelpersBackend for LiveSession {
     }
 
     fn search_emoji(&mut self, query: &str) -> Vec<EmojiKeywordResult> {
-        self.ensure_emoji_keywords_languages_refreshed();
+        self.refresh_keyword_languages();
         self.chat_helpers
             .emoji_keywords
             .lock()
@@ -3645,7 +3686,7 @@ impl ChatHelpersBackend for LiveSession {
     }
 
     fn toggle_faved_sticker(&mut self, id: ChatDocId) -> bool {
-        let _ = self.refresh_faved_stickers(false);
+        self.start_panel_refresh(PanelRefresh::MyStickers);
         let currently_faved = self
             .ch_state()
             .inner
@@ -3657,12 +3698,20 @@ impl ChatHelpersBackend for LiveSession {
         let Some(input_doc) = self.resolve_input_document(id) else {
             return currently_faved;
         };
+        let click = self.ch_state().inner.lock().map_or(0, |mut g| {
+            g.fave_clicks += 1;
+            g.fave_clicks
+        });
         let show = move |live: &Self, faved: bool| {
             let is_premium = live.chat_helpers.is_premium;
             if let Ok(mut g) = live.ch_state().inner.lock() {
                 g.store.set_faved(id, faved, None, is_premium);
             }
             live.bridge_state().notify_ui();
+        };
+        let is_last = move |live: &Self| {
+            let state = live.ch_state().inner.lock();
+            state.is_ok_and(|g| g.fave_clicks == click)
         };
         show(self, next);
         self.do_later(OWN_LISTS, ChatAction::FaveSticker, move |live| {
@@ -3672,6 +3721,12 @@ impl ChatHelpersBackend for LiveSession {
             };
             live.ch_invoke_rpc(request)
                 .map(drop)
+                .inspect(|()| {
+                    // The list may have been read again before the server had the change.
+                    if is_last(live) {
+                        show(live, next);
+                    }
+                })
                 .inspect_err(|_| show(live, currently_faved))
         });
         next
@@ -3758,25 +3813,17 @@ impl ChatHelpersBackend for LiveSession {
             }
         };
 
-        match self.ch_invoke_rpc(tl_fns::messages::UninstallStickerSet { stickerset: input }) {
-            Ok(true) => {
-                if let Ok(mut g) = self.ch_state().inner.lock() {
-                    g.store.undo_install_locally(set_id);
-                    g.store.archived_sets_order.retain(|&id| id != set_id);
-                    g.store.archived_mask_sets_order.retain(|&id| id != set_id);
-                    if let Some(set) = g.store.sets.get_mut(&set_id) {
-                        set.flags &= !(StickersSetFlags::INSTALLED | StickersSetFlags::ARCHIVED);
-                    }
-                }
-                self.bridge_state().notify_ui();
-                true
+        let ask = move |live: &Self| {
+            let request = tl_fns::messages::UninstallStickerSet { stickerset: input };
+            match live.ch_invoke_rpc(request) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("The server refused.".to_owned()),
+                Err(err) => Err(err),
             }
-            Ok(false) => false,
-            Err(err) => {
-                debug!(set_id = set_id.0, error = %err, "messages.uninstallStickerSet failed");
-                false
-            }
-        }
+        };
+        let show = move |store: &mut StickersStore| show_set_removed(store, set_id);
+        self.change_set(set_id, ChatAction::RemoveStickerSet, show, ask)
+            .is_ok()
     }
 
     fn is_set_installed(&self, set_id: StickerSetId) -> bool {
@@ -3969,7 +4016,7 @@ impl ChatHelpersBackend for LiveSession {
     }
 
     fn search_emoji_suggestions(&mut self, keyword: &str, exact: bool) -> Vec<EmojiKeywordResult> {
-        self.ensure_emoji_keywords_languages_refreshed();
+        self.refresh_keyword_languages();
         self.chat_helpers
             .emoji_keywords
             .lock()
@@ -4021,16 +4068,54 @@ impl ChatHelpersBackend for LiveSession {
         self.found_emoji_sets(query, exclude_featured)
     }
 
+    fn old_featured_state(&self, offset: i32, limit: i32) -> ListState {
+        self.old_featured_state_live(offset, limit)
+    }
+
     fn load_old_featured_stickers(
         &self,
         offset: i32,
         limit: i32,
     ) -> Result<OldFeaturedStickersPage, String> {
-        self.load_old_featured_stickers_live(offset, limit)
+        self.old_featured_page(offset, limit)
     }
 
     fn clear_recent_stickers(&mut self, attached: bool) -> Result<bool, String> {
-        self.clear_recent_stickers_live(attached)
+        if crate::box_work::may_wait() {
+            return self.clear_recent_stickers_live(attached);
+        }
+        let recent = [
+            CLOUD_RECENT_SET_ID,
+            CUSTOM_SET_ID,
+            CLOUD_RECENT_ATTACHED_SET_ID,
+        ];
+        let (sets, pack) = {
+            let g = self.ch_state().inner.lock();
+            let g = g.map_err(|_| "Sticker store is busy.".to_owned())?;
+            let sets = recent.map(|id| g.store.sets.get(&id).cloned());
+            (sets, g.store.old_recent_pack.clone())
+        };
+        self.ch_clear_recent_stickers_local(attached);
+        self.bridge_state().notify_ui();
+        self.do_later(OWN_LISTS, ChatAction::ClearRecentStickers, move |live| {
+            let request = tl_fns::messages::ClearRecentStickers { attached };
+            let error = match live.ch_invoke_rpc(request) {
+                Ok(true) => return Ok(()),
+                Ok(false) => "The server refused.".to_owned(),
+                Err(error) => error,
+            };
+            if let Ok(mut g) = live.ch_state().inner.lock() {
+                // What was sent meanwhile is there already: only what is missing comes back.
+                for set in sets.into_iter().flatten() {
+                    g.store.sets.entry(set.id).or_insert(set);
+                }
+                if g.store.old_recent_pack.is_empty() {
+                    g.store.old_recent_pack = pack;
+                }
+            }
+            Err(error)
+        });
+        Ok(true)
     }
 
     fn get_attached_stickers(
@@ -4049,7 +4134,20 @@ impl ChatHelpersBackend for LiveSession {
         kind: DefaultEmojiCatalogKind,
         force: bool,
     ) -> Result<DefaultEmojiCatalog, String> {
-        self.default_emoji_catalog_live(kind, force)
+        if crate::box_work::may_wait() {
+            return self.default_emoji_catalog_live(kind, force);
+        }
+        if let Some(catalog) = self.fresh_emoji_catalog(kind).filter(|_| !force) {
+            return Ok(catalog);
+        }
+        self.load_list(Wanted::EmojiCatalog(kind), move |live| {
+            live.default_emoji_catalog_live(kind, force).map(drop)
+        });
+        Ok(self.known_emoji_catalog(kind))
+    }
+
+    fn default_emoji_catalog_state(&self, kind: DefaultEmojiCatalogKind) -> ListState {
+        self.list_loads.state(Wanted::EmojiCatalog(kind))
     }
 
     fn refresh_messages_reactions(&self, peer_id: PeerId, msg_ids: &[MsgId]) -> Result<(), String> {
@@ -4060,11 +4158,14 @@ impl ChatHelpersBackend for LiveSession {
     }
 
     fn default_tag_reactions(&self, force: bool) -> Result<DefaultTagReactionsResult, String> {
-        self.default_tag_reactions_live(force)
+        self.default_tags_shown(force)
     }
 
     fn paid_reaction_privacy(&self, force: bool) -> Result<PaidReactionPrivacy, String> {
-        self.paid_reaction_privacy_live(force)
+        // Known at once when it was loaded before; asked for in the background otherwise.
+        self.read_page("paid privacy".to_owned(), Duration::ZERO, move |live| {
+            live.paid_reaction_privacy_live(force)
+        })
     }
 
     fn toggle_paid_reaction_privacy(
@@ -4132,10 +4233,9 @@ impl ChatHelpersBackend for LiveSession {
 
 /// Live implementation of [`tg_app_core::settings::backend::SettingsBackend::sticker_sets`].
 pub(super) fn settings_sticker_sets(live: &LiveSession) -> Vec<StickerSetInfo> {
-    let _ = live.refresh_all_stickers(false);
-    let _ = live.refresh_custom_emoji_sets(false);
-    let _ = live.refresh_archived_stickers(false, false);
-    let _ = live.refresh_archived_stickers(true, false);
+    live.start_panel_refresh(PanelRefresh::MyStickers);
+    live.start_panel_refresh(PanelRefresh::EmojiSets);
+    live.start_panel_refresh(PanelRefresh::Archived);
 
     let Ok(g) = live.ch_state().inner.lock() else {
         return Vec::new();
@@ -4183,52 +4283,151 @@ pub(super) fn settings_set_sticker_set_archived(
         unarchive: !archived,
         stickersets: vec![input],
     };
-    match live.ch_invoke_rpc(req) {
-        Ok(true) => {
+    let ask = move |live: &LiveSession| match live.ch_invoke_rpc(req) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("The server refused.".to_owned()),
+        Err(err) => Err(err),
+    };
+    let show = move |store: &mut StickersStore| show_set_archived(store, set_id, archived);
+    live.change_set(set_id, ChatAction::ArchiveStickerSet, show, ask)
+}
+
+/// Where a set stands in the own lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SetPlace {
+    is_installed: bool,
+    is_archived: bool,
+    install_date: i32,
+    in_order: Option<usize>,
+    in_archive: Option<usize>,
+}
+
+fn set_order(store: &mut StickersStore, kind: StickersType) -> &mut Vec<StickerSetId> {
+    match kind {
+        StickersType::Stickers => &mut store.sets_order,
+        StickersType::Masks => &mut store.mask_sets_order,
+        StickersType::Emoji => &mut store.emoji_sets_order,
+    }
+}
+
+fn archive_order(store: &mut StickersStore, kind: StickersType) -> &mut Vec<StickerSetId> {
+    if kind == StickersType::Masks {
+        &mut store.archived_mask_sets_order
+    } else {
+        &mut store.archived_sets_order
+    }
+}
+
+fn place_of_set(store: &mut StickersStore, id: StickerSetId) -> Option<SetPlace> {
+    let set = store.sets.get(&id)?;
+    let (kind, flags, install_date) = (set.kind(), set.flags, set.install_date);
+    let at = |order: &[StickerSetId]| order.iter().position(|&other| other == id);
+    Some(SetPlace {
+        is_installed: flags.contains(StickersSetFlags::INSTALLED),
+        is_archived: flags.contains(StickersSetFlags::ARCHIVED),
+        install_date,
+        in_order: at(set_order(store, kind)),
+        in_archive: at(archive_order(store, kind)),
+    })
+}
+
+fn put_set(store: &mut StickersStore, id: StickerSetId, place: SetPlace) {
+    let Some(set) = store.sets.get_mut(&id) else {
+        return;
+    };
+    for (flag, is_set) in [
+        (StickersSetFlags::INSTALLED, place.is_installed),
+        (StickersSetFlags::ARCHIVED, place.is_archived),
+    ] {
+        if is_set {
+            set.flags |= flag;
+        } else {
+            set.flags &= !flag;
+        }
+    }
+    set.install_date = place.install_date;
+    let kind = set.kind();
+    let put = |order: &mut Vec<StickerSetId>, at: Option<usize>| {
+        order.retain(|&other| other != id);
+        if let Some(at) = at {
+            order.insert(at.min(order.len()), id);
+        }
+    };
+    put(set_order(store, kind), place.in_order);
+    put(archive_order(store, kind), place.in_archive);
+}
+
+fn show_set_archived(store: &mut StickersStore, id: StickerSetId, archived: bool) {
+    let Some(place) = place_of_set(store, id) else {
+        return;
+    };
+    let first = |at: Option<usize>, wanted: bool| wanted.then(|| at.unwrap_or(0));
+    let place = SetPlace {
+        is_installed: !archived,
+        is_archived: archived,
+        in_order: first(place.in_order, !archived),
+        in_archive: first(place.in_archive, archived),
+        ..place
+    };
+    put_set(store, id, place);
+}
+
+fn show_set_removed(store: &mut StickersStore, id: StickerSetId) {
+    store.undo_install_locally(id);
+    let place = SetPlace {
+        is_installed: false,
+        is_archived: false,
+        install_date: 0,
+        in_order: None,
+        in_archive: None,
+    };
+    put_set(store, id, place);
+}
+
+impl LiveSession {
+    /// Changes a set of the own lists: `show` does it on screen, `ask` at the server. A refusal
+    /// puts the set back, unless it was changed again meanwhile. A thread that may wait does it
+    /// at once.
+    fn change_set(
+        &mut self,
+        id: StickerSetId,
+        action: ChatAction,
+        show: impl Fn(&mut StickersStore) + Send + 'static,
+        ask: impl FnOnce(&Self) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        let change = |live: &Self, change: &dyn Fn(&mut StickersStore)| {
             if let Ok(mut g) = live.ch_state().inner.lock() {
-                let kind = g.store.sets.get(&set_id).map(StickersSet::kind);
-                if let Some(set) = g.store.sets.get_mut(&set_id) {
-                    if archived {
-                        set.flags |= StickersSetFlags::ARCHIVED;
-                        set.flags &= !StickersSetFlags::INSTALLED;
-                    } else {
-                        set.flags &= !StickersSetFlags::ARCHIVED;
-                        set.flags |= StickersSetFlags::INSTALLED;
-                    }
-                }
-                if let Some(kind) = kind {
-                    if archived {
-                        match kind {
-                            StickersType::Stickers => g.store.sets_order.retain(|&x| x != set_id),
-                            StickersType::Masks => g.store.mask_sets_order.retain(|&x| x != set_id),
-                            StickersType::Emoji => {
-                                g.store.emoji_sets_order.retain(|&x| x != set_id)
-                            }
-                        }
-                        if !g.store.archived_sets_order.contains(&set_id) {
-                            g.store.archived_sets_order.insert(0, set_id);
-                        }
-                    } else {
-                        g.store.archived_sets_order.retain(|&x| x != set_id);
-                        let target = match kind {
-                            StickersType::Stickers => &mut g.store.sets_order,
-                            StickersType::Masks => &mut g.store.mask_sets_order,
-                            StickersType::Emoji => &mut g.store.emoji_sets_order,
-                        };
-                        if !target.contains(&set_id) {
-                            target.insert(0, set_id);
-                        }
-                    }
-                }
+                change(&mut g.store);
             }
             live.bridge_state().notify_ui();
-            Ok(())
+        };
+        if crate::box_work::may_wait() {
+            ask(self)?;
+            change(self, &show);
+            return Ok(());
         }
-        Ok(false) => Err("The server refused.".to_owned()),
-        Err(err) => {
-            debug!(set_id = id, archived, error = %err, "messages.toggleStickerSets failed");
-            Err(err)
-        }
+        let (before, after) = {
+            let g = self.ch_state().inner.lock();
+            let mut g = g.map_err(|_| "Sticker store is busy.".to_owned())?;
+            let before = place_of_set(&mut g.store, id);
+            show(&mut g.store);
+            (before, place_of_set(&mut g.store, id))
+        };
+        self.bridge_state().notify_ui();
+        self.do_later(OWN_LISTS, action, move |live| {
+            let answer = ask(live);
+            change(live, &|store| {
+                let now = place_of_set(store, id);
+                match (&answer, before) {
+                    (Err(_), Some(before)) if now == after => put_set(store, id, before),
+                    // The list may have been read again before the server had the change.
+                    (Ok(()), Some(before)) if now == Some(before) => show(store),
+                    _ => {}
+                }
+            });
+            answer
+        });
+        Ok(())
     }
 }
 

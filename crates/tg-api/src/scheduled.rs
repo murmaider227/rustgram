@@ -265,22 +265,42 @@ pub async fn get_quick_reply_messages<C: RpcClient>(
     now_ms: u64,
     force: bool,
 ) -> Result<QuickReplyMessagesOutcome, ApiError> {
-    if !force
-        && session
-            .shortcut_messages()
-            .too_early_for_request(shortcut_id, now_ms)
-    {
+    let Some(request) = quick_reply_messages_request(session, shortcut_id, now_ms, force) else {
         return Ok(QuickReplyMessagesOutcome::Skipped);
-    }
+    };
+    let answer = rpc.invoke(&request).await;
+    apply_quick_reply_messages(session, shortcut_id, answer, now_ms)
+}
 
-    let hash = session.shortcut_messages().count_list_hash(shortcut_id);
-    let req = tl_fns::messages::GetQuickReplyMessages {
+/// The request of [`get_quick_reply_messages`], for a caller that does not keep the session while
+/// the server works. `None`: it was asked a moment ago.
+#[must_use]
+pub fn quick_reply_messages_request(
+    session: &Session,
+    shortcut_id: BusinessShortcutId,
+    now_ms: u64,
+    force: bool,
+) -> Option<tl_fns::messages::GetQuickReplyMessages> {
+    let messages = session.shortcut_messages();
+    let is_early = !force && messages.too_early_for_request(shortcut_id, now_ms);
+    (!is_early).then(|| tl_fns::messages::GetQuickReplyMessages {
         shortcut_id,
         id: None,
-        hash,
-    };
+        hash: messages.count_list_hash(shortcut_id),
+    })
+}
 
-    let resp = match rpc.invoke(&req).await {
+/// Puts the answer to [`quick_reply_messages_request`] into the session.
+///
+/// # Errors
+/// The one of the answer; the next request goes out at once then.
+pub fn apply_quick_reply_messages<E: Into<InvocationError>>(
+    session: &mut Session,
+    shortcut_id: BusinessShortcutId,
+    answer: Result<tl_enums::messages::Messages, E>,
+    now_ms: u64,
+) -> Result<QuickReplyMessagesOutcome, ApiError> {
+    let resp = match answer {
         Ok(r) => r,
         Err(err) => {
             session

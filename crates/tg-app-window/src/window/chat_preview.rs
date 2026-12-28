@@ -175,11 +175,12 @@ impl ChatPreviewManager {
             list.close(&*backend);
         }
         let (data, anchor) = self.active.clone()?;
+        let over = tg_ui::over::Over::menu(ctx, "tg_window_chat_preview");
         let (_, list) = self
             .list
             .get_or_insert_with(|| (data.peer_id, PreviewList::new(data.peer_id, &*backend)));
 
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if over.back() {
             self.close();
             return Some(ChatPreviewAction::Closed);
         }
@@ -334,6 +335,8 @@ pub struct ChatSwitchOverlay {
     active: bool,
     entries: Vec<ChatSwitchEntry>,
     selected: usize,
+    /// Ctrl was seen down since the switcher opened: letting it go chooses.
+    ctrl_down: bool,
 }
 
 impl ChatSwitchOverlay {
@@ -344,6 +347,7 @@ impl ChatSwitchOverlay {
             active: false,
             entries: Vec::new(),
             selected: 0,
+            ctrl_down: false,
         }
     }
 
@@ -434,6 +438,7 @@ impl ChatSwitchOverlay {
         self.active = false;
         self.entries.clear();
         self.selected = 0;
+        self.ctrl_down = false;
     }
 
     /// Renders the centered `Ctrl+Tab` chat-switch overlay and processes keyboard/mouse actions.
@@ -448,12 +453,15 @@ impl ChatSwitchOverlay {
         }
 
         // Process keyboard navigation inside the switcher.
-        let mut key_action = None;
+        let over = tg_ui::over::Over::menu(ctx, "tg_window_chat_switch_overlay");
+        let mut key_action = over.back().then_some(ChatSwitchAction::Cancel);
         ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
-            if i.key_pressed(Key::Escape) {
-                key_action = Some(ChatSwitchAction::Cancel);
-            } else if i.key_pressed(Key::Enter)
+            // `Shortcuts::HandlePossibleChatSwitch`: the modifier that was let go is Enter.
+            let let_go = std::mem::replace(&mut self.ctrl_down, ctrl) && !ctrl;
+            if key_action.is_some() {
+                // It closes.
+            } else if (let_go || i.key_pressed(Key::Enter))
                 && let Some(entry) = self.entries.get(self.selected)
             {
                 key_action = Some(ChatSwitchAction::Choose(entry.peer_id));
@@ -845,6 +853,7 @@ impl SavedWindowsManager {
                     vp_ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
                 }
                 lists.take_keys(vp_ui, win);
+                lists.take_suggestion_keys(vp_ui, win, backend);
                 egui::Panel::top(("sep_chat_header", win.peer_id))
                     .frame(
                         egui::Frame::NONE
@@ -1419,6 +1428,12 @@ impl WindowShellExtras {
                     .collect();
                 self.chat_switch.open(entries, Some(active_peer), shift);
             }
+            // The switcher is drawn in this frame and would go one more on.
+            ctx.input_mut(|i| {
+                i.events
+                    .retain(|event| !matches!(event, egui::Event::Key { key: Key::Tab, .. }));
+                i.keys_down.remove(&Key::Tab);
+            });
             return true;
         }
 

@@ -62,7 +62,12 @@ pub(crate) enum Thing {
     PinOrder(bool),
     /// The chats of a folder and their pins.
     Folder(i32),
+    /// The order of the folders.
+    FolderOrder,
     TopicPinned(DataPeerId, MsgId),
+    TopicClosed(DataPeerId, MsgId),
+    /// The translate bar of a chat.
+    TranslationHidden(DataPeerId),
     /// The order of the pinned topics of a forum.
     TopicOrder(DataPeerId),
     UnreadMark(DataPeerId),

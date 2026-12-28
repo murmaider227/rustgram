@@ -405,9 +405,10 @@ pub(crate) fn show_confirm_modal(
     destructive: bool,
     palette: &Palette,
 ) -> Option<bool> {
+    let over = tg_ui::over::Over::page(ctx, id_salt);
     let screen = ctx.content_rect();
     let mut result = None;
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if over.back() {
         result = Some(false);
     }
 
@@ -418,7 +419,7 @@ pub(crate) fn show_confirm_modal(
             let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter()
                 .rect_filled(screen, 0.0, palette.layer_backdrop);
-            if resp.clicked() {
+            if over.beside(resp.clicked()) {
                 result = Some(false);
             }
         });

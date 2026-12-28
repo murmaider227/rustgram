@@ -276,6 +276,13 @@ pub trait MediaBackend: Send + Sync {
     /// Hook triggered when the user chooses "Show in Chat" on `id`.
     fn show_in_chat(&self, peer_id: i64, msg_id: i32);
 
+    /// Who the name under `item` is: the person it was forwarded from, or its sender. `None` when
+    /// that person is hidden or not known.
+    fn item_sender(&self, item: &MediaItem) -> Option<i64> {
+        let _ = item;
+        None
+    }
+
     /// Hook triggered when the user chooses "Open in External App" on `id`.
     fn open_in_external_app(&self, item: MediaRef) -> anyhow::Result<PathBuf>;
 

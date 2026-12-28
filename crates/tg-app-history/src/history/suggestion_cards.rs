@@ -57,27 +57,10 @@ pub enum SuggestionCardAction {
     },
 }
 
-/// Returns the English month name for `month` in `1..=12`.
+/// The month in the table of a suggested birthday (`BirthdayTable`, `Lang::Month`).
 #[must_use]
-pub fn month_name(month: u8) -> &'static str {
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    MONTHS
-        .get(usize::from(month.saturating_sub(1)))
-        .copied()
-        .unwrap_or("Unknown")
+pub fn month_name(month: u8) -> String {
+    tg_app_core::dates::month_name(month.into())
 }
 
 /// Computes `(width, height)` for a Birthday Suggestion service card
@@ -202,7 +185,7 @@ pub fn paint_birthday_suggestion_card_with_tgs(
     // 3. `BirthdayTable`: Day | Month | [Year] columns with 70% opacity labels over bold values.
     let mut cols: Vec<(String, String)> = vec![
         (tr::lng_date_input_day(), day.to_string()),
-        (tr::lng_date_input_month(), month_name(month).to_owned()),
+        (tr::lng_date_input_month(), month_name(month)),
     ];
     if let Some(y_val) = year {
         cols.push((tr::lng_date_input_year(), y_val.to_string()));
@@ -248,7 +231,10 @@ pub fn paint_birthday_suggestion_card_with_tgs(
         Vec2::new(btn_w, btn_h),
     );
     let label = tr::lng_sticker_premium_view();
-    let a11y_label = format!("Add suggested birthday ({day} {})", month_name(month));
+    let a11y_label = format!(
+        "Add suggested birthday ({})",
+        tg_app_core::dates::day_text(day.into(), month.into(), None, true)
+    );
     if paint_service_pill_button(
         ui,
         Id::unique(("tg_bday_suggest_btn", msg.id.0)),

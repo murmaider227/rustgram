@@ -1346,6 +1346,7 @@ fn wp66_all_18_rpcs_exact_tl_bytes_over_encrypted_mtproto_2() {
 
     // 13. contacts.toggleTopPeers
     assert!(DialogsBackend::toggle_top_peers(&mut h.live, false).expect("toggle_top_peers"));
+    assert!(h.live.wait_box_work(std::time::Duration::from_secs(10)));
     assert_eq!(
         h.server.rpcs_of::<tl_fns::contacts::ToggleTopPeers>()[0].body,
         tl_fns::contacts::ToggleTopPeers { enabled: false }.to_bytes()
@@ -1361,6 +1362,8 @@ fn wp66_all_18_rpcs_exact_tl_bytes_over_encrypted_mtproto_2() {
     );
 
     // 15. contacts.getSponsoredPeers
+    let _ = DialogsBackend::sponsored_peers(&h.live, "promo");
+    assert!(h.live.wait_for_lists(std::time::Duration::from_secs(10)));
     let sp = DialogsBackend::sponsored_peers(&h.live, "promo").expect("get_sponsored_peers");
     assert_eq!(sp.len(), 1);
     assert_eq!(sp[0].peer_id, h.ch5001);
@@ -1489,6 +1492,7 @@ fn wp66_all_18_rpcs_exact_tl_bytes_over_encrypted_mtproto_2() {
 
     // 18. help.hidePromoData
     assert!(DialogsBackend::hide_promo_data(&mut h.live, h.ch5001).expect("hide_promo_data"));
+    assert!(h.live.wait_box_work(std::time::Duration::from_secs(10)));
     assert_eq!(
         h.server.rpcs_of::<tl_fns::help::HidePromoData>()[0].body,
         tl_fns::help::HidePromoData {

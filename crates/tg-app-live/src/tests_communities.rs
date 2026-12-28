@@ -593,6 +593,7 @@ fn live_communities_requests_bans_settings_and_delete() {
 
 #[test]
 fn live_managed_bots_create_info_translate_and_admined() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
     let manager_id = PeerId::from_user(5001);
     let worker_id = PeerId::from_user(5002);

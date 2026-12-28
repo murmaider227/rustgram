@@ -358,7 +358,8 @@ impl AboutSponsoredBoxState {
 
     /// Renders `AboutSponsoredBox`.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<AboutSponsoredBoxAction> {
-        let mut action = None;
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_about_sponsored_box");
+        let mut action = over.back().then_some(AboutSponsoredBoxAction::Close);
         egui::Window::new("What's a Sponsored Message?")
             .id(Id::unique("tg_about_sponsored_box"))
             .collapsible(false)
@@ -440,25 +441,39 @@ pub struct ReportSponsoredBoxState {
     pub status_message: Option<String>,
     /// True if server returned `PREMIUM_ACCOUNT_REQUIRED`.
     pub premium_required: bool,
+    /// The server is asked: what comes next is not known yet.
+    pub asks: Option<u64>,
+    /// Why the last step failed. It can be chosen again.
+    pub error: Option<String>,
 }
 
 impl ReportSponsoredBoxState {
-    /// Creates a report modal seeded with an initial server outcome.
+    /// Opens the box before the server has said what can be reported.
     #[must_use]
-    pub fn from_outcome(random_id: Vec<u8>, outcome: SponsoredReportOutcome) -> Self {
-        let mut state = Self {
+    pub fn asking(random_id: Vec<u8>) -> Self {
+        Self {
             random_id,
             title: "Report Ad".to_owned(),
             options: Vec::new(),
             status_message: None,
             premium_required: false,
-        };
+            asks: None,
+            error: None,
+        }
+    }
+
+    /// Creates a report modal seeded with an initial server outcome.
+    #[must_use]
+    pub fn from_outcome(random_id: Vec<u8>, outcome: SponsoredReportOutcome) -> Self {
+        let mut state = Self::asking(random_id);
         state.apply_outcome(outcome);
         state
     }
 
     /// Updates the modal from a follow-up [`SponsoredReportOutcome`].
     pub fn apply_outcome(&mut self, outcome: SponsoredReportOutcome) {
+        self.asks = None;
+        self.error = None;
         match outcome {
             SponsoredReportOutcome::ChooseOption { title, options } => {
                 self.title = if title.is_empty() {
@@ -489,7 +504,12 @@ impl ReportSponsoredBoxState {
                     Some("Telegram Premium is required to hide all ads.".to_owned());
             }
             SponsoredReportOutcome::Error(err) => {
-                self.status_message = Some(tg_app_core::user_error::box_error("sponsored", &err));
+                let told = tg_app_core::user_error::box_error("sponsored", &err);
+                if self.options.is_empty() {
+                    self.status_message = Some(told);
+                } else {
+                    self.error = Some(told);
+                }
             }
         }
     }
@@ -500,6 +520,7 @@ impl ReportSponsoredBoxState {
         ui: &mut Ui,
         colors: &HistoryColors,
     ) -> Option<ReportSponsoredBoxAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_report_sponsored_box");
         let mut action = None;
         egui::Window::new(self.title.clone())
             .id(Id::unique("tg_report_sponsored_box"))
@@ -517,18 +538,28 @@ impl ReportSponsoredBoxState {
                     return;
                 }
                 for opt in &self.options {
-                    if ui.button(&opt.text).clicked() {
+                    let option = ui.add_enabled(self.asks.is_none(), egui::Button::new(&opt.text));
+                    if option.clicked() {
                         action = Some(ReportSponsoredBoxAction::ChooseOption {
                             random_id: self.random_id.clone(),
                             option: opt.option.clone(),
                         });
                     }
                 }
+                if self.asks.is_some() {
+                    super::compose_boxes::show_asking(ui, colors);
+                }
+                if let Some(error) = &self.error {
+                    ui.label(egui::RichText::new(error).color(colors.attention_fg));
+                }
                 ui.add_space(8.0);
                 if ui.button("Cancel").clicked() {
                     action = Some(ReportSponsoredBoxAction::Close);
                 }
             });
+        if over.back() {
+            action = Some(ReportSponsoredBoxAction::Close);
+        }
         action
     }
 }

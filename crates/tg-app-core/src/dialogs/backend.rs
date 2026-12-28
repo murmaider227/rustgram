@@ -881,11 +881,21 @@ pub trait DialogsBackend: Send {
     /// Deletes/leaves a dialog and removes it from the list.
     fn delete_dialog(&mut self, peer_id: PeerId);
 
+    /// Whether a part of what [`Self::search_dialogs`] shows is on its way, or did not come.
+    fn search_state(&self, _request: &SearchRequest) -> crate::history::backend::ListState {
+        crate::history::backend::ListState::Ready
+    }
+
     /// Performs local + global + message + hashtag search.
     fn search_dialogs(&self, request: &SearchRequest) -> SearchResults;
 
     /// Returns top (frequently contacted) peers for the search suggestions strip.
     fn top_peers(&self) -> Vec<TopPeerItem>;
+
+    /// Whether [`Self::sponsored_peers`] of `query` are still on their way: the caller looks again.
+    fn sponsored_peers_loading(&self, _query: &str) -> bool {
+        false
+    }
 
     /// Removes a peer from the top peers strip.
     fn remove_top_peer(&mut self, peer_id: PeerId);

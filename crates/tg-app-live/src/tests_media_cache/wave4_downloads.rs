@@ -184,6 +184,7 @@ fn a_cancelled_photo_download_stays_not_loaded_until_it_is_started_again() {
 
 #[test]
 fn a_download_that_breaks_off_is_not_saved_as_a_finished_file() {
+    let _background = crate::window_waits::as_background();
     let (dir, fake, live, peer_id) = start_live_session();
     let whole: Vec<u8> = (0..200_000_u32).map(|i| i as u8).collect();
     let broken = Arc::new(AtomicBool::new(true));

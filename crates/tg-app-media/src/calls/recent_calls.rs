@@ -95,8 +95,13 @@ impl RecentCallsBox {
         if !self.open {
             return None;
         }
+        // An ordinary box (`Calls::ShowCallsBox`), not a part of the window of a call.
+        let over = tg_ui::over::Over::page(ctx, "recent_calls_box");
         let mut action = None;
         let mut keep_open = self.open;
+        if over.back() && !std::mem::take(&mut self.clear_confirm_open) {
+            keep_open = false;
+        }
         let grouped = group_recent_calls(backend.recent_calls());
         let active_groups: Vec<CallPeerInfo> = backend.active_chat_group_calls().to_vec();
         let screen = ctx.viewport_rect();

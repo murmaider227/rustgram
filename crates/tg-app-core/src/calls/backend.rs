@@ -348,11 +348,25 @@ pub enum BackendSoundEvent {
     GroupCallSound(GroupCallSound),
 }
 
+/// Work a call window asks a session to run in the background.
+pub type CallsJob = Box<dyn FnOnce(&mut dyn CallsBackend) + Send>;
+
 /// Backend contract decoupling the Calls UI from MTProto / network transport.
 ///
 /// Implemented by [`crate::calls::mock::MockCallsBackend`] for offline demoing and tests,
 /// and later by a live `tg-api` + `tg-calls` + `tg-voip` integration.
 pub trait CallsBackend {
+    /// Tells sessions apart: an answer goes only to the account that asked.
+    fn calls_account(&self) -> u64 {
+        0
+    }
+
+    /// Runs `job` on another thread, after the earlier ones. A session that has no server gives
+    /// the job back: the caller runs it at once.
+    fn run_calls_work(&self, job: CallsJob) -> Option<CallsJob> {
+        Some(job)
+    }
+
     /// Advances timers, simulated progressions, and audio levels to `now_ms`.
     fn tick(&mut self, now_ms: u64);
 

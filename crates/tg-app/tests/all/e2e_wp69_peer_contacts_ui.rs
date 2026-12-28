@@ -1307,12 +1307,14 @@ fn live_wp69_contact_token_deep_link_dispatches_import_and_fee_waiver_rpcs() {
     crate::send_wait::open_link(&mut ctrl, "tg://contact?token=tok_live_42&free=waiver_99");
 
     assert_eq!(
-        fake.invoked_count(tl_fns::contacts::ImportContactToken::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::contacts::ImportContactToken::CONSTRUCTOR_ID)),
         1,
         "must dispatch contacts.importContactToken"
     );
     assert_eq!(
-        fake.invoked_count(tl_fns::contacts::ImportNoPaidMessagesToken::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::contacts::ImportNoPaidMessagesToken::CONSTRUCTOR_ID)),
         1,
         "must dispatch contacts.importNoPaidMessagesToken when &free= is present"
     );
@@ -1652,7 +1654,7 @@ fn live_wp69_channel_contacts_and_attached_stickers_rpcs() {
         ),
     ] {
         assert_eq!(
-            fake.invoked_count(ctor),
+            crate::common::reaches(1, || fake.invoked_count(ctor)),
             1,
             "expected {name} to be invoked exactly once"
         );

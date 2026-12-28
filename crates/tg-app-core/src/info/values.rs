@@ -212,27 +212,11 @@ pub fn format_username_link(username: &str) -> String {
 /// Formats a [`Birthday`] like `info_profile_values.cpp` (`"May 14, 1994 (32 years old)"`).
 #[must_use]
 pub fn format_birthday(birthday: &Birthday, current_year: Option<u16>) -> String {
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let month_name = MONTHS
-        .get(usize::from(birthday.month.saturating_sub(1)))
-        .copied()
-        .unwrap_or("Unknown");
+    let text =
+        |year| crate::dates::day_text(birthday.day.into(), birthday.month.into(), year, true);
     match birthday.year {
         Some(year) => {
-            let date = format!("{month_name} {}, {year}", birthday.day);
+            let date = text(Some(i32::from(year)));
             if let Some(now_year) = current_year
                 && now_year > year
             {
@@ -242,7 +226,7 @@ pub fn format_birthday(birthday: &Birthday, current_year: Option<u16>) -> String
                 date
             }
         }
-        None => format!("{month_name} {}", birthday.day),
+        None => text(None),
     }
 }
 
@@ -453,27 +437,8 @@ pub fn format_collectible_fiat_amount(currency: &str, amount: u64) -> String {
     }
 }
 
-/// Formats a Unix timestamp (seconds) as a readable UTC date (`"Nov 14, 2023"`).
+/// When a collectible was bought (`FormatDate`, `ui/boxes/collectible_info_box.cpp`).
 #[must_use]
 pub fn format_collectible_date(unix_secs: i32) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let days = i64::from(unix_secs).div_euclid(86_400);
-    // Howard Hinnant's civil-from-days algorithm (Gregorian calendar).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    let month_str = MONTHS
-        .get((m as usize).saturating_sub(1))
-        .copied()
-        .unwrap_or("Jan");
-    format!("{month_str} {d}, {year}")
+    crate::dates::date_time(unix_secs)
 }

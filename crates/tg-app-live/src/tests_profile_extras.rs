@@ -376,7 +376,7 @@ impl ProfileExtrasHarness {
     }
 }
 
-fn sample_tl_story_item(
+pub(super) fn sample_tl_story_item(
     id: i32,
     caption: &str,
     pinned: bool,
@@ -418,6 +418,7 @@ fn sample_tl_story_item(
 
 #[test]
 fn live_profile_stories_archive_and_albums_rpcs() {
+    let _background = crate::window_waits::as_background();
     let h = ProfileExtrasHarness::start();
     let peer = ProfileExtrasHarness::contact_peer();
 
@@ -503,6 +504,7 @@ fn live_profile_stories_archive_and_albums_rpcs() {
 
 #[test]
 fn live_peer_saved_gifts_and_save_toggle_rpcs() {
+    let _background = crate::window_waits::as_background();
     let mut h = ProfileExtrasHarness::start();
     let peer = ProfileExtrasHarness::contact_peer();
 
@@ -624,6 +626,7 @@ fn live_peer_saved_gifts_and_save_toggle_rpcs() {
 
 #[test]
 fn live_saved_music_get_and_save_rpcs() {
+    let _background = crate::window_waits::as_background();
     let mut h = ProfileExtrasHarness::start();
     let peer = ProfileExtrasHarness::contact_peer();
 
@@ -679,6 +682,7 @@ fn live_saved_music_get_and_save_rpcs() {
 
 #[test]
 fn a_chosen_photo_is_uploaded_for_yourself_and_for_a_channel() {
+    let _background = crate::window_waits::as_background();
     let mut h = ProfileExtrasHarness::start();
     h.rpc
         .enqueue_ok(tl_fns::upload::SaveFilePart::CONSTRUCTOR_ID, &true);
@@ -723,6 +727,7 @@ fn a_chosen_photo_is_uploaded_for_yourself_and_for_a_channel() {
 
 #[test]
 fn live_emoji_userpic_upload_user_channel_and_chat_rpcs() {
+    let _background = crate::window_waits::as_background();
     let mut h = ProfileExtrasHarness::start();
     let req = EmojiUserpicRequest {
         emoji_id: 5368324170671202286,
@@ -1044,6 +1049,7 @@ fn the_reactions_box_starts_with_what_the_channel_allows() {
 
 #[test]
 fn the_reactions_box_does_not_open_with_invented_settings() {
+    let _background = crate::window_waits::as_background();
     let h = ProfileExtrasHarness::start();
     let ch = ProfileExtrasHarness::channel_peer();
     // `channels.getFullChannel` is refused: what the channel allows is not known.

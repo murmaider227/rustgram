@@ -607,8 +607,8 @@ fn calendar_get_search_results_multi_page_and_box_jump() {
         ),
     );
 
-    let days = HistoryBackend::search_results_calendar(&h.live, h.peer_alpha, 2026, 11)
-        .expect("calendar fetch");
+    let read = || HistoryBackend::search_results_calendar(&h.live, h.peer_alpha, 2026, 11);
+    let days = crate::send_wait::once_loaded(&h.live, read).expect("calendar fetch");
     assert_eq!(days.len(), 2);
     assert_eq!(days[0].day, 5);
     assert_eq!(days[0].max_msg_id, MsgId(202));
@@ -673,14 +673,17 @@ fn public_posts_search_query_hashtag_pagination_and_flood() {
         }),
     );
 
-    let empty_res = DialogsBackend::search_dialogs(
-        &h.live,
-        &SearchRequest {
-            query: String::new(),
-            tab: SearchTab::PublicPosts,
-            ..SearchRequest::default()
-        },
-    );
+    let read = || {
+        DialogsBackend::search_dialogs(
+            &h.live,
+            &SearchRequest {
+                query: String::new(),
+                tab: SearchTab::PublicPosts,
+                ..SearchRequest::default()
+            },
+        )
+    };
+    let empty_res = crate::send_wait::once_loaded(&h.live, read);
     let flood = empty_res.posts_flood.expect("flood info present");
     assert!(flood.query_is_free);
     assert_eq!(flood.total_daily, 10);
@@ -733,16 +736,19 @@ fn public_posts_search_query_hashtag_pagination_and_flood() {
         }),
     );
 
-    let res = DialogsBackend::search_dialogs(
-        &h.live,
-        &SearchRequest {
-            query: "rustlang".to_owned(),
-            tab: SearchTab::PublicPosts,
-            messages_offset: 0,
-            messages_limit: 20,
-            ..SearchRequest::default()
-        },
-    );
+    let read = || {
+        DialogsBackend::search_dialogs(
+            &h.live,
+            &SearchRequest {
+                query: "rustlang".to_owned(),
+                tab: SearchTab::PublicPosts,
+                messages_offset: 0,
+                messages_limit: 20,
+                ..SearchRequest::default()
+            },
+        )
+    };
+    let res = crate::send_wait::once_loaded(&h.live, read);
     assert_eq!(res.messages.len(), 2);
     assert_eq!(res.messages[0].msg_id, MsgId(901));
     assert_eq!(res.messages[1].msg_id, MsgId(900));
@@ -822,7 +828,8 @@ fn global_media_tab_search_global_and_section_ui() {
         }),
     );
 
-    let page = InfoBackend::global_media(&h.live, SharedMediaTab::PhotosVideos, "", 20);
+    let read = || InfoBackend::global_media(&h.live, SharedMediaTab::PhotosVideos, "", 20);
+    let page = crate::send_wait::once_loaded(&h.live, read);
     assert_eq!(page.entries.len(), 2);
     assert_eq!(page.entries[0].peer_id, h.peer_alpha);
     assert!(matches!(
@@ -856,7 +863,8 @@ fn global_media_tab_search_global_and_section_ui() {
             users: Vec::new(),
         }),
     );
-    let files_page = InfoBackend::global_media(&h.live, SharedMediaTab::Files, "spec", 20);
+    let read = || InfoBackend::global_media(&h.live, SharedMediaTab::Files, "spec", 20);
+    let files_page = crate::send_wait::once_loaded(&h.live, read);
     assert_eq!(files_page.entries.len(), 1);
     assert!(matches!(
         &files_page.entries[0].item,

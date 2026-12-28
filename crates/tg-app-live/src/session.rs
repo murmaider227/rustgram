@@ -45,7 +45,7 @@ use crate::convert::{
     to_data_msg, to_data_peer, ui_text_to_tl_entities, unix_to_local_datetime,
 };
 use crate::link_answers::LinkAnswer;
-use crate::list_loads::retry_after;
+use crate::list_loads::{Wanted, retry_after};
 use crate::media::{
     LiveAudioDataSource, LivePlaylistProvider, ResolvedMediaLocation, TelegramMediaInvoker,
     TelegramRangeLoader, block_on_runtime, download_file_bytes, message_media_to_location,
@@ -54,7 +54,7 @@ use crate::media::{
 use crate::media_cache::{
     LiveMediaCache, document_cache_key, document_thumb_cache_key, photo_cache_key,
 };
-use crate::parallel_rpc::{joined, spawn_rpc};
+use crate::preview_text::peer_real_name;
 use tg_app_core::core_types::drawing_thread::waits_for;
 use tg_app_core::core_types::dto::inline_media::InlineMediaDescriptor;
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
@@ -63,6 +63,7 @@ use tg_app_core::dialogs::backend::{
     ArchiveSummary, ChatFolder as DialogChatFolder, DialogItem, DialogListQuery, DialogSlice,
     DialogsBackend, RecentPeerItem, SearchRequest, SearchResults, SearchTagChip, TopPeerItem,
 };
+use tg_app_core::history::backend::ListState;
 use tg_app_core::history::backend::{
     AvailableMessageEffect, AvailableReactionItem, DraftMessage, HistoryBackend, HistoryLiveUpdate,
     HistoryMessage, HistoryPeerInfo, HistorySlice, Loadable, MediaUploadStatus,
@@ -97,8 +98,8 @@ use tg_app_core::settings::backend::{
     CloudPasswordState, ExportRequest, GlobalPrivacySettings, LocalStorageStats,
     NotificationEventsSettings, NotifyScope, PeerRef, PrivacyKey, PrivacyRule, ProfileInfo,
     ProfilePhotoUpload, ProxyCheckStatus, SavedRingtone, ScopeNotifySettings, SettingsBackend,
-    SettingsRead, StickerSetInfo, SuggestedFolder, UsernameStatus, WebAuthorization,
-    validate_username_syntax,
+    SettingsJob, SettingsQueue, SettingsRead, StickerSetInfo, SuggestedFolder, UsernameStatus,
+    WebAuthorization, validate_username_syntax,
 };
 use tg_app_core::stand_in::backend::Backend;
 use tg_app_core::stand_in::types::{
@@ -142,8 +143,6 @@ pub(super) struct LiveSessionCache {
     /// Chats with a background `messages.getMessagesReactions` poll running.
     reaction_polls: HashSet<DataPeerId>,
     filters_loaded: bool,
-    /// Set while the background `messages.getDialogFilters` runs; settings screens wait on it.
-    filters_loading: Option<Arc<FiltersLoad>>,
     privacy_loaded: HashSet<PrivacyKey>,
     privacy_rules: BTreeMap<PrivacyKey, PrivacyRule>,
     pub(super) global_privacy_loaded: bool,
@@ -157,6 +156,11 @@ pub(super) struct LiveSessionCache {
     pub(super) blocked_loaded: bool,
     pub(super) blocked_peers: Vec<PeerRef>,
     pub(super) cloud_password_loaded: bool,
+    pub(super) own_profile_loaded: bool,
+    /// Devices that are being logged out.
+    ending_sessions: HashSet<u64>,
+    /// How many times the notifications of new contacts and of reactions were changed.
+    pub(super) notify_events_changes: (u64, u64),
     pub(super) cloud_password: CloudPasswordState,
     /// Settings reads answered in the background ([`crate::settings_reads`], TGB-3070).
     pub(crate) settings_reads: crate::settings_reads::SettingsReads,
@@ -168,6 +172,8 @@ pub(super) struct LiveSessionCache {
     /// Per-type notification defaults load ([`crate::notify_sync`]).
     pub(crate) notify_defaults_load: crate::notify_sync::NotifyDefaultsLoad,
     pub(super) notify_events_loaded: bool,
+    /// What the server has: a refused change goes back to it.
+    pub(super) notify_events_saved: NotificationEventsSettings,
     pub(super) notify_events: NotificationEventsSettings,
     pub(super) auto_download_loaded: bool,
     /// `true` while an `account.getAutoDownloadSettings` request is in flight.
@@ -179,7 +185,6 @@ pub(super) struct LiveSessionCache {
     pub(super) trusted_mini_app_bots: BTreeSet<i64>,
     pub(super) session_settings_dirty: bool,
     recent_search_peers: Vec<PeerId>,
-    removed_top_peers: HashSet<PeerId>,
     recent_hashtags_list: Vec<String>,
     pub(super) dismissed_contact_banners: HashSet<PeerId>,
     pending_chat_opens: VecDeque<PendingChatOpen>,
@@ -190,6 +195,32 @@ impl LiveSessionCache {
     pub(crate) fn invalidate_blocked_users(&mut self) {
         self.blocked_loaded = false;
         self.settings_reads.invalidate(SettingsRead::BlockedUsers);
+    }
+
+    /// `read` is not known any more. The websites have their own place.
+    pub(crate) fn unread(&mut self, read: SettingsRead) {
+        match read {
+            SettingsRead::ActiveSessions => self.sessions_loaded = false,
+            SettingsRead::BlockedUsers => self.blocked_loaded = false,
+            SettingsRead::AccountTtl => self.account_ttl_loaded = false,
+            SettingsRead::CloudPassword => self.cloud_password_loaded = false,
+            SettingsRead::GlobalPrivacy => self.global_privacy_loaded = false,
+            SettingsRead::Privacy(key) => {
+                self.privacy_loaded.remove(&key);
+            }
+            SettingsRead::NotificationEvents => self.notify_events_loaded = false,
+            SettingsRead::OwnProfile => self.own_profile_loaded = false,
+            SettingsRead::Folders => self.filters_loaded = false,
+            SettingsRead::ScopeNotifications(scope) => {
+                self.scope_notify_loaded.remove(&scope);
+                self.notify_exceptions_loaded.remove(&scope);
+            }
+            SettingsRead::Websites
+            | SettingsRead::Ringtones
+            | SettingsRead::AutoDownload
+            | SettingsRead::Passkeys
+            | SettingsRead::TopPeers => {}
+        }
     }
 
     fn new() -> Self {
@@ -210,7 +241,6 @@ impl LiveSessionCache {
             history_requests: HashMap::new(),
             reaction_polls: HashSet::new(),
             filters_loaded: false,
-            filters_loading: None,
             privacy_loaded: HashSet::new(),
             privacy_rules: BTreeMap::new(),
             global_privacy_loaded: false,
@@ -224,6 +254,9 @@ impl LiveSessionCache {
             blocked_loaded: false,
             blocked_peers: Vec::new(),
             cloud_password_loaded: false,
+            own_profile_loaded: false,
+            ending_sessions: HashSet::new(),
+            notify_events_changes: (0, 0),
             cloud_password: CloudPasswordState::default(),
             settings_reads: crate::settings_reads::SettingsReads::default(),
             scope_notify_loaded: HashSet::new(),
@@ -233,6 +266,7 @@ impl LiveSessionCache {
             notify_settings_version: 0,
             notify_defaults_load: crate::notify_sync::NotifyDefaultsLoad::default(),
             notify_events_loaded: false,
+            notify_events_saved: NotificationEventsSettings::default(),
             notify_events: NotificationEventsSettings::default(),
             auto_download_loaded: false,
             auto_download_fetching: false,
@@ -243,34 +277,9 @@ impl LiveSessionCache {
             trusted_mini_app_bots: BTreeSet::new(),
             session_settings_dirty: false,
             recent_search_peers: Vec::new(),
-            removed_top_peers: HashSet::new(),
             recent_hashtags_list: Vec::new(),
             dismissed_contact_banners: HashSet::new(),
             pending_chat_opens: VecDeque::new(),
-        }
-    }
-}
-
-/// Completion signal of the background folder load ([`LiveSession::ensure_filters_loaded`]).
-#[derive(Default)]
-struct FiltersLoad {
-    done: Mutex<bool>,
-    signal: std::sync::Condvar,
-}
-
-impl FiltersLoad {
-    fn finish(&self) {
-        if let Ok(mut done) = self.done.lock() {
-            *done = true;
-        }
-        self.signal.notify_all();
-    }
-
-    fn wait(&self) {
-        if let Ok(guard) = self.done.lock() {
-            let _ = self
-                .signal
-                .wait_timeout_while(guard, LIVE_RPC_TIMEOUT, |done| !*done);
         }
     }
 }
@@ -369,7 +378,7 @@ pub struct LiveSession {
     pub(super) runtime: Arc<SessionRuntime<ErasedRpcClient>>,
     pub(super) bridge: Arc<LiveRuntimeBridge>,
     pub(super) cache: Arc<Mutex<LiveSessionCache>>,
-    media_cache: LiveMediaCache,
+    pub(crate) media_cache: LiveMediaCache,
     account_temp_dir: Arc<Mutex<Option<PathBuf>>>,
     cached_auth_user: Option<AuthUser>,
     pub(super) chat_helpers: LiveChatHelpersView,
@@ -418,6 +427,14 @@ pub struct LiveSession {
     pub(crate) profile_reads: crate::saved_music::ProfileReads,
     /// The upload this handle works for (only in the thread of a transfer).
     pub(crate) upload_watch: Option<crate::transfers::Watch>,
+    /// What the payments screen was about when it asked (only in the background).
+    pub(crate) payment_targets: Option<crate::payments::PaymentTargets>,
+    /// The invoice this handle pays (only in the background).
+    pub(crate) checkout: Option<String>,
+    /// The Passport form this handle works for (only in the background).
+    pub(crate) passport: Option<crate::payments::PassportWork>,
+    /// The chat whose statistics were asked for (only in the background).
+    pub(crate) stats_target: Option<Option<tg_data::PeerId>>,
     /// Account id stamped on this session's notifications (`session->uniqueId()`).
     session_id: u64,
 }
@@ -461,6 +478,10 @@ impl Clone for LiveSession {
             transfers: self.transfers.clone(),
             profile_reads: self.profile_reads.clone(),
             upload_watch: self.upload_watch.clone(),
+            payment_targets: self.payment_targets,
+            checkout: self.checkout.clone(),
+            passport: self.passport.clone(),
+            stats_target: self.stats_target,
             session_id: self.session_id,
         }
     }
@@ -517,6 +538,10 @@ impl LiveSession {
             transfers: crate::transfers::Transfers::default(),
             profile_reads: crate::saved_music::ProfileReads::default(),
             upload_watch: None,
+            payment_targets: None,
+            checkout: None,
+            passport: None,
+            stats_target: None,
             session_id,
         };
         #[cfg(test)]
@@ -715,6 +740,47 @@ impl LiveSession {
         });
     }
 
+    /// Keeps the state of the two-step password after a change. After a refusal or without an
+    /// answer it is read again: the server may have made the change, or knows another state.
+    fn keep_password_state(
+        &self,
+        answer: Result<CloudPasswordState, CloudPasswordError>,
+    ) -> Result<CloudPasswordState, CloudPasswordError> {
+        if let Ok(mut c) = self.cache.lock() {
+            c.settings_reads.invalidate(SettingsRead::CloudPassword);
+            match &answer {
+                Ok(state) => {
+                    c.cloud_password_loaded = true;
+                    c.cloud_password = state.clone();
+                }
+                Err(CloudPasswordError::Server(_)) => c.cloud_password_loaded = false,
+                Err(_) => {}
+            }
+        }
+        answer
+    }
+
+    /// Something of the settings was not changed; what is shown is back as it was.
+    pub(crate) fn tell_setting_failed(&self, error: String) {
+        let action = ChatAction::Setting;
+        self.background_failures
+            .add(BackgroundFailure::Action { action, error });
+        self.bridge.state().notify_ui();
+    }
+
+    /// A change of the devices was refused or got no answer: the list is read again.
+    fn devices_not_changed(&self, error: String) {
+        self.unread_after_queue(SettingsRead::ActiveSessions);
+        self.tell_setting_failed(error);
+    }
+
+    /// The bio or the birthday was saved: an answer on its way is from before that.
+    fn own_profile_changed(&self) {
+        if let Ok(mut c) = self.cache.lock() {
+            c.settings_reads.invalidate(SettingsRead::OwnProfile);
+        }
+    }
+
     /// Drops the active sessions `gone` matches from the cached list and wakes the views.
     fn forget_active_sessions(&self, gone: impl Fn(&ActiveSession) -> bool) {
         if let Ok(mut c) = self.cache.lock() {
@@ -835,6 +901,7 @@ impl LiveSession {
             c.sessions_loaded = false;
             c.blocked_loaded = false;
             c.cloud_password_loaded = false;
+            c.own_profile_loaded = false;
             c.scope_notify_loaded.clear();
             c.notify_exceptions_loaded.clear();
             c.notify_events_loaded = false;
@@ -1381,61 +1448,75 @@ impl LiveSession {
         false
     }
 
-    fn ensure_filters_loaded(&self) {
-        let loaded = self.cache.lock().map(|c| c.filters_loaded).unwrap_or(true);
-        if loaded {
-            return;
-        }
-        let load = Arc::new(FiltersLoad::default());
-        if let Ok(mut c) = self.cache.lock() {
-            c.filters_loaded = true;
-            c.filters_loading = Some(Arc::clone(&load));
-        }
-        // `Data::ChatFilters::load`: the folders arrive in the background; until then the tabs
-        // show the folders the session already knows.
-        let rpc = self.runtime.rpc().clone();
-        let live = self.clone();
-        self.runtime.tokio_handle().spawn(async move {
-            let res = with_rpc_timeout(LIVE_RPC_TIMEOUT, rpc.messages_get_dialog_filters()).await;
-            let finish = |live: &LiveSession| {
-                if let Ok(mut c) = live.cache.lock() {
-                    c.filters_loading = None;
-                }
-                load.finish();
-            };
-            let Ok(tl_filters) = res else {
-                finish(&live);
-                return;
-            };
-            {
-                let mut session = live.runtime.session().write().await;
-                let self_id = Some(session.self_user_id());
-                let parsed: Vec<ChatFilter> = tl_filters
-                    .filters
-                    .iter()
-                    .filter_map(|f| tg_api::convert::dialog_filter_from_tl(f, self_id))
-                    .collect();
-                session.sync_filters_from_list(parsed, tl_filters.tags_enabled);
-            }
-            finish(&live);
-            live.bridge.state().notify_ui();
-            live.dialog_filters_loaded(tl_filters);
+    fn read_passkeys(&self) {
+        self.read_setting(SettingsRead::Passkeys, |live, _| {
+            live.passkeys.refresh_list().map(drop)
         });
     }
 
-    /// [`Self::ensure_filters_loaded`] for screens that edit folders (settings): they wait until
-    /// the folders arrived, so a change made there is never overwritten by the late answer of a
-    /// load that started before it.
-    fn ensure_filters_loaded_now(&self) {
-        self.ensure_filters_loaded();
-        let pending = self
+    fn are_filters_loaded(&self) -> bool {
+        self.cache.lock().map_or(true, |c| c.filters_loaded)
+    }
+
+    /// `Data::ChatFilters::load`: the folders arrive in the background; until then the tabs show
+    /// the folders the session already knows. A load that failed is tried again.
+    fn ensure_filters_loaded(&self) {
+        if !self.are_filters_loaded() {
+            self.spawn_settings_read(SettingsRead::Folders, Self::load_filters);
+        }
+    }
+
+    fn load_filters(&self, ticket: crate::settings_reads::ReadTicket) -> Result<(), String> {
+        let rpc = self.runtime.rpc().clone();
+        let filters = block_on_runtime(self.runtime.tokio_handle(), async move {
+            with_rpc_timeout(LIVE_RPC_TIMEOUT, rpc.messages_get_dialog_filters()).await
+        })?;
+        // Something was changed here meanwhile: the next look reads them again.
+        if !self
             .cache
             .lock()
-            .ok()
-            .and_then(|c| c.filters_loading.clone());
-        if let Some(load) = pending {
-            load.wait();
+            .is_ok_and(|c| c.settings_reads.is_current(ticket))
+        {
+            return Ok(());
         }
+        self.write_session(|session| {
+            let self_id = Some(session.self_user_id());
+            let parsed: Vec<ChatFilter> = filters
+                .filters
+                .iter()
+                .filter_map(|f| tg_api::convert::dialog_filter_from_tl(f, self_id))
+                .collect();
+            session.sync_filters_from_list(parsed, filters.tags_enabled);
+        });
+        if let Ok(mut c) = self.cache.lock() {
+            c.filters_loaded = true;
+        }
+        self.dialog_filters_loaded(filters);
+        Ok(())
+    }
+
+    /// For changes of the folders, away from the thread that draws: they need to know what the
+    /// server has, or a new folder would take the place of one that is only not loaded.
+    fn need_filters(&self) -> Result<(), String> {
+        self.wait_settings_read(SettingsRead::Folders, LIVE_RPC_TIMEOUT);
+        if self.are_filters_loaded() {
+            return Ok(());
+        }
+        let mut loaded = Ok(());
+        self.read_setting_now(SettingsRead::Folders, |live, ticket| {
+            loaded = live.load_filters(ticket);
+            loaded.clone()
+        });
+        loaded
+    }
+
+    /// A folder was changed here: an answer that is on its way is from before it.
+    fn folders_changed(&self, change: impl FnOnce(&mut Session) + Send) {
+        if let Ok(mut c) = self.cache.lock() {
+            c.settings_reads.invalidate(SettingsRead::Folders);
+        }
+        self.write_session(change);
+        self.bridge.state().notify_ui();
     }
 
     /// Where the file `id` is, with a message to ask for it again. Every message that has it gives
@@ -1581,102 +1662,88 @@ impl LiveSession {
     }
 
     fn toggle_peer_block_rpc(&self, peer_id: PeerId) -> Result<bool, String> {
-        let data_peer = to_data_peer(peer_id);
         let was_blocked = self.read_session(|s| {
-            s.peer(data_peer)
+            s.peer(to_data_peer(peer_id))
                 .is_some_and(|p| p.common().block_status == BlockStatus::Blocked)
         });
+        self.ask_blocked(peer_id, !was_blocked)?;
+        Ok(!was_blocked)
+    }
+
+    /// Blocks or unblocks someone, whatever this device believes: another one can have changed it.
+    pub(crate) fn ask_blocked(&self, peer_id: PeerId, blocked: bool) -> Result<(), String> {
         if !crate::box_work::may_wait() {
-            self.set_blocked(peer_id, !was_blocked, None)?;
-            return Ok(!was_blocked);
+            return self.set_blocked(peer_id, blocked, None);
         }
-        let Some(input_peer) = self.input_peer(peer_id) else {
+        let Some(id) = self.input_peer(peer_id) else {
             return Err("Peer not found.".to_owned());
         };
-        let rpc_res = if was_blocked {
-            self.invoke_rpc(tl_fns::contacts::Unblock {
-                my_stories_from: false,
-                id: input_peer,
+        let my_stories_from = false;
+        let answer = if blocked {
+            self.invoke_rpc(tl_fns::contacts::Block {
+                my_stories_from,
+                id,
             })
         } else {
-            self.invoke_rpc(tl_fns::contacts::Block {
-                my_stories_from: false,
-                id: input_peer,
+            self.invoke_rpc(tl_fns::contacts::Unblock {
+                my_stories_from,
+                id,
             })
         };
-        if let Err(err) = rpc_res {
+        if let Err(err) = answer {
             warn!(peer = peer_id.0, error = %err, "contacts.block/unblock failed");
             return Err(err);
         }
-        let new_blocked = !was_blocked;
-        self.write_session(|s| {
-            if let Some(peer) = s.peer_mut(data_peer) {
-                peer.common_mut().block_status = if new_blocked {
-                    BlockStatus::Blocked
-                } else {
-                    BlockStatus::NotBlocked
-                };
-            }
-        });
+        let data_peer = to_data_peer(peer_id);
+        self.write_session(|s| s.set_peer_blocked(data_peer, blocked));
         if let Ok(mut c) = self.cache.lock() {
+            if !blocked {
+                // The list is read again; until then nobody is in it who is not blocked.
+                c.blocked_peers.retain(|peer| peer.id != data_peer.0);
+            }
             c.invalidate_blocked_users();
         }
         self.bridge.state().notify_ui();
-        Ok(new_blocked)
+        Ok(())
     }
 
-    /// Requests the privacy rules of `keys` that were not requested yet (`Api::UserPrivacy::reload`),
-    /// all at once: the Privacy section waits for one round trip, not one per row. A key is asked
-    /// once; after a failure it shows the default until [`Self::invalidate_settings_caches`]
-    /// instead of being asked again on every frame.
+    /// Reads the privacy rules of `keys` that are not known (`Api::UserPrivacy::reload`), side by
+    /// side. Until a rule came the page says that it loads.
     fn load_privacy_rules_if_needed(&self, keys: &[PrivacyKey]) {
         let missing: Vec<PrivacyKey> = match self.cache.lock() {
-            Ok(mut c) => keys
+            Ok(c) => keys
                 .iter()
                 .copied()
-                .filter(|&key| c.privacy_loaded.insert(key))
+                .filter(|key| !c.privacy_loaded.contains(key))
                 .collect(),
             Err(_) => return,
         };
-        if missing.is_empty() {
-            return;
+        for key in missing {
+            self.read_setting(SettingsRead::Privacy(key), move |live, ticket| {
+                live.load_privacy_rule(key, ticket)
+            });
         }
-        let rpc = self.runtime.rpc().clone();
-        let answers = block_on_runtime(self.runtime.tokio_handle(), async move {
-            let requests: Vec<_> = missing
-                .into_iter()
-                .map(|key| {
-                    let req = tl_fns::account::GetPrivacy {
-                        key: privacy_key_to_tl(key),
-                    };
-                    (key, spawn_rpc(&rpc, req, LIVE_RPC_TIMEOUT))
-                })
-                .collect();
-            let mut answers = Vec::with_capacity(requests.len());
-            for (key, request) in requests {
-                match joined(request).await {
-                    Ok(tl_enums::account::PrivacyRules::PrivacyRules(resp)) => {
-                        answers.push((key, resp));
-                    }
-                    Err(err) => debug!(?key, error = %err, "account.getPrivacy failed"),
-                }
-            }
-            answers
-        });
-        if answers.is_empty() {
-            return;
+    }
+
+    /// `account.getPrivacy` for one key.
+    fn load_privacy_rule(
+        &self,
+        key: PrivacyKey,
+        ticket: crate::settings_reads::ReadTicket,
+    ) -> Result<(), String> {
+        let tl_enums::account::PrivacyRules::PrivacyRules(resp) =
+            self.invoke_rpc(tl_fns::account::GetPrivacy {
+                key: privacy_key_to_tl(key),
+            })?;
+        self.write_session(|s| apply_tl_users_and_chats(s, &resp.users, &resp.chats));
+        if let Ok(mut c) = self.cache.lock()
+            && c.settings_reads.is_current(ticket)
+        {
+            c.privacy_loaded.insert(key);
+            c.privacy_rules
+                .insert(key, privacy_rules_from_tl(&resp.rules));
         }
-        self.write_session(|s| {
-            for (_, resp) in &answers {
-                apply_tl_users_and_chats(s, &resp.users, &resp.chats);
-            }
-        });
-        if let Ok(mut c) = self.cache.lock() {
-            for (key, resp) in &answers {
-                c.privacy_rules
-                    .insert(*key, privacy_rules_from_tl(&resp.rules));
-            }
-        }
+        Ok(())
     }
 
     /// The loaded rule of `key`, or the default while it is not known.
@@ -1930,7 +1997,9 @@ pub(crate) fn data_filter_to_tl(filter: &ChatFilter, session: &Session) -> tl_en
     })
 }
 
-fn settings_folder_to_data(folder: &SettingsChatFolder) -> ChatFilter {
+/// `there` is the folder before it was edited: what the page does not show stays, as the pinned
+/// chats and the emoji in the name.
+fn settings_folder_to_data(folder: &SettingsChatFolder, there: Option<&ChatFilter>) -> ChatFilter {
     let mut flags = ChatFilterFlags::empty();
     if folder.include_contacts {
         flags |= ChatFilterFlags::CONTACTS;
@@ -1959,9 +2028,19 @@ fn settings_folder_to_data(folder: &SettingsChatFolder) -> ChatFilter {
     if folder.shareable {
         flags |= ChatFilterFlags::CHATLIST;
     }
+    let mut title = DataText::plain(folder.title.clone());
+    let mut pinned = Vec::new();
+    if let Some(there) = there {
+        flags |= there.flags & (ChatFilterFlags::STATIC_TITLE | ChatFilterFlags::HAS_MY_LINKS);
+        if there.title.text == title.text {
+            title = there.title.clone();
+        }
+        let is_kept = |peer: &&DataPeerId| folder.included_peers.contains(&peer.0);
+        pinned = there.pinned.iter().filter(is_kept).copied().collect();
+    }
     ChatFilter::new(
         folder.id,
-        DataText::plain(folder.title.clone()),
+        title,
         folder.icon.emoticon().to_owned(),
         folder.color_index,
         flags,
@@ -1971,7 +2050,7 @@ fn settings_folder_to_data(folder: &SettingsChatFolder) -> ChatFilter {
             .copied()
             .map(DataPeerId)
             .collect(),
-        Vec::new(),
+        pinned,
         folder
             .excluded_peers
             .iter()
@@ -2176,12 +2255,20 @@ impl Backend for LiveSession {
 
     fn retry_connection(&mut self) {
         self.proxy.retry_connection();
-        let rt = Arc::clone(&self.runtime);
-        let _ = block_on_runtime(self.runtime.tokio_handle(), async move {
-            with_rpc_timeout(LIVE_RPC_TIMEOUT, rt.trigger_difference()).await
-        });
-        let now_ms = u64::try_from(self.ch_now_ms()).unwrap_or(0);
-        let _ = crate::contacts_extras::maybe_refresh_contact_statuses(self, now_ms, true);
+        let catch_up = |live: &Self| {
+            let rt = Arc::clone(&live.runtime);
+            let _ = block_on_runtime(live.runtime.tokio_handle(), async move {
+                with_rpc_timeout(LIVE_RPC_TIMEOUT, rt.trigger_difference()).await
+            });
+            let now_ms = u64::try_from(live.ch_now_ms()).unwrap_or(0);
+            crate::contacts_extras::maybe_refresh_contact_statuses(live, now_ms, true).map(drop)
+        };
+        if crate::box_work::may_wait() {
+            let _ = catch_up(self);
+        } else {
+            // One at a time, however often it is clicked.
+            self.load_later("catch up".to_owned(), catch_up);
+        }
     }
 }
 
@@ -2328,7 +2415,7 @@ impl DialogsBackend for LiveSession {
             .filter(|&id| id != FilterId::ALL)
             .map(|id| id.0)
             .collect();
-        SettingsBackend::reorder_folders(self, &ids);
+        self.order_folders(ids);
     }
 
     fn add_peer_to_folder(&mut self, peer_id: PeerId, filter_id: FilterId) {
@@ -2555,6 +2642,10 @@ impl DialogsBackend for LiveSession {
         }
     }
 
+    fn search_state(&self, request: &SearchRequest) -> ListState {
+        crate::search_and_info::search_dialogs_state(self, request)
+    }
+
     fn search_dialogs(&self, request: &SearchRequest) -> SearchResults {
         let hashtags = self
             .cache
@@ -2569,9 +2660,6 @@ impl DialogsBackend for LiveSession {
     }
 
     fn remove_top_peer(&mut self, peer_id: PeerId) {
-        if let Ok(mut c) = self.cache.lock() {
-            c.removed_top_peers.insert(peer_id);
-        }
         crate::search_and_info::remove_top_peer(self, peer_id);
     }
 
@@ -2719,10 +2807,20 @@ impl DialogsBackend for LiveSession {
         &self,
         query: &str,
     ) -> Result<Vec<tg_app_core::core_types::dto::contacts_extras::SponsoredPeerInfo>, String> {
-        crate::contacts_extras::sponsored_peers(self, query)
+        crate::contacts_extras::shown_sponsored_peers(self, query)
+    }
+
+    fn sponsored_peers_loading(&self, query: &str) -> bool {
+        crate::contacts_extras::sponsored_peers_loading(self, query)
     }
 
     fn hide_promo_data(&mut self, peer_id: PeerId) -> Result<bool, String> {
+        if !crate::box_work::may_wait() {
+            self.do_later(peer_id, ChatAction::HideAnnouncement, move |live| {
+                crate::contacts_extras::hide_promo_data(live, peer_id).map(drop)
+            });
+            return Ok(true);
+        }
         crate::contacts_extras::hide_promo_data(self, peer_id)
     }
 
@@ -3146,6 +3244,19 @@ impl LiveSession {
 use tg_app_core::history::places::{HeldRange, PageAt};
 
 impl HistoryBackend for LiveSession {
+    fn chat_account(&self) -> u64 {
+        self.box_work.number()
+    }
+
+    fn run_in_chat(
+        &self,
+        chat: Option<PeerId>,
+        job: tg_app_core::info::later::ChatJob,
+    ) -> Option<tg_app_core::info::later::ChatJob> {
+        self.run_box_work(chat, Box::new(move |live| job(live)));
+        None
+    }
+
     fn chat_version(&self, peer: PeerId) -> u64 {
         self.bridge.state().chat_version(to_data_peer(peer))
     }
@@ -3166,7 +3277,7 @@ impl HistoryBackend for LiveSession {
     fn self_peer(&self) -> (PeerId, String) {
         self.read_session(|s| {
             let pid = s.self_peer_id();
-            (from_data_peer(pid), peer_display_title(s, pid))
+            (from_data_peer(pid), peer_real_name(s, pid))
         })
     }
 
@@ -3697,7 +3808,7 @@ impl HistoryBackend for LiveSession {
         bot_username: &str,
         query: &str,
     ) -> Vec<tg_app_core::history::sections_model::InlineBotResult> {
-        crate::inline_bot_query::query_inline_bot(self, bot_username, query)
+        crate::inline_bot_query::shown_results(self, bot_username, query)
     }
 
     fn contacts(&self) -> Vec<tg_app_core::history::sections_model::ContactAttachment> {
@@ -3748,6 +3859,16 @@ impl HistoryBackend for LiveSession {
         crate::geo_map::default_location_country_iso2(self)
     }
 
+    fn calendar_state(&self, peer_id: PeerId, year: i32, month: u32) -> ListState {
+        let state = |peer| crate::search_and_info::calendar_state(self, peer, year, month);
+        match (state(peer_id), self.old_part(peer_id)) {
+            (ListState::Ready, Some(from)) if state(from) == ListState::Loading => {
+                ListState::Loading
+            }
+            (own, _) => own,
+        }
+    }
+
     fn search_results_calendar(
         &self,
         peer_id: PeerId,
@@ -3756,7 +3877,14 @@ impl HistoryBackend for LiveSession {
     ) -> Result<Vec<tg_app_core::core_types::dto::calendar::CalendarDayInfo>, String> {
         let days =
             |peer_id| crate::search_and_info::search_results_calendar(self, peer_id, year, month);
-        Ok(self.days_of_both_parts(peer_id, days(peer_id)?, days))
+        let (own, older) = (days(peer_id), self.old_part(peer_id).map(days));
+        // The box asks until it has the days: it gets those of both groups together.
+        if let Some(Err(error)) = older
+            && self.calendar_state(peer_id, year, month) == ListState::Loading
+        {
+            return Err(error);
+        }
+        Ok(self.days_of_both_parts(peer_id, own?, days))
     }
 
     fn delete_item_of(
@@ -4561,6 +4689,14 @@ impl HistoryBackend for LiveSession {
         self.admin_log_entries_live(peer_id, filter)
     }
 
+    fn admin_log_state(
+        &self,
+        peer_id: PeerId,
+        filter: &AdminLogFilter,
+    ) -> tg_app_core::history::backend::ListState {
+        self.admin_log_state_live(peer_id, filter)
+    }
+
     fn admin_log_admins(&self, peer_id: PeerId) -> Vec<AdminLogAdmin> {
         self.admin_log_admins_live(peer_id)
     }
@@ -4575,6 +4711,16 @@ impl HistoryBackend for LiveSession {
 
     fn save_rich_draft(&mut self, thread: ThreadKey, draft: Option<RichThreadDraft>) {
         self.save_rich_draft_live(thread, draft);
+    }
+
+    fn quote_of_unsent(
+        &self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+    ) -> Option<tg_app_core::history::sections_model::ReplyQuote> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        self.read_session(|s| crate::exit_drafts::draft_of(s, s.message(id)?)?.reply_quote)
     }
 
     fn forget_sent_draft(&mut self, thread: ThreadKey) {
@@ -4594,7 +4740,11 @@ impl HistoryBackend for LiveSession {
     }
 
     fn save_default_send_as(&mut self, peer_id: PeerId, send_as: PeerId) -> Result<(), String> {
-        self.save_default_send_as_live(peer_id, send_as)
+        if crate::box_work::may_wait() {
+            return self.save_default_send_as_live(peer_id, send_as);
+        }
+        self.change_send_as(peer_id, send_as);
+        Ok(())
     }
 
     fn file_send_rights(
@@ -4638,6 +4788,15 @@ impl HistoryBackend for LiveSession {
 
     fn current_unix_time(&self) -> Option<i64> {
         Some(crate::convert::now_unix_i64())
+    }
+
+    fn is_link_preview_loading(&self, url: &str) -> bool {
+        let name = crate::compose_extras::link_preview_name(url);
+        self.list_loads.state(Wanted::Named(name)) != ListState::Ready
+    }
+
+    fn is_inline_query_loading(&self, bot_username: &str, query: &str) -> bool {
+        crate::inline_bot_query::is_loading(self, bot_username, query)
     }
 
     fn resolve_link_preview(&self, url: &str) -> Option<LinkPreviewData> {
@@ -4715,6 +4874,12 @@ impl HistoryBackend for LiveSession {
         self.available_effects_live()
     }
 
+    fn is_effect_loading(&self, effect_id: u64) -> bool {
+        self.list_loads
+            .state(Wanted::Named(crate::compose_extras::effect_name(effect_id)))
+            == ListState::Loading
+    }
+
     fn effect_lottie_json(&self, effect_id: u64) -> Option<String> {
         self.effect_lottie_json_live(effect_id)
     }
@@ -4756,7 +4921,15 @@ impl HistoryBackend for LiveSession {
         emoji: &str,
         title: Option<&str>,
     ) -> Result<bool, String> {
-        LiveSession::update_saved_reaction_tag(self, emoji, title)
+        if crate::box_work::may_wait() {
+            return LiveSession::update_saved_reaction_tag(self, emoji, title);
+        }
+        let (emoji, title) = (emoji.to_owned(), title.map(str::to_owned));
+        let own = from_data_peer(self.read_session(|s| s.self_peer_id()));
+        self.do_later(own, ChatAction::RenameTag, move |live| {
+            LiveSession::update_saved_reaction_tag(live, &emoji, title.as_deref()).map(drop)
+        });
+        Ok(true)
     }
 
     fn history_saved_messages_peer_id(&self) -> Option<PeerId> {
@@ -5057,11 +5230,19 @@ impl HistoryBackend for LiveSession {
     }
 
     fn toggle_business_bot_paused(&mut self, peer_id: PeerId, paused: bool) -> Result<(), String> {
-        crate::profile_extras::toggle_business_bot_paused(self, peer_id, paused)
+        if crate::box_work::may_wait() {
+            return crate::profile_extras::toggle_business_bot_paused(self, peer_id, paused);
+        }
+        crate::profile_extras::change_business_bot(self, peer_id, Some(paused));
+        Ok(())
     }
 
     fn disable_business_bot(&mut self, peer_id: PeerId) -> Result<(), String> {
-        crate::profile_extras::disable_business_bot(self, peer_id)
+        if crate::box_work::may_wait() {
+            return crate::profile_extras::disable_business_bot(self, peer_id);
+        }
+        crate::profile_extras::change_business_bot(self, peer_id, None);
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -5240,6 +5421,18 @@ impl HistoryBackend for LiveSession {
         msg_ids: &[MsgId],
         push: bool,
     ) -> Result<usize, String> {
+        if !crate::box_work::may_wait() {
+            // Nobody is told how it went; Telegram Desktop does not ask again either.
+            let ids = msg_ids.to_vec();
+            let mut live = self.clone();
+            let report = move |_: &mut Self| {
+                if let Err(error) = live.report_messages_delivery(peer_id, &ids, push) {
+                    debug!(%error, "messages.reportMessagesDelivery failed");
+                }
+            };
+            self.run_box_work(None, Box::new(report));
+            return Ok(msg_ids.len());
+        }
         let mut reported = 0;
         for (home, ids) in self.homes(peer_id, msg_ids) {
             reported += crate::engagement::report_messages_delivery(self, home, &ids, push)?;
@@ -5660,6 +5853,10 @@ impl InfoBackend for LiveSession {
         )
     }
 
+    fn global_media_state(&self, tab: SharedMediaTab, query: &str) -> ListState {
+        crate::search_and_info::global_media_state(self, tab, query)
+    }
+
     fn global_media(
         &self,
         tab: SharedMediaTab,
@@ -5738,7 +5935,7 @@ impl InfoBackend for LiveSession {
         chat: Option<PeerId>,
         job: tg_app_core::info::later::LaterJob,
     ) -> Option<tg_app_core::info::later::LaterJob> {
-        self.run_box_work(chat, job);
+        self.run_box_work(chat, Box::new(move |live| job(live)));
         None
     }
 
@@ -6113,7 +6310,10 @@ impl InfoBackend for LiveSession {
         offset_id: i32,
         limit: i32,
     ) -> Result<tg_app_core::info::backend::ProfileStoriesPage, String> {
-        crate::profile_extras::peer_pinned_stories(self, peer_id, offset_id, limit)
+        let name = format!("stories {} {offset_id} {limit}", peer_id.0);
+        self.read_page(name, READ_AGAIN, move |live| {
+            crate::profile_extras::peer_pinned_stories(live, peer_id, offset_id, limit)
+        })
     }
 
     fn peer_stories_archive(
@@ -6122,14 +6322,73 @@ impl InfoBackend for LiveSession {
         offset_id: i32,
         limit: i32,
     ) -> Result<tg_app_core::info::backend::ProfileStoriesPage, String> {
-        crate::profile_extras::peer_stories_archive(self, peer_id, offset_id, limit)
+        let name = format!("stories archive {} {offset_id} {limit}", peer_id.0);
+        self.read_page(name, READ_AGAIN, move |live| {
+            crate::profile_extras::peer_stories_archive(live, peer_id, offset_id, limit)
+        })
+    }
+
+    fn own_profile(&self) -> Option<tg_app_core::info::own_profile::OwnProfile> {
+        self.own_profile_live()
+    }
+
+    fn profile_video_frames(
+        &self,
+        peer_id: PeerId,
+        photo_id: i64,
+    ) -> tg_app_core::core_types::video_userpic::VideoUserpicFetch {
+        self.profile_video_frames_live(peer_id, photo_id)
+    }
+
+    fn saved_chats(&self, peer_id: PeerId) -> tg_app_core::info::own_profile::SavedChats {
+        self.saved_chats_live(peer_id)
+    }
+
+    fn load_more_saved_chats(&self, peer_id: PeerId) {
+        self.load_more_of_list_live(tg_app_core::history::backend::ServerList::SavedChats(
+            peer_id,
+        ));
+    }
+
+    fn saved_tags(&self, _peer_id: PeerId) -> Vec<tg_app_core::info::own_profile::SavedTag> {
+        self.saved_tags_live()
+    }
+
+    fn story_thumb(
+        &self,
+        peer_id: PeerId,
+        story_id: i32,
+    ) -> tg_app_core::info::backend::SharedMediaThumb {
+        self.story_thumb_live(peer_id, story_id)
+    }
+
+    fn create_story_album(&mut self, peer_id: PeerId, title: &str) -> Result<i32, String> {
+        crate::profile_extras::create_story_album(self, peer_id, title)
+    }
+
+    fn update_story_album(
+        &mut self,
+        peer_id: PeerId,
+        album_id: i32,
+        title: Option<&str>,
+        add: &[i32],
+        remove: &[i32],
+    ) -> Result<(), String> {
+        crate::profile_extras::update_story_album(self, peer_id, album_id, title, add, remove)
+    }
+
+    fn delete_story_album(&mut self, peer_id: PeerId, album_id: i32) -> Result<(), String> {
+        crate::profile_extras::delete_story_album(self, peer_id, album_id)
     }
 
     fn peer_story_albums(
         &self,
         peer_id: PeerId,
     ) -> Result<Vec<tg_app_core::info::backend::ProfileStoryAlbum>, String> {
-        crate::profile_extras::peer_story_albums(self, peer_id)
+        let name = format!("story albums {}", peer_id.0);
+        self.read_page(name, READ_AGAIN, move |live| {
+            crate::profile_extras::peer_story_albums(live, peer_id)
+        })
     }
 
     fn peer_album_stories(
@@ -6139,7 +6398,10 @@ impl InfoBackend for LiveSession {
         offset_id: i32,
         limit: i32,
     ) -> Result<tg_app_core::info::backend::ProfileStoriesPage, String> {
-        crate::profile_extras::peer_album_stories(self, peer_id, album_id, offset_id, limit)
+        let name = format!("story album {} {album_id} {offset_id} {limit}", peer_id.0);
+        self.read_page(name, READ_AGAIN, move |live| {
+            crate::profile_extras::peer_album_stories(live, peer_id, album_id, offset_id, limit)
+        })
     }
 
     fn peer_saved_gifts(
@@ -6147,7 +6409,11 @@ impl InfoBackend for LiveSession {
         peer_id: PeerId,
         filter: &tg_payments::star_gifts::PeerGiftsFilter,
     ) -> Result<tg_app_core::info::backend::ProfilePeerGiftsPage, String> {
-        crate::profile_extras::peer_saved_gifts(self, peer_id, filter)
+        let name = format!("gifts {} {filter:?}", peer_id.0);
+        let filter = *filter;
+        self.read_page(name, READ_AGAIN, move |live| {
+            crate::profile_extras::peer_saved_gifts(live, peer_id, &filter)
+        })
     }
 
     fn toggle_peer_gift_saved(
@@ -6792,10 +7058,7 @@ impl InfoBackend for LiveSession {
     }
 
     fn import_contact_token(&mut self, token: &str) -> Result<PeerId, String> {
-        if let Some(LinkAnswer::Peer(answer)) = self
-            .link_answers
-            .take(&LinkQuestion::ContactToken(token.to_owned()))
-        {
+        if let Some(LinkAnswer::Peer(answer)) = self.link_answers.take_contact(token) {
             return answer;
         }
         crate::contacts_extras::import_contact_token(self, token)
@@ -6820,6 +7083,12 @@ impl InfoBackend for LiveSession {
         tg_app_core::core_types::dto::contacts_extras::NoPaidMessagesTokenImportResult,
         String,
     > {
+        if let Some(LinkAnswer::FreeMessages(answer)) = self
+            .link_answers
+            .take(&LinkQuestion::FreeMessages(peer_id, token.to_owned()))
+        {
+            return answer;
+        }
         crate::contacts_extras::import_no_paid_messages_token(self, peer_id, token)
     }
 
@@ -6839,13 +7108,21 @@ impl InfoBackend for LiveSession {
         &self,
         peer_id: PeerId,
     ) -> Option<tg_app_core::info::backend::ProfilePhotoRef> {
-        let name = format!("profile photo {}", peer_id.0);
+        // Of the photo that is there now: with the answer about the one before it, "Delete" would
+        // take that one.
+        let now = self.read_session(|session| {
+            let peer = session.peer(crate::convert::to_data_peer(peer_id))?;
+            Some(peer.common().userpic_photo_id).filter(|id| *id != tg_data::UNKNOWN_PHOTO_ID)
+        });
+        let of = now.map_or(0, |id| id.0);
+        let name = format!("profile photo {} {of}", peer_id.0);
         self.read_shown(name, READ_AGAIN, move |live| {
             Ok(crate::profile_info_extras::active_profile_photo_ref(
                 live, peer_id,
             ))
         })
         .flatten()
+        .filter(|photo| now.is_none_or(|now| photo.id as u64 == now.0))
     }
 
     fn delete_profile_photos(
@@ -6868,7 +7145,44 @@ impl InfoBackend for LiveSession {
 // 5. settings::backend::SettingsBackend
 // ============================================================================
 
+/// Whether a request ended without an answer: the server may have done it all the same.
+pub(crate) fn got_no_answer(error: &str) -> bool {
+    tg_api::RpcError::find_in_text(error).is_none()
+}
+
+/// The queues of the settings among those of the boxes; a person has the queue of their profile.
+pub(crate) const fn settings_queue(queue: SettingsQueue) -> Option<PeerId> {
+    let place = match queue {
+        SettingsQueue::Alone => return None,
+        SettingsQueue::Person(id) => return Some(PeerId(id)),
+        SettingsQueue::Profile => 0,
+        SettingsQueue::Privacy => 1,
+        SettingsQueue::Password => 2,
+        SettingsQueue::Sessions => 3,
+        SettingsQueue::Notifications => 4,
+        SettingsQueue::Folders => 5,
+        SettingsQueue::Language => return Some(tg_app_core::settings::backend::LANGUAGE_QUEUE),
+        SettingsQueue::Passkeys => 7,
+    };
+    // No chat has these numbers.
+    Some(PeerId(i64::MIN + place))
+}
+
 impl SettingsBackend for LiveSession {
+    fn suggests_frequent_contacts(&self) -> Option<bool> {
+        Some(crate::search_and_info::suggests_top_peers(self))
+    }
+
+    fn settings_account(&self) -> u64 {
+        self.box_work.number()
+    }
+
+    fn run_settings_work(&self, queue: SettingsQueue, job: SettingsJob) -> Option<SettingsJob> {
+        let mut live = self.clone();
+        self.run_box_work(settings_queue(queue), Box::new(move |_| job(&mut live)));
+        None
+    }
+
     fn is_signed_in_account(&self) -> bool {
         true
     }
@@ -6892,6 +7206,12 @@ impl SettingsBackend for LiveSession {
             }
         }
         info
+    }
+
+    fn need_own_profile(&self) {
+        if !self.cache.lock().is_ok_and(|c| c.own_profile_loaded) {
+            self.spawn_settings_read(SettingsRead::OwnProfile, Self::load_own_profile);
+        }
     }
 
     fn update_name(&mut self, first_name: &str, last_name: &str) -> Result<(), String> {
@@ -6927,6 +7247,7 @@ impl SettingsBackend for LiveSession {
                 p.common_mut().about = bio.trim().to_owned();
             }
         });
+        self.own_profile_changed();
         self.refresh_cached_views();
         self.bridge.state().notify_ui();
         Ok(())
@@ -6947,16 +7268,46 @@ impl SettingsBackend for LiveSession {
         }) {
             Ok(true) => UsernameStatus::Available,
             Ok(false) => UsernameStatus::Taken,
-            Err(_) => UsernameStatus::Taken,
+            // `UsernameEditor::checkFail`. Anything else, such as "too many requests", says nothing
+            // about the name.
+            Err(error) => match tg_api::RpcError::find_in_text(&error) {
+                Some(error) if error.name == "USERNAME_INVALID" => UsernameStatus::InvalidChars,
+                Some(error)
+                    if matches!(
+                        error.name.as_str(),
+                        "USERNAME_OCCUPIED"
+                            | "USERNAMES_UNAVAILABLE"
+                            | "USERNAME_PURCHASE_AVAILABLE"
+                    ) =>
+                {
+                    UsernameStatus::Taken
+                }
+                _ => UsernameStatus::Unknown,
+            },
         }
     }
 
     fn update_username(&mut self, username: &str) -> Result<(), String> {
         let cleaned = username.trim().trim_start_matches('@').to_owned();
-        let user = self.invoke_rpc(tl_fns::account::UpdateUsername { username: cleaned })?;
-        self.write_session(|s| {
-            apply_tl_users_and_chats(s, &[user], &[]);
-        });
+        let request = tl_fns::account::UpdateUsername {
+            username: cleaned.clone(),
+        };
+        match self.invoke_rpc(request) {
+            Ok(user) => self.write_session(|s| {
+                apply_tl_users_and_chats(s, &[user], &[]);
+            }),
+            // `UsernameEditor::updateFail`: the account has this name, for example because an
+            // earlier answer was lost.
+            Err(error) if error.contains("USERNAME_NOT_MODIFIED") => self.write_session(|s| {
+                let self_id = s.self_user_id();
+                if let Some(user) = s.user_mut(self_id)
+                    && user.usernames.usernames().len() <= 1
+                {
+                    user.usernames.set_username(cleaned);
+                }
+            }),
+            Err(error) => return Err(error),
+        }
         self.refresh_cached_views();
         self.bridge.state().notify_ui();
         Ok(())
@@ -6981,6 +7332,7 @@ impl SettingsBackend for LiveSession {
                 });
             }
         });
+        self.own_profile_changed();
         self.bridge.state().notify_ui();
         Ok(())
     }
@@ -7057,6 +7409,7 @@ impl SettingsBackend for LiveSession {
                 });
                 let server_rule = privacy_rules_from_tl(&resp.rules);
                 if let Ok(mut c) = self.cache.lock() {
+                    c.settings_reads.invalidate(SettingsRead::Privacy(key));
                     c.privacy_loaded.insert(key);
                     c.privacy_rules.insert(key, server_rule);
                 }
@@ -7072,6 +7425,13 @@ impl SettingsBackend for LiveSession {
             }
             Err(err) => {
                 warn!(?key, error = %err, "account.setPrivacy failed");
+                if got_no_answer(&err)
+                    && let Ok(mut c) = self.cache.lock()
+                {
+                    // The server may have the new rule all the same: it is asked.
+                    c.privacy_loaded.remove(&key);
+                    c.settings_reads.forget(SettingsRead::Privacy(key));
+                }
                 Err(err)
             }
         }
@@ -7101,30 +7461,38 @@ impl SettingsBackend for LiveSession {
 
     fn set_account_ttl_days(&mut self, days: i32) {
         // `Api::SelfDestruct::updateAccountTTL`: the new value is shown at once and the request
-        // goes in the background; a failure changes nothing (TGB-3104).
+        // goes in the background (TGB-3104). A failure is told, and the value is read again.
         if let Ok(mut c) = self.cache.lock() {
             c.account_ttl_loaded = true;
             c.account_ttl_days = days;
             c.settings_reads.invalidate(SettingsRead::AccountTtl);
         }
         self.bridge.state().notify_ui();
+        let live = self.clone();
         self.queue_background_rpc(
             tl_fns::account::SetAccountTTL {
                 ttl: tl_enums::AccountDaysTTL::AccountDaysTTL(tl_types::AccountDaysTTL { days }),
             },
-            |error| warn!(%error, "account.setAccountTTL failed"),
+            move |error| {
+                if let Ok(mut c) = live.cache.lock() {
+                    c.settings_reads.forget(SettingsRead::AccountTtl);
+                }
+                live.unread_after_queue(SettingsRead::AccountTtl);
+                live.tell_setting_failed(error);
+            },
         );
     }
 
     fn clear_payment_info(&mut self, clear_shipping: bool, clear_credentials: bool) {
-        // tdesktop sends it and closes the box at once, with no fail handler
-        // (`settings_privacy_security.cpp` `ClearPaymentInfoBox`).
+        // Sent in the background; the box closes at once (`settings_privacy_security.cpp`
+        // `ClearPaymentInfoBox`).
+        let live = self.clone();
         self.queue_background_rpc(
             tl_fns::payments::ClearSavedInfo {
                 credentials: clear_credentials,
                 info: clear_shipping,
             },
-            |error| debug!(%error, "payments.clearSavedInfo failed"),
+            move |error| live.tell_setting_failed(error),
         );
     }
 
@@ -7142,15 +7510,29 @@ impl SettingsBackend for LiveSession {
         }
         // `Api::Authorizations::requestTerminate`: the session leaves the list when the server
         // confirms; the request goes in the background (TGB-3104).
+        let is_new = self
+            .cache
+            .lock()
+            .is_ok_and(|mut c| c.ending_sessions.insert(hash));
+        if !is_new {
+            // The first click is on its way; a second request would be refused and tell a failure.
+            return true;
+        }
         let live = self.clone();
-        self.queue_background_rpc_then(
+        self.queue_background_rpc_result(
             tl_fns::account::ResetAuthorization { hash: hash as i64 },
-            move |done| {
-                if done {
-                    live.forget_active_sessions(|s| s.hash == hash);
+            move |answer| {
+                if let Ok(mut c) = live.cache.lock() {
+                    c.ending_sessions.remove(&hash);
+                }
+                match answer {
+                    Ok(true) => live.forget_active_sessions(|s| s.hash == hash),
+                    Ok(false) => {
+                        live.devices_not_changed("the device was not logged out".to_owned())
+                    }
+                    Err(error) => live.devices_not_changed(error),
                 }
             },
-            |error| warn!(%error, "account.resetAuthorization failed"),
         );
         true
     }
@@ -7169,7 +7551,10 @@ impl SettingsBackend for LiveSession {
                     live.forget_active_sessions(|s| s.hash != 0);
                 }
             },
-            |error| warn!(%error, "auth.resetAuthorizations failed"),
+            {
+                let live = self.clone();
+                move |error| live.devices_not_changed(error)
+            },
         );
         others
     }
@@ -7200,8 +7585,8 @@ impl SettingsBackend for LiveSession {
             None => (Some(!accept_secret_chats), Some(!accept_calls)),
         };
 
-        // The switch shows the new state at once and the request goes in the background, with
-        // no rollback on failure, as `toggleCallsDisabled` (TGB-3104).
+        // The switch shows the new state at once and the request goes in the background, as
+        // `toggleCallsDisabled` (TGB-3104). After a failure the devices are read again.
         if let Ok(mut c) = self.cache.lock()
             && let Some(entry) = c.active_sessions.iter_mut().find(|s| s.hash == hash)
         {
@@ -7211,6 +7596,7 @@ impl SettingsBackend for LiveSession {
         }
         self.bridge.state().notify_ui();
         let rpc = self.runtime.rpc().clone();
+        let live = self.clone();
         self.ui_rpc.push(async move {
             let mut mgr = tg_api::account::AuthorizationsManager::new();
             let sent = tokio::time::timeout(
@@ -7226,8 +7612,8 @@ impl SettingsBackend for LiveSession {
             .await;
             match sent {
                 Ok(Ok(_)) => {}
-                Ok(Err(error)) => warn!(%error, "account.changeAuthorizationSettings failed"),
-                Err(_) => warn!("account.changeAuthorizationSettings timed out"),
+                Ok(Err(error)) => live.devices_not_changed(error.to_string()),
+                Err(_) => live.devices_not_changed("request timed out".to_owned()),
             }
         });
     }
@@ -7247,44 +7633,47 @@ impl SettingsBackend for LiveSession {
         });
         match res {
             Ok(Ok(ok)) => {
-                if !confirm && let Ok(mut c) = self.cache.lock() {
-                    c.active_sessions.retain(|s| s.hash != hash);
+                if !confirm && ok {
+                    self.forget_active_sessions(|s| s.hash == hash);
                 }
                 self.bridge.state().notify_ui();
                 Ok(ok)
             }
             Ok(Err(err)) => Err(err.to_string()),
-            Err(_) => Err("Timed out reviewing authorization.".to_owned()),
+            Err(_) => Err("request timed out".to_owned()),
         }
     }
 
     fn update_personal_channel(&mut self, channel_id: Option<i64>) -> Result<bool, String> {
         // Match `core/local_url_handlers.cpp:205-218` via
-        // `tg_api::account::AccountSettingsManager::update_personal_channel`.
+        // `tg_api::account::AccountSettingsManager::update_personal_channel`. The session is not
+        // locked while the server works: the window reads it in every frame.
         let data_cid = channel_id.map(|id| {
             to_data_peer(PeerId(id))
                 .to_channel()
                 .unwrap_or_else(|| tg_data::ChannelId::from_tl(id))
         });
-        let rpc = self.runtime.rpc().clone();
-        let session_arc = Arc::clone(self.runtime.session());
-        let res = block_on_runtime(self.runtime.tokio_handle(), async move {
-            tokio::time::timeout(LIVE_RPC_TIMEOUT, async move {
-                let mut session = session_arc.write().await;
-                let mgr = tg_api::account::AccountSettingsManager::new();
-                mgr.update_personal_channel(&rpc, &mut session, data_cid)
-                    .await
-            })
-            .await
-        });
-        match res {
-            Ok(Ok(ok)) => {
-                self.bridge.state().notify_ui();
-                Ok(ok)
-            }
-            Ok(Err(err)) => Err(err.to_string()),
-            Err(_) => Err("Timed out updating personal channel.".to_owned()),
+        let channel = match data_cid {
+            Some(cid) => self.read_session(|s| tg_api::convert::input_channel_for(s, cid)),
+            None => tl_enums::InputChannel::Empty,
+        };
+        let done = self.invoke_rpc(tl_fns::account::UpdatePersonalChannel { channel })?;
+        if done {
+            self.write_session(|session| {
+                let self_id = session.self_user_id();
+                let self_peer = session.self_peer_id();
+                if let Some(user) = session.user_mut(self_id) {
+                    user.personal_channel_id = data_cid;
+                    if data_cid.is_none() {
+                        user.personal_channel_message_id = tg_data::MsgId::ZERO;
+                    }
+                    let flag = tg_data::PeerUpdateFlags::PERSONAL_CHANNEL;
+                    session.changes().peer_updated(self_peer, flag);
+                }
+            });
+            self.bridge.state().notify_ui();
         }
+        Ok(done)
     }
 
     fn session_ttl_days(&self) -> i32 {
@@ -7299,11 +7688,12 @@ impl SettingsBackend for LiveSession {
             c.settings_reads.invalidate(SettingsRead::ActiveSessions);
         }
         self.bridge.state().notify_ui();
+        let live = self.clone();
         self.queue_background_rpc(
             tl_fns::account::SetAuthorizationTTL {
                 authorization_ttl_days: days,
             },
-            |error| warn!(%error, "account.setAuthorizationTTL failed"),
+            move |error| live.devices_not_changed(error),
         );
     }
 
@@ -7326,27 +7716,11 @@ impl SettingsBackend for LiveSession {
     }
 
     fn block_peer(&mut self, peer_id: i64) -> Result<(), String> {
-        let pid = PeerId(peer_id);
-        let is_blocked = self.read_session(|s| {
-            s.peer(to_data_peer(pid))
-                .is_some_and(|p| p.common().block_status == BlockStatus::Blocked)
-        });
-        if !is_blocked {
-            self.toggle_peer_block_rpc(pid)?;
-        }
-        Ok(())
+        self.ask_blocked(PeerId(peer_id), true)
     }
 
     fn unblock_peer(&mut self, peer_id: i64) -> Result<(), String> {
-        let pid = PeerId(peer_id);
-        let is_blocked = self.read_session(|s| {
-            s.peer(to_data_peer(pid))
-                .is_some_and(|p| p.common().block_status == BlockStatus::Blocked)
-        });
-        if is_blocked {
-            self.toggle_peer_block_rpc(pid)?;
-        }
-        Ok(())
+        self.ask_blocked(PeerId(peer_id), false)
     }
 
     fn cloud_password_state(&self) -> CloudPasswordState {
@@ -7370,6 +7744,14 @@ impl SettingsBackend for LiveSession {
         self.settings_read_pending_now(read)
     }
 
+    fn read_settings_again(&self, reads: &[SettingsRead]) {
+        self.read_again(reads);
+    }
+
+    fn settings_read_failed(&self, read: SettingsRead) -> bool {
+        self.settings_read_failed_now(read)
+    }
+
     fn verify_cloud_password(&self, password: &str) -> Result<(), CloudPasswordError> {
         crate::admin::verify_cloud_password(self, password)
     }
@@ -7381,51 +7763,35 @@ impl SettingsBackend for LiveSession {
         hint: &str,
         recovery_email: Option<&str>,
     ) -> Result<CloudPasswordState, CloudPasswordError> {
-        let state = crate::admin::set_cloud_password(
+        let answer = crate::admin::set_cloud_password(
             self,
             current_password,
             new_password,
             hint,
             recovery_email,
-        )?;
-        if let Ok(mut c) = self.cache.lock() {
-            c.cloud_password_loaded = true;
-            c.cloud_password = state.clone();
-        }
-        Ok(state)
+        );
+        self.keep_password_state(answer)
     }
 
     fn confirm_recovery_email(
         &mut self,
         code: &str,
     ) -> Result<CloudPasswordState, CloudPasswordError> {
-        let state = crate::admin::confirm_recovery_email(self, code)?;
-        if let Ok(mut c) = self.cache.lock() {
-            c.cloud_password_loaded = true;
-            c.cloud_password = state.clone();
-        }
-        Ok(state)
+        let answer = crate::admin::confirm_recovery_email(self, code);
+        self.keep_password_state(answer)
     }
 
-    fn cancel_recovery_email(&mut self) -> CloudPasswordState {
-        let state = crate::admin::cancel_recovery_email(self);
-        if let Ok(mut c) = self.cache.lock() {
-            c.cloud_password_loaded = true;
-            c.cloud_password = state.clone();
-        }
-        state
+    fn cancel_recovery_email(&mut self) -> Result<CloudPasswordState, CloudPasswordError> {
+        let answer = crate::admin::cancel_recovery_email(self);
+        self.keep_password_state(answer)
     }
 
     fn disable_cloud_password(
         &mut self,
         current_password: &str,
     ) -> Result<CloudPasswordState, CloudPasswordError> {
-        let state = crate::admin::disable_cloud_password(self, current_password)?;
-        if let Ok(mut c) = self.cache.lock() {
-            c.cloud_password_loaded = true;
-            c.cloud_password = state.clone();
-        }
-        Ok(state)
+        let answer = crate::admin::disable_cloud_password(self, current_password);
+        self.keep_password_state(answer)
     }
 
     fn set_recovery_email(
@@ -7433,21 +7799,13 @@ impl SettingsBackend for LiveSession {
         current_password: &str,
         recovery_email: &str,
     ) -> Result<CloudPasswordState, CloudPasswordError> {
-        let state = crate::admin::set_recovery_email(self, current_password, recovery_email)?;
-        if let Ok(mut c) = self.cache.lock() {
-            c.cloud_password_loaded = true;
-            c.cloud_password = state.clone();
-        }
-        Ok(state)
+        let answer = crate::admin::set_recovery_email(self, current_password, recovery_email);
+        self.keep_password_state(answer)
     }
 
     fn resend_recovery_email(&mut self) -> Result<CloudPasswordState, CloudPasswordError> {
-        let state = crate::admin::resend_recovery_email(self)?;
-        if let Ok(mut c) = self.cache.lock() {
-            c.cloud_password_loaded = true;
-            c.cloud_password = state.clone();
-        }
-        Ok(state)
+        let answer = crate::admin::resend_recovery_email(self);
+        self.keep_password_state(answer)
     }
 
     fn reset_cloud_password(&mut self) -> Result<CloudPasswordResetOutcome, CloudPasswordError> {
@@ -7470,12 +7828,8 @@ impl SettingsBackend for LiveSession {
     }
 
     fn decline_cloud_password_reset(&mut self) -> Result<CloudPasswordState, CloudPasswordError> {
-        let state = crate::admin::decline_cloud_password_reset(self)?;
-        if let Ok(mut c) = self.cache.lock() {
-            c.cloud_password_loaded = true;
-            c.cloud_password = state.clone();
-        }
-        Ok(state)
+        let answer = crate::admin::decline_cloud_password_reset(self);
+        self.keep_password_state(answer)
     }
 
     fn scope_notifications(&self, scope: NotifyScope) -> ScopeNotifySettings {
@@ -7536,7 +7890,11 @@ impl SettingsBackend for LiveSession {
     }
 
     fn folders(&self) -> Vec<SettingsChatFolder> {
-        self.ensure_filters_loaded_now();
+        if crate::box_work::may_wait() {
+            let _ = self.need_filters();
+        } else {
+            self.ensure_filters_loaded();
+        }
         self.read_session(|s| {
             s.filters()
                 .list()
@@ -7557,6 +7915,7 @@ impl SettingsBackend for LiveSession {
         if !folder.is_valid() {
             return Err("Folder requires a title and at least one chat rule.".to_owned());
         }
+        self.need_filters()?;
         if folder.id <= 1 {
             let next_id = self.read_session(|s| {
                 s.filters()
@@ -7570,42 +7929,32 @@ impl SettingsBackend for LiveSession {
             });
             folder.id = next_id;
         }
-        let data_filter = settings_folder_to_data(&folder);
-        let tl_filter = self.read_session(|s| data_filter_to_tl(&data_filter, s));
-        let req = tl_fns::messages::UpdateDialogFilter {
+        let there = self.read_session(|s| s.filters().get(folder.id).cloned());
+        let data_filter = settings_folder_to_data(&folder, there.as_ref());
+        let filter = block_on_runtime(self.runtime.tokio_handle(), async {
+            with_rpc_timeout(LIVE_RPC_TIMEOUT, self.folder_to_send(&data_filter)).await
+        })?;
+        let _ = self.invoke_rpc(tl_fns::messages::UpdateDialogFilter {
             id: folder.id,
-            filter: Some(tl_filter),
-        };
-        let _ = self.invoke_rpc(req)?;
-        self.write_session(|s| s.set_filter(data_filter));
-        self.bridge.state().notify_ui();
+            filter: Some(filter),
+        })?;
+        self.folders_changed(|s| s.set_filter(data_filter));
         Ok(folder)
     }
 
-    fn delete_folder(&mut self, id: i32) -> bool {
-        let req = tl_fns::messages::UpdateDialogFilter { id, filter: None };
-        if self.invoke_rpc(req).is_ok() {
-            self.write_session(|s| {
-                let _ = s.remove_filter(id);
-            });
-            self.bridge.state().notify_ui();
-            true
-        } else {
-            false
-        }
+    fn delete_folder(&mut self, id: i32) -> Result<(), String> {
+        let _ = self.invoke_rpc(tl_fns::messages::UpdateDialogFilter { id, filter: None })?;
+        self.folders_changed(|s| {
+            let _ = s.remove_filter(id);
+        });
+        Ok(())
     }
 
     fn reorder_folders(&mut self, ids: &[i32]) {
-        let req = tl_fns::messages::UpdateDialogFiltersOrder {
-            order: ids.to_vec(),
-        };
-        if self.invoke_rpc(req).is_ok() {
-            self.write_session(|s| s.apply_filter_order(ids));
-            self.bridge.state().notify_ui();
-        }
+        self.order_folders(ids.to_vec());
     }
 
-    fn accept_suggested_folder(&mut self, index: usize) -> Option<SettingsChatFolder> {
+    fn accept_suggested_folder(&mut self, index: usize) -> Result<SettingsChatFolder, String> {
         crate::chatlists::accept_suggested_folder(self, index)
     }
 
@@ -7621,11 +7970,12 @@ impl SettingsBackend for LiveSession {
     }
 
     fn folder_tags_enabled(&self) -> bool {
-        self.ensure_filters_loaded_now();
+        self.ensure_filters_loaded();
         self.dialog_filter_tags_enabled()
     }
 
     fn set_folder_tags_enabled(&mut self, enabled: bool) -> Result<bool, String> {
+        self.need_filters()?;
         self.toggle_dialog_filter_tags(enabled)
     }
 
@@ -7634,6 +7984,14 @@ impl SettingsBackend for LiveSession {
         filter_id: i32,
     ) -> Vec<tg_app_core::settings::backend::FolderInviteLink> {
         crate::chatlists::settings_folder_invite_links(self, filter_id)
+    }
+
+    fn load_folder_invite_links(
+        &self,
+        filter_id: i32,
+    ) -> Result<Vec<tg_app_core::settings::backend::FolderInviteLink>, String> {
+        self.get_exported_chatlist_invites(filter_id)?;
+        Ok(self.folder_invite_links(filter_id))
     }
 
     fn create_folder_invite_link(
@@ -7789,11 +8147,14 @@ impl SettingsBackend for LiveSession {
     }
 
     fn passkeys(&self) -> Vec<tg_app_core::settings::backend::PasskeyEntry> {
+        if !self.passkeys.list_known() && !crate::box_work::may_wait() {
+            self.read_passkeys();
+        }
         self.passkeys.passkeys()
     }
 
     fn refresh_passkeys(&mut self) {
-        let _ = self.passkeys.refresh_list();
+        self.read_passkeys();
     }
 
     fn is_passkey_supported(&self) -> bool {
@@ -7805,6 +8166,7 @@ impl SettingsBackend for LiveSession {
     }
 
     fn register_passkey(&mut self) -> Result<tg_app_core::settings::backend::PasskeyEntry, String> {
+        self.wait_settings_read(SettingsRead::Passkeys, LIVE_RPC_TIMEOUT);
         self.passkeys.register_passkey(self.passkeys.window_hwnd())
     }
 
@@ -7821,6 +8183,8 @@ impl SettingsBackend for LiveSession {
     }
 
     fn delete_passkey(&mut self, id: &str) -> Result<(), String> {
+        // An answer from before would show it again.
+        self.wait_settings_read(SettingsRead::Passkeys, LIVE_RPC_TIMEOUT);
         self.passkeys.delete_passkey(id)
     }
 
@@ -7838,7 +8202,16 @@ impl SettingsBackend for LiveSession {
         &self,
         faq_url: &str,
     ) -> Result<Vec<tg_app_core::settings::backend::FaqEntry>, String> {
-        crate::wp52_ux_extras::fetch_faq_suggestions(self, faq_url)
+        let url = faq_url.to_owned();
+        let name = format!("faq {url}");
+        self.read_shown(name, READ_AGAIN, move |live| {
+            crate::wp52_ux_extras::fetch_faq_suggestions(live, &url)
+        })
+        .ok_or_else(|| "The questions are still loading.".to_owned())
+    }
+
+    fn are_faq_suggestions_loading(&self, faq_url: &str) -> bool {
+        self.is_reading(&format!("faq {faq_url}"))
     }
 
     fn leave_folder_suggestions(&self, filter_id: i32) -> Result<Vec<i64>, String> {
@@ -7928,9 +8301,8 @@ impl MediaBackend for LiveSession {
         peer_id: i64,
         msg_id: i32,
     ) -> Vec<tg_app_core::core_types::dto::sponsored::SponsoredMessageItem> {
-        use tg_app_core::history::backend::Layer233ExtrasBackend;
-        self.clone()
-            .get_sponsored_messages(PeerId(peer_id), Some(MsgId(msg_id)))
+        // The viewer asks on a thread of its own.
+        self.ask_sponsored(PeerId(peer_id), Some(MsgId(msg_id)))
             .unwrap_or_default()
     }
 
@@ -8050,6 +8422,21 @@ impl MediaBackend for LiveSession {
 
     fn forward_item_to(&self, item: MediaRef, to_peer: i64) -> anyhow::Result<()> {
         crate::upload::forward_media_item(self, item, Some(PeerId(to_peer)))
+    }
+
+    fn item_sender(&self, item: &ViewerMediaItem) -> Option<i64> {
+        if item.msg_id == 0 {
+            // A photo of a profile.
+            return (item.peer_id != 0).then_some(item.peer_id);
+        }
+        let id = tg_data::FullMsgId::new(
+            to_data_peer(PeerId(item.peer_id)),
+            to_data_msg(MsgId(item.msg_id)),
+        );
+        self.read_session(|session| {
+            let sender = crate::convert::viewer_sender(session.message(id)?).ok()?;
+            Some(from_data_peer(sender).0)
+        })
     }
 
     fn show_in_chat(&self, peer_id: i64, msg_id: i32) {
@@ -8270,6 +8657,15 @@ impl tg_app_core::session_api::AppSession for LiveSession {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    fn run_in_session(
+        &self,
+        chat: Option<PeerId>,
+        job: tg_app_core::info::later::SessionJob,
+    ) -> Option<tg_app_core::info::later::SessionJob> {
+        self.run_box_work(chat, Box::new(move |live| job(live)));
+        None
     }
 
     fn sync_cached_user(&mut self) {
@@ -8641,6 +9037,12 @@ impl tg_app_core::session_api::AppSession for LiveSession {
     }
 
     fn send_confirm_phone_code(&mut self, hash: &str) -> Result<String, String> {
+        if let Some(LinkAnswer::PhoneCode(answer)) = self
+            .link_answers
+            .take(&LinkQuestion::PhoneCode(hash.to_owned()))
+        {
+            return answer;
+        }
         self.deep_link_send_confirm_phone_code(hash)
     }
 
@@ -8649,6 +9051,11 @@ impl tg_app_core::session_api::AppSession for LiveSession {
         phone_code_hash: &str,
         phone_code: &str,
     ) -> Result<bool, String> {
+        let question =
+            LinkQuestion::ConfirmPhone(phone_code_hash.to_owned(), phone_code.to_owned());
+        if let Some(LinkAnswer::PhoneConfirmed(answer)) = self.link_answers.take(&question) {
+            return answer;
+        }
         self.deep_link_confirm_phone(phone_code_hash, phone_code)
     }
 
@@ -8828,16 +9235,17 @@ impl LiveSession {
             } else {
                 None
             };
-            let unread = if delta.unread_changed {
-                s.history(data_peer).map(|h| {
+            // A view counts a message it adds. The change of the count can have come a frame
+            // before the message, with the message in it: the count goes with the message too.
+            let unread = s
+                .history(data_peer)
+                .filter(|h| delta.unread_changed || (!added.is_empty() && h.unread_count.is_some()))
+                .map(|h| {
                     (
                         h.unread_count.unwrap_or(0).max(0) as u32,
                         from_data_msg(h.inbox_read_till_id()),
                     )
-                })
-            } else {
-                None
-            };
+                });
             (added, edited, outbox, unread)
         });
 

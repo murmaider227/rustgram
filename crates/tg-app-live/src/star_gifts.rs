@@ -63,16 +63,18 @@ use tg_payments::starref::{
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 
 use crate::bridge::LiveBridgeState;
-use crate::convert::{known_peer_ids, now_unix_i32, peer_display_title};
+use crate::convert::{now_unix_i32, peer_display_title};
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::money::{Shown, Trace, pay_from_balance, won_gifts};
 use crate::payments::{
-    cached_received_gift, cached_valid_tmp_password, clear_tmp_password, obtain_tmp_password,
-    remove_cached_received_gift,
+    cached_received_gift, cached_valid_tmp_password, clear_tmp_password, named_peer,
+    obtain_tmp_password, remove_cached_received_gift,
 };
+use crate::preview_text::peer_real_name;
 use crate::session::LiveSession;
 use tg_app_core::payments::backend::{PaymentsBackend, ReceivedGiftItem};
 use tg_app_core::payments::marketplace_backend::{
-    ConnectedStarRefItem, CraftExecutionOutcome, GiveawayOptionsBundle, PeerGiftsPage,
+    ConnectedStarRefItem, CraftExecutionOutcome, GiftsJob, GiveawayOptionsBundle, PeerGiftsPage,
     ReplaceBoostBundle, StarGiftsMarketplaceBackend, StarRefOverviewBundle, SuggestedStarRefItem,
     UniqueGiftDetailBundle,
 };
@@ -179,27 +181,11 @@ fn resolve_input_peer(
         let self_pid = read_session(live, Session::self_peer_id);
         return Ok((self_pid, tl_enums::InputPeer::Self_));
     }
-    let local = read_session(live, |s| {
-        for pid in known_peer_ids(s) {
-            if let Some(peer) = s.peer(pid) {
-                let matches_title = peer.name().eq_ignore_ascii_case(cleaned);
-                let matches_uname = peer
-                    .as_user()
-                    .is_some_and(|u| u.usernames.username().eq_ignore_ascii_case(cleaned))
-                    || peer
-                        .as_channel()
-                        .is_some_and(|c| c.usernames.username().eq_ignore_ascii_case(cleaned));
-                if matches_title || matches_uname {
-                    return Some((pid, input_peer_for(s, pid)));
-                }
-            }
+    if let Some(pid) = named_peer(live, name, |_| true)? {
+        let ip = read_session(live, |s| input_peer_for(s, pid));
+        if !matches!(ip, tl_enums::InputPeer::Empty) {
+            return Ok((pid, ip));
         }
-        None
-    });
-    if let Some((pid, ip)) = local
-        && !matches!(ip, tl_enums::InputPeer::Empty)
-    {
-        return Ok((pid, ip));
     }
     let tl_enums::contacts::ResolvedPeer::ResolvedPeer(resolved) = invoke_rpc(
         live,
@@ -240,26 +226,15 @@ fn resolve_input_user(
     if cleaned.is_empty() {
         return Err("Bot username cannot be empty.".to_owned());
     }
-    let local = read_session(live, |s| {
-        for pid in known_peer_ids(s) {
-            if let Some(peer) = s.peer(pid)
-                && let Some(u) = peer.as_user()
-                && (u.usernames.username().eq_ignore_ascii_case(cleaned)
-                    || peer.name().eq_ignore_ascii_case(cleaned))
-                && let Some(uid) = pid.to_user()
-            {
-                let iu = input_user_for(s, uid);
-                if !matches!(iu, tl_enums::InputUser::Empty) {
-                    return Some((uid, iu));
-                }
-            }
+    if let Some(uid) =
+        named_peer(live, username, DataPeerId::is_user)?.and_then(DataPeerId::to_user)
+    {
+        let user = read_session(live, |s| input_user_for(s, uid));
+        if !matches!(user, tl_enums::InputUser::Empty) {
+            return Ok((uid, user));
         }
-        None
-    });
-    if let Some(found) = local {
-        return Ok(found);
     }
-    let (pid, _) = resolve_input_peer(live, cleaned)?;
+    let (pid, _) = resolve_input_peer(live, username)?;
     let uid = pid
         .to_user()
         .ok_or_else(|| format!("'{username}' is not a user/bot."))?;
@@ -312,9 +287,11 @@ fn input_for_cached_gift(
     live: &LiveSession,
     gift_id: u64,
 ) -> Result<(SavedStarGift, tl_enums::InputSavedStarGift), String> {
-    let saved = with_sg_state(live, |st| st.saved_gifts.get(&gift_id).cloned())
-        .or_else(|| cached_received_gift(live, gift_id))
-        .ok_or_else(|| format!("Saved Star Gift #{gift_id} not loaded."))?;
+    let saved = with_sg_state(live, |st| {
+        SavedStarGift::find_copy(st.saved_gifts.values(), gift_id).cloned()
+    })
+    .or_else(|| cached_received_gift(live, gift_id))
+    .ok_or_else(|| format!("Saved Star Gift #{gift_id} not loaded."))?;
     let input = saved_gift_to_input(live, &saved)
         .ok_or_else(|| format!("Saved Star Gift #{gift_id} has no manageable ID."))?;
     Ok((saved, input))
@@ -340,7 +317,7 @@ fn saved_list_to_items(live: &LiveSession, list: Vec<SavedStarGift>) -> Vec<Rece
                 let sender_name = if saved.anonymous || saved.from_id == DataPeerId::ZERO {
                     "Anonymous".to_owned()
                 } else {
-                    peer_display_title(s, saved.from_id)
+                    peer_real_name(s, saved.from_id)
                 };
                 ReceivedGiftItem {
                     saved,
@@ -387,6 +364,10 @@ fn extract_crafted_gift_from_updates(updates: &tl_enums::Updates) -> Option<Craf
 }
 
 impl StarGiftsMarketplaceBackend for LiveSession {
+    fn run_gifts_later(&mut self, job: GiftsJob) -> Option<GiftsJob> {
+        self.run_payment_work(job, |job, live| job(live))
+    }
+
     fn load_peer_gifts(
         &self,
         peer_name: &str,
@@ -452,7 +433,7 @@ impl StarGiftsMarketplaceBackend for LiveSession {
 
         with_sg_state(self, |st| {
             for g in &slice.list {
-                st.saved_gifts.insert(g.info.id, g.clone());
+                st.saved_gifts.insert(g.copy_key(), g.clone());
             }
         });
 
@@ -488,7 +469,7 @@ impl StarGiftsMarketplaceBackend for LiveSession {
 
         let owner_name = match &gift.unique {
             Some(u) if u.owner_id != DataPeerId::ZERO => {
-                read_session(self, |s| peer_display_title(s, u.owner_id))
+                read_session(self, |s| peer_real_name(s, u.owner_id))
             }
             Some(u) if !u.owner_name.is_empty() => u.owner_name.clone(),
             _ => "Unknown".to_owned(),
@@ -509,7 +490,8 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         gift_id: u64,
         keep_original_details: bool,
     ) -> Result<String, String> {
-        let (_, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (saved, stargift) = input_for_cached_gift(self, gift_id)?;
+        let gift_id = saved.info.id;
         let updates = invoke_rpc(
             self,
             build_upgrade_star_gift(stargift, keep_original_details),
@@ -521,32 +503,35 @@ impl StarGiftsMarketplaceBackend for LiveSession {
     }
 
     fn transfer_star_gift(&mut self, gift_id: u64, recipient: &str) -> Result<String, String> {
-        let (_, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (saved, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (key, gift_id) = (saved.copy_key(), saved.info.id);
         let (_, to_peer) = resolve_input_peer(self, recipient)?;
         let updates = invoke_rpc(self, build_transfer_star_gift(stargift, to_peer))?;
         let _ = self.apply_updates_to_session(&updates);
         with_sg_state(self, |st| {
-            st.saved_gifts.remove(&gift_id);
+            st.saved_gifts.remove(&key);
         });
         self.bridge_state().notify_ui();
         Ok(format!("Transferred Star Gift #{gift_id} to {recipient}."))
     }
 
     fn convert_star_gift(&mut self, gift_id: u64) -> Result<String, String> {
-        let (_, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (saved, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (key, gift_id) = (saved.copy_key(), saved.info.id);
         let _ = invoke_rpc(self, build_convert_star_gift(stargift))?;
         with_sg_state(self, |st| {
-            st.saved_gifts.remove(&gift_id);
+            st.saved_gifts.remove(&key);
         });
         self.bridge_state().notify_ui();
         Ok(format!("Converted Star Gift #{gift_id} to Stars."))
     }
 
     fn save_star_gift(&mut self, gift_id: u64, unsave: bool) -> Result<String, String> {
-        let (_, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (saved, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (key, gift_id) = (saved.copy_key(), saved.info.id);
         let _ = invoke_rpc(self, build_save_star_gift(stargift, unsave))?;
         with_sg_state(self, |st| {
-            if let Some(entry) = st.saved_gifts.get_mut(&gift_id) {
+            if let Some(entry) = st.saved_gifts.get_mut(&key) {
                 entry.hidden = unsave;
             }
         });
@@ -559,22 +544,39 @@ impl StarGiftsMarketplaceBackend for LiveSession {
     }
 
     fn toggle_star_gifts_pinned_to_top(&mut self, gift_ids: &[u64]) -> Result<String, String> {
-        let mut inputs = Vec::with_capacity(gift_ids.len());
-        for &gid in gift_ids {
-            let (_, sg) = input_for_cached_gift(self, gid)?;
-            inputs.push(sg);
+        // The request names all pinned gifts, in their order: the others stay pinned.
+        let mut known = crate::payments::received_gifts(self);
+        with_sg_state(self, |st| known.extend(st.saved_gifts.values().cloned()));
+        known.sort_by_key(|gift| std::cmp::Reverse(gift.date));
+        let mut pinned = Vec::new();
+        let mut toggled = Vec::new();
+        for &gift in gift_ids {
+            let (gift, _) = input_for_cached_gift(self, gift)?;
+            toggled.push(gift.copy_key());
+            if !gift.pinned {
+                pinned.push(gift.copy_key());
+            }
         }
+        for gift in known.iter().filter(|gift| gift.pinned) {
+            let key = gift.copy_key();
+            if !toggled.contains(&key) && !pinned.contains(&key) {
+                pinned.push(key);
+            }
+        }
+        let inputs: Result<Vec<_>, String> = pinned
+            .iter()
+            .map(|&gift| Ok(input_for_cached_gift(self, gift)?.1))
+            .collect();
         let _ = invoke_rpc(
             self,
-            build_toggle_star_gifts_pinned_to_top(tl_enums::InputPeer::Self_, inputs),
+            build_toggle_star_gifts_pinned_to_top(tl_enums::InputPeer::Self_, inputs?),
         )?;
         with_sg_state(self, |st| {
-            for &gid in gift_ids {
-                if let Some(entry) = st.saved_gifts.get_mut(&gid) {
-                    entry.pinned = !entry.pinned;
-                }
+            for (key, gift) in &mut st.saved_gifts {
+                gift.pinned = pinned.contains(key);
             }
         });
+        crate::payments::set_received_pins(self, &pinned);
         self.bridge_state().notify_ui();
         Ok(format!("Toggled pin state for {} gift(s).", gift_ids.len()))
     }
@@ -740,11 +742,12 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         gift_id: u64,
         resell_amount: CreditsAmount,
     ) -> Result<String, String> {
-        let (_, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (saved, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (key, gift_id) = (saved.copy_key(), saved.info.id);
         let updates = invoke_rpc(self, build_update_star_gift_price(stargift, resell_amount))?;
         let _ = self.apply_updates_to_session(&updates);
         with_sg_state(self, |st| {
-            if let Some(entry) = st.saved_gifts.get_mut(&gift_id)
+            if let Some(entry) = st.saved_gifts.get_mut(&key)
                 && let Some(ref mut u) = entry.info.unique
             {
                 if resell_amount.is_empty() {
@@ -775,29 +778,31 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         &mut self,
         slug: &str,
         recipient: &str,
-        ton: bool,
+        price: CreditsAmount,
         message: &str,
     ) -> Result<String, String> {
-        let (_, to_id) = resolve_input_peer(self, recipient)?;
+        let (to, to_id) = resolve_input_peer(self, recipient)?;
         let msg_tl = (!message.trim().is_empty()).then(|| {
             tl_enums::TextWithEntities::TextWithEntities(tl_types::TextWithEntities {
                 text: message.trim().to_owned(),
                 entities: Vec::new(),
             })
         });
-        let invoice = build_resale_invoice(slug, to_id, ton, true, msg_tl);
-        let form = invoke_rpc(
+        let invoice = build_resale_invoice(slug, to_id, price.is_ton(), true, msg_tl);
+        pay_from_balance(
             self,
-            PaymentForm::build_get_payment_form_request(invoice.clone(), None),
+            &format!("resale:{slug}"),
+            invoice,
+            Shown::Price(price),
+            || {
+                Ok(Trace::Resale {
+                    slug: slug.to_owned(),
+                    to: to.0,
+                })
+            },
         )?;
-        let form_id = match &form {
-            tl_enums::payments::PaymentForm::StarGift(f) => f.form_id,
-            tl_enums::payments::PaymentForm::Stars(f) => f.form_id,
-            tl_enums::payments::PaymentForm::PaymentForm(f) => f.form_id,
-        };
-        let _res = invoke_rpc(self, tl_fns::payments::SendStarsForm { form_id, invoice })?;
         self.bridge_state().notify_ui();
-        Ok(format!("Purchased resale gift '{slug}' (form #{form_id})."))
+        Ok(format!("Purchased resale gift '{slug}'."))
     }
 
     fn load_active_auctions(&self) -> Result<ActiveAuctionsSnapshot, String> {
@@ -869,19 +874,22 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         });
         let invoice =
             build_auction_bid_invoice(gift_id, bid_amount, update_bid, hide_name, peer, msg_tl);
-        let form = invoke_rpc(
+        pay_from_balance(
             self,
-            PaymentForm::build_get_payment_form_request(invoice.clone(), None),
+            &format!("bid:{gift_id}"),
+            invoice,
+            Shown::Bid(bid_amount),
+            || {
+                Ok(Trace::Bid {
+                    gift_id,
+                    bid: bid_amount,
+                    got: won_gifts(self, gift_id),
+                })
+            },
         )?;
-        let form_id = match &form {
-            tl_enums::payments::PaymentForm::StarGift(f) => f.form_id,
-            tl_enums::payments::PaymentForm::Stars(f) => f.form_id,
-            tl_enums::payments::PaymentForm::PaymentForm(f) => f.form_id,
-        };
-        let _res = invoke_rpc(self, tl_fns::payments::SendStarsForm { form_id, invoice })?;
         self.bridge_state().notify_ui();
         Ok(format!(
-            "Placed auction bid of {bid_amount} Stars on gift #{gift_id} (form #{form_id})."
+            "Placed auction bid of {bid_amount} Stars on gift #{gift_id}."
         ))
     }
 
@@ -902,7 +910,7 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         let slice = saved_star_gifts_from_tl(&tl_res, self_pid, true);
         with_sg_state(self, |st| {
             for g in &slice.list {
-                st.saved_gifts.insert(g.info.id, g.clone());
+                st.saved_gifts.insert(g.copy_key(), g.clone());
             }
         });
         Ok(saved_list_to_items(self, slice.list))
@@ -931,7 +939,8 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         let _ = self.apply_updates_to_session(&updates);
         with_sg_state(self, |st| {
             for &gid in gift_ids {
-                st.saved_gifts.remove(&gid);
+                st.saved_gifts
+                    .retain(|key, gift| *key != gid && gift.copy_key() != gid);
             }
         });
         self.bridge_state().notify_ui();
@@ -1259,7 +1268,8 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         password: &str,
         keep_on_profile: bool,
     ) -> Result<String, String> {
-        let (_, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (saved, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (key, gift_id) = (saved.copy_key(), saved.info.id);
         let ok = invoke_with_gift_tmp_password(self, password, |tmp_password| {
             invoke_rpc(
                 self,
@@ -1274,9 +1284,9 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         }
         if !keep_on_profile {
             with_sg_state(self, |st| {
-                st.saved_gifts.remove(&gift_id);
+                st.saved_gifts.remove(&key);
             });
-            remove_cached_received_gift(self, gift_id);
+            remove_cached_received_gift(self, key);
         }
         self.bridge_state().notify_ui();
         Ok(format!("Withdrew Star Gift #{gift_id} to TON wallet."))
@@ -1298,15 +1308,16 @@ impl StarGiftsMarketplaceBackend for LiveSession {
     }
 
     fn delete_star_gift(&mut self, gift_id: u64) -> Result<String, String> {
-        let (_, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (saved, stargift) = input_for_cached_gift(self, gift_id)?;
+        let (key, gift_id) = (saved.copy_key(), saved.info.id);
         let ok = invoke_rpc(self, build_delete_star_gift(stargift))?;
         if !ok {
             return Err("payments.deleteStarGift returned false.".to_owned());
         }
         with_sg_state(self, |st| {
-            st.saved_gifts.remove(&gift_id);
+            st.saved_gifts.remove(&key);
         });
-        remove_cached_received_gift(self, gift_id);
+        remove_cached_received_gift(self, key);
         self.bridge_state().notify_ui();
         Ok(format!("Deleted Star Gift #{gift_id}."))
     }
@@ -1327,7 +1338,7 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         let slice = saved_star_gifts_from_tl(&saved_tl, owner_peer_id, is_self);
         with_sg_state(self, |st| {
             for g in &slice.list {
-                st.saved_gifts.insert(g.info.id, g.clone());
+                st.saved_gifts.insert(g.copy_key(), g.clone());
             }
         });
         saved_list_to_items(self, slice.list)

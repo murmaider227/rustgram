@@ -294,6 +294,7 @@ fn send_saved_music_multiple_tracks_invokes_send_multi_media_with_input_media_do
         .send_saved_music(peer_id, &tracks)
         .expect("multi saved music send succeeds");
     assert_eq!(sent.len(), 2);
+    assert_eq!(wait_submit(&mut live).error, None);
 
     let calls = fake.recorded_calls();
     assert_eq!(calls.len(), 1);

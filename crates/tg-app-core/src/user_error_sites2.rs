@@ -99,6 +99,21 @@ pub fn bot_password_failed(raw: &str) -> String {
     }
 }
 
+/// `payments.getStarsRevenueWithdrawalUrl` (`Api::HandleWithdrawalButton`): why the money cannot be
+/// taken out.
+#[must_use]
+pub fn withdrawal_failed(raw: &str) -> String {
+    let failure = ApiFailure::parse("payments.getStarsRevenueWithdrawalUrl", raw);
+    match failure.error_type() {
+        Some("PASSWORD_HASH_INVALID" | "SRP_PASSWORD_CHANGED") => tr::lng_cloud_password_wrong(),
+        _ => match bot_password_blocked(raw) {
+            // The first part is about bots.
+            Some((_, text)) => text.split("\n\n").skip(1).collect::<Vec<_>>().join("\n\n"),
+            None => super::box_error("payments.getStarsRevenueWithdrawalUrl", raw),
+        },
+    }
+}
+
 /// `messages.acceptUrlAuth` from a login-URL button (`boxes/url_auth_box.cpp:428-430`): no
 /// error; the URL opens without authorization.
 #[must_use]

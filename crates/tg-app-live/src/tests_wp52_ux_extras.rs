@@ -485,9 +485,9 @@ fn wp52_faq_suggestions_parses_cached_webpage_toc() {
         }),
     );
 
-    let entries = live
-        .fetch_faq_suggestions("https://telegram.org/faq#general-questions")
-        .expect("fetch_faq_suggestions");
+    let read = || live.fetch_faq_suggestions("https://telegram.org/faq#general-questions");
+    assert!(read().is_err() && live.wait_box_work(std::time::Duration::from_secs(20)));
+    let entries = read().expect("fetch_faq_suggestions");
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].section, "Privacy and Security");
     assert_eq!(entries[0].title, "How does Two-Step Verification work?");
@@ -504,6 +504,7 @@ fn wp52_faq_suggestions_parses_cached_webpage_toc() {
 
 #[test]
 fn wp52_bot_info_translate_and_music_attach_rpcs() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
     let bot_id = PeerId::from_user(5005);
     let self_id = PeerId::from_user(100);

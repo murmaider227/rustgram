@@ -270,7 +270,8 @@ impl ViewOnceLayer {
     ) -> (bool, bool, bool) {
         let ctx = ui.ctx();
         let screen = ctx.viewport_rect();
-        let mut close = false;
+        let over = tg_ui::over::Over::page(ctx, ("tg_view_once_layer", self.msg_id.0));
+        let mut close = over.back();
         let mut frame = (false, false);
         Area::new(Id::unique(("tg_view_once_layer", self.msg_id.0)))
             .order(Order::Foreground)
@@ -280,7 +281,7 @@ impl ViewOnceLayer {
                 let (rect, backdrop) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
                     .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(178));
-                close |= backdrop.clicked();
+                close |= over.beside(backdrop.clicked());
 
                 let content_rect = match &self.content {
                     Content::Voice(_) => Rect::from_center_size(rect.center(), VOICE_BUBBLE),

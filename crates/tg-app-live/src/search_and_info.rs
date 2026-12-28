@@ -52,11 +52,13 @@ use tg_app_core::dialogs::backend::{
 };
 use tg_app_core::history::backend::{HistoryMessage, PinnedMessageSummary};
 use tg_app_core::history::backend::{ListState, ServerList};
+use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::history::sections_model::{ContactAttachment, MessageReportReason, VenueItem};
 use tg_app_core::info::backend::{
     CommonGroupEntry, MediaItem as InfoMediaItem, MemberEntry, MemberRole, SharedMediaState,
     SharedMediaTab,
 };
+use tg_app_core::settings::backend::SettingsRead;
 use tg_app_core::stand_in::types::{FilterId, MsgId, PeerId};
 
 /// Default timeout for synchronous search & info RPC invocations.
@@ -621,6 +623,10 @@ struct SearchAndInfoState {
     top_peers_loaded: bool,
     top_peers_disabled: bool,
     top_peers: Vec<(PeerId, f64)>,
+    /// Goes up when frequent contacts are switched on or off here: an older answer does not count.
+    top_peers_changes: u64,
+    /// Clicks on that switch the server has not answered.
+    top_peers_clicks: usize,
     removed_top_peers: HashSet<PeerId>,
     members: HashMap<(PeerId, ParticipantFilter), MembersCacheEntry>,
     /// Goes up with every change about members: a list asked for before one is from before it.
@@ -1449,11 +1455,13 @@ impl LiveSession {
         offset: i32,
         limit: i32,
     ) -> Result<Vec<TopPeerItem>, String> {
-        let existing_ids: Vec<u64> = with_state(self, |st| {
-            st.top_peers
+        let (existing_ids, changes): (Vec<u64>, u64) = with_state(self, |st| {
+            let ids = st
+                .top_peers
                 .iter()
                 .filter_map(|(pid, _)| to_data_peer(*pid).to_user().map(|u| u.0))
-                .collect()
+                .collect();
+            (ids, st.top_peers_changes)
         });
         let hash = if offset == 0 && category == TopPeerCategoryKind::Correspondents {
             compute_top_peers_hash(&existing_ids)
@@ -1497,6 +1505,9 @@ impl LiveSession {
                 }
                 if category == TopPeerCategoryKind::Correspondents && offset == 0 {
                     with_state(self, |st| {
+                        if st.top_peers_changes != changes {
+                            return;
+                        }
                         st.top_peers_loaded = true;
                         st.top_peers_disabled = false;
                         st.top_peers = pairs.clone();
@@ -1507,6 +1518,9 @@ impl LiveSession {
             tl_enums::contacts::TopPeers::Disabled => {
                 if category == TopPeerCategoryKind::Correspondents {
                     with_state(self, |st| {
+                        if st.top_peers_changes != changes {
+                            return;
+                        }
                         st.top_peers_loaded = true;
                         st.top_peers_disabled = true;
                         st.top_peers.clear();
@@ -1516,7 +1530,7 @@ impl LiveSession {
             }
             tl_enums::contacts::TopPeers::NotModified => {
                 let cached = with_state(self, |st| {
-                    st.top_peers_loaded = true;
+                    st.top_peers_loaded |= st.top_peers_changes == changes;
                     st.top_peers.clone()
                 });
                 Ok(build_top_peer_items(self, &cached))
@@ -2719,6 +2733,234 @@ async fn upload_replacement<C: RpcClient + Clone + 'static>(
 // Trait implementation hooks called from `live/session.rs`
 // =============================================================================
 
+/// Kinds of searches: only the last one of each kind is asked for while someone types.
+const FOUND_PEERS: &str = "found chats";
+const FOUND_MESSAGES: &str = "found messages";
+const FOUND_MEDIA: &str = "found media";
+
+/// Whether the server is still asked for a part of a search in the list of chats, or did not
+/// answer.
+pub(super) fn search_dialogs_state(live: &LiveSession, request: &SearchRequest) -> ListState {
+    let query = request.query.trim();
+    let messages = if request.tab == SearchTab::PublicPosts {
+        format!("posts {query}")
+    } else if let Some(peer_id) = request.in_peer {
+        let tag = request.selected_tag.as_deref().map(str::trim);
+        let key = InChatCacheKey {
+            peer_id,
+            query: query.to_owned(),
+            filter: SharedMediaFilter::Empty,
+            selected_tag: tag.filter(|s| !s.is_empty()).map(str::to_owned),
+        };
+        format!("{key:?}")
+    } else {
+        format!("{:?}", everywhere_key(request))
+    };
+    let peers = PeerSearchCacheKey {
+        query: convert_peer_search_query(query).to_ascii_lowercase(),
+        tab: request.tab,
+    };
+    let messages = live.typed_state(FOUND_MESSAGES, &messages);
+    let peers = live.typed_state(FOUND_PEERS, &format!("{peers:?}"));
+    match (messages, peers) {
+        (ListState::Loading, _) | (_, ListState::Loading) => ListState::Loading,
+        (ListState::Failed, _) | (_, ListState::Failed) => ListState::Failed,
+        _ => ListState::Ready,
+    }
+}
+
+/// Whether the server is still asked for [`global_media`], or did not answer.
+pub(super) fn global_media_state(
+    live: &LiveSession,
+    tab: SharedMediaTab,
+    query: &str,
+) -> ListState {
+    let query = query.trim().to_owned();
+    let key = GlobalMediaCacheKey { tab, query };
+    live.typed_state(FOUND_MEDIA, &format!("{key:?}"))
+}
+
+fn everywhere_key(request: &SearchRequest) -> GlobalSearchCacheKey {
+    let folder = if request.in_archive {
+        tg_data::ARCHIVE_FOLDER_ID
+    } else {
+        0
+    };
+    GlobalSearchCacheKey {
+        query: request.query.trim().to_owned(),
+        folder_id: Some(folder),
+        chat_type_filter: request.chat_type_filter,
+    }
+}
+
+/// Where the next page starts; `None` when there are `needed` messages or no more.
+fn found_in_chat_from(live: &LiveSession, key: &InChatCacheKey, needed: usize) -> Option<MsgId> {
+    with_state(live, |st| {
+        let Some(entry) = st.in_chat_search.get(key) else {
+            return Some(MsgId(0));
+        };
+        let enough = entry.exhausted || entry.message_ids.len() >= needed;
+        (!enough).then(|| entry.oldest_id.unwrap_or(MsgId(0)))
+    })
+}
+
+fn load_found_in_chat(
+    live: &LiveSession,
+    key: &InChatCacheKey,
+    reactions: &[tg_data::ReactionId],
+    needed: usize,
+) -> Result<(), String> {
+    while let Some(from) = found_in_chat_from(live, key, needed) {
+        let mut params = InChatSearchParams::new(key.peer_id, &key.query, SharedMediaFilter::Empty);
+        params.saved_reaction = reactions.to_vec();
+        params.around_id = from;
+        params.direction = LoadDirection::Before;
+        params.limit = SEARCH_PER_PAGE;
+        let page = live.search_in_chat(&params)?;
+        let peer = to_data_peer(key.peer_id);
+        with_state(live, |st| {
+            let entry = st.in_chat_search.entry(key.clone()).or_default();
+            entry.loaded = true;
+            entry.rpc_ok = true;
+            let before = entry.message_ids.len();
+            for m in &page.messages {
+                let id = DataFullMsgId::new(peer, to_data_msg(m.id));
+                entry.message_ids.insert(m.id.0, id);
+            }
+            let grew = entry.message_ids.len() > before;
+            entry.total_count = page.total_count.max(entry.message_ids.len());
+            if let Some(oldest) = page.oldest_id {
+                let known = entry.oldest_id.map_or(oldest.0, |id| id.0.min(oldest.0));
+                entry.oldest_id = Some(MsgId(known));
+            }
+            entry.exhausted = !page.has_more_older || !grew;
+        });
+    }
+    Ok(())
+}
+
+fn found_everywhere_from(
+    live: &LiveSession,
+    key: &GlobalSearchCacheKey,
+    needed: usize,
+) -> Option<GlobalSearchCursor> {
+    with_state(live, |st| {
+        let entry = st.global_search.entry(key.clone()).or_default();
+        let enough = entry.exhausted || entry.messages.len() >= needed;
+        (!enough).then_some(entry.cursor)
+    })
+}
+
+fn load_found_everywhere(
+    live: &LiveSession,
+    key: &GlobalSearchCacheKey,
+    needed: usize,
+) -> Result<(), String> {
+    while let Some(cursor) = found_everywhere_from(live, key, needed) {
+        let params = GlobalSearchParams {
+            query: key.query.clone(),
+            chat_type_filter: key.chat_type_filter,
+            folder_id: key.folder_id,
+            filter: SharedMediaFilter::Empty,
+            min_date: 0,
+            max_date: 0,
+            limit: SEARCH_PER_PAGE,
+        };
+        let page = live.search_global_page(&params, cursor)?;
+        with_state(live, |st| {
+            let entry = st.global_search.entry(key.clone()).or_default();
+            let mut grew = false;
+            for m in page.messages {
+                if entry.seen.insert((m.peer_id, m.msg_id)) {
+                    entry.messages.push(m);
+                    grew = true;
+                }
+            }
+            entry.rpc_ok = true;
+            entry.total_count = page.total_count.max(entry.messages.len());
+            entry.cursor = page.next_cursor;
+            entry.exhausted = !page.has_more || !grew;
+        });
+    }
+    Ok(())
+}
+
+fn found_media_from(
+    live: &LiveSession,
+    key: &GlobalMediaCacheKey,
+    needed: usize,
+) -> Option<GlobalSearchCursor> {
+    with_state(live, |st| {
+        let entry = st.global_media.entry(key.clone()).or_default();
+        let enough = entry.exhausted || entry.entries.len() >= needed;
+        (!enough).then_some(entry.cursor)
+    })
+}
+
+fn load_found_media(
+    live: &LiveSession,
+    key: &GlobalMediaCacheKey,
+    needed: usize,
+) -> Result<(), String> {
+    while let Some(cursor) = found_media_from(live, key, needed) {
+        let page = live.load_global_media_page(key.tab, &key.query, cursor, SEARCH_PER_PAGE)?;
+        with_state(live, |st| {
+            let entry = st.global_media.entry(key.clone()).or_default();
+            let mut grew = false;
+            for item in page.entries {
+                if entry.seen.insert(item.full_key()) {
+                    entry.entries.push(item);
+                    grew = true;
+                }
+            }
+            entry.rpc_ok = true;
+            entry.total_count = page.total_count.max(entry.entries.len());
+            if let Some((rate, peer, id)) = page.next_cursor {
+                entry.cursor = GlobalSearchCursor {
+                    offset_rate: rate,
+                    offset_peer: Some(peer),
+                    offset_id: id,
+                };
+            }
+            entry.exhausted = !page.has_more || !grew;
+        });
+    }
+    Ok(())
+}
+
+fn found_posts_from(live: &LiveSession, query: &str, needed: usize) -> Option<GlobalSearchCursor> {
+    with_state(live, |st| {
+        let entry = st.public_posts.entry(query.to_owned()).or_default();
+        let enough = entry.exhausted || entry.messages.len() >= needed;
+        (!enough).then_some(entry.cursor)
+    })
+}
+
+fn load_found_posts(live: &LiveSession, query: &str, needed: usize) -> Result<(), String> {
+    while let Some(cursor) = found_posts_from(live, query, needed) {
+        let page = live.search_public_posts_page(query, cursor, SEARCH_PER_PAGE, None)?;
+        with_state(live, |st| {
+            let entry = st.public_posts.entry(query.to_owned()).or_default();
+            let mut grew = false;
+            for m in page.messages {
+                if entry.seen.insert((m.peer_id, m.msg_id)) {
+                    entry.messages.push(m);
+                    grew = true;
+                }
+            }
+            entry.rpc_ok = true;
+            entry.total_count = page.total_count.max(entry.messages.len());
+            if let Some(flood) = page.flood {
+                entry.flood = Some(flood.clone());
+                st.public_posts_flood = Some(flood);
+            }
+            entry.cursor = page.next_cursor;
+            entry.exhausted = !page.has_more || !grew;
+        });
+    }
+    Ok(())
+}
+
 /// Hook for [`tg_app_core::dialogs::backend::DialogsBackend::search_dialogs`].
 pub(super) fn search_dialogs(
     live: &LiveSession,
@@ -2813,22 +3055,16 @@ pub(super) fn search_dialogs(
             query: convert_peer_search_query(query).to_ascii_lowercase(),
             tab: request.tab,
         };
-        let cached_peers = with_state(live, |st| st.peer_search.get(&peer_key).cloned());
-        let peer_res = match cached_peers {
-            Some(found) => Some(found),
-            None => match live.search_peers(query, request.tab, 0) {
-                Ok(found) => {
-                    with_state(live, |st| {
-                        st.peer_search.insert(peer_key, found.clone());
-                    });
-                    Some(found)
-                }
-                Err(err) => {
-                    debug!(query, error = %err, "contacts.search failed");
-                    None
-                }
-            },
-        };
+        let found = || with_state(live, |st| st.peer_search.get(&peer_key).cloned());
+        if found().is_none() {
+            let (key, query, tab) = (peer_key.clone(), query.to_owned(), request.tab);
+            live.ask_typed(FOUND_PEERS, format!("{key:?}"), move |live| {
+                let found = live.search_peers(&query, tab, 0)?;
+                with_state(live, |st| st.peer_search.insert(key, found));
+                Ok(())
+            });
+        }
+        let peer_res = found();
         if let Some(found) = peer_res {
             // Add any `my_results` not already in `local_chats`.
             read_session(live, |session| {
@@ -2856,66 +3092,11 @@ pub(super) fn search_dialogs(
             filter: SharedMediaFilter::Empty,
             selected_tag: selected_tag_norm.clone(),
         };
-        // Fetch pages until we have enough for `offset + limit` or server is exhausted.
-        loop {
-            let (have_len, exhausted, next_around, rpc_ok, loaded) = with_state(live, |st| {
-                let entry = st.in_chat_search.entry(cache_key.clone()).or_default();
-                (
-                    entry.message_ids.len(),
-                    entry.exhausted,
-                    entry.oldest_id.unwrap_or(MsgId(0)),
-                    entry.rpc_ok,
-                    entry.loaded,
-                )
+        if found_in_chat_from(live, &cache_key, needed).is_some() {
+            let (key, reactions) = (cache_key.clone(), selected_reactions.clone());
+            live.ask_typed(FOUND_MESSAGES, format!("{key:?}"), move |live| {
+                load_found_in_chat(live, &key, &reactions, needed)
             });
-            if (loaded && !rpc_ok) || exhausted || have_len >= needed {
-                break;
-            }
-            let mut params = InChatSearchParams::new(in_peer, query, SharedMediaFilter::Empty);
-            params.saved_reaction = selected_reactions.clone();
-            params.around_id = next_around;
-            params.direction = LoadDirection::Before;
-            params.limit = SEARCH_PER_PAGE;
-            match live.search_in_chat(&params) {
-                Ok(page) => {
-                    let data_peer = to_data_peer(in_peer);
-                    let mut grew = false;
-                    with_state(live, |st| {
-                        let entry = st.in_chat_search.entry(cache_key.clone()).or_default();
-                        entry.loaded = true;
-                        entry.rpc_ok = true;
-                        entry.total_count = page.total_count.max(entry.message_ids.len());
-                        for m in &page.messages {
-                            let fid = DataFullMsgId::new(data_peer, to_data_msg(m.id));
-                            if entry.message_ids.insert(m.id.0, fid).is_none() {
-                                grew = true;
-                            }
-                        }
-                        if let Some(oldest) = page.oldest_id {
-                            entry.oldest_id = Some(match entry.oldest_id {
-                                Some(prev) => MsgId(prev.0.min(oldest.0)),
-                                None => oldest,
-                            });
-                        }
-                        if !page.has_more_older || !grew {
-                            entry.exhausted = true;
-                        }
-                    });
-                    if !grew {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    debug!(peer = in_peer.0, query, error = %err, "messages.search failed");
-                    with_state(live, |st| {
-                        let entry = st.in_chat_search.entry(cache_key.clone()).or_default();
-                        entry.loaded = true;
-                        entry.rpc_ok = false;
-                        entry.exhausted = true;
-                    });
-                    break;
-                }
-            }
         }
 
         let (rpc_ok, ids_desc, total_count, exhausted) = with_state(live, |st| {
@@ -2947,71 +3128,12 @@ pub(super) fn search_dialogs(
             return results;
         }
     } else {
-        let folder_id = if request.in_archive {
-            Some(tg_data::ARCHIVE_FOLDER_ID)
-        } else {
-            Some(0)
-        };
-        let cache_key = GlobalSearchCacheKey {
-            query: query.to_owned(),
-            folder_id,
-            chat_type_filter: request.chat_type_filter,
-        };
-        loop {
-            let (have_len, exhausted, cursor, rpc_attempted, rpc_ok) = with_state(live, |st| {
-                let entry = st.global_search.entry(cache_key.clone()).or_default();
-                (
-                    entry.messages.len(),
-                    entry.exhausted,
-                    entry.cursor,
-                    entry.exhausted || entry.rpc_ok,
-                    entry.rpc_ok,
-                )
+        let cache_key = everywhere_key(request);
+        if found_everywhere_from(live, &cache_key, needed).is_some() {
+            let key = cache_key.clone();
+            live.ask_typed(FOUND_MESSAGES, format!("{key:?}"), move |live| {
+                load_found_everywhere(live, &key, needed)
             });
-            if (rpc_attempted && !rpc_ok) || exhausted || have_len >= needed {
-                break;
-            }
-            let params = GlobalSearchParams {
-                query: query.to_owned(),
-                chat_type_filter: request.chat_type_filter,
-                folder_id,
-                filter: SharedMediaFilter::Empty,
-                min_date: 0,
-                max_date: 0,
-                limit: SEARCH_PER_PAGE,
-            };
-            match live.search_global_page(&params, cursor) {
-                Ok(page) => {
-                    let mut grew = false;
-                    with_state(live, |st| {
-                        let entry = st.global_search.entry(cache_key.clone()).or_default();
-                        entry.rpc_ok = true;
-                        entry.total_count = page.total_count.max(entry.messages.len());
-                        for m in page.messages {
-                            if entry.seen.insert((m.peer_id, m.msg_id)) {
-                                entry.messages.push(m);
-                                grew = true;
-                            }
-                        }
-                        entry.cursor = page.next_cursor;
-                        if !page.has_more || !grew {
-                            entry.exhausted = true;
-                        }
-                    });
-                    if !grew {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    debug!(query, error = %err, "messages.searchGlobal failed");
-                    with_state(live, |st| {
-                        let entry = st.global_search.entry(cache_key.clone()).or_default();
-                        entry.rpc_ok = false;
-                        entry.exhausted = true;
-                    });
-                    break;
-                }
-            }
         }
 
         let cached_global = with_state(live, |st| {
@@ -3093,41 +3215,73 @@ pub(super) fn search_dialogs(
 
 /// Hook for [`tg_app_core::dialogs::backend::DialogsBackend::top_peers`].
 pub(super) fn top_peers(live: &LiveSession) -> Vec<TopPeerItem> {
-    let (loaded, disabled, cached_pairs) = with_state(live, |st| {
-        (
-            st.top_peers_loaded,
-            st.top_peers_disabled,
-            st.top_peers.clone(),
-        )
-    });
-    if !loaded {
-        match live.fetch_top_peers(TopPeerCategoryKind::Correspondents, 0, TOP_PEERS_LIMIT) {
-            Ok(items) => return items,
-            Err(err) => {
-                debug!(error = %err, "contacts.getTopPeers failed");
-                with_state(live, |st| {
-                    st.top_peers_loaded = true;
-                });
-                return Vec::new();
-            }
-        }
-    }
+    want_top_peers(live);
+    let (disabled, known) = with_state(live, |st| (st.top_peers_disabled, st.top_peers.clone()));
     if disabled {
         return Vec::new();
     }
-    build_top_peer_items(live, &cached_pairs)
+    build_top_peer_items(live, &known)
 }
 
-/// Hook for [`tg_app_core::dialogs::backend::DialogsBackend::remove_top_peer`].
-pub(super) fn remove_top_peer(live: &LiveSession, peer_id: PeerId) {
-    if let Err(err) = live.reset_top_peer_rating(TopPeerCategoryKind::Correspondents, peer_id) {
-        debug!(peer = peer_id.0, error = %err, "contacts.resetTopPeerRating failed");
-        with_state(live, |st| {
-            st.top_peers.retain(|&(pid, _)| pid != peer_id);
-            st.removed_top_peers.insert(peer_id);
+/// Reads the frequent contacts when they are not known. While a click on their switch is on its
+/// way, the server would still tell the state before it.
+fn want_top_peers(live: &LiveSession) {
+    let wait = with_state(live, |st| st.top_peers_loaded || st.top_peers_clicks > 0);
+    if !wait {
+        live.read_setting(SettingsRead::TopPeers, |live, _| {
+            live.fetch_top_peers(TopPeerCategoryKind::Correspondents, 0, TOP_PEERS_LIMIT)
+                .map(drop)
         });
-        live.bridge_state().notify_ui();
     }
+}
+
+/// Whether the account suggests frequent contacts, as far as it is known.
+pub(crate) fn suggests_top_peers(live: &LiveSession) -> bool {
+    want_top_peers(live);
+    is_top_peers_enabled(live)
+}
+
+/// The switch of the frequent contacts was clicked.
+pub(crate) fn begin_top_peers_change(live: &LiveSession, enabled: bool) {
+    set_top_peers_enabled_state(live, enabled);
+    with_state(live, |st| {
+        st.top_peers_changes += 1;
+        st.top_peers_clicks += 1;
+    });
+    live.bridge_state().notify_ui();
+}
+
+/// The server answered such a click. After a refusal the switch goes back, unless it was clicked
+/// again, and the server is asked what it has.
+pub(crate) fn end_top_peers_change(live: &LiveSession, enabled: bool, done: bool) {
+    with_state(live, |st| {
+        st.top_peers_clicks = st.top_peers_clicks.saturating_sub(1);
+        if st.top_peers_clicks > 0 {
+            return;
+        }
+        if !done {
+            st.top_peers_disabled = enabled;
+        }
+        st.top_peers_loaded = false;
+    });
+    live.bridge_state().notify_ui();
+}
+
+/// Hook for [`tg_app_core::dialogs::backend::DialogsBackend::remove_top_peer`]: the person is gone
+/// at once and comes back with a note when the server did not agree.
+pub(super) fn remove_top_peer(live: &LiveSession, peer_id: PeerId) {
+    with_state(live, |st| {
+        st.removed_top_peers.insert(peer_id);
+    });
+    live.bridge_state().notify_ui();
+    let work = live.clone();
+    live.do_later(peer_id, ChatAction::RemoveTopPeer, move |_| {
+        let answer = work.reset_top_peer_rating(TopPeerCategoryKind::Correspondents, peer_id);
+        if answer.is_err() {
+            with_state(&work, |st| st.removed_top_peers.remove(&peer_id));
+        }
+        answer
+    });
 }
 
 /// Updates cached top-peers enabled/disabled state (`data/components/top_peers.cpp:195-216`).
@@ -3853,7 +4007,26 @@ pub(super) fn search_results_calendar(
     }) {
         return Ok(cached);
     }
-    live.get_search_results_calendar(peer_id, SharedMediaFilter::Empty, year, clamped_month)
+    if crate::box_work::may_wait() {
+        let filter = SharedMediaFilter::Empty;
+        return live.get_search_results_calendar(peer_id, filter, year, clamped_month);
+    }
+    live.load_named(calendar_name(peer_id, year, clamped_month), move |live| {
+        let filter = SharedMediaFilter::Empty;
+        live.get_search_results_calendar(peer_id, filter, year, clamped_month)
+            .map(drop)
+    });
+    Err("The month is still loading.".to_owned())
+}
+
+/// Whether the days of a month are on their way, or did not come.
+pub(super) fn calendar_state(live: &LiveSession, peer: PeerId, year: i32, month: u32) -> ListState {
+    let name = calendar_name(peer, year, month.clamp(1, 12));
+    live.list_loads.state(Wanted::Named(name))
+}
+
+fn calendar_name(peer_id: PeerId, year: i32, month: u32) -> String {
+    format!("calendar {} {year} {month}", peer_id.0)
 }
 
 /// Hook for [`tg_app_core::info::backend::InfoBackend::global_media`].
@@ -3870,58 +4043,11 @@ pub(super) fn global_media(
         query: trimmed.to_owned(),
     };
 
-    loop {
-        let (have_len, exhausted, cursor, rpc_attempted, rpc_ok) = with_state(live, |st| {
-            let entry = st.global_media.entry(cache_key.clone()).or_default();
-            (
-                entry.entries.len(),
-                entry.exhausted,
-                entry.cursor,
-                entry.exhausted || entry.rpc_ok,
-                entry.rpc_ok,
-            )
+    if found_media_from(live, &cache_key, needed).is_some() {
+        let key = cache_key.clone();
+        live.ask_typed(FOUND_MEDIA, format!("{key:?}"), move |live| {
+            load_found_media(live, &key, needed)
         });
-        if (rpc_attempted && !rpc_ok) || exhausted || have_len >= needed {
-            break;
-        }
-        match live.load_global_media_page(tab, trimmed, cursor, SEARCH_PER_PAGE) {
-            Ok(page) => {
-                let mut grew = false;
-                with_state(live, |st| {
-                    let entry = st.global_media.entry(cache_key.clone()).or_default();
-                    entry.rpc_ok = true;
-                    entry.total_count = page.total_count.max(entry.entries.len());
-                    for item in page.entries {
-                        if entry.seen.insert(item.full_key()) {
-                            entry.entries.push(item);
-                            grew = true;
-                        }
-                    }
-                    if let Some((rate, peer, id)) = page.next_cursor {
-                        entry.cursor = GlobalSearchCursor {
-                            offset_rate: rate,
-                            offset_peer: Some(peer),
-                            offset_id: id,
-                        };
-                    }
-                    if !page.has_more || !grew {
-                        entry.exhausted = true;
-                    }
-                });
-                if !grew {
-                    break;
-                }
-            }
-            Err(err) => {
-                debug!(?tab, query = trimmed, error = %err, "messages.searchGlobal (global media) failed");
-                with_state(live, |st| {
-                    let entry = st.global_media.entry(cache_key.clone()).or_default();
-                    entry.rpc_ok = false;
-                    entry.exhausted = true;
-                });
-                break;
-            }
-        }
     }
 
     let cached = with_state(live, |st| {
@@ -4079,8 +4205,13 @@ fn search_public_posts_for_dialogs(live: &LiveSession, request: &SearchRequest) 
     let mut results = SearchResults::default();
 
     if query.is_empty() {
-        let cached_flood = with_state(live, |st| st.public_posts_flood.clone());
-        results.posts_flood = cached_flood.or_else(|| live.check_search_posts_flood(None).ok());
+        let quota = || with_state(live, |st| st.public_posts_flood.clone());
+        if quota().is_none() {
+            live.load_named("quota of the search in posts", |live| {
+                live.check_search_posts_flood(None).map(drop)
+            });
+        }
+        results.posts_flood = quota();
         return results;
     }
 
@@ -4088,62 +4219,15 @@ fn search_public_posts_for_dialogs(live: &LiveSession, request: &SearchRequest) 
     let needed = request.messages_offset.saturating_add(limit);
     let cache_key = query.to_owned();
 
-    // Ensure we know flood quota at least once.
-    let has_flood = with_state(live, |st| st.public_posts_flood.is_some());
-    if !has_flood {
-        let _ = live.check_search_posts_flood(Some(query));
-    }
-
-    loop {
-        let (have_len, exhausted, cursor, rpc_attempted, rpc_ok) = with_state(live, |st| {
-            let entry = st.public_posts.entry(cache_key.clone()).or_default();
-            (
-                entry.messages.len(),
-                entry.exhausted,
-                entry.cursor,
-                entry.exhausted || entry.rpc_ok,
-                entry.rpc_ok,
-            )
+    if found_posts_from(live, &cache_key, needed).is_some() {
+        let query = cache_key.clone();
+        live.ask_typed(FOUND_MESSAGES, format!("posts {query}"), move |live| {
+            // The quota is told once, whatever becomes of the search.
+            if with_state(live, |st| st.public_posts_flood.is_none()) {
+                let _ = live.check_search_posts_flood(Some(&query));
+            }
+            load_found_posts(live, &query, needed)
         });
-        if (rpc_attempted && !rpc_ok) || exhausted || have_len >= needed {
-            break;
-        }
-        match live.search_public_posts_page(query, cursor, SEARCH_PER_PAGE, None) {
-            Ok(page) => {
-                let mut grew = false;
-                with_state(live, |st| {
-                    let entry = st.public_posts.entry(cache_key.clone()).or_default();
-                    entry.rpc_ok = true;
-                    entry.total_count = page.total_count.max(entry.messages.len());
-                    if let Some(f) = page.flood {
-                        entry.flood = Some(f.clone());
-                        st.public_posts_flood = Some(f);
-                    }
-                    for m in page.messages {
-                        if entry.seen.insert((m.peer_id, m.msg_id)) {
-                            entry.messages.push(m);
-                            grew = true;
-                        }
-                    }
-                    entry.cursor = page.next_cursor;
-                    if !page.has_more || !grew {
-                        entry.exhausted = true;
-                    }
-                });
-                if !grew {
-                    break;
-                }
-            }
-            Err(err) => {
-                debug!(query, error = %err, "channels.searchPosts failed");
-                with_state(live, |st| {
-                    let entry = st.public_posts.entry(cache_key.clone()).or_default();
-                    entry.rpc_ok = false;
-                    entry.exhausted = true;
-                });
-                break;
-            }
-        }
     }
 
     with_state(live, |st| {

@@ -5,7 +5,7 @@
 //! `Telegram/lib_ui/ui/layers/box_layer_widget.cpp`, and
 //! `Telegram/lib_ui/ui/layers/box_content.cpp`.
 
-use egui::{Align2, Area, CornerRadius, Id, Key, Order, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Align2, Area, CornerRadius, Id, Order, Pos2, Rect, Sense, Ui, Vec2};
 
 use crate::anim::{SimpleAnimation, Transition, interpolate_f32, with_alpha};
 use crate::effects::InfiniteRadialAnimation;
@@ -261,9 +261,7 @@ impl LayerStack {
             return None;
         }
 
-        // Escape closes top modal.
-        let escape_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
-
+        let mut step_back = false;
         let top_idx = self.entries.len() - 1;
         let current_frame = ctx.cumulative_frame_nr();
         let mut box_rect = Rect::NOTHING;
@@ -271,6 +269,11 @@ impl LayerStack {
         // Render stacked boxes from bottom to top; only top is interactive.
         for (idx, entry) in self.entries.iter_mut().enumerate() {
             let is_top = idx == top_idx;
+            let over = crate::over::Over::page(ctx, ("tg_layer_stack", idx, &entry.modal.id));
+            if is_top {
+                step_back = over.back();
+                outside_clicked = over.beside(outside_clicked);
+            }
             let progress = entry.enter_anim.sample(now, 1.0);
             if entry.enter_anim.animating() {
                 ctx.request_repaint();
@@ -502,7 +505,7 @@ impl LayerStack {
             && let Some(top) = self.entries.last()
             && current_frame > top.opened_frame
         {
-            let should_close = escape_pressed
+            let should_close = step_back
                 || (outside_clicked
                     && top.modal.close_by_outside_click
                     && ctx

@@ -653,6 +653,7 @@ impl VideoEditorModalState {
         ui: &mut Ui,
         colors: &HistoryColors,
     ) -> Option<Option<VideoEditorOutcome>> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_video_editor_modal");
         let mut outcome = None;
         let now_secs = ui.ctx().input(|i| i.time);
         if let Some(prev) = self.last_frame_time {
@@ -739,7 +740,7 @@ impl VideoEditorModalState {
             ui.ctx().request_repaint();
         }
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() {
             outcome = Some(None);
         }
         outcome

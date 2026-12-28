@@ -29,14 +29,14 @@ use tg_app_core::business::backend::BusinessBackend;
 use tg_app_core::business::model::{
     ActiveEmojiStatus, AwaySchedule, AwayScheduleType, AwaySettings, BotLookupState,
     BotSearchResult, BusinessBotCandidate, BusinessChatLink, BusinessChatTypes, BusinessChats,
-    BusinessDetails, BusinessLocation, BusinessOverviewSnapshot, BusinessRecipients,
-    BusinessShortcutId, BusinessUserRef, CHAT_INTRO_DESCRIPTION_LIMIT, CHAT_INTRO_TITLE_LIMIT,
-    CHAT_LINKS_LIMIT, ChatIntro, ChatbotsPermissions, ChatbotsSettings, EmojiStatusCategory,
-    EmojiStatusDuration, EmojiStatusItem, GeoPoint, GreetingSettings, InactiveChannelEntry,
-    IntroStickerOption, MAX_SEARCH_BOTS, PremiumLimitsData, PublicLinkChannelEntry,
-    QUICK_REPLIES_LIMIT, QuickReplyAttachment, QuickReplyMessage, QuickReplyShortcut,
-    SHORTCUT_MESSAGES_LIMIT, Timezone, WorkingHours, WorkingInterval, WorkingIntervals,
-    parse_bot_username_query, valid_shortcut_name,
+    BusinessDetails, BusinessFeatureKey, BusinessLocation, BusinessOverviewSnapshot,
+    BusinessRecipients, BusinessShortcutId, BusinessUserRef, CHAT_INTRO_DESCRIPTION_LIMIT,
+    CHAT_INTRO_TITLE_LIMIT, CHAT_LINKS_LIMIT, ChatIntro, ChatbotsPermissions, ChatbotsSettings,
+    EmojiStatusCategory, EmojiStatusDuration, EmojiStatusItem, GeoPoint, GreetingSettings,
+    InactiveChannelEntry, IntroStickerOption, MAX_SEARCH_BOTS, PremiumLimitsData,
+    PublicLinkChannelEntry, QUICK_REPLIES_LIMIT, QuickReplyAttachment, QuickReplyMessage,
+    QuickReplyShortcut, SHORTCUT_MESSAGES_LIMIT, Timezone, WorkingHours, WorkingInterval,
+    WorkingIntervals, parse_bot_username_query, valid_shortcut_name,
 };
 use tg_app_core::stand_in::types::PeerId;
 
@@ -94,6 +94,31 @@ struct BusinessStateEntry {
 fn business_state_registry() -> &'static Mutex<HashMap<usize, BusinessStateEntry>> {
     static REGISTRY: OnceLock<Mutex<HashMap<usize, BusinessStateEntry>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The time zones the server knows (`help.getTimezonesList`), asked for once.
+pub(crate) fn known_timezones(live: &LiveSession) -> Vec<Timezone> {
+    let (hash, known) = with_business_state(live, |state| {
+        (state.timezones_hash, state.timezones.clone())
+    });
+    if !known.is_empty() {
+        return known;
+    }
+    let answer = invoke_rpc(live, tl_fns::help::GetTimezonesList { hash });
+    let Ok(tl_enums::help::TimezonesList::TimezonesList(list)) = answer else {
+        return known;
+    };
+    let zone = |tl_enums::Timezone::Timezone(zone): tl_enums::Timezone| Timezone {
+        id: zone.id,
+        name: zone.name,
+        utc_offset: zone.utc_offset,
+    };
+    let zones: Vec<Timezone> = list.timezones.into_iter().map(zone).collect();
+    with_business_state(live, |state| {
+        state.timezones_hash = list.hash;
+        state.timezones.clone_from(&zones);
+    });
+    zones
 }
 
 fn with_business_state<R>(live: &LiveSession, f: impl FnOnce(&mut BusinessLiveState) -> R) -> R
@@ -754,24 +779,37 @@ impl LiveSession {
         now_ms: u64,
         force: bool,
     ) -> Result<Vec<QuickReplyMessage>, String> {
-        let rpc = self.runtime().rpc().clone();
-        let session_arc = Arc::clone(self.runtime().session());
-        let res = block_on_runtime(self.runtime().tokio_handle(), async move {
-            tokio::time::timeout(BUSINESS_RPC_TIMEOUT, async move {
-                let mut session = session_arc.write().await;
-                tg_api::scheduled::get_quick_reply_messages(
-                    &rpc,
-                    &mut session,
-                    shortcut_id,
-                    now_ms,
-                    force,
-                )
-                .await
-            })
-            .await
+        // The session is free while the server works: the window reads it.
+        let request = read_session(self, |session| {
+            tg_api::scheduled::quick_reply_messages_request(session, shortcut_id, now_ms, force)
         });
+        let res = match request {
+            None => Ok(()),
+            Some(request) => {
+                let rpc = self.runtime().rpc().clone();
+                let answer = block_on_runtime(self.runtime().tokio_handle(), async move {
+                    tokio::time::timeout(
+                        BUSINESS_RPC_TIMEOUT,
+                        async move { rpc.invoke(&request).await },
+                    )
+                    .await
+                });
+                let Ok(answer) = answer else {
+                    return Err("Timed out loading quick reply messages.".to_owned());
+                };
+                write_session(self, |session| {
+                    tg_api::scheduled::apply_quick_reply_messages(
+                        session,
+                        shortcut_id,
+                        answer,
+                        now_ms,
+                    )
+                })
+                .map(drop)
+            }
+        };
         match res {
-            Ok(Ok(_outcome)) => {
+            Ok(()) => {
                 let mut parsed: Vec<QuickReplyMessage> = read_session(self, |s| {
                     s.shortcut_messages()
                         .messages(shortcut_id)
@@ -787,8 +825,7 @@ impl LiveSession {
                 });
                 Ok(parsed)
             }
-            Ok(Err(err)) => Err(err.to_string()),
-            Err(_) => Err("Timed out loading quick reply messages.".to_owned()),
+            Err(err) => Err(err.to_string()),
         }
     }
 
@@ -829,8 +866,14 @@ impl LiveSession {
 // -----------------------------------------------------------------------------
 
 impl BusinessBackend for LiveSession {
+    fn asks_a_server(&self) -> bool {
+        true
+    }
+
     fn load_overview(&self) -> Result<BusinessOverviewSnapshot, String> {
         let now = now_unix_i32();
+        // Parts that did not come: the page asks again and does not show them as empty.
+        let mut missing = Vec::new();
 
         // 1. Fetch full self user (`users.getFullUser`) for work hours, location, intro,
         //    greeting/away settings, sponsored toggle, and active emoji status.
@@ -909,7 +952,11 @@ impl BusinessBackend for LiveSession {
             }
             Err(err) => {
                 debug!(error = %err, "help.getTimezonesList failed");
-                with_business_state(self, |st| st.timezones.clone())
+                let known = with_business_state(self, |st| st.timezones.clone());
+                if known.is_empty() {
+                    missing.push(BusinessFeatureKey::BusinessHours);
+                }
+                known
             }
         };
 
@@ -959,6 +1006,7 @@ impl BusinessBackend for LiveSession {
             }
             Err(err) => {
                 debug!(error = %err, "account.getConnectedBots failed");
+                missing.push(BusinessFeatureKey::BusinessBots);
                 ChatbotsSettings::default()
             }
         };
@@ -968,6 +1016,7 @@ impl BusinessBackend for LiveSession {
             Ok(map) => map,
             Err(err) => {
                 debug!(error = %err, "messages.getQuickReplies failed");
+                missing.push(BusinessFeatureKey::QuickReplies);
                 with_business_state(self, |st| st.shortcuts.clone())
             }
         };
@@ -987,6 +1036,7 @@ impl BusinessBackend for LiveSession {
             }
             Err(err) => {
                 debug!(error = %err, "account.getBusinessChatLinks failed");
+                missing.push(BusinessFeatureKey::ChatLinks);
                 with_business_state(self, |st| st.chat_links.clone())
             }
         };
@@ -1152,6 +1202,7 @@ impl BusinessBackend for LiveSession {
             .unwrap_or_default();
 
         Ok(BusinessOverviewSnapshot {
+            missing,
             account_name,
             account_username,
             account_phone_display,

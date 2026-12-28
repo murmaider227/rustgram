@@ -68,6 +68,16 @@ impl FakeRpcClient {
             .push_back((expected_ctor, Ok(resp.to_bytes())));
     }
 
+    pub(super) fn enqueue_err(&self, expected_ctor: u32, name: &str) {
+        let error = InvocationError::Rpc(tg_api::RpcError {
+            code: 400,
+            name: name.to_owned(),
+            value: None,
+        });
+        let mut responses = self.responses.lock().expect("lock responses");
+        responses.push_back((expected_ctor, Err(error)));
+    }
+
     pub(super) fn push_update(&self, updates: tl_enums::Updates) {
         let _ = self.updates_tx.send(updates);
     }
@@ -230,15 +240,37 @@ pub(super) fn render_frame(
     assert!(live.flush_background_rpcs(std::time::Duration::from_secs(10)));
 }
 
-pub(super) fn wait_for_generation_above(live: &LiveSession, baseline: u64) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while live.bridge_state().generation() <= baseline {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for LiveRuntimeBridge generation to advance past {baseline}"
-        );
+/// Renders from `time` on until `done`, at most for 10 seconds: an update that was pushed is there
+/// when what it changes is there, and other updates of the session change it too.
+pub(super) fn render_until(
+    ctx: &Context,
+    widget: &mut HistoryWidget,
+    live: &mut LiveSession,
+    peer: PeerId,
+    (time, focused): (f64, bool),
+    what: &str,
+    done: impl Fn(&HistoryWidget) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // The clock of the window stays before the next frames of the test.
+    let mut shown = 0_u32;
+    loop {
+        let now = time + f64::from(shown.min(24)) / 60.0;
+        render_frame(ctx, widget, live, peer, now, focused);
+        if done(widget) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "not in 10 seconds: {what}");
+        shown += 1;
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The text of the message `id` when it is loaded.
+pub(super) fn text_of(widget: &HistoryWidget, id: i32) -> Option<&str> {
+    let messages = widget.inner().messages();
+    let found = messages.iter().find(|m| m.id == MsgId(id));
+    found.map(|m| m.text.text.as_str())
 }
 
 pub(super) fn start_live_fixture(
@@ -386,7 +418,6 @@ fn wp79_open_chat_appends_live_short_and_new_messages_edits_deletes_and_marks_re
             },
         ),
     );
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::UpdateShortMessage(
         tl_types::UpdateShortMessage {
             out: false,
@@ -406,7 +437,15 @@ fn wp79_open_chat_appends_live_short_and_new_messages_edits_deletes_and_marks_re
             ttl_period: None,
         },
     ));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        peer_a,
+        (1.5, true),
+        "the message #11",
+        |widget| text_of(widget, 11).is_some(),
+    );
 
     // Render without closing or switching the open chat.
     render_frame(&ctx, &mut widget, &mut live, peer_a, 2.0, true);
@@ -449,7 +488,6 @@ fn wp79_open_chat_appends_live_short_and_new_messages_edits_deletes_and_marks_re
             },
         ),
     );
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::Updates(tl_types::Updates {
         updates: vec![tl_enums::Update::NewMessage(tl_types::UpdateNewMessage {
             message: tl_text_message(
@@ -469,7 +507,15 @@ fn wp79_open_chat_appends_live_short_and_new_messages_edits_deletes_and_marks_re
         date: 1_795_341_625,
         seq: 2,
     }));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        peer_a,
+        (2.5, true),
+        "the message #12",
+        |widget| text_of(widget, 12).is_some(),
+    );
     render_frame(&ctx, &mut widget, &mut live, peer_a, 3.0, true);
     render_frame(&ctx, &mut widget, &mut live, peer_a, 3.05, true);
 
@@ -496,7 +542,6 @@ fn wp79_open_chat_appends_live_short_and_new_messages_edits_deletes_and_marks_re
     );
 
     // 3. Push live `updateEditMessage` on #11 while chat is open.
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::Updates(tl_types::Updates {
         updates: vec![tl_enums::Update::EditMessage(tl_types::UpdateEditMessage {
             message: tl_text_message(
@@ -516,7 +561,15 @@ fn wp79_open_chat_appends_live_short_and_new_messages_edits_deletes_and_marks_re
         date: 1_795_341_630,
         seq: 3,
     }));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        peer_a,
+        (3.5, true),
+        "the edit of #11",
+        |widget| text_of(widget, 11) == Some("Edited live message"),
+    );
     render_frame(&ctx, &mut widget, &mut live, peer_a, 4.0, true);
 
     let edited_11 = widget
@@ -529,7 +582,6 @@ fn wp79_open_chat_appends_live_short_and_new_messages_edits_deletes_and_marks_re
     assert!(edited_11.edited, "edited flag must reflect live edit");
 
     // 4. Push live `updateDeleteMessages` removing #10 while chat is open.
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::Updates(tl_types::Updates {
         updates: vec![tl_enums::Update::DeleteMessages(
             tl_types::UpdateDeleteMessages {
@@ -543,7 +595,15 @@ fn wp79_open_chat_appends_live_short_and_new_messages_edits_deletes_and_marks_re
         date: 1_795_341_635,
         seq: 4,
     }));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        peer_a,
+        (4.5, true),
+        "the end of #10",
+        |widget| text_of(widget, 10).is_none(),
+    );
     render_frame(&ctx, &mut widget, &mut live, peer_a, 5.0, true);
     // A deleted message leaves the list once its frame is captured for the delete effect
     // (TGB-3011); without a screenshot backend that takes a few frames.
@@ -566,7 +626,6 @@ fn wp79_open_chat_appends_live_short_and_new_messages_edits_deletes_and_marks_re
     );
 
     // 5. Push live `updateReadHistoryOutbox` marking outgoing #9 read by A.
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::Updates(tl_types::Updates {
         updates: vec![tl_enums::Update::ReadHistoryOutbox(
             tl_types::UpdateReadHistoryOutbox {
@@ -581,7 +640,21 @@ fn wp79_open_chat_appends_live_short_and_new_messages_edits_deletes_and_marks_re
         date: 1_795_341_640,
         seq: 5,
     }));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        peer_a,
+        (5.5, true),
+        "#9 is read",
+        |widget| {
+            widget
+                .inner()
+                .messages()
+                .iter()
+                .any(|m| m.id == MsgId(9) && m.is_read)
+        },
+    );
     render_frame(&ctx, &mut widget, &mut live, peer_a, 6.0, true);
 
     let msg_9 = widget
@@ -632,7 +705,6 @@ fn wp79_open_channel_appends_new_channel_message_edit_and_delete() {
 
     // Push `updateNewChannelMessage` (#21).
     rpc.enqueue_ok(tl_fns::channels::ReadHistory::CONSTRUCTOR_ID, &true);
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::Updates(tl_types::Updates {
         updates: vec![tl_enums::Update::NewChannelMessage(
             tl_types::UpdateNewChannelMessage {
@@ -654,7 +726,15 @@ fn wp79_open_channel_appends_new_channel_message_edit_and_delete() {
         date: 1_795_341_610,
         seq: 2,
     }));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        channel_c,
+        (1.5, true),
+        "the message #21",
+        |widget| text_of(widget, 21).is_some(),
+    );
     render_frame(&ctx, &mut widget, &mut live, channel_c, 2.0, true);
     render_frame(&ctx, &mut widget, &mut live, channel_c, 2.05, true);
 
@@ -681,7 +761,6 @@ fn wp79_open_channel_appends_new_channel_message_edit_and_delete() {
     );
 
     // Edit #21 via `updateEditChannelMessage`.
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::Updates(tl_types::Updates {
         updates: vec![tl_enums::Update::EditChannelMessage(
             tl_types::UpdateEditChannelMessage {
@@ -703,7 +782,15 @@ fn wp79_open_channel_appends_new_channel_message_edit_and_delete() {
         date: 1_795_341_620,
         seq: 3,
     }));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        channel_c,
+        (2.5, true),
+        "the edit of #21",
+        |widget| text_of(widget, 21) == Some("Channel live message edited"),
+    );
     render_frame(&ctx, &mut widget, &mut live, channel_c, 3.0, true);
     assert_eq!(
         widget
@@ -716,7 +803,6 @@ fn wp79_open_channel_appends_new_channel_message_edit_and_delete() {
     );
 
     // Delete #20 via `updateDeleteChannelMessages`.
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::Updates(tl_types::Updates {
         updates: vec![tl_enums::Update::DeleteChannelMessages(
             tl_types::UpdateDeleteChannelMessages {
@@ -731,7 +817,15 @@ fn wp79_open_channel_appends_new_channel_message_edit_and_delete() {
         date: 1_795_341_625,
         seq: 4,
     }));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        channel_c,
+        (3.5, true),
+        "the end of #20",
+        |widget| text_of(widget, 20).is_none(),
+    );
     render_frame(&ctx, &mut widget, &mut live, channel_c, 4.0, true);
     // A deleted message leaves the list once its frame is captured for the delete effect
     // (TGB-3011); without a screenshot backend that takes a few frames.
@@ -779,7 +873,6 @@ fn wp79_unfocused_open_chat_appends_without_marking_read_until_focused() {
     render_frame(&ctx, &mut widget, &mut live, peer_a, 1.05, false);
 
     // Push incoming message #11 while window is unfocused.
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::UpdateShortMessage(
         tl_types::UpdateShortMessage {
             out: false,
@@ -799,7 +892,15 @@ fn wp79_unfocused_open_chat_appends_without_marking_read_until_focused() {
             ttl_period: None,
         },
     ));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        peer_a,
+        (1.5, false),
+        "the message #11",
+        |widget| text_of(widget, 11).is_some(),
+    );
     render_frame(&ctx, &mut widget, &mut live, peer_a, 2.0, false);
     render_frame(&ctx, &mut widget, &mut live, peer_a, 2.05, false);
 
@@ -888,7 +989,6 @@ fn wp79_scrolled_up_open_chat_appends_without_yanking_scroll_or_marking_offscree
     );
 
     // Push incoming #36 while user is reading near the top.
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::UpdateShortMessage(
         tl_types::UpdateShortMessage {
             out: false,
@@ -908,7 +1008,15 @@ fn wp79_scrolled_up_open_chat_appends_without_yanking_scroll_or_marking_offscree
             ttl_period: None,
         },
     ));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        peer_a,
+        (1.5, true),
+        "the message #36 and its count",
+        |widget| text_of(widget, 36).is_some() && widget.inner().unread_count() == 1,
+    );
     render_frame(&ctx, &mut widget, &mut live, peer_a, 2.0, true);
     render_frame(&ctx, &mut widget, &mut live, peer_a, 2.05, true);
 
@@ -1057,7 +1165,6 @@ fn wp79_unread_bar_persists_on_read_and_clears_on_new_bottom_message_or_send() {
             },
         ),
     );
-    let gen_before = live.bridge_state().generation();
     rpc.push_update(tl_enums::Updates::UpdateShortMessage(
         tl_types::UpdateShortMessage {
             out: false,
@@ -1077,7 +1184,15 @@ fn wp79_unread_bar_persists_on_read_and_clears_on_new_bottom_message_or_send() {
             ttl_period: None,
         },
     ));
-    wait_for_generation_above(&live, gen_before);
+    render_until(
+        &ctx,
+        &mut widget,
+        &mut live,
+        peer_a,
+        (1.5, true),
+        "the message #11",
+        |widget| text_of(widget, 11).is_some(),
+    );
     render_frame(&ctx, &mut widget, &mut live, peer_a, 2.0, true);
     render_frame(&ctx, &mut widget, &mut live, peer_a, 2.05, true);
 

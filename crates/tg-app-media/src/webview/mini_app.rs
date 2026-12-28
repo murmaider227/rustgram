@@ -3,7 +3,7 @@
 //! Port origin: `Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.cpp` and
 //! `Telegram/SourceFiles/inline_bots/bot_attach_web_view.cpp`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -34,8 +34,8 @@ use tg_webview::{
 };
 
 use crate::webview::backend::{
-    AppWebViewEvent, BotInfo, ClipboardAccess, ExternalOpener, WebDownloadStep, WebViewBackend,
-    WebViewLaunchInfo,
+    AppWebViewEvent, BotInfo, ClipboardAccess, ExternalOpener, PreparedInlineMessageInfo,
+    WebDownloadStep, WebViewBackend, WebViewBackendError, WebViewLaunchInfo, ask_web,
 };
 use crate::webview::bot_dialogs::{
     BotDownloadsManager, BotLocalStorage, DownloadFilePrompt, PreparedMessagePrompt,
@@ -57,6 +57,9 @@ use crate::webview::theme::{
 use tg_app_core::core_types::platform_call::{
     PLATFORM_CALL_REPAINT_INTERVAL, PlatformCall, PlatformCallState,
 };
+use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 /// Official Telegram Mini Apps Terms of Service URL.
 pub const MINI_APPS_TERMS_URL: &str = "https://telegram.org/tos/mini-apps";
@@ -109,8 +112,9 @@ pub(super) type LeftDownload = (String, mpsc::Receiver<WebDownloadStep>);
 pub enum MiniAppBridgeEvent {
     /// Incoming Mini App JSON message (`window.Telegram.WebView.postEvent`).
     Message(WebMessage),
-    /// User mouse or keyboard interaction inside the WebView2 surface.
-    UserInteraction,
+    /// User mouse or keyboard interaction inside the WebView2 surface, and when it was: the window
+    /// may read it much later.
+    UserInteraction(Instant),
     /// Navigation started.
     NavigationStart,
     /// Navigation completed (`success`).
@@ -203,6 +207,60 @@ pub struct MiniAppWindow {
     /// denied (by the user or because the OS blocks location); any other request is dropped.
     location_settings: LocationSettingsGate,
     posted_raw_events: Vec<(String, serde_json::Value)>,
+    /// The server has not said yet which page to open.
+    waits_for_page: bool,
+    work: ViewWork<Self>,
+    /// Counts the questions a page may ask side by side.
+    asked: u64,
+    /// The button of the open box the server is asked about.
+    box_asks: Option<String>,
+    /// Counts the boxes that were answered or closed: an answer closes its own box only.
+    box_number: u64,
+    /// The box was answered: it leaves the screen in the next frame.
+    box_is_done: bool,
+    /// Why the last try in the open box failed; the page hears it when the box is closed.
+    box_error: Option<String>,
+    /// What the host has to hear of answers that came between two frames.
+    late_events: Vec<AppWebViewEvent>,
+    /// Questions of the page that wait for the earlier ones.
+    waiting_questions: VecDeque<PageQuestion>,
+    /// The page has sent its data: once, as a reply button does.
+    data_sent: bool,
+    /// Invoices the page has opened.
+    invoices: Vec<String>,
+    /// The page the last message came from, and the one that may know the location.
+    message_url: String,
+    location_url: String,
+}
+
+/// What the page asked the server.
+type PageQuestion = Box<dyn FnOnce(&mut MiniAppWindow, &mut dyn WebViewBackend) + Send>;
+
+/// So many questions of a page are on their way: each holds a thread of the session.
+const MAX_PAGE_QUESTIONS: usize = 8;
+/// So many wait behind them.
+const MAX_WAITING_QUESTIONS: usize = 1_000;
+
+/// Scheme, host and port of `url`.
+fn site_of(url: &str) -> &str {
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let end = url[host..].find(['/', '?', '#']);
+    &url[..end.map_or(url.len(), |at| host + at)]
+}
+
+impl HasWork for MiniAppWindow {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+
+    fn settle(&mut self) -> Vec<String> {
+        for end in self.work.take_ends() {
+            if let Some(note) = end(self) {
+                self.show_toast(note);
+            }
+        }
+        Vec::new()
+    }
 }
 
 /// Whether the page may open the OS location settings (see `MiniAppWindow::location_settings`).
@@ -286,7 +344,184 @@ impl MiniAppWindow {
             location_pending: None,
             location_settings: LocationSettingsGate::Closed,
             posted_raw_events: Vec::new(),
+            waits_for_page: false,
+            work: ViewWork::default(),
+            asked: 0,
+            box_asks: None,
+            box_number: 0,
+            box_is_done: false,
+            box_error: None,
+            late_events: Vec::new(),
+            waiting_questions: VecDeque::new(),
+            data_sent: false,
+            invoices: Vec::new(),
+            message_url: String::new(),
+            location_url: String::new(),
         }
+    }
+
+    /// The window of a bot whose page is still asked for.
+    #[must_use]
+    pub fn opening(bot: BotInfo) -> Self {
+        let mut window = Self::new(WebViewLaunchInfo {
+            bot,
+            url: String::new(),
+            query_id: 0,
+            fullscreen: false,
+            same_origin: true,
+            local_routes: None,
+        });
+        window.waits_for_page = true;
+        window.webview_init_attempted = true;
+        window
+    }
+
+    /// Whether the server has not said yet which page to open.
+    #[must_use]
+    pub const fn waits_for_page(&self) -> bool {
+        self.waits_for_page
+    }
+
+    /// Asks the server beside everything else. A second question `key` waits for its first.
+    fn ask<T: Send + 'static>(
+        &mut self,
+        backend: &mut dyn WebViewBackend,
+        key: &str,
+        work: impl FnOnce(&mut dyn WebViewBackend) -> T + Send + 'static,
+        end: impl FnOnce(&mut Self, T) -> Option<String> + Send + 'static,
+    ) {
+        ask_web(self, backend, Asks::Beside, key, work, end);
+    }
+
+    /// [`Self::ask`] for questions a page can ask without end: only some are on their way.
+    fn ask_in_turn(&mut self, backend: &mut dyn WebViewBackend, question: PageQuestion) -> bool {
+        if self.waiting_questions.len() >= MAX_WAITING_QUESTIONS {
+            return false;
+        }
+        self.waiting_questions.push_back(question);
+        self.ask_waiting(backend);
+        true
+    }
+
+    fn ask_waiting(&mut self, backend: &mut dyn WebViewBackend) {
+        while self.work.waiting() < MAX_PAGE_QUESTIONS
+            && let Some(question) = self.waiting_questions.pop_front()
+        {
+            question(self, backend);
+        }
+    }
+
+    /// Whether the open box or a waiting one is of this kind.
+    fn has_box(&self, kind: impl Fn(&ActiveMiniAppModal) -> bool) -> bool {
+        let boxes = self.active_modal.iter().chain(&self.pending_modals);
+        boxes.into_iter().any(kind)
+    }
+
+    /// Whether a question about a permission is open (`Panel::_inBlockingRequest`): the page gets
+    /// no for any other one, or it could bury the window in boxes.
+    fn asks_for_permission(&self) -> bool {
+        self.work.is_running("may write")
+            || self.has_box(|modal| {
+                matches!(
+                    modal,
+                    ActiveMiniAppModal::ConfirmPhone
+                        | ActiveMiniAppModal::ConfirmWriteAccess
+                        | ActiveMiniAppModal::ConfirmEmojiStatusAccess
+                )
+            })
+    }
+
+    /// "Close anyway?" comes before every box of the page, once.
+    fn ask_to_close(&mut self) {
+        if !self.has_box(|modal| matches!(modal, ActiveMiniAppModal::ConfirmClose)) {
+            self.pending_modals
+                .insert(0, ActiveMiniAppModal::ConfirmClose);
+        }
+    }
+
+    /// The query of the server this window keeps alive; 0 for none.
+    #[must_use]
+    pub const fn query_id(&self) -> u64 {
+        self.launch.query_id
+    }
+
+    /// The person clicked in the page at this time.
+    #[doc(hidden)]
+    pub fn clicked_at(&mut self, at: Instant) {
+        let _ = self.tx_events.send(MiniAppBridgeEvent::UserInteraction(at));
+        while let Ok(MiniAppBridgeEvent::UserInteraction(at)) = self.rx_events.try_recv() {
+            self.controller.record_user_interaction(at);
+        }
+    }
+
+    /// Tells the page how an invoice it opened has ended.
+    pub fn invoice_closed(&mut self, slug: &str, status: &str) {
+        let opened = self.invoices.len();
+        self.invoices.retain(|open| open != slug);
+        if self.invoices.len() < opened {
+            self.post_host_event(&HostEvent::InvoiceClosed {
+                slug: slug.to_owned(),
+                status: status.to_owned(),
+            });
+        }
+    }
+
+    /// A key no other question has.
+    fn next_key(&mut self) -> String {
+        self.asked += 1;
+        format!("question {}", self.asked)
+    }
+
+    /// Asks what `button` of the open box stands for: the box stays until `end` says how it went.
+    /// `Ok` closes it, an error closes it too unless `keeps` is set. When the person closed it
+    /// before, the answer still counts.
+    fn ask_from_box<T: Send + 'static>(
+        &mut self,
+        backend: &mut dyn WebViewBackend,
+        modal: ActiveMiniAppModal,
+        button: &str,
+        keeps: bool,
+        work: impl FnOnce(&mut dyn WebViewBackend) -> T + Send + 'static,
+        end: impl FnOnce(&mut Self, T, bool) -> Result<Option<String>, String> + Send + 'static,
+    ) {
+        self.active_modal = Some(modal);
+        self.box_asks = Some(button.to_owned());
+        self.box_error = None;
+        let number = self.box_number;
+        let key = self.next_key();
+        self.ask(backend, &key, work, move |window, answer| {
+            let is_open = window.box_number == number;
+            let ended = end(window, answer, is_open && keeps);
+            let failed = ended.is_err();
+            if is_open && failed && keeps {
+                window.box_asks = None;
+            } else if is_open {
+                window.close_box();
+            }
+            ended.unwrap_or_else(Some)
+        });
+    }
+
+    /// The open box is done with.
+    fn close_box(&mut self) {
+        self.active_modal = None;
+        self.box_asks = None;
+        self.box_error = None;
+        self.box_number += 1;
+        self.box_is_done = true;
+    }
+
+    /// Gives the window the answers that are there, also when it is closed. Returns what the host
+    /// has to do.
+    pub fn take_answers(&mut self) -> Vec<AppWebViewEvent> {
+        self.settle();
+        std::mem::take(&mut self.late_events)
+    }
+
+    /// Whether the server has not answered everything this window asked.
+    #[must_use]
+    pub fn is_waiting(&self) -> bool {
+        !self.work.is_idle()
     }
 
     /// Overrides the OS geolocation provider used for `web_app_check_location` /
@@ -526,7 +761,7 @@ impl MiniAppWindow {
                 true
             }
             MiniAppAction::ConfirmClosePanel => {
-                self.enqueue_modal(ActiveMiniAppModal::ConfirmClose);
+                self.ask_to_close();
                 false
             }
             _ => false,
@@ -594,6 +829,8 @@ impl MiniAppWindow {
         clipboard: &dyn ClipboardAccess,
         now: Instant,
     ) -> Vec<AppWebViewEvent> {
+        self.message_url.clone_from(&msg.source_url);
+        self.ask_waiting(backend);
         match self.controller.handle_web_message(msg, palette, now) {
             Ok(actions) => self.handle_actions(actions, backend, external, clipboard, now),
             Err(err) => {
@@ -632,28 +869,39 @@ impl MiniAppWindow {
                     self.close_immediately();
                 }
                 MiniAppAction::ConfirmClosePanel => {
-                    self.enqueue_modal(ActiveMiniAppModal::ConfirmClose);
+                    self.ask_to_close();
                 }
+                // `WebViewInstance::botSendData`: once, and the window closes.
+                MiniAppAction::SendData(_) if self.data_sent => {}
                 MiniAppAction::SendData(data) => {
+                    self.data_sent = true;
                     let button_text = self.controller.state().main_button.text.clone();
-                    if let Err(err) = backend.send_web_app_data(self.bot.id, &button_text, &data) {
-                        self.show_toast(tg_app_core::user_error::refused_text(
-                            "messages.sendWebViewData",
-                            &err.to_string(),
-                        ));
-                        continue;
-                    }
-                    self.show_toast(format!(
-                        "{}{}{}{}",
-                        strings::SENT_BYTES_PREFIX,
-                        data.len(),
-                        strings::SENT_BYTES_TO,
-                        self.bot.username
-                    ));
-                    events.push(AppWebViewEvent::BotDataSent {
-                        bot_id: self.bot.id,
-                        data,
-                    });
+                    let bot_id = self.bot.id;
+                    let sent = data.clone();
+                    let key = self.next_key();
+                    // The answer is told after the window was closed.
+                    self.ask(
+                        backend,
+                        &key,
+                        move |backend| backend.send_web_app_data(bot_id, &button_text, &sent),
+                        move |window, sent| {
+                            if let Err(err) = sent {
+                                let site = "messages.sendWebViewData";
+                                return Some(user_error::refused_text(site, &err.to_string()));
+                            }
+                            let told = format!(
+                                "{}{}{}{}",
+                                strings::SENT_BYTES_PREFIX,
+                                data.len(),
+                                strings::SENT_BYTES_TO,
+                                window.bot.username
+                            );
+                            let event = AppWebViewEvent::BotDataSent { bot_id, data };
+                            window.late_events.push(event);
+                            Some(told)
+                        },
+                    );
+                    self.close_immediately();
                 }
                 MiniAppAction::SwitchInlineQuery { chat_types, query } => {
                     events.push(AppWebViewEvent::SwitchInlineQuery {
@@ -673,12 +921,20 @@ impl MiniAppWindow {
                         continue;
                     }
                     if needs_confirmation {
+                        if self.has_box(|m| matches!(m, ActiveMiniAppModal::ConfirmExternalLink(_)))
+                        {
+                            continue;
+                        }
                         self.enqueue_modal(ActiveMiniAppModal::ConfirmExternalLink(params));
                     } else {
                         events.extend(self.execute_external_link(&params, external));
                     }
                 }
                 MiniAppAction::OpenInvoice { slug } => {
+                    if self.invoices.contains(&slug) {
+                        continue;
+                    }
+                    self.invoices.push(slug.clone());
                     events.push(AppWebViewEvent::OpenInvoice { slug });
                 }
                 MiniAppAction::ShowPopup(args) => {
@@ -689,6 +945,8 @@ impl MiniAppWindow {
                         self.post_host_event(&HostEvent::PopupClosed { button_id: None });
                     }
                 }
+                MiniAppAction::ShowScanQrUnsupported
+                    if self.has_box(|m| matches!(m, ActiveMiniAppModal::ScanQrUnsupported(_))) => {}
                 MiniAppAction::ShowScanQrUnsupported => {
                     self.enqueue_modal(ActiveMiniAppModal::ScanQrUnsupported(
                         MiniAppController::scan_qr_unsupported_popup(),
@@ -699,35 +957,63 @@ impl MiniAppWindow {
                     self.post_host_event(&HostEvent::ClipboardTextReceived { req_id, data });
                 }
                 // `botCheckWriteAccess`: the box only when the bot may not write yet.
-                MiniAppAction::RequestWriteAccess
-                    if matches!(backend.can_send_message(self.bot.id), Ok(true)) =>
-                {
-                    self.post_host_event(&HostEvent::WriteAccessRequested {
-                        status: AccessRequestStatus::Allowed,
-                    });
+                MiniAppAction::RequestWriteAccess if self.asks_for_permission() => {
+                    self.answer_write_access(false);
                 }
                 MiniAppAction::RequestWriteAccess => {
-                    self.enqueue_modal(ActiveMiniAppModal::ConfirmWriteAccess);
+                    let bot_id = self.bot.id;
+                    self.ask(
+                        backend,
+                        "may write",
+                        move |backend| backend.can_send_message(bot_id),
+                        |window, may| {
+                            if matches!(may, Ok(true)) {
+                                window.post_host_event(&HostEvent::WriteAccessRequested {
+                                    status: AccessRequestStatus::Allowed,
+                                });
+                            } else {
+                                window.enqueue_modal(ActiveMiniAppModal::ConfirmWriteAccess);
+                            }
+                            None
+                        },
+                    );
+                }
+                MiniAppAction::RequestPhone if self.asks_for_permission() => {
+                    self.answer_phone(false);
                 }
                 MiniAppAction::RequestPhone => {
                     self.enqueue_modal(ActiveMiniAppModal::ConfirmPhone);
                 }
                 MiniAppAction::InvokeCustomMethod(req) => {
-                    match backend.invoke_custom_method(self.bot.id, &req.method, req.params) {
-                        Ok(result) => {
-                            self.post_host_event(&HostEvent::CustomMethodInvoked {
-                                req_id: req.req_id,
-                                result: Some(result),
-                                error: None,
-                            });
-                        }
-                        Err(err) => {
-                            self.post_host_event(&HostEvent::CustomMethodInvoked {
-                                req_id: req.req_id,
-                                result: None,
-                                error: Some(err),
-                            });
-                        }
+                    let bot_id = self.bot.id;
+                    let (req_id, method, params) = (req.req_id, req.method, req.params);
+                    let refused = HostEvent::CustomMethodInvoked {
+                        req_id: req_id.clone(),
+                        result: None,
+                        error: Some("FLOOD".to_owned()),
+                    };
+                    let question: PageQuestion = Box::new(move |window, backend| {
+                        let key = window.next_key();
+                        window.ask(
+                            backend,
+                            &key,
+                            move |backend| backend.invoke_custom_method(bot_id, &method, params),
+                            move |window, answer| {
+                                let (result, error) = match answer {
+                                    Ok(result) => (Some(result), None),
+                                    Err(error) => (None, Some(error)),
+                                };
+                                window.post_host_event(&HostEvent::CustomMethodInvoked {
+                                    req_id,
+                                    result,
+                                    error,
+                                });
+                                None
+                            },
+                        );
+                    });
+                    if !self.ask_in_turn(backend, question) {
+                        self.post_host_event(&refused);
                     }
                 }
                 MiniAppAction::DeviceStorageSave { req_id, key, value } => {
@@ -776,72 +1062,60 @@ impl MiniAppWindow {
                 }
                 // `botDownloadFile`: one question at a time, and the server says whether the
                 // address belongs to the bot.
-                MiniAppAction::DownloadFile(params)
-                    if self.asks_for_download()
-                        || !matches!(
-                            backend.check_download_file_params(
-                                self.bot.id,
-                                &params.file_name,
-                                &params.url,
-                            ),
-                            Ok(true)
-                        ) =>
+                MiniAppAction::DownloadFile(_)
+                    if self.asks_for_download() || self.work.is_running("download") =>
                 {
-                    self.post_host_event(&HostEvent::FileDownloadRequested {
-                        status: FileDownloadStatus::Cancelled,
-                    });
+                    self.cancel_download();
                 }
                 MiniAppAction::DownloadFile(params) => {
-                    self.enqueue_modal(ActiveMiniAppModal::ConfirmDownloadFile(
-                        DownloadFilePrompt {
-                            bot_name: self.bot.title.clone(),
-                            // What is asked about is what is saved: a name can hide its ending
-                            // behind marks of the writing direction (`FileNameFromUserString`).
-                            file_name: sanitize_bot_download_filename(&params.file_name),
-                            url: params.url,
-                        },
-                    ));
-                }
-                MiniAppAction::SendPreparedMessage(params) => {
-                    match backend.get_prepared_inline_message(self.bot.id, &params.id) {
-                        Ok(info) => {
-                            let title = if info.preview_title.is_empty() {
-                                self.bot.title.clone()
-                            } else {
-                                info.preview_title
-                            };
-                            let text = if info.preview_text.is_empty() {
-                                format!("Prepared message #{}", info.prepared_id)
-                            } else {
-                                info.preview_text
-                            };
-                            let candidates = backend
-                                .prepared_message_recipients(self.bot.id, &info.allowed_peer_types);
-                            self.enqueue_modal(ActiveMiniAppModal::ConfirmPreparedMessage(
-                                PreparedMessagePrompt {
-                                    bot_id: self.bot.id,
-                                    bot_name: self.bot.username.clone(),
-                                    prepared_id: info.prepared_id,
-                                    query_id: info.query_id,
-                                    result_id: info.result_id,
-                                    preview_title: title,
-                                    preview_text: text,
-                                    allowed_peer_types: info.allowed_peer_types,
-                                    candidates,
-                                    recipient: None,
+                    let bot_id = self.bot.id;
+                    let (name, url) = (params.file_name.clone(), params.url.clone());
+                    self.ask(
+                        backend,
+                        "download",
+                        move |backend| backend.check_download_file_params(bot_id, &name, &url),
+                        move |window, may| {
+                            if !matches!(may, Ok(true)) {
+                                window.cancel_download();
+                                return None;
+                            }
+                            window.enqueue_modal(ActiveMiniAppModal::ConfirmDownloadFile(
+                                DownloadFilePrompt {
+                                    bot_name: window.bot.title.clone(),
+                                    // What is asked about is what is saved: a name can hide its
+                                    // ending behind marks of the writing direction
+                                    // (`FileNameFromUserString`).
+                                    file_name: sanitize_bot_download_filename(&params.file_name),
+                                    url: params.url,
                                 },
                             ));
-                        }
-                        Err(err) => {
-                            let code = if err.code.is_empty() {
-                                "UNKNOWN_ERROR".to_owned()
-                            } else {
-                                err.code.clone()
-                            };
-                            self.post_host_event(&HostEvent::PreparedMessageFailed { error: code });
-                            let _ = tg_app_core::user_error::prepared_message(&err.message);
-                        }
-                    }
+                            None
+                        },
+                    );
+                }
+                MiniAppAction::SendPreparedMessage(_)
+                    if self.work.is_running("prepared")
+                        || self.has_box(|m| {
+                            matches!(m, ActiveMiniAppModal::ConfirmPreparedMessage(_))
+                        }) =>
+                {
+                    self.post_host_event(&HostEvent::PreparedMessageFailed {
+                        error: "UNKNOWN_ERROR".to_owned(),
+                    });
+                }
+                MiniAppAction::SendPreparedMessage(params) => {
+                    let bot_id = self.bot.id;
+                    self.ask(
+                        backend,
+                        "prepared",
+                        move |backend| {
+                            let info = backend.get_prepared_inline_message(bot_id, &params.id)?;
+                            let types = &info.allowed_peer_types;
+                            let chats = backend.prepared_message_recipients(bot_id, types);
+                            Ok((info, chats))
+                        },
+                        Self::show_prepared_message,
+                    );
                 }
                 MiniAppAction::ShareGameScore => {
                     let url = format!("https://t.me/{}", self.bot.username);
@@ -874,8 +1148,23 @@ impl MiniAppWindow {
                         url: uri.to_owned(),
                     });
                 }
+                MiniAppAction::RequestChat(params)
+                    if self.work.is_running("chat")
+                        || self.has_box(|m| matches!(m, ActiveMiniAppModal::ChooseChat(_))) =>
+                {
+                    let why = "USER_DECLINED".to_owned();
+                    self.answer_chat_request(params.req_id, Err(why));
+                }
                 MiniAppAction::RequestChat(params) => {
                     self.ask_for_chat(params.req_id, backend);
+                }
+                MiniAppAction::SetEmojiStatus { .. }
+                    if self
+                        .has_box(|m| matches!(m, ActiveMiniAppModal::ConfirmEmojiStatus(..))) =>
+                {
+                    self.post_host_event(&HostEvent::EmojiStatusFailed {
+                        error: "USER_DECLINED".to_owned(),
+                    });
                 }
                 MiniAppAction::SetEmojiStatus {
                     custom_emoji_id,
@@ -891,6 +1180,9 @@ impl MiniAppWindow {
                 {
                     self.answer_emoji_status_access(true);
                 }
+                MiniAppAction::RequestEmojiStatusAccess if self.asks_for_permission() => {
+                    self.answer_emoji_status_access(false);
+                }
                 MiniAppAction::RequestEmojiStatusAccess => {
                     self.enqueue_modal(ActiveMiniAppModal::ConfirmEmojiStatusAccess);
                 }
@@ -903,6 +1195,7 @@ impl MiniAppWindow {
                 MiniAppAction::VerifyAge(_) => {}
             }
         }
+        events.append(&mut self.late_events);
         events
     }
 
@@ -983,9 +1276,35 @@ impl MiniAppWindow {
         external: &dyn ExternalOpener,
         now: Instant,
     ) -> Vec<AppWebViewEvent> {
+        let mut events = self.resolve_modal(action_id, backend, external, now);
+        events.append(&mut self.late_events);
+        events
+    }
+
+    fn resolve_modal(
+        &mut self,
+        action_id: &str,
+        backend: &mut dyn WebViewBackend,
+        external: &dyn ExternalOpener,
+        now: Instant,
+    ) -> Vec<AppWebViewEvent> {
         let Some(modal) = self.active_modal.take() else {
             return Vec::new();
         };
+        if let Some(asking) = self.box_asks.take() {
+            if asking == action_id {
+                // A second click: the first one is on its way.
+                self.box_asks = Some(asking);
+                self.active_modal = Some(modal);
+            } else {
+                // Closed before the answer, which still counts.
+                self.close_box();
+            }
+            return Vec::new();
+        }
+        let failed_before = self.box_error.take();
+        self.box_number += 1;
+        let bot_id = self.bot.id;
         match modal {
             ActiveMiniAppModal::WebAppPopup(_) => {
                 self.flood_guard.finish(now);
@@ -1013,34 +1332,44 @@ impl MiniAppWindow {
             }
             ActiveMiniAppModal::ConfirmRemoveFromMenu => {
                 if action_id == "remove" {
-                    if let Err(err) = backend.remove_bot_from_menu(self.bot.id) {
-                        self.show_toast(tg_app_core::user_error::refused_text(
-                            "messages.toggleBotInAttachMenu",
-                            &err.to_string(),
-                        ));
-                        return Vec::new();
-                    }
-                    let bot_id = self.bot.id;
-                    self.close_immediately();
-                    return vec![
-                        AppWebViewEvent::BotRemovedFromMenu { bot_id },
-                        AppWebViewEvent::Toast {
-                            message: tr::lng_bot_remove_from_menu_done(),
+                    self.ask_from_box(
+                        backend,
+                        ActiveMiniAppModal::ConfirmRemoveFromMenu,
+                        action_id,
+                        true,
+                        move |backend| backend.remove_bot_from_menu(bot_id),
+                        move |window, removed, _| {
+                            removed.map_err(|err| {
+                                let site = "messages.toggleBotInAttachMenu";
+                                user_error::refused_text(site, &err.to_string())
+                            })?;
+                            window.close_immediately();
+                            window
+                                .late_events
+                                .push(AppWebViewEvent::BotRemovedFromMenu { bot_id });
+                            Ok(Some(tr::lng_bot_remove_from_menu_done()))
                         },
-                    ];
+                    );
                 }
                 Vec::new()
             }
-            ActiveMiniAppModal::ConfirmWriteAccess => {
-                let allowed = action_id == "allow"
-                    && matches!(backend.allow_send_message(self.bot.id), Ok(true));
-                self.post_host_event(&HostEvent::WriteAccessRequested {
-                    status: if allowed {
-                        AccessRequestStatus::Allowed
-                    } else {
-                        AccessRequestStatus::Cancelled
+            ActiveMiniAppModal::ConfirmWriteAccess if action_id == "allow" => {
+                self.ask_from_box(
+                    backend,
+                    ActiveMiniAppModal::ConfirmWriteAccess,
+                    action_id,
+                    false,
+                    move |backend| backend.allow_send_message(bot_id),
+                    |window, answer, _| {
+                        let ended = told_yes("bots.allowSendMessage", answer);
+                        window.answer_write_access(ended.is_ok());
+                        ended
                     },
-                });
+                );
+                Vec::new()
+            }
+            ActiveMiniAppModal::ConfirmWriteAccess => {
+                self.answer_write_access(false);
                 Vec::new()
             }
             ActiveMiniAppModal::ConfirmLocation => {
@@ -1058,16 +1387,23 @@ impl MiniAppWindow {
                 }
                 Vec::new()
             }
-            ActiveMiniAppModal::ConfirmPhone => {
-                let sent = action_id == "share"
-                    && matches!(backend.share_phone_with_bot(self.bot.id), Ok(true));
-                self.post_host_event(&HostEvent::PhoneRequested {
-                    status: if sent {
-                        PhoneRequestStatus::Sent
-                    } else {
-                        PhoneRequestStatus::Cancelled
+            ActiveMiniAppModal::ConfirmPhone if action_id == "share" => {
+                self.ask_from_box(
+                    backend,
+                    ActiveMiniAppModal::ConfirmPhone,
+                    action_id,
+                    false,
+                    move |backend| backend.share_phone_with_bot(bot_id),
+                    |window, answer, _| {
+                        let ended = told_yes("messages.sendMedia", answer);
+                        window.answer_phone(ended.is_ok());
+                        ended
                     },
-                });
+                );
+                Vec::new()
+            }
+            ActiveMiniAppModal::ConfirmPhone => {
+                self.answer_phone(false);
                 Vec::new()
             }
             ActiveMiniAppModal::ConfirmDownloadFile(prompt) => {
@@ -1123,41 +1459,48 @@ impl MiniAppWindow {
                             .insert(0, ActiveMiniAppModal::ConfirmPreparedMessage(prompt));
                         return Vec::new();
                     };
-                    match backend.send_prepared_inline_message(
-                        prompt.bot_id,
-                        recipient_peer,
-                        prompt.query_id,
-                        &prompt.result_id,
-                    ) {
-                        Ok(()) => {
-                            self.post_host_event(&HostEvent::PreparedMessageSent);
-                            self.show_toast(format!(
-                                "Shared prepared message from {}",
-                                prompt.bot_name
-                            ));
-                            return vec![AppWebViewEvent::PreparedMessageSent {
-                                bot_id: prompt.bot_id,
-                                prepared_id: prompt.prepared_id,
-                                query_id: prompt.query_id,
-                            }];
-                        }
-                        Err(err) => {
-                            self.post_host_event(&HostEvent::PreparedMessageFailed {
-                                error: "MESSAGE_SEND_FAILED".to_owned(),
-                            });
-                            if let Some(text) = tg_app_core::user_error::send_message(
-                                &err.message,
-                                tg_app_core::user_error::SendTarget::User,
+                    let (query_id, result_id) = (prompt.query_id, prompt.result_id.clone());
+                    let sent = prompt.clone();
+                    self.ask_from_box(
+                        backend,
+                        ActiveMiniAppModal::ConfirmPreparedMessage(prompt),
+                        action_id,
+                        true,
+                        move |backend| {
+                            backend.send_prepared_inline_message(
+                                bot_id,
+                                recipient_peer,
+                                query_id,
+                                &result_id,
                             )
-                            .into_text()
-                            {
-                                self.show_toast(text);
+                        },
+                        move |window, answer, stays| {
+                            let Err(err) = answer else {
+                                window.post_host_event(&HostEvent::PreparedMessageSent);
+                                let event = AppWebViewEvent::PreparedMessageSent {
+                                    bot_id: sent.bot_id,
+                                    prepared_id: sent.prepared_id,
+                                    query_id: sent.query_id,
+                                };
+                                window.late_events.push(event);
+                                let from = &sent.bot_name;
+                                return Ok(Some(format!("Shared prepared message from {from}")));
+                            };
+                            let error = "MESSAGE_SEND_FAILED".to_owned();
+                            if stays {
+                                // Another chat may do: the page hears of it when the box closes.
+                                window.box_error = Some(error); // local error: a code for the page
+                            } else {
+                                window.post_host_event(&HostEvent::PreparedMessageFailed { error });
                             }
-                        }
-                    }
+                            let to = user_error::SendTarget::User;
+                            let told = user_error::send_message(&err.message, to).into_text();
+                            Err(told.unwrap_or_else(user_error::no_answer_text))
+                        },
+                    );
                 } else {
                     self.post_host_event(&HostEvent::PreparedMessageFailed {
-                        error: "USER_DECLINED".to_owned(),
+                        error: failed_before.unwrap_or_else(|| "USER_DECLINED".to_owned()),
                     });
                 }
                 Vec::new()
@@ -1169,40 +1512,84 @@ impl MiniAppWindow {
                         self.pending_modals
                             .insert(0, ActiveMiniAppModal::ChooseChat(prompt));
                     } else {
-                        self.answer_chat_request(prompt.req_id, Err("USER_DECLINED".to_owned()));
+                        let why = failed_before.unwrap_or_else(|| "USER_DECLINED".to_owned());
+                        self.answer_chat_request(prompt.req_id, Err(why));
                     }
                     return Vec::new();
                 };
-                let sent = backend.send_requested_chat(
-                    self.bot.id,
-                    &prompt.req_id,
-                    prompt.button_id,
-                    peer,
+                let (req_id, button_id) = (prompt.req_id.clone(), prompt.button_id);
+                let asked = req_id.clone();
+                self.ask_from_box(
+                    backend,
+                    ActiveMiniAppModal::ChooseChat(prompt),
+                    action_id,
+                    true,
+                    move |backend| backend.send_requested_chat(bot_id, &asked, button_id, peer),
+                    move |window, sent, stays| {
+                        let Err(err) = sent else {
+                            window.answer_chat_request(req_id, Ok(()));
+                            return Ok(None);
+                        };
+                        if stays {
+                            window.box_error = Some(error_code(&err));
+                        } else {
+                            window.answer_chat_request(req_id, Err(error_code(&err)));
+                        }
+                        let site = "messages.sendBotRequestedPeer";
+                        Err(user_error::refused_text(site, &err.to_string()))
+                    },
                 );
-                self.answer_chat_request(prompt.req_id, sent.map_err(|err| error_code(&err)));
                 Vec::new()
             }
             ActiveMiniAppModal::ConfirmEmojiStatus(document_id, duration_secs) => {
-                let set = if action_id == "set" {
-                    backend
-                        .set_suggested_emoji_status(document_id, duration_secs)
-                        .map_err(|err| error_code(&err))
-                } else {
-                    Err("USER_DECLINED".to_owned())
-                };
-                self.post_host_event(&match set {
-                    Ok(()) => HostEvent::EmojiStatusSet,
-                    Err(error) => HostEvent::EmojiStatusFailed { error },
-                });
+                if action_id != "set" {
+                    self.post_host_event(&HostEvent::EmojiStatusFailed {
+                        error: "USER_DECLINED".to_owned(),
+                    });
+                    return Vec::new();
+                }
+                self.ask_from_box(
+                    backend,
+                    ActiveMiniAppModal::ConfirmEmojiStatus(document_id, duration_secs),
+                    action_id,
+                    false,
+                    move |backend| backend.set_suggested_emoji_status(document_id, duration_secs),
+                    |window, set, _| {
+                        let ended = set.map(|()| None).map_err(|err| {
+                            let site = "account.updateEmojiStatus";
+                            (
+                                error_code(&err),
+                                user_error::refused_text(site, &err.to_string()),
+                            )
+                        });
+                        window.post_host_event(&match &ended {
+                            Ok(_) => HostEvent::EmojiStatusSet,
+                            Err((error, _)) => HostEvent::EmojiStatusFailed {
+                                error: error.clone(),
+                            },
+                        });
+                        ended.map_err(|(_, told)| told)
+                    },
+                );
+                Vec::new()
+            }
+            ActiveMiniAppModal::ConfirmEmojiStatusAccess if action_id == "allow" => {
+                self.ask_from_box(
+                    backend,
+                    ActiveMiniAppModal::ConfirmEmojiStatusAccess,
+                    action_id,
+                    false,
+                    move |backend| backend.toggle_user_emoji_status_permission(bot_id, true),
+                    |window, answer, _| {
+                        let ended = told_yes("bots.toggleUserEmojiStatusPermission", answer);
+                        window.answer_emoji_status_access(ended.is_ok());
+                        ended
+                    },
+                );
                 Vec::new()
             }
             ActiveMiniAppModal::ConfirmEmojiStatusAccess => {
-                let allowed = action_id == "allow"
-                    && matches!(
-                        backend.toggle_user_emoji_status_permission(self.bot.id, true),
-                        Ok(true)
-                    );
-                self.answer_emoji_status_access(allowed);
+                self.answer_emoji_status_access(false);
                 Vec::new()
             }
             ActiveMiniAppModal::ScanQrUnsupported(_) => Vec::new(),
@@ -1245,27 +1632,66 @@ impl MiniAppWindow {
     /// `botRequestChat`: the server says what kind of chat the bot asks for.
     fn ask_for_chat(&mut self, req_id: String, backend: &mut dyn WebViewBackend) {
         use tg_bots::protocol::RequestedWebViewButton as Button;
-        match backend.get_requested_web_view_button(self.bot.id, &req_id) {
-            Ok(Button::RequestPeer { button_id, query }) => {
-                let candidates = backend.requested_chats(&query);
-                self.enqueue_modal(ActiveMiniAppModal::ChooseChat(RequestChatPrompt {
-                    req_id,
-                    button_id,
-                    candidates,
-                    chosen: None,
-                    adds_bot: query.is_bot_participant,
-                }));
-            }
-            // A bot of a bot cannot be made here yet.
-            Ok(_) => self.answer_chat_request(req_id, Err("UNSUPPORTED_BUTTON_TYPE".to_owned())),
-            Err(err) => self.answer_chat_request(req_id, Err(error_code(&err))),
-        }
+        let bot_id = self.bot.id;
+        let asked = req_id.clone();
+        self.ask(
+            backend,
+            "chat",
+            move |backend| {
+                let button = backend.get_requested_web_view_button(bot_id, &asked)?;
+                let chats = match &button {
+                    Button::RequestPeer { query, .. } => backend.requested_chats(query),
+                    _ => Vec::new(),
+                };
+                Ok::<_, WebViewBackendError>((button, chats))
+            },
+            move |window, asked| {
+                match asked {
+                    Ok((Button::RequestPeer { button_id, query }, candidates)) => {
+                        window.enqueue_modal(ActiveMiniAppModal::ChooseChat(RequestChatPrompt {
+                            req_id,
+                            button_id,
+                            candidates,
+                            chosen: None,
+                            adds_bot: query.is_bot_participant,
+                        }));
+                    }
+                    // A bot of a bot cannot be made here yet.
+                    Ok(_) => {
+                        let why = "UNSUPPORTED_BUTTON_TYPE".to_owned();
+                        window.answer_chat_request(req_id, Err(why));
+                    }
+                    Err(err) => window.answer_chat_request(req_id, Err(error_code(&err))),
+                }
+                None
+            },
+        );
     }
 
     fn answer_chat_request(&mut self, req_id: String, sent: Result<(), String>) {
         self.post_host_event(&match sent {
             Ok(()) => HostEvent::RequestedChatSent { req_id },
             Err(error) => HostEvent::RequestedChatFailed { req_id, error },
+        });
+    }
+
+    fn answer_write_access(&mut self, allowed: bool) {
+        self.post_host_event(&HostEvent::WriteAccessRequested {
+            status: if allowed {
+                AccessRequestStatus::Allowed
+            } else {
+                AccessRequestStatus::Cancelled
+            },
+        });
+    }
+
+    fn answer_phone(&mut self, sent: bool) {
+        self.post_host_event(&HostEvent::PhoneRequested {
+            status: if sent {
+                PhoneRequestStatus::Sent
+            } else {
+                PhoneRequestStatus::Cancelled
+            },
         });
     }
 
@@ -1276,6 +1702,51 @@ impl MiniAppWindow {
             } else {
                 AccessRequestStatus::Cancelled
             },
+        });
+    }
+
+    fn show_prepared_message(
+        &mut self,
+        prepared: Result<(PreparedInlineMessageInfo, Vec<(PeerId, String)>), WebViewBackendError>,
+    ) -> Option<String> {
+        let (info, candidates) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                let error = error_code(&err);
+                self.post_host_event(&HostEvent::PreparedMessageFailed { error });
+                let _ = user_error::prepared_message(&err.message);
+                return None;
+            }
+        };
+        let preview_title = if info.preview_title.is_empty() {
+            self.bot.title.clone()
+        } else {
+            info.preview_title
+        };
+        let preview_text = if info.preview_text.is_empty() {
+            format!("Prepared message #{}", info.prepared_id)
+        } else {
+            info.preview_text
+        };
+        let prompt = PreparedMessagePrompt {
+            bot_id: self.bot.id,
+            bot_name: self.bot.username.clone(),
+            prepared_id: info.prepared_id,
+            query_id: info.query_id,
+            result_id: info.result_id,
+            preview_title,
+            preview_text,
+            allowed_peer_types: info.allowed_peer_types,
+            candidates,
+            recipient: None,
+        };
+        self.enqueue_modal(ActiveMiniAppModal::ConfirmPreparedMessage(prompt));
+        None
+    }
+
+    fn cancel_download(&mut self) {
+        self.post_host_event(&HostEvent::FileDownloadRequested {
+            status: FileDownloadStatus::Cancelled,
         });
     }
 
@@ -1377,6 +1848,12 @@ impl MiniAppWindow {
             self.geo_provider.status(),
             GeolocationStatus::Disabled | GeolocationStatus::NotAvailable
         );
+        // The yes was for one site; the window may show another one now.
+        if site_of(&self.location_url) != site_of(&self.message_url) {
+            self.location_access = None;
+            self.location_pending = None;
+            self.location_url.clone_from(&self.message_url);
+        }
         match self.location_access {
             _ if os_blocked => {
                 self.location_settings.on_location_denied();
@@ -1463,10 +1940,20 @@ impl MiniAppWindow {
     }
 
     fn post_raw_json_event(&mut self, event_name: &str, payload: serde_json::Value) {
+        if self.posted_raw_events.len() >= MAX_RECORDED_HOST_EVENTS {
+            self.posted_raw_events.remove(0);
+        }
         self.posted_raw_events
             .push((event_name.to_owned(), payload.clone()));
         if let Some(wv) = &self.webview {
-            let origin = self.launch.same_origin.then_some(self.launch.url.as_str());
+            // Where the person is goes to the page that was allowed to know, wherever the window
+            // is by now.
+            let launch = self.launch.same_origin.then_some(self.launch.url.as_str());
+            let origin = if event_name == "location_requested" && !self.location_url.is_empty() {
+                Some(self.location_url.as_str())
+            } else {
+                launch
+            };
             if let Ok(encoded) = serde_json::to_string(&payload) {
                 let script = format_raw_post_event_script(event_name, Some(&encoded), origin);
                 let _ = wv.eval(&script);
@@ -1496,6 +1983,11 @@ impl MiniAppWindow {
         let Some(message) = tg_app_core::user_error::visible_toast_text(message) else {
             return;
         };
+        if !self.open {
+            // The window is closed: the main one tells it.
+            self.late_events.push(AppWebViewEvent::Toast { message });
+            return;
+        }
         self.toast = Some((message, Instant::now()));
     }
 
@@ -1513,7 +2005,11 @@ impl MiniAppWindow {
             return Vec::new();
         }
         let now = Instant::now();
-        let mut events = self.drain_bridge_events(palette, backend, external, clipboard, now);
+        let mut events = self.take_answers();
+        events.extend(self.drain_bridge_events(palette, backend, external, clipboard, now));
+        if !self.open {
+            return events;
+        }
         if !self.poll_pending_location() && self.location_pending.is_some() {
             ctx.request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL);
         }
@@ -1632,6 +2128,10 @@ impl MiniAppWindow {
                 if let Some(err) = &self.runtime_error {
                     render_unavailable_backdrop(ui, content_rect, palette, err);
                 }
+                if self.waits_for_page {
+                    let color = color_to_egui(palette.window_active_text_fg);
+                    paint_turning(&ctx, ui.painter(), content_rect.center(), color);
+                }
             });
 
         // 4. Bot panel dropdown menu (`tg-ui` PopupMenu).
@@ -1649,6 +2149,10 @@ impl MiniAppWindow {
         }
 
         // 5. Promote next queued modal into `tg-ui` LayerStack when idle.
+        if std::mem::take(&mut self.box_is_done) {
+            let style = BoxStyle::default_box(&colors);
+            self.layer_stack.clear(&ctx, &style);
+        }
         if self.active_modal.is_none() && !self.pending_modals.is_empty() {
             let next = self.pending_modals.remove(0);
             self.push_modal_to_layer_stack(&ctx, palette, &next);
@@ -1660,6 +2164,7 @@ impl MiniAppWindow {
         let active_snapshot = self.active_modal.clone();
         let bot_title = self.bot.title.clone();
         let bot_in_main_menu = self.bot.in_main_menu;
+        let asks = self.box_asks.is_some();
         let mut inline_download_clicked = false;
         let mut chosen_recipient = None;
         let mut chosen_chat = None;
@@ -1668,36 +2173,50 @@ impl MiniAppWindow {
             ctx.viewport_rect(),
             &box_style,
             &colors,
-            |_box_id, ui| match &active_snapshot {
-                Some(ActiveMiniAppModal::ConfirmPreparedMessage(prompt)) => {
-                    chosen_recipient = render_prepared_message_confirm_body(ui, palette, prompt);
+            |_box_id, ui| {
+                if asks {
+                    let size = Vec2::new(ui.available_width(), 24.0);
+                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    let color = color_to_egui(palette.window_active_text_fg);
+                    paint_turning(&ctx, ui.painter(), rect.center(), color);
                 }
-                Some(ActiveMiniAppModal::ChooseChat(prompt)) => {
-                    let none = "You have no chat that fits.";
-                    chosen_chat =
-                        render_chat_choice(ui, palette, &prompt.candidates, prompt.chosen, none);
-                    // `RequestedPeerAddText`: the server adds the bot with the answer.
-                    let mut chosen = prompt.candidates.iter();
-                    if prompt.adds_bot
-                        && let Some((_, chat)) =
-                            chosen.find(|(peer, _)| Some(*peer) == prompt.chosen)
-                    {
-                        ui.add_space(8.0);
-                        let text = tr::lng_request_peer_confirm_add_maybe(&bot_title, chat);
-                        let color = colors.color("boxTextFg");
-                        ui.label(RichText::new(text).size(14.0).color(color));
+                match &active_snapshot {
+                    Some(ActiveMiniAppModal::ConfirmPreparedMessage(prompt)) => {
+                        chosen_recipient =
+                            render_prepared_message_confirm_body(ui, palette, prompt);
                     }
+                    Some(ActiveMiniAppModal::ChooseChat(prompt)) => {
+                        let none = "You have no chat that fits.";
+                        chosen_chat = render_chat_choice(
+                            ui,
+                            palette,
+                            &prompt.candidates,
+                            prompt.chosen,
+                            none,
+                        );
+                        // `RequestedPeerAddText`: the server adds the bot with the answer.
+                        let mut chosen = prompt.candidates.iter();
+                        if prompt.adds_bot
+                            && let Some((_, chat)) =
+                                chosen.find(|(peer, _)| Some(*peer) == prompt.chosen)
+                        {
+                            ui.add_space(8.0);
+                            let text = tr::lng_request_peer_confirm_add_maybe(&bot_title, chat);
+                            let color = colors.color("boxTextFg");
+                            ui.label(RichText::new(text).size(14.0).color(color));
+                        }
+                    }
+                    Some(modal) => {
+                        inline_download_clicked = render_mini_app_modal_body(
+                            ui,
+                            palette,
+                            modal,
+                            &bot_title,
+                            bot_in_main_menu,
+                        );
+                    }
+                    None => {}
                 }
-                Some(modal) => {
-                    inline_download_clicked = render_mini_app_modal_body(
-                        ui,
-                        palette,
-                        modal,
-                        &bot_title,
-                        bot_in_main_menu,
-                    );
-                }
-                None => {}
             },
         );
         if let Some((peer, title)) = chosen_recipient {
@@ -1716,8 +2235,12 @@ impl MiniAppWindow {
             });
         }
         if let Some(ev) = layer_event {
-            self.layer_stack.clear(&ctx, &box_style);
             events.extend(self.resolve_active_modal(&ev.action_id, backend, external, now));
+            // A box that asks the server, or was refused, stays with what was chosen in it.
+            if self.active_modal.is_none() {
+                self.box_is_done = false;
+                self.layer_stack.clear(&ctx, &box_style);
+            }
         }
 
         // 7. Transient toast overlay.
@@ -2161,10 +2684,11 @@ impl MiniAppWindow {
         now: Instant,
     ) -> Vec<AppWebViewEvent> {
         let mut events = Vec::new();
+        self.ask_waiting(backend);
         while let Ok(ev) = self.rx_events.try_recv() {
             match ev {
-                MiniAppBridgeEvent::UserInteraction => {
-                    self.controller.record_user_interaction(now);
+                MiniAppBridgeEvent::UserInteraction(at) => {
+                    self.controller.record_user_interaction(at);
                 }
                 MiniAppBridgeEvent::Message(msg) => {
                     events.extend(
@@ -2304,7 +2828,7 @@ impl MiniAppWindow {
                     ctx_msg.request_repaint();
                 })),
                 on_interaction: Some(Arc::new(move || {
-                    let _ = tx_int.send(MiniAppBridgeEvent::UserInteraction);
+                    let _ = tx_int.send(MiniAppBridgeEvent::UserInteraction(Instant::now()));
                 })),
                 on_navigation_policy: Some(Arc::new(move |uri, _new_window| {
                     if is_local_telegram_uri(uri) {
@@ -2513,6 +3037,18 @@ fn popup_button_to_box_button(btn: &PopupButton) -> BoxButton {
 }
 
 /// The error a page is told (`MTP::Error::type`).
+/// The end of a question about a permission: an error or a "no" of the server is told.
+fn told_yes(
+    site: &str,
+    answer: Result<bool, WebViewBackendError>,
+) -> Result<Option<String>, String> {
+    match answer {
+        Ok(true) => Ok(None),
+        Ok(false) => Err(user_error::no_answer_text()),
+        Err(err) => Err(user_error::refused_text(site, &err.to_string())),
+    }
+}
+
 fn error_code(err: &tg_app_core::webview::backend::WebViewBackendError) -> String {
     if err.code.is_empty() {
         "UNKNOWN_ERROR".to_owned()
@@ -2702,6 +3238,21 @@ fn paint_mini_app_button(
     }
 
     resp
+}
+
+/// Paints the circle of something that is still loading.
+pub(super) fn paint_turning(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    center: Pos2,
+    color: egui::Color32,
+) {
+    let palette = TgPalette::default();
+    let mut style = InfiniteRadialAnimationStyle::box_loading(&TgThemeColors(&palette));
+    style.color = color;
+    let size = Vec2::new(style.size.width, style.size.height);
+    let circle = Rect::from_center_size(center, size);
+    InfiniteRadialAnimation::new(style).paint(ctx, painter, circle);
 }
 
 /// Returns a process-unique folder name for a throwaway WebView2 profile.

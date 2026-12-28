@@ -944,7 +944,7 @@ pub fn paint_contact_status_bar_with_confirm(
 
     if confirming_report_spam {
         // Inline destructive confirmation strip (explicit verb + Cancel, Escape dismisses).
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if tg_ui::over::Over::strip(ui.ctx(), "tg_report_spam_question").back() {
             event = Some(ContactStatusEvent::CancelReportSpam);
         }
         let tint = Color32::from_rgba_unmultiplied(

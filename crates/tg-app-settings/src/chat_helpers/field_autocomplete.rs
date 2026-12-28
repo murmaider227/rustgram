@@ -385,6 +385,12 @@ impl FieldAutocompleteView {
         filter_bot_commands(&peer, &q.query)
     }
 
+    /// Whether the suggestions are stickers for the emoji that was typed.
+    #[must_use]
+    pub const fn shows_stickers(&self) -> bool {
+        matches!(self.rows, AutocompleteRows::Stickers { .. })
+    }
+
     /// Moves keyboard selection up/down (or left/right for horizontal strips) and handles
     /// `Enter`, `Tab`, and `Escape`.
     pub fn handle_keyboard(
@@ -400,7 +406,7 @@ impl FieldAutocompleteView {
         ensure_tdesktop_fonts(ctx);
         let count = self.rows.len();
 
-        let (up, down, left, right, enter, tab, esc) = ctx.input(|i| {
+        let (up, down, left, right, enter, tab) = ctx.input(|i| {
             (
                 i.key_pressed(Key::ArrowUp),
                 i.key_pressed(Key::ArrowDown),
@@ -408,11 +414,10 @@ impl FieldAutocompleteView {
                 i.key_pressed(Key::ArrowRight),
                 i.key_pressed(Key::Enter),
                 i.key_pressed(Key::Tab),
-                i.key_pressed(Key::Escape),
             )
         });
 
-        if esc {
+        if tg_ui::over::back_here(ctx) {
             self.dismiss();
             return None;
         }

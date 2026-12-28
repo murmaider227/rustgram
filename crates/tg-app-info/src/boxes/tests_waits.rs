@@ -16,6 +16,7 @@ use crate::boxes::edit_peer_extras::EditHistoryVisibilityBoxState;
 use crate::boxes::edit_peer_switches::Switch;
 use crate::boxes::invite_links::{EditInviteLinksBoxState, InviteLinksView};
 use crate::boxes::join_requests::JoinRequestsBoxState;
+use crate::boxes::language::LanguageBoxState;
 use crate::boxes::peer_list::{PeerListBoxState, PeerListPurpose, PeerSelectionMode};
 use crate::boxes::peer_tags::EditPeerTagBoxState;
 use crate::boxes::username::UsernameBoxState;
@@ -812,4 +813,33 @@ fn an_owner_who_leaves_at_once_still_sees_who_gets_the_group() {
     window.backend.server.next_owner = NextOwner::Nobody;
     window.frame();
     assert!(!leaves(&window));
+}
+
+/// The box said nothing about a refusal and went on showing the language that was not taken.
+#[test]
+fn a_language_is_switched_later_and_a_refusal_is_told() {
+    let mut window = Window::open(BoxKind::Language(LanguageBoxState::new("en")));
+    let choose = |window: &mut Window| {
+        if let Some(BoxKind::Language(open)) = window.host.top_kind_mut() {
+            open.selected_lang_id = "de".to_owned();
+        }
+        let backend = &mut window.backend;
+        window.host.switch_language(backend, "de".to_owned());
+        window.frame();
+        assert_eq!(window.backend.active_language(), "en", "nobody waits");
+    };
+    window.backend.server.refusal = Some(NO_ANSWER.to_owned());
+    choose(&mut window);
+    window.answer();
+    assert_eq!(window.told().len(), 1);
+    let BoxKind::Language(open) = window.kind() else {
+        panic!("{:?}", window.kind());
+    };
+    assert_eq!(open.selected_lang_id, "en");
+
+    window.backend.server.refusal = None;
+    choose(&mut window);
+    window.answer();
+    let is_switched = |e: &BoxEvent| matches!(e, BoxEvent::LanguageChanged(code) if code == "de");
+    assert!(window.events.iter().any(is_switched));
 }

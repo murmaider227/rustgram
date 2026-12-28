@@ -13,309 +13,10 @@ use std::cell::Cell;
 use tg_app_core::core_types::drawing_thread;
 
 /// Requests that are still waited for: why, and their names.
-const OPEN: &[(&str, &[&str])] = &[
-    (
-        "topics, the admin log, photos of chats, links to messages and ephemeral messages: work of their own",
-        &[
-            "channels.deleteChannel",
-            "channels.editPhoto",
-            "channels.exportMessageLink",
-            "channels.getAdminLog",
-            "channels.getAdminedPublicChannels",
-            "channels.getFullChannel",
-            "channels.getInactiveChannels",
-            "channels.getMessageAuthor",
-            "channels.getMessages",
-            "channels.getParticipants",
-            "channels.readMessageContents",
-            "channels.reportAntiSpamFalsePositive",
-            "channels.reportSpam",
-            "channels.restrictSponsoredMessages",
-            "channels.searchPosts",
-            "chatlists.getLeaveChatlistSuggestions",
-            "ephemeral.deleteMessage",
-            "ephemeral.editMessage",
-            "ephemeral.reportMessage",
-            "ephemeral.sendMessage",
-            "messages.createForumTopic",
-            "messages.editChatPhoto",
-            "messages.editForumTopic",
-            "messages.getFullChat",
-            "messages.toggleSuggestedPostApproval",
-        ],
-    ),
-    (
-        "payments, gifts and Stars: work of its own",
-        &[
-            "account.getPaidMessagesRevenue",
-            "account.toggleNoPaidMessagesException",
-            "contacts.exportNoPaidMessagesToken",
-            "contacts.importNoPaidMessagesToken",
-            "messages.getPaidReactionPrivacy",
-            "payments.checkCanSendGift",
-            "payments.deleteStarGift",
-            "payments.getPaymentForm",
-            "payments.getSavedStarGift",
-            "payments.getSavedStarGifts",
-            "payments.getStarGiftCollections",
-            "payments.getStarGiftWithdrawalUrl",
-            "payments.getStarsGiftOptions",
-            "payments.getStarsStatus",
-            "payments.getStarsTopupOptions",
-            "payments.getStarsTransactions",
-            "payments.saveStarGift",
-            "payments.sendPaymentForm",
-            "payments.sendStarsForm",
-            "payments.toggleChatStarGiftNotifications",
-            "payments.withdrawStarGift",
-        ],
-    ),
-    (
-        "stories: work of their own",
-        &[
-            "stories.getAlbumStories",
-            "stories.getAlbums",
-            "stories.getPinnedStories",
-            "stories.getStoriesArchive",
-            "stories.sendReaction",
-            "stories.sendStory",
-        ],
-    ),
-    (
-        "calls",
-        &[
-            "phone.exportGroupCallInvite",
-            "phone.inviteToGroupCall",
-            "phone.saveDefaultGroupCallJoinAs",
-            "phone.startScheduledGroupCall",
-            "phone.toggleGroupCallStartSubscription",
-        ],
-    ),
-    (
-        "settings, profile and business",
-        &[
-            "account.acceptAuthorization",
-            "account.changeAuthorizationSettings",
-            "account.checkUsername",
-            "account.confirmBotConnection",
-            "account.confirmPhone",
-            "account.createBusinessChatLink",
-            "account.declinePasswordReset",
-            "account.deleteBusinessChatLink",
-            "account.disablePeerConnectedBot",
-            "account.editBusinessChatLink",
-            "account.getAuthorizationForm",
-            "account.getBusinessChatLinks",
-            "account.getChannelRestrictedStatusEmojis",
-            "account.getConnectedBots",
-            "account.getDefaultBackgroundEmojis",
-            "account.getDefaultEmojiStatuses",
-            "account.getDefaultGroupPhotoEmojis",
-            "account.getDefaultProfilePhotoEmojis",
-            "account.getPassword",
-            "account.getPasswordSettings",
-            "account.getSavedMusicIds",
-            "account.getSavedRingtones",
-            "account.getTmpPassword",
-            "account.getUniqueGiftChatThemes",
-            "account.getWebAuthorizations",
-            "account.installTheme",
-            "account.reorderUsernames",
-            "account.reportProfilePhoto",
-            "account.resendPasswordEmail",
-            "account.resetPassword",
-            "account.resetWebAuthorization",
-            "account.resetWebAuthorizations",
-            "account.saveMusic",
-            "account.saveRingtone",
-            "account.saveSecureValue",
-            "account.saveTheme",
-            "account.sendConfirmPhoneCode",
-            "account.setGlobalPrivacySettings",
-            "account.setMainProfileTab",
-            "account.setPrivacy",
-            "account.toggleConnectedBotPaused",
-            "account.toggleSponsoredMessages",
-            "account.toggleUsername",
-            "account.updateBusinessAwayMessage",
-            "account.updateBusinessGreetingMessage",
-            "account.updateBusinessIntro",
-            "account.updateBusinessLocation",
-            "account.updateBusinessWorkHours",
-            "account.updateColor",
-            "account.updateConnectedBot",
-            "account.updatePasswordSettings",
-            "account.updatePersonalChannel",
-            "account.uploadRingtone",
-            "help.acceptTermsOfService",
-            "help.getPassportConfig",
-            "help.getPeerColors",
-            "help.getPeerProfileColors",
-            "help.getSupport",
-            "help.getTermsOfServiceUpdate",
-            "help.getTimezonesList",
-            "help.hidePromoData",
-            "messages.deletePhoneCallHistory",
-            "messages.getQuickReplies",
-            "messages.getQuickReplyMessages",
-            "messages.getShareThemeBackdrops",
-            "messages.saveDefaultSendAs",
-            "messages.setShareTheme",
-            "photos.deletePhotos",
-            "photos.getUserPhotos",
-            "photos.uploadContactProfilePhoto",
-            "photos.uploadProfilePhoto",
-        ],
-    ),
-    (
-        "contacts and the profile of a person",
-        &[
-            "contacts.block",
-            "contacts.getBirthdays",
-            "contacts.getSponsoredPeers",
-            "contacts.getStatuses",
-            "contacts.getTopPeers",
-            "contacts.importContactToken",
-            "contacts.resetTopPeerRating",
-            "contacts.resolveUsername",
-            "contacts.search",
-            "contacts.setBlocked",
-            "contacts.toggleTopPeers",
-            "users.getFullUser",
-            "users.getRequirementsToContact",
-            "users.getSavedMusic",
-        ],
-    ),
-    (
-        "files",
-        &[
-            "messages.sendMedia",
-            "messages.sendMultiMedia",
-            "messages.uploadMedia",
-            "upload.getFile",
-            "upload.saveFilePart",
-        ],
-    ),
-    (
-        "statistics",
-        &["stats.getPollStats", "stats.loadAsyncGraph"],
-    ),
-    (
-        "Mini Apps, widgets and what bots offer besides buttons",
-        &[
-            "bots.allowSendMessage",
-            "bots.canSendMessage",
-            "bots.checkDownloadFileParams",
-            "bots.checkUsername",
-            "bots.createBot",
-            "bots.getAdminedBots",
-            "bots.getBotInfo",
-            "bots.getBotRecommendations",
-            "bots.getPopularAppBots",
-            "bots.getRequestedWebViewButton",
-            "bots.reorderUsernames",
-            "bots.setBotInfo",
-            "bots.toggleUserEmojiStatusPermission",
-            "bots.toggleUsername",
-            "messages.checkUrlAuthMatchCode",
-            "messages.editMessageWidgetData",
-            "messages.editWidgetData",
-            "messages.getAttachMenuBot",
-            "messages.getBotApp",
-            "messages.getBotWidgetQueryAnswer",
-            "messages.getWidgetPublicData",
-            "messages.requestChatJoinWebView",
-            "messages.requestSimpleWebView",
-            "messages.sendInlineBotResult",
-            "messages.toggleBotInAttachMenu",
-        ],
-    ),
-    (
-        "the sets of stickers and emoji, and the owner of a set",
-        &[
-            "messages.clearRecentStickers",
-            "messages.getAllStickers",
-            "messages.getArchivedStickers",
-            "messages.getAttachedStickers",
-            "messages.getCustomEmojiDocuments",
-            "messages.getEmojiGroups",
-            "messages.getEmojiKeywordsLanguages",
-            "messages.getEmojiStickers",
-            "messages.getOldFeaturedStickers",
-            "messages.getRecentStickers",
-            "messages.getStickerSet",
-            "messages.installStickerSet",
-            "messages.readFeaturedStickers",
-            "messages.reorderStickerSets",
-            "messages.toggleStickerSets",
-            "messages.uninstallStickerSet",
-            "stickers.changeStickerPosition",
-            "stickers.deleteStickerSet",
-            "stickers.removeStickerFromSet",
-            "stickers.renameStickerSet",
-        ],
-    ),
-    (
-        "advertisements, reports and fact checks",
-        &[
-            "messages.clickSponsoredMessage",
-            "messages.deleteFactCheck",
-            "messages.editFactCheck",
-            "messages.getFactCheck",
-            "messages.getSponsoredMessages",
-            "messages.report",
-            "messages.reportMessagesDelivery",
-            "messages.reportSpam",
-            "messages.reportSponsoredMessage",
-            "messages.viewSponsoredMessage",
-        ],
-    ),
-    (
-        "text helpers and voice: translation, transcription, AI",
-        &[
-            "messages.composeRichMessageWithAI",
-            "messages.getRichMessage",
-            "messages.getWebPage",
-            "messages.rateTranscribedAudio",
-            "messages.transcribeAudio",
-            "messages.translateRichMessage",
-            "messages.translateText",
-        ],
-    ),
-    (
-        "what a list or a box shows when it opens",
-        &[
-            "messages.getAvailableReactions",
-            "messages.getDefaultTagReactions",
-            "messages.getExtendedMedia",
-            "messages.getMessageReadParticipants",
-            "messages.getMessagesReactions",
-            "messages.getMessagesViews",
-            "messages.getOutboxReadDate",
-            "messages.getPeerSettings",
-            "messages.getPollResults",
-            "messages.getSavedReactionTags",
-            "messages.getSearchResultsCalendar",
-            "messages.getTopReactions",
-            "messages.getUnreadMentions",
-            "messages.getUnreadPollVotes",
-            "messages.getUnreadReactions",
-            "messages.search",
-            "messages.searchGlobal",
-        ],
-    ),
-    (
-        "less frequent actions in a chat",
-        &[
-            "messages.editMessage",
-            "messages.readDiscussion",
-            "messages.readMessageContents",
-            "messages.readSavedHistory",
-            "messages.reorderPinnedSavedDialogs",
-            "messages.sendMessage",
-        ],
-    ),
-];
+const OPEN: &[(&str, &[&str])] = &[(
+    "a message a chat is about to show or play, when it is not loaded",
+    &["LiveSession.ensure_history_loaded"],
+)];
 
 thread_local! {
     static STRICT: Cell<bool> = const { Cell::new(false) };
@@ -353,9 +54,35 @@ pub(crate) fn watch_this_thread() {
     drawing_thread::mark(true);
 }
 
+/// Waits without a request in the window, by the function they are in.
+const HARMLESS: &[(&str, &[&str])] = &[
+    (
+        "the data of the session is free in a moment",
+        &["mark_media_read"],
+    ),
+    (
+        "asked of the session itself",
+        &[
+            "init_channel_pts",
+            "seed_updates_pts",
+            "updates_channel_pts",
+            "updates_common_pts",
+        ],
+    ),
+    ("the program closes, with a time limit", &["finish_drafts"]),
+    (
+        "called by the threads that play a file; the tests call them too",
+        &["download_all", "read_range"],
+    ),
+];
+
 /// `messages.sendVote` for `tg_tl::generated::functions::messages::SendVote`.
+///
+/// A wait without a request of its own ([`drawing_thread::watched`]) is named after the function it
+/// was written in.
 fn short_name(request: &str) -> String {
-    let mut parts = request.rsplit("::");
+    let request = &without_types(request);
+    let mut parts = request.rsplit("::").filter(|part| !part.is_empty());
     let name = parts.next().unwrap_or_default();
     let mut letters = name.chars();
     let name: String = letters
@@ -370,12 +97,40 @@ fn short_name(request: &str) -> String {
     }
 }
 
+/// `a::Session::load` for `<a::Session>::load<B, C>::{{closure}}`.
+fn without_types(name: &str) -> String {
+    let name = name.trim_end_matches("::{{closure}}");
+    // The type a method belongs to.
+    let (owner, rest) = match name.strip_prefix('<').and_then(|n| n.rsplit_once(">::")) {
+        Some((owner, rest)) if !rest.contains('>') => (owner, format!("::{rest}")),
+        _ => ("", name.to_owned()),
+    };
+    let plain = |name: &str| {
+        let mut depth = 0_i32;
+        let mut plain = String::new();
+        for letter in name.chars() {
+            match letter {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                _ if depth == 0 => plain.push(letter),
+                _ => {}
+            }
+        }
+        plain
+    };
+    plain(owner.split(" as ").next().unwrap_or_default()) + &plain(&rest)
+}
+
 fn is_open(name: &str) -> bool {
     OPEN.iter().any(|(_, names)| names.contains(&name))
 }
 
 fn refuse(request: &'static str) {
     let name = short_name(request);
+    let function = name.rsplit('.').next().unwrap_or_default();
+    if HARMLESS.iter().any(|(_, names)| names.contains(&function)) {
+        return;
+    }
     assert!(
         !STRICT.get() && is_open(&name),
         "the thread that draws the window waits for {name}: send it in the background"
@@ -409,7 +164,8 @@ pub(crate) fn in_background<T: Send>(ask: impl FnOnce() -> T + Send) -> T {
 /// request, and once more after the answer.
 pub(crate) fn once_loaded<T>(live: &crate::LiveSession, read: impl Fn() -> T) -> T {
     let _ = read();
-    assert!(live.wait_for_lists(std::time::Duration::from_secs(20)));
+    let limit = std::time::Duration::from_secs(20);
+    assert!(live.wait_for_lists(limit) && live.wait_settings_reads(limit));
     read()
 }
 
@@ -423,6 +179,45 @@ mod tests {
             short_name("tg_tl::generated::functions::messages::SendVote"),
             "messages.sendVote"
         );
+    }
+
+    #[test]
+    fn a_wait_without_a_request_is_named_after_its_function() {
+        for (name, short) in [
+            ("a::chatlists::load::{{closure}}", "chatlists.load"),
+            (
+                "a::chatlists::load<b::C, d::E<f::G>>::{{closure}}",
+                "chatlists.load",
+            ),
+            (
+                "<a::session::LiveSession>::load::{{closure}}",
+                "LiveSession.load",
+            ),
+            (
+                "<a::Files<b::C> as d::Reads>::read_range::{{closure}}",
+                "Files.read_range",
+            ),
+            (
+                "a::upload::<impl a::LiveSession>::send::{{closure}}",
+                "upload.send",
+            ),
+        ] {
+            assert_eq!(short_name(name), short);
+        }
+    }
+
+    /// The request is sent by a task of the runtime: only the wait for the task is seen here.
+    #[test]
+    #[should_panic(expected = "waits for tests.")]
+    fn a_request_that_a_task_sends_is_a_wait_too() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        while_drawing(|| {
+            crate::media::block_on_runtime(runtime.handle(), async {
+                let task = tokio::spawn(tokio::time::sleep(std::time::Duration::from_millis(50)));
+                task.await
+            })
+        })
+        .expect("the task");
     }
 
     #[test]
@@ -441,7 +236,7 @@ mod tests {
     #[test]
     fn requests_of_the_background_and_open_ones_are_let_through() {
         watch_this_thread();
-        drawing_thread::waits_for("functions::account::GetPassword");
+        drawing_thread::waits_for("session::LiveSession::ensure_history_loaded");
         let other = std::thread::spawn(|| drawing_thread::waits_for("functions::x::Y"));
         other.join().expect("a thread that does not draw may wait");
     }

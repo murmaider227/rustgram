@@ -216,17 +216,6 @@ fn render_frame(
     assert!(live.flush_background_rpcs(std::time::Duration::from_secs(10)));
 }
 
-fn wait_for_generation_above(live: &LiveSession, baseline: u64) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while live.bridge_state().generation() <= baseline {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for LiveRuntimeBridge generation to advance past {baseline}"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
 fn start_live_fixture(
     initial_pts: i32,
 ) -> (
@@ -329,10 +318,22 @@ fn short_message(id: i32, out: bool, pts: i32, text: &str) -> tl_enums::Updates 
     })
 }
 
-fn push_and_wait(rpc: &FakeRpcClient, live: &LiveSession, update: tl_enums::Updates) {
-    let gen_before = live.bridge_state().generation();
+/// Pushes the message `id` and renders from `time` on until the open chat has it.
+fn push_and_show(
+    rpc: &FakeRpcClient,
+    shown: (&Context, &mut HistoryWidget, &mut LiveSession, PeerId),
+    (time, focused): (f64, bool),
+    id: i32,
+    update: tl_enums::Updates,
+) {
+    let (ctx, widget, live, peer) = shown;
     rpc.push_update(update);
-    wait_for_generation_above(live, gen_before);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !widget.inner().messages().iter().any(|m| m.id == MsgId(id)) {
+        assert!(Instant::now() < deadline, "message #{id} did not come in");
+        std::thread::sleep(Duration::from_millis(5));
+        render_frame(ctx, widget, live, peer, time, focused);
+    }
 }
 
 fn enqueue_read_ok(rpc: &FakeRpcClient) {
@@ -386,9 +387,11 @@ fn a2_covered_chat_sends_no_read_receipt_until_the_user_can_see_it() {
 
     // A box, layer or the media viewer covers the chat (the window sets the flag each frame).
     widget.inner_mut().set_marking_as_read(false);
-    push_and_wait(
+    push_and_show(
         &rpc,
-        &live,
+        (&ctx, &mut widget, &mut live, peer_a),
+        (1.5, true),
+        11,
         short_message(11, false, 101, "Arrived under a box"),
     );
     render_frame(&ctx, &mut widget, &mut live, peer_a, 2.0, true);
@@ -435,16 +438,20 @@ fn a3_visible_outgoing_rows_do_not_mark_an_offscreen_incoming_message_read() {
     render_frame(&ctx, &mut widget, &mut live, peer_a, 1.05, false);
 
     // Unread incoming #11, then outgoing #12..#25 sent from another device push it off-screen.
-    push_and_wait(
+    push_and_show(
         &rpc,
-        &live,
+        (&ctx, &mut widget, &mut live, peer_a),
+        (1.5, false),
+        11,
         short_message(11, false, 101, "Unread incoming"),
     );
     for (i, id) in (12..=25).enumerate() {
         let pts = 102 + i32::try_from(i).expect("small");
-        push_and_wait(
+        push_and_show(
             &rpc,
-            &live,
+            (&ctx, &mut widget, &mut live, peer_a),
+            (1.5, false),
+            id,
             short_message(
                 id,
                 true,

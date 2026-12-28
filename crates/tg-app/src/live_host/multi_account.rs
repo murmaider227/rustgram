@@ -1166,6 +1166,10 @@ impl MultiAccountWorkspaceHost {
                 .bridge_state()
                 .drain_session_events();
             for ev in events {
+                entry
+                    .workspace
+                    .live_session()
+                    .settings_changed_elsewhere(&ev);
                 match ev {
                     SessionEvent::Ready => {
                         entry.workspace.live_session_mut().refresh_cached_views();
@@ -1338,6 +1342,10 @@ impl MultiAccountWorkspaceHost {
                 .bridge_state()
                 .drain_session_events();
             for ev in events {
+                entry
+                    .workspace
+                    .live_session()
+                    .settings_changed_elsewhere(&ev);
                 if matches!(ev, SessionEvent::Ready) {
                     entry.workspace.live_session_mut().refresh_cached_views();
                 }

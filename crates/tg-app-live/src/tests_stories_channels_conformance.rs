@@ -801,7 +801,11 @@ fn get_chat_invite_importers_paginates_with_offset_date_and_offset_user_cursors(
     shutdown_live(live, runtime);
 }
 
-fn synthetic_photo_story_item(id: i32, date: i32, expire_date: i32) -> tl_enums::StoryItem {
+pub(super) fn synthetic_photo_story_item(
+    id: i32,
+    date: i32,
+    expire_date: i32,
+) -> tl_enums::StoryItem {
     tl_enums::StoryItem::StoryItem(tl_types::StoryItem {
         pinned: true,
         public: true,
@@ -889,6 +893,8 @@ fn stories_send_reaction_sets_add_to_recent_false() {
     );
     let actions = store.take_actions();
     live.execute_actions(&mut store, actions, NOW_SECS);
+    assert!(live.wait_stories(Duration::from_secs(10)));
+    live.drain_story_updates(&mut store, NOW_SECS);
 
     let calls = rpc.recorded_calls();
     assert_eq!(calls.len(), 1);
@@ -915,6 +921,8 @@ fn stories_send_reaction_sets_add_to_recent_false() {
     store.send_reaction(FullStoryId::new(bob_peer, 77), None);
     let actions = store.take_actions();
     live.execute_actions(&mut store, actions, NOW_SECS);
+    assert!(live.wait_stories(Duration::from_secs(10)));
+    live.drain_story_updates(&mut store, NOW_SECS);
 
     let calls = rpc.recorded_calls();
     assert_eq!(calls.len(), 1);
@@ -961,6 +969,8 @@ fn stories_fail_album_stories_and_fail_albums_recover_on_rpc_error() {
     store.album_ids_load_more(bob_peer, STORIES_ALBUM_ID_SAVED);
     let acts = store.take_actions();
     live.execute_actions(&mut store, acts, NOW_SECS);
+    assert!(live.wait_stories(Duration::from_secs(10)));
+    live.drain_story_updates(&mut store, NOW_SECS);
 
     assert!(store.album_ids_count_known(bob_peer, STORIES_ALBUM_ID_SAVED));
     assert_eq!(store.album_ids_count(bob_peer, STORIES_ALBUM_ID_SAVED), 0);
@@ -988,6 +998,8 @@ fn stories_fail_album_stories_and_fail_albums_recover_on_rpc_error() {
         }),
     );
     live.execute_actions(&mut store, retry_acts, NOW_SECS);
+    assert!(live.wait_stories(Duration::from_secs(10)));
+    live.drain_story_updates(&mut store, NOW_SECS);
 
     // 2. `GetAlbums` succeeds once with hash = 0x1234, then fails -> `fail_albums`
     //    must clear in-flight and reset hash to 0 so the next request sends `hash = 0`
@@ -1003,12 +1015,16 @@ fn stories_fail_album_stories_and_fail_albums_recover_on_rpc_error() {
     store.request_albums(bob_peer);
     let acts = store.take_actions();
     live.execute_actions(&mut store, acts, NOW_SECS);
+    assert!(live.wait_stories(Duration::from_secs(10)));
+    live.drain_story_updates(&mut store, NOW_SECS);
 
     // Second request sends hash 0x1234 and fails.
     rpc.enqueue_rpc_err(tl_fns::stories::GetAlbums::CONSTRUCTOR_ID, 500, "INTERNAL");
     store.request_albums(bob_peer);
     let acts = store.take_actions();
     live.execute_actions(&mut store, acts, NOW_SECS);
+    assert!(live.wait_stories(Duration::from_secs(10)));
+    live.drain_story_updates(&mut store, NOW_SECS);
 
     // Third request must NOT be blocked by stale `request_in_flight` and MUST send `hash = 0`.
     rpc.enqueue_ok(
@@ -1023,6 +1039,8 @@ fn stories_fail_album_stories_and_fail_albums_recover_on_rpc_error() {
         "fail_albums must clear request_in_flight so retry emits GetAlbums"
     );
     live.execute_actions(&mut store, acts, NOW_SECS);
+    assert!(live.wait_stories(Duration::from_secs(10)));
+    live.drain_story_updates(&mut store, NOW_SECS);
 
     let calls = rpc.recorded_calls();
     assert_eq!(calls.len(), 3);

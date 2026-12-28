@@ -8422,6 +8422,61 @@ impl InfoBackend for SharedSessionHandle {
         Ok(st.profile_extras.stories_archive(peer_id, offset_id, limit))
     }
 
+    fn own_profile(&self) -> Option<tg_app_core::info::own_profile::OwnProfile> {
+        let st = self.state.lock().ok()?;
+        let chat = st.build_peer_profile(st.peer(session_peers::SELF)?);
+        Some(st.profile_extras.own_profile(chat, &st.user.name))
+    }
+
+    fn saved_chats(&self, peer_id: PeerId) -> tg_app_core::info::own_profile::SavedChats {
+        let peers = self.all_peers();
+        tg_app_info::info::profile_extras_mock::ProfileExtrasMockStore::saved_chats(peer_id, &peers)
+    }
+
+    fn saved_tags(&self, _peer_id: PeerId) -> Vec<tg_app_core::info::own_profile::SavedTag> {
+        use tg_app_core::info::own_profile::SavedTag;
+        let Ok(st) = self.state.lock() else {
+            return Vec::new();
+        };
+        let tag = |chip: &SearchTagChip| SavedTag {
+            emoji: chip.id.clone(),
+            title: Some(chip.label.clone()),
+            count: chip.count,
+        };
+        st.search_tags.iter().map(tag).collect()
+    }
+
+    fn create_story_album(&mut self, peer_id: PeerId, title: &str) -> Result<i32, String> {
+        self.state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?
+            .profile_extras
+            .create_story_album(peer_id, title)
+    }
+
+    fn update_story_album(
+        &mut self,
+        peer_id: PeerId,
+        album_id: i32,
+        title: Option<&str>,
+        add: &[i32],
+        remove: &[i32],
+    ) -> Result<(), String> {
+        self.state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?
+            .profile_extras
+            .update_story_album(peer_id, album_id, title, add, remove)
+    }
+
+    fn delete_story_album(&mut self, peer_id: PeerId, album_id: i32) -> Result<(), String> {
+        self.state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?
+            .profile_extras
+            .delete_story_album(peer_id, album_id)
+    }
+
     fn peer_story_albums(&self, peer_id: PeerId) -> Result<Vec<ProfileStoryAlbum>, String> {
         let st = self
             .state
@@ -9673,6 +9728,38 @@ impl InfoBackend for MockSession {
     ) -> Result<ProfileStoriesPage, String> {
         self.handle.peer_stories_archive(peer_id, offset_id, limit)
     }
+    fn own_profile(&self) -> Option<tg_app_core::info::own_profile::OwnProfile> {
+        InfoBackend::own_profile(&self.handle)
+    }
+
+    fn saved_chats(&self, peer_id: PeerId) -> tg_app_core::info::own_profile::SavedChats {
+        InfoBackend::saved_chats(&self.handle, peer_id)
+    }
+
+    fn saved_tags(&self, _peer_id: PeerId) -> Vec<tg_app_core::info::own_profile::SavedTag> {
+        InfoBackend::saved_tags(&self.handle, _peer_id)
+    }
+
+    fn create_story_album(&mut self, peer_id: PeerId, title: &str) -> Result<i32, String> {
+        self.handle.create_story_album(peer_id, title)
+    }
+
+    fn update_story_album(
+        &mut self,
+        peer_id: PeerId,
+        album_id: i32,
+        title: Option<&str>,
+        add: &[i32],
+        remove: &[i32],
+    ) -> Result<(), String> {
+        self.handle
+            .update_story_album(peer_id, album_id, title, add, remove)
+    }
+
+    fn delete_story_album(&mut self, peer_id: PeerId, album_id: i32) -> Result<(), String> {
+        self.handle.delete_story_album(peer_id, album_id)
+    }
+
     fn peer_story_albums(&self, peer_id: PeerId) -> Result<Vec<ProfileStoryAlbum>, String> {
         self.handle.peer_story_albums(peer_id)
     }
@@ -10408,11 +10495,12 @@ impl SettingsBackend for SharedSessionHandle {
         st.settings_store.confirm_recovery_email(code)
     }
 
-    fn cancel_recovery_email(&mut self) -> CloudPasswordState {
-        self.state
+    fn cancel_recovery_email(&mut self) -> Result<CloudPasswordState, CloudPasswordError> {
+        let mut st = self
+            .state
             .lock()
-            .map(|mut st| st.settings_store.cancel_recovery_email())
-            .unwrap_or_default()
+            .map_err(|_| CloudPasswordError::InvalidCode)?;
+        st.settings_store.cancel_recovery_email()
     }
 
     fn disable_cloud_password(
@@ -10536,13 +10624,12 @@ impl SettingsBackend for SharedSessionHandle {
         Ok(folder)
     }
 
-    fn delete_folder(&mut self, id: i32) -> bool {
-        let Ok(mut st) = self.state.lock() else {
-            return false;
-        };
+    fn delete_folder(&mut self, id: i32) -> Result<(), String> {
+        let gone = || "The folder is gone.".to_owned();
+        let mut st = self.state.lock().map_err(|_| gone())?;
         let before = st.folders.len();
         st.folders.retain(|f| f.id != id);
-        st.folders.len() < before
+        (st.folders.len() < before).then_some(()).ok_or_else(gone)
     }
 
     fn reorder_folders(&mut self, ids: &[i32]) {
@@ -10550,13 +10637,16 @@ impl SettingsBackend for SharedSessionHandle {
         DialogsBackend::reorder_folders(self, &filter_ids);
     }
 
-    fn accept_suggested_folder(&mut self, index: usize) -> Option<SettingsChatFolder> {
-        let mut st = self.state.lock().ok()?;
+    fn accept_suggested_folder(&mut self, index: usize) -> Result<SettingsChatFolder, String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?;
         let mut folder = st.settings_store.accept_suggested_folder(index)?;
         let max_id = st.folders.iter().map(|f| f.id).max().unwrap_or(5);
         folder.id = max_id + 1;
         st.folders.push(folder.clone());
-        Some(folder)
+        Ok(folder)
     }
 
     fn export_folder_invite_link(
@@ -10937,7 +11027,7 @@ impl SettingsBackend for MockSession {
     ) -> Result<CloudPasswordState, CloudPasswordError> {
         self.handle.confirm_recovery_email(code)
     }
-    fn cancel_recovery_email(&mut self) -> CloudPasswordState {
+    fn cancel_recovery_email(&mut self) -> Result<CloudPasswordState, CloudPasswordError> {
         self.handle.cancel_recovery_email()
     }
     fn disable_cloud_password(
@@ -10985,13 +11075,13 @@ impl SettingsBackend for MockSession {
     fn save_folder(&mut self, folder: SettingsChatFolder) -> Result<SettingsChatFolder, String> {
         self.handle.save_folder(folder)
     }
-    fn delete_folder(&mut self, id: i32) -> bool {
+    fn delete_folder(&mut self, id: i32) -> Result<(), String> {
         self.handle.delete_folder(id)
     }
     fn reorder_folders(&mut self, ids: &[i32]) {
         SettingsBackend::reorder_folders(&mut self.handle, ids);
     }
-    fn accept_suggested_folder(&mut self, index: usize) -> Option<SettingsChatFolder> {
+    fn accept_suggested_folder(&mut self, index: usize) -> Result<SettingsChatFolder, String> {
         self.handle.accept_suggested_folder(index)
     }
     fn export_folder_invite_link(
@@ -12452,14 +12542,9 @@ impl PaymentsBackend for MockSession {
     }
     fn send_star_gift(
         &mut self,
-        gift_id: u64,
-        recipient: &str,
-        message: &str,
-        hide_name: bool,
-        include_upgrade: bool,
+        order: &tg_app_core::payments::backend::GiftOrder,
     ) -> Result<String, String> {
-        self.payments
-            .send_star_gift(gift_id, recipient, message, hide_name, include_upgrade)
+        self.payments.send_star_gift(order)
     }
     fn apply_received_gift_action(
         &mut self,

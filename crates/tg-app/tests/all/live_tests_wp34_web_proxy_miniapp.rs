@@ -6,6 +6,7 @@
 //!
 //! Uses local loopback fake servers and an in-process `FakeRpcClient` only; zero real network access.
 
+use crate::send_wait::wait_asked;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
@@ -68,6 +69,14 @@ use tg_app::window::deep_links::{
 // ============================================================================
 
 type ResponseEntry = (u32, Result<Vec<u8>, InvocationError>);
+
+/// One frame of the main window with the Mini App beside it.
+fn frame(host: &mut AppWebViewHost) {
+    let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
+        host.update_and_render(ui.ctx(), Default::default());
+    });
+    out.textures_delta.clear();
+}
 
 #[derive(Clone)]
 struct FakeRpcClient {
@@ -744,6 +753,8 @@ fn mini_app_confirm_prepared_message_invokes_live_rpc_and_sends_inline_result() 
         source_url: "https://bot.example/app".to_owned(),
     };
     let _ = win.handle_web_message(&msg, &palette, &mut live, &external, &clipboard, now);
+    wait_asked(&live);
+    win.take_answers();
 
     let modal = win
         .promote_pending_modal_headless()
@@ -791,7 +802,9 @@ fn mini_app_confirm_prepared_message_invokes_live_rpc_and_sends_inline_result() 
 
     // Choose recipient and confirm "send" -> invokes `messages.sendInlineBotResult`.
     assert!(win.set_prepared_message_recipient(chosen_peer, chosen_title));
-    let app_events = win.resolve_active_modal("send", &mut live, &external, now);
+    let mut app_events = win.resolve_active_modal("send", &mut live, &external, now);
+    wait_asked(&live);
+    app_events.extend(win.take_answers());
     assert_eq!(
         app_events,
         vec![AppWebViewEvent::PreparedMessageSent {
@@ -834,6 +847,8 @@ fn mini_app_confirm_prepared_message_invokes_live_rpc_and_sends_inline_result() 
         &clipboard,
         now,
     );
+    wait_asked(&live);
+    win.take_answers();
     assert!(win.promote_pending_modal_headless().is_none());
     let fail_events = win.drain_emitted_host_events();
     assert!(fail_events.contains(&HostEvent::PreparedMessageFailed {
@@ -903,6 +918,8 @@ fn bot_local_storage_persists_per_bot_and_per_account_in_tdata_across_reloads() 
         theme_params_json: "{}".to_owned(),
     });
     let mut backend1_mut = live1.clone();
+    wait_asked(&live1);
+    frame(&mut host1);
     {
         let win = host1.mini_app_mut().expect("mini app open");
         let save_theme = WebMessage {
@@ -982,6 +999,8 @@ fn bot_local_storage_persists_per_bot_and_per_account_in_tdata_across_reloads() 
         theme_params_json: "{}".to_owned(),
     });
     {
+        wait_asked(&live1);
+        frame(&mut host1_reloaded);
         let win = host1_reloaded.mini_app_mut().expect("reloaded mini app");
         assert_eq!(win.bot_storage().read(bot_id, "theme"), Some("night"));
         assert_eq!(win.bot_storage().read(bot_id, "draft"), Some("hello-tdata"));
@@ -1023,6 +1042,8 @@ fn bot_local_storage_persists_per_bot_and_per_account_in_tdata_across_reloads() 
         theme_params_json: "{}".to_owned(),
     });
     {
+        wait_asked(&live2);
+        frame(&mut host2);
         let win2 = host2.mini_app_mut().expect("account 2 mini app");
         assert_eq!(win2.bot_storage().read(bot_id, "theme"), None);
         assert_eq!(win2.bot_storage().read(bot_id, "draft"), None);
@@ -1319,6 +1340,7 @@ impl Page {
             &NoopClipboard::default(),
             now,
         );
+        self.answered();
         let asked = self.window.promote_pending_modal_headless().is_some();
         assert_eq!(asked, button.is_some(), "{event}: a box");
         if let Some(button) = button {
@@ -1332,6 +1354,13 @@ impl Page {
         let _ = self
             .window
             .resolve_active_modal(button, &mut self.live, &NoopExternalOpener, now);
+        self.answered();
+    }
+
+    /// The server has answered, and the next frame takes it.
+    fn answered(&mut self) {
+        wait_asked(&self.live);
+        self.window.take_answers();
     }
 
     fn refuse(&self, ctor: u32, name: &str) {
@@ -1550,6 +1579,9 @@ fn a_file_of_a_page_is_loaded_after_the_page_is_closed() {
         fullscreen: false,
         theme_params_json: "{}".to_owned(),
     });
+    // The next frame opens what the server allowed.
+    wait_asked(&live);
+    frame(&mut host);
     let window = host.mini_app_mut().expect("the page");
     let file = json!({ "url": format!("http://{address}/a"), "file_name": "a.txt" });
     let message = WebMessage {
@@ -1565,6 +1597,8 @@ fn a_file_of_a_page_is_loaded_after_the_page_is_closed() {
         &NoopClipboard::default(),
         now,
     );
+    wait_asked(&live);
+    window.take_answers();
     assert!(window.promote_pending_modal_headless().is_some());
     let _ = window.resolve_active_modal("download", &mut live, &NoopExternalOpener, now);
     let path = window.bot_downloads().list(777_170)[0].path.clone();
@@ -1579,12 +1613,8 @@ fn a_file_of_a_page_is_loaded_after_the_page_is_closed() {
     let done = AppWebViewEvent::Toast {
         message: "a.txt is downloaded.".to_owned(),
     };
-    let ctx = egui::Context::default();
     loop {
-        let mut out = ctx.run_ui(Default::default(), |ui| {
-            host.update_and_render(ui.ctx(), Default::default());
-        });
-        out.textures_delta.clear();
+        frame(&mut host);
         if host.take_events().contains(&done) {
             break;
         }
@@ -1644,6 +1674,7 @@ fn the_choice_of_a_group_says_that_the_bot_is_added_to_it() {
         &NoopClipboard::default(),
         Instant::now(),
     );
+    page.answered();
     let mut harness = egui_kittest::Harness::builder()
         .with_size(egui::Vec2::new(700.0, 760.0))
         .allow_missing_glyphs()
@@ -1721,6 +1752,7 @@ fn the_question_about_a_file_shows_the_name_it_gets() {
         &NoopClipboard::default(),
         Instant::now(),
     );
+    page.answered();
     let asked = page.window.promote_pending_modal_headless();
     let Some(ActiveMiniAppModal::ConfirmDownloadFile(prompt)) = asked else {
         panic!("no question");
@@ -1787,6 +1819,7 @@ fn the_boxes_of_a_page_show_all_they_say() {
             &NoopClipboard::default(),
             Instant::now(),
         );
+        page.answered();
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(700.0, 760.0))
             .allow_missing_glyphs()

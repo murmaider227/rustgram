@@ -2,7 +2,7 @@
 //! on the caller's thread: they show at once, keep their place in the chat, and a refusal is
 //! reported (TGB-3465, TGB-3202).
 
-use crate::window_waits::{in_background, once_loaded};
+use crate::window_waits::{in_background, once_loaded, while_drawing};
 use std::sync::{Arc, Condvar, Mutex};
 
 use tg_data::{FullMsgId as DataFullMsgId, PeerId as DataPeerId, UserId as DataUserId};
@@ -963,4 +963,57 @@ fn answers_of_every_kind_are_reported_in_the_order_of_the_clicks() {
         reported.len() == clicked.len()
     }));
     assert_eq!(reported, clicked);
+}
+
+/// Tracks of the own list show at once, go out as one album between the texts around them, and a
+/// refusal leaves them as not sent.
+#[test]
+fn music_keeps_its_place_between_the_texts_and_a_refusal_is_told() {
+    let track = |id: i64| tg_app_core::info::backend::SavedMusicTrack {
+        document_id: id,
+        access_hash: id,
+        file_reference: vec![1],
+        title: format!("Track {id}"),
+        performer: "Somebody".to_owned(),
+        duration_secs: 60,
+        size_bytes: 1000,
+        saved_on_profile: true,
+    };
+    let (rpc, _server, mut live) = chat();
+    rpc.set_handler(|_, _| None);
+    rpc.refuse_with(Some("CHAT_WRITE_FORBIDDEN"));
+    rpc.hold();
+    let sent = while_drawing(|| {
+        send_text(&mut live, "before");
+        let sent = live.send_saved_music(user(), &[track(1), track(2)]);
+        send_text(&mut live, "after");
+        sent.expect("two pending messages")
+    });
+    assert_eq!(sent.len(), 2);
+    let pending = shown(&live);
+    let place = |id| pending.iter().position(|(shown, _)| *shown == id);
+    assert!(place(sent[0].id).is_some() && place(sent[0].id) < place(sent[1].id));
+    rpc.answer();
+    let sends = || -> Vec<u32> {
+        use tl_fns::messages as m;
+        let mut all = rpc.constructors();
+        all.retain(|ctor| {
+            [
+                m::SendMessage::CONSTRUCTOR_ID,
+                m::SendMultiMedia::CONSTRUCTOR_ID,
+            ]
+            .contains(ctor)
+        });
+        all
+    };
+    assert!(wait_until(|| sends().len() == 3), "{:?}", sends());
+    assert_eq!(sends()[1], tl_fns::messages::SendMultiMedia::CONSTRUCTOR_ID);
+    let failed = |live: &LiveSession| {
+        let shown = shown(live);
+        sent.iter().all(|m| shown.contains(&(m.id, true)))
+    };
+    assert!(wait_until(|| {
+        let _ = live.drain_history_updates(user());
+        failed(&live)
+    }));
 }

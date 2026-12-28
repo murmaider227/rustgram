@@ -261,7 +261,7 @@ pub(crate) fn check_username(
         && to_data_peer(pid).is_user()
     {
         return match SettingsBackend::check_username(live, username) {
-            UsernameStatus::Empty => UsernameAvailability::Empty,
+            UsernameStatus::Empty | UsernameStatus::Unknown => UsernameAvailability::Empty,
             UsernameStatus::Available | UsernameStatus::Current => UsernameAvailability::Available,
             UsernameStatus::Taken => UsernameAvailability::Occupied,
             UsernameStatus::TooShort => UsernameAvailability::TooShort,

@@ -126,11 +126,11 @@ pub fn format_recent_call_status(
     grouped_count: usize,
     duration_secs: Option<i64>,
 ) -> String {
-    let clock = format!("{hour:02}:{minute:02}");
+    let clock = tg_app_core::dates::time_of_day(hour.into(), minute.into());
     let time_part = match days_ago {
         0 => tr::lng_call_box_status_today(&clock),
         1 => tr::lng_call_box_status_yesterday(&clock),
-        d => tr::lng_call_box_status_date(&tr::lng_days(i64::from(d)), &clock),
+        d => tr::lng_call_box_status_date(&tg_app_core::dates::days_ago(d), &clock),
     };
     let with_duration = match duration_secs {
         Some(secs) if secs > 0 => {

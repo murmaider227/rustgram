@@ -10,7 +10,9 @@ use tg_ui::stand_in::{Colors, RoundButtonStyle};
 use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::RoundButton;
 
-use super::backend::{NotificationEventsSettings, ReactionsNotifyFrom, SettingsBackend};
+use super::backend::{
+    NotificationEventsSettings, ReactionsNotifyFrom, SettingsBackend, SettingsRead,
+};
 use super::widgets::{
     SettingsIconKind, settings_card, settings_divider, settings_radio_row,
     settings_split_toggle_row, settings_toggle_row, subsection_title,
@@ -92,6 +94,11 @@ pub fn render_notifications_reactions_section(
 ) -> Option<String> {
     let mut events = backend.notification_events();
     let mut changed = false;
+    if let Some(text) = super::work::missing(backend, SettingsRead::NotificationEvents) {
+        // Nothing of this page can be changed before the server has told it.
+        super::widgets::settings_divider(ui, Some(&text), colors);
+        return None;
+    }
 
     // 1. "Notify me about" split toggle rows (`Messages` and `Poll votes`).
     subsection_title(ui, &tr::lng_notification_reactions_notify_about(), colors);

@@ -589,6 +589,8 @@ pub struct CreditsHistoryEntry {
     pub bare_gift_sticker_id: DocumentId,
     /// Sender/actor peer ID for incoming reactions / paid media / paid messages.
     pub actor_id: PeerId,
+    /// The kind of the gift (`0` if none).
+    pub gift_id: u64,
     /// Parsed unique gift metadata, if this transaction involved a collectible gift.
     pub unique_gift: Option<UniqueGift>,
     /// Affiliate program payout amount.
@@ -1033,6 +1035,7 @@ pub fn stars_transaction_from_tl(
             .as_ref()
             .map(|g| g.sticker_document_id)
             .unwrap_or(DocumentId::ZERO),
+        gift_id: parsed_gift.as_ref().map_or(0, |g| g.id),
         actor_id: if save_actor_id {
             tx_peer_id
         } else {

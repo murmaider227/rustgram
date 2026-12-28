@@ -167,6 +167,47 @@ pub struct SaveCloudThemeBoxState {
     pub cloud_connected: bool,
     /// Inline validation error or status notice.
     pub status_message: Option<String>,
+    /// The number of the save that is not answered yet: the form is locked.
+    pub saving: Option<u64>,
+}
+
+/// A theme on its way to the server.
+pub(super) struct CloudSave {
+    /// The theme that changes: its id and access hash. `None`: a new one.
+    existing: Option<(u64, u64)>,
+    title: String,
+    slug: String,
+    package: Vec<u8>,
+    /// The colors that were packed.
+    palette_content: Vec<u8>,
+}
+
+impl CloudSave {
+    /// Uploads and publishes it (`account.uploadTheme`, then `account.createTheme` or
+    /// `account.updateTheme`).
+    pub fn send(&self, backend: &dyn ThemesBackend) -> Result<CloudThemeRecord, String> {
+        let file_name = format!("{}.tdesktop-theme", self.slug);
+        match self.existing {
+            Some((theme_id, access_hash)) => backend.update_theme(&CloudThemeUpdateRequest {
+                theme_id,
+                access_hash,
+                slug: Some(self.slug.clone()),
+                title: Some(self.title.clone()),
+                theme_bytes: Some(self.package.clone()),
+                thumb_bytes: None,
+                file_name,
+                settings: Vec::new(),
+            }),
+            None => backend.create_theme(&CloudThemeCreateRequest {
+                slug: self.slug.clone(),
+                title: self.title.clone(),
+                theme_bytes: Some(self.package.clone()),
+                thumb_bytes: None,
+                file_name,
+                settings: Vec::new(),
+            }),
+        }
+    }
 }
 
 /// Active color editing session inside [`ThemeEditorState`].
@@ -190,10 +231,8 @@ pub struct ThemeEditorOutput {
     /// theme?" before keeping it (TGB-2984).
     pub imported: Option<Box<LoadedTheme>>,
     /// User clicked "Save Cloud Theme" while connected to a live [`crate::themes::ThemesBackend`]
-    /// without a backend reference passed directly to [`ThemeEditorState::show_with_backend`].
+    /// (the studio sends it).
     pub save_cloud_requested: bool,
-    /// Newly created or updated cloud theme record when saved directly via [`ThemesBackend`].
-    pub saved_cloud_theme: Option<CloudThemeRecord>,
     /// Transient toast notification to display.
     pub toast: Option<String>,
     /// User clicked Close on the editor panel.
@@ -234,6 +273,8 @@ pub struct ThemeEditorState {
     undo_stack: Vec<Vec<u8>>,
     /// The theme file that was loaded or published last, until the studio takes it.
     imported: Option<Box<LoadedTheme>>,
+    /// The theme that was published from here last.
+    published: u64,
 }
 
 impl ThemeEditorState {
@@ -273,6 +314,7 @@ impl ThemeEditorState {
             cloud_save: SaveCloudThemeBoxState::default(),
             undo_stack: Vec::new(),
             imported: None,
+            published: 0,
         };
         state.rebuild_rows();
         state
@@ -837,6 +879,10 @@ impl ThemeEditorState {
     /// Opens the "Save as Cloud Theme" dialog with an auto-generated theme name
     /// and slug matching `window_theme_editor_box.cpp`.
     pub fn open_cloud_save_dialog(&mut self, theme_manager: &ThemeManager, seed: u64) {
+        if self.cloud_save.saving.is_some() {
+            self.cloud_save.open = true;
+            return;
+        }
         let accent = theme_manager.palette().window_bg_active;
         let title = if self.cloud.title.is_empty() {
             generate_theme_name(accent, seed)
@@ -862,6 +908,7 @@ impl ThemeEditorState {
             export_as_png: false,
             cloud_connected,
             status_message: None,
+            saving: None,
         };
     }
 
@@ -905,61 +952,66 @@ impl ThemeEditorState {
         Ok((title, slug, zip_bytes))
     }
 
-    /// Validates the cloud save form (`title` + `slug` via `tg_theme::is_good_slug`),
-    /// packs a `.tdesktop-theme` archive, uploads it via `account.uploadTheme`, and publishes
-    /// via `account.createTheme` (for a new cloud theme) or `account.updateTheme` (for an
-    /// existing cloud theme).
+    /// What the cloud save form publishes: the checked form and the packed theme. The form says
+    /// why it cannot be sent.
+    pub(super) fn cloud_save_request(
+        &mut self,
+        theme_manager: &ThemeManager,
+        chat_bg: &mut ChatBackground,
+    ) -> Result<CloudSave, String> {
+        let (title, slug, package) = self.build_cloud_theme_package(theme_manager, chat_bg)?;
+        self.cloud_save.status_message = None;
+        // The theme of somebody else becomes a new one (`creating` in `window_theme_editor_box.cpp`).
+        let is_own = self.cloud.created_by != 0 || self.cloud.id == self.published;
+        Ok(CloudSave {
+            existing: (self.cloud.id != 0 && self.cloud.access_hash != 0 && is_own)
+                .then_some((self.cloud.id, self.cloud.access_hash)),
+            title,
+            slug,
+            package,
+            palette_content: self.palette_content.clone(),
+        })
+    }
+
+    /// The server has the theme `save`.
+    pub(super) fn cloud_saved(&mut self, save: &CloudSave, saved: &CloudThemeRecord) {
+        self.cloud_save.saving = None;
+        self.cloud = saved.theme.clone();
+        self.published = saved.theme.id;
+        // Colors edited meanwhile stay: the next save sends them.
+        if self.palette_content == save.palette_content {
+            let path = tg_theme::cached_theme_path(saved.theme.document_id);
+            self.imported = LoadedTheme::from_file(&save.package, &path, saved.theme.clone())
+                .ok()
+                .map(Box::new);
+        }
+        self.cloud_save.status_message = Some(format!(
+            "Saved cloud theme '{}' (t.me/addtheme/{})",
+            saved.theme.title, saved.theme.slug
+        ));
+    }
+
+    /// The server did not take the theme.
+    pub(super) fn cloud_not_saved(&mut self, raw: &str) {
+        self.cloud_save.saving = None;
+        self.cloud_save.status_message = Some(tg_app_core::user_error::box_error("editor", raw));
+    }
+
+    /// Publishes the edited theme and waits for the answer: for tools. The studio asks away from
+    /// the thread that draws.
     pub fn submit_cloud_save(
         &mut self,
         theme_manager: &ThemeManager,
         chat_bg: &mut ChatBackground,
         backend: &dyn ThemesBackend,
     ) -> Result<CloudThemeRecord, String> {
-        let (title, slug, zip_bytes) = self.build_cloud_theme_package(theme_manager, chat_bg)?;
-        let file_name = format!("{slug}.tdesktop-theme");
-        let package = zip_bytes.clone();
-
-        let saved_res = if self.cloud.id != 0 && self.cloud.access_hash != 0 {
-            backend.update_theme(&CloudThemeUpdateRequest {
-                theme_id: self.cloud.id,
-                access_hash: self.cloud.access_hash,
-                slug: Some(slug),
-                title: Some(title),
-                theme_bytes: Some(zip_bytes),
-                thumb_bytes: None,
-                file_name,
-                settings: Vec::new(),
-            })
-        } else {
-            backend.create_theme(&CloudThemeCreateRequest {
-                slug,
-                title,
-                theme_bytes: Some(zip_bytes),
-                thumb_bytes: None,
-                file_name,
-                settings: Vec::new(),
-            })
-        };
-
-        match saved_res {
-            Ok(saved) => {
-                self.cloud = saved.theme.clone();
-                let path = tg_theme::cached_theme_path(saved.theme.document_id);
-                self.imported = LoadedTheme::from_file(&package, &path, saved.theme.clone())
-                    .ok()
-                    .map(Box::new);
-                self.cloud_save.status_message = Some(format!(
-                    "Saved cloud theme '{}' (t.me/addtheme/{})",
-                    saved.theme.title, saved.theme.slug
-                ));
-                Ok(saved)
-            }
-            Err(err) => {
-                self.cloud_save.status_message =
-                    Some(tg_app_core::user_error::box_error("editor", &err));
-                Err(err)
-            }
+        let save = self.cloud_save_request(theme_manager, chat_bg)?;
+        let result = save.send(backend);
+        match &result {
+            Ok(saved) => self.cloud_saved(&save, saved),
+            Err(raw) => self.cloud_not_saved(raw),
         }
+        result
     }
 
     /// Builds a [`ThemeInstance`] snapshot of the current editor state (for live preview cards).
@@ -984,18 +1036,6 @@ impl ThemeEditorState {
         theme_manager: &mut ThemeManager,
         chat_bg: &mut ChatBackground,
     ) -> ThemeEditorOutput {
-        self.show_with_backend(ui, theme_manager, chat_bg, None)
-    }
-
-    /// Renders the complete live theme editor UI panel (`Window::Theme::Editor`) with an optional
-    /// live [`ThemesBackend`] for direct `account.uploadTheme` + `createTheme`/`updateTheme` saves.
-    pub fn show_with_backend(
-        &mut self,
-        ui: &mut Ui,
-        theme_manager: &mut ThemeManager,
-        chat_bg: &mut ChatBackground,
-        backend: Option<&dyn ThemesBackend>,
-    ) -> ThemeEditorOutput {
         let mut out = ThemeEditorOutput::default();
         let palette_snap = theme_manager.palette().clone();
         let colors: &dyn Colors = &palette_snap;
@@ -1016,7 +1056,7 @@ impl ThemeEditorState {
 
         // Keyboard navigation (Up/Down/Enter/Escape)
         if self.active_edit.is_none() {
-            if ui.input(|i| i.key_pressed(Key::Escape)) && !self.search_query.is_empty() {
+            if !self.search_query.is_empty() && tg_ui::over::back_here(ui.ctx()) {
                 self.search_query.clear();
             }
             if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
@@ -1025,7 +1065,7 @@ impl ThemeEditorState {
             if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
                 self.step_selection(-1);
             }
-        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+        } else if tg_ui::over::back_here(ui.ctx()) {
             self.cancel_active_edit(theme_manager);
             out.palette_changed = true;
         }
@@ -1255,7 +1295,8 @@ impl ThemeEditorState {
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
-                            let is_live = backend.is_some() || self.cloud_save.cloud_connected;
+                            let is_live = self.cloud_save.cloud_connected;
+                            let is_saving = self.cloud_save.saving.is_some();
                             let heading = if is_live {
                                 if self.cloud.id != 0 {
                                     "Update Cloud Theme"
@@ -1272,24 +1313,29 @@ impl ThemeEditorState {
                                     .color(bold_fg),
                             );
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Title:").size(12.0).color(sub_fg));
-                                ui.text_edit_singleline(&mut self.cloud_save.title);
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("t.me/addtheme/")
-                                        .size(12.0)
-                                        .color(sub_fg),
-                                );
-                                ui.text_edit_singleline(&mut self.cloud_save.slug);
-                            });
-                            ui.horizontal(|ui| {
-                                ui.checkbox(
-                                    &mut self.cloud_save.tiled_background,
-                                    "Tile background",
-                                );
-                                ui.checkbox(&mut self.cloud_save.export_as_png, "Encode PNG");
+                            ui.scope(|ui| {
+                                crate::settings::work::lock_fields(ui, is_saving);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Title:").size(12.0).color(sub_fg),
+                                    );
+                                    ui.text_edit_singleline(&mut self.cloud_save.title);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("t.me/addtheme/")
+                                            .size(12.0)
+                                            .color(sub_fg),
+                                    );
+                                    ui.text_edit_singleline(&mut self.cloud_save.slug);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut self.cloud_save.tiled_background,
+                                        "Tile background",
+                                    );
+                                    ui.checkbox(&mut self.cloud_save.export_as_png, "Encode PNG");
+                                });
                             });
                             if let Some(ref msg) = self.cloud_save.status_message {
                                 ui.label(egui::RichText::new(msg).size(11.5).color(active_text));
@@ -1302,24 +1348,12 @@ impl ThemeEditorState {
                                     } else {
                                         "Save Cloud Theme"
                                     };
-                                    if ui.button(btn_lbl).clicked() {
-                                        if let Some(be) = backend {
-                                            match self.submit_cloud_save(theme_manager, chat_bg, be)
-                                            {
-                                                Ok(saved) => {
-                                                    out.toast = Some(format!(
-                                                        "Saved cloud theme '{}' (t.me/addtheme/{})",
-                                                        saved.theme.title, saved.theme.slug
-                                                    ));
-                                                    out.saved_cloud_theme = Some(saved);
-                                                }
-                                                Err(err) => {
-                                                    out.toast = tg_app_core::user_error::save_cloud_theme(&err).into_text();
-                                                }
-                                            }
-                                        } else {
-                                            out.save_cloud_requested = true;
-                                        }
+                                    let save = ui.add_enabled(!is_saving, egui::Button::new(btn_lbl));
+                                    if is_saving {
+                                        ui.add(egui::Spinner::new().size(16.0).color(active_text));
+                                    }
+                                    if save.clicked() {
+                                        out.save_cloud_requested = true;
                                     }
                                 } else if ui.button("Prepare Local Package").clicked() {
                                     match self.build_cloud_theme_package(theme_manager, chat_bg) {

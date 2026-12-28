@@ -866,6 +866,7 @@ fn item8_delete_topic_and_saved_history_feed_affected_history_pts() {
 
 #[test]
 fn item9_edit_forum_topic_omits_general_icon_and_ignores_topic_not_modified() {
+    let _background = crate::window_waits::as_background();
     let (rpc, mut live) = build_live_session();
     let forum_peer = PeerId(DataPeerId::from_channel(ChannelId(500)).0);
 
@@ -932,6 +933,7 @@ fn item9_edit_forum_topic_omits_general_icon_and_ignores_topic_not_modified() {
 
 #[test]
 fn item10_quick_replies_hash_and_quick_reply_messages_hash_and_cooldown() {
+    let _background = crate::window_waits::as_background();
     let (rpc, live) = build_live_session();
     let tl_self = tl_enums::Peer::User(tl_types::PeerUser { user_id: 100 });
 
@@ -1061,6 +1063,7 @@ fn item10_quick_replies_hash_and_quick_reply_messages_hash_and_cooldown() {
 
 #[test]
 fn item11_messages_search_sends_saved_reaction_and_applies_topics_and_pts() {
+    let _background = crate::window_waits::as_background();
     let (rpc, live) = build_live_session();
     let self_peer = PeerId(DataPeerId::from_user(DataUserId(100)).0);
     let forum_peer = PeerId(DataPeerId::from_channel(ChannelId(500)).0);
@@ -1211,6 +1214,7 @@ fn item11_messages_search_sends_saved_reaction_and_applies_topics_and_pts() {
 
 #[test]
 fn item12_search_public_posts_continues_without_next_rate_until_empty() {
+    let _background = crate::window_waits::as_background();
     let (rpc, live) = build_live_session();
     let tl_forum = tl_enums::Peer::Channel(tl_types::PeerChannel { channel_id: 500 });
 
@@ -1317,6 +1321,7 @@ fn item12_search_public_posts_continues_without_next_rate_until_empty() {
 
 #[test]
 fn item13_global_media_search_sends_folder_id_zero() {
+    let _background = crate::window_waits::as_background();
     let (rpc, live) = build_live_session();
 
     rpc.enqueue_ok(
@@ -1350,6 +1355,7 @@ fn item13_global_media_search_sends_folder_id_zero() {
 
 #[test]
 fn item14_saved_reaction_tags_resets_hash_to_zero_on_error() {
+    let _background = crate::window_waits::as_background();
     let (rpc, live) = build_live_session();
 
     // 1. First fetch succeeds and stores non-zero hash `0x1234_5678`.
@@ -1403,6 +1409,7 @@ fn item14_saved_reaction_tags_resets_hash_to_zero_on_error() {
 
 #[test]
 fn quick_replies_follow_changes_made_on_another_device() {
+    let _background = crate::window_waits::as_background();
     let (rpc, live) = build_live_session();
     let tl_self = tl_enums::Peer::User(tl_types::PeerUser { user_id: 100 });
     let message = |text: &str| {

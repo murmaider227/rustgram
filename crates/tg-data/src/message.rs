@@ -2055,6 +2055,19 @@ impl ReplyMarkup {
     }
 }
 
+/// The fact check of a post (`MessageFactcheck`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MessageFactcheck {
+    /// The country the note is for.
+    pub country: Option<String>,
+    /// The note, unless [`Self::need_check`].
+    pub text: Option<crate::TextWithEntities>,
+    /// Another number, another note.
+    pub hash: i64,
+    /// The note has to be asked for (`messages.getFactCheck`).
+    pub need_check: bool,
+}
+
 /// Domain model of a Telegram message (`HistoryItem` model layer).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -2112,6 +2125,8 @@ pub struct Message {
     /// The server's restriction reasons; while one applies, `content` holds its text
     /// ([`Message::set_restrictions`]).
     pub restrictions: Option<Box<crate::session::MessageRestrictions>>,
+    /// The fact check of a post (`HistoryMessageFactcheck`).
+    pub factcheck: Option<Box<MessageFactcheck>>,
 }
 
 impl Message {
@@ -2156,6 +2171,7 @@ impl Message {
             paid_message_stars: None,
             reply_markup: None,
             restrictions: None,
+            factcheck: None,
             saved_peer_id: None,
         }
     }
@@ -2198,6 +2214,7 @@ impl Message {
             paid_message_stars: None,
             reply_markup: None,
             restrictions: None,
+            factcheck: None,
             saved_peer_id: None,
         }
     }

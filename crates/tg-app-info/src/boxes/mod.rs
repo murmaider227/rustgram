@@ -60,7 +60,7 @@ pub mod verify_peers;
 pub mod waits;
 pub mod welcome_messages;
 
-use egui::{Align2, Area, CornerRadius, CursorIcon, Id, Key, Order, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Align2, Area, CornerRadius, CursorIcon, Id, Order, Pos2, Rect, Sense, Ui, Vec2};
 use tg_lang::tr;
 use tg_ui::anim::{SimpleAnimation, Transition, interpolate_f32, with_alpha};
 use tg_ui::fonts::font_id_from_style;
@@ -831,7 +831,6 @@ impl BoxHost {
             entry.kind.follow_migration(&*backend);
         }
 
-        let escape_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
         let current_frame = ctx.cumulative_frame_nr();
         let contacts = backend.contacts();
         let all_peers = backend.all_peers();
@@ -851,9 +850,15 @@ impl BoxHost {
         let mut body_refresh_modal = false;
         let mut body_should_pop = false;
 
+        let mut step_back = false;
         let top_idx = self.stack.len() - 1;
         for (idx, entry) in self.stack.iter_mut().enumerate() {
             let is_top = idx == top_idx;
+            let over = tg_ui::over::Over::page(ctx, ("tg_boxhost_card", idx, &entry.id));
+            if is_top {
+                step_back = over.back();
+                outside_clicked = over.beside(outside_clicked);
+            }
             tg_ui::widgets::input_field::cover_fields(ctx, !is_top);
             let progress = entry.enter_anim.sample(now, 1.0);
             if entry.enter_anim.animating() {
@@ -1163,7 +1168,7 @@ impl BoxHost {
             && let Some(top) = self.stack.last()
             && current_frame > top.opened_frame
         {
-            let should_close = escape_pressed
+            let should_close = step_back
                 || (outside_clicked
                     && ctx
                         .pointer_interact_pos()
@@ -1182,11 +1187,8 @@ impl BoxHost {
             triggered_action = Some((top.id.clone(), action));
         }
 
-        if let Some(lang_id) = language_changed
-            && backend.set_language(&lang_id).is_ok()
-        {
-            events.push(BoxEvent::LanguageChanged(lang_id.clone()));
-            events.push(BoxEvent::Toast(format!("Language switched to '{lang_id}'")));
+        if let Some(lang_id) = language_changed {
+            self.switch_language(backend, lang_id);
         }
 
         if let Some(url) = clicked_link {
@@ -1319,7 +1321,9 @@ fn act_on_box(
             should_pop = true;
         }
         BoxKind::ConfirmPhoneCode(s) if action_id == "send_code" => {
-            if let Ok(code) = s.validate_code() {
+            if !s.submitting
+                && let Ok(code) = s.validate_code()
+            {
                 s.submitting = true;
                 events.push(BoxEvent::ConfirmPhoneSubmitted {
                     phone: s.phone.clone(),
@@ -2544,7 +2548,10 @@ fn render_box_kind_body(
                 *clicked_link = Some(url);
             }
         }
-        BoxKind::TermsOfService(s) => s.show_body(ui, colors),
+        BoxKind::TermsOfService(s) => {
+            s.settle(backend);
+            s.show_body(ui, colors);
+        }
         BoxKind::AddProxy(s) => s.show_body(ui, colors),
         BoxKind::JoinInvite(s) => s.show_body(ui, colors),
         BoxKind::EditInviteLinks(s) => {

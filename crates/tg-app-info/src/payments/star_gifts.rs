@@ -16,21 +16,27 @@ use tg_payments::star_gifts::{
     COLLECTION_NAME_LIMIT, GiftCollection, PeerGiftsFilter, StarGiftLifecycleState,
 };
 
+use crate::payments::asking::{asking_button, asking_pill, paint_turning, show_turning};
 use crate::payments::backend::{
-    CatalogGiftItem, PaymentsBackend, ReceivedGiftAction, ReceivedGiftItem, StarGiftsBundle,
+    CatalogGiftItem, GiftOrder, PaymentsBackend, ReceivedGiftItem, StarGiftsBundle, ask_payments,
 };
 use crate::payments::credits::format_stars_count;
 use crate::payments::gift_box::{GiftBoxState, show_gift_box};
-use crate::payments::marketplace_backend::{StarGiftsMarketplaceBackend, UniqueGiftDetailBundle};
+use crate::payments::marketplace_backend::{
+    PeerGiftsPage, StarGiftsMarketplaceBackend, UniqueGiftDetailBundle,
+};
 use crate::payments::star_gifts_marketplace::{
     AuctionsView, CraftForgeView, ResaleMarketplaceView,
 };
 use crate::payments::ui_helpers::{
-    PREMIUM_PURPLE, STAR_GOLD, STAR_SURFACE, SUCCESS_GREEN, format_unix_date, paint_gift_artwork,
-    paint_star_emblem, pill_button, primary_button, rgb_to_color32, section_divider,
+    PREMIUM_PURPLE, STAR_GOLD, STAR_SURFACE, SUCCESS_GREEN, format_unix_datetime,
+    paint_gift_artwork, paint_star_emblem, pill_button, rgb_to_color32, section_divider,
     subsection_title, with_alpha,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 /// Filter tab for the Star Gifts screen (`kPriceTabAll` / `kPriceTabMy` / Marketplace / Auctions / Craft).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -167,6 +173,49 @@ pub struct StarGiftsView {
     pub auctions_view: AuctionsView,
     /// Crafting forge sub-view.
     pub craft_view: CraftForgeView,
+    /// Why the gift link that was opened leads nowhere.
+    pub(super) failed_link: Option<String>,
+    has_catalog: bool,
+    /// What the server was asked for.
+    work: ViewWork<Self>,
+    /// Counts the boxes that were opened and closed: an answer belongs to the one that asked.
+    box_number: u64,
+    /// Something was changed: the gifts are read again.
+    is_stale: bool,
+    /// The gift, and the number of its box, that shows what the next list says.
+    detail_due: Option<(u64, u64)>,
+}
+
+/// What a click asks for. It runs when the box was drawn and keeps what was typed.
+type Click = Box<dyn FnOnce(&mut StarGiftsView, &mut dyn PaymentsBackend) -> Option<String>>;
+
+/// The gifts of a profile and whether new ones are told.
+type GiftsPage = Result<(PeerGiftsPage, bool), String>;
+
+const NO_GIFTS: &str = "Star Gifts are not available here.";
+
+fn load_gifts(mp: &dyn StarGiftsMarketplaceBackend, filter: &PeerGiftsFilter) -> GiftsPage {
+    let page = mp.load_peer_gifts("", filter, "")?;
+    Ok((page, mp.chat_star_gift_notifications_enabled("")))
+}
+
+fn toast_error(raw: &str) -> Option<String> {
+    Some(user_error::toast_error("star gifts", raw))
+}
+
+impl HasWork for StarGiftsView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+
+    fn settle(&mut self) -> Vec<String> {
+        let ends = self.work.take_ends();
+        let mut notes: Vec<String> = ends.into_iter().filter_map(|end| end(self)).collect();
+        notes.extend(self.resale_view.settle());
+        notes.extend(self.auctions_view.settle());
+        notes.extend(self.craft_view.settle());
+        notes
+    }
 }
 
 impl StarGiftsView {
@@ -196,7 +245,194 @@ impl StarGiftsView {
             resale_view: ResaleMarketplaceView::default(),
             auctions_view: AuctionsView::default(),
             craft_view: CraftForgeView::default(),
+            failed_link: None,
+            has_catalog: true,
+            work: ViewWork::default(),
+            box_number: 0,
+            is_stale: false,
+            detail_due: None,
         }
+    }
+
+    /// Whether the server has answered everything the screen asked for.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+            && self.resale_view.is_settled()
+            && self.auctions_view.is_settled()
+            && self.craft_view.is_settled()
+    }
+
+    /// The view of a gift link before the catalog is here.
+    pub(super) fn without_catalog(mut self) -> Self {
+        self.has_catalog = false;
+        self
+    }
+
+    /// Whether the catalog was loaded.
+    pub(super) const fn has_catalog(&self) -> bool {
+        self.has_catalog
+    }
+
+    /// Takes the catalog over; the box that is open stays.
+    pub(super) fn show_catalog(&mut self, bundle: StarGiftsBundle) {
+        self.balance = bundle.balance;
+        self.default_recipient = bundle.default_recipient;
+        self.recipient_peer_id = bundle.recipient_peer_id;
+        self.recipient_is_self = bundle.recipient_is_self;
+        self.catalog = bundle.catalog;
+        if !self.peer_gifts_loaded {
+            self.received = bundle.received;
+        }
+        self.has_catalog = true;
+    }
+
+    /// Closes the box over the page; `false` when there is none.
+    pub(super) fn go_back(&mut self) -> bool {
+        let open = self.modal.is_some();
+        if open {
+            self.show_box(None);
+        }
+        open
+    }
+
+    fn show_box(&mut self, modal: Option<StarGiftModal>) {
+        self.box_number += 1;
+        self.modal = modal;
+    }
+
+    fn show_page(&mut self, (page, notifications): (PeerGiftsPage, bool)) {
+        self.received = page.items;
+        self.collections = page.collections;
+        self.worn_collectible_id = page.worn_collectible_id;
+        self.chat_notifications_enabled = notifications;
+        self.peer_gifts_loaded = true;
+    }
+
+    /// Asks for the gifts as the filter says. The last question counts.
+    fn load_page(&mut self, backend: &mut dyn PaymentsBackend) -> Option<String> {
+        let filter = self.peer_filter;
+        ask_payments(
+            self,
+            backend,
+            Asks::List,
+            "gifts",
+            move |backend| {
+                let mp = backend.as_marketplace_backend();
+                mp.map_or_else(|| Err(NO_GIFTS.to_owned()), |mp| load_gifts(mp, &filter))
+            },
+            |view, page: GiftsPage| {
+                let error = page.as_ref().err().cloned();
+                view.work.loaded("gifts", error.as_deref());
+                match page {
+                    Ok(page) => {
+                        view.show_page(page);
+                        if let Some((gift_id, number)) = view.detail_due.take() {
+                            view.refresh_detail(gift_id, view.box_number == number);
+                        }
+                        None
+                    }
+                    // The first page is asked for by itself, and again after a pause.
+                    Err(raw) if view.peer_gifts_loaded => toast_error(&raw),
+                    Err(_) => None,
+                }
+            },
+        )
+    }
+
+    /// Reads the gifts when that is due: at first, after a pause, and after a change.
+    fn load_if_due(&mut self, ui: &Ui, backend: &mut dyn PaymentsBackend) -> Option<String> {
+        if let Some(pause) = self.work.due_in("gifts") {
+            ui.ctx().request_repaint_after(pause);
+        }
+        let first = !self.peer_gifts_loaded && self.work.may_load("gifts");
+        if first || std::mem::take(&mut self.is_stale) {
+            return self.load_page(backend);
+        }
+        None
+    }
+
+    /// Changes something with `act` and reads the gifts again; `done` gets the view when the
+    /// server agreed, and whether the box that asked is still open.
+    fn change(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        key: &str,
+        act: impl FnOnce(&mut dyn StarGiftsMarketplaceBackend) -> Result<String, String>
+        + Send
+        + 'static,
+        done: impl FnOnce(&mut Self, bool, &str) + Send + 'static,
+    ) -> Option<String> {
+        let number = self.box_number;
+        ask_payments(
+            self,
+            backend,
+            Asks::Change,
+            key,
+            move |backend| {
+                let mp = backend.as_marketplace_backend();
+                mp.map_or_else(|| Err(NO_GIFTS.to_owned()), act)
+            },
+            move |view, told| {
+                let is_open = view.box_number == number;
+                // Also after an error: without an answer it may have been done.
+                view.is_stale = true;
+                match told {
+                    Ok(told) => {
+                        done(view, is_open, &told);
+                        Some(told)
+                    }
+                    Err(raw) if is_open && view.set_box_error(&raw) => None,
+                    Err(raw) => toast_error(&raw),
+                }
+            },
+        )
+    }
+
+    /// Shows `raw` in the open box; `false` when the box has no place for it.
+    fn set_box_error(&mut self, raw: &str) -> bool {
+        match &mut self.modal {
+            Some(
+                StarGiftModal::TransferGift { error, .. }
+                | StarGiftModal::WithdrawToTon { error, .. }
+                | StarGiftModal::ConfirmDeleteGift { error, .. },
+            ) => {
+                *error = Some(user_error::box_error("star gifts", raw));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The box of the gift shows what the list has now.
+    fn refresh_detail(&mut self, gift_id: u64, is_open: bool) {
+        let gift = self.received.iter().find(|g| g.saved.copy_key() == gift_id);
+        if is_open && let Some(gift) = gift.cloned() {
+            self.modal = Some(StarGiftModal::ReceivedDetail(gift));
+        }
+    }
+
+    fn send_gift(&mut self, backend: &mut dyn PaymentsBackend, order: GiftOrder) -> Option<String> {
+        if order.recipient_id.is_none() && order.recipient.trim().is_empty() {
+            return Some("Write who gets the gift.".to_owned());
+        }
+        let number = self.box_number;
+        ask_payments(
+            self,
+            backend,
+            Asks::Payment,
+            "send",
+            move |backend| backend.send_star_gift(&order),
+            move |view, sent| match sent {
+                Ok(told) => {
+                    if view.box_number == number {
+                        view.show_box(None);
+                    }
+                    Some(told)
+                }
+                Err(raw) => toast_error(&raw),
+            },
+        )
     }
 
     /// Returns catalog gifts matching the active catalog filter tab.
@@ -221,24 +457,21 @@ impl StarGiftsView {
         &mut self,
         mp: &dyn StarGiftsMarketplaceBackend,
     ) -> Result<(), String> {
-        let page = mp.load_peer_gifts("", &self.peer_filter, "")?;
-        self.received = page.items;
-        self.collections = page.collections;
-        self.worn_collectible_id = page.worn_collectible_id;
-        self.chat_notifications_enabled = mp.chat_star_gift_notifications_enabled("");
-        self.peer_gifts_loaded = true;
+        let page = load_gifts(mp, &self.peer_filter)?;
+        self.show_page(page);
         Ok(())
     }
 
     /// Opens the Send Gift modal for `item`.
     pub fn open_send_gift(&mut self, item: CatalogGiftItem) {
-        self.modal = Some(StarGiftModal::SendGift {
+        let recipient = self.default_recipient.clone();
+        self.show_box(Some(StarGiftModal::SendGift {
             item,
-            recipient: self.default_recipient.clone(),
+            recipient,
             message: String::new(),
             hide_name: false,
             include_upgrade: false,
-        });
+        }));
     }
 
     /// Opens the Received Gift detail box for `item`.
@@ -247,25 +480,27 @@ impl StarGiftsView {
             && u.stars_for_resale > 0
         {
             self.resale_price_input = u.stars_for_resale.to_string();
+        } else {
+            self.resale_price_input.clear();
         }
-        self.modal = Some(StarGiftModal::ReceivedDetail(item));
+        self.transfer_recipient_input.clear();
+        self.show_box(Some(StarGiftModal::ReceivedDetail(item)));
     }
 
     /// Opens the Transfer Gift recipient picker modal (`boxes/transfer_gift_box.cpp`).
     pub fn open_transfer_gift(&mut self, item: ReceivedGiftItem, candidates: Vec<String>) {
-        let initial = candidates.first().cloned().unwrap_or_default();
-        self.modal = Some(StarGiftModal::TransferGift {
+        self.show_box(Some(StarGiftModal::TransferGift {
             item,
-            recipient: initial,
+            recipient: String::new(),
             candidates,
             error: None,
-        });
+        }));
     }
 
     /// Opens the TON blockchain / Fragment withdrawal confirmation modal
     /// (`boxes/transfer_gift_box.cpp`).
     pub fn open_withdraw_to_ton(&mut self, item: ReceivedGiftItem) {
-        self.modal = Some(StarGiftModal::WithdrawToTon {
+        self.show_box(Some(StarGiftModal::WithdrawToTon {
             item,
             mode: TonWithdrawalMode::FragmentUrl,
             password: String::new(),
@@ -273,12 +508,12 @@ impl StarGiftsView {
             error: None,
             result_url: None,
             result_notice: None,
-        });
+        }));
     }
 
     /// Opens the permanent gift deletion confirmation modal (`payments.deleteStarGift`).
     pub fn open_delete_gift_confirm(&mut self, item: ReceivedGiftItem) {
-        self.modal = Some(StarGiftModal::ConfirmDeleteGift { item, error: None });
+        self.show_box(Some(StarGiftModal::ConfirmDeleteGift { item, error: None }));
     }
 
     /// Computes total Stars cost for sending `item` with optional pre-paid upgrade.
@@ -298,13 +533,8 @@ impl StarGiftsView {
         backend: &mut dyn PaymentsBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
-
-        if !self.peer_gifts_loaded
-            && let Some(mp) = backend.as_marketplace_backend()
-        {
-            let _ = self.reload_peer_gifts(mp);
-        }
+        let mut toast = self.settle().pop();
+        toast = self.load_if_due(ui, backend).or(toast);
 
         Frame::NONE
             .inner_margin(Margin::symmetric(18, 14))
@@ -360,7 +590,7 @@ impl StarGiftsView {
                         };
                         if pill_button(ui, label, bg, fg, None).clicked() {
                             self.active_tab = tab;
-                            self.modal = None;
+                            self.show_box(None);
                         }
                     }
                 });
@@ -440,6 +670,16 @@ impl StarGiftsView {
                 });
             return (toast, false);
         }
+        if !self.has_catalog || self.is_opening_slug() {
+            let top = ui.max_rect().top() + 120.0;
+            let center = Pos2::new(ui.max_rect().center().x, top);
+            let layer = ui.layer_id();
+            let above = ui.ctx().layer_painter(layer);
+            ui.scope(|ui| {
+                ui.set_clip_rect(above.clip_rect());
+                paint_turning(ui, center, palette.window_active_text_fg);
+            });
+        }
         let outcome = show_gift_box(
             ui,
             &mut self.gift_box,
@@ -465,9 +705,9 @@ impl StarGiftsView {
         backend: &mut dyn PaymentsBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mp = backend.as_marketplace_backend()?;
         let mut toast = None;
         let mut changed = false;
+        let mut click: Option<Click> = None;
 
         Frame::NONE
             .inner_margin(Margin::symmetric(18, 4))
@@ -532,48 +772,48 @@ impl StarGiftsView {
                             .desired_width(130.0)
                             .hint_text(format!("New folder (≤{COLLECTION_NAME_LIMIT})")),
                     );
-                    if pill_button(
+                    if asking_pill(
                         ui,
+                        &self.work,
+                        "create",
                         "+ Create Collection",
-                        palette.window_bg_over,
-                        palette.window_active_text_fg,
+                        (palette.window_bg_over, palette.window_active_text_fg),
                         Some(palette.divider),
                     )
                     .clicked()
                     {
-                        match mp.create_star_gift_collection("", &self.new_collection_title, &[]) {
-                            Ok(created) => {
-                                self.new_collection_title.clear();
-                                toast = Some(format!("Created collection \"{}\".", created.title));
-                                changed = true;
-                            }
-                            Err(err) => {
-                                toast =
-                                    Some(tg_app_core::user_error::toast_error("star gifts", &err))
-                            }
-                        }
+                        let title = self.new_collection_title.clone();
+                        click = Some(Box::new(move |view, backend| {
+                            let asked = title.clone();
+                            view.change(
+                                backend,
+                                "create",
+                                move |mp| {
+                                    let made = mp.create_star_gift_collection("", &title, &[])?;
+                                    Ok(format!("Created collection \"{}\".", made.title))
+                                },
+                                move |view, _, _| {
+                                    if view.new_collection_title == asked {
+                                        view.new_collection_title.clear();
+                                    }
+                                },
+                            )
+                        }));
                     }
                     if let Some(cid) = self.peer_filter.collection_id
-                        && pill_button(
+                        && asking_pill(
                             ui,
+                            &self.work,
+                            "delete collection",
                             "Delete Selected",
-                            with_alpha(palette.attention_fg, 0.14),
-                            palette.attention_fg,
+                            (with_alpha(palette.attention_fg, 0.14), palette.attention_fg),
                             None,
                         )
                         .clicked()
                     {
-                        match mp.delete_star_gift_collection("", cid) {
-                            Ok(msg) => {
-                                self.peer_filter.collection_id = None;
-                                toast = Some(msg);
-                                changed = true;
-                            }
-                            Err(err) => {
-                                toast =
-                                    Some(tg_app_core::user_error::toast_error("star gifts", &err))
-                            }
-                        }
+                        click = Some(Box::new(move |view, backend| {
+                            view.delete_collection(backend, cid)
+                        }));
                     }
                 });
 
@@ -607,28 +847,11 @@ impl StarGiftsView {
                         changed = true;
                     }
                     let notify_label = tg_lang::tr::lng_peer_gifts_notify();
-                    if ui
-                        .checkbox(&mut self.chat_notifications_enabled, notify_label)
-                        .changed()
-                    {
-                        match mp.toggle_chat_star_gift_notifications(
-                            "",
-                            self.chat_notifications_enabled,
-                        ) {
-                            Ok(enabled) => {
-                                self.chat_notifications_enabled = enabled;
-                                toast = Some(if enabled {
-                                    tg_lang::tr::lng_peer_gifts_notify_enabled().to_owned()
-                                } else {
-                                    "Gift notifications disabled.".to_owned()
-                                });
-                            }
-                            Err(err) => {
-                                self.chat_notifications_enabled = !self.chat_notifications_enabled;
-                                toast =
-                                    Some(tg_app_core::user_error::box_error("star gifts", &err));
-                            }
-                        }
+                    let mut enabled = self.chat_notifications_enabled;
+                    if ui.checkbox(&mut enabled, notify_label).changed() {
+                        click = Some(Box::new(move |view, backend| {
+                            view.switch_notifications(backend, enabled)
+                        }));
                     }
                 });
 
@@ -641,33 +864,130 @@ impl StarGiftsView {
                             .desired_width(180.0)
                             .hint_text("Lookup slug (e.g. CrystalPrism-42)"),
                     );
-                    if pill_button(
+                    if asking_pill(
                         ui,
+                        &self.work,
+                        "slug",
                         "Inspect Slug",
-                        palette.window_bg_over,
-                        palette.window_fg,
+                        (palette.window_bg_over, palette.window_fg),
                         Some(palette.divider),
                     )
                     .clicked()
                     {
-                        match mp.get_unique_star_gift(&self.slug_lookup_input) {
-                            Ok(detail) => {
-                                self.modal = Some(StarGiftModal::UniqueSlugDetail(detail));
-                            }
-                            Err(err) => {
-                                toast =
-                                    Some(tg_app_core::user_error::toast_error("star gifts", &err))
-                            }
-                        }
+                        let slug = self.slug_lookup_input.clone();
+                        click = Some(Box::new(move |view, backend| {
+                            view.open_slug(backend, slug, |_, raw| toast_error(raw))
+                        }));
                     }
                 });
             });
 
-        if changed && let Err(err) = self.reload_peer_gifts(mp) {
-            toast = Some(tg_app_core::user_error::toast_error("star gifts", &err));
+        if let Some(click) = click {
+            toast = click(self, backend);
+        }
+        if (changed || std::mem::take(&mut self.is_stale))
+            && let Some(note) = self.load_page(backend)
+        {
+            toast = Some(note);
         }
 
         toast
+    }
+
+    fn delete_collection(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        collection: i32,
+    ) -> Option<String> {
+        self.change(
+            backend,
+            "delete collection",
+            move |mp| mp.delete_star_gift_collection("", collection),
+            move |view, _, _| {
+                if view.peer_filter.collection_id == Some(collection) {
+                    view.peer_filter.collection_id = None;
+                }
+            },
+        )
+    }
+
+    /// The switch shows its new state at once and goes back when the server refuses.
+    fn switch_notifications(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        enabled: bool,
+    ) -> Option<String> {
+        if self.work.is_busy() {
+            return None;
+        }
+        self.chat_notifications_enabled = enabled;
+        ask_payments(
+            self,
+            backend,
+            Asks::Change,
+            "notify",
+            move |backend| {
+                let mp = backend.as_marketplace_backend();
+                mp.map_or_else(
+                    || Err(NO_GIFTS.to_owned()),
+                    |mp| mp.toggle_chat_star_gift_notifications("", enabled),
+                )
+            },
+            move |view, answer| match answer {
+                Ok(enabled) => {
+                    view.chat_notifications_enabled = enabled;
+                    Some(if enabled {
+                        tg_lang::tr::lng_peer_gifts_notify_enabled().to_owned()
+                    } else {
+                        "Gift notifications disabled.".to_owned()
+                    })
+                }
+                Err(raw) => {
+                    view.chat_notifications_enabled = !enabled;
+                    Some(user_error::box_error("star gifts", &raw))
+                }
+            },
+        )
+    }
+
+    /// Looks a unique gift up and opens its box. The last question counts; `failed` tells why
+    /// there is none.
+    pub(super) fn open_slug(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        slug: String,
+        failed: impl FnOnce(&mut Self, &str) -> Option<String> + Send + 'static,
+    ) -> Option<String> {
+        let number = self.box_number;
+        ask_payments(
+            self,
+            backend,
+            Asks::List,
+            "slug",
+            move |backend| {
+                let mp = backend.as_marketplace_backend();
+                mp.map_or_else(
+                    || Err(NO_GIFTS.to_owned()),
+                    |mp| mp.get_unique_star_gift(&slug),
+                )
+            },
+            move |view, answer| match answer {
+                Ok(detail) => {
+                    // Not over a box that was opened meanwhile.
+                    if view.box_number == number {
+                        view.show_box(Some(StarGiftModal::UniqueSlugDetail(detail)));
+                    }
+                    None
+                }
+                Err(raw) => failed(view, &raw),
+            },
+        )
+    }
+
+    /// Whether a gift link is still being looked up.
+    #[must_use]
+    pub fn is_opening_slug(&self) -> bool {
+        self.work.is_running("slug")
     }
 
     fn show_catalog_grid(&mut self, ui: &mut Ui, palette: &Palette) {
@@ -791,6 +1111,9 @@ impl StarGiftsView {
     }
 
     fn show_received_grid(&mut self, ui: &mut Ui, palette: &Palette) {
+        if self.work.is_running("gifts") {
+            show_turning(ui, palette);
+        }
         let items = self.received.clone();
         Frame::NONE
             .inner_margin(Margin::symmetric(18, 6))
@@ -886,7 +1209,7 @@ impl StarGiftsView {
         let modal = self.modal.clone()?;
         let mut toast = None;
         let mut close = false;
-        let mut need_refresh_id: Option<u64> = None;
+        let mut click: Option<Click> = None;
 
         Frame::NONE
             .inner_margin(Margin::symmetric(18, 6))
@@ -968,8 +1291,10 @@ impl StarGiftsView {
                             }
                             ui.add_space(8.0);
                             let total_cost = Self::compute_send_cost(&item, include_upgrade);
-                            if primary_button(
+                            if asking_button(
                                 ui,
+                                &self.work,
+                                "send",
                                 &format!("Send Gift for {total_cost} Stars"),
                                 palette.window_bg_active,
                                 palette.window_fg_active,
@@ -977,19 +1302,21 @@ impl StarGiftsView {
                             )
                             .clicked()
                             {
-                                match backend.send_star_gift(
-                                    item.gift.id,
-                                    &recipient,
-                                    &message,
+                                let is_default = recipient.trim() == self.default_recipient.trim()
+                                    && self.recipient_peer_id != 0;
+                                let order = GiftOrder {
+                                    gift_id: item.gift.id,
+                                    recipient: recipient.clone(),
+                                    recipient_id: is_default
+                                        .then_some(PeerId(self.recipient_peer_id)),
+                                    message: message.clone(),
                                     hide_name,
                                     include_upgrade,
-                                ) {
-                                    Ok(msg) => {
-                                        toast = Some(msg);
-                                        close = true;
-                                    }
-                                    Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
-                                }
+                                    price: total_cost,
+                                };
+                                click = Some(Box::new(move |view, backend| {
+                                    view.send_gift(backend, order)
+                                }));
                             }
 
                             if !close {
@@ -1004,7 +1331,7 @@ impl StarGiftsView {
                         }
                         StarGiftModal::ReceivedDetail(item) => {
                             let state = item.saved.lifecycle_state();
-                            let gift_id = item.saved.info.id;
+                            let gift_id = item.saved.copy_key();
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(&item.title)
@@ -1034,7 +1361,7 @@ impl StarGiftsView {
                                 egui::RichText::new(format!(
                                     "From {}  •  {}  •  Status: {}",
                                     item.sender_name,
-                                    format_unix_date(item.saved.date),
+                                    format_unix_datetime(item.saved.date),
                                     lifecycle_badge(state)
                                 ))
                                 .size(12.0)
@@ -1096,35 +1423,25 @@ impl StarGiftsView {
                                             .desired_width(150.0)
                                             .hint_text("Transfer to @user"),
                                     );
-                                    if pill_button(
+                                    if asking_pill(
                                         ui,
+                                        &self.work,
+                                        "transfer",
                                         "Transfer Gift",
-                                        palette.window_bg_active,
-                                        palette.window_fg_active,
+                                        (palette.window_bg_active, palette.window_fg_active),
                                         None,
                                     )
                                     .clicked()
                                     {
-                                        if let Some(mp) = backend.as_marketplace_backend() {
-                                            match mp.transfer_star_gift(
-                                                gift_id,
-                                                &self.transfer_recipient_input,
-                                            ) {
-                                                Ok(msg) => {
-                                                    toast = Some(msg);
-                                                    close = true;
-                                                    need_refresh_id = Some(0);
-                                                }
-                                                Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
-                                            }
-                                        } else {
-                                            toast = backend
-                                                .apply_received_gift_action(
-                                                    gift_id,
-                                                    ReceivedGiftAction::Transfer,
-                                                )
-                                                .ok();
-                                        }
+                                        let to = self.transfer_recipient_input.clone();
+                                        click = Some(Box::new(move |view, backend| {
+                                            view.change(
+                                                backend,
+                                                "transfer",
+                                                move |mp| mp.transfer_star_gift(gift_id, &to),
+                                                |view, is_open, _| view.close_when_open(is_open),
+                                            )
+                                        }));
                                     }
                                 });
 
@@ -1135,32 +1452,19 @@ impl StarGiftsView {
                                             .desired_width(90.0)
                                             .hint_text("Stars price"),
                                     );
-                                    if pill_button(
-                                        ui,
-                                        if unique.is_for_resale() {
-                                            "Update Resale Price"
-                                        } else {
-                                            "List for Resale"
-                                        },
-                                        STAR_GOLD,
-                                        Color32::WHITE,
-                                        None,
-                                    )
-                                    .clicked()
-                                        && let Some(mp) = backend.as_marketplace_backend()
+                                    let label = if unique.is_for_resale() {
+                                        "Update Resale Price"
+                                    } else {
+                                        "List for Resale"
+                                    };
+                                    let colors = (STAR_GOLD, Color32::WHITE);
+                                    if asking_pill(ui, &self.work, "price", label, colors, None)
+                                        .clicked()
                                     {
                                         match self.resale_price_input.trim().parse::<i64>() {
                                             Ok(stars) if stars > 0 => {
-                                                match mp.update_star_gift_price(
-                                                    gift_id,
-                                                    CreditsAmount::stars(stars),
-                                                ) {
-                                                    Ok(msg) => {
-                                                        toast = Some(msg);
-                                                        need_refresh_id = Some(gift_id);
-                                                    }
-                                                    Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
-                                                }
+                                                let price = CreditsAmount::stars(stars);
+                                                click = Some(set_price("price", gift_id, price));
                                             }
                                             _ => {
                                                 toast = Some(
@@ -1170,26 +1474,16 @@ impl StarGiftsView {
                                             }
                                         }
                                     }
+                                    let colors = (palette.window_bg_over, palette.attention_fg);
+                                    let border = Some(palette.divider);
                                     if unique.is_for_resale()
-                                        && pill_button(
-                                            ui,
-                                            "Unlist",
-                                            palette.window_bg_over,
-                                            palette.attention_fg,
-                                            Some(palette.divider),
+                                        && asking_pill(
+                                            ui, &self.work, "unlist", "Unlist", colors, border,
                                         )
                                         .clicked()
-                                        && let Some(mp) = backend.as_marketplace_backend()
                                     {
-                                        match mp
-                                            .update_star_gift_price(gift_id, CreditsAmount::ZERO_STARS)
-                                        {
-                                            Ok(msg) => {
-                                                toast = Some(msg);
-                                                need_refresh_id = Some(gift_id);
-                                            }
-                                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
-                                        }
+                                        let none = CreditsAmount::ZERO_STARS;
+                                        click = Some(set_price("unlist", gift_id, none));
                                     }
                                 });
                             }
@@ -1206,71 +1500,41 @@ impl StarGiftsView {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                 if state == StarGiftLifecycleState::Upgradable
-                                    && pill_button(
+                                    && asking_pill(
                                         ui,
+                                        &self.work,
+                                        "upgrade",
                                         &format!(
                                             "Upgrade ({} Stars)",
                                             item.saved.info.stars_to_upgrade
                                         ),
-                                        PREMIUM_PURPLE,
-                                        Color32::WHITE,
+                                        (PREMIUM_PURPLE, Color32::WHITE),
                                         None,
                                     )
                                     .clicked()
                                 {
-                                    if let Some(mp) = backend.as_marketplace_backend() {
-                                        match mp
-                                            .upgrade_star_gift(gift_id, self.upgrade_keep_details)
-                                        {
-                                            Ok(msg) => {
-                                                toast = Some(msg);
-                                                need_refresh_id = Some(gift_id);
-                                            }
-                                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
-                                        }
-                                    } else {
-                                        toast = backend
-                                            .apply_received_gift_action(
-                                                gift_id,
-                                                ReceivedGiftAction::Upgrade,
-                                            )
-                                            .ok();
-                                    }
+                                    let keep = self.upgrade_keep_details;
+                                    click = Some(gift_click("upgrade", gift_id, move |mp| {
+                                        mp.upgrade_star_gift(gift_id, keep)
+                                    }));
                                 }
 
                                 if let Some(ref unique) = item.saved.info.unique {
                                     let is_worn = self.worn_collectible_id == Some(unique.id);
-                                    let wear_lbl = if is_worn {
-                                        "Take Off (Unwear)"
+                                    let (label, colors) = if is_worn {
+                                        let colors = (palette.window_bg_over, palette.window_fg);
+                                        ("Take Off (Unwear)", colors)
                                     } else {
-                                        "Wear as Emoji Status"
+                                        ("Wear as Emoji Status", (SUCCESS_GREEN, Color32::WHITE))
                                     };
-                                    if pill_button(
-                                        ui,
-                                        wear_lbl,
-                                        if is_worn {
-                                            palette.window_bg_over
-                                        } else {
-                                            SUCCESS_GREEN
-                                        },
-                                        if is_worn {
-                                            palette.window_fg
-                                        } else {
-                                            Color32::WHITE
-                                        },
-                                        Some(palette.divider),
-                                    )
-                                    .clicked()
-                                        && let Some(mp) = backend.as_marketplace_backend()
+                                    let border = Some(palette.divider);
+                                    if asking_pill(ui, &self.work, "wear", label, colors, border)
+                                        .clicked()
                                     {
-                                        let target_id = if is_worn { None } else { Some(unique.id) };
-                                        match mp.wear_unique_gift(target_id, None) {
-                                            Ok(msg) => {
-                                                toast = Some(msg);
-                                                need_refresh_id = Some(gift_id);
-                                            }
-                                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
-                                        }
+                                        let target = (!is_worn).then_some(unique.id);
+                                        click = Some(gift_click("wear", gift_id, move |mp| {
+                                            mp.wear_unique_gift(target, None)
+                                        }));
                                     }
                                 }
 
@@ -1278,32 +1542,24 @@ impl StarGiftsView {
                                     state,
                                     StarGiftLifecycleState::Regular
                                         | StarGiftLifecycleState::Upgradable
-                                ) && pill_button(
+                                ) && asking_pill(
                                     ui,
+                                    &self.work,
+                                    "convert",
                                     &format!("Convert to {} Stars", item.saved.stars_converted),
-                                    STAR_GOLD,
-                                    Color32::WHITE,
+                                    (STAR_GOLD, Color32::WHITE),
                                     None,
                                 )
                                 .clicked()
                                 {
-                                    if let Some(mp) = backend.as_marketplace_backend() {
-                                        match mp.convert_star_gift(gift_id) {
-                                            Ok(msg) => {
-                                                toast = Some(msg);
-                                                close = true;
-                                                need_refresh_id = Some(0);
-                                            }
-                                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
-                                        }
-                                    } else {
-                                        toast = backend
-                                            .apply_received_gift_action(
-                                                gift_id,
-                                                ReceivedGiftAction::ConvertToStars,
-                                            )
-                                            .ok();
-                                    }
+                                    click = Some(Box::new(move |view, backend| {
+                                        view.change(
+                                            backend,
+                                            "convert",
+                                            move |mp| mp.convert_star_gift(gift_id),
+                                            |view, is_open, _| view.close_when_open(is_open),
+                                        )
+                                    }));
                                 }
                                 if state == StarGiftLifecycleState::UniqueOwned
                                     && pill_button(
@@ -1336,30 +1592,14 @@ impl StarGiftsView {
                                 } else {
                                     "Pin to Profile"
                                 };
-                                if pill_button(
-                                    ui,
-                                    pin_lbl,
-                                    palette.window_bg_over,
-                                    palette.window_fg,
-                                    Some(palette.divider),
-                                )
-                                .clicked()
+                                let colors = (palette.window_bg_over, palette.window_fg);
+                                let border = Some(palette.divider);
+                                if asking_pill(ui, &self.work, "pin", pin_lbl, colors, border)
+                                    .clicked()
                                 {
-                                    if let Some(mp) = backend.as_marketplace_backend() {
-                                        match mp.toggle_star_gifts_pinned_to_top(&[gift_id]) {
-                                            Ok(msg) => {
-                                                toast = Some(msg);
-                                                need_refresh_id = Some(gift_id);
-                                            }
-                                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
-                                        }
-                                    } else if let Ok(msg) = backend.apply_received_gift_action(
-                                        gift_id,
-                                        ReceivedGiftAction::TogglePin,
-                                    ) {
-                                        toast = Some(msg);
-                                        need_refresh_id = Some(gift_id);
-                                    }
+                                    click = Some(gift_click("pin", gift_id, move |mp| {
+                                        mp.toggle_star_gifts_pinned_to_top(&[gift_id])
+                                    }));
                                 }
 
                                 let vis_lbl = if item.saved.hidden {
@@ -1367,23 +1607,13 @@ impl StarGiftsView {
                                 } else {
                                     "Hide from Profile"
                                 };
-                                if pill_button(
-                                    ui,
-                                    vis_lbl,
-                                    palette.window_bg_over,
-                                    palette.window_fg,
-                                    Some(palette.divider),
-                                )
-                                .clicked()
-                                    && let Some(mp) = backend.as_marketplace_backend()
+                                if asking_pill(ui, &self.work, "hide", vis_lbl, colors, border)
+                                    .clicked()
                                 {
-                                    match mp.save_star_gift(gift_id, !item.saved.hidden) {
-                                        Ok(msg) => {
-                                            toast = Some(msg);
-                                            need_refresh_id = Some(gift_id);
-                                        }
-                                        Err(err) => toast = Some(tg_app_core::user_error::toast_error("star gifts", &err)),
-                                    }
+                                    let hide = !item.saved.hidden;
+                                    click = Some(gift_click("hide", gift_id, move |mp| {
+                                        mp.save_star_gift(gift_id, hide)
+                                    }));
                                 }
 
                                 if item.saved.mine
@@ -1543,8 +1773,10 @@ impl StarGiftsView {
                                 );
                             }
                             ui.add_space(10.0);
-                            if primary_button(
+                            if asking_button(
                                 ui,
+                                &self.work,
+                                "transfer",
                                 "Confirm Transfer",
                                 palette.window_bg_active,
                                 palette.window_fg_active,
@@ -1552,19 +1784,12 @@ impl StarGiftsView {
                             )
                             .clicked()
                             {
-                                match backend.transfer_received_gift(item.saved.info.id, &recipient)
-                                {
-                                    Ok(msg) => {
-                                        toast = Some(msg);
-                                        if let Ok(bundle) = backend.load_star_gifts() {
-                                            self.received = bundle.received;
-                                        }
-                                        close = true;
-                                    }
-                                    Err(err) => {
-                                        error = Some(tg_app_core::user_error::box_error("star gifts", &err));
-                                    }
-                                }
+                                let gift_id = item.saved.copy_key();
+                                let to = recipient.clone();
+                                error = None;
+                                click = Some(Box::new(move |view, backend| {
+                                    view.transfer(backend, gift_id, to)
+                                }));
                             }
                             if !close {
                                 self.modal = Some(StarGiftModal::TransferGift {
@@ -1581,8 +1806,8 @@ impl StarGiftsView {
                             mut password,
                             mut keep_on_profile,
                             mut error,
-                            mut result_url,
-                            mut result_notice,
+                            result_url,
+                            result_notice,
                         } => {
                             let ton_blue = Color32::from_rgb(0x00, 0x88, 0xCC);
                             ui.horizontal(|ui| {
@@ -1778,8 +2003,10 @@ impl StarGiftsView {
                                     tg_lang::tr::lng_gift_transfer_confirm_button()
                                 }
                             };
-                            if primary_button(
+                            if asking_button(
                                 ui,
+                                &self.work,
+                                "withdraw",
                                 &confirm_label,
                                 ton_blue,
                                 Color32::WHITE,
@@ -1787,46 +2014,17 @@ impl StarGiftsView {
                             )
                             .clicked()
                             {
-                                if let Some(mp) = backend.as_marketplace_backend() {
-                                    match mode {
-                                        TonWithdrawalMode::FragmentUrl => {
-                                            match mp.get_star_gift_withdrawal_url(
-                                                item.saved.info.id,
-                                                &password,
-                                            ) {
-                                                Ok(url) => {
-                                                    result_url = Some(url);
-                                                    error = None;
-                                                    toast = Some(
-                                                        "Generated Fragment withdrawal URL."
-                                                            .to_owned(),
-                                                    );
-                                                }
-                                                Err(err) => error = Some(tg_app_core::user_error::box_error("star gifts", &err)),
-                                            }
-                                        }
-                                        TonWithdrawalMode::TonWallet => {
-                                            match mp.withdraw_star_gift(
-                                                item.saved.info.id,
-                                                &password,
-                                                keep_on_profile,
-                                            ) {
-                                                Ok(msg) => {
-                                                    result_notice = Some(msg.clone());
-                                                    error = None;
-                                                    toast = Some(msg);
-                                                    need_refresh_id = Some(0);
-                                                }
-                                                Err(err) => error = Some(tg_app_core::user_error::box_error("star gifts", &err)),
-                                            }
-                                        }
+                                let gift_id = item.saved.copy_key();
+                                let password = password.clone();
+                                error = None;
+                                click = Some(Box::new(move |view, backend| match mode {
+                                    TonWithdrawalMode::FragmentUrl => {
+                                        view.ask_withdrawal_url(backend, gift_id, password)
                                     }
-                                } else {
-                                    error = Some(
-                                        "Star Gift TON withdrawal backend is unavailable."
-                                            .to_owned(),
-                                    );
-                                }
+                                    TonWithdrawalMode::TonWallet => {
+                                        view.withdraw(backend, gift_id, password, keep_on_profile)
+                                    }
+                                }));
                             }
 
                             if !close {
@@ -1885,30 +2083,26 @@ impl StarGiftsView {
                             }
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
-                                if pill_button(
+                                if asking_pill(
                                     ui,
+                                    &self.work,
+                                    "delete",
                                     "Confirm Delete Gift",
-                                    palette.attention_fg,
-                                    Color32::WHITE,
+                                    (palette.attention_fg, Color32::WHITE),
                                     None,
                                 )
                                 .clicked()
                                 {
-                                    if let Some(mp) = backend.as_marketplace_backend() {
-                                        match mp.delete_star_gift(item.saved.info.id) {
-                                            Ok(msg) => {
-                                                toast = Some(msg);
-                                                close = true;
-                                                need_refresh_id = Some(0);
-                                            }
-                                            Err(err) => error = Some(tg_app_core::user_error::box_error("star gifts", &err)),
-                                        }
-                                    } else {
-                                        error = Some(
-                                            "Deleting Star Gifts is unavailable on this backend."
-                                                .to_owned(),
-                                        );
-                                    }
+                                    let gift_id = item.saved.copy_key();
+                                    error = None;
+                                    click = Some(Box::new(move |view, backend| {
+                                        view.change(
+                                            backend,
+                                            "delete",
+                                            move |mp| mp.delete_star_gift(gift_id),
+                                            |view, is_open, _| view.close_when_open(is_open),
+                                        )
+                                    }));
                                 }
                                 if pill_button(
                                     ui,
@@ -1929,29 +2123,136 @@ impl StarGiftsView {
                     });
             });
 
-        if let Some(refresh_gid) = need_refresh_id {
-            if let Some(mp) = backend.as_marketplace_backend() {
-                let _ = self.reload_peer_gifts(mp);
-            } else if let Ok(bundle) = backend.load_star_gifts() {
-                self.received = bundle.received;
-            }
-            if refresh_gid != 0
-                && !close
-                && let Some(updated) = self
-                    .received
-                    .iter()
-                    .find(|g| g.saved.info.id == refresh_gid)
-                    .cloned()
-            {
-                self.modal = Some(StarGiftModal::ReceivedDetail(updated));
-            }
-        }
-
         if close {
-            self.modal = None;
+            self.show_box(None);
+        } else if let Some(click) = click {
+            toast = click(self, backend).or(toast);
+        }
+        if self.is_stale {
+            toast = toast.or(self.load_if_due(ui, backend));
         }
         toast
     }
+
+    /// The box that asked closes; one that was opened meanwhile stays.
+    fn close_when_open(&mut self, is_open: bool) {
+        if is_open {
+            self.show_box(None);
+        }
+    }
+
+    fn transfer(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        gift_id: u64,
+        to: String,
+    ) -> Option<String> {
+        let number = self.box_number;
+        ask_payments(
+            self,
+            backend,
+            Asks::Change,
+            "transfer",
+            move |backend| backend.transfer_received_gift(gift_id, &to),
+            move |view, told| {
+                view.is_stale = true;
+                let is_open = view.box_number == number;
+                match told {
+                    Ok(told) => {
+                        view.close_when_open(is_open);
+                        Some(told)
+                    }
+                    Err(raw) if is_open && view.set_box_error(&raw) => None,
+                    Err(raw) => toast_error(&raw),
+                }
+            },
+        )
+    }
+
+    fn ask_withdrawal_url(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        gift_id: u64,
+        password: String,
+    ) -> Option<String> {
+        let number = self.box_number;
+        ask_payments(
+            self,
+            backend,
+            Asks::Change,
+            "withdraw",
+            move |backend| {
+                let mp = backend.as_marketplace_backend();
+                mp.map_or_else(
+                    || Err(NO_GIFTS.to_owned()),
+                    |mp| mp.get_star_gift_withdrawal_url(gift_id, &password),
+                )
+            },
+            move |view, answer| {
+                let is_open = view.box_number == number;
+                match answer {
+                    Ok(url) => {
+                        if is_open
+                            && let Some(StarGiftModal::WithdrawToTon {
+                                result_url, error, ..
+                            }) = &mut view.modal
+                        {
+                            *result_url = Some(url);
+                            *error = None;
+                        }
+                        Some("Generated Fragment withdrawal URL.".to_owned())
+                    }
+                    Err(raw) if is_open && view.set_box_error(&raw) => None,
+                    Err(raw) => toast_error(&raw),
+                }
+            },
+        )
+    }
+
+    fn withdraw(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        gift_id: u64,
+        password: String,
+        keep_on_profile: bool,
+    ) -> Option<String> {
+        self.change(
+            backend,
+            "withdraw",
+            move |mp| mp.withdraw_star_gift(gift_id, &password, keep_on_profile),
+            |view, is_open, told| {
+                if is_open
+                    && let Some(StarGiftModal::WithdrawToTon {
+                        result_notice,
+                        error,
+                        ..
+                    }) = &mut view.modal
+                {
+                    *result_notice = Some(told.to_owned());
+                    *error = None;
+                }
+            },
+        )
+    }
+}
+
+/// Changes a gift and shows it as it is then.
+fn gift_click(
+    key: &'static str,
+    gift_id: u64,
+    act: impl FnOnce(&mut dyn StarGiftsMarketplaceBackend) -> Result<String, String> + Send + 'static,
+) -> Click {
+    Box::new(move |view, backend| {
+        view.change(backend, key, act, move |view, is_open, _| {
+            view.detail_due = is_open.then_some((gift_id, view.box_number));
+        })
+    })
+}
+
+fn set_price(key: &'static str, gift_id: u64, price: CreditsAmount) -> Click {
+    gift_click(key, gift_id, move |mp| {
+        mp.update_star_gift_price(gift_id, price)
+    })
 }
 
 fn paint_ribbon(painter: &egui::Painter, art_rect: Rect, text: &str, bg: Color32) {

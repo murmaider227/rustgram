@@ -1531,6 +1531,7 @@ fn peers_text(names: &[String]) -> String {
 /// When a video chat starts (`prepareCallScheduledText`).
 fn scheduled_text(at: i32, now: i32) -> String {
     let time = format_short_time(at);
+    let (starts, now_unix) = (at, now);
     let (at, now) = (
         unix_to_local_datetime(at).date,
         unix_to_local_datetime(now).date,
@@ -1539,18 +1540,7 @@ fn scheduled_text(at: i32, now: i32) -> String {
         0 => tr::lng_group_call_starts_today(&time),
         1 => tr::lng_group_call_starts_tomorrow(&time),
         _ => {
-            let at = tg_lang::SimpleDate {
-                year: at.year,
-                month: at.month,
-                day: at.day,
-            };
-            let today = tg_lang::SimpleDate {
-                year: now.year,
-                month: now.month,
-                day: now.day,
-            };
-            let date =
-                tg_lang::with_current(|lang| tg_lang::keys::day_of_month_full(lang, at, today));
+            let date = tg_app_core::dates::day_of_month_full_at(starts, now_unix);
             tr::lng_group_call_starts_date(&date, &time)
         }
     }

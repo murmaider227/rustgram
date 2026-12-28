@@ -314,6 +314,7 @@ fn valid_passport_secret(fill: u8) -> [u8; 32] {
 
 #[test]
 fn password_change_fetches_fresh_srp_id_and_reencrypts_passport_secret() {
+    let _background = crate::window_waits::as_background();
     // Port of `CloudPassword::set` (`api/api_cloud_password.cpp:264-315`):
     // changing an existing password must call `getPassword` (srp_id=101) ->
     // `getPasswordSettings` (srp_id=101) -> fresh `getPassword` (srp_id=202) ->
@@ -425,6 +426,7 @@ fn password_change_fetches_fresh_srp_id_and_reencrypts_passport_secret() {
 
 #[test]
 fn password_change_passport_secret_mismatch_returns_suggest_secret_reset() {
+    let _background = crate::window_waits::as_background();
     // Port of `CloudPassword::set` (`api/api_cloud_password.cpp:290-300`):
     // Passport secret decryption / ID mismatch must surface `SUGGEST_SECRET_RESET`.
     let (rpc, mut live) = build_live_session();
@@ -469,6 +471,7 @@ fn password_change_passport_secret_mismatch_returns_suggest_secret_reset() {
 
 #[test]
 fn email_only_update_resend_reset_and_decline_password_reset_wire_format() {
+    let _background = crate::window_waits::as_background();
     // Port of `CloudPassword::setEmail`, `resendEmailCode`, `resetPassword`,
     // `cancelResetPassword` (`api/api_cloud_password.cpp:141-185, 376-438`).
     let (rpc, mut live) = build_live_session();
@@ -565,6 +568,7 @@ fn email_only_update_resend_reset_and_decline_password_reset_wire_format() {
 
 #[test]
 fn set_global_privacy_always_sends_paid_stars_zero_and_retries_on_premium_required() {
+    let _background = crate::window_waits::as_background();
     // Port of `GlobalPrivacy::update` (`api/api_global_privacy.cpp:246,270,280-288`):
     // - always sets `noncontact_peers_paid_stars` (even when `0`),
     // - retries once without premium-only fields when server replies `PREMIUM_ACCOUNT_REQUIRED`.
@@ -795,6 +799,7 @@ fn notify_settings_silent_flag_sounds_and_get_exceptions_wire_format() {
 
 #[test]
 fn authorization_date_fallback_single_flag_change_review_and_personal_channel() {
+    let _background = crate::window_waits::as_background();
     // Port of `ParseEntry` (`api/api_authorizations.cpp:76-78`),
     // `toggleCallsDisabled` (`api/api_authorizations.cpp:247-266`),
     // `reviewOne` (`api/api_authorizations.cpp:439-495`), and

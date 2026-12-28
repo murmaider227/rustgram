@@ -67,6 +67,9 @@ use crate::webview::platform_win::PlatformClipboard;
 use crate::webview::theme::build_webview_theme_params;
 use crate::window::controller::{RootScreen, WebViewHostRequest, WindowController};
 
+/// How long the end of the program waits for changes that are still being sent.
+const SAVES_WAIT: Duration = Duration::from_millis(1500);
+
 /// High-level state discriminant of [`LiveAppHost`] (inspectable in tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveHostState {
@@ -189,6 +192,8 @@ pub struct LiveActiveWorkspace {
     web_proxy_carrier: crate::live::web_proxy_carrier::WebProxyCarrierHost,
     /// Stories lists loading on a background thread (see [`spawn_stories_bootstrap`]).
     pending_stories: Option<std::sync::mpsc::Receiver<StoriesStore>>,
+    /// A link to a story that waits for them.
+    story_link: Option<(tg_data::PeerId, Option<i32>)>,
 }
 
 /// Loads the stories lists (`stories.getAllStories` and read states) on a background thread, the
@@ -311,6 +316,7 @@ impl LiveActiveWorkspace {
             platform_overlays_enabled: true,
             web_proxy_carrier: crate::live::web_proxy_carrier::WebProxyCarrierHost::new(),
             pending_stories,
+            story_link: None,
         }
     }
 
@@ -359,6 +365,7 @@ impl LiveActiveWorkspace {
             platform_overlays_enabled: false,
             web_proxy_carrier: crate::live::web_proxy_carrier::WebProxyCarrierHost::new(),
             pending_stories: None,
+            story_link: None,
         }
     }
 
@@ -442,6 +449,9 @@ impl LiveActiveWorkspace {
 
     /// Closes the live Payments / Stars / Gifts / Passport overlay if open.
     pub fn close_payments(&mut self) {
+        if let Some(host) = self.payments_host.as_mut() {
+            host.closed();
+        }
         self.payments_open = false;
     }
 
@@ -462,6 +472,18 @@ impl LiveActiveWorkspace {
         self.business_open
     }
 
+    fn open_story(&mut self, peer: tg_data::PeerId, story: Option<i32>) {
+        if self.pending_stories.is_some() {
+            // The lists are on their way and will replace the ones that are here.
+            self.story_link = Some((peer, story));
+        } else if !self.stories_host.open_story_deep_link(peer, story)
+            && !self.stories_host.open_story_by_id(peer, story)
+        {
+            self.controller
+                .show_toast("Story is unavailable or expired.");
+        }
+    }
+
     fn poll_pending_stories(&mut self) {
         let Some(rx) = self.pending_stories.as_ref() else {
             return;
@@ -470,6 +492,9 @@ impl LiveActiveWorkspace {
             Ok(store) => {
                 *self.stories_host.store_mut() = store;
                 self.pending_stories = None;
+                if let Some((peer, story)) = self.story_link.take() {
+                    self.open_story(peer, story);
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending_stories = None,
@@ -491,6 +516,7 @@ impl LiveActiveWorkspace {
         // 1. Drain high-level SessionEvents (ForceLogout, SyncError, Ready).
         let session_events = self.live_session.bridge_state().drain_session_events();
         for ev in session_events {
+            self.live_session.settings_changed_elsewhere(&ev);
             match ev {
                 SessionEvent::ForceLogout { reason } => match reason {
                     // The server's explanation in a box; logout when it closes
@@ -633,7 +659,11 @@ impl LiveActiveWorkspace {
                 .audio_player_bar()
                 .video_sound_output(),
         ));
-        self.stories_host.update_and_render(ctx, &palette);
+        // Until the lists are here, updates of stories stay queued: they would go into a store
+        // that is thrown away.
+        if self.pending_stories.is_none() || self.stories_host.has_open_window() {
+            self.stories_host.update_and_render(ctx, &palette);
+        }
         if let Some(mut stream_desc) = self.stories_host.viewer_mut().take_pending_video_stream() {
             let now_ms = self.controller.elapsed_ms();
             let info_res = crate::live::dice_pack::fetch_video_stream_info(
@@ -667,6 +697,8 @@ impl LiveActiveWorkspace {
             }
         }
         if self.stories_host.take_open_premium_request() {
+            // The page would lie under the story.
+            self.stories_host.close_for_passcode_lock();
             self.open_live_payments_premium();
         }
         if let Some(url) = self.stories_host.take_link_request() {
@@ -732,7 +764,22 @@ impl LiveActiveWorkspace {
         self.live_session.stop_all_prolong_web_views();
         self.controller.save_open_draft();
         self.live_session.finish_drafts();
+        if let Some(host) = &self.business_host
+            && !host.finish(SAVES_WAIT)
+        {
+            tracing::warn!("a change of the business pages was not sent before the end");
+        }
         self.controller.flush_settings();
+    }
+
+    /// The Business pages of this account; they load after they opened.
+    fn open_business_host(&mut self) {
+        if self.business_host.is_none() {
+            let backend = self.live_session.create_business_backend();
+            self.business_host = Some(BusinessScreenHost::new(backend));
+        } else if let Some(host) = &mut self.business_host {
+            host.reopened();
+        }
     }
 
     /// Opens the live Payments overlay on `PaymentsScreen::Premium` (read-only plan preview).
@@ -774,21 +821,7 @@ impl LiveActiveWorkspace {
                     self.payments_open = true;
                 }
                 crate::window::deep_links::DeepLinkOverlayRequest::OpenBusiness => {
-                    if self.business_host.is_none() {
-                        let backend = self.live_session.create_business_backend();
-                        match BusinessScreenHost::try_new(backend) {
-                            Ok(host) => self.business_host = Some(host),
-                            Err(err) => {
-                                // tdesktop loads each Business part on its own and shows no
-                                // error (`data/business/data_business_chatbots.cpp:35`).
-                                let _ = tg_app_core::user_error::no_handler(
-                                    "business overview",
-                                    &err.to_string(),
-                                );
-                                continue;
-                            }
-                        }
-                    }
+                    self.open_business_host();
                     self.business_open = true;
                 }
                 crate::window::deep_links::DeepLinkOverlayRequest::OpenStory {
@@ -796,12 +829,10 @@ impl LiveActiveWorkspace {
                     story_id,
                 } => {
                     let data_peer = crate::live::convert::to_data_peer(peer_id);
-                    if !self.stories_host.open_story_deep_link(data_peer, story_id)
-                        && !self.stories_host.open_story_by_id(data_peer, story_id)
-                    {
-                        self.controller
-                            .show_toast("Story is unavailable or expired.");
-                    }
+                    self.open_story(data_peer, story_id);
+                }
+                crate::window::deep_links::DeepLinkOverlayRequest::ComposeStory => {
+                    self.stories_host.open_composer();
                 }
                 crate::window::deep_links::DeepLinkOverlayRequest::JoinCall {
                     peer_id,
@@ -873,17 +904,13 @@ impl LiveActiveWorkspace {
         palette: &Palette,
         theme_mode: crate::stand_in::theme::ThemeMode,
     ) {
-        let (stats_pressed, business_pressed, payments_pressed, esc_pressed) = ctx.input(|i| {
-            let chord = i
-                .modifiers
-                .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT);
-            (
-                chord && i.key_pressed(Key::T),
-                chord && i.key_pressed(Key::B),
-                chord && i.key_pressed(Key::P),
-                i.key_pressed(Key::Escape),
-            )
-        });
+        // The keys that open a page close it too; an open one sees them only while it draws itself.
+        let toggles = |i: &egui::InputState, key| {
+            let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+            i.modifiers.matches_logically(modifiers) && i.key_pressed(key)
+        };
+        let (stats_pressed, business_pressed, payments_pressed) =
+            ctx.input(|i| (toggles(i, Key::T), toggles(i, Key::B), toggles(i, Key::P)));
 
         // Ctrl+Shift+T: open live Statistics screen for the currently active peer.
         if stats_pressed {
@@ -898,18 +925,15 @@ impl LiveActiveWorkspace {
         // Ctrl+Shift+B: toggle live Telegram Business & Premium overlay.
         if business_pressed {
             self.business_open = !self.business_open;
-            if self.business_open && self.business_host.is_none() {
-                let backend = self.live_session.create_business_backend();
-                match BusinessScreenHost::try_new(backend) {
-                    Ok(host) => self.business_host = Some(host),
-                    Err(err) => {
-                        self.business_open = false;
-                        let _ = tg_app_core::user_error::no_handler(
-                            "business overview",
-                            &err.to_string(),
-                        );
-                    }
-                }
+            if self.business_open {
+                self.open_business_host();
+            }
+        }
+        // What was saved counts also after the pages were closed, and a failure is told.
+        if let Some(host) = self.business_host.as_mut().filter(|_| !self.business_open) {
+            host.settle();
+            if let Some(text) = host.take_late_failure() {
+                self.controller.show_toast(text);
             }
         }
         if self.business_open
@@ -918,11 +942,16 @@ impl LiveActiveWorkspace {
                 ctx,
                 "tg_live_business_overlay",
                 palette,
-                esc_pressed,
                 460.0,
                 640.0,
                 440.0,
-                |ui| host.show(ui, palette, true),
+                |ui, beside| {
+                    let again = ui.input(|i| toggles(i, Key::B));
+                    host.show(ui, palette, true)
+                        || again
+                        || beside
+                        || (tg_ui::over::back_here(ui.ctx()) && !host.go_back())
+                },
             )
         {
             self.business_open = false;
@@ -956,14 +985,41 @@ impl LiveActiveWorkspace {
                 ctx,
                 "tg_live_payments_overlay",
                 palette,
-                esc_pressed,
                 payments_min_w,
                 payments_max_w,
                 420.0,
-                |ui| host.show(ui, palette, true),
+                |ui, beside| {
+                    let again =
+                        crate::payments::dev_overlay_enabled() && ui.input(|i| toggles(i, Key::P));
+                    host.show(ui, palette, true)
+                        || again
+                        || (beside && host.may_close())
+                        || (tg_ui::over::back_here(ui.ctx()) && !host.go_back())
+                },
             )
         {
+            host.closed();
             self.payments_open = false;
+        }
+        if let Some(host) = self.payments_host.as_mut() {
+            // While the panel is closed the window tells what became of what was asked in it.
+            let notes = if self.payments_open {
+                Vec::new()
+            } else {
+                host.settle()
+            };
+            let failed = host.take_failed_links();
+            for (link, status) in host.take_ended_invoices() {
+                self.webview_host.invoice_closed(&link, status);
+            }
+            for note in notes {
+                self.controller.show_toast(note);
+            }
+            for (screen, error) in failed {
+                let kind = crate::live_host::payments_link_kind(screen);
+                let error = tg_app_core::user_error::payments_link(kind, &error);
+                self.controller.show_user_error(error);
+            }
         }
 
         if self.platform_overlays_enabled {
@@ -991,11 +1047,11 @@ fn render_modal_overlay_panel(
     ctx: &egui::Context,
     id_prefix: &'static str,
     palette: &Palette,
-    esc_pressed: bool,
     min_w: f32,
     max_w: f32,
     min_h: f32,
-    render_body: impl FnOnce(&mut Ui) -> bool,
+    // The second one: a click beside the panel.
+    render_body: impl FnOnce(&mut Ui, bool) -> bool,
 ) -> bool {
     let screen_rect = ctx.content_rect();
     let panel_w = (screen_rect.width() * 0.62).clamp(min_w, max_w);
@@ -1005,7 +1061,8 @@ fn render_modal_overlay_panel(
         screen_rect.top() + 24.0,
     );
 
-    let mut close_requested = esc_pressed;
+    let over = tg_ui::over::Over::page(ctx, id_prefix);
+    let (mut close_requested, mut beside) = (false, false);
     egui::Area::new(Id::unique((id_prefix, "backdrop")))
         .order(Order::Middle)
         .fixed_pos(screen_rect.min)
@@ -1013,9 +1070,7 @@ fn render_modal_overlay_panel(
             let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
             ui.painter()
                 .rect_filled(screen_rect, CornerRadius::ZERO, palette.layer_backdrop);
-            if resp.clicked() {
-                close_requested = true;
-            }
+            beside = over.beside(resp.clicked());
         });
 
     egui::Area::new(Id::unique((id_prefix, "panel")))
@@ -1034,7 +1089,7 @@ fn render_modal_overlay_panel(
             let inner = panel_rect.shrink(2.0);
             ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
                 ui.set_clip_rect(inner);
-                if render_body(ui) {
+                if render_body(ui, beside) {
                     close_requested = true;
                 }
             });
@@ -2400,6 +2455,9 @@ impl LiveAppHost {
         match prev {
             LivePhase::Active(mut active) => {
                 if let Some(ctx) = self.egui_ctx.as_ref() {
+                    if !crate::themes::AppThemesHost::finish_saves(ctx, SAVES_WAIT) {
+                        warn!("a theme was not saved before the end");
+                    }
                     crate::live::export::clear_live_export_hooks(ctx, self.settings.theme_mode);
                     crate::live::themes::clear_live_themes_hooks(ctx);
                 }
@@ -3344,6 +3402,11 @@ fn render_passcode_unlock_screen(
                                     .hint_text("Passcode")
                                     .desired_width(f32::INFINITY),
                             );
+                            // `PasscodeLockWidget::setInnerFocus`.
+                            let entered = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if !entered && ui.memory(|m| m.focused()).is_none() {
+                                resp.request_focus();
+                            }
                             let enter =
                                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if let Some(err) = error {

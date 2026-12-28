@@ -1104,7 +1104,8 @@ fn live_wp73_all_eight_ui_triggers_dispatch_wire_rpcs() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(
-            fake.invoked_count(tl_fns::contacts::GetBirthdays::CONSTRUCTOR_ID),
+            crate::common::reaches(1, || fake
+                .invoked_count(tl_fns::contacts::GetBirthdays::CONSTRUCTOR_ID)),
             1,
             "DialogsPanel must dispatch contacts.getBirthdays"
         );
@@ -1115,22 +1116,27 @@ fn live_wp73_all_eight_ui_triggers_dispatch_wire_rpcs() {
 
         dlgs.search_active = true;
         dlgs.search_query = "rustgram".to_owned();
-        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = dlgs.show_column(
-                ui,
-                &mut live,
-                contact_peer,
-                false,
-                false,
-                true,
-                false,
-                &palette,
-                &EnglishStrings,
-            );
-        });
-        out2.textures_delta.clear();
+        // The search goes on in the background; the next frame shows what came.
+        for _ in 0..2 {
+            let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = dlgs.show_column(
+                    ui,
+                    &mut live,
+                    contact_peer,
+                    false,
+                    false,
+                    true,
+                    false,
+                    &palette,
+                    &EnglishStrings,
+                );
+            });
+            out2.textures_delta.clear();
+            assert!(live.wait_for_lists(std::time::Duration::from_secs(10)));
+        }
         assert_eq!(
-            fake.invoked_count(tl_fns::contacts::GetSponsoredPeers::CONSTRUCTOR_ID),
+            crate::common::reaches(1, || fake
+                .invoked_count(tl_fns::contacts::GetSponsoredPeers::CONSTRUCTOR_ID)),
             1,
             "DialogsPanel search must dispatch contacts.getSponsoredPeers"
         );
@@ -1139,16 +1145,20 @@ fn live_wp73_all_eight_ui_triggers_dispatch_wire_rpcs() {
 
     // 3. Promoted-dialog Hide -> help.hidePromoData
     assert!(DialogsBackend::hide_promo_data(&mut live, contact_peer).expect("hide promo live"));
+    crate::send_wait::wait_boxes(&live);
     assert_eq!(
-        fake.invoked_count(tl_fns::help::HidePromoData::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::help::HidePromoData::CONSTRUCTOR_ID)),
         1
     );
 
     // 4. Privacy "Suggest Frequent Contacts" -> contacts.toggleTopPeers
     assert!(DialogsBackend::toggle_top_peers(&mut live, false).expect("toggle top peers live"));
     assert!(!DialogsBackend::top_peers_enabled(&live));
+    crate::send_wait::wait_boxes(&live);
     assert_eq!(
-        fake.invoked_count(tl_fns::contacts::ToggleTopPeers::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::contacts::ToggleTopPeers::CONSTRUCTOR_ID)),
         1
     );
 
@@ -1165,7 +1175,8 @@ fn live_wp73_all_eight_ui_triggers_dispatch_wire_rpcs() {
     .expect("block from replies live");
     crate::send_wait::wait_boxes(&live);
     assert_eq!(
-        fake.invoked_count(tl_fns::contacts::BlockFromReplies::CONSTRUCTOR_ID),
+        crate::common::reaches(1, || fake
+            .invoked_count(tl_fns::contacts::BlockFromReplies::CONSTRUCTOR_ID)),
         1
     );
 
@@ -1177,21 +1188,26 @@ fn live_wp73_all_eight_ui_triggers_dispatch_wire_rpcs() {
             .show_for_forwarded(self_pid, vec![MsgId(10)], 1.0);
         let palette = Palette::day();
         let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = hist.show_with_backend(
-                ui,
-                self_pid,
-                &mut live,
-                false,
-                false,
-                false,
-                &palette,
-                &EnglishStrings,
-            );
-        });
-        out.textures_delta.clear();
+        // The first frame asks, the next one has the answer.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = hist.show_with_backend(
+                    ui,
+                    self_pid,
+                    &mut live,
+                    false,
+                    false,
+                    false,
+                    &palette,
+                    &EnglishStrings,
+                );
+            });
+            out.textures_delta.clear();
+            assert!(live.wait_for_lists(std::time::Duration::from_secs(10)));
+        }
         assert_eq!(
-            fake.invoked_count(tl_fns::messages::GetDefaultTagReactions::CONSTRUCTOR_ID),
+            crate::common::reaches(1, || fake
+                .invoked_count(tl_fns::messages::GetDefaultTagReactions::CONSTRUCTOR_ID)),
             1,
             "SelfForwardsTagger must dispatch messages.getDefaultTagReactions"
         );
@@ -1213,7 +1229,8 @@ fn live_wp73_all_eight_ui_triggers_dispatch_wire_rpcs() {
         );
         drop(host);
         assert_eq!(
-            fake.invoked_count(tl_fns::contacts::SetBlocked::CONSTRUCTOR_ID),
+            crate::common::reaches(1, || fake
+                .invoked_count(tl_fns::contacts::SetBlocked::CONSTRUCTOR_ID)),
             1
         );
     }
@@ -1228,8 +1245,15 @@ fn live_wp73_all_eight_ui_triggers_dispatch_wire_rpcs() {
             let _ = picker.show_with_chat_helpers(ui, &mut chat_bg, Some(&live), &colors);
         });
         out.textures_delta.clear();
+        // The picker is drawn before they come, and reads them again.
+        assert!(live.wait_for_lists(std::time::Duration::from_secs(10)));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = picker.show_with_chat_helpers(ui, &mut chat_bg, Some(&live), &colors);
+        });
+        out.textures_delta.clear();
         assert_eq!(
-            fake.invoked_count(tl_fns::account::GetDefaultBackgroundEmojis::CONSTRUCTOR_ID),
+            crate::common::reaches(1, || fake
+                .invoked_count(tl_fns::account::GetDefaultBackgroundEmojis::CONSTRUCTOR_ID)),
             1,
             "BackgroundPicker must dispatch account.getDefaultBackgroundEmojis"
         );

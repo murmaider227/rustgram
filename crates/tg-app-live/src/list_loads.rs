@@ -7,27 +7,18 @@
 //!
 //! [`HistoryBackend::list_state`]: tg_app_core::history::backend::HistoryBackend::list_state
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use tg_app_core::chat_helpers::backend::DefaultEmojiCatalogKind;
 use tg_app_core::history::backend::{ListState, ServerList};
 use tg_app_core::info::backend::SharedMediaTab;
 use tg_app_core::stand_in::types::PeerId;
+pub(crate) use tg_app_core::view_work::{may_come_later, retry_after};
 use tracing::debug;
 
 use crate::session::LiveSession;
-
-/// A failed request is sent again only after this time (the window asks every frame), twice as
-/// long after every further failure: some things never come.
-const RETRY_AFTER: Duration = Duration::from_secs(2);
-/// The longest pause is [`RETRY_AFTER`] doubled this many times.
-const MAX_DOUBLED: u32 = 5;
-
-/// The pause after so many failures in a row.
-pub(crate) fn retry_after(times: u32) -> Duration {
-    RETRY_AFTER * 2_u32.pow(times.saturating_sub(1).min(MAX_DOUBLED))
-}
 
 /// What is loaded once in the background.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -48,18 +39,16 @@ pub(crate) enum Wanted {
     SendAs(PeerId),
     /// Who is in a chat, for the suggestions after `@`.
     Members(PeerId),
+    /// The pictures the server suggests for a photo or a background.
+    EmojiCatalog(DefaultEmojiCatalogKind),
+    /// Something with a name of its own, see [`LiveSession::load_named`].
+    Named(String),
 }
 
 impl From<ServerList> for Wanted {
     fn from(list: ServerList) -> Self {
         Self::List(list)
     }
-}
-
-/// Whether asking again may help: the server did not refuse, it was not there or had a fault of
-/// its own.
-pub(crate) fn may_come_later(error: &str) -> bool {
-    tg_api::RpcError::find_in_text(error).is_none_or(|e| e.code >= 500 || e.is_flood_error())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,11 +61,17 @@ enum Load {
 
 /// The lists that are asked for or did not come.
 #[derive(Clone, Default)]
-pub(crate) struct ListLoads(Arc<Mutex<HashMap<Wanted, Load>>>);
+pub(crate) struct ListLoads {
+    loads: Arc<Mutex<HashMap<Wanted, Load>>>,
+    /// What was typed last for each kind of search, and when.
+    typed: Arc<Mutex<HashMap<&'static str, (String, Instant)>>>,
+    /// Searches that were given up for a later one. Whoever shows them all the same gets them.
+    given_up: Arc<Mutex<HashSet<String>>>,
+}
 
 impl ListLoads {
     fn lock(&self) -> MutexGuard<'_, HashMap<Wanted, Load>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.loads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the server is to be asked for `list` now.
@@ -114,6 +109,19 @@ impl ListLoads {
             Some(Load::InFlight(0)) => ListState::Loading,
             // The note stays while the list is asked for again: a try takes far longer than the pause.
             Some(Load::InFlight(_) | Load::Failed(..)) => ListState::Failed,
+        }
+    }
+
+    /// The next reads of everything that failed ask at once.
+    #[cfg(test)]
+    pub(crate) fn retry_all_now(&self) {
+        let failed: Vec<Wanted> = {
+            let loads = self.lock();
+            let failed = loads.iter().filter(|(_, l)| matches!(l, Load::Failed(..)));
+            failed.map(|(wanted, _)| wanted.clone()).collect()
+        };
+        for wanted in failed {
+            self.retry_now(wanted);
         }
     }
 
@@ -176,6 +184,81 @@ impl LiveSession {
                 Err(error) => debug!(list = ?end.list, %error, "a list was not loaded"),
             }
         });
+    }
+
+    /// Loads what a view shows under `name`; the view reads it from its own place. A thread that
+    /// may wait has it when this returns.
+    pub(crate) fn load_named(
+        &self,
+        name: impl Into<String>,
+        load: impl FnOnce(&Self) -> Result<(), String> + Send + 'static,
+    ) {
+        let name = name.into();
+        if crate::box_work::may_wait() {
+            if let Err(error) = load(self) {
+                debug!(name, %error, "a list was not loaded");
+            }
+            return;
+        }
+        self.load_list(Wanted::Named(name), load);
+    }
+
+    /// [`Self::load_named`] for a search in what someone types: while they type on, only the last
+    /// one of its `kind` goes out.
+    pub(crate) fn ask_typed(
+        &self,
+        kind: &'static str,
+        query: String,
+        load: impl FnOnce(&Self) -> Result<(), String> + Send + 'static,
+    ) {
+        let name = format!("{kind} {query}");
+        if crate::box_work::may_wait() {
+            self.load_named(name, load);
+            return;
+        }
+        let last = Arc::clone(&self.list_loads.typed);
+        let lock = |last: &Mutex<HashMap<_, _>>| {
+            let last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            last.get(kind).cloned()
+        };
+        let before: Option<(String, Instant)> = lock(&last);
+        if before.as_ref().is_none_or(|(typed, _)| *typed != query) {
+            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            last.insert(kind, (query.clone(), Instant::now()));
+        }
+        // The first letters are asked for at once, as a query that is pasted.
+        let is_typing = before
+            .is_some_and(|(typed, at)| typed != query && at.elapsed() < Self::TYPING_PAUSE * 2);
+        let given_up = Arc::clone(&self.list_loads.given_up);
+        let is_given_up = |name: &String| {
+            let mut given_up = given_up.lock().unwrap_or_else(PoisonError::into_inner);
+            given_up.remove(name)
+        };
+        let is_typing = is_typing && !is_given_up(&name);
+        let key = name.clone();
+        self.load_list(Wanted::Named(name), move |live| {
+            if is_typing {
+                std::thread::sleep(Self::TYPING_PAUSE);
+                let now = live.list_loads.typed.lock();
+                let now = now.unwrap_or_else(PoisonError::into_inner);
+                if now.get(kind).is_some_and(|(typed, _)| *typed != query) {
+                    let given_up = live.list_loads.given_up.lock();
+                    let mut given_up = given_up.unwrap_or_else(PoisonError::into_inner);
+                    given_up.insert(key);
+                    return Ok(());
+                }
+            }
+            load(live)
+        });
+    }
+
+    /// While someone types, the server is asked after this pause.
+    const TYPING_PAUSE: Duration = Duration::from_millis(400);
+
+    /// How far a search of [`Self::ask_typed`] is.
+    pub(crate) fn typed_state(&self, kind: &'static str, query: &str) -> ListState {
+        self.list_loads
+            .state(Wanted::Named(format!("{kind} {query}")))
     }
 
     /// Waits until no list is on its way (tests only).

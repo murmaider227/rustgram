@@ -422,7 +422,10 @@ impl EditTodoListBoxState {
 
     /// Renders the `EditTodoListBox` modal dialog.
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<EditTodoListBoxAction> {
-        let mut action = None;
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_edit_todo_list_box");
+        // `EditTodoListBox`: with a task in it only "Cancel" closes it.
+        let is_filled = has_task(self.tasks.iter().map(|t| &t.1));
+        let mut action = (over.back() && !is_filled).then_some(EditTodoListBoxAction::Cancelled);
         let heading = if self.editing_msg_id.is_some() {
             "Edit Checklist"
         } else {
@@ -601,6 +604,10 @@ pub enum AddTodoListTasksBoxAction {
     Cancelled,
 }
 
+fn has_task<'a>(tasks: impl IntoIterator<Item = &'a String>) -> bool {
+    tasks.into_iter().any(|task| !task.trim().is_empty())
+}
+
 /// Modal dialog for appending new tasks to an existing checklist (`AddTodoListTasksBox`).
 #[derive(Debug, Clone)]
 pub struct AddTodoListTasksBoxState {
@@ -677,7 +684,10 @@ impl AddTodoListTasksBoxState {
         ui: &mut Ui,
         colors: &HistoryColors,
     ) -> Option<AddTodoListTasksBoxAction> {
-        let mut action = None;
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_add_todo_tasks_box");
+        let is_filled = has_task(&self.new_tasks);
+        let mut action =
+            (over.back() && !is_filled).then_some(AddTodoListTasksBoxAction::Cancelled);
         egui::Window::new("Add Tasks")
             .id(Id::unique("tg_add_todo_tasks_box"))
             .collapsible(false)

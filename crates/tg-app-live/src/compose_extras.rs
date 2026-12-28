@@ -34,14 +34,16 @@ use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_type
 use tracing::debug;
 
 use crate::bridge::LiveBridgeState;
+use crate::chat_actions::{Answer, Change, Lane, Thing};
 use crate::convert::{
     avatar_rgb_for_color_index, from_data_peer, message_to_history_message, now_unix_i32,
-    now_unix_i64, peer_display_title, peer_primary_username, to_data_msg, to_data_peer,
-    ui_text_to_tl_entities,
+    now_unix_i64, peer_primary_username, to_data_msg, to_data_peer, ui_text_to_tl_entities,
 };
+use crate::history_sections::make_reply_to_message;
 use crate::list_loads::{Wanted, may_come_later};
 use crate::media::{block_on_runtime, download_file_bytes, with_rpc_timeout};
 use crate::media_cache::decompress_tgs_to_lottie_json;
+use crate::preview_text::peer_real_name;
 use crate::session::LiveSession;
 use tg_app_core::dialogs::backend::SearchTagChip;
 use tg_app_core::history::backend::{
@@ -49,6 +51,7 @@ use tg_app_core::history::backend::{
     PollVoterEntry, PollVotesPage, ReactionCounter, ReactionPeerEntry, SavedReactionTagItem,
     SendMessageExtended,
 };
+use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::history::sections_model::{
     LinkPreviewData, SendAsPeer, SlowModeState, ThreadKey, effect_name_and_accent,
 };
@@ -56,6 +59,8 @@ use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// Default timeout for compose-extras RPC invocations.
 const COMPOSE_EXTRAS_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the tags of Saved Messages are shown before they are read again.
+const TAGS_FRESH: Duration = Duration::from_secs(10);
 
 /// Cache TTL for `channels.getSendAs` matching tdesktop `kRequestEach = 30s` (`send_as_peers.cpp:20`).
 const SEND_AS_CACHE_TTL_SECS: i64 = 30;
@@ -71,6 +76,8 @@ struct ComposeExtrasLiveState {
     // Send-as (`channels.getSendAs`, `messages.saveDefaultSendAs`)
     send_as_cache: HashMap<PeerId, (i64, Vec<SendAsPeer>)>,
     default_send_as: HashMap<PeerId, PeerId>,
+    /// What the server has while a choice is on its way.
+    confirmed_send_as: crate::box_work::Confirmed<Option<PeerId>>,
 
     // Slow mode & full-channel metadata (`channels.getFullChannel`)
     channel_full_loaded: HashSet<PeerId>,
@@ -110,6 +117,7 @@ impl Default for ComposeExtrasLiveState {
         Self {
             send_as_cache: HashMap::new(),
             default_send_as: HashMap::new(),
+            confirmed_send_as: crate::box_work::Confirmed::default(),
             channel_full_loaded: HashSet::new(),
             slow_mode: HashMap::new(),
             link_preview_cache: HashMap::new(),
@@ -232,21 +240,6 @@ fn input_channel(live: &LiveSession, peer_id: PeerId) -> Option<tl_enums::InputC
         } else {
             Some(ch)
         }
-    })
-}
-
-fn make_input_reply_to(msg_id: MsgId, quote_text: Option<String>) -> tl_enums::InputReplyTo {
-    tl_enums::InputReplyTo::Message(tl_types::InputReplyToMessage {
-        quote_rich: None,
-        reply_to_msg_id: msg_id.0,
-        top_msg_id: None,
-        reply_to_peer_id: None,
-        quote_text,
-        quote_entities: None,
-        quote_offset: None,
-        monoforum_peer_id: None,
-        todo_item_id: None,
-        poll_option: None,
     })
 }
 
@@ -408,13 +401,13 @@ impl LiveSession {
 
             with_compose_extras(self, |st| {
                 st.channel_full_loaded.insert(peer_id);
-                st.slow_mode.insert(
-                    peer_id,
-                    SlowModeState {
-                        seconds: slow_secs,
-                        next_send_unix: next_send,
-                    },
-                );
+                let state = st.slow_mode.entry(peer_id).or_default();
+                state.seconds = slow_secs;
+                // A message was sent or refused while this was asked: its wait is newer.
+                state.next_send_unix = match slow_secs {
+                    0 => next_send,
+                    _ => next_send.max(state.next_send_unix),
+                };
                 if let Some(sa) = default_sa {
                     st.default_send_as.entry(peer_id).or_insert(sa);
                 }
@@ -552,7 +545,7 @@ impl LiveSession {
                         .map(|sp| {
                             let tl_enums::SendAsPeer::SendAsPeer(item) = sp;
                             let pid = peer_id_from_tl(&item.peer);
-                            let title = peer_display_title(session, pid);
+                            let title = peer_real_name(session, pid);
                             let is_channel = pid.is_channel();
                             let subtitle = match session.peer(pid) {
                                 Some(Peer::Channel(ch)) => {
@@ -605,12 +598,43 @@ impl LiveSession {
         with_compose_extras(self, |st| st.default_send_as.get(&peer_id).copied())
     }
 
+    /// Writes as `send_as` from now on; it goes back with a note when the server did not agree,
+    /// to what the server has, unless someone else was chosen since.
+    pub(crate) fn change_send_as(&self, peer_id: PeerId, send_as: PeerId) {
+        with_compose_extras(self, |st| {
+            let shown = st.default_send_as.insert(peer_id, send_as);
+            st.confirmed_send_as.clicked(peer_id, shown);
+        });
+        self.bridge_state().notify_ui();
+        self.do_later(peer_id, ChatAction::SendAs, move |live| {
+            let answer = live.send_default_send_as(peer_id, send_as);
+            let took = answer.is_ok().then_some(Some(send_as));
+            with_compose_extras(live, |st| {
+                match st.confirmed_send_as.answered(peer_id, took) {
+                    Some(Some(before)) => drop(st.default_send_as.insert(peer_id, before)),
+                    Some(None) => drop(st.default_send_as.remove(&peer_id)),
+                    None => (),
+                }
+            });
+            answer
+        });
+    }
+
     /// Saves the default "Send As" peer via `messages.saveDefaultSendAs`.
     pub(crate) fn save_default_send_as_live(
         &self,
         peer_id: PeerId,
         send_as: PeerId,
     ) -> Result<(), String> {
+        self.send_default_send_as(peer_id, send_as)?;
+        with_compose_extras(self, |st| {
+            st.default_send_as.insert(peer_id, send_as);
+        });
+        self.bridge_state().notify_ui();
+        Ok(())
+    }
+
+    fn send_default_send_as(&self, peer_id: PeerId, send_as: PeerId) -> Result<(), String> {
         let Some(peer) = input_peer(self, peer_id) else {
             return Err("Chat peer not found in session.".to_owned());
         };
@@ -624,10 +648,6 @@ impl LiveSession {
                 send_as: send_as_input,
             },
         )?;
-        with_compose_extras(self, |st| {
-            st.default_send_as.insert(peer_id, send_as);
-        });
-        self.bridge_state().notify_ui();
         Ok(())
     }
 
@@ -646,6 +666,14 @@ impl LiveSession {
         {
             return cached;
         }
+        let link = trimmed.to_owned();
+        self.load_named(link_preview_name(trimmed), move |live| {
+            live.load_link_preview(&link)
+        });
+        with_compose_extras(self, |st| st.link_preview_cache.get(trimmed).cloned()).flatten()
+    }
+
+    fn load_link_preview(&self, trimmed: &str) -> Result<(), String> {
         let req = tl_fns::messages::GetWebPagePreview {
             message: trimmed.to_owned(),
             entities: None,
@@ -693,16 +721,18 @@ impl LiveSession {
                 }
             }
             Err(err) => {
+                if may_come_later(&err) {
+                    return Err(err);
+                }
                 debug!(url = trimmed, error = %err, "messages.getWebPagePreview failed");
                 None
             }
         };
 
         with_compose_extras(self, |st| {
-            st.link_preview_cache
-                .insert(trimmed.to_owned(), resolved.clone());
+            st.link_preview_cache.insert(trimmed.to_owned(), resolved);
         });
-        resolved
+        Ok(())
     }
 
     /// Extended message send supporting slow mode blocking, `send_as`, `effect_id`,
@@ -730,8 +760,9 @@ impl LiveSession {
 
         let data_peer = to_data_peer(peer_id);
         let entities = read_session(self, |s| ui_text_to_tl_entities(&request.text, s));
-        let reply_to = request.reply_to.map(|mid| {
-            make_input_reply_to(mid, request.reply_quote.as_ref().map(|q| q.text.clone()))
+        let reply_to = read_session(self, |s| {
+            let (answered, quote) = (request.reply_to?, request.reply_quote.as_ref());
+            Some(make_reply_to_message(answered.0, None, quote, s))
         });
         let mut options = self.text_send_options(&request);
         // The draft on the server is an Article then, and not this text.
@@ -739,10 +770,7 @@ impl LiveSession {
         // Shown at once, sent in the background (TGB-2931).
         let extras = crate::optimistic_send::QueuedSendExtras {
             reply_to_msg_id: request.reply_to.map(crate::convert::to_data_msg),
-            reply_quote: request
-                .reply_quote
-                .as_ref()
-                .map(|q| (q.text.clone(), q.offset_utf16)),
+            reply_quote: request.reply_quote.clone(),
             effect_id: request.effect_id,
             send_as: request.send_as.map(to_data_peer),
             ..Default::default()
@@ -996,14 +1024,36 @@ impl LiveSession {
         let Some(peer) = input_peer(self, peer_id) else {
             return Err("Peer not found in session.".to_owned());
         };
-        let _ = invoke_rpc(
-            self,
-            tl_fns::messages::TogglePeerTranslations { disabled, peer },
-        )?;
-        with_compose_extras(self, |st| {
-            st.peer_translations_disabled.insert(peer_id, disabled);
-        });
-        self.bridge_state().notify_ui();
+        let show = move |live: &Self, disabled: bool| {
+            with_compose_extras(live, |st| {
+                st.peer_translations_disabled.insert(peer_id, disabled);
+            });
+        };
+        let _click = self.chat_actions.click();
+        let shown = move |live: &Self| {
+            with_compose_extras(live, |st| {
+                st.peer_translations_disabled.get(&peer_id) == Some(&true)
+            })
+        };
+        let before = shown(self);
+        let data_peer = to_data_peer(peer_id);
+        let change = Change::new(
+            Lane::Chat(data_peer),
+            ChatAction::HideTranslation,
+            move |live| show(live, disabled),
+            move |live| {
+                if shown(live) == disabled {
+                    show(live, before);
+                }
+            },
+            move |live| async move {
+                let rpc = live.runtime().rpc().clone();
+                let request = tl_fns::messages::TogglePeerTranslations { disabled, peer };
+                let answer = rpc.invoke(&request).await;
+                answer.map(|_| Answer::Done).map_err(|e| e.to_string())
+            },
+        );
+        self.act(change.of(Thing::TranslationHidden(data_peer)));
         Ok(())
     }
 
@@ -1054,23 +1104,31 @@ impl LiveSession {
         if let Some(list) = already {
             return list;
         }
-        self.refresh_available_reactions_live()
+        self.load_named("available reactions", |live| {
+            live.load_available_reactions().map(drop)
+        });
+        with_compose_extras(self, |st| st.available_reactions.clone())
     }
 
     /// Explicitly refreshes available reactions sending the cached `hash` (`NotModified` preserves cache).
     pub fn refresh_available_reactions_live(&self) -> Vec<AvailableReactionItem> {
+        self.load_available_reactions().unwrap_or_else(|err| {
+            debug!(error = %err, "messages.getAvailableReactions failed");
+            with_compose_extras(self, |st| st.available_reactions.clone())
+        })
+    }
+
+    fn load_available_reactions(&self) -> Result<Vec<AvailableReactionItem>, String> {
         let current_hash = with_compose_extras(self, |st| st.available_reactions_hash);
-        match invoke_rpc(
-            self,
-            tl_fns::messages::GetAvailableReactions { hash: current_hash },
-        ) {
-            Ok(tl_enums::messages::AvailableReactions::NotModified) => {
-                with_compose_extras(self, |st| {
+        let request = tl_fns::messages::GetAvailableReactions { hash: current_hash };
+        match invoke_rpc(self, request)? {
+            tl_enums::messages::AvailableReactions::NotModified => {
+                Ok(with_compose_extras(self, |st| {
                     st.available_reactions_loaded = true;
                     st.available_reactions.clone()
-                })
+                }))
             }
-            Ok(tl_enums::messages::AvailableReactions::AvailableReactions(data)) => {
+            tl_enums::messages::AvailableReactions::AvailableReactions(data) => {
                 let items: Vec<AvailableReactionItem> = data
                     .reactions
                     .into_iter()
@@ -1089,11 +1147,7 @@ impl LiveSession {
                     st.available_reactions_loaded = true;
                     st.available_reactions = items.clone();
                 });
-                items
-            }
-            Err(err) => {
-                debug!(error = %err, "messages.getAvailableReactions failed");
-                with_compose_extras(self, |st| st.available_reactions.clone())
+                Ok(items)
             }
         }
     }
@@ -1108,42 +1162,43 @@ impl LiveSession {
         if let Some(list) = already {
             return list;
         }
-        self.refresh_top_reactions_live(true)
+        self.load_named("top reactions", |live| live.load_top_reactions(true));
+        with_compose_extras(self, |st| {
+            top_reaction_strings(&st.reactions_sync.top, true)
+        })
     }
 
     /// Explicitly refreshes top reactions via `tg_api::cached_lists::ReactionsSync::refresh_top`
     /// (`messages.getTopReactions(limit = 14, hash)`), preserving cache on `NotModified` and
     /// resetting `top_hash = 0` on RPC error (`data_message_reactions.cpp:972-991`).
     pub fn refresh_top_reactions_live(&self, force: bool) -> Vec<String> {
-        let mut sync_snapshot = with_compose_extras(self, |st| st.reactions_sync.clone());
+        if let Err(err) = self.load_top_reactions(force) {
+            debug!(error = %err, "messages.getTopReactions failed");
+        }
+        with_compose_extras(self, |st| {
+            top_reaction_strings(&st.reactions_sync.top, true)
+        })
+    }
+
+    fn load_top_reactions(&self, force: bool) -> Result<(), String> {
+        let mut sync = with_compose_extras(self, |st| st.reactions_sync.clone());
         let now_ms = (now_unix_i32().max(0) as u64).saturating_mul(1_000);
         let rpc = self.runtime().rpc().clone();
-        let res = block_on_runtime(self.runtime().tokio_handle(), async move {
-            let outcome = with_rpc_timeout(
-                COMPOSE_EXTRAS_RPC_TIMEOUT,
-                sync_snapshot.refresh_top(&rpc, now_ms, force),
-            )
-            .await;
-            (sync_snapshot, outcome)
+        let (sync, outcome) = block_on_runtime(self.runtime().tokio_handle(), async move {
+            let asked = sync.refresh_top(&rpc, now_ms, force);
+            let outcome = with_rpc_timeout(COMPOSE_EXTRAS_RPC_TIMEOUT, asked).await;
+            (sync, outcome)
         });
-        match res {
-            (updated_sync, Ok(_)) => {
-                let items = top_reaction_strings(&updated_sync.top, true);
-                with_compose_extras(self, |st| {
-                    st.reactions_sync = updated_sync;
-                    st.top_reactions_loaded = true;
-                });
-                items
+        with_compose_extras(self, |st| {
+            // The other lists may have been read meanwhile. A refusal has reset the hash.
+            st.reactions_sync.top_hash = sync.top_hash;
+            if outcome.is_ok() {
+                st.reactions_sync.top = sync.top;
+                st.reactions_sync.last_top_ms = sync.last_top_ms;
+                st.top_reactions_loaded = true;
             }
-            (updated_sync, Err(err)) => {
-                debug!(error = %err, "messages.getTopReactions failed");
-                with_compose_extras(self, |st| {
-                    // Preserve `top_hash = 0` reset performed by `ReactionsSync::refresh_top`.
-                    st.reactions_sync.top_hash = updated_sync.top_hash;
-                    top_reaction_strings(&st.reactions_sync.top, true)
-                })
-            }
-        }
+        });
+        outcome.map(drop)
     }
 
     /// Returns the ordered emoji list for the message context-menu reaction strip following
@@ -1304,7 +1359,7 @@ impl LiveSession {
                     let pid = peer_id_from_tl(&r.peer_id);
                     ReactionPeerEntry {
                         peer_id: from_data_peer(pid),
-                        name: peer_display_title(session, pid),
+                        name: peer_real_name(session, pid),
                         username: session.peer(pid).and_then(peer_primary_username),
                         emoji: tl_reaction_to_display(&r.reaction),
                         date_unix: r.date,
@@ -1350,75 +1405,56 @@ impl LiveSession {
         &self,
         peer_id: Option<PeerId>,
     ) -> Vec<SavedReactionTagItem> {
-        // Delegate to `tg_api::saved::get_saved_reaction_tags` (`Reactions::requestMyTags`,
-        // `data/data_message_reactions.cpp:1053-1077`), ensuring the cached hash is reset to `0`
-        // on RPC error so the next fetch does not reuse a stale hash.
-        let data_sublist = peer_id.map(to_data_peer);
-        let rpc = self.runtime().rpc().clone();
-        let session_arc = Arc::clone(self.runtime().session());
-        let res = block_on_runtime(self.runtime().tokio_handle(), async move {
-            tokio::time::timeout(COMPOSE_EXTRAS_RPC_TIMEOUT, async move {
-                let mut session = session_arc.write().await;
-                tg_api::saved::get_saved_reaction_tags(&rpc, &mut session, data_sublist).await
-            })
-            .await
+        let shown = self.read_shown(format!("saved tags {peer_id:?}"), TAGS_FRESH, move |live| {
+            live.load_saved_reaction_tags(peer_id)
         });
+        shown.unwrap_or_else(|| {
+            with_compose_extras(self, |st| {
+                let cached = st.saved_tags_cache.get(&peer_id);
+                cached.map(|(_, tags)| tags.clone()).unwrap_or_default()
+            })
+        })
+    }
 
-        match res {
-            Ok(Ok(_modified)) => {
-                let (hash, items): (i64, Vec<SavedReactionTagItem>) = read_session(self, |s| {
-                    let store = s.saved_reaction_tags();
-                    let hash = store.hash_for(data_sublist);
-                    let items = store
-                        .tags_for(data_sublist)
-                        .iter()
-                        .map(|t| {
-                            let emoji = match &t.reaction {
-                                ReactionId::Emoji(e) => e.clone(),
-                                ReactionId::Custom(doc) => format!("custom:{}", doc.0),
-                                ReactionId::Paid => "⭐".to_owned(),
-                            };
-                            SavedReactionTagItem {
-                                emoji,
-                                title: t.title.clone(),
-                                count: t.count.max(0) as u32,
-                            }
-                        })
-                        .collect();
-                    (hash, items)
-                });
-                with_compose_extras(self, |st| {
-                    st.saved_tags_cache.insert(peer_id, (hash, items.clone()));
-                });
-                items
+    /// `Reactions::requestMyTags` (`data/data_message_reactions.cpp:1053-1077`). The session is
+    /// free while the server thinks: the window reads it in every frame.
+    fn load_saved_reaction_tags(
+        &self,
+        peer_id: Option<PeerId>,
+    ) -> Result<Vec<SavedReactionTagItem>, String> {
+        let sublist = peer_id.map(to_data_peer);
+        let request = read_session(self, |s| tl_fns::messages::GetSavedReactionTags {
+            peer: sublist.map(|peer| input_peer_for(s, peer)),
+            hash: s.saved_reaction_tags().hash_for(sublist),
+        });
+        let answer = invoke_rpc(self, request);
+        let (hash, items) = write_session(self, |s| {
+            let store = s.saved_reaction_tags_mut();
+            match answer {
+                Ok(answer) => tg_api::saved::apply_saved_reaction_tags(store, sublist, answer),
+                Err(error) => {
+                    // `data_message_reactions.cpp:1075`: the next request does not use the hash.
+                    store.reset_hash_on_error(sublist);
+                    return Err(error);
+                }
             }
-            Ok(Err(err)) => {
-                debug!(error = %err, "messages.getSavedReactionTags failed");
-                with_compose_extras(self, |st| {
-                    if let Some((hash, tags)) = st.saved_tags_cache.get_mut(&peer_id) {
-                        *hash = 0;
-                        tags.clone()
-                    } else {
-                        Vec::new()
-                    }
-                })
-            }
-            Err(_) => {
-                debug!("messages.getSavedReactionTags timed out");
-                write_session(self, |s| {
-                    s.saved_reaction_tags_mut()
-                        .reset_hash_on_error(data_sublist);
-                });
-                with_compose_extras(self, |st| {
-                    if let Some((hash, tags)) = st.saved_tags_cache.get_mut(&peer_id) {
-                        *hash = 0;
-                        tags.clone()
-                    } else {
-                        Vec::new()
-                    }
-                })
-            }
-        }
+            let item = |t: &tg_data::SavedReactionTagData| SavedReactionTagItem {
+                emoji: match &t.reaction {
+                    ReactionId::Emoji(e) => e.clone(),
+                    ReactionId::Custom(doc) => format!("custom:{}", doc.0),
+                    ReactionId::Paid => "⭐".to_owned(),
+                },
+                title: t.title.clone(),
+                count: t.count.max(0) as u32,
+            };
+            let items: Vec<_> = store.tags_for(sublist).iter().map(item).collect();
+            Ok((store.hash_for(sublist), items))
+        })?;
+        with_compose_extras(self, |st| {
+            let cached = (hash, items.clone());
+            st.saved_tags_cache.insert(peer_id, cached);
+        });
+        Ok(items)
     }
 
     /// Converts `messages.getSavedReactionTags` into [`SearchTagChip`]s for `DialogsBackend::search_tags`.
@@ -1510,7 +1546,7 @@ impl LiveSession {
                         .collect();
                     PollVoterEntry {
                         peer_id: from_data_peer(pid),
-                        name: peer_display_title(session, pid),
+                        name: peer_real_name(session, pid),
                         username: session.peer(pid).and_then(peer_primary_username),
                         option_indices,
                         date_unix: date,
@@ -1681,33 +1717,38 @@ impl LiveSession {
         if let Some(list) = cached {
             return list;
         }
-        match self.refresh_available_effects() {
-            Ok(list) => list,
-            Err(err) => {
-                debug!(error = %err, "messages.getAvailableEffects failed");
-                with_compose_extras(self, |st| st.available_effects.clone())
-            }
-        }
+        self.load_named("effects", |live| live.refresh_available_effects().map(drop));
+        with_compose_extras(self, |st| st.available_effects.clone())
     }
 
     /// Downloads and decompresses the `.tgs` / Lottie JSON animation attached to `effect_id`
     /// (`effect_animation_id` or `effect_sticker_id` from `messages.getAvailableEffects`).
     pub(crate) fn effect_lottie_json_live(&self, effect_id: u64) -> Option<String> {
-        if let Some(cached) =
-            with_compose_extras(self, |st| st.effect_lottie_cache.get(&effect_id).cloned())
-        {
+        let shown =
+            || with_compose_extras(self, |st| st.effect_lottie_cache.get(&effect_id).cloned());
+        if let Some(cached) = shown() {
             return cached;
         }
-        let loaded = with_compose_extras(self, |st| st.available_effects_loaded);
-        if !loaded {
-            let _ = self.available_effects_live();
+        let name = effect_name(effect_id);
+        self.load_named(name, move |live| live.load_effect(effect_id));
+        shown().flatten()
+    }
+
+    fn load_effect(&self, effect_id: u64) -> Result<(), String> {
+        if !with_compose_extras(self, |st| st.available_effects_loaded) {
+            self.refresh_available_effects()?;
         }
         let doc = with_compose_extras(self, |st| {
             let eff = st.available_effects.iter().find(|e| e.id == effect_id)?;
             eff.effect_animation_id
                 .and_then(|id| st.effect_documents.get(&id).cloned())
                 .or_else(|| st.effect_documents.get(&eff.effect_sticker_id).cloned())
-        })?;
+        });
+        let Some(doc) = doc else {
+            // There is no such effect.
+            with_compose_extras(self, |st| st.effect_lottie_cache.insert(effect_id, None));
+            return Ok(());
+        };
 
         let location = tl_enums::InputFileLocation::InputDocumentFileLocation(
             tl_types::InputDocumentFileLocation {
@@ -1724,22 +1765,27 @@ impl LiveSession {
             location,
             (doc.size > 0).then_some(doc.size as u64),
         );
-        let parsed = match downloaded {
-            Ok(bytes) => decompress_tgs_to_lottie_json(&bytes).ok().or_else(|| {
-                String::from_utf8(bytes)
-                    .ok()
-                    .filter(|s| s.trim_start().starts_with('{'))
-            }),
-            Err(err) => {
-                debug!(effect_id, error = %err, "failed to download effect animation document");
-                None
-            }
-        };
-        with_compose_extras(self, |st| {
-            st.effect_lottie_cache.insert(effect_id, parsed.clone());
+        let bytes = downloaded.map_err(|err| err.to_string())?;
+        let parsed = decompress_tgs_to_lottie_json(&bytes).ok().or_else(|| {
+            String::from_utf8(bytes)
+                .ok()
+                .filter(|s| s.trim_start().starts_with('{'))
         });
-        parsed
+        with_compose_extras(self, |st| {
+            st.effect_lottie_cache.insert(effect_id, parsed);
+        });
+        Ok(())
     }
+}
+
+/// The name of the preview of a link for [`LiveSession::load_named`].
+pub(crate) fn link_preview_name(url: &str) -> String {
+    format!("link {}", url.trim())
+}
+
+/// The name of the animation of an effect for [`LiveSession::load_named`].
+pub(crate) fn effect_name(effect_id: u64) -> String {
+    format!("effect {effect_id}")
 }
 
 fn data_reaction_to_strip_string(id: &ReactionId, allow_custom: bool) -> Option<String> {

@@ -648,6 +648,9 @@ fn wire3_history_backend_query_inline_bot_wires_get_inline_bot_results() {
     // Query through `InlineBotPanelState::sync_from_text`, exercising `HistoryBackend::query_inline_bot`.
     let mut popup = InlineBotPanelState::new();
     popup.sync_from_text("@wiki rust", &live);
+    // The answer comes in a later frame.
+    assert!(live.wait_for_lists(std::time::Duration::from_secs(20)));
+    popup.sync_from_text("@wiki rust", &live);
     let results = popup.results();
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].id, "art_1");
@@ -701,6 +704,7 @@ fn wire3_history_backend_query_inline_bot_wires_get_inline_bot_results() {
         }),
     );
     let _ = live.query_inline_bot("wiki", "cargo");
+    assert!(live.wait_for_lists(std::time::Duration::from_secs(20)));
     assert_eq!(
         client
             .recorded_of(tl_fns::contacts::ResolveUsername::CONSTRUCTOR_ID)

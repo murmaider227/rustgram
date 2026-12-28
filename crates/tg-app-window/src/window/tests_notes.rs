@@ -221,6 +221,33 @@ fn the_emoji_button_of_the_send_box_writes_into_its_caption() {
     }
 }
 
+/// The box is a page over the window itself: it still takes files (`SendFilesBox::addFiles`).
+#[test]
+fn a_second_file_goes_into_the_open_send_box() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut window = window(Vec2::new(1024.0, 768.0));
+    let count = |window: &Window| {
+        let files = history(window).attach_box();
+        files.map_or(0, |files| files.candidates.len())
+    };
+    for (name, wanted) in [("harbour.jpg", 1), ("mountain.jpg", 2)] {
+        let photo = dir.path().join(name);
+        image::RgbImage::from_pixel(640, 480, image::Rgb([40, 90, 160]))
+            .save(&photo)
+            .expect("photo");
+        window.input_mut().dropped_files = vec![Arc::new(Dropped(photo))];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count(&window) < wanted {
+            assert!(Instant::now() < deadline, "{name} is not in the box");
+            window.step();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        for _ in 0..30 {
+            window.step();
+        }
+    }
+}
+
 /// Writes `note_<size>.png` and `emoji_panel_<size>.png` to `$TGFORK_SHOTS_DIR`.
 #[test]
 #[ignore = "writes PNGs; run with TGFORK_SHOTS_DIR set"]

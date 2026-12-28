@@ -68,6 +68,20 @@ pub use viewer::{
 
 use saved_drafts::DraftsFolder;
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
+
+/// How long a story link waits for the server.
+const LINK_WAITS: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A story link that was opened before the story is here.
+struct WaitingLink {
+    peer: PeerId,
+    story: Option<i32>,
+    since: Instant,
+    /// What was open at the click: something opened since counts more.
+    before: (u64, u64),
+}
 
 /// Self-contained stories host wiring [`StoriesStore`], [`StoriesStrip`], [`StoryViewerOverlay`],
 /// [`SendStoryBox`], [`StoryDraftsBox`], [`StoryMediaCache`], and a [`StoriesBackend`] into
@@ -90,6 +104,24 @@ pub struct AppStoriesHost {
     last_strip_rect: Option<egui::Rect>,
     /// Whether [`Self::sync_add_story_button_hidden`] loaded the persisted pref yet.
     add_story_pref_loaded: bool,
+    /// What the server was asked for.
+    work: ViewWork<Self>,
+    /// Counts the composers that were opened: an answer belongs to the one that asked.
+    composer_number: u64,
+    waiting_link: Option<WaitingLink>,
+}
+
+impl HasWork for AppStoriesHost {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+/// What is being posted or changed in a composer.
+enum Posting {
+    /// A new story; what was typed goes to the drafts when it fails without its box.
+    New(Box<StoryDraft>),
+    Edit,
 }
 
 impl Default for AppStoriesHost {
@@ -122,6 +154,9 @@ impl AppStoriesHost {
             media_cache: StoryMediaCache::new(),
             last_strip_rect: None,
             add_story_pref_loaded: false,
+            work: ViewWork::default(),
+            composer_number: 0,
+            waiting_link: None,
         }
     }
 
@@ -144,6 +179,9 @@ impl AppStoriesHost {
             media_cache: StoryMediaCache::new(),
             last_strip_rect: None,
             add_story_pref_loaded: false,
+            work: ViewWork::default(),
+            composer_number: 0,
+            waiting_link: None,
         }
     }
 
@@ -341,7 +379,167 @@ impl AppStoriesHost {
         }
         self.backend.forget_stories_blocklist();
         let close_friends = self.backend.close_friends();
-        self.composer = Some(SendStoryBox::from_draft(&draft, &close_friends));
+        self.show_composer(SendStoryBox::from_draft(&draft, &close_friends));
+    }
+
+    fn show_composer(&mut self, composer: SendStoryBox) {
+        self.composer_number += 1;
+        self.composer = Some(composer);
+    }
+
+    /// Asks the server in the background; `end` gets the answer.
+    fn ask<T: Send + 'static>(
+        &mut self,
+        key: &str,
+        work: impl FnOnce(&mut dyn StoriesBackend) -> T + Send + 'static,
+        end: impl FnOnce(&mut Self, T) -> Option<String> + Send + 'static,
+    ) {
+        let Some(slot) = self.work.begin(Asks::Beside, key) else {
+            return;
+        };
+        let job: backend::StoriesJob = Box::new(move |backend| {
+            let answer = work(backend);
+            slot.put(Box::new(move |host| end(host, answer)));
+        });
+        if let Some(job) = self.backend.run_stories_later(job) {
+            job(self.backend.as_mut());
+        }
+    }
+
+    /// The composer that asked, when it is still open.
+    fn asking_composer(&mut self, number: u64) -> Option<&mut SendStoryBox> {
+        let is_open = self.composer_number == number;
+        self.composer.as_mut().filter(|_| is_open)
+    }
+
+    /// The server answered a composer.
+    fn posted(
+        &mut self,
+        number: u64,
+        posting: Posting,
+        answer: Result<(), String>,
+    ) -> Option<String> {
+        let Err(raw) = answer else {
+            if self.asking_composer(number).is_some() {
+                self.composer = None;
+            }
+            return Some(match posting {
+                Posting::New(draft) => {
+                    if draft.id != 0 {
+                        let _ = self.delete_draft(draft.id);
+                    }
+                    "Story posted!".to_owned()
+                }
+                Posting::Edit => "Story updated!".to_owned(),
+            });
+        };
+        let error = user_error::box_error("stories", &raw);
+        if let Some(composer) = self.asking_composer(number) {
+            composer.is_busy = false;
+            composer.error_message = Some(error); // local error: mapped above
+            return None;
+        }
+        Some(match posting {
+            Posting::New(draft) => {
+                if self.save_draft(*draft).is_some() {
+                    format!("The story was not posted, it is in your drafts: {error}")
+                } else {
+                    format!("The story was not posted: {error}")
+                }
+            }
+            Posting::Edit => format!("The story was not changed: {error}"),
+        })
+    }
+
+    /// Saves a list of the account in the background; the list stays open until the answer.
+    fn save_list(
+        &mut self,
+        composer: &mut SendStoryBox,
+        kind: PrivacyPeerListKind,
+        save: impl FnOnce(&mut dyn StoriesBackend) -> Result<bool, String> + Send + 'static,
+        told: &'static str,
+    ) {
+        composer.privacy_box.editing_list = Some(kind);
+        composer.privacy_box.is_saving = true;
+        let number = self.composer_number;
+        // Each list has a question of its own: saving one does not swallow the other.
+        self.ask(&format!("list {kind:?}"), save, move |host, answer| {
+            let error = match answer {
+                Ok(true) => None,
+                Ok(false) => Some("Could not save the list.".to_owned()),
+                Err(raw) => Some(user_error::box_error("stories", &raw)),
+            };
+            let composer = host.asking_composer(number);
+            let list = composer
+                .map(|composer| &mut composer.privacy_box)
+                .filter(|list| list.is_saving && list.editing_list == Some(kind));
+            match (list, error) {
+                (Some(list), None) => {
+                    list.close_list();
+                    Some(told.to_owned())
+                }
+                (Some(list), Some(error)) => {
+                    list.is_saving = false;
+                    list.error = Some(error); // local error: mapped above
+                    None
+                }
+                (None, None) => Some(told.to_owned()),
+                (None, error) => error,
+            }
+        });
+    }
+
+    /// Goes on with a story link when the story is here. The last click counts.
+    fn open_waiting_link(&mut self, now_ms: i64) {
+        let Some(link) = self.waiting_link.take() else {
+            return;
+        };
+        if link.before != (self.viewer.times_opened(), self.composer_number) {
+            return;
+        }
+        let waits = match link.story {
+            Some(id) => {
+                let id = FullStoryId::new(link.peer, id);
+                self.store.lookup(id) == Err(tg_stories::NoStory::Unknown)
+            }
+            None => self.store.is_requesting_peer(link.peer),
+        };
+        if waits && link.since.elapsed() < LINK_WAITS {
+            self.waiting_link = Some(link);
+        } else if waits || !self.open_known_story(link.peer, link.story) {
+            self.show_toast("Story is unavailable or expired.", now_ms);
+        }
+    }
+
+    /// Takes the answers of the server that came since the last frame. The window calls it with
+    /// [`Self::update_and_render`].
+    pub fn take_answers(&mut self) {
+        let now_ms = self.elapsed_ms();
+        if self.backend.answers_later() {
+            let now_secs = current_unix_secs();
+            self.backend
+                .execute_actions(&mut self.store, Vec::new(), now_secs);
+        }
+        let mut notes = self.settle();
+        let refused = self.backend.take_notes();
+        if !refused.is_empty() {
+            self.viewer.refused();
+        }
+        notes.extend(refused);
+        if !self.viewer.is_open() {
+            // Closed meanwhile: what was asked for in it is told here.
+            notes.extend(self.viewer.settle());
+        }
+        for note in notes {
+            self.show_toast(note, now_ms);
+        }
+        self.open_waiting_link(now_ms);
+    }
+
+    /// Whether something about stories is on its way.
+    #[must_use]
+    pub fn is_waiting(&self) -> bool {
+        !self.work.is_idle() || !self.viewer.is_settled() || self.waiting_link.is_some()
     }
 
     /// Opens the story composer ([`SendStoryBox`]) for the signed-in account.
@@ -351,7 +549,7 @@ impl AppStoriesHost {
         let self_peer = self.backend.self_peer_id();
         let close_friends = self.backend.close_friends();
         self.drafts_box = None;
-        self.composer = Some(SendStoryBox::new(self_peer, &close_friends));
+        self.show_composer(SendStoryBox::new(self_peer, &close_friends));
     }
 
     /// Opens the story composer in edit mode for an existing story in the store.
@@ -364,7 +562,7 @@ impl AppStoriesHost {
         let close_friends = self.backend.close_friends();
         self.viewer.close(&mut self.store, &mut self.media_cache);
         self.drafts_box = None;
-        self.composer = Some(SendStoryBox::for_edit(&story, &close_friends));
+        self.show_composer(SendStoryBox::for_edit(&story, &close_friends));
         true
     }
 
@@ -401,20 +599,50 @@ impl AppStoriesHost {
     /// Opens the exact `(peer_id, story_id)` requested by a deep link (`t.me/<user>/s/<id>` or
     /// `t.me/<user>/s/live`), resolving missing stories or peer lists through the backend first.
     pub fn open_story_deep_link(&mut self, peer_id: PeerId, story_id: Option<i32>) -> bool {
+        self.waiting_link = None;
+        let is_unknown = match story_id {
+            Some(id) if id > 0 => {
+                let id = FullStoryId::new(peer_id, id);
+                let is_unknown = self.store.lookup(id).is_err();
+                if is_unknown {
+                    self.store.resolve(id, false);
+                    self.store.flush_resolve_requests();
+                }
+                is_unknown
+            }
+            _ => {
+                let source = self.store.source(peer_id);
+                let is_unknown = source.is_none_or(|s| s.ids.is_empty());
+                if is_unknown {
+                    self.store.request_peer_stories(peer_id);
+                }
+                is_unknown
+            }
+        };
+        let pending = self.store.take_actions();
+        if !pending.is_empty() {
+            let now_secs = current_unix_secs();
+            self.backend
+                .execute_actions(&mut self.store, pending, now_secs);
+        }
+        if is_unknown && self.backend.answers_later() {
+            self.waiting_link = Some(WaitingLink {
+                peer: peer_id,
+                story: story_id.filter(|id| *id > 0),
+                since: Instant::now(),
+                before: (self.viewer.times_opened(), self.composer_number),
+            });
+            return true;
+        }
+        self.open_known_story(peer_id, story_id)
+    }
+
+    fn open_known_story(&mut self, peer_id: PeerId, story_id: Option<i32>) -> bool {
         let now_secs = current_unix_secs();
         let now_ms = self.elapsed_ms();
         let opened = match story_id {
             Some(sid) if sid > 0 => {
                 let full_id = FullStoryId::new(peer_id, sid);
-                if self.store.lookup(full_id).is_err() {
-                    self.store.resolve(full_id, false);
-                    self.store.flush_resolve_requests();
-                    let pending = self.store.take_actions();
-                    if !pending.is_empty() {
-                        self.backend
-                            .execute_actions(&mut self.store, pending, now_secs);
-                    }
-                }
                 if self.store.lookup(full_id).is_err() {
                     return false;
                 }
@@ -436,24 +664,14 @@ impl AppStoriesHost {
                     now_ms,
                 )
             }
-            _ => {
-                if self.store.source(peer_id).is_none_or(|s| s.ids.is_empty()) {
-                    self.store.request_peer_stories(peer_id);
-                    let pending = self.store.take_actions();
-                    if !pending.is_empty() {
-                        self.backend
-                            .execute_actions(&mut self.store, pending, now_secs);
-                    }
-                }
-                self.viewer.open_peer(
-                    &mut self.store,
-                    self.backend.as_mut(),
-                    peer_id,
-                    StoriesContext::Peer,
-                    now_secs,
-                    now_ms,
-                )
-            }
+            _ => self.viewer.open_peer(
+                &mut self.store,
+                self.backend.as_mut(),
+                peer_id,
+                StoriesContext::Peer,
+                now_secs,
+                now_ms,
+            ),
         };
         if opened {
             self.composer = None;
@@ -601,6 +819,14 @@ impl AppStoriesHost {
         let now_secs = current_unix_secs();
         let now_ms = self.elapsed_ms();
 
+        self.take_answers();
+        if !self.viewer.is_open()
+            && let Some(text) = self.viewer.take_copied()
+        {
+            // The viewer was closed before the link came.
+            ctx.copy_text(text);
+        }
+
         // Advance `StoriesStore` timers (read-batching, polling, expiry) and execute queued actions.
         self.store.tick(now_secs, now_ms);
         let pending = self.store.take_actions();
@@ -706,6 +932,47 @@ impl AppStoriesHost {
                     composer.error_message = Some("Could not save the draft.".to_owned());
                 }
                 saved.is_none()
+            }
+            SendStoryOutcome::UpdateCloseFriends(peers) if self.backend.answers_later() => {
+                let save = move |backend: &mut dyn StoriesBackend| {
+                    backend.set_close_friends(peers).map(|()| true)
+                };
+                let kind = PrivacyPeerListKind::CloseFriends;
+                self.save_list(composer, kind, save, "Close Friends updated");
+                true
+            }
+            SendStoryOutcome::SaveStoriesBlocklist(peers) if self.backend.answers_later() => {
+                let told = if peers.is_empty() {
+                    "Stories blocklist cleared"
+                } else {
+                    "Stories blocklist updated"
+                };
+                let save =
+                    move |backend: &mut dyn StoriesBackend| backend.save_stories_blocklist(&peers);
+                let kind = PrivacyPeerListKind::StoriesBlocklist;
+                self.save_list(composer, kind, save, told);
+                true
+            }
+            SendStoryOutcome::SubmitSend(req) if self.backend.answers_later() => {
+                let number = self.composer_number;
+                let draft = composer.to_draft(composer.draft_id.unwrap_or(0), now_secs);
+                composer.is_busy = true;
+                self.ask(
+                    &format!("story {number}"),
+                    move |backend| backend.send_story(None, req, now_secs).map(drop),
+                    move |host, answer| host.posted(number, Posting::New(Box::new(draft)), answer),
+                );
+                true
+            }
+            SendStoryOutcome::SubmitEdit(req) if self.backend.answers_later() => {
+                let number = self.composer_number;
+                composer.is_busy = true;
+                self.ask(
+                    &format!("story {number}"),
+                    move |backend| backend.edit_story(None, req, now_secs),
+                    move |host, answer| host.posted(number, Posting::Edit, answer),
+                );
+                true
             }
             SendStoryOutcome::UpdateCloseFriends(peers) => {
                 if let Err(err) = self.backend.set_close_friends(peers) {
@@ -1244,11 +1511,11 @@ mod tests {
         );
         assert_eq!(
             format_story_timestamp(TEST_NOW_SECS - 300, TEST_NOW_SECS),
-            "5m ago"
+            "5 minutes ago"
         );
         assert_eq!(
             format_story_timestamp(TEST_NOW_SECS - 7200, TEST_NOW_SECS),
-            "2h ago"
+            "2 hours ago"
         );
         assert_eq!(
             format_reply_placeholder(

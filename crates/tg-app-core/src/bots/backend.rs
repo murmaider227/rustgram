@@ -444,9 +444,16 @@ pub trait BotsBackend: Send {
         (snap.peer_id == peer_id).then_some(snap)
     }
 
+    /// Whether the server is still asked who `username` is: [`Self::resolve_inline_bot`] is to be
+    /// asked again then.
+    fn is_inline_bot_loading(&self, _username: &str) -> bool {
+        false
+    }
+
     /// Resolves an inline bot username (without leading `@`) to `(bot_id, canonical_username)`.
     fn resolve_inline_bot(&self, username: &str) -> Option<(UserId, String)> {
         let snap = self.load_bot_chat();
+
         snap.bot_username
             .eq_ignore_ascii_case(username)
             .then_some((snap.bot_id, snap.bot_username))

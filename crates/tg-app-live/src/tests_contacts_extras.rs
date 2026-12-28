@@ -608,6 +608,7 @@ fn wp66_update_contact_note_set_and_clear() {
 
 #[test]
 fn wp66_get_birthdays_filters_self_and_blocked_and_caches_per_day() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, live) = make_live_session();
     rt.block_on(async {
         let mut s = live.runtime().session().write().await;
@@ -800,6 +801,7 @@ fn wp66_block_from_replies_and_set_blocked_encode_exact_flags() {
 
 #[test]
 fn wp66_toggle_top_peers_get_statuses_get_sponsored_peers_and_hide_promo() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
     let ch301 = from_data_peer(DataPeerId::from_channel(ChannelId(301)));
 
@@ -946,6 +948,7 @@ fn wp66_toggle_top_peers_get_statuses_get_sponsored_peers_and_hide_promo() {
 
 #[test]
 fn wp66_photos_delete_and_upload_contact_profile_photo_modes() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
     let u201 = from_data_peer(DataPeerId::from_user(DataUserId(201)));
 

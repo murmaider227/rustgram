@@ -212,10 +212,7 @@ impl LiveSession {
         let chunks = self.sends.prepare(data_peer, &content.text.text, &entities);
         let extras = QueuedSendExtras {
             reply_to_msg_id: content.reply_to.map(to_data_msg),
-            reply_quote: content
-                .reply_quote
-                .as_ref()
-                .map(|q| (q.text.clone(), q.offset_utf16)),
+            reply_quote: content.reply_quote.clone(),
             effect_id: options.effect_id.map(|id| id as u64),
             send_as: send_as.map(to_data_peer),
             ..QueuedSendExtras::default()

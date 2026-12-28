@@ -49,6 +49,8 @@ pub enum ProfileAction {
     OpenPeerGifts,
     /// Open the Saved Profile Music sub-section (`info/saved/info_saved_music`).
     OpenSavedMusic,
+    /// The covered phone number was clicked (`PhoneWithSpoilerValue`): show it.
+    ShowPhone,
     /// Open the Profile QR Card modal (`PeerQrBox`).
     OpenQrCode,
     /// Open the Emoji Userpic Builder modal (`info/userpic/*`).
@@ -113,6 +115,17 @@ pub enum ProfileAction {
     ViewAttachedStickers,
 }
 
+/// How the lines about a person look.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct DetailOptions {
+    /// The phone is covered.
+    pub phone_covered: bool,
+    /// The phone has the button for the QR code.
+    pub phone_qr: bool,
+    /// The username has it.
+    pub username_qr: bool,
+}
+
 /// Shared media counter row: tab, count, icon and plural label (`lng_profile_photos`, ...).
 type MediaCountRow = (SharedMediaTab, u32, Icon, fn(i64) -> String);
 
@@ -131,7 +144,7 @@ impl ProfileActionsView {
             ui,
             peer,
             in_third_column,
-            crate::info::birthday_effect::current_utc_ymd(),
+            crate::info::birthday_effect::current_local_ymd(),
             colors,
         )
     }
@@ -156,6 +169,22 @@ impl ProfileActionsView {
         in_third_column: bool,
         today_ymd: (u16, u8, u8),
         has_active_photo_ref: bool,
+        colors: &dyn Colors,
+    ) -> Option<ProfileAction> {
+        let _ = (in_third_column, has_active_photo_ref);
+        let options = DetailOptions {
+            username_qr: peer.kind != InfoPeerKind::SavedMessages,
+            ..DetailOptions::default()
+        };
+        Self::show_details(ui, peer, &options, today_ymd, colors)
+    }
+
+    /// The lines about `peer` (`DetailsFiller::makeInfo`).
+    pub(super) fn show_details(
+        ui: &mut Ui,
+        peer: &PeerProfile,
+        options: &DetailOptions,
+        today_ymd: (u16, u8, u8),
         colors: &dyn Colors,
     ) -> Option<ProfileAction> {
         let mut action = None;
@@ -192,8 +221,14 @@ impl ProfileActionsView {
                 } else {
                     tr::lng_info_mobile_label()
                 };
-                if info_value_row(ui, phone, &caption, collectible_phone, colors) {
-                    if collectible_phone {
+                let (clicked, qr_clicked) =
+                    phone_row(ui, phone, &caption, collectible_phone, options, colors);
+                if qr_clicked {
+                    action = Some(ProfileAction::OpenQrCode);
+                } else if clicked {
+                    if options.phone_covered {
+                        action = Some(ProfileAction::ShowPhone);
+                    } else if collectible_phone {
                         action = Some(ProfileAction::OpenCollectibleInfo {
                             peer_id: peer.id,
                             entity: phone.clone(),
@@ -257,13 +292,8 @@ impl ProfileActionsView {
                     .iter()
                     .find(|u| u.is_active && u.username == primary)
                     .is_some_and(|u| !u.is_editable);
-                let (clicked, qr_clicked) = info_value_row_with_qr(
-                    ui,
-                    &value,
-                    &caption,
-                    peer.kind != InfoPeerKind::SavedMessages,
-                    colors,
-                );
+                let (clicked, qr_clicked) =
+                    info_value_row_with_qr(ui, &value, &caption, true, options.username_qr, colors);
                 if qr_clicked {
                     action = Some(ProfileAction::OpenQrCode);
                 } else if clicked {
@@ -362,7 +392,6 @@ impl ProfileActionsView {
         {
             action = Some(ProfileAction::AddToContacts(peer.id));
         }
-        let _ = (in_third_column, has_active_photo_ref);
 
         action
     }
@@ -543,7 +572,7 @@ const LABELED_PAD_BOTTOM: f32 = 7.0;
 const LABELED_LINE_HEIGHT: f32 = 19.0;
 const LABELED_LABEL_SKIP: f32 = 2.0;
 
-fn info_value_row(
+pub(super) fn info_value_row(
     ui: &mut Ui,
     value: &str,
     caption: &str,
@@ -601,17 +630,98 @@ fn info_value_row(
     resp.clicked()
 }
 
+/// The phone: covered until it is clicked, and with the button for the QR code when there is no
+/// username. Returns `(row_clicked, qr_clicked)`.
+fn phone_row(
+    ui: &mut Ui,
+    phone: &str,
+    caption: &str,
+    is_link: bool,
+    options: &DetailOptions,
+    colors: &dyn Colors,
+) -> (bool, bool) {
+    if !options.phone_covered {
+        return info_value_row_with_qr(ui, phone, caption, is_link, options.phone_qr, colors);
+    }
+    let top = ui.cursor().min;
+    // The name for screen readers does not tell the number either.
+    let dots = "\u{2022}".repeat(phone.chars().count().min(16));
+    let clicks = info_value_row_with_qr(ui, &dots, caption, is_link, options.phone_qr, colors);
+    let ink = colors.color("windowFg");
+    let font = font_id_from_style(st::normal_font);
+    let galley = ui.painter().layout_no_wrap(phone.to_owned(), font, ink);
+    let at = top + Vec2::new(LABELED_PAD_LEFT, LABELED_PAD_TOP);
+    let cover = Rect::from_min_size(at, galley.size().max(Vec2::new(0.0, LABELED_LINE_HEIGHT)));
+    let is_over = ui.rect_contains_pointer(cover);
+    let back = colors.color(if is_over { "windowBgOver" } else { "windowBg" });
+    ui.painter().rect_filled(cover, CornerRadius::ZERO, back);
+    let radius = CornerRadius::same(3);
+    let veil = ink.gamma_multiply(0.22);
+    ui.painter().rect_filled(cover.shrink(1.0), radius, veil);
+    clicks
+}
+
+/// A row with an icon and a number at the right (`AddCountedButton`, `CreateRightLabel`).
+pub(super) struct CountRow<'a> {
+    pub icon: Icon,
+    pub label: &'a str,
+    pub count: Option<&'a str>,
+}
+
+/// Paints a [`CountRow`] and returns its response.
+pub(super) fn count_row(ui: &mut Ui, row: &CountRow<'_>, colors: &dyn Colors) -> egui::Response {
+    let size = Vec2::new(ui.available_width().max(180.0), PROFILE_BUTTON_HEIGHT);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let name = match row.count {
+        Some(count) => format!("{}, {count}", row.label),
+        None => row.label.to_owned(),
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, &name));
+    let painter = ui.painter();
+    if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::ZERO, colors.color("windowBgOver"));
+    }
+    let icon_at = rect.min + Vec2::new(PROFILE_BUTTON_ICON_LEFT, PROFILE_BUTTON_ICON_TOP);
+    paint_style_icon(
+        painter,
+        Rect::from_min_size(icon_at, Vec2::splat(PROFILE_BUTTON_ICON_SIZE)),
+        row.icon,
+        &ColorsResolver(colors),
+        Some(resolve_color_ref(st::info_icon_fg, colors)),
+    );
+    let font = font_id_from_style(st::info_profile_button.style.font);
+    painter.text(
+        Pos2::new(rect.min.x + PROFILE_BUTTON_TEXT_LEFT, rect.center().y),
+        Align2::LEFT_CENTER,
+        row.label,
+        font.clone(),
+        colors.color("windowBoldFg"),
+    );
+    if let Some(count) = row.count {
+        painter.text(
+            Pos2::new(rect.max.x - 22.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            count,
+            font,
+            colors.color("windowActiveTextFg"),
+        );
+    }
+    resp
+}
+
 /// `info_value_row` with tdesktop's `infoProfileLabeledButtonQr` at the right edge.
 /// Returns `(row_clicked, qr_clicked)`.
 fn info_value_row_with_qr(
     ui: &mut Ui,
     value: &str,
     caption: &str,
+    is_link: bool,
     show_qr: bool,
     colors: &dyn Colors,
 ) -> (bool, bool) {
     let top = ui.cursor().min.y;
-    let clicked = info_value_row(ui, value, caption, true, colors);
+    let clicked = info_value_row(ui, value, caption, is_link, colors);
     if !show_qr {
         return (clicked, false);
     }
@@ -668,7 +778,7 @@ fn main_button(ui: &mut Ui, label: &str, colors: &dyn Colors) -> bool {
     resp.clicked()
 }
 
-fn info_multiline_row(ui: &mut Ui, value: &str, caption: &str, colors: &dyn Colors) {
+pub(super) fn info_multiline_row(ui: &mut Ui, value: &str, caption: &str, colors: &dyn Colors) {
     let width = ui.available_width().max(180.0);
     let text_w = (width - LABELED_PAD_LEFT - LABELED_PAD_RIGHT).max(100.0);
     let galley = ui.painter().layout(
@@ -682,7 +792,11 @@ fn info_multiline_row(ui: &mut Ui, value: &str, caption: &str, colors: &dyn Colo
         + LABELED_LABEL_SKIP
         + LABELED_LINE_HEIGHT
         + LABELED_PAD_BOTTOM;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::hover());
+    resp.widget_info(|| {
+        let name = format!("{caption}: {value}");
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, name)
+    });
     let text_x = rect.min.x + LABELED_PAD_LEFT;
     ui.painter().galley(
         Pos2::new(text_x, rect.min.y + LABELED_PAD_TOP),

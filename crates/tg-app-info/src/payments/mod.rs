@@ -13,6 +13,7 @@
 //!   offline fakes in [`mock`]
 
 pub use tg_app_core::payments::backend;
+pub mod asking;
 pub mod checkout;
 pub mod credits;
 pub mod gift_box;
@@ -40,7 +41,11 @@ use egui::{
 use tg_data::UserId as DataUserId;
 use tg_passport::types::FormRequest;
 
-use crate::payments::backend::{PassportBackend, PaymentsBackend};
+use crate::payments::asking::show_turning;
+use crate::payments::backend::{
+    BoostsGiveawayBundle, CheckoutBundle, PassportBackend, PassportSessionBundle, PaymentsBackend,
+    PremiumPromoBundle, StarGiftsBundle, ask_passport, ask_payments,
+};
 use crate::payments::checkout::{
     CheckoutSubView, CheckoutView, PaymentVerificationHost, TgWebViewVerificationHost,
 };
@@ -52,6 +57,8 @@ use crate::payments::star_gifts::StarGiftsView;
 use crate::payments::starref_ui::StarRefView;
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 /// Environment variable that re-enables the developer Payments overlay (screen tabs and the
 /// `Ctrl+Shift+P` toggle). The normal UI never shows it: Telegram Desktop has no such panel.
@@ -171,6 +178,85 @@ pub use tg_app_core::core_types::window_types::PaymentsScreen;
 /// Factory producing a [`PaymentVerificationHost`] whenever a [`CheckoutView`] is created.
 pub type VerificationHostFactory = Box<dyn FnMut() -> Box<dyn PaymentVerificationHost> + Send>;
 
+/// The first page of a screen as it came.
+enum Loaded {
+    Checkout(Result<Box<CheckoutBundle>, String>),
+    Gifts(Result<StarGiftsBundle, String>),
+    Premium(Result<PremiumPromoBundle, String>),
+    Boosts(Result<BoostsGiveawayBundle, String>),
+    Passport(Result<PassportSessionBundle, String>),
+}
+
+/// Pages of screens on their way.
+#[derive(Default)]
+struct Loads {
+    work: ViewWork<Self>,
+    came: Vec<Loaded>,
+}
+
+impl HasWork for Loads {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+impl Loads {
+    fn ask(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        screen: PaymentsScreen,
+        load: impl FnOnce(&mut dyn PaymentsBackend) -> Loaded + Send + 'static,
+    ) {
+        ask_payments(
+            self,
+            backend,
+            Asks::List,
+            screen.title(),
+            load,
+            |loads, page| {
+                loads.came.push(page);
+                None
+            },
+        );
+    }
+}
+
+/// A screen that was closed or replaced while the server was asked: what was done is still told.
+trait Aside: Send {
+    fn settle_aside(&mut self) -> Vec<String>;
+    fn is_done(&self) -> bool;
+    /// Whether it pays or changes something right now.
+    fn is_changing(&mut self) -> bool;
+}
+
+macro_rules! aside {
+    ($($view:ty),* $(,)?) => {
+        $(impl Aside for $view {
+            fn settle_aside(&mut self) -> Vec<String> {
+                self.settle()
+            }
+
+            fn is_done(&self) -> bool {
+                self.is_settled()
+            }
+
+            fn is_changing(&mut self) -> bool {
+                self.work().is_busy()
+            }
+        })*
+    };
+}
+
+aside!(
+    CheckoutView,
+    StarsView,
+    StarGiftsView,
+    PremiumView,
+    BoostsGiveawaysView,
+    StarRefView,
+    PassportView,
+);
+
 /// Multi-screen Payments & Passport controller with lazy loading and toast feedback.
 pub struct PaymentsScreenHost {
     payments_backend: Box<dyn PaymentsBackend>,
@@ -179,7 +265,11 @@ pub struct PaymentsScreenHost {
     started_at: Instant,
     active_screen: PaymentsScreen,
     invoice_target: Option<String>,
+    /// The invoice link whose end is not told yet, and those that have ended, with how.
+    open_invoice: Option<String>,
+    ended_invoices: Vec<(String, &'static str)>,
     passport_target: Option<String>,
+    passport_request: Option<FormRequest>,
     passport_start_unlocked: bool,
     checkout_view: Option<CheckoutView>,
     stars_view: Option<StarsView>,
@@ -188,9 +278,39 @@ pub struct PaymentsScreenHost {
     boosts_view: Option<BoostsGiveawaysView>,
     starref_view: Option<StarRefView>,
     passport_view: Option<PassportView>,
-    load_error: Option<String>,
+    load_errors: Vec<(PaymentsScreen, String)>,
+    loads: Loads,
+    aside: Vec<Box<dyn Aside>>,
+    /// The channel, and the giveaway in it, the boosts are for.
+    boosts_target: Option<(PeerId, Option<MsgId>)>,
+    gift_recipient: Option<PeerId>,
+    /// Links that are on their way: a failure is told in the window.
+    links: Vec<PaymentsScreen>,
+    failed_links: Vec<(PaymentsScreen, String)>,
     toast_message: Option<(String, i64)>,
     dev_tabs: bool,
+    /// "Are you sure" is on the screen: the panel closes after it.
+    asks_to_close: bool,
+}
+
+/// Asks whether to lose what was typed; `None` while there is no answer.
+fn sure_to_leave(ctx: &egui::Context) -> Option<bool> {
+    let over = tg_ui::over::Over::page(ctx, "tg_payments_leave_question");
+    let mut answer = over.back().then_some(false);
+    egui::Modal::new(Id::unique("tg_payments_leave_question")).show(ctx, |ui| {
+        ui.set_max_width(320.0);
+        ui.label(tg_lang::tr::lng_passport_sure_cancel());
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(tg_lang::tr::lng_continue()).clicked() {
+                answer = Some(true);
+            }
+            if ui.button(tg_lang::tr::lng_cancel()).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
 }
 
 impl PaymentsScreenHost {
@@ -207,7 +327,7 @@ impl PaymentsScreenHost {
         payments_backend: Box<dyn PaymentsBackend>,
         passport_backend: Box<dyn PassportBackend>,
     ) -> Self {
-        let mut host = Self {
+        Self {
             payments_backend,
             passport_backend,
             verification_host_factory: Some(Box::new(
@@ -216,7 +336,10 @@ impl PaymentsScreenHost {
             started_at: Instant::now(),
             active_screen: PaymentsScreen::Stars,
             invoice_target: None,
+            open_invoice: None,
+            ended_invoices: Vec::new(),
             passport_target: None,
+            passport_request: None,
             passport_start_unlocked: false,
             checkout_view: None,
             stars_view: None,
@@ -225,12 +348,225 @@ impl PaymentsScreenHost {
             boosts_view: None,
             starref_view: None,
             passport_view: None,
-            load_error: None,
+            load_errors: Vec::new(),
+            loads: Loads::default(),
+            aside: Vec::new(),
+            boosts_target: None,
+            gift_recipient: None,
+            links: Vec::new(),
+            failed_links: Vec::new(),
             toast_message: None,
             dev_tabs: dev_overlay_enabled(),
+            asks_to_close: false,
+        }
+    }
+
+    /// Puts a screen aside until the server has answered what it asked for.
+    fn put_aside(&mut self, view: Option<impl Aside + 'static>) {
+        if let Some(view) = view.filter(|view| !view.is_done()) {
+            self.aside.push(Box::new(view));
+        }
+    }
+
+    /// Invoice links that have ended, for the page that opened them.
+    pub fn take_ended_invoices(&mut self) -> Vec<(String, &'static str)> {
+        std::mem::take(&mut self.ended_invoices)
+    }
+
+    fn end_invoice(&mut self, status: &'static str) {
+        if let Some(link) = self.open_invoice.take() {
+            self.ended_invoices.push((link, status));
+        }
+    }
+
+    /// Nobody looks at the invoice any more.
+    fn leave_invoice(&mut self) {
+        let view = self.checkout_view.as_ref();
+        self.end_invoice(view.map_or("cancelled", CheckoutView::ends_as));
+    }
+
+    fn drop_checkout(&mut self) {
+        self.leave_invoice();
+        self.loads
+            .work
+            .forget_list(PaymentsScreen::Checkout.title());
+        let view = self.checkout_view.take();
+        self.put_aside(view);
+    }
+
+    /// The panel was closed. What was asked for goes on; nothing new is paid.
+    pub fn closed(&mut self) {
+        self.asks_to_close = false;
+        self.leave_invoice();
+        if let Some(view) = &mut self.checkout_view {
+            view.closed();
+        }
+    }
+
+    /// One step back: the box over the page, then the page inside of it. `false` when there is
+    /// nothing but the page itself. While it pays or changes something, it stays as it is.
+    pub fn go_back(&mut self) -> bool {
+        self.go_back_inside() || !self.may_close()
+    }
+
+    /// Whether the panel can close now. Not while it pays or changes something; and what was typed
+    /// is lost only after a question (`CheckoutProcess::panelRequestClose`).
+    pub fn may_close(&mut self) -> bool {
+        let (is_changing, has_changes) = match self.active_screen {
+            PaymentsScreen::Checkout => self
+                .checkout_view
+                .as_mut()
+                .map_or((false, false), |v| (v.is_changing(), v.has_changes())),
+            PaymentsScreen::Passport => self
+                .passport_view
+                .as_mut()
+                .map_or((false, false), |v| (v.is_changing(), v.has_changes())),
+            _ => (false, false),
         };
-        host.ensure_loaded(PaymentsScreen::Stars);
-        host
+        self.asks_to_close = has_changes && !is_changing;
+        !is_changing && !has_changes
+    }
+
+    fn go_back_inside(&mut self) -> bool {
+        fn step<V: Aside>(view: Option<&mut V>, back: impl FnOnce(&mut V) -> bool) -> bool {
+            view.is_some_and(|view| view.is_changing() || back(view))
+        }
+        match self.active_screen {
+            PaymentsScreen::Checkout => step(self.checkout_view.as_mut(), CheckoutView::go_back),
+            PaymentsScreen::Stars => step(self.stars_view.as_mut(), StarsView::go_back),
+            PaymentsScreen::StarGifts => step(self.gifts_view.as_mut(), StarGiftsView::go_back),
+            PaymentsScreen::Premium => step(self.premium_view.as_mut(), |_| false),
+            PaymentsScreen::Affiliate => step(self.starref_view.as_mut(), |_| false),
+            PaymentsScreen::BoostsGiveaways => {
+                step(self.boosts_view.as_mut(), BoostsGiveawaysView::go_back)
+            }
+            PaymentsScreen::Passport => step(self.passport_view.as_mut(), PassportView::go_back),
+        }
+    }
+
+    /// Whether something is on its way.
+    #[must_use]
+    pub fn is_waiting(&self) -> bool {
+        let views: [Option<&dyn Aside>; 7] = [
+            self.checkout_view.as_ref().map(|v| v as &dyn Aside),
+            self.stars_view.as_ref().map(|v| v as &dyn Aside),
+            self.gifts_view.as_ref().map(|v| v as &dyn Aside),
+            self.premium_view.as_ref().map(|v| v as &dyn Aside),
+            self.boosts_view.as_ref().map(|v| v as &dyn Aside),
+            self.starref_view.as_ref().map(|v| v as &dyn Aside),
+            self.passport_view.as_ref().map(|v| v as &dyn Aside),
+        ];
+        !self.loads.work.is_idle()
+            || !self.aside.is_empty()
+            || views.into_iter().flatten().any(|view| !view.is_done())
+    }
+
+    /// Takes the answers that came since the last call; returns the notes to show. The window calls
+    /// it in every frame, also while the panel is closed.
+    pub fn settle(&mut self) -> Vec<String> {
+        let mut notes = self.loads.settle();
+        self.take_loaded();
+        let views: [Option<&mut dyn Aside>; 7] = [
+            self.checkout_view.as_mut().map(|v| v as &mut dyn Aside),
+            self.stars_view.as_mut().map(|v| v as &mut dyn Aside),
+            self.gifts_view.as_mut().map(|v| v as &mut dyn Aside),
+            self.premium_view.as_mut().map(|v| v as &mut dyn Aside),
+            self.boosts_view.as_mut().map(|v| v as &mut dyn Aside),
+            self.starref_view.as_mut().map(|v| v as &mut dyn Aside),
+            self.passport_view.as_mut().map(|v| v as &mut dyn Aside),
+        ];
+        for view in views.into_iter().flatten() {
+            notes.extend(view.settle_aside());
+        }
+        for view in &mut self.aside {
+            notes.extend(view.settle_aside());
+        }
+        self.aside.retain(|view| !view.is_done());
+        let view = self.checkout_view.as_ref();
+        if view.is_some_and(|view| view.ends_as() == "paid") {
+            self.end_invoice("paid");
+        }
+        self.take_failed_gift_link();
+        notes
+    }
+
+    /// Links that could not be opened, with the error of the server.
+    pub fn take_failed_links(&mut self) -> Vec<(PaymentsScreen, String)> {
+        std::mem::take(&mut self.failed_links)
+    }
+
+    fn error_of(&self, screen: PaymentsScreen) -> Option<&str> {
+        let error = self.load_errors.iter().find(|(of, _)| *of == screen);
+        error.map(|(_, error)| error.as_str())
+    }
+
+    fn set_error(&mut self, screen: PaymentsScreen, raw: Option<&str>) {
+        self.load_errors.retain(|(of, _)| *of != screen);
+        if let Some(raw) = raw {
+            self.load_errors.push((screen, raw.to_owned()));
+        }
+    }
+
+    /// The pages that came.
+    fn take_loaded(&mut self) {
+        for page in std::mem::take(&mut self.loads.came) {
+            let (screen, error) = match page {
+                Loaded::Checkout(page) => {
+                    let error = page.map(|page| {
+                        self.checkout_view = Some(self.build_checkout_view(*page));
+                    });
+                    if error.is_err() {
+                        self.end_invoice("failed");
+                    }
+                    (PaymentsScreen::Checkout, error.err())
+                }
+                Loaded::Gifts(page) => {
+                    let error = page.map(|page| match &mut self.gifts_view {
+                        // A gift link opened its box before the catalog was here.
+                        Some(view) => view.show_catalog(page),
+                        None => self.gifts_view = Some(StarGiftsView::new(page)),
+                    });
+                    (PaymentsScreen::StarGifts, error.err())
+                }
+                Loaded::Premium(page) => {
+                    let error = page.map(|page| self.premium_view = Some(PremiumView::new(page)));
+                    (PaymentsScreen::Premium, error.err())
+                }
+                Loaded::Boosts(page) => {
+                    let error = page.map(|page| {
+                        let mut view = BoostsGiveawaysView::new(page);
+                        view.target = self.boosts_target;
+                        self.boosts_view = Some(view);
+                    });
+                    (PaymentsScreen::BoostsGiveaways, error.err())
+                }
+                Loaded::Passport(page) => {
+                    let unlocked = self.passport_start_unlocked;
+                    let error = page.map(|page| {
+                        self.passport_view = Some(PassportView::new(page, unlocked));
+                    });
+                    (PaymentsScreen::Passport, error.err())
+                }
+            };
+            self.loads.work.loaded(screen.title(), error.as_deref());
+            let is_link = self.links.contains(&screen);
+            // The gift of a link is shown also when the catalog cannot be.
+            let is_under_gift = screen == PaymentsScreen::StarGifts
+                && self.gifts_view.as_ref().is_some_and(|v| !v.has_catalog());
+            if !is_under_gift {
+                self.set_error(screen, error.as_deref());
+            }
+            self.links.retain(|of| *of != screen);
+            if let Some(raw) = error.filter(|_| is_link) {
+                self.failed_links.push((screen, raw));
+            }
+        }
+    }
+
+    /// A link was opened: its failure at once, when it is known already.
+    fn link_opened(&mut self, screen: PaymentsScreen) -> Result<(), String> {
+        let at = self.failed_links.iter().position(|(of, _)| *of == screen);
+        at.map_or(Ok(()), |at| Err(self.failed_links.remove(at).1))
     }
 
     /// Overrides the factory used to construct [`PaymentVerificationHost`] instances for checkout
@@ -282,19 +618,12 @@ impl PaymentsScreenHost {
             return Err("Invoice identifier cannot be empty.".to_owned());
         }
         self.invoice_target = Some(trimmed.to_owned());
-        self.checkout_view = None;
-        self.active_screen = PaymentsScreen::Checkout;
-        self.load_error = None;
-        match self.payments_backend.load_checkout_form(trimmed) {
-            Ok(bundle) => {
-                self.checkout_view = Some(self.build_checkout_view(bundle));
-                Ok(())
-            }
-            Err(e) => {
-                self.load_error = Some(tg_app_core::user_error::box_error("payments", &e));
-                Err(e)
-            }
-        }
+        self.drop_checkout();
+        let is_message = trimmed.starts_with("msg:") || trimmed.starts_with("receipt:");
+        self.open_invoice = (!is_message).then(|| trimmed.to_owned());
+        self.links.push(PaymentsScreen::Checkout);
+        self.select_screen(PaymentsScreen::Checkout);
+        self.link_opened(PaymentsScreen::Checkout)
     }
 
     /// Opens checkout for a real invoice message `(peer_id, msg_id)`.
@@ -318,20 +647,24 @@ impl PaymentsScreenHost {
         if cleaned.is_empty() {
             return Err("Passport bot username cannot be empty.".to_owned());
         }
-        self.passport_target = Some(cleaned.to_owned());
-        self.passport_view = None;
-        self.active_screen = PaymentsScreen::Passport;
-        self.load_error = None;
-        match self.passport_backend.load_authorization_form(cleaned) {
-            Ok(bundle) => {
-                self.passport_view = Some(PassportView::new(bundle, self.passport_start_unlocked));
-                Ok(())
-            }
-            Err(e) => {
-                self.load_error = Some(tg_app_core::user_error::box_error("payments", &e));
-                Err(e)
-            }
-        }
+        self.open_passport_form(cleaned.to_owned(), None)
+    }
+
+    fn open_passport_form(
+        &mut self,
+        bot: String,
+        request: Option<FormRequest>,
+    ) -> Result<(), String> {
+        self.passport_target = Some(bot);
+        self.passport_request = request;
+        self.loads
+            .work
+            .forget_list(PaymentsScreen::Passport.title());
+        let before = self.passport_view.take();
+        self.put_aside(before);
+        self.links.push(PaymentsScreen::Passport);
+        self.select_screen(PaymentsScreen::Passport);
+        self.link_opened(PaymentsScreen::Passport)
     }
 
     /// Opens Telegram Passport from a `tg://passport?...` deep link, configuring the
@@ -339,34 +672,19 @@ impl PaymentsScreenHost {
     pub fn open_passport_deep_link(&mut self, uri: &str) -> Result<PassportDeepLink, String> {
         let parsed = parse_passport_deep_link(uri)
             .ok_or_else(|| format!("Invalid tg://passport deep link: '{uri}'"))?;
-        if let Some(bot_id) = parsed.bot_id {
-            self.passport_backend.configure_form_request(FormRequest {
-                bot_id: DataUserId::from_tl(bot_id),
-                scope: parsed.scope.clone(),
-                callback_url: parsed.callback_url.clone(),
-                public_key: parsed.public_key.clone(),
-                nonce: parsed.nonce.clone(),
-            });
-        }
+        let request = parsed.bot_id.map(|bot_id| FormRequest {
+            bot_id: DataUserId::from_tl(bot_id),
+            scope: parsed.scope.clone(),
+            callback_url: parsed.callback_url.clone(),
+            public_key: parsed.public_key.clone(),
+            nonce: parsed.nonce.clone(),
+        });
         let target = if !parsed.bot_username.is_empty() {
             parsed.bot_username.clone()
         } else {
             format!("bot_{}", parsed.bot_id.unwrap_or_default())
         };
-        self.passport_target = Some(target.clone());
-        self.passport_view = None;
-        self.active_screen = PaymentsScreen::Passport;
-        self.load_error = None;
-        match self.passport_backend.load_authorization_form(&target) {
-            Ok(bundle) => {
-                self.passport_view = Some(PassportView::new(bundle, self.passport_start_unlocked));
-                Ok(parsed)
-            }
-            Err(e) => {
-                self.load_error = Some(tg_app_core::user_error::box_error("payments", &e));
-                Err(e)
-            }
-        }
+        self.open_passport_form(target, request).map(|()| parsed)
     }
 
     /// Returns the currently selected screen.
@@ -423,7 +741,7 @@ impl PaymentsScreenHost {
 
     fn uses_parity_screen(&self) -> bool {
         !self.dev_tabs
-            && self.load_error.is_none()
+            && self.error_of(self.active_screen).is_none()
             && match self.active_screen {
                 PaymentsScreen::StarGifts => self.gifts_view.is_some(),
                 PaymentsScreen::Premium => self.premium_view.is_some(),
@@ -563,8 +881,9 @@ impl PaymentsScreenHost {
         }
         self.select_screen(PaymentsScreen::StarGifts);
         // A `t.me/nft/<slug>` link must open even when the gift catalog cannot load.
+        self.set_error(PaymentsScreen::StarGifts, None);
         let gv = self.gifts_view.get_or_insert_with(|| {
-            StarGiftsView::new(crate::payments::backend::StarGiftsBundle {
+            StarGiftsView::new(StarGiftsBundle {
                 balance: tg_payments::credits::CreditsAmount::ZERO_STARS,
                 default_recipient: String::new(),
                 recipient_peer_id: 0,
@@ -572,26 +891,28 @@ impl PaymentsScreenHost {
                 catalog: Vec::new(),
                 received: Vec::new(),
             })
+            .without_catalog()
         });
         gv.slug_lookup_input = cleaned.to_owned();
-        let result = if let Some(mp) = self.payments_backend.as_marketplace_backend() {
-            mp.get_unique_star_gift(cleaned)
-        } else {
-            Err("Star Gifts marketplace lookup is unavailable in this backend.".to_owned())
-        };
-        match result {
-            Ok(detail) => {
-                self.load_error = None;
-                if let Some(ref mut gv) = self.gifts_view {
-                    gv.modal =
-                        Some(crate::payments::star_gifts::StarGiftModal::UniqueSlugDetail(detail));
-                }
-                Ok(())
-            }
-            Err(err) => {
-                self.load_error = Some(tg_app_core::user_error::box_error("payments", &err));
-                Err(err)
-            }
+        gv.failed_link = None;
+        let note = gv.open_slug(
+            self.payments_backend.as_mut(),
+            cleaned.to_owned(),
+            |view, raw| {
+                view.failed_link = Some(raw.to_owned());
+                None
+            },
+        );
+        debug_assert!(note.is_none(), "the failure is told in the window");
+        self.take_failed_gift_link();
+        self.link_opened(PaymentsScreen::StarGifts)
+    }
+
+    fn take_failed_gift_link(&mut self) {
+        let failed = self.gifts_view.as_mut().and_then(|v| v.failed_link.take());
+        if let Some(raw) = failed {
+            self.set_error(PaymentsScreen::StarGifts, Some(&raw));
+            self.failed_links.push((PaymentsScreen::StarGifts, raw));
         }
     }
 
@@ -604,12 +925,16 @@ impl PaymentsScreenHost {
         stars_amount: i64,
         title: Option<&str>,
     ) {
+        // The box of another post may still wait for its payment.
+        let before = self.stars_view.take();
+        self.put_aside(before);
         self.select_screen(PaymentsScreen::Stars);
         if let Some(ref mut sv) = self.stars_view {
             let synthetic_id = ((peer_id.0 as u64).wrapping_mul(31))
                 .wrapping_add(msg_id.0.max(0) as u64)
                 .max(1);
             self.payments_backend.set_paid_media_target(peer_id, msg_id);
+            sv.paid_media_target = Some((peer_id, msg_id));
             sv.sample_paid_media.media_id = synthetic_id;
             sv.sample_paid_media.cost.stars_amount = stars_amount.max(1);
             if let Some(t) = title
@@ -673,15 +998,20 @@ impl PaymentsScreenHost {
                 let mut parts = raw.trim_start_matches("giveaway:").split(':');
                 if let Some(channel) = parts.next().and_then(|id| id.parse().ok()) {
                     let giveaway = parts.next().and_then(|id| id.parse().ok()).map(MsgId);
-                    self.payments_backend
-                        .set_boosts_target(PeerId(channel), giveaway);
-                    self.boosts_view = None;
+                    let target = PeerId(channel);
+                    self.payments_backend.set_boosts_target(target, giveaway);
+                    self.boosts_target = Some((target, giveaway));
+                    let title = PaymentsScreen::BoostsGiveaways.title();
+                    self.loads.work.forget_list(title);
+                    let before = self.boosts_view.take();
+                    self.put_aside(before);
                 }
                 self.select_screen(PaymentsScreen::BoostsGiveaways);
                 Ok(())
             }
             PaymentsScreen::Affiliate => {
-                self.starref_view = Some(StarRefView::for_peer(raw));
+                let before = self.starref_view.replace(StarRefView::for_peer(raw));
+                self.put_aside(before);
                 self.select_screen(PaymentsScreen::Affiliate);
                 Ok(())
             }
@@ -717,98 +1047,124 @@ impl PaymentsScreenHost {
     /// The Star Gifts screen with `recipient` filled in; `None` is a gift to yourself.
     fn open_gifts_for(&mut self, recipient: Option<PeerId>) {
         self.payments_backend.set_gift_recipient(recipient);
-        self.gifts_view = None;
+        self.gift_recipient = recipient;
+        self.loads
+            .work
+            .forget_list(PaymentsScreen::StarGifts.title());
+        let before = self.gifts_view.take();
+        self.put_aside(before);
         self.select_screen(PaymentsScreen::StarGifts);
     }
 
+    /// Loads `screen` when it is not here, also when it was refused before.
     fn ensure_loaded(&mut self, screen: PaymentsScreen) {
-        self.load_error = None;
+        self.loads.work.retry_now(screen.title());
+        self.set_error(screen, None);
+        self.load_page(screen, true);
+    }
+
+    fn load_if_due(&mut self, screen: PaymentsScreen) {
+        self.load_page(screen, false);
+    }
+
+    /// Asks for the first page of `screen` when it is missing and due.
+    fn load_page(&mut self, screen: PaymentsScreen, is_opened: bool) {
+        let is_due = self.loads.work.may_load(screen.title());
+        let backend = self.payments_backend.as_mut();
         match screen {
             PaymentsScreen::Checkout => {
-                if self.checkout_view.is_none()
-                    && let Some(invoice_id) = self.invoice_target.clone()
+                if let Some(invoice) = self.invoice_target.clone()
+                    && self.checkout_view.is_none()
+                    && is_due
                 {
-                    match self.payments_backend.load_checkout_form(&invoice_id) {
-                        Ok(bundle) => self.checkout_view = Some(self.build_checkout_view(bundle)),
-                        Err(e) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("payments", &e))
-                        }
-                    }
+                    self.loads.ask(backend, screen, move |backend| {
+                        Loaded::Checkout(backend.load_checkout_form(&invoice).map(Box::new))
+                    });
                 }
             }
             PaymentsScreen::Stars => {
-                if self.stars_view.is_none() {
-                    match self.payments_backend.load_credits_overview() {
-                        Ok(bundle) => self.stars_view = Some(StarsView::new(bundle)),
-                        Err(e) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("payments", &e))
-                        }
+                if let Some(view) = &mut self.stars_view {
+                    if is_opened {
+                        view.read_again();
                     }
+                } else {
+                    let mut view = StarsView::unloaded();
+                    view.load(backend);
+                    self.stars_view = Some(view);
                 }
             }
             PaymentsScreen::StarGifts => {
-                if self.gifts_view.is_none() {
-                    match self.payments_backend.load_star_gifts() {
-                        Ok(bundle) => self.gifts_view = Some(StarGiftsView::new(bundle)),
-                        Err(e) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("payments", &e))
-                        }
-                    }
+                let is_here = self
+                    .gifts_view
+                    .as_ref()
+                    .is_some_and(StarGiftsView::has_catalog);
+                if !is_here && is_due {
+                    let recipient = self.gift_recipient;
+                    self.loads.ask(backend, screen, move |backend| {
+                        backend.set_gift_recipient(recipient);
+                        Loaded::Gifts(backend.load_star_gifts())
+                    });
                 }
             }
             PaymentsScreen::Premium => {
-                if self.premium_view.is_none() {
-                    match self.payments_backend.load_premium_promo() {
-                        Ok(bundle) => self.premium_view = Some(PremiumView::new(bundle)),
-                        Err(e) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("payments", &e))
-                        }
-                    }
+                if self.premium_view.is_none() && is_due {
+                    self.loads.ask(backend, screen, |backend| {
+                        Loaded::Premium(backend.load_premium_promo())
+                    });
                 }
             }
             PaymentsScreen::BoostsGiveaways => {
-                if self.boosts_view.is_none() {
-                    match self.payments_backend.load_boosts_giveaway() {
-                        Ok(bundle) => self.boosts_view = Some(BoostsGiveawaysView::new(bundle)),
-                        Err(e) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("payments", &e))
+                if self.boosts_view.is_none() && is_due {
+                    let target = self.boosts_target;
+                    self.loads.ask(backend, screen, move |backend| {
+                        if let Some((channel, giveaway)) = target {
+                            backend.set_boosts_target(channel, giveaway);
                         }
-                    }
+                        Loaded::Boosts(backend.load_boosts_giveaway())
+                    });
                 }
             }
             PaymentsScreen::Affiliate => {
                 if self.starref_view.is_none() {
                     let mut view = StarRefView::default();
-                    if let Some(mp) = self.payments_backend.as_marketplace_backend()
-                        && let Err(e) = view.reload(mp)
-                    {
-                        self.load_error = Some(tg_app_core::user_error::box_error("payments", &e));
+                    if let Some(mp) = backend.as_marketplace_backend() {
+                        view.load_programs(mp);
                     }
                     self.starref_view = Some(view);
                 }
             }
             PaymentsScreen::Passport => {
                 if self.passport_view.is_none()
-                    && let Some(ref bot) = self.passport_target
+                    && is_due
+                    && let Some(bot) = self.passport_target.clone()
                 {
-                    match self.passport_backend.load_authorization_form(bot) {
-                        Ok(bundle) => {
-                            self.passport_view =
-                                Some(PassportView::new(bundle, self.passport_start_unlocked));
+                    let request = self.passport_request.clone();
+                    let load = move |backend: &mut dyn PassportBackend| {
+                        if let Some(request) = request {
+                            backend.configure_form_request(request);
                         }
-                        Err(e) => {
-                            self.load_error =
-                                Some(tg_app_core::user_error::box_error("payments", &e))
-                        }
-                    }
+                        Loaded::Passport(backend.load_authorization_form(&bot))
+                    };
+                    ask_passport(
+                        &mut self.loads,
+                        self.passport_backend.as_mut(),
+                        Asks::List,
+                        screen.title(),
+                        load,
+                        |loads, page| {
+                            loads.came.push(page);
+                            None
+                        },
+                    );
                 }
             }
         }
+        self.take_loaded();
+    }
+
+    /// Whether the first page of `screen` is on its way.
+    fn is_loading(&self, screen: PaymentsScreen) -> bool {
+        self.loads.work.is_running(screen.title())
     }
 
     /// Displays a transient toast notification for 3 seconds.
@@ -822,7 +1178,22 @@ impl PaymentsScreenHost {
     /// Renders the Payments & Passport panel using wall-clock elapsed time.
     pub fn show(&mut self, ui: &mut Ui, palette: &Palette, show_close: bool) -> bool {
         let now_ms = self.started_at.elapsed().as_millis().min(i64::MAX as u128) as i64;
-        self.show_at(ui, palette, show_close, now_ms)
+        let closed = self.show_at(ui, palette, show_close, now_ms);
+        let leaves_page = self.passport_view.as_ref().is_some_and(|v| v.asks_to_leave);
+        if closed || !(self.asks_to_close || leaves_page) {
+            return closed;
+        }
+        let Some(sure) = sure_to_leave(ui.ctx()) else {
+            return false;
+        };
+        let closes = std::mem::take(&mut self.asks_to_close);
+        if let Some(view) = &mut self.passport_view {
+            view.asks_to_leave = false;
+            if sure {
+                view.sub_view = passport::PassportSubView::AuthorizationForm;
+            }
+        }
+        sure && closes
     }
 
     /// Renders the panel at an explicit timestamp `now_ms` (deterministic for tests & screenshots).
@@ -834,6 +1205,13 @@ impl PaymentsScreenHost {
         now_ms: i64,
     ) -> bool {
         let mut closed = false;
+        for note in self.settle() {
+            self.show_toast(note, now_ms);
+        }
+        self.load_if_due(self.active_screen);
+        if let Some(pause) = self.loads.work.due_in(self.active_screen.title()) {
+            ui.ctx().request_repaint_after(pause);
+        }
         let rect = ui.max_rect();
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, palette.window_bg);
@@ -985,8 +1363,10 @@ impl PaymentsScreenHost {
         let mut pending_toast: Option<String> = None;
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
-            if let Some(ref err) = self.load_error {
-                let text = tg_app_core::user_error::load_payment_screen(err).into_text().unwrap_or_default();
+            if let Some(err) = self.error_of(self.active_screen) {
+                let text = user_error::load_payment_screen(err)
+                    .into_text()
+                    .unwrap_or_else(|| user_error::box_error("payments", err));
                 ui.centered_and_justified(|ui| {
                     ui.label(
                         egui::RichText::new(text)
@@ -1001,12 +1381,15 @@ impl PaymentsScreenHost {
                 .id_salt(("tg_payments_scroll", format!("{:?}", self.active_screen)))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if self.is_loading(self.active_screen) {
+                        show_turning(ui, palette);
+                    }
                     match self.active_screen {
                         PaymentsScreen::Checkout => {
                             if let Some(ref mut view) = self.checkout_view {
                                 pending_toast =
                                     view.show(ui, self.payments_backend.as_mut(), palette);
-                            } else {
+                            } else if self.invoice_target.is_none() {
                                 Frame::NONE.inner_margin(Margin::same(24)).show(ui, |ui| {
                                     ui.label(
                                         egui::RichText::new("No active invoice selected.")
@@ -1041,7 +1424,7 @@ impl PaymentsScreenHost {
                             if let Some(ref mut view) = self.premium_view {
                                 pending_toast = view.show_with_backend(
                                     ui,
-                                    self.payments_backend.as_ref(),
+                                    self.payments_backend.as_mut(),
                                     palette,
                                 );
                             }
@@ -1210,12 +1593,16 @@ impl AppPaymentsHost {
 
     /// Drives keyboard toggle (`Ctrl+Shift+P`) and renders the floating panel when open.
     pub fn update_and_render(ctx: &Context, palette: &Palette, _theme_mode: ThemeMode) {
-        let toggle_pressed = dev_overlay_enabled()
-            && ctx.input(|i| {
-                i.modifiers
-                    .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
-                    && i.key_pressed(Key::P)
-            });
+        // The keys that open it close it too; an open one sees them only while it draws itself.
+        let toggled = || {
+            dev_overlay_enabled()
+                && ctx.input(|i| {
+                    i.modifiers
+                        .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
+                        && i.key_pressed(Key::P)
+                })
+        };
+        let toggle_pressed = toggled();
 
         let state_arc = Self::get_or_init_state(ctx);
 
@@ -1230,6 +1617,7 @@ impl AppPaymentsHost {
         }
 
         let screen_rect = ctx.content_rect();
+        let over = tg_ui::over::Over::page(ctx, "tg_payments_overlay");
         let panel_w = guard.screen_host.panel_width_hint().map_or_else(
             || (screen_rect.width() * 0.62).clamp(440.0, 620.0),
             |w| w.min(screen_rect.width() - 16.0),
@@ -1240,7 +1628,7 @@ impl AppPaymentsHost {
             screen_rect.top() + 24.0,
         );
 
-        let mut close_requested = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close_requested = toggled();
         egui::Area::new(Id::unique("tg_payments_overlay_backdrop"))
             .order(Order::Middle)
             .fixed_pos(screen_rect.min)
@@ -1248,7 +1636,7 @@ impl AppPaymentsHost {
                 let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen_rect, CornerRadius::ZERO, palette.layer_backdrop);
-                if resp.clicked() {
+                if over.beside(resp.clicked()) && guard.screen_host.may_close() {
                     close_requested = true;
                 }
             });
@@ -1267,10 +1655,14 @@ impl AppPaymentsHost {
                     if guard.screen_host.show(ui, palette, true) {
                         close_requested = true;
                     }
+                    if over.back() && !guard.screen_host.go_back() {
+                        close_requested = true;
+                    }
                 });
             });
 
         if close_requested {
+            guard.screen_host.closed();
             guard.open = false;
         }
     }
@@ -1283,9 +1675,8 @@ mod tests_tgb2892;
 mod tests_link_decode;
 
 fn current_month() -> tg_payments::card::YearMonth {
-    let days = i64::from(now_unix()) / 86_400;
-    let (year, month, _) = tg_app_core::history::sections_model::civil_from_days(days);
-    tg_payments::card::YearMonth::new(year.unsigned_abs(), month)
+    let today = tg_app_core::dates::local_date(now_unix());
+    tg_payments::card::YearMonth::new(today.year.unsigned_abs(), today.month.into())
 }
 
 fn now_unix() -> i32 {
@@ -1317,6 +1708,33 @@ mod tests {
     };
     use crate::payments::passport::PassportSubView;
     use crate::payments::star_gifts::{StarGiftsTab, is_collectible_state};
+
+    #[test]
+    fn a_giveaway_for_a_country_nobody_knows_is_not_opened_to_the_world() {
+        let panel = crate::payments::giveaways_ui::CreateGiveawayPanel {
+            loaded: true,
+            countries_input: "Germany".to_owned(),
+            ..Default::default()
+        };
+        let state = (panel, MockPaymentsBackend::new(), None);
+        let mut screen = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(600.0, 1400.0))
+            .build_ui_state(
+                |ui, (panel, backend, told): &mut (_, _, Option<String>)| {
+                    let palette = Palette::day();
+                    let panel: &mut crate::payments::giveaways_ui::CreateGiveawayPanel = panel;
+                    if let Some(text) = panel.show(ui, "News", 1_000, backend, &palette) {
+                        *told = Some(text);
+                    }
+                },
+                state,
+            );
+        egui_kittest::kittest::Queryable::get_by_label(&screen, "Prepare Giveaway Invoice").click();
+        screen.run();
+        let (panel, _, told) = screen.state();
+        assert!(!panel.pending_confirm, "nobody is asked to confirm it");
+        assert!(told.as_deref().is_some_and(|text| text.contains("Germany")));
+    }
 
     #[test]
     fn checkout_summary_totals_tips_shipping_and_submit_gates() {
@@ -1605,6 +2023,87 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_visuals(Palette::day().to_egui_visuals(ThemeMode::Day));
         tg_ui::soft_raster::render_egui_to_png(&ctx, logical_w, logical_h, ppp, draw)
+    }
+
+    #[test]
+    fn escape_goes_back_page_by_page_in_the_panel() {
+        let mut host = PaymentsScreenHost::with_mock();
+        host.select_screen(PaymentsScreen::Checkout);
+        let view = host.checkout_view_mut().expect("a form");
+        view.sub_view = CheckoutSubView::EditCard;
+        view.modal = Some(CheckoutModal::ChoosePaymentMethod);
+        assert!(host.go_back(), "the box");
+        let view = host.checkout_view_mut().expect("a form");
+        assert_eq!(view.modal, None);
+        assert_eq!(view.sub_view, CheckoutSubView::EditCard);
+        assert!(host.go_back(), "the card");
+        let view = host.checkout_view_mut().expect("a form");
+        assert_eq!(view.sub_view, CheckoutSubView::Summary);
+        assert!(!host.go_back(), "now the panel closes");
+
+        host.select_screen(PaymentsScreen::StarGifts);
+        let view = host.gifts_view_mut().expect("gifts");
+        let item = view.catalog.first().cloned().expect("a gift");
+        view.open_send_gift(item);
+        assert!(host.go_back(), "the gift that is sent");
+        assert!(host.gifts_view_mut().expect("gifts").modal.is_none());
+        assert!(!host.go_back());
+    }
+
+    fn passport_editor() -> PaymentsScreenHost {
+        let mut host = PaymentsScreenHost::with_mock();
+        host.select_screen(PaymentsScreen::Passport);
+        let view = host.passport_view_mut().expect("a form");
+        view.sub_view = PassportSubView::AuthorizationForm;
+        let (scope, ..) = view.scope_rows().first().cloned().expect("a scope");
+        view.open_scope_editor(scope);
+        host
+    }
+
+    /// `PanelController::cancelEditScope` asks first.
+    #[test]
+    fn escape_does_not_throw_away_what_was_typed_for_passport() {
+        let mut host = passport_editor();
+        assert!(host.go_back(), "nothing was changed");
+        let view = host.passport_view_mut().expect("a form");
+        assert_eq!(view.sub_view, PassportSubView::AuthorizationForm);
+
+        let mut host = passport_editor();
+        let view = host.passport_view_mut().expect("a form");
+        view.identity_draft.personal.set_text("first_name", "Typed");
+        let editor = view.sub_view.clone();
+        assert!(host.go_back());
+        let view = host.passport_view_mut().expect("a form");
+        assert_eq!(view.sub_view, editor, "it asks first");
+    }
+
+    #[test]
+    fn escape_closes_the_question_about_the_reset_and_not_the_panel() {
+        let mut host = PaymentsScreenHost::with_mock();
+        host.select_screen(PaymentsScreen::Passport);
+        let view = host.passport_view_mut().expect("a form");
+        view.sub_view = PassportSubView::AuthorizationForm;
+        view.reset_confirm_open = true;
+        assert!(host.go_back(), "the question");
+        assert!(!host.passport_view_mut().expect("a form").reset_confirm_open);
+        assert!(!host.go_back(), "now the panel");
+    }
+
+    /// `CheckoutProcess::panelRequestClose`: a typed card is lost only after a question.
+    #[test]
+    fn escape_does_not_throw_away_a_typed_card() {
+        let mut host = PaymentsScreenHost::with_mock();
+        host.select_screen(PaymentsScreen::Checkout);
+        let today = YearMonth::new(2026, 11);
+        let view = host.checkout_view.take().expect("a form");
+        let mut view = view.for_real_payment(today);
+        view.card_form.number = "4242 4242".to_owned();
+        host.checkout_view = Some(view);
+        assert!(host.go_back(), "it asks");
+        let view = host.checkout_view_mut().expect("a form");
+        assert_eq!(view.card_form.number, "4242 4242");
+        view.card_form.number.clear();
+        assert!(!host.go_back(), "nothing is typed: it closes");
     }
 
     #[test]

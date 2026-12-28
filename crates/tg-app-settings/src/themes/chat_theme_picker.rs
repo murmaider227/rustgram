@@ -20,6 +20,8 @@ use tg_ui::anim::{SimpleAnimation, Transition, with_alpha};
 use tg_ui::tg_style::st;
 use tg_ui::theme::{Colors, theme_color_to_egui};
 
+use tg_app_core::history::backend::ListState;
+
 use crate::themes::backend::{
     ChatThemeChoice, CloudThemeRecord, CloudThemesResult, ThemesBackend, UniqueGiftChatThemeRecord,
     UniqueGiftChatThemesResult,
@@ -184,8 +186,19 @@ pub struct ChooseChatThemeOutput {
     pub applied_choice: Option<(i64, ChatThemeChoice)>,
     /// User clicked "Choose Wallpaper..." to open the background picker scoped to this chat.
     pub open_background_picker_for_peer: Option<(i64, String)>,
+    /// "Load More" of the gift themes was clicked.
+    pub load_more_gifts: bool,
     /// Transient toast notification.
     pub toast: Option<String>,
+}
+
+/// What stands next to a list that is not here.
+pub(super) fn list_note(state: ListState) -> Option<String> {
+    match state {
+        ListState::Ready => None,
+        ListState::Loading => Some(tr::lng_profile_loading()),
+        ListState::Failed => Some(crate::settings::strings::READ_FAILED.to_owned()),
+    }
 }
 
 /// Per-chat theme picker controller (`Ui::ChooseThemeController`).
@@ -208,6 +221,12 @@ pub struct ChooseChatThemeState {
     cloud_hash: i64,
     /// Whether `account.getUniqueGiftChatThemes` has been fetched at least once.
     pub gift_themes_synced: bool,
+    /// How far the emoji themes are.
+    pub themes_state: ListState,
+    /// How far the gift themes are.
+    pub gifts_state: ListState,
+    /// The next page of the gift themes is asked for.
+    pub loads_more_gifts: bool,
     /// Last `account.getUniqueGiftChatThemes` hash returned by the server.
     gift_hash: i64,
     /// Next pagination offset returned by `account.getUniqueGiftChatThemes`, if any.
@@ -234,6 +253,9 @@ impl ChooseChatThemeState {
             cloud_synced: false,
             cloud_hash: 0,
             gift_themes_synced: false,
+            themes_state: ListState::Ready,
+            gifts_state: ListState::Ready,
+            loads_more_gifts: false,
             gift_hash: 0,
             gift_next_offset: None,
             pending_gift_replace: None,
@@ -269,18 +291,17 @@ impl ChooseChatThemeState {
     /// Hydrates the per-chat emoji theme catalog directly from a live [`ThemesBackend`] via
     /// `account.getChatThemes(hash)`.
     pub fn hydrate_from_backend(&mut self, backend: &dyn ThemesBackend) -> Result<usize, String> {
-        match backend.get_chat_themes(self.cloud_hash)? {
-            CloudThemesResult::Themes { hash, themes } => {
-                self.cloud_hash = hash;
-                self.apply_cloud_chat_themes(&themes);
-                self.cloud_synced = true;
-                Ok(self.themes.len())
-            }
-            CloudThemesResult::NotModified => {
-                self.cloud_synced = true;
-                Ok(self.themes.len())
-            }
+        self.put_chat_themes(backend.get_chat_themes(self.cloud_hash)?);
+        Ok(self.themes.len())
+    }
+
+    /// Shows the emoji themes the server listed.
+    pub(super) fn put_chat_themes(&mut self, answer: CloudThemesResult) {
+        if let CloudThemesResult::Themes { hash, themes } = answer {
+            self.cloud_hash = hash;
+            self.apply_cloud_chat_themes(&themes);
         }
+        self.cloud_synced = true;
     }
 
     /// Hydrates collectible unique-gift chat themes from a live [`ThemesBackend`] via
@@ -299,25 +320,45 @@ impl ChooseChatThemeState {
             ("", self.gift_hash)
         };
 
-        match backend.get_unique_gift_chat_themes(offset, UNIQUE_GIFT_THEMES_PAGE_LIMIT, hash)? {
-            UniqueGiftChatThemesResult::Themes {
-                hash: new_hash,
-                themes,
-                next_offset,
-            } => {
-                if !load_more {
-                    self.gift_hash = new_hash;
-                }
-                self.gift_next_offset = next_offset.filter(|s| !s.is_empty());
-                self.apply_unique_gift_chat_themes(&themes, load_more);
-                self.gift_themes_synced = true;
-                Ok(self.gift_themes.len())
+        let answer =
+            backend.get_unique_gift_chat_themes(offset, UNIQUE_GIFT_THEMES_PAGE_LIMIT, hash)?;
+        self.put_gift_themes(answer, load_more);
+        Ok(self.gift_themes.len())
+    }
+
+    /// Shows the gift themes the server listed; `more`: the next page of them.
+    pub(super) fn put_gift_themes(&mut self, answer: UniqueGiftChatThemesResult, more: bool) {
+        if let UniqueGiftChatThemesResult::Themes {
+            hash,
+            themes,
+            next_offset,
+        } = answer
+        {
+            if !more {
+                self.gift_hash = hash;
             }
-            UniqueGiftChatThemesResult::NotModified => {
-                self.gift_themes_synced = true;
-                Ok(self.gift_themes.len())
-            }
+            self.gift_next_offset = next_offset.filter(|s| !s.is_empty());
+            self.apply_unique_gift_chat_themes(&themes, more);
         }
+        self.gift_themes_synced = true;
+    }
+
+    /// Takes the theme of a chat back to an earlier one.
+    pub(super) fn set_applied(&mut self, peer_id: i64, choice: Option<ChatThemeChoice>) {
+        // Another theme that is looked at stays selected.
+        if peer_id == self.peer_id && !self.has_unapplied_change() {
+            self.set_selected_choice(choice.clone().unwrap_or(ChatThemeChoice::Empty), None);
+        }
+        match choice {
+            Some(choice) => self.applied_per_peer.insert(peer_id, choice),
+            None => self.applied_per_peer.remove(&peer_id),
+        };
+    }
+
+    /// Forgets the chats: they belong to an account that is not here any more.
+    pub(super) fn forget_chats(&mut self) {
+        self.applied_per_peer.clear();
+        self.set_selected_choice(ChatThemeChoice::Empty, None);
     }
 
     /// Resets live cloud hydration state and restores offline fallback presets (e.g. on logout).
@@ -372,7 +413,37 @@ impl ChooseChatThemeState {
         if !parsed.is_empty() {
             self.themes = parsed;
             self.cloud_synced = true;
+            self.drop_unknown_selection();
         }
+    }
+
+    /// Whether the theme is in the lists.
+    fn is_listed(&self, choice: &ChatThemeChoice) -> bool {
+        match choice {
+            ChatThemeChoice::Empty => true,
+            ChatThemeChoice::Emoticon(token) => self.themes.iter().any(|t| t.token == *token),
+            ChatThemeChoice::UniqueGift(slug) => {
+                self.gift_themes.iter().any(|g| g.record.slug == *slug)
+            }
+        }
+    }
+
+    /// A theme that is not in the new list cannot be applied: the one the chat has is selected.
+    fn drop_unknown_selection(&mut self) {
+        if !self.is_listed(&self.selected_choice) {
+            let applied = self.applied_per_peer.get(&self.peer_id).cloned();
+            self.set_selected_choice(applied.unwrap_or(ChatThemeChoice::Empty), None);
+        }
+    }
+
+    /// Whether "Apply" does something: another theme is selected, and the server knows it. Those
+    /// shown before its list came are only for a look.
+    fn can_apply(&self) -> bool {
+        let is_known = match &self.selected_choice {
+            ChatThemeChoice::Emoticon(_) => self.themes_state == ListState::Ready,
+            ChatThemeChoice::Empty | ChatThemeChoice::UniqueGift(_) => true,
+        };
+        self.has_unapplied_change() && is_known && self.is_listed(&self.selected_choice)
     }
 
     /// Replaces or appends collectible unique-gift chat themes from
@@ -404,6 +475,7 @@ impl ChooseChatThemeState {
             }
         }
         self.gift_themes_synced = true;
+        self.drop_unknown_selection();
     }
 
     /// Marks a collectible unique-gift theme as already used in another chat (`taken_by`),
@@ -612,27 +684,6 @@ impl ChooseChatThemeState {
         }
     }
 
-    /// Renders the single-chat theme picker panel (`ChooseThemeController`), hydrating from
-    /// `backend` via `account.getChatThemes` and `account.getUniqueGiftChatThemes` on first render.
-    pub fn show_with_backend(
-        &mut self,
-        ui: &mut Ui,
-        chat_bg: &mut ChatBackground,
-        dark_mode: bool,
-        colors: &dyn Colors,
-        backend: Option<&dyn ThemesBackend>,
-    ) -> ChooseChatThemeOutput {
-        if let Some(be) = backend {
-            if !self.cloud_synced {
-                let _ = self.hydrate_from_backend(be);
-            }
-            if !self.gift_themes_synced {
-                let _ = self.hydrate_unique_gift_themes(be, false);
-            }
-        }
-        self.show_inner(ui, chat_bg, dark_mode, colors, backend)
-    }
-
     /// Renders the single-chat emoji & collectible gift theme picker panel (`ChooseThemeController`).
     pub fn show(
         &mut self,
@@ -640,17 +691,6 @@ impl ChooseChatThemeState {
         chat_bg: &mut ChatBackground,
         dark_mode: bool,
         colors: &dyn Colors,
-    ) -> ChooseChatThemeOutput {
-        self.show_inner(ui, chat_bg, dark_mode, colors, None)
-    }
-
-    fn show_inner(
-        &mut self,
-        ui: &mut Ui,
-        chat_bg: &mut ChatBackground,
-        dark_mode: bool,
-        colors: &dyn Colors,
-        backend: Option<&dyn ThemesBackend>,
     ) -> ChooseChatThemeOutput {
         let mut out = ChooseChatThemeOutput::default();
         let bold_fg = colors.color("windowBoldFg");
@@ -691,11 +731,13 @@ impl ChooseChatThemeState {
                 .color(bold_fg),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let badge = if self.cloud_synced {
-                    "Cloud synced"
-                } else {
-                    "Local preview"
-                };
+                let badge = list_note(self.themes_state).unwrap_or_else(|| {
+                    if self.cloud_synced {
+                        "Cloud synced".to_owned()
+                    } else {
+                        "Local preview".to_owned()
+                    }
+                });
                 ui.label(egui::RichText::new(badge).size(11.0).color(sub_fg));
             });
         });
@@ -866,7 +908,6 @@ impl ChooseChatThemeState {
         ui.add_space(12.0);
 
         // 2. Collectible Unique Gift Chat Themes section (`account.getUniqueGiftChatThemes`)
-        let mut load_more_clicked = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("Collectible Gift Themes")
@@ -874,17 +915,23 @@ impl ChooseChatThemeState {
                     .strong()
                     .color(bold_fg),
             );
-            let count_label = if self.gift_themes.is_empty() {
+            let count_label = if let Some(note) = list_note(self.gifts_state) {
+                note
+            } else if self.gift_themes.is_empty() {
                 "None loaded".to_owned()
             } else {
                 format!("{} available", self.gift_themes.len())
             };
             ui.label(egui::RichText::new(count_label).size(11.5).color(sub_fg));
             if self.gift_next_offset.is_some()
-                && backend.is_some()
-                && ui.small_button("Load More").clicked()
+                && ui
+                    .add_enabled(
+                        !self.loads_more_gifts,
+                        egui::Button::new("Load More").small(),
+                    )
+                    .clicked()
             {
-                load_more_clicked = true;
+                out.load_more_gifts = true;
             }
         });
         ui.add_space(6.0);
@@ -1058,15 +1105,6 @@ impl ChooseChatThemeState {
                 });
         }
 
-        if load_more_clicked
-            && let Some(be) = backend
-            && let Err(err) = self.hydrate_unique_gift_themes(be, true)
-        {
-            out.toast =
-                tg_app_core::user_error::theme_sync("account.getUniqueGiftChatThemes", &err)
-                    .into_text();
-        }
-
         if let Some(choice) = newly_selected {
             self.set_selected_choice(choice, Some(now_sec));
         }
@@ -1164,7 +1202,7 @@ impl ChooseChatThemeState {
         // 5. Bottom controls (`ChooseThemeController::initButtons`)
         Frame::NONE.inner_margin(Margin::ZERO).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let changed = self.has_unapplied_change();
+                let changed = self.can_apply();
                 let apply_btn = egui::Button::new(
                     egui::RichText::new(tr::lng_chat_theme_apply())
                         .color(accent_fg)

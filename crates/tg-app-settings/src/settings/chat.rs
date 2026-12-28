@@ -18,7 +18,7 @@ use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
-use super::backend::SettingsBackend;
+use super::backend::{SettingsBackend, SettingsQueue};
 use super::refused;
 use super::strings;
 use super::theme_bridge::{
@@ -30,6 +30,7 @@ use super::widgets::{
     settings_divider_text, settings_radio_row, settings_row, settings_row_pad_x,
     settings_section_divider, settings_toggle_row, subsection_title,
 };
+use super::work::{self, Page, PageWork, Task};
 
 /// Persistent UI state for Chat Settings.
 #[derive(Debug, Clone)]
@@ -61,6 +62,61 @@ pub struct ChatSettingsState {
     /// The system dark-mode value (`Core::Settings::systemDarkMode`), set by the window.
     /// `None`: the system reports none, and the "Auto-night mode" row is not shown.
     pub system_dark_mode: Option<bool>,
+    /// What the page asked the server.
+    pub work: PageWork<Self>,
+}
+
+const EMOJI_SET: Task = ("emoji set", 0);
+
+impl Page for ChatSettingsState {
+    fn work(&mut self) -> &mut PageWork<Self> {
+        &mut self.work
+    }
+
+    fn show_error(&mut self, _task: Task, _text: String) {}
+}
+
+impl ChatSettingsState {
+    /// Downloads the emoji set `id` and switches to it. One at a time.
+    fn download_emoji_set(&mut self, backend: &mut dyn SettingsBackend, id: i32) {
+        // The copy goes with the download; the page shows that it goes on.
+        let mut manager = self.emoji_sets_manager.clone();
+        let size =
+            crate::chat_helpers::EmojiSetsManager::descriptor(id).map_or(0, |d| d.size_bytes);
+        if !self.work.is_busy(EMOJI_SET) {
+            self.emoji_sets_manager.begin_loading(id, 0, size);
+        }
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Alone,
+            EMOJI_SET,
+            move |backend| {
+                let done = backend.download_and_switch_emoji_set(&mut manager, id);
+                (manager, done)
+            },
+            move |page, (manager, done), _| {
+                page.emoji_sets_manager = manager;
+                match done {
+                    Ok(_) => {
+                        let name = crate::chat_helpers::EmojiSetsManager::descriptor(id)
+                            .map_or("Custom", |d| d.name);
+                        Some(format!("Emoji set switched to {name}"))
+                    }
+                    Err(raw) => {
+                        let manager = &mut page.emoji_sets_manager;
+                        if matches!(
+                            manager.state_for(id),
+                            crate::chat_helpers::EmojiSetState::Loading { .. }
+                        ) {
+                            manager.mark_failed(id, raw.clone());
+                        }
+                        tg_app_core::user_error::emoji_set_download(&raw).into_text()
+                    }
+                }
+            },
+        );
+    }
 }
 
 impl Default for ChatSettingsState {
@@ -79,6 +135,7 @@ impl Default for ChatSettingsState {
             font_editor_open: false,
             gallery_open: false,
             system_dark_mode: None,
+            work: PageWork::default(),
         }
     }
 }
@@ -112,7 +169,10 @@ pub fn render_chat_settings_section(
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
 ) -> ChatSettingsOutput {
-    let mut out = ChatSettingsOutput::default();
+    let mut out = ChatSettingsOutput {
+        toast: work::take_note(state, backend),
+        ..ChatSettingsOutput::default()
+    };
     let was_dark = live_theme.is_dark();
     ui.spacing_mut().item_spacing.y = 0.0;
 
@@ -537,23 +597,7 @@ pub fn render_chat_settings_section(
                     out.toast = Some(format!("Emoji set switched to {name}"));
                 }
                 crate::chat_helpers::ManageEmojiSetsAction::DownloadAndSwitch(id) => {
-                    let name = crate::chat_helpers::EmojiSetsManager::descriptor(id)
-                        .map_or("Custom", |d| d.name);
-                    match backend.download_and_switch_emoji_set(&mut state.emoji_sets_manager, id) {
-                        Ok(_) => {
-                            out.toast = Some(format!("Emoji set switched to {name}"));
-                        }
-                        Err(err) => {
-                            if matches!(
-                                state.emoji_sets_manager.state_for(id),
-                                crate::chat_helpers::EmojiSetState::Loading { .. }
-                            ) {
-                                state.emoji_sets_manager.mark_failed(id, err.clone());
-                            }
-                            out.toast =
-                                tg_app_core::user_error::emoji_set_download(&err).into_text();
-                        }
-                    }
+                    state.download_emoji_set(backend, id);
                 }
                 crate::chat_helpers::ManageEmojiSetsAction::Close => {
                     state.emoji_sets_open = false;

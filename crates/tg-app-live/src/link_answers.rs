@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tg_app_core::bots::backend::BotsBackend;
+use tg_app_core::core_types::dto::contacts_extras::NoPaidMessagesTokenImportResult;
 use tg_app_core::info::backend::InfoBackend;
 use tg_app_core::session_api::{
     AppSession, ChatInvitePreview, ChatlistInvitePreview, CloudThemePreview, LinkQuestion,
@@ -19,6 +20,8 @@ use crate::session::LiveSession;
 
 /// An answer that came after the person clicked something else is not kept for long.
 const FRESH: Duration = Duration::from_secs(5);
+/// The same for the code of a phone number.
+const PHONE_FRESH: Duration = Duration::from_secs(120);
 
 /// What the server said to a [`LinkQuestion`].
 #[derive(Debug, Clone)]
@@ -31,6 +34,9 @@ pub(crate) enum LinkAnswer {
     Theme(Result<CloudThemePreview, String>),
     WallPaper(Result<WallPaperPreview, String>),
     Folder(Result<ChatlistInvitePreview, String>),
+    PhoneCode(Result<String, String>),
+    PhoneConfirmed(Result<bool, String>),
+    FreeMessages(Result<NoPaidMessagesTokenImportResult, String>),
 }
 
 #[derive(Default)]
@@ -40,11 +46,17 @@ struct Asked {
 }
 
 /// Whether the answer still counts. That a chat was joined does not get old: asking again would join
-/// twice, and a window that is not drawn (minimized) looks late.
+/// twice, and a window that is not drawn (minimized) looks late. A code
+/// for a phone number is kept for some time: a second one makes the first worthless.
 fn is_fresh(since: Instant, question: &LinkQuestion, answer: &LinkAnswer) -> bool {
     let joined =
         matches!(question, LinkQuestion::Join(_)) && matches!(answer, LinkAnswer::Peer(Ok(_)));
-    joined || since.elapsed() < FRESH
+    let phone = matches!(
+        answer,
+        LinkAnswer::PhoneCode(Ok(_)) | LinkAnswer::PhoneConfirmed(Ok(_))
+    );
+    let time = if phone { PHONE_FRESH } else { FRESH };
+    joined || since.elapsed() < time
 }
 
 /// Questions under way and answers nobody has used yet. An answer is good for one opening of the
@@ -60,6 +72,17 @@ impl LinkAnswers {
     pub(crate) fn take(&self, question: &LinkQuestion) -> Option<LinkAnswer> {
         let (since, answer) = self.lock().answers.remove(question)?;
         is_fresh(since, question, &answer).then_some(answer)
+    }
+
+    /// Whose contact the link with `token` is.
+    pub(crate) fn take_contact(&self, token: &str) -> Option<LinkAnswer> {
+        let question = {
+            let asked = self.lock();
+            let mut questions = asked.answers.keys();
+            let about = |q: &&LinkQuestion| matches!(q, LinkQuestion::ContactToken(contact, _) if contact == token);
+            questions.find(about).cloned()
+        };
+        self.take(&question?)
     }
 
     #[cfg(test)]
@@ -96,9 +119,27 @@ fn ask_and_wait(live: &mut LiveSession, question: &LinkQuestion) -> LinkAnswer {
         LinkQuestion::Theme(slug) => LinkAnswer::Theme(live.resolve_cloud_theme(slug)),
         LinkQuestion::WallPaper(slug) => LinkAnswer::WallPaper(live.resolve_wallpaper(slug)),
         LinkQuestion::Folder(slug) => LinkAnswer::Folder(live.check_chatlist_invite(slug)),
-        LinkQuestion::ContactToken(token) => {
-            LinkAnswer::Peer(InfoBackend::import_contact_token(live, token))
+        LinkQuestion::PhoneCode(hash) => {
+            LinkAnswer::PhoneCode(live.deep_link_send_confirm_phone_code(hash))
         }
+        LinkQuestion::ConfirmPhone(hash, code) => {
+            LinkAnswer::PhoneConfirmed(live.deep_link_confirm_phone(hash, code))
+        }
+        LinkQuestion::ContactToken(token, free) => {
+            let contact = InfoBackend::import_contact_token(live, token);
+            if let (Ok(peer), Some(free)) = (&contact, free)
+                && !free.is_empty()
+            {
+                let question = LinkQuestion::FreeMessages(*peer, free.clone());
+                let answer = ask_and_wait(live, &question);
+                let answer = (Instant::now(), answer);
+                live.link_answers.lock().answers.insert(question, answer);
+            }
+            LinkAnswer::Peer(contact)
+        }
+        LinkQuestion::FreeMessages(peer, token) => LinkAnswer::FreeMessages(
+            crate::contacts_extras::import_no_paid_messages_token(live, *peer, token),
+        ),
     }
 }
 

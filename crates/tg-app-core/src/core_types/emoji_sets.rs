@@ -648,14 +648,15 @@ pub fn show_emoji_sets_modal_window(
     manager: &mut EmojiSetsManager,
     palette: &Palette,
 ) -> Option<ManageEmojiSetsAction> {
-    let mut result = None;
+    let over = tg_ui::over::Over::page(ctx, "tg_manage_emoji_sets_box");
+    let mut result = over.back().then_some(ManageEmojiSetsAction::Close);
     egui::Window::new("Manage Emoji Sets")
         .id(Id::unique("tg_manage_emoji_sets_box"))
         .collapsible(false)
         .resizable(false)
         .fixed_size(Vec2::new(360.0, 320.0))
         .show(ctx, |ui| {
-            result = manager.show_manage_sets_box(ui, palette);
+            result = manager.show_manage_sets_box(ui, palette).or(result.take());
         });
     result
 }

@@ -13,7 +13,7 @@ use egui::{
     TextEdit, Ui, Vec2,
 };
 use tg_passport::types::{
-    DOCUMENT_SCANS_LIMIT, FileType, PassportFile, PassportForm, PassportScope, ScopeRow, ScopeType,
+    DOCUMENT_SCANS_LIMIT, FileType, PassportForm, PassportScope, ScopeRow, ScopeType,
     TRANSLATION_SCANS_LIMIT, ValueMap, ValueType,
 };
 use tg_passport::validation::{
@@ -21,14 +21,17 @@ use tg_passport::validation::{
     validate_address, validate_contact, validate_identity_document, validate_personal_details,
 };
 
+use crate::payments::asking::{asking_button, asking_pill};
 use crate::payments::backend::{
-    PassportBackend, PassportSessionBundle, PassportVerificationChallenge,
+    PassportBackend, PassportSessionBundle, PassportVerificationChallenge, ask_passport,
 };
 use crate::payments::ui_helpers::{
     SUCCESS_GREEN, SUCCESS_SURFACE, paint_avatar, pill_button, primary_button, section_divider,
     subsection_title, thin_divider, with_alpha,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::user_error::{box_error, toast_error};
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 /// Active screen inside the Telegram Passport panel (`passport_panel.cpp`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,9 +146,73 @@ pub struct PassportView {
     pub address_draft: AddressDraft,
     /// Active contact editor draft.
     pub contact_draft: ContactDraft,
+    /// What was in the open editor when it was opened.
+    opened_with: String,
+    /// "Are you sure" is on the screen: the editor with changes is left after it.
+    pub(super) asks_to_leave: bool,
+    /// The form at the backend.
+    number: u64,
+    work: ViewWork<Self>,
+}
+
+impl HasWork for PassportView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
 }
 
 impl PassportView {
+    /// One step back, as "Back" does; `false` on the first page.
+    pub(super) fn go_back(&mut self) -> bool {
+        if std::mem::take(&mut self.reset_confirm_open) {
+            self.reset_password_input.clear();
+            return true;
+        }
+        if !self.is_editing() {
+            return false;
+        }
+        self.leave_editor();
+        true
+    }
+
+    const fn is_editing(&self) -> bool {
+        matches!(
+            self.sub_view,
+            PassportSubView::EditIdentity(_)
+                | PassportSubView::EditAddress(_)
+                | PassportSubView::EditContact(_)
+        )
+    }
+
+    /// What is typed or attached in the editors.
+    fn typed(&self) -> String {
+        let (identity, address) = (&self.identity_draft, &self.address_draft);
+        let identity = (
+            (identity.document_type, &identity.personal),
+            (&identity.document, &identity.scans, &identity.translations),
+        );
+        let address = (
+            (address.document_type, &address.address),
+            (&address.scans, &address.translations),
+        );
+        format!("{identity:?}{address:?}{:?}", self.contact_draft.text)
+    }
+
+    /// Whether something in the open editor is not saved.
+    pub(super) fn has_changes(&self) -> bool {
+        self.is_editing() && self.typed() != self.opened_with
+    }
+
+    /// Leaves the editor, with changes in it only after a question
+    /// (`PanelController::cancelEditScope`).
+    fn leave_editor(&mut self) {
+        if self.has_changes() {
+            self.asks_to_leave = true;
+        } else {
+            self.sub_view = PassportSubView::AuthorizationForm;
+        }
+    }
+
     /// Creates a [`PassportView`] from `bundle`, starting unlocked or on the password gate.
     #[must_use]
     pub fn new(bundle: PassportSessionBundle, start_unlocked: bool) -> Self {
@@ -173,6 +240,316 @@ impl PassportView {
             identity_draft: IdentityDraft::default(),
             address_draft: AddressDraft::default(),
             contact_draft: ContactDraft::default(),
+            opened_with: String::new(),
+            asks_to_leave: false,
+            number: bundle.number,
+            work: ViewWork::default(),
+        }
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+    }
+
+    /// Asks the server about this form; one change at a time.
+    fn ask<T: Send + 'static>(
+        &mut self,
+        backend: &mut dyn PassportBackend,
+        key: &str,
+        work: impl FnOnce(&mut dyn PassportBackend) -> T + Send + 'static,
+        end: impl FnOnce(&mut Self, T) -> Option<String> + Send + 'static,
+    ) -> Option<String> {
+        let number = self.number;
+        ask_passport(
+            self,
+            backend,
+            Asks::Change,
+            key,
+            move |backend| {
+                backend.use_passport_form(number);
+                work(backend)
+            },
+            end,
+        )
+    }
+
+    /// Leaves the editor that asked, unless the person is somewhere else already.
+    fn leave(&mut self, editor: &PassportSubView) {
+        if self.sub_view == *editor {
+            self.sub_view = PassportSubView::AuthorizationForm;
+        }
+    }
+
+    /// Saves the values one after another, and leaves the editor when all of them are saved.
+    fn save_values(
+        &mut self,
+        backend: &mut dyn PassportBackend,
+        values: Vec<(ValueType, ValueMap, Vec<String>)>,
+        saved: &'static str,
+    ) -> Option<String> {
+        let editor = self.sub_view.clone();
+        self.ask(
+            backend,
+            "save",
+            move |backend| {
+                let mut form = Err("Nothing to save.".to_owned());
+                for (value, fields, scans) in values {
+                    form = Ok(backend.save_passport_value(value, fields, scans)?);
+                }
+                form
+            },
+            move |view, form| match form {
+                Ok(form) => {
+                    view.form = form;
+                    view.leave(&editor);
+                    Some(saved.to_owned())
+                }
+                // What was typed stays.
+                Err(raw) => Some(toast_error("passport", &raw)),
+            },
+        )
+    }
+
+    fn delete_values(
+        &mut self,
+        backend: &mut dyn PassportBackend,
+        values: Vec<ValueType>,
+        deleted: &'static str,
+    ) -> Option<String> {
+        let editor = self.sub_view.clone();
+        self.ask(
+            backend,
+            "delete",
+            move |backend| backend.delete_passport_values(&values),
+            move |view, form| match form {
+                Ok(form) => {
+                    view.form = form;
+                    view.leave(&editor);
+                    Some(deleted.to_owned())
+                }
+                Err(raw) => Some(toast_error("passport", &raw)),
+            },
+        )
+    }
+
+    fn unlock(&mut self, backend: &mut dyn PassportBackend) -> Option<String> {
+        let password = self.password_input.clone();
+        self.ask(
+            backend,
+            "unlock",
+            move |backend| backend.verify_cloud_password(&password),
+            |view, unlocked| match unlocked {
+                Ok(unlocked) => {
+                    view.form = unlocked.form;
+                    view.password_error = None;
+                    view.password_input.clear();
+                    view.leave(&PassportSubView::AskPassword);
+                    Some(unlocked.notice)
+                }
+                Err(raw) => {
+                    view.password_error = Some(box_error("passport", &raw));
+                    None
+                }
+            },
+        )
+    }
+
+    fn set_up(&mut self, backend: &mut dyn PassportBackend) -> Option<String> {
+        if self.password_input != self.password_confirm {
+            self.password_error = Some("Passwords do not match.".to_owned());
+            return None;
+        }
+        let (password, hint) = (self.password_input.clone(), self.setup_hint.clone());
+        self.ask(
+            backend,
+            "set up",
+            move |backend| {
+                let done = backend.setup_cloud_password(&password, &hint);
+                (hint, done)
+            },
+            |view, (hint, done)| match done {
+                Ok(done) => {
+                    view.form = done.form;
+                    view.password_hint = hint;
+                    view.password_error = None;
+                    view.password_input.clear();
+                    view.password_confirm.clear();
+                    view.leave(&PassportSubView::SetupPassword);
+                    Some(done.notice)
+                }
+                Err(raw) => {
+                    view.password_error = Some(box_error("passport", &raw));
+                    None
+                }
+            },
+        )
+    }
+
+    fn reset(&mut self, backend: &mut dyn PassportBackend) -> Option<String> {
+        let password = self.reset_password_input.clone();
+        self.ask(
+            backend,
+            "reset",
+            move |backend| backend.reset_passport(&password),
+            |view, done| match done {
+                Ok(done) => {
+                    view.form = done.form;
+                    view.reset_confirm_open = false;
+                    view.reset_password_input.clear();
+                    view.reset_error = None;
+                    Some(done.notice)
+                }
+                Err(raw) => {
+                    view.reset_error = Some(box_error("passport", &raw));
+                    None
+                }
+            },
+        )
+    }
+
+    fn finish(&mut self, backend: &mut dyn PassportBackend, accepted: bool) -> Option<String> {
+        self.ask(
+            backend,
+            if accepted { "accept" } else { "decline" },
+            move |backend| {
+                if accepted {
+                    backend.accept_authorization()
+                } else {
+                    backend.decline_authorization()
+                }
+            },
+            move |view, done| match done {
+                Ok(summary) => {
+                    view.sub_view = PassportSubView::Completed {
+                        accepted,
+                        summary: summary.clone(),
+                    };
+                    Some(summary)
+                }
+                Err(raw) => Some(toast_error("passport", &raw)),
+            },
+        )
+    }
+
+    fn send_code(&mut self, backend: &mut dyn PassportBackend, value: ValueType) -> Option<String> {
+        let to = self.checked_contact(value)?;
+        self.ask_for_code(
+            backend,
+            "send code",
+            move |backend| backend.send_contact_verification_code(value, &to),
+            "Verification code sent.",
+        )
+    }
+
+    fn resend_code(&mut self, backend: &mut dyn PassportBackend) -> Option<String> {
+        let sent = self.contact_draft.pending_verification.clone()?;
+        let hash = sent.phone_code_hash?;
+        self.ask_for_code(
+            backend,
+            "resend code",
+            move |backend| backend.resend_phone_verification_code(&sent.target, &hash),
+            "Verification code resent.",
+        )
+    }
+
+    fn ask_for_code(
+        &mut self,
+        backend: &mut dyn PassportBackend,
+        key: &str,
+        work: impl FnOnce(&mut dyn PassportBackend) -> Result<PassportVerificationChallenge, String>
+        + Send
+        + 'static,
+        sent: &'static str,
+    ) -> Option<String> {
+        let editor = self.sub_view.clone();
+        self.ask(backend, key, work, move |view, answer| {
+            if view.sub_view != editor {
+                return None;
+            }
+            match answer {
+                Ok(challenge) => {
+                    view.contact_draft.pending_verification = Some(challenge);
+                    view.contact_draft.verification_code.clear();
+                    view.contact_draft.error = None;
+                    Some(sent.to_owned())
+                }
+                Err(raw) => {
+                    view.contact_draft.error = Some(box_error("passport", &raw));
+                    None
+                }
+            }
+        })
+    }
+
+    fn confirm_code(
+        &mut self,
+        backend: &mut dyn PassportBackend,
+        value: ValueType,
+    ) -> Option<String> {
+        let sent = self.contact_draft.pending_verification.clone()?;
+        let code = self.contact_draft.verification_code.clone();
+        let editor = self.sub_view.clone();
+        self.ask(
+            backend,
+            "confirm code",
+            move |backend| {
+                backend.confirm_contact_verification_code(
+                    value,
+                    &sent.target,
+                    sent.phone_code_hash.as_deref(),
+                    &code,
+                )
+            },
+            move |view, form| match form {
+                Ok(form) => {
+                    view.form = form;
+                    if view.sub_view == editor {
+                        view.contact_draft = ContactDraft::default();
+                    }
+                    view.leave(&editor);
+                    Some(
+                        if value == ValueType::Phone {
+                            "Phone number verified and saved."
+                        } else {
+                            "Email address verified and saved."
+                        }
+                        .to_owned(),
+                    )
+                }
+                Err(raw) => {
+                    if view.sub_view == editor {
+                        view.contact_draft.error = Some(box_error("passport", &raw));
+                    }
+                    None
+                }
+            },
+        )
+    }
+
+    /// The phone number or address in the field, when it can be one.
+    fn checked_contact(&mut self, value: ValueType) -> Option<String> {
+        let (scope, text) = if value == ValueType::Phone {
+            (
+                ScopeType::Phone,
+                postprocess_phone(&self.contact_draft.text),
+            )
+        } else {
+            (
+                ScopeType::Email,
+                postprocess_email(&self.contact_draft.text),
+            )
+        };
+        match validate_contact(scope, &text) {
+            Ok(()) => {
+                self.contact_draft.error = None;
+                Some(text)
+            }
+            Err(error) => {
+                self.contact_draft.error = Some(field_error_text(error).to_owned());
+                None
+            }
         }
     }
 
@@ -200,6 +577,11 @@ impl PassportView {
 
     /// Opens the appropriate editor sub-view for `scope`.
     pub fn open_scope_editor(&mut self, scope: PassportScope) {
+        self.fill_scope_editor(scope);
+        self.opened_with = self.typed();
+    }
+
+    fn fill_scope_editor(&mut self, scope: PassportScope) {
         match scope.scope_type {
             ScopeType::PersonalDetails | ScopeType::Identity => {
                 let doc_type = scope
@@ -323,17 +705,40 @@ impl PassportView {
         }
     }
 
-    /// Encrypts and uploads a scan, selfie, or translation file through `backend` and records
-    /// its label in the active identity or address draft.
-    pub fn attach_scan_bytes(
+    /// Encrypts and uploads the file at `path` and records its label in the draft.
+    fn attach_scan(
         &mut self,
         backend: &mut dyn PassportBackend,
         value_type: ValueType,
         file_type: FileType,
         label: String,
-        raw_bytes: &[u8],
-    ) -> Result<PassportFile, String> {
-        let uploaded = backend.upload_passport_file(value_type, file_type, raw_bytes)?;
+        path: std::path::PathBuf,
+    ) -> Option<String> {
+        let editor = self.sub_view.clone();
+        self.ask(
+            backend,
+            "scan",
+            move |backend| {
+                let bytes = std::fs::read(&path).map_err(|e| format!("Read failed: {e}"))?;
+                backend.upload_passport_file(value_type, file_type, &bytes)
+            },
+            move |view, uploaded| match uploaded {
+                Ok(_) => {
+                    let note = format!("Uploaded: {label}.");
+                    // The draft of another section has scans of its own.
+                    if view.sub_view == editor {
+                        view.identity_draft.errors.remove("scans");
+                        view.address_draft.errors.remove("scans");
+                        view.scan_attached(value_type, file_type, label);
+                    }
+                    Some(note)
+                }
+                Err(raw) => Some(toast_error("passport", &raw)),
+            },
+        )
+    }
+
+    fn scan_attached(&mut self, value_type: ValueType, file_type: FileType, label: String) {
         match file_type {
             FileType::FrontSide | FileType::ReverseSide | FileType::Selfie => {
                 let slot = match file_type {
@@ -366,7 +771,6 @@ impl PassportView {
                 }
             }
         }
-        Ok(uploaded)
     }
 
     /// Validates `self.identity_draft` using `tg_passport::validation`.
@@ -449,7 +853,8 @@ impl PassportView {
         backend: &mut dyn PassportBackend,
         palette: &Palette,
     ) -> Option<String> {
-        match self.sub_view.clone() {
+        let told = self.settle().pop();
+        let note = match self.sub_view.clone() {
             PassportSubView::AskPassword => self.show_ask_password(ui, backend, palette),
             PassportSubView::SetupPassword => self.show_setup_password(ui, backend, palette),
             PassportSubView::AuthorizationForm => {
@@ -467,7 +872,8 @@ impl PassportView {
             PassportSubView::Completed { accepted, summary } => {
                 self.show_completed(ui, accepted, &summary, palette)
             }
-        }
+        };
+        note.or(told)
     }
 
     fn show_bot_header(&self, ui: &mut Ui, subtitle: &str, palette: &Palette) {
@@ -541,8 +947,10 @@ impl PassportView {
                 }
 
                 ui.add_space(14.0);
-                if primary_button(
+                if asking_button(
                     ui,
+                    &self.work,
+                    "unlock",
                     "NEXT",
                     palette.window_bg_active,
                     palette.window_fg_active,
@@ -550,19 +958,7 @@ impl PassportView {
                 )
                 .clicked()
                 {
-                    match backend.verify_cloud_password(&self.password_input) {
-                        Ok(res) => {
-                            self.form = res.form;
-                            self.password_error = None;
-                            self.password_input.clear();
-                            self.sub_view = PassportSubView::AuthorizationForm;
-                            toast = Some(res.notice);
-                        }
-                        Err(err) => {
-                            self.password_error =
-                                Some(tg_app_core::user_error::box_error("passport", &err));
-                        }
-                    }
+                    toast = self.unlock(backend);
                 }
 
                 ui.add_space(10.0);
@@ -646,8 +1042,10 @@ impl PassportView {
                 }
 
                 ui.add_space(14.0);
-                if primary_button(
+                if asking_button(
                     ui,
+                    &self.work,
+                    "set up",
                     "CREATE PASSWORD & MASTER SECRET",
                     palette.window_bg_active,
                     palette.window_fg_active,
@@ -655,22 +1053,7 @@ impl PassportView {
                 )
                 .clicked()
                 {
-                    if self.password_input != self.password_confirm {
-                        self.password_error = Some("Passwords do not match.".to_owned());
-                    } else {
-                        match backend.setup_cloud_password(&self.password_input, &self.setup_hint) {
-                            Ok(res) => {
-                                self.form = res.form;
-                                self.password_hint = self.setup_hint.clone();
-                                self.password_error = None;
-                                self.password_input.clear();
-                                self.password_confirm.clear();
-                                self.sub_view = PassportSubView::AuthorizationForm;
-                                toast = Some(res.notice);
-                            }
-                            Err(err) => self.password_error = Some(tg_app_core::user_error::box_error("passport", &err)),
-                        }
-                    }
+                    toast = self.set_up(backend);
                 }
                 ui.add_space(8.0);
                 if pill_button(
@@ -774,27 +1157,17 @@ impl PassportView {
                             }
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                if pill_button(
+                                if asking_pill(
                                     ui,
+                                    &self.work,
+                                    "reset",
                                     "Confirm Reset",
-                                    palette.attention_fg,
-                                    Color32::WHITE,
+                                    (palette.attention_fg, Color32::WHITE),
                                     None,
                                 )
                                 .clicked()
                                 {
-                                    match backend.reset_passport(&self.reset_password_input) {
-                                        Ok(res) => {
-                                            self.form = res.form;
-                                            self.reset_confirm_open = false;
-                                            self.reset_password_input.clear();
-                                            self.reset_error = None;
-                                            toast = Some(res.notice);
-                                        }
-                                        Err(err) => {
-                                            self.reset_error = Some(tg_app_core::user_error::box_error("passport", &err));
-                                        }
-                                    }
+                                    toast = self.reset(backend);
                                 }
                                 if pill_button(
                                     ui,
@@ -939,8 +1312,10 @@ impl PassportView {
                 } else {
                     with_alpha(palette.window_bg_active, 0.45)
                 };
-                if primary_button(
+                if asking_button(
                     ui,
+                    &self.work,
+                    "accept",
                     if ready_all {
                         "AUTHORIZE"
                     } else {
@@ -953,16 +1328,7 @@ impl PassportView {
                 .clicked()
                 {
                     if ready_all {
-                        match backend.accept_authorization() {
-                            Ok(msg) => {
-                                self.sub_view = PassportSubView::Completed {
-                                    accepted: true,
-                                    summary: msg.clone(),
-                                };
-                                toast = Some(msg);
-                            }
-                            Err(err) => toast = Some(tg_app_core::user_error::toast_error("passport", &err)),
-                        }
+                        toast = self.finish(backend, true);
                     } else {
                         // Jump straight to the first incomplete scope
                         if let Some((first_incomplete, _)) = rows
@@ -976,8 +1342,10 @@ impl PassportView {
                 }
 
                 ui.add_space(6.0);
-                if primary_button(
+                if asking_button(
                     ui,
+                    &self.work,
+                    "decline",
                     "DECLINE",
                     palette.window_bg_over,
                     palette.attention_fg,
@@ -985,16 +1353,7 @@ impl PassportView {
                 )
                 .clicked()
                 {
-                    match backend.decline_authorization() {
-                        Ok(msg) => {
-                            self.sub_view = PassportSubView::Completed {
-                                accepted: false,
-                                summary: msg.clone(),
-                            };
-                            toast = Some(msg);
-                        }
-                        Err(err) => toast = Some(tg_app_core::user_error::toast_error("passport", &err)),
-                    }
+                    toast = self.finish(backend, false);
                 }
             });
 
@@ -1022,7 +1381,7 @@ impl PassportView {
                     )
                     .clicked()
                     {
-                        self.sub_view = PassportSubView::AuthorizationForm;
+                        self.leave_editor();
                     }
                     ui.label(
                         egui::RichText::new("Identity & Personal Details")
@@ -1128,30 +1487,13 @@ impl PassportView {
                                     .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
                                     .pick_file()
                                 {
-                                    match std::fs::read(&path) {
-                                        Ok(bytes) => match self.attach_scan_bytes(
-                                            backend,
-                                            doc_type,
-                                            file_type,
-                                            slot.to_owned(),
-                                            &bytes,
-                                        ) {
-                                            Ok(_) => {
-                                                toast = Some(format!(
-                                                    "Encrypted and uploaded {slot} scan."
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                toast = Some(tg_app_core::user_error::toast_error(
-                                                    "passport", &err,
-                                                ))
-                                            }
-                                        },
-                                        Err(err) => {
-                                            toast =
-                                                Some(format!("Failed to read scan file: {err}"));
-                                        }
-                                    }
+                                    toast = self.attach_scan(
+                                        backend,
+                                        doc_type,
+                                        file_type,
+                                        slot.to_owned(),
+                                        path,
+                                    );
                                 }
                             }
                         }
@@ -1199,31 +1541,13 @@ impl PassportView {
                                     .pick_file()
                             {
                                 let n = self.identity_draft.translations.len() + 1;
-                                match std::fs::read(&path) {
-                                    Ok(bytes) => match self.attach_scan_bytes(
-                                        backend,
-                                        doc_type,
-                                        FileType::Translation,
-                                        format!("Translation Page {n}"),
-                                        &bytes,
-                                    ) {
-                                        Ok(_) => {
-                                            toast = Some(
-                                                "Encrypted and uploaded translation scan."
-                                                    .to_owned(),
-                                            );
-                                        }
-                                        Err(err) => {
-                                            toast = Some(tg_app_core::user_error::toast_error(
-                                                "passport", &err,
-                                            ))
-                                        }
-                                    },
-                                    Err(err) => {
-                                        toast =
-                                            Some(format!("Failed to read translation file: {err}"));
-                                    }
-                                }
+                                toast = self.attach_scan(
+                                    backend,
+                                    doc_type,
+                                    FileType::Translation,
+                                    format!("Translation Page {n}"),
+                                    path,
+                                );
                             }
                         });
                     }
@@ -1325,8 +1649,10 @@ impl PassportView {
                 }
 
                 ui.add_space(12.0);
-                if primary_button(
+                if asking_button(
                     ui,
+                    &self.work,
+                    "save",
                     "SAVE IDENTITY",
                     palette.window_bg_active,
                     palette.window_fg_active,
@@ -1335,31 +1661,21 @@ impl PassportView {
                 .clicked()
                     && self.validate_identity_draft()
                 {
-                    let _ = backend.save_passport_value(
-                        ValueType::PersonalDetails,
-                        self.identity_draft.personal.clone(),
-                        Vec::new(),
-                    );
-                    if let Some(doc_type) = self.identity_draft.document_type {
-                        if let Ok(updated) = backend.save_passport_value(
-                            doc_type,
-                            self.identity_draft.document.clone(),
-                            self.identity_draft.scans.clone(),
-                        ) {
-                            self.form = updated;
-                        }
-                    } else if let Ok(bundle) = backend.load_authorization_form(&self.bot_username) {
-                        self.form = bundle.form;
+                    let draft = &self.identity_draft;
+                    let details = draft.personal.clone();
+                    let mut values = vec![(ValueType::PersonalDetails, details, Vec::new())];
+                    if let Some(document) = draft.document_type {
+                        values.push((document, draft.document.clone(), draft.scans.clone()));
                     }
-                    self.sub_view = PassportSubView::AuthorizationForm;
-                    toast = Some("Identity details saved.".to_owned());
+                    toast = self.save_values(backend, values, "Identity details saved.");
                 }
                 ui.add_space(6.0);
-                if pill_button(
+                if asking_pill(
                     ui,
+                    &self.work,
+                    "delete",
                     "Delete Identity Value",
-                    with_alpha(palette.attention_fg, 0.12),
-                    palette.attention_fg,
+                    (with_alpha(palette.attention_fg, 0.12), palette.attention_fg),
                     Some(palette.attention_fg),
                 )
                 .clicked()
@@ -1368,16 +1684,7 @@ impl PassportView {
                     if let Some(doc_type) = self.identity_draft.document_type {
                         to_delete.push(doc_type);
                     }
-                    match backend.delete_passport_values(&to_delete) {
-                        Ok(updated) => {
-                            self.form = updated;
-                            self.sub_view = PassportSubView::AuthorizationForm;
-                            toast = Some("Identity value deleted.".to_owned());
-                        }
-                        Err(err) => {
-                            self.identity_draft.errors.insert("scans".to_owned(), err);
-                        }
-                    }
+                    toast = self.delete_values(backend, to_delete, "Identity value deleted.");
                 }
             });
         toast
@@ -1404,7 +1711,7 @@ impl PassportView {
                     )
                     .clicked()
                     {
-                        self.sub_view = PassportSubView::AuthorizationForm;
+                        self.leave_editor();
                     }
                     ui.label(
                         egui::RichText::new("Residential Address")
@@ -1489,35 +1796,9 @@ impl PassportView {
                                 .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
                                 .pick_file()
                         {
-                            match std::fs::read(&path) {
-                                Ok(bytes) => {
-                                    let name = path
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("address_scan.jpg")
-                                        .to_owned();
-                                    match self.attach_scan_bytes(
-                                        backend,
-                                        doc_type,
-                                        FileType::Scan,
-                                        name.clone(),
-                                        &bytes,
-                                    ) {
-                                        Ok(_) => {
-                                            self.address_draft.errors.remove("scans");
-                                            toast = Some(format!("Uploaded address scan {name}"));
-                                        }
-                                        Err(e) => {
-                                            self.address_draft.errors.insert("scans".to_owned(), e);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    self.address_draft
-                                        .errors
-                                        .insert("scans".to_owned(), format!("Read failed: {e}"));
-                                }
-                            }
+                            let name = path.file_name().and_then(|s| s.to_str());
+                            let name = name.unwrap_or("address_scan.jpg").to_owned();
+                            toast = self.attach_scan(backend, doc_type, FileType::Scan, name, path);
                         }
                     });
                     if let Some(err) = self.address_draft.errors.get("scans") {
@@ -1574,38 +1855,15 @@ impl PassportView {
                                     .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
                                     .pick_file()
                             {
-                                match std::fs::read(&path) {
-                                    Ok(bytes) => {
-                                        let name = path
-                                            .file_name()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("translation.jpg")
-                                            .to_owned();
-                                        match self.attach_scan_bytes(
-                                            backend,
-                                            doc_type,
-                                            FileType::Translation,
-                                            name.clone(),
-                                            &bytes,
-                                        ) {
-                                            Ok(_) => {
-                                                toast =
-                                                    Some(format!("Uploaded translation {name}"));
-                                            }
-                                            Err(e) => {
-                                                self.address_draft
-                                                    .errors
-                                                    .insert("scans".to_owned(), e);
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        self.address_draft.errors.insert(
-                                            "scans".to_owned(),
-                                            format!("Read failed: {e}"),
-                                        );
-                                    }
-                                }
+                                let name = path.file_name().and_then(|s| s.to_str());
+                                let name = name.unwrap_or("translation.jpg").to_owned();
+                                toast = self.attach_scan(
+                                    backend,
+                                    doc_type,
+                                    FileType::Translation,
+                                    name,
+                                    path,
+                                );
                             }
                         });
                     }
@@ -1674,8 +1932,10 @@ impl PassportView {
                 });
 
                 ui.add_space(12.0);
-                if primary_button(
+                if asking_button(
                     ui,
+                    &self.work,
+                    "save",
                     "SAVE ADDRESS",
                     palette.window_bg_active,
                     palette.window_fg_active,
@@ -1684,31 +1944,20 @@ impl PassportView {
                 .clicked()
                     && self.validate_address_draft()
                 {
-                    let _ = backend.save_passport_value(
-                        ValueType::Address,
-                        self.address_draft.address.clone(),
-                        Vec::new(),
-                    );
-                    if let Some(doc_type) = self.address_draft.document_type {
-                        if let Ok(updated) = backend.save_passport_value(
-                            doc_type,
-                            ValueMap::default(),
-                            self.address_draft.scans.clone(),
-                        ) {
-                            self.form = updated;
-                        }
-                    } else if let Ok(bundle) = backend.load_authorization_form(&self.bot_username) {
-                        self.form = bundle.form;
+                    let draft = &self.address_draft;
+                    let mut values = vec![(ValueType::Address, draft.address.clone(), Vec::new())];
+                    if let Some(document) = draft.document_type {
+                        values.push((document, ValueMap::default(), draft.scans.clone()));
                     }
-                    self.sub_view = PassportSubView::AuthorizationForm;
-                    toast = Some("Residential address saved.".to_owned());
+                    toast = self.save_values(backend, values, "Residential address saved.");
                 }
                 ui.add_space(6.0);
-                if pill_button(
+                if asking_pill(
                     ui,
+                    &self.work,
+                    "delete",
                     "Delete Address Value",
-                    with_alpha(palette.attention_fg, 0.12),
-                    palette.attention_fg,
+                    (with_alpha(palette.attention_fg, 0.12), palette.attention_fg),
                     Some(palette.attention_fg),
                 )
                 .clicked()
@@ -1717,16 +1966,7 @@ impl PassportView {
                     if let Some(doc_type) = self.address_draft.document_type {
                         to_delete.push(doc_type);
                     }
-                    match backend.delete_passport_values(&to_delete) {
-                        Ok(updated) => {
-                            self.form = updated;
-                            self.sub_view = PassportSubView::AuthorizationForm;
-                            toast = Some("Residential address deleted.".to_owned());
-                        }
-                        Err(err) => {
-                            self.address_draft.errors.insert("scans".to_owned(), err);
-                        }
-                    }
+                    toast = self.delete_values(backend, to_delete, "Residential address deleted.");
                 }
             });
         toast
@@ -1754,7 +1994,7 @@ impl PassportView {
                     )
                     .clicked()
                     {
-                        self.sub_view = PassportSubView::AuthorizationForm;
+                        self.leave_editor();
                     }
                     ui.label(
                         egui::RichText::new(if is_phone {
@@ -1811,27 +2051,18 @@ impl PassportView {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if is_phone
-                            && let Some(ref hash) = challenge.phone_code_hash
-                            && pill_button(
+                            && challenge.phone_code_hash.is_some()
+                            && asking_pill(
                                 ui,
+                                &self.work,
+                                "resend code",
                                 "Resend Code",
-                                palette.window_bg_over,
-                                palette.window_active_text_fg,
+                                (palette.window_bg_over, palette.window_active_text_fg),
                                 Some(palette.divider),
                             )
                             .clicked()
                         {
-                            match backend.resend_phone_verification_code(&challenge.target, hash) {
-                                Ok(next) => {
-                                    self.contact_draft.pending_verification = Some(next);
-                                    self.contact_draft.error = None;
-                                    toast = Some("Verification code resent.".to_owned());
-                                }
-                                Err(err) => {
-                                    self.contact_draft.error =
-                                        Some(tg_app_core::user_error::box_error("passport", &err))
-                                }
-                            }
+                            toast = self.resend_code(backend);
                         }
                         if pill_button(
                             ui,
@@ -1857,9 +2088,11 @@ impl PassportView {
                     );
                 }
                 ui.add_space(12.0);
-                if let Some(challenge) = self.contact_draft.pending_verification.clone() {
-                    if primary_button(
+                if self.contact_draft.pending_verification.is_some() {
+                    if asking_button(
                         ui,
+                        &self.work,
+                        "confirm code",
                         "VERIFY & SAVE",
                         palette.window_bg_active,
                         palette.window_fg_active,
@@ -1867,34 +2100,13 @@ impl PassportView {
                     )
                     .clicked()
                     {
-                        let vt = scope.scope_type.details_type();
-                        match backend.confirm_contact_verification_code(
-                            vt,
-                            &challenge.target,
-                            challenge.phone_code_hash.as_deref(),
-                            &self.contact_draft.verification_code,
-                        ) {
-                            Ok(updated) => {
-                                self.form = updated;
-                                self.contact_draft.pending_verification = None;
-                                self.contact_draft.verification_code.clear();
-                                self.contact_draft.error = None;
-                                self.sub_view = PassportSubView::AuthorizationForm;
-                                toast = Some(if is_phone {
-                                    "Phone number verified and saved.".to_owned()
-                                } else {
-                                    "Email address verified and saved.".to_owned()
-                                });
-                            }
-                            Err(err) => {
-                                self.contact_draft.error =
-                                    Some(tg_app_core::user_error::box_error("passport", &err));
-                            }
-                        }
+                        toast = self.confirm_code(backend, scope.scope_type.details_type());
                     }
                 } else {
-                    if primary_button(
+                    if asking_button(
                         ui,
+                        &self.work,
+                        "send code",
                         "SEND VERIFICATION CODE",
                         palette.window_bg_active,
                         palette.window_fg_active,
@@ -1902,93 +2114,40 @@ impl PassportView {
                     )
                     .clicked()
                     {
-                        let normalized = if is_phone {
-                            postprocess_phone(&self.contact_draft.text)
-                        } else {
-                            postprocess_email(&self.contact_draft.text)
-                        };
-                        match validate_contact(scope.scope_type, &normalized) {
-                            Ok(()) => {
-                                let vt = scope.scope_type.details_type();
-                                match backend.send_contact_verification_code(vt, &normalized) {
-                                    Ok(challenge) => {
-                                        self.contact_draft.pending_verification = Some(challenge);
-                                        self.contact_draft.verification_code.clear();
-                                        self.contact_draft.error = None;
-                                        toast = Some("Verification code sent.".to_owned());
-                                    }
-                                    Err(err) => {
-                                        self.contact_draft.error = Some(
-                                            tg_app_core::user_error::box_error("passport", &err),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                self.contact_draft.error = Some(field_error_text(err).to_owned());
-                            }
-                        }
+                        toast = self.send_code(backend, scope.scope_type.details_type());
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if pill_button(
+                        if asking_pill(
                             ui,
+                            &self.work,
+                            "save",
                             "Save Directly",
-                            palette.window_bg_over,
-                            palette.window_fg,
+                            (palette.window_bg_over, palette.window_fg),
                             Some(palette.divider),
                         )
                         .clicked()
                         {
-                            let normalized = if is_phone {
-                                postprocess_phone(&self.contact_draft.text)
-                            } else {
-                                postprocess_email(&self.contact_draft.text)
-                            };
-                            match validate_contact(scope.scope_type, &normalized) {
-                                Ok(()) => {
-                                    let mut map = ValueMap::default();
-                                    map.set_text("value", normalized);
-                                    let vt = scope.scope_type.details_type();
-                                    if let Ok(updated) =
-                                        backend.save_passport_value(vt, map, Vec::new())
-                                    {
-                                        self.form = updated;
-                                    }
-                                    self.contact_draft.error = None;
-                                    self.sub_view = PassportSubView::AuthorizationForm;
-                                    toast = Some("Contact saved.".to_owned());
-                                }
-                                Err(err) => {
-                                    self.contact_draft.error =
-                                        Some(field_error_text(err).to_owned());
-                                }
+                            let value = scope.scope_type.details_type();
+                            if let Some(contact) = self.checked_contact(value) {
+                                let mut fields = ValueMap::default();
+                                fields.set_text("value", contact);
+                                let values = vec![(value, fields, Vec::new())];
+                                toast = self.save_values(backend, values, "Contact saved.");
                             }
                         }
-                        if pill_button(
+                        if asking_pill(
                             ui,
+                            &self.work,
+                            "delete",
                             "Delete Contact",
-                            with_alpha(palette.attention_fg, 0.12),
-                            palette.attention_fg,
+                            (with_alpha(palette.attention_fg, 0.12), palette.attention_fg),
                             Some(palette.attention_fg),
                         )
                         .clicked()
                         {
                             let vt = scope.scope_type.details_type();
-                            match backend.delete_passport_values(&[vt]) {
-                                Ok(updated) => {
-                                    self.form = updated;
-                                    self.contact_draft.text.clear();
-                                    self.contact_draft.pending_verification = None;
-                                    self.contact_draft.error = None;
-                                    self.sub_view = PassportSubView::AuthorizationForm;
-                                    toast = Some("Contact deleted.".to_owned());
-                                }
-                                Err(err) => {
-                                    self.contact_draft.error =
-                                        Some(tg_app_core::user_error::box_error("passport", &err))
-                                }
-                            }
+                            toast = self.delete_values(backend, vec![vt], "Contact deleted.");
                         }
                     });
                 }

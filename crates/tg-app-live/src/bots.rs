@@ -53,12 +53,14 @@ use crate::convert::{
     peer_status_text,
 };
 use crate::link_answers::LinkAnswer;
+use crate::list_loads::{Wanted, may_come_later};
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::session::LiveSession;
 use tg_app_core::bots::backend::{
     BotAnswer, BotAsk, BotChatMessage, BotChatSnapshot, BotMessageAttachment, BotPeerCandidate,
     BotRequest, BotsBackend, SubmittedPoll,
 };
+use tg_app_core::history::backend::ListState;
 use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::session_api::LinkQuestion;
 use tg_app_core::stand_in::types::PeerId;
@@ -161,6 +163,103 @@ pub(crate) fn cached_attach_menu_bot(
 }
 
 impl LiveSession {
+    /// Sends a result of an inline bot and waits for the answer.
+    fn request_inline_result(
+        &self,
+        peer_id: BotPeerId,
+        result: &InlineResult,
+    ) -> Result<BotChatMessage, String> {
+        let peer = self.bots_input_peer(peer_id)?;
+        let random_id = self.bots_next_random_id();
+        let updates = self.bots_invoke_rpc(tl_fns::messages::SendInlineBotResult {
+            silent: false,
+            background: false,
+            clear_draft: true,
+            hide_via: false,
+            peer,
+            reply_to: None,
+            random_id,
+            query_id: result.query_id as i64,
+            id: result.id.clone(),
+            schedule_date: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            allow_paid_stars: None,
+        })?;
+        let ids = self.bots_apply_updates(&updates);
+        let fallback = if result.title.is_empty() {
+            format!("Inline result {}", result.id)
+        } else {
+            result.title.clone()
+        };
+        Ok(self.resolve_latest_sent_bot_message(peer_id, &ids, fallback))
+    }
+
+    /// [`Self::request_inline_result`] with the reply and the options of the field.
+    fn request_inline_result_to(
+        &mut self,
+        result: &InlineResult,
+        action: &tg_app_core::history::backend::SendAction,
+    ) -> Result<(), String> {
+        let (target, reply_to) = self.send_destination(action)?;
+        let peer = self
+            .input_peer(target)
+            .ok_or_else(|| "Peer not found in session.".to_owned())?;
+        let random_id = self.bots_next_random_id();
+        let updates = self.bots_invoke_rpc(tl_fns::messages::SendInlineBotResult {
+            silent: action.silent,
+            background: false,
+            clear_draft: action.schedule_date.is_none(),
+            hide_via: false,
+            peer,
+            reply_to,
+            random_id,
+            query_id: result.query_id as i64,
+            id: result.id.clone(),
+            schedule_date: action.schedule_date,
+            send_as: action.send_as.and_then(|peer| self.input_peer(peer)),
+            quick_reply_shortcut: None,
+            allow_paid_stars: None,
+        })?;
+        self.bots_apply_updates(&updates);
+        self.apply_updates_side_caches(&updates);
+        Ok(())
+    }
+
+    /// The menu shows the bot, or not, at once; a failure takes that back with a note.
+    fn toggle_attach_menu_bot_later(
+        &self,
+        bot_id: BotUserId,
+        state: AttachMenuToggleState,
+        enabled: bool,
+    ) -> AttachMenuStore {
+        let menu = bots_state_for_session(self.runtime().session());
+        let set = move |menu: &Mutex<LiveBotsState>, from: Option<bool>, inactive: bool| {
+            let mut menu = menu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut bots = menu.attach_menu.bots.iter_mut();
+            let bot = bots.find(|bot| bot.bot_id == bot_id)?;
+            if from.is_none_or(|from| bot.inactive == from) {
+                return Some(std::mem::replace(&mut bot.inactive, inactive));
+            }
+            None
+        };
+        let before = set(&menu, None, !enabled);
+        let chat = PeerId::from_user(bot_id.0);
+        let shown = Arc::clone(&menu);
+        self.do_later(chat, ChatAction::AttachMenu(enabled), move |live| {
+            live.toggle_attach_menu_bot(bot_id, state)
+                .map(drop)
+                .inspect_err(|_| {
+                    // Unless the person changed it again meanwhile.
+                    if let Some(before) = before {
+                        set(&shown, Some(!enabled), before);
+                    }
+                })
+        });
+        let menu = menu.lock().unwrap_or_else(|e| e.into_inner());
+        menu.attach_menu.clone()
+    }
+
     fn bots_read_session<R: Send>(&self, f: impl FnOnce(&Session) -> R + Send) -> R {
         let session_lock = self.runtime().session();
         if let Ok(guard) = session_lock.try_read() {
@@ -685,6 +784,40 @@ fn find_active_reply_keyboard(messages: &[&Message]) -> Option<(BotFullMsgId, Re
     None
 }
 
+/// The name of the question who a bot is, for [`LiveSession::load_named`].
+fn inline_bot_name(username: &str) -> String {
+    format!("inline bot {}", username.to_ascii_lowercase())
+}
+
+impl LiveSession {
+    /// The bot with this username (`contacts.resolveUsername`); `None` when it is no bot or nobody.
+    fn ask_inline_bot(&self, username: &str) -> Result<Option<(BotUserId, String)>, String> {
+        let request = tl_fns::contacts::ResolveUsername {
+            username: username.to_owned(),
+            referer: None,
+        };
+        let tl_enums::contacts::ResolvedPeer::ResolvedPeer(found) =
+            match self.bots_invoke_rpc(request) {
+                Ok(found) => found,
+                Err(error) if may_come_later(&error) => return Err(error),
+                Err(_) => return Ok(None),
+            };
+        self.bots_write_session(|session| {
+            apply_tl_users_and_chats(session, &found.users, &found.chats);
+        });
+        let peer = tg_api::convert::peer_id_from_tl(&found.peer);
+        Ok(self.bots_read_session(|session| {
+            let bot = session.peer(peer).and_then(Peer::as_user);
+            bot.filter(|user| user.is_bot()).map(|user| {
+                (
+                    BotUserId(user.user_id().0),
+                    user.usernames.username().to_owned(),
+                )
+            })
+        }))
+    }
+}
+
 impl BotsBackend for LiveSession {
     fn load_bot_chat(&self) -> BotChatSnapshot {
         let preferred = bots_state_for_session(self.runtime().session())
@@ -1020,30 +1153,17 @@ impl BotsBackend for LiveSession {
         peer_id: BotPeerId,
         result: &InlineResult,
     ) -> Result<BotChatMessage, String> {
-        let peer = self.bots_input_peer(peer_id)?;
-        let random_id = self.bots_next_random_id();
-        let updates = self.bots_invoke_rpc(tl_fns::messages::SendInlineBotResult {
-            silent: false,
-            background: false,
-            clear_draft: true,
-            hide_via: false,
-            peer,
-            reply_to: None,
-            random_id,
-            query_id: result.query_id as i64,
-            id: result.id.clone(),
-            schedule_date: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            allow_paid_stars: None,
-        })?;
-        let ids = self.bots_apply_updates(&updates);
-        let fallback = if result.title.is_empty() {
-            format!("Inline result {}", result.id)
-        } else {
-            result.title.clone()
-        };
-        Ok(self.resolve_latest_sent_bot_message(peer_id, &ids, fallback))
+        if crate::box_work::may_wait() {
+            return self.request_inline_result(peer_id, result);
+        }
+        self.bots_input_peer(peer_id)?;
+        // The message comes into the chat with the updates.
+        let sent = self.resolve_latest_sent_bot_message(peer_id, &[], result.title.clone());
+        let result = result.clone();
+        self.do_later(PeerId(peer_id.0), ChatAction::InlineResult, move |live| {
+            live.request_inline_result(peer_id, &result).map(drop)
+        });
+        Ok(sent)
     }
 
     fn send_inline_result_to(
@@ -1052,28 +1172,15 @@ impl BotsBackend for LiveSession {
         result: &InlineResult,
         action: &tg_app_core::history::backend::SendAction,
     ) -> Result<(), String> {
-        let (target, reply_to) = self.send_destination(action)?;
-        let peer = self
-            .input_peer(target)
-            .ok_or_else(|| "Peer not found in session.".to_owned())?;
-        let random_id = self.bots_next_random_id();
-        let updates = self.bots_invoke_rpc(tl_fns::messages::SendInlineBotResult {
-            silent: action.silent,
-            background: false,
-            clear_draft: action.schedule_date.is_none(),
-            hide_via: false,
-            peer,
-            reply_to,
-            random_id,
-            query_id: result.query_id as i64,
-            id: result.id.clone(),
-            schedule_date: action.schedule_date,
-            send_as: action.send_as.and_then(|peer| self.input_peer(peer)),
-            quick_reply_shortcut: None,
-            allow_paid_stars: None,
-        })?;
-        self.bots_apply_updates(&updates);
-        self.apply_updates_side_caches(&updates);
+        if crate::box_work::may_wait() {
+            return self.request_inline_result_to(result, action);
+        }
+        // What is known to be wrong is told before the field is cleared.
+        let (target, _) = self.send_destination(action)?;
+        let (result, action) = (result.clone(), action.clone());
+        self.do_later(target, ChatAction::InlineResult, move |live| {
+            live.request_inline_result_to(&result, &action)
+        });
         Ok(())
     }
 
@@ -1331,6 +1438,9 @@ impl BotsBackend for LiveSession {
     ) -> Result<AttachMenuStore, String> {
         let bot = self.bots_input_user(bot_id)?;
         let enabled = !matches!(state, AttachMenuToggleState::Removed);
+        if !crate::box_work::may_wait() {
+            return Ok(self.toggle_attach_menu_bot_later(bot_id, state, enabled));
+        }
         let write_allowed = matches!(state, AttachMenuToggleState::AllowedToWrite);
         let _ = self.bots_invoke_rpc(tl_fns::messages::ToggleBotInAttachMenu {
             write_allowed,
@@ -1456,28 +1566,34 @@ impl BotsBackend for LiveSession {
         if local.is_some() {
             return local;
         }
-        match self.bots_invoke_rpc(tl_fns::contacts::ResolveUsername {
-            username: needle.to_owned(),
-            referer: None,
-        }) {
-            Ok(tl_enums::contacts::ResolvedPeer::ResolvedPeer(rp)) => {
-                self.bots_write_session(|session| {
-                    apply_tl_users_and_chats(session, &rp.users, &rp.chats);
-                });
-                let resolved_pid = tg_api::convert::peer_id_from_tl(&rp.peer);
-                self.bots_read_session(|session| {
-                    session
-                        .peer(resolved_pid)
-                        .and_then(Peer::as_user)
-                        .filter(|u| u.is_bot())
-                        .map(|u| (BotUserId(u.user_id().0), u.usernames.username().to_owned()))
-                })
+        if !crate::box_work::may_wait() {
+            // Whoever types goes on. The answer is kept, also that nobody has this name: a bot
+            // without a chat here is not among the known ones.
+            let name = inline_bot_name(needle);
+            let known: Option<Option<(BotUserId, String)>> = self.peek_shown(&name);
+            if let Some(bot) = known {
+                return bot;
             }
-            Err(err) => {
-                warn!(username = needle, error = %err, "contacts.resolveUsername for inline bot failed");
-                None
-            }
+            let needle = needle.to_owned();
+            self.load_named(name.clone(), move |live| {
+                let bot = live.ask_inline_bot(&needle)?;
+                live.keep_shown(name, bot);
+                Ok(())
+            });
+            return None;
         }
+        self.ask_inline_bot(needle)
+            .inspect_err(|err| {
+                warn!(username = needle, error = %err, "contacts.resolveUsername for inline bot failed");
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn is_inline_bot_loading(&self, username: &str) -> bool {
+        let name = inline_bot_name(username.trim().trim_start_matches('@'));
+        // Also when the server did not answer: it is asked again.
+        self.list_loads.state(Wanted::Named(name)) != ListState::Ready
     }
 
     fn commands_for_peer(&self, peer_id: BotPeerId) -> Vec<BotCommand> {

@@ -41,73 +41,22 @@ pub fn with_alpha(color: Color32, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
 
-/// Formats a Unix timestamp into a deterministic readable UTC date (`DD Mon YYYY, HH:MM`).
+/// The date and time of a payment, a gift or a code (`langDateTime`).
 #[must_use]
 pub fn format_unix_datetime(ts: TimeId) -> String {
     if ts <= 0 {
         return "—".to_owned();
     }
-    let secs = i64::from(ts);
-    let days = secs.div_euclid(86_400);
-    let day_secs = secs.rem_euclid(86_400);
-    let hour = day_secs / 3_600;
-    let minute = (day_secs % 3_600) / 60;
-    let (year, month, day) = civil_from_days(days);
-    let month_name = match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        _ => "Dec",
-    };
-    format!("{day:02} {month_name} {year}, {hour:02}:{minute:02}")
+    tg_app_core::dates::date_time(ts)
 }
 
-/// Formats a Unix timestamp as `DD Mon YYYY`.
+/// The day something ends or renews (`langDayOfMonthFull`).
 #[must_use]
 pub fn format_unix_date(ts: TimeId) -> String {
     if ts <= 0 {
         return "—".to_owned();
     }
-    let days = i64::from(ts).div_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let month_name = match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        _ => "Dec",
-    };
-    format!("{day:02} {month_name} {year}")
-}
-
-/// Howard Hinnant's civil-from-days algorithm (UTC, zero external dependencies).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
+    tg_app_core::dates::day_of_month_full(ts)
 }
 
 /// Draws a Telegram Desktop-style horizontal section divider strip.

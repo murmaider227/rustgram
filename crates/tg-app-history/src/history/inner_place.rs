@@ -55,13 +55,13 @@ pub(super) fn scheduled_menu_items(msg: &HistoryMessage, peer: &HistoryPeerInfo)
 }
 
 /// The date above scheduled messages (`lng_scheduled_date`).
-pub(super) fn scheduled_date_label(msg: &HistoryMessage) -> String {
+pub(super) fn scheduled_date_label(msg: &HistoryMessage, now_unix: i64) -> String {
     use tg_app_core::history::sections_model::ScheduleTarget;
     let at = msg.extra.scheduled_date.unwrap_or(msg.date_unix);
     if ScheduleTarget::from_time_id(at) == ScheduleTarget::WhenOnline {
         return tg_lang::tr::lng_scheduled_date_until_online();
     }
-    tg_lang::tr::lng_scheduled_date(&format_date_separator(at))
+    tg_lang::tr::lng_scheduled_date(&format_date_separator(at, now_unix))
 }
 
 /// Between a bubble and the offer under it.
@@ -127,6 +127,11 @@ impl HistoryInnerWidget {
     #[must_use]
     pub fn place(&self) -> Option<SendPlace> {
         self.owner.map(|owner| owner.place)
+    }
+
+    /// Whether the menu of a message is open.
+    pub(crate) const fn is_menu_open(&self) -> bool {
+        self.context_menu.is_open()
     }
 
     /// Closes the menu of a message; `false` when none is open.

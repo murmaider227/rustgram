@@ -24,18 +24,24 @@ use tg_payments::form::{
     InformationField, PaymentForm, PostAddress, Receipt, RequestedInformation, ShippingOption,
 };
 
-use crate::payments::backend::{CheckoutBundle, PaymentSubmitOutcome, PaymentsBackend};
+use crate::payments::asking::{asking_button, asking_pill};
+use crate::payments::backend::{
+    CheckoutBundle, PaymentSubmitOutcome, PaymentsBackend, ask_payments,
+};
 use crate::payments::ui_helpers::{
     SUCCESS_GREEN, SUCCESS_SURFACE, format_unix_datetime, paint_card_brand_icon,
     paint_radial_spinner, pill_button, primary_button, section_divider, settings_value_row,
     subsection_title, thin_divider, with_alpha,
 };
+use tg_app_core::payments::backend::PASSWORD_EXPIRED;
 pub use tg_app_core::payments::verification::{
     FakePaymentVerificationController, FakePaymentVerificationHost, PaymentVerificationEvent,
     PaymentVerificationHost, TgWebViewVerificationHost, classify_verification_redirect,
     is_telegram_verification_redirect,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 /// Documented Stripe test Visa card number (never a real card).
 pub const DOC_TEST_VISA_NUMBER: &str = "4242 4242 4242 4242";
@@ -405,6 +411,22 @@ pub struct CheckoutView {
     pub verification_provider: String,
     /// Receipt reference ID after payment succeeds.
     pub receipt_id: Option<String>,
+    work: ViewWork<Self>,
+    /// Counts the boxes that were opened and closed: an answer belongs to the one that asked.
+    box_number: u64,
+    /// The password was right: the payment goes on where it stopped.
+    goes_on: bool,
+    /// Nobody knows whether the last payment was made.
+    is_unknown: bool,
+}
+
+/// What a click asks for. It runs when the box was drawn.
+type Click = Box<dyn FnOnce(&mut CheckoutView, &mut dyn PaymentsBackend) -> Option<String>>;
+
+impl HasWork for CheckoutView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
 }
 
 impl CheckoutView {
@@ -441,6 +463,55 @@ impl CheckoutView {
             demo: true,
             verification_provider,
             receipt_id: None,
+            work: ViewWork::default(),
+            box_number: 0,
+            goes_on: false,
+            is_unknown: false,
+        }
+    }
+
+    /// How the invoice has ended, for the page that opened it (`Payments::CheckoutResult`).
+    #[must_use]
+    pub fn ends_as(&self) -> &'static str {
+        if self.receipt_id.is_some() {
+            "paid"
+        } else if self.is_unknown || self.work.is_running("pay") {
+            "pending"
+        } else {
+            "cancelled"
+        }
+    }
+
+    /// Whether something is typed that closing the panel would lose.
+    pub(super) fn has_changes(&self) -> bool {
+        let card = &self.card_form;
+        let card = [
+            &card.number,
+            &card.expire_date,
+            &card.cvc,
+            &card.cardholder_name,
+        ];
+        let has_card = !self.demo && card.iter().any(|text| !text.trim().is_empty());
+        let edits_info = self.sub_view == CheckoutSubView::EditInformation
+            && self.edit_info.info != self.form.information;
+        self.mode == CheckoutMode::Payment
+            && self.receipt_id.is_none()
+            && !self.is_unknown
+            && (has_card || edits_info)
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+    }
+
+    /// The screen was closed: nothing is paid without the person looking at it.
+    pub fn closed(&mut self) {
+        self.goes_on = false;
+        self.box_number += 1;
+        if matches!(self.modal, Some(CheckoutModal::TmpPassword { .. })) {
+            self.modal = None;
         }
     }
 
@@ -584,14 +655,32 @@ impl CheckoutView {
             Some(saved) => saved.id.clone(),
             None => self.selected_payment_method_label(),
         };
-        match backend.submit_payment_form(
-            &self.invoice_id,
-            self.form.details.form_id,
-            ship_id,
-            self.form.invoice.tips_selected,
-            &card,
-            self.demo_require_3ds,
-        ) {
+        let ship_id = ship_id.map(str::to_owned);
+        let invoice = self.invoice_id.clone();
+        let form_id = self.form.details.form_id;
+        let tip = self.form.invoice.tips_selected;
+        let require_3ds = self.demo_require_3ds;
+        ask_payments(
+            self,
+            backend,
+            Asks::Payment,
+            "pay",
+            move |backend| {
+                backend.submit_payment_form(
+                    &invoice,
+                    form_id,
+                    ship_id.as_deref(),
+                    tip,
+                    &card,
+                    require_3ds,
+                )
+            },
+            Self::submitted,
+        )
+    }
+
+    fn submitted(&mut self, outcome: Result<PaymentSubmitOutcome, String>) -> Option<String> {
+        match outcome {
             Ok(PaymentSubmitOutcome::Paid {
                 date,
                 total_amount,
@@ -610,8 +699,132 @@ impl CheckoutView {
             Ok(PaymentSubmitOutcome::VerificationNeeded { url, provider }) => {
                 self.begin_verification(url, provider)
             }
-            Err(err) => tg_app_core::user_error::send_payment_form(&err.to_string()).into_text(),
+            Err(raw) => {
+                self.is_unknown = raw == user_error::payment_unknown_text();
+                if raw.contains("TMP_PASSWORD") || raw == PASSWORD_EXPIRED {
+                    // It is asked for again.
+                    self.tmp_password = None;
+                }
+                let refused = user_error::send_payment_form(&raw).into_text();
+                refused.or_else(|| Some(user_error::box_error("checkout", &raw)))
+            }
         }
+    }
+
+    fn verify_password(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        password: String,
+    ) -> Option<String> {
+        let number = self.box_number;
+        ask_payments(
+            self,
+            backend,
+            Asks::Change,
+            "password",
+            move |backend| backend.verify_tmp_password(&password),
+            move |view, answer| {
+                // Cancelled meanwhile: nothing is paid.
+                if view.box_number != number {
+                    return None;
+                }
+                match answer {
+                    Ok(token) => {
+                        view.tmp_password = Some(token);
+                        view.modal = None;
+                        view.goes_on = true;
+                    }
+                    Err(raw) => {
+                        if let Some(CheckoutModal::TmpPassword { error, .. }) = &mut view.modal {
+                            *error = Some(user_error::box_error("checkout", &raw));
+                        }
+                    }
+                }
+                None
+            },
+        )
+    }
+
+    fn save_information(&mut self, backend: &mut dyn PaymentsBackend) -> Option<String> {
+        let info = self.edit_info.info.clone();
+        let invoice = self.invoice_id.clone();
+        ask_payments(
+            self,
+            backend,
+            Asks::Change,
+            "information",
+            move |backend| {
+                let answer = backend.validate_requested_info(&invoice, &info);
+                (info, answer)
+            },
+            |view, (info, answer)| match answer {
+                Ok(checked) => {
+                    view.form.requested_information_id = checked.requested_info_id;
+                    if info.save {
+                        view.form.saved_information = info.clone();
+                    }
+                    view.form.information = info;
+                    let options = &mut view.form.shipping_options;
+                    options.list = checked.shipping_options;
+                    if !options.list.iter().any(|o| o.id == options.selected_id) {
+                        let first = options.list.first();
+                        options.selected_id = first.map(|o| o.id.clone()).unwrap_or_default();
+                    }
+                    if view.sub_view == CheckoutSubView::EditInformation {
+                        view.sub_view = CheckoutSubView::Summary;
+                    }
+                    Some("Shipping & contact information validated.".to_owned())
+                }
+                Err(raw) => {
+                    let refused = user_error::validate_requested_info(&raw).into_text();
+                    refused.or_else(|| Some(user_error::box_error("checkout", &raw)))
+                }
+            },
+        )
+    }
+
+    fn save_card(
+        &mut self,
+        backend: &mut dyn PaymentsBackend,
+        details: tg_payments::card::UncheckedCardDetails,
+    ) -> Option<String> {
+        let save = self.card_form.save_card;
+        let invoice = self.invoice_id.clone();
+        ask_payments(
+            self,
+            backend,
+            Asks::Change,
+            "card",
+            move |backend| {
+                backend.use_checkout(&invoice);
+                backend.tokenize_test_card(&details, save)
+            },
+            |view, answer| match answer {
+                Ok(card) => {
+                    let title = card.title.clone();
+                    view.form.set_payment_credentials(card);
+                    if view.sub_view == CheckoutSubView::EditCard {
+                        view.sub_view = CheckoutSubView::Summary;
+                    }
+                    view.demo.then(|| {
+                        format!("Test card {title} tokenized locally (no network request).")
+                    })
+                }
+                Err(raw) => {
+                    let error = user_error::box_error("checkout", &raw);
+                    view.card_form.submit_error = Some((CardField::Number, error));
+                    None
+                }
+            },
+        )
+    }
+
+    /// Pays after the password was right.
+    fn go_on(&mut self, backend: &mut dyn PaymentsBackend) -> Option<String> {
+        if !std::mem::take(&mut self.goes_on) {
+            return None;
+        }
+        self.try_submit(backend)
     }
 
     /// Enters the 3-D Secure verification sub-view and opens `url` in the injected
@@ -741,6 +954,24 @@ impl CheckoutView {
         self.modal = None;
     }
 
+    /// One step back: the box, then the form. `false` on the summary.
+    pub(super) fn go_back(&mut self) -> bool {
+        if self.modal.take().is_some() {
+            self.box_number += 1;
+            return true;
+        }
+        match self.sub_view {
+            CheckoutSubView::Summary => return false,
+            CheckoutSubView::EditInformation | CheckoutSubView::EditCard => {
+                self.sub_view = CheckoutSubView::Summary;
+            }
+            CheckoutSubView::VerificationWebView => {
+                let _ = self.cancel_verification();
+            }
+        }
+        true
+    }
+
     /// Renders the active Checkout sub-view and any open modal dialog.
     ///
     /// Returns an optional toast message for the host.
@@ -750,10 +981,11 @@ impl CheckoutView {
         backend: &mut dyn PaymentsBackend,
         palette: &Palette,
     ) -> Option<String> {
+        let told = self.settle().pop();
         let mut toast = if self.sub_view == CheckoutSubView::VerificationWebView {
             self.poll_verification_host()
         } else {
-            None
+            self.go_on(backend).or(told)
         };
 
         let view_toast = match self.sub_view {
@@ -1145,8 +1377,10 @@ impl CheckoutView {
                 } else {
                     let pay_label =
                         format!("Pay {}", self.format_amount(self.total_amount(), false));
-                    if primary_button(
+                    if asking_button(
                         ui,
+                        &self.work,
+                        "pay",
                         &pay_label,
                         palette.window_bg_active,
                         palette.window_fg_active,
@@ -1351,8 +1585,10 @@ impl CheckoutView {
                 ui.checkbox(&mut self.edit_info.info.save, "Save information for future payments");
 
                 ui.add_space(12.0);
-                if primary_button(
+                if asking_button(
                     ui,
+                    &self.work,
+                    "information",
                     "SAVE INFORMATION",
                     palette.window_bg_active,
                     palette.window_fg_active,
@@ -1361,37 +1597,7 @@ impl CheckoutView {
                 .clicked()
                     && self.edit_info.validate(&self.form).is_ok()
                 {
-                    match backend.validate_requested_info(&self.invoice_id, &self.edit_info.info) {
-                        Ok(res) => {
-                            self.form.requested_information_id = res.requested_info_id;
-                            self.form.information = self.edit_info.info.clone();
-                            if self.edit_info.info.save {
-                                self.form.saved_information = self.edit_info.info.clone();
-                            }
-                            let prev_id = self.form.shipping_options.selected_id.clone();
-                            self.form.shipping_options.list = res.shipping_options;
-                            if !self
-                                .form
-                                .shipping_options
-                                .list
-                                .iter()
-                                .any(|o| o.id == prev_id)
-                            {
-                                self.form.shipping_options.selected_id = self
-                                    .form
-                                    .shipping_options
-                                    .list
-                                    .first()
-                                    .map(|o| o.id.clone())
-                                    .unwrap_or_default();
-                            }
-                            self.sub_view = CheckoutSubView::Summary;
-                            toast = Some("Shipping & contact information validated.".to_owned());
-                        }
-                        Err(err) => {
-                            toast = tg_app_core::user_error::validate_requested_info(&err.to_string()).into_text();
-                        }
-                    }
+                    toast = self.save_information(backend);
                 }
             });
         toast
@@ -1732,24 +1938,11 @@ impl CheckoutView {
                 } else {
                     with_alpha(palette.window_bg_active, 0.45)
                 };
-                if primary_button(ui, "DONE", btn_bg, palette.window_fg_active, 38.0).clicked()
+                let fg = palette.window_fg_active;
+                if asking_button(ui, &self.work, "card", "DONE", btn_bg, fg, 38.0).clicked()
                     && let Ok(details) = self.card_form.validate_for_submit(&native)
                 {
-                    match backend.tokenize_test_card(&details, self.card_form.save_card) {
-                        Ok(creds) => {
-                            let title = creds.title.clone();
-                            self.form.set_payment_credentials(creds);
-                            self.sub_view = CheckoutSubView::Summary;
-                            if self.demo {
-                                toast = Some(format!(
-                                    "Test card {title} tokenized locally (no network request)."
-                                ));
-                            }
-                        }
-                        Err(err) => {
-                            self.card_form.submit_error = Some((CardField::Number, err));
-                        }
-                    }
+                    toast = self.save_card(backend, details);
                 }
             });
 
@@ -2015,6 +2208,7 @@ impl CheckoutView {
         let modal = self.modal.clone()?;
         let mut toast = None;
         let mut close_modal = false;
+        let mut click: Option<Click> = None;
 
         ui.add_space(8.0);
         Frame::NONE
@@ -2207,9 +2401,7 @@ impl CheckoutView {
                         .clicked()
                         {
                             self.form.accept_terms();
-                            self.modal = None;
-                            toast = self.try_submit(backend);
-                            return;
+                            click = Some(Box::new(Self::submit_after_box));
                         }
                         if pill_button(
                             ui,
@@ -2254,9 +2446,7 @@ impl CheckoutView {
                         .clicked()
                         {
                             self.form.trust_bot();
-                            self.modal = None;
-                            toast = self.try_submit(backend);
-                            return;
+                            click = Some(Box::new(Self::submit_after_box));
                         }
                         if pill_button(
                             ui,
@@ -2304,26 +2494,21 @@ impl CheckoutView {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if pill_button(
+                        if asking_pill(
                             ui,
+                            &self.work,
+                            "password",
                             "Confirm Payment",
-                            palette.window_bg_active,
-                            palette.window_fg_active,
+                            (palette.window_bg_active, palette.window_fg_active),
                             None,
                         )
                         .clicked()
                         {
-                            match backend.verify_tmp_password(&input) {
-                                Ok(token) => {
-                                    self.tmp_password = Some(token);
-                                    self.modal = None;
-                                    toast = self.try_submit(backend);
-                                    return;
-                                }
-                                Err(e) => {
-                                    error = Some(tg_app_core::user_error::box_error("checkout", &e));
-                                }
-                            }
+                            let password = input.clone();
+                            error = None;
+                            click = Some(Box::new(move |view, backend| {
+                                view.verify_password(backend, password)
+                            }));
                         }
                         if pill_button(
                             ui,
@@ -2344,9 +2529,19 @@ impl CheckoutView {
             });
 
         if close_modal {
+            self.box_number += 1;
             self.modal = None;
+        } else if let Some(click) = click {
+            toast = click(self, backend).or(toast);
+            toast = self.go_on(backend).or(toast);
         }
         toast
+    }
+
+    /// The box was answered: the payment goes on where it stopped.
+    fn submit_after_box(&mut self, backend: &mut dyn PaymentsBackend) -> Option<String> {
+        self.modal = None;
+        self.try_submit(backend)
     }
 }
 

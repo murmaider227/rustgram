@@ -236,24 +236,25 @@ impl GifsListWidget {
         }
     }
 
-    /// Handles keyboard navigation (`Arrow` keys, `Enter`, `Escape`).
+    /// Escape clears the search; `false` when there is none.
+    pub fn escape(&mut self) -> bool {
+        let searches = !self.search_query.is_empty() || self.active_category_id != "recent";
+        if searches {
+            self.search_query.clear();
+            self.category_query.clear();
+            self.active_group = None;
+            self.active_category_id = "recent".into();
+            self.focused_index = None;
+        }
+        searches
+    }
+
+    /// Handles keyboard navigation (`Arrow` keys, `Enter`).
     pub fn handle_keyboard(
         &mut self,
         ctx: &egui::Context,
         backend: &dyn ChatHelpersBackend,
     ) -> (bool, Option<GifsListEvent>) {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if !self.search_query.is_empty() || self.active_category_id != "recent" {
-                self.search_query.clear();
-                self.category_query.clear();
-                self.active_group = None;
-                self.active_category_id = "recent".into();
-                self.focused_index = None;
-                return (true, None);
-            }
-            return (false, None);
-        }
-
         let left = ctx.input(|i| i.key_pressed(Key::ArrowLeft));
         let right = ctx.input(|i| i.key_pressed(Key::ArrowRight));
         let up = ctx.input(|i| i.key_pressed(Key::ArrowUp));

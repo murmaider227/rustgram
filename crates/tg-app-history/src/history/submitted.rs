@@ -267,8 +267,8 @@ impl HistoryWidget {
         self.list_mut().look_again();
         match content {
             SubmittedContent::Forward(mode) => {
+                // The answer can come while something is typed elsewhere.
                 self.compose.mode = mode;
-                self.compose.focus_requested = true;
             }
             SubmittedContent::Poll(poll) => self.poll_box = Some(*poll),
             SubmittedContent::Checklist(list) => self.todo_box = Some(*list),

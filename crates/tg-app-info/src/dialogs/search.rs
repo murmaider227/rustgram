@@ -30,6 +30,8 @@ use crate::dialogs::layout::{
 };
 use crate::dialogs::strings;
 use tg_app_core::core_types::dto::contacts_extras::SponsoredPeerInfo;
+use tg_app_core::history::backend::ListState;
+use tg_app_core::info::later::{read_list, read_or_wait};
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
@@ -184,6 +186,8 @@ pub struct DialogsSearchState {
     pub sponsored_info_open: Option<PeerId>,
     /// Active global media tab (`Photos` ... `Voice`); `None` while a scope tab is active.
     pub media_tab: Option<SearchStripMedia>,
+    /// Whether they are on their way.
+    pub media_state: ListState,
     /// Global media results for [`Self::media_tab`] (`messages.searchGlobal`).
     pub media_results: GlobalMediaPage,
     /// Maximum global media results requested (grows with "Load more").
@@ -206,6 +210,7 @@ impl Default for DialogsSearchState {
             sponsored_peers: Vec::new(),
             sponsored_info_open: None,
             media_tab: None,
+            media_state: ListState::Ready,
             media_results: GlobalMediaPage::default(),
             media_limit: GLOBAL_MEDIA_PAGE_SIZE,
             media_results_key: None,
@@ -248,6 +253,19 @@ impl DialogsSearchState {
     /// satisfies tdesktop's `Api::PeerSearch::request` rules (`Type::WithSponsored` and
     /// `query.len() >= kMinSponsoredQueryLength = 4`, non-hashtag/cashtag, global Chats tab).
     pub fn sync_sponsored_peers(&mut self, query: &str, backend: &dyn DialogsBackend) {
+        self.read_sponsored_peers(
+            query,
+            |words| backend.sponsored_peers(words).unwrap_or_default(),
+            |words| backend.sponsored_peers_loading(words),
+        );
+    }
+
+    fn read_sponsored_peers(
+        &mut self,
+        query: &str,
+        read: impl Fn(&str) -> Vec<SponsoredPeerInfo>,
+        is_loading: impl Fn(&str) -> bool,
+    ) {
         let trimmed = query.trim();
         let eligible = should_query_sponsored_peers(self, trimmed);
         if !eligible {
@@ -259,9 +277,13 @@ impl DialogsSearchState {
         if self.sponsored_query == trimmed {
             return;
         }
-        self.sponsored_query = trimmed.to_owned();
+        // Looked at again until they are here; those of the words before do not stay.
         self.sponsored_info_open = None;
-        self.sponsored_peers = backend.sponsored_peers(trimmed).unwrap_or_default();
+        let (peers, waits) = read_or_wait(|| read(trimmed), Vec::is_empty, || is_loading(trimmed));
+        self.sponsored_peers = peers;
+        if !waits {
+            self.sponsored_query = trimmed.to_owned();
+        }
     }
 
     /// Moves keyboard selection across `total_items` by `delta` (`+1` or `-1`).
@@ -525,18 +547,48 @@ impl SearchStripMedia {
 /// `InfoBackend::global_media` (`messages.searchGlobal` in live mode), refreshing only when
 /// the tab, query or limit changed. Call once per frame before rendering the search column.
 pub fn sync_global_media(state: &mut DialogsSearchState, query: &str, backend: &dyn InfoBackend) {
+    read_global_media(
+        state,
+        query,
+        |tab, query, limit| backend.global_media(tab, query, limit),
+        |tab, query| backend.global_media_state(tab, query),
+    );
+}
+
+fn read_global_media(
+    state: &mut DialogsSearchState,
+    query: &str,
+    read: impl Fn(SharedMediaTab, &str, usize) -> GlobalMediaPage,
+    list_state: impl Fn(SharedMediaTab, &str) -> ListState,
+) {
     let Some(media) = state.media_tab else {
         state.media_results_key = None;
         return;
     };
     let key = (media, query.trim().to_owned(), state.media_limit);
-    if state.media_results_key.as_ref() == Some(&key) {
+    if state.media_results_key.as_ref() == Some(&key) && state.media_state == ListState::Ready {
         return;
     }
-    let mut page = backend.global_media(media.shared_media_tab(), &key.1, state.media_limit);
+    let tab = media.shared_media_tab();
+    // The answer can come between the two questions: what was read before it is not the end then.
+    let (mut page, media_state) = read_list(
+        || read(tab, &key.1, state.media_limit),
+        |_| true,
+        || list_state(tab, &key.1),
+    );
+    state.media_state = media_state;
     page.entries.retain(|e| media.keeps(&e.item));
     state.media_results = page;
     state.media_results_key = Some(key);
+}
+
+/// What is said about a search that is still on its way, or did not come.
+pub(crate) fn search_note(state: ListState) -> Option<String> {
+    match state {
+        ListState::Ready => None,
+        ListState::Loading => Some(tg_lang::tr::lng_contacts_loading()),
+        ListState::Failed => Some("The search failed.\nTrying again soon.".to_owned()),
+    }
 }
 
 fn show_global_media_results(
@@ -551,8 +603,9 @@ fn show_global_media_results(
     if state.media_results.entries.is_empty() {
         ui.add_space(36.0);
         ui.vertical_centered(|ui| {
+            let note = search_note(state.media_state);
             ui.label(
-                egui::RichText::new(tg_lang::tr::lng_search_tab_no_results())
+                egui::RichText::new(note.unwrap_or_else(tg_lang::tr::lng_search_tab_no_results))
                     .font(FontId::new(13.0, family_regular()))
                     .color(colors.color("windowSubTextFg")),
             );
@@ -795,7 +848,6 @@ pub fn show_search_body(
                 dragging: false,
                 show_folder_tags: false,
                 anim_time_secs: ui.ctx().input(|i| i.time),
-                use_24h: true,
             };
             paint_dialog_row(
                 ui.painter(),
@@ -977,7 +1029,6 @@ pub fn show_search_body(
                 now,
                 false,
                 selected,
-                true,
                 palette,
                 &colors,
             );
@@ -1017,7 +1068,18 @@ pub fn show_search_body(
         }
     }
 
-    if results.is_empty() && state.sponsored_peers.is_empty() {
+    let request = state.build_request(query);
+    if let Some(note) = search_note(backend.search_state(&request)) {
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new(note)
+                    .font(font_id_from_style(st::searched_bar_font))
+                    .color(colors.sub_text_fg()),
+            );
+        });
+        ui.add_space(12.0);
+    } else if results.is_empty() && state.sponsored_peers.is_empty() {
         ui.add_space(36.0);
         ui.vertical_centered(|ui| {
             ui.label(
@@ -1464,4 +1526,64 @@ pub fn paint_search_scope_chip(ui: &mut Ui, label: &str, palette: &Palette) -> b
         Some(active_fg),
     );
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The answer comes after the page was read and before the state is: the results show, also
+    /// the next page of a list that shows its first one.
+    #[test]
+    fn found_media_that_come_between_two_questions_are_shown() {
+        let mut state = DialogsSearchState {
+            media_tab: Some(SearchStripMedia::Files),
+            ..DialogsSearchState::default()
+        };
+        let reads = std::cell::Cell::new(0);
+        let page = |total| GlobalMediaPage {
+            total_count: total,
+            ..GlobalMediaPage::default()
+        };
+        let read = |_: SharedMediaTab, _: &str, _: usize| {
+            reads.set(reads.get() + 1);
+            page(if reads.get() > 1 { 40 } else { 20 })
+        };
+        for _ in 0..3 {
+            read_global_media(&mut state, "cats", read, |_, _| ListState::Ready);
+        }
+        assert_eq!(state.media_results.total_count, 40);
+        assert_eq!(state.media_state, ListState::Ready);
+        assert_eq!(reads.get(), 2, "not in every frame");
+    }
+
+    fn sponsored() -> SponsoredPeerInfo {
+        SponsoredPeerInfo {
+            peer_id: PeerId(5),
+            random_id: vec![1],
+            title: "An ad".to_owned(),
+            username: None,
+            sponsor_info: None,
+            additional_info: None,
+            color_index: 0,
+            premium: false,
+            verified: false,
+        }
+    }
+
+    #[test]
+    fn a_sponsored_chat_that_comes_between_two_questions_is_shown() {
+        let mut state = DialogsSearchState::default();
+        let reads = std::cell::Cell::new(0);
+        let read = |_: &str| {
+            reads.set(reads.get() + 1);
+            let is_here = reads.get() > 1;
+            is_here.then(sponsored).into_iter().collect()
+        };
+        for _ in 0..3 {
+            state.read_sponsored_peers("rustgram", read, |_| false);
+        }
+        assert_eq!(state.sponsored_peers.len(), 1);
+        assert_eq!(reads.get(), 2, "not in every frame");
+    }
 }

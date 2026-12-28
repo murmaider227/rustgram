@@ -297,7 +297,19 @@ pub enum ChatAction {
     Folder,
     /// A topic pinned or unpinned.
     PinTopic,
-    /// The order of pinned chats or topics.
+    /// A topic closed, or opened again.
+    CloseTopic,
+    /// The translate bar of a chat hidden.
+    HideTranslation,
+    /// The name of a tag in Saved Messages.
+    RenameTag,
+    /// The list of recent stickers emptied.
+    ClearRecentStickers,
+    /// A set of stickers or emoji taken away.
+    RemoveStickerSet,
+    /// A set of stickers put into the archive or taken out of it.
+    ArchiveStickerSet,
+    /// The order of the pinned chats, or of the topics.
     OrderPins,
     /// A chat marked as unread (`true`), or the mark taken away.
     MarkUnread(bool),
@@ -329,8 +341,26 @@ pub enum ChatAction {
     DeleteReaction,
     /// A request to join accepted or turned down.
     JoinRequest,
+    /// A story deleted.
+    DeleteStory,
+    /// A story put on the profile (`true`) or taken away from it.
+    StoryInProfile(bool),
+    /// A story pinned to the top of the profile, or unpinned.
+    PinStory,
+    /// The order of the stories in an album.
+    StoryOrder,
+    /// The stories of someone hidden (`true`) or shown again.
+    HideStories(bool),
+    /// The own views of stories hidden.
+    StealthMode,
+    /// The own stories hidden from someone (`true`) or shown to them again.
+    HideMyStories(bool),
     /// A command sent to a bot, or a bot started.
     BotCommand,
+    /// A result of an inline bot sent into the chat.
+    InlineResult,
+    /// A bot put into the attachment menu (`true`) or taken out of it.
+    AttachMenu(bool),
     /// Chats or people shared with a bot.
     SharePeers,
     /// The own phone number shown to someone.
@@ -341,6 +371,22 @@ pub enum ChatAction {
     StartBot,
     /// A group (`true`) or a channel joined.
     Join(bool),
+    /// Something in the settings of the account.
+    Setting,
+    /// Someone taken off the frequent contacts.
+    RemoveTopPeer,
+    /// An announcement above the chats hidden.
+    HideAnnouncement,
+    /// The bot of a business in a chat: paused, resumed or taken away.
+    BusinessBot,
+    /// As whom one writes in a chat.
+    SendAs,
+    /// As whom one joins the calls of a group.
+    JoinCallAs,
+    /// A planned call started.
+    StartCall,
+    /// The reminder of a planned call.
+    CallReminder,
 }
 
 /// Something done in the background failed while its place was not on screen.

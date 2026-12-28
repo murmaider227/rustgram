@@ -808,7 +808,6 @@ impl DialogsInnerWidget {
                         dragging: false,
                         show_folder_tags,
                         anim_time_secs: anim_time,
-                        use_24h: true,
                     };
                     let row_painter = ui.painter().with_clip_rect(row_rect);
                     let prepared = self.row_text.row(
@@ -916,7 +915,6 @@ impl DialogsInnerWidget {
                     dragging: true,
                     show_folder_tags,
                     anim_time_secs: anim_time,
-                    use_24h: true,
                 };
                 let prepared =
                     self.row_text
@@ -1371,7 +1369,7 @@ fn execute_context_action(
                 }
                 "hide_promo" => match backend.hide_promo_data(peer_id) {
                     Ok(_) => Some("Announcement hidden".to_owned()),
-                    Err(err) => Some(err),
+                    Err(err) => Some(tg_app_core::user_error::toast_error("promo", &err)),
                 },
                 "toggle_archive" => {
                     let archived = backend.toggle_archive(peer_id);

@@ -299,6 +299,32 @@ pub struct BoostsGiveawayBundle {
     pub giveaways: Vec<GiveawayInfoItem>,
 }
 
+/// A gift as the person chose and saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GiftOrder {
+    /// The gift in the catalog.
+    pub gift_id: u64,
+    /// The name or `@username` in the box.
+    pub recipient: String,
+    /// Whom the box was opened for, while the name in it is still theirs: another contact can have
+    /// the same name.
+    pub recipient_id: Option<PeerId>,
+    /// The text sent with it.
+    pub message: String,
+    /// The recipient's profile does not show who sent it.
+    pub hide_name: bool,
+    /// The upgrade is paid for too.
+    pub include_upgrade: bool,
+    /// The Stars the button said. It is not sent for another price.
+    pub price: i64,
+}
+
+/// The password for a saved card was typed too long ago: it is asked for again.
+pub const PASSWORD_EXPIRED: &str = "Write your password again to pay with the saved card.";
+
+/// Work a session is asked to run in the background ([`PaymentsBackend::run_payments_later`]).
+pub type PaymentsJob = Box<dyn FnOnce(&mut dyn PaymentsBackend) + Send>;
+
 /// Backend trait decoupling all Payments, Stars, Star Gifts, Premium, and Boosts/Giveaways UI
 /// from network and storage layers.
 ///
@@ -309,6 +335,15 @@ pub trait PaymentsBackend: Send {
     fn is_demo(&self) -> bool {
         true
     }
+
+    /// Runs `job` away from the thread that draws. A session without a server gives it back, to be
+    /// run at once.
+    fn run_payments_later(&mut self, job: PaymentsJob) -> Option<PaymentsJob> {
+        Some(job)
+    }
+
+    /// The invoice that [`Self::tokenize_test_card`] is asked for.
+    fn use_checkout(&mut self, _invoice_id: &str) {}
 
     /// The post whose paid photos or videos [`Self::confirm_paid_media`] unlocks.
     fn set_paid_media_target(&mut self, _peer_id: PeerId, _msg_id: MsgId) {}
@@ -379,15 +414,9 @@ pub trait PaymentsBackend: Send {
     /// Loads the Star Gifts catalog and user's received gifts.
     fn load_star_gifts(&self) -> Result<StarGiftsBundle, String>;
 
-    /// Sends a Star Gift (`payments.getPaymentForm` + `payments.sendStarsForm` when live).
-    fn send_star_gift(
-        &mut self,
-        gift_id: u64,
-        recipient: &str,
-        message: &str,
-        hide_name: bool,
-        include_upgrade: bool,
-    ) -> Result<String, String>;
+    /// Sends a Star Gift (`payments.getPaymentForm` + `payments.sendStarsForm` when live), for the
+    /// price in `order` only.
+    fn send_star_gift(&mut self, order: &GiftOrder) -> Result<String, String>;
 
     /// Applies an upgrade / convert / transfer / pin / visibility action on a received Star Gift.
     fn apply_received_gift_action(
@@ -474,6 +503,8 @@ pub struct PassportSessionBundle {
     pub has_secure_values: bool,
     /// Populated `tg-passport` form model (values unlocked once password is verified).
     pub form: PassportForm,
+    /// Tells this form from the others that were opened ([`PassportBackend::use_passport_form`]).
+    pub number: u64,
 }
 
 /// Outcome of unlocking or creating a Telegram Passport cloud password/secret.
@@ -505,8 +536,21 @@ pub struct PassportVerificationChallenge {
     pub next_call_timeout_secs: Option<i32>,
 }
 
+/// Work a session is asked to run in the background ([`PassportBackend::run_passport_later`]).
+pub type PassportJob = Box<dyn FnOnce(&mut dyn PassportBackend) + Send>;
+
 /// Backend trait decoupling Telegram Passport UI from network and encryption storage.
 pub trait PassportBackend: Send {
+    /// Runs `job` away from the thread that draws. A session without a server gives it back, to be
+    /// run at once.
+    fn run_passport_later(&mut self, job: PassportJob) -> Option<PassportJob> {
+        Some(job)
+    }
+
+    /// The form ([`PassportSessionBundle::number`]) that this work is about: the form of another
+    /// bot may have been opened since.
+    fn use_passport_form(&mut self, _number: u64) {}
+
     /// Configures an explicit Passport [`FormRequest`] (typically parsed from a `tg://passport`
     /// deep link) before loading the authorization form.
     fn configure_form_request(&mut self, _request: FormRequest) {}
@@ -595,4 +639,14 @@ pub trait PassportBackend: Send {
 
     /// Declines the Passport authorization request.
     fn decline_authorization(&mut self) -> Result<String, String>;
+}
+
+crate::asks_server! {
+    /// Asks a payments backend for a view that goes on ([`crate::view_work`]).
+    pub fn ask_payments, &mut dyn PaymentsBackend, run_payments_later
+}
+
+crate::asks_server! {
+    /// Asks a Passport backend for a view that goes on ([`crate::view_work`]).
+    pub fn ask_passport, &mut dyn PassportBackend, run_passport_later
 }

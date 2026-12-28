@@ -116,8 +116,9 @@ impl ChooseJoinAsBox {
         if !self.open {
             return None;
         }
+        let over = tg_ui::over::Over::page(ctx, "calls_choose_join_as_box");
         let mut confirmed = None;
-        let mut keep_open = self.open;
+        let mut keep_open = !over.back();
         let mut close_requested = false;
         let dark = self.context == ChooseJoinAsContext::Switch;
         let title = self.title();

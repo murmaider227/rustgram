@@ -156,10 +156,33 @@ pub fn refused_text(site: &str, raw: &str) -> String {
     )
 }
 
+/// Whether asking again may help: the server did not refuse, it was not there or had a fault of
+/// its own.
+#[must_use]
+pub fn may_come_later(raw: &str) -> bool {
+    RpcError::find_in_text(raw).is_none_or(|e| e.code >= 500 || e.is_flood_error())
+}
+
+/// How long the server does not want to be asked again.
+#[must_use]
+pub fn flood_wait(raw: &str) -> std::time::Duration {
+    let error = RpcError::find_in_text(raw).filter(RpcError::is_flood_error);
+    let seconds = error.and_then(|e| e.value).unwrap_or(0);
+    std::time::Duration::from_secs(u64::from(seconds))
+}
+
 /// What a request that ended without an answer reads as.
 #[must_use]
 pub fn no_answer_text() -> String {
     tg_lang::hardcoded::server_error().to_owned()
+}
+
+/// What a payment without an answer reads as: nobody here knows whether it was made.
+#[must_use]
+pub fn payment_unknown_text() -> String {
+    "The server did not answer: it is not known whether the payment went through. Nothing is paid \
+     twice: the next click only asks what became of it."
+        .to_owned()
 }
 
 /// The error line of a box: a refused request as [`refused_text`] tells it, and a check made here

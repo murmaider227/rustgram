@@ -310,7 +310,8 @@ impl VideoCoverPickerState {
     /// Renders the responsive Custom Video Cover Picker modal (adapts cleanly down to 390px width).
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<VideoCoverPickerOutcome> {
         self.ensure_textures(ui.ctx());
-        let mut outcome = None;
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_video_cover_modal");
+        let mut outcome = over.back().then_some(VideoCoverPickerOutcome::Cancelled);
         let screen = ui.ctx().viewport_rect();
         let modal_w = (screen.width() - 24.0).clamp(280.0, 420.0);
 
@@ -324,7 +325,7 @@ impl VideoCoverPickerState {
                     CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(0, 0, 0, 128),
                 );
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     outcome = Some(VideoCoverPickerOutcome::Cancelled);
                 }
             });

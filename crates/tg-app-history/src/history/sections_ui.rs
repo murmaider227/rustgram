@@ -10,6 +10,7 @@
 //! - `Telegram/SourceFiles/data/data_saved_sublist.cpp` & `history_view_subsection_tabs.cpp`
 //! - `Telegram/SourceFiles/history/admin_log/history_admin_log_*.cpp`
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use egui::epaint::{Mesh, Vertex};
@@ -33,9 +34,9 @@ use crate::history::compose_boxes::{ScheduleBoxAction, ScheduleBoxMode, Schedule
 use crate::history::place_list::{PlaceList, PlaceLook};
 use crate::history::sections_model::{
     ADMIN_LOG_FILTER_CATEGORIES, AdminLogEntry, AdminLogFilter, AdminLogFilterFlags,
-    FORUM_TOPIC_ICON_COLORS, ForumTopic, ForumTopicIconEntry, ScheduleDateTime,
-    SubsectionTabsAppearance, SubsectionTabsMode, extract_non_emoji_letter,
-    pack_subsection_tabs_state, rgb_from_hex, unpack_subsection_tabs_state,
+    FORUM_TOPIC_ICON_COLORS, ForumTopic, ForumTopicIconEntry, SubsectionTabsAppearance,
+    SubsectionTabsMode, extract_non_emoji_letter, pack_subsection_tabs_state, rgb_from_hex,
+    unpack_subsection_tabs_state,
 };
 use crate::history::theme::HistoryColors;
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind, PeerSummary};
@@ -149,9 +150,55 @@ pub enum HistorySectionAction {
         /// The error of the request.
         error: String,
     },
+    /// Create the topic in the bar of the forum `peer_id`.
+    CreateTopic {
+        /// The forum.
+        peer_id: PeerId,
+        /// What was typed and chosen.
+        topic: NewTopic,
+    },
+    /// Save the title and the icon of a topic.
+    SaveTopic {
+        /// The forum.
+        peer_id: PeerId,
+        /// The topic, its new title, its new icon.
+        topic: (MsgId, String, Option<i64>),
+    },
+    /// Close a topic, or open it again.
+    ToggleTopicClosed {
+        /// The forum.
+        peer_id: PeerId,
+        /// The topic.
+        topic_root_id: MsgId,
+    },
+}
+
+/// A topic that is to be created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTopic {
+    /// Its title.
+    pub title: String,
+    /// The colour of its bubble.
+    pub color: u32,
+    /// Its emoji, or the number of a custom one.
+    pub icon: Option<String>,
+}
+
+/// What is typed in the bars above the topics of one forum.
+#[derive(Debug, Clone, Default)]
+struct TopicBars {
+    create_open: bool,
+    new_title: String,
+    new_color: u32,
+    new_emoji: String,
+    new_icon_doc_id: Option<i64>,
+    icon_picker_open: bool,
+    editing_topic: Option<(MsgId, String, Option<i64>)>,
+    bar_error: Option<String>,
 }
 
 const TOPICS_FAILED: &str = "The topics could not be loaded.";
+const LOG_FAILED: &str = "The recent actions could not be loaded.";
 const SAVED_FAILED: &str = "The saved chats could not be loaded.";
 /// The server is asked so many seconds after the last key (`kSearchRequestDelay`).
 const SEARCH_AFTER: f64 = 0.9;
@@ -672,6 +719,13 @@ pub struct ForumTopicsWidget {
     pub icon_picker_open: bool,
     /// Active inline topic editor `(topic_root_id, title_draft, selected_icon_doc_id)`.
     pub editing_topic: Option<(MsgId, String, Option<i64>)>,
+    /// Why the open bar was not saved.
+    pub bar_error: Option<String>,
+    /// The open bar is being saved.
+    is_saving: bool,
+    /// The forum the bars belong to, and the bars of the others.
+    bars_of: PeerId,
+    other_bars: HashMap<PeerId, TopicBars>,
     emoji_cache: EmojiTextureCache,
 }
 
@@ -707,7 +761,120 @@ impl ForumTopicsWidget {
             new_icon_doc_id: None,
             icon_picker_open: false,
             editing_topic: None,
+            bar_error: None,
+            is_saving: false,
+            bars_of: PeerId(0),
+            other_bars: HashMap::new(),
             emoji_cache: EmojiTextureCache::new(),
+        }
+    }
+
+    /// Shows the bars of `peer_id`: what was typed for one forum never goes to another one.
+    pub(super) fn use_bars_of(&mut self, peer_id: PeerId) {
+        if self.bars_of == peer_id {
+            return;
+        }
+        let of = std::mem::replace(&mut self.bars_of, peer_id);
+        if !of.is_zero() {
+            let bars = TopicBars {
+                create_open: self.create_open,
+                new_title: std::mem::take(&mut self.new_title),
+                new_color: self.new_color,
+                new_emoji: std::mem::take(&mut self.new_emoji),
+                new_icon_doc_id: self.new_icon_doc_id,
+                icon_picker_open: self.icon_picker_open,
+                editing_topic: self.editing_topic.take(),
+                bar_error: self.bar_error.take(),
+            };
+            self.other_bars.insert(of, bars);
+            let bars = self
+                .other_bars
+                .remove(&peer_id)
+                .unwrap_or_else(|| TopicBars {
+                    new_color: FORUM_TOPIC_ICON_COLORS[0].0,
+                    ..TopicBars::default()
+                });
+            self.create_open = bars.create_open;
+            self.new_title = bars.new_title;
+            self.new_color = bars.new_color;
+            self.new_emoji = bars.new_emoji;
+            self.new_icon_doc_id = bars.new_icon_doc_id;
+            self.icon_picker_open = bars.icon_picker_open;
+            self.editing_topic = bars.editing_topic;
+            self.bar_error = bars.bar_error;
+        }
+    }
+
+    /// The server answered about the topic that was created in the bar of `peer_id`. Returns
+    /// whether the bar shows the error.
+    pub(super) fn created(
+        &mut self,
+        peer_id: PeerId,
+        topic: &NewTopic,
+        error: Option<&str>,
+    ) -> bool {
+        let shown = self.bars_of;
+        self.use_bars_of(peer_id);
+        let is_open = self.create_open && self.new_title.trim() == topic.title;
+        if is_open {
+            self.bar_error = error.map(str::to_owned);
+            if error.is_none() {
+                self.new_title.clear();
+                self.new_emoji.clear();
+                self.new_icon_doc_id = None;
+                self.icon_picker_open = false;
+                self.create_open = false;
+            }
+        }
+        self.use_bars_of(shown);
+        is_open && shown == peer_id
+    }
+
+    /// The server answered about the title and the icon of a topic of `peer_id`. Returns whether
+    /// the bar shows the error.
+    pub(super) fn saved(
+        &mut self,
+        peer_id: PeerId,
+        topic: &(MsgId, String, Option<i64>),
+        error: Option<&str>,
+    ) -> bool {
+        let shown = self.bars_of;
+        self.use_bars_of(peer_id);
+        let is_open = self
+            .editing_topic
+            .as_ref()
+            .is_some_and(|(id, title, icon)| {
+                (*id, title.trim(), *icon) == (topic.0, topic.1.as_str(), topic.2)
+            });
+        if is_open {
+            self.bar_error = error.map(str::to_owned);
+            if error.is_none() {
+                self.editing_topic = None;
+            }
+        }
+        self.use_bars_of(shown);
+        is_open && shown == peer_id
+    }
+
+    /// Whether the bar of the forum on screen is being saved.
+    pub(super) const fn set_saving(&mut self, is_saving: bool) {
+        self.is_saving = is_saving;
+    }
+
+    /// The button that saves a bar; it turns while the server is asked.
+    fn save_button(&self, ui: &mut Ui, text: &str, colors: &HistoryColors) -> bool {
+        if self.is_saving {
+            let ui_colors = colors.ui_colors();
+            tg_app_info::boxes::waits::show_waiting_button(ui, &ui_colors);
+            return false;
+        }
+        ui.button(text).clicked()
+    }
+
+    fn paint_bar_error(&self, ui: &mut Ui, colors: &HistoryColors) {
+        if let Some(error) = &self.bar_error {
+            let error = egui::RichText::new(error).size(11.5);
+            ui.label(error.color(colors.attention_fg));
         }
     }
 
@@ -751,6 +918,8 @@ impl ForumTopicsWidget {
         backend: &mut dyn HistoryBackend,
         colors: &HistoryColors,
     ) -> Option<HistorySectionAction> {
+        self.use_bars_of(peer_id);
+        let error_h = if self.bar_error.is_some() { 18.0 } else { 0.0 };
         let mut action = None;
         let peer_title = backend
             .peer_info(peer_id)
@@ -826,7 +995,7 @@ impl ForumTopicsWidget {
             let picker_extra_h = if self.icon_picker_open { 72.0 } else { 0.0 };
             let cr = Rect::from_min_size(
                 Pos2::new(rect.left(), y_top),
-                Vec2::new(rect.width(), 82.0 + picker_extra_h),
+                Vec2::new(rect.width(), 82.0 + picker_extra_h + error_h),
             );
             ui.painter()
                 .rect_filled(cr, CornerRadius::ZERO, colors.bar_bg);
@@ -861,32 +1030,25 @@ impl ForumTopicsWidget {
                         if icons_resp.clicked() {
                             self.icon_picker_open = !self.icon_picker_open;
                         }
-                        if ui.button("Create").clicked() && !self.new_title.trim().is_empty() {
+                        if self.save_button(ui, "Create", colors)
+                            && !self.new_title.trim().is_empty()
+                        {
                             let emoji_opt =
                                 self.new_icon_doc_id.map(|id| id.to_string()).or_else(|| {
                                     (!self.new_emoji.trim().is_empty())
                                         .then(|| self.new_emoji.trim().to_owned())
                                 });
-                            if backend
-                                .create_forum_topic(
-                                    peer_id,
-                                    self.new_title.trim().to_owned(),
-                                    self.new_color,
-                                    emoji_opt,
-                                )
-                                .is_ok()
-                            {
-                                self.new_title.clear();
-                                self.new_emoji.clear();
-                                self.new_icon_doc_id = None;
-                                self.icon_picker_open = false;
-                                self.create_open = false;
-                                action = Some(HistorySectionAction::Toast(
-                                    "Forum topic created".to_owned(),
-                                ));
-                            }
+                            action = Some(HistorySectionAction::CreateTopic {
+                                peer_id,
+                                topic: NewTopic {
+                                    title: self.new_title.trim().to_owned(),
+                                    color: self.new_color,
+                                    icon: emoji_opt,
+                                },
+                            });
                         }
                     });
+                    self.paint_bar_error(ui, colors);
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(
@@ -961,7 +1123,7 @@ impl ForumTopicsWidget {
             let topic_icons = backend.forum_topic_icons();
             let er = Rect::from_min_size(
                 Pos2::new(rect.left(), y_top),
-                Vec2::new(rect.width(), 108.0),
+                Vec2::new(rect.width(), 108.0 + error_h),
             );
             ui.painter()
                 .rect_filled(er, CornerRadius::ZERO, colors.bar_bg);
@@ -982,30 +1144,19 @@ impl ForumTopicsWidget {
                                 .hint_text("Topic title..."),
                         );
                         tg_ui::widgets::input_field::focus_on_open(ui, &field);
-                        if ui.button("Save").clicked() && !edit_title.trim().is_empty() {
-                            match backend.edit_forum_topic(
+                        if self.save_button(ui, "Save", colors) && !edit_title.trim().is_empty() {
+                            let title = edit_title.trim().to_owned();
+                            action = Some(HistorySectionAction::SaveTopic {
                                 peer_id,
-                                edit_tid,
-                                Some(edit_title.trim().to_owned()),
-                                Some(edit_icon_id.unwrap_or(0)),
-                            ) {
-                                Ok(_) => {
-                                    action = Some(HistorySectionAction::Toast(
-                                        "Forum topic updated".to_owned(),
-                                    ));
-                                    keep_editing = false;
-                                }
-                                Err(err) => {
-                                    action = Some(HistorySectionAction::Toast(
-                                        tg_app_core::user_error::toast_error("sections ui", &err),
-                                    ));
-                                }
-                            }
+                                topic: (edit_tid, title, edit_icon_id),
+                            });
                         }
                         if ui.button("Cancel").clicked() {
                             keep_editing = false;
+                            self.bar_error = None;
                         }
                     });
+                    self.paint_bar_error(ui, colors);
                     ui.add_space(4.0);
                     if let Some(picked) =
                         render_forum_topic_icon_picker(ui, &topic_icons, edit_icon_id, colors)
@@ -1249,6 +1400,7 @@ impl ForumTopicsWidget {
                                     .and_then(|s| s.parse::<i64>().ok());
                                 self.editing_topic =
                                     Some((topic.root_id, topic.title.clone(), icon_id));
+                                self.bar_error = None;
                             } else if topic.is_closed {
                                 toggle_close_id = Some(topic.root_id);
                             } else {
@@ -1279,7 +1431,10 @@ impl ForumTopicsWidget {
             let _ = backend.toggle_forum_topic_pin(peer_id, tid);
         }
         if let Some(tid) = toggle_close_id {
-            let _ = backend.toggle_forum_topic_closed(peer_id, tid);
+            action = Some(HistorySectionAction::ToggleTopicClosed {
+                peer_id,
+                topic_root_id: tid,
+            });
         }
 
         action
@@ -1746,9 +1901,34 @@ pub struct AdminLogSectionWidget {
     pub filter_modal_open: bool,
     /// True when inline search bar is open.
     pub search_open: bool,
+    /// The text the server is asked for: the typed one once nobody types any more.
+    asked_query: String,
+    /// The typed text, and since when it is so.
+    typed: (String, f64),
 }
 
 impl AdminLogSectionWidget {
+    /// The filter the server is asked with.
+    fn asked_filter(&mut self, ui: &Ui) -> AdminLogFilter {
+        let now = ui.input(|i| i.time);
+        if self.typed.0 != self.filter.search_query {
+            self.typed = (self.filter.search_query.clone(), now);
+        }
+        let rest = self.typed.1 + SEARCH_AFTER - now;
+        if self.asked_query != self.typed.0 {
+            if rest <= 0.0 || self.typed.0.is_empty() {
+                self.asked_query.clone_from(&self.typed.0);
+            } else {
+                let rest = std::time::Duration::from_secs_f64(rest);
+                ui.ctx().request_repaint_after(rest);
+            }
+        }
+        AdminLogFilter {
+            search_query: self.asked_query.clone(),
+            ..self.filter.clone()
+        }
+    }
+
     /// Renders the Recent Actions feed and interactive Filter modal inside `rect`.
     pub fn show(
         &mut self,
@@ -1762,12 +1942,17 @@ impl AdminLogSectionWidget {
         let peer_title = backend
             .peer_info(peer_id)
             .map_or_else(|| "Channel".to_owned(), |p| p.summary.title);
-        let entries = backend.admin_log_entries(peer_id, &self.filter);
+        let filter = self.asked_filter(ui);
+        let entries = backend.admin_log_entries(peer_id, &filter);
+        let note = list_note(backend.admin_log_state(peer_id, &filter), LOG_FAILED)
+            .filter(|_| entries.is_empty());
         let admins = backend.admin_log_admins(peer_id);
 
         let top_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), HISTORY_TOP_BAR_HEIGHT));
-        let subtitle = if self.filter.is_filtered() {
+        let subtitle = if note.is_some() {
+            peer_title
+        } else if self.filter.is_filtered() {
             format!("{} filtered events · {peer_title}", entries.len())
         } else {
             format!("{} recent actions · {peer_title}", entries.len())
@@ -1829,10 +2014,11 @@ impl AdminLogSectionWidget {
             .rect_filled(list_rect, CornerRadius::ZERO, colors.canvas_bg);
 
         if entries.is_empty() {
+            let none = "No recent actions match the active filter.";
             paint_empty_section_pill(
                 ui.painter(),
                 list_rect,
-                "No recent actions match the active filter.",
+                note.as_deref().unwrap_or(none),
                 colors,
             );
         } else {
@@ -1854,6 +2040,7 @@ impl AdminLogSectionWidget {
 
         // Interactive Admin Log Filter modal (`history_admin_log_filter.cpp`)
         if self.filter_modal_open {
+            let over = tg_ui::over::Over::page(ui.ctx(), "tg_admin_log_filter_modal");
             let screen = ui.ctx().viewport_rect();
             egui::Area::new(Id::unique("tg_admin_log_filter_backdrop"))
                 .order(egui::Order::Middle)
@@ -1963,7 +2150,7 @@ impl AdminLogSectionWidget {
                             });
                         });
                 });
-            if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+            if over.back() {
                 self.filter_modal_open = false;
             }
         }
@@ -1980,7 +2167,7 @@ pub(crate) fn row_date(date_unix: i32, now_unix: i32) -> String {
     }
     let date = LocalDateTime::from_unix_local(i64::from(date_unix));
     let now = LocalDateTime::from_unix_local(i64::from(now_unix));
-    format_localized_dialogs_date(date, now, true)
+    format_localized_dialogs_date(date, now)
 }
 
 fn paint_admin_log_card(
@@ -1990,7 +2177,6 @@ fn paint_admin_log_card(
     ui_colors: &crate::history::theme::HistoryUiColors,
     colors: &HistoryColors,
 ) {
-    let dt = ScheduleDateTime::from_unix_local(i64::from(entry.date_unix));
     ui.horizontal(|ui| {
         ui.add_space(16.0);
         egui::Frame::NONE
@@ -2025,7 +2211,7 @@ fn paint_admin_log_card(
                             });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                egui::RichText::new(dt.format_display())
+                                egui::RichText::new(tg_app_core::dates::date_time(entry.date_unix))
                                     .size(10.5)
                                     .color(colors.sub_text_fg),
                             );
@@ -3272,7 +3458,7 @@ impl SubsectionTabsWidget {
                 .hover_pos()
                 .is_some_and(|p| scroll_rect.contains(p))
         });
-        if pointer_in_scroll && max_scroll > 0.0 {
+        if pointer_in_scroll && max_scroll > 0.0 && !tg_ui::over::is_covered(ui.ctx()) {
             let wheel = ui.ctx().input(|i| i.smooth_scroll_delta);
             let delta = if vertical {
                 wheel.y
@@ -3805,7 +3991,11 @@ impl SubsectionTabsWidget {
 
         // Optional appearance/position quick popover opened by right-clicking the toggle button.
         if self.options_open {
-            egui::Area::new(Id::unique((id_salt, "subtabs_opts")))
+            let over = tg_ui::over::Over::menu(ui.ctx(), (id_salt, "subtabs_opts"));
+            if over.back() {
+                self.options_open = false;
+            }
+            let area = egui::Area::new(Id::unique((id_salt, "subtabs_opts")))
                 .order(egui::Order::Foreground)
                 .fixed_pos(Pos2::new(
                     toggle_rect.left() + 4.0,
@@ -3856,6 +4046,9 @@ impl SubsectionTabsWidget {
                             }
                         });
                 });
+            if over.clicked_elsewhere(area.response.rect) {
+                self.options_open = false;
+            }
         }
 
         (remaining, event)

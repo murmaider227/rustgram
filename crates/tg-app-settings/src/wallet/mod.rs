@@ -269,6 +269,33 @@ impl WalletPanel {
         }
     }
 
+    /// One step back in the panel, as its "Back" does; `false` on its first page.
+    pub fn go_back(&mut self) -> bool {
+        match self.screen {
+            WalletScreen::Overview => return false,
+            WalletScreen::Onboarding => {
+                let step = match self.onboarding.step {
+                    OnboardingStep::Welcome | OnboardingStep::UnlockVault => return false,
+                    OnboardingStep::CreateShowPhrase | OnboardingStep::ImportPhrase => {
+                        OnboardingStep::Welcome
+                    }
+                    OnboardingStep::CreateSetPasscode => OnboardingStep::CreateShowPhrase,
+                };
+                self.onboarding.step = step;
+                return true;
+            }
+            WalletScreen::Send if self.send.pending_quote.is_some() => {
+                self.send.pending_quote = None;
+                return true;
+            }
+            WalletScreen::Collectibles => self.collectibles.clear_transfer_forms(),
+            WalletScreen::CardEditor => self.card_editor.reset(),
+            _ => {}
+        }
+        self.screen = WalletScreen::Overview;
+        true
+    }
+
     /// Renders the wallet panel inside `ui`. Returns `true` if the user clicked Close.
     pub fn show(&mut self, ui: &mut Ui, palette: &Palette, show_close_button: bool) -> bool {
         let mut close_clicked = false;
@@ -898,11 +925,15 @@ impl AppWalletHost {
 
     /// Drives keyboard shortcut (`Ctrl+Shift+W`) and renders the floating Wallet overlay when open.
     pub fn update_and_render(ctx: &Context, palette: &Palette, _theme_mode: ThemeMode) {
-        let toggle_pressed = ctx.input(|i| {
-            i.modifiers
-                .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
-                && i.key_pressed(Key::W)
-        });
+        // The keys that open it close it too; an open one sees them only while it draws itself.
+        let toggled = || {
+            ctx.input(|i| {
+                i.modifiers
+                    .matches_logically(Modifiers::COMMAND | Modifiers::SHIFT)
+                    && i.key_pressed(Key::W)
+            })
+        };
+        let toggle_pressed = toggled();
 
         let state_arc = Self::state_arc(ctx);
         let Ok(mut guard) = state_arc.lock() else {
@@ -921,6 +952,7 @@ impl AppWalletHost {
         }
 
         let screen_rect = ctx.content_rect();
+        let over = tg_ui::over::Over::page(ctx, "tg_wallet_overlay");
         let panel_w = (screen_rect.width() * 0.56).clamp(420.0, 560.0);
         let panel_h = (screen_rect.height() - 56.0).clamp(420.0, 680.0);
         let panel_pos = Pos2::new(
@@ -928,7 +960,7 @@ impl AppWalletHost {
             screen_rect.top() + 28.0,
         );
 
-        let mut close_requested = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close_requested = toggled();
         egui::Area::new(Id::unique("tg_wallet_overlay_backdrop"))
             .order(Order::Middle)
             .fixed_pos(screen_rect.min)
@@ -936,7 +968,7 @@ impl AppWalletHost {
                 let (_, resp) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen_rect, CornerRadius::ZERO, palette.layer_backdrop);
-                if resp.clicked() {
+                if over.beside(resp.clicked()) {
                     close_requested = true;
                 }
             });
@@ -953,6 +985,9 @@ impl AppWalletHost {
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
                     if guard.active_panel_mut().show(ui, palette, true) {
+                        close_requested = true;
+                    }
+                    if over.back() && !guard.active_panel_mut().go_back() {
                         close_requested = true;
                     }
                 });

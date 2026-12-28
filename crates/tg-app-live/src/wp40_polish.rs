@@ -21,12 +21,15 @@ use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use crate::cloud_blob_source::TelegramCloudBlobSource;
 use crate::media::block_on_runtime;
 use crate::session::LiveSession;
+use crate::settings_reads::ReadTicket;
 use tg_app_core::core_types::dto::dictionaries::{
     DICTIONARIES_MANIFEST_CHANNEL, DICTIONARIES_MANIFEST_POST_ID, DictionaryCloudSource,
     DictionaryEntry, dict_dir_for_lang, finalize_unpacked_dictionary_dir,
     is_good_dictionary_part_name, parse_dictionaries_manifest,
 };
-use tg_app_core::settings::backend::{NotificationEventsSettings, ReactionsNotifyFrom};
+use tg_app_core::settings::backend::{
+    NotificationEventsSettings, ReactionsNotifyFrom, SettingsRead,
+};
 
 /// Parses a TL `Option<ReactionNotificationsFrom>` into [`ReactionsNotifyFrom`].
 #[must_use]
@@ -81,67 +84,119 @@ pub fn build_reactions_notify_settings_tl(
 /// Fetches contact sign-up and reaction notification settings from Telegram via live RPCs
 /// (`account.getContactSignUpNotification` + `account.getReactionsNotifySettings`).
 pub(crate) fn fetch_notification_events_live(session: &LiveSession) -> NotificationEventsSettings {
-    let cached = session
+    if !session.cache.lock().is_ok_and(|c| c.notify_events_loaded) {
+        session.read_setting(SettingsRead::NotificationEvents, load_notification_events);
+    }
+    session
         .cache
         .lock()
-        .ok()
-        .filter(|c| c.notify_events_loaded)
-        .map(|c| c.notify_events.clone());
-    if let Some(ev) = cached {
-        return ev;
-    }
-
-    let contact_joined = session
-        .invoke_rpc(tl_fns::account::GetContactSignUpNotification {})
-        .map(|silent| !silent)
-        .unwrap_or(true);
-
-    let mut ev = NotificationEventsSettings {
-        contact_joined,
-        ..NotificationEventsSettings::default()
-    };
-
-    if let Ok(reactions) = session.invoke_rpc(tl_fns::account::GetReactionsNotifySettings {}) {
-        apply_reactions_notify_settings_tl(&mut ev, &reactions);
-    }
-
-    if let Ok(mut c) = session.cache.lock() {
-        c.notify_events_loaded = true;
-        c.notify_events = ev.clone();
-    }
-    ev
+        .map(|c| c.notify_events.clone())
+        .unwrap_or_default()
 }
 
-/// Persists contact sign-up and reaction notification settings to Telegram via live RPCs
-/// (`account.setContactSignUpNotification` + `account.setReactionsNotifySettings`).
-pub(crate) fn save_notification_events_live(
-    session: &LiveSession,
-    mut events: NotificationEventsSettings,
-) {
-    let signup_ok = session
-        .invoke_rpc(tl_fns::account::SetContactSignUpNotification {
-            silent: !events.contact_joined,
-        })
-        .is_ok();
-
-    let reactions_req = tl_fns::account::SetReactionsNotifySettings {
-        settings: build_reactions_notify_settings_tl(&events),
+fn load_notification_events(session: &LiveSession, ticket: ReadTicket) -> Result<(), String> {
+    let silent = session.invoke_rpc(tl_fns::account::GetContactSignUpNotification {})?;
+    let mut events = NotificationEventsSettings {
+        contact_joined: !silent,
+        ..NotificationEventsSettings::default()
     };
-    let reactions_res = session.invoke_rpc(reactions_req);
-    let reactions_ok = match reactions_res {
-        Ok(updated) => {
-            apply_reactions_notify_settings_tl(&mut events, &updated);
-            true
-        }
-        Err(_) => false,
-    };
-
-    if (signup_ok || reactions_ok)
-        && let Ok(mut c) = session.cache.lock()
+    let reactions = session.invoke_rpc(tl_fns::account::GetReactionsNotifySettings {})?;
+    apply_reactions_notify_settings_tl(&mut events, &reactions);
+    if let Ok(mut c) = session.cache.lock()
+        && c.settings_reads.is_current(ticket)
     {
         c.notify_events_loaded = true;
+        c.notify_events_saved = events.clone();
         c.notify_events = events;
     }
+    Ok(())
+}
+
+/// Shows contact sign-up and reaction notification settings at once and sends what is new in them
+/// (`account.setContactSignUpNotification`, `account.setReactionsNotifySettings`) in the
+/// background. What the server refuses goes back, unless it was changed again meanwhile.
+pub(crate) fn save_notification_events_live(
+    session: &LiveSession,
+    events: NotificationEventsSettings,
+) {
+    let before = {
+        let Ok(mut c) = session.cache.lock() else {
+            return;
+        };
+        c.settings_reads
+            .invalidate(SettingsRead::NotificationEvents);
+        let before = c.notify_events_loaded.then(|| c.notify_events.clone());
+        c.notify_events_loaded = true;
+        c.notify_events = events.clone();
+        before
+    };
+    // A request without an answer may be done: what the server has is read again.
+    let ask_again = |live: &LiveSession, error: &str| {
+        if crate::session::got_no_answer(error) {
+            live.unread_after_queue(SettingsRead::NotificationEvents);
+        }
+    };
+    session.bridge_state().notify_ui();
+
+    let old = before.as_ref();
+    if old.is_none_or(|old| old.contact_joined != events.contact_joined) {
+        let live = session.clone();
+        let sent = events.contact_joined;
+        let change = session.cache.lock().map_or(0, |mut c| {
+            c.notify_events_changes.0 += 1;
+            c.notify_events_changes.0
+        });
+        session.queue_background_rpc_result(
+            tl_fns::account::SetContactSignUpNotification { silent: !sent },
+            move |answer| {
+                if let Ok(mut c) = live.cache.lock() {
+                    if answer.is_ok() {
+                        c.notify_events_saved.contact_joined = sent;
+                    } else if c.notify_events_changes.0 == change {
+                        c.notify_events.contact_joined = c.notify_events_saved.contact_joined;
+                    }
+                }
+                if let Err(error) = answer {
+                    ask_again(&live, &error);
+                    live.tell_setting_failed(error);
+                }
+            },
+        );
+    }
+
+    let reactions = build_reactions_notify_settings_tl(&events);
+    if old.map(build_reactions_notify_settings_tl).as_ref() == Some(&reactions) {
+        return;
+    }
+    let live = session.clone();
+    let change = session.cache.lock().map_or(0, |mut c| {
+        c.notify_events_changes.1 += 1;
+        c.notify_events_changes.1
+    });
+    session.queue_background_rpc_result(
+        tl_fns::account::SetReactionsNotifySettings {
+            settings: reactions,
+        },
+        move |answer| {
+            if let Ok(mut c) = live.cache.lock() {
+                if let Ok(now) = &answer {
+                    apply_reactions_notify_settings_tl(&mut c.notify_events_saved, now);
+                }
+                // Something clicked meanwhile is newer.
+                if c.notify_events_changes.1 == change {
+                    let now = build_reactions_notify_settings_tl(&c.notify_events_saved);
+                    apply_reactions_notify_settings_tl(&mut c.notify_events, &now);
+                }
+            }
+            match answer {
+                Err(error) => {
+                    ask_again(&live, &error);
+                    live.tell_setting_failed(error);
+                }
+                Ok(_) => live.bridge_state().notify_ui(),
+            }
+        },
+    );
 }
 
 // ============================================================================

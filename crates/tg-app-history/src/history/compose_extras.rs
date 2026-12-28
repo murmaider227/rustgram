@@ -52,6 +52,7 @@ use crate::history::sections_model::{
     effect_name_and_accent, parse_inline_bot_query,
 };
 use crate::history::theme::HistoryColors;
+use tg_app_core::info::later::read_or_wait;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_core::ui_icons::{
     ArrowDir, paint_lock, paint_select_check, paint_star, paint_triangle, selectable_icon_chip,
@@ -1108,6 +1109,11 @@ impl Default for ComposeSpellchecker {
 }
 
 impl ComposeSpellchecker {
+    /// Whether the menu with the suggestions is open.
+    pub(crate) const fn is_menu_open(&self) -> bool {
+        self.active_menu.is_some()
+    }
+
     /// Initializes the native OS spellchecker (`ISpellChecker` on Windows).
     #[must_use]
     pub fn new() -> Self {
@@ -1445,6 +1451,7 @@ impl ComposeSpellchecker {
         if let Some((range, word, found, pos)) = menu {
             let searching = found.is_none();
             let suggs = found.unwrap_or_default();
+            let over = tg_ui::over::Over::menu(ui.ctx(), "tg_spellcheck_ctx_menu");
             let mut close = false;
             egui::Area::new(Id::unique("tg_spellcheck_ctx_menu"))
                 .order(egui::Order::Foreground)
@@ -1509,7 +1516,7 @@ impl ComposeSpellchecker {
                             }
                         });
                 });
-            if close || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            if close || over.back() {
                 self.active_menu = None;
             }
         }
@@ -1564,6 +1571,8 @@ pub struct LinkPreviewEditorState {
     last_url: Option<String>,
     /// Pending URL awaiting debounce deadline `(url, ready_at_ms)`.
     pending_debounce: Option<(String, u64)>,
+    /// The preview is still on its way: it is asked for until it is here.
+    waits: bool,
 }
 
 impl LinkPreviewEditorState {
@@ -1573,6 +1582,7 @@ impl LinkPreviewEditorState {
         self.disabled_url = None;
         self.last_url = None;
         self.pending_debounce = None;
+        self.waits = false;
     }
 
     /// Returns `true` if a link preview bar should be displayed above the compose field.
@@ -1605,8 +1615,10 @@ impl LinkPreviewEditorState {
         let detected = extract_first_url(text);
         self.pending_debounce = None;
         if detected == self.last_url {
+            self.look_again(backend);
             return;
         }
+        self.waits = false;
         self.last_url = detected.clone();
         let Some(url) = detected else {
             self.preview = None;
@@ -1620,7 +1632,24 @@ impl LinkPreviewEditorState {
             self.preview = None;
             return;
         }
-        self.preview = backend.resolve_link_preview(&url);
+        self.resolve(&url, backend);
+    }
+
+    fn resolve(&mut self, url: &str, backend: &dyn HistoryBackend) {
+        (self.preview, self.waits) = read_or_wait(
+            || backend.resolve_link_preview(url),
+            Option::is_none,
+            || backend.is_link_preview_loading(url),
+        );
+    }
+
+    /// Takes the preview that was not here yet when its link was typed.
+    fn look_again(&mut self, backend: &dyn HistoryBackend) {
+        if self.waits
+            && let Some(url) = self.last_url.clone()
+        {
+            self.resolve(&url, backend);
+        }
     }
 
     /// Debounced variant of [`Self::sync_from_text`] waiting [`LINK_PREVIEW_DEBOUNCE_MS`] after
@@ -1639,6 +1668,7 @@ impl LinkPreviewEditorState {
             self.preview = None;
             self.disabled_url = None;
             self.pending_debounce = None;
+            self.waits = false;
             return false;
         };
         if self.disabled_url.as_deref() == Some(url.as_str())
@@ -1648,9 +1678,11 @@ impl LinkPreviewEditorState {
             self.last_url = Some(url);
             self.preview = None;
             self.pending_debounce = None;
+            self.waits = false;
             return false;
         }
         if self.last_url.as_deref() == Some(url.as_str()) {
+            self.look_again(backend);
             self.pending_debounce = None;
             return false;
         }
@@ -1659,7 +1691,7 @@ impl LinkPreviewEditorState {
                 if now_ms >= *ready_at {
                     self.pending_debounce = None;
                     self.last_url = Some(url.clone());
-                    self.preview = backend.resolve_link_preview(&url);
+                    self.resolve(&url, backend);
                     false
                 } else {
                     true
@@ -1668,6 +1700,7 @@ impl LinkPreviewEditorState {
             _ => {
                 // The preview of the link before is not that of this one.
                 self.preview = None;
+                self.waits = false;
                 self.pending_debounce =
                     Some((url, now_ms.saturating_add(LINK_PREVIEW_DEBOUNCE_MS)));
                 true
@@ -1850,6 +1883,8 @@ pub struct InlineBotPanelState {
     last_bot: String,
     last_query: String,
     results: Vec<InlineBotResult>,
+    /// They are still on their way.
+    waits: bool,
     hook: Option<InlineBotQueryHook>,
 }
 
@@ -1877,6 +1912,7 @@ impl InlineBotPanelState {
             last_bot: String::new(),
             last_query: String::new(),
             results: Vec::new(),
+            waits: false,
             hook: None,
         }
     }
@@ -1899,15 +1935,19 @@ impl InlineBotPanelState {
             self.clear();
             return;
         };
-        if self.last_bot == bot && self.last_query == query {
+        if self.last_bot == bot && self.last_query == query && !self.waits {
             return;
         }
         self.last_bot = bot.to_owned();
         self.last_query = query.to_owned();
-        self.results = if let Some(ref mut hook) = self.hook {
-            hook(bot, query)
+        (self.results, self.waits) = if let Some(ref mut hook) = self.hook {
+            (hook(bot, query), false)
         } else {
-            backend.query_inline_bot(bot, query)
+            read_or_wait(
+                || backend.query_inline_bot(bot, query),
+                Vec::is_empty,
+                || backend.is_inline_query_loading(bot, query),
+            )
         };
     }
 
@@ -2072,6 +2112,8 @@ pub struct SendAsChooserState {
     pub open: bool,
     /// Currently selected send-as peer id (`None` = default self peer).
     pub selected: Option<PeerId>,
+    /// Who was saved for the chat in the last frame.
+    pub(crate) saved: Option<PeerId>,
 }
 
 impl SendAsChooserState {
@@ -2087,11 +2129,12 @@ impl SendAsChooserState {
         if !self.open || peers.is_empty() {
             return None;
         }
+        let over = tg_ui::over::Over::menu(ui.ctx(), "tg_send_as_popup");
         let mut newly_selected = None;
         let h = (32.0 + peers.len() as f32 * 44.0).min(240.0);
         let pos = Pos2::new(anchor.x, (anchor.y - h - 6.0).max(8.0));
 
-        egui::Area::new(Id::unique("tg_send_as_popup"))
+        let area = egui::Area::new(Id::unique("tg_send_as_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
@@ -2162,7 +2205,7 @@ impl SendAsChooserState {
                     });
             });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() || over.clicked_elsewhere(area.response.rect) {
             self.open = false;
         }
         newly_selected
@@ -2233,7 +2276,8 @@ impl MessageEffectsPickerState {
         if !effects.is_empty() {
             self.catalog = effects;
         }
-        self.catalog_loaded = true;
+        // An empty one is still on its way.
+        self.catalog_loaded = !self.catalog.is_empty();
     }
 
     /// Resets cached catalog hydration (e.g. on session switch).
@@ -2424,8 +2468,9 @@ impl MessageEffectsPickerState {
         if !self.open {
             return;
         }
+        let over = tg_ui::over::Over::menu(ui.ctx(), "tg_msg_effects_popup");
         let pos = Pos2::new((anchor.x - 220.0).max(8.0), (anchor.y - 175.0).max(8.0));
-        egui::Area::new(Id::unique("tg_msg_effects_popup"))
+        let area = egui::Area::new(Id::unique("tg_msg_effects_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
@@ -2505,7 +2550,7 @@ impl MessageEffectsPickerState {
                     });
             });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() || over.clicked_elsewhere(area.response.rect) {
             self.open = false;
         }
     }
@@ -2726,6 +2771,7 @@ impl ReactionsPickerState {
         colors: &HistoryColors,
     ) -> Option<(MsgId, String)> {
         let target_id = self.target_msg_id?;
+        let over = tg_ui::over::Over::menu(ui.ctx(), "tg_reactions_picker_popup");
         let mut selected = None;
         let mut close_now = false;
         let ctx = ui.ctx().clone();
@@ -2745,7 +2791,7 @@ impl ReactionsPickerState {
 
         let emojis = self.current_emoji_list();
 
-        egui::Area::new(Id::unique("tg_reactions_picker_popup"))
+        let area = egui::Area::new(Id::unique("tg_reactions_picker_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
@@ -2885,7 +2931,7 @@ impl ReactionsPickerState {
                     });
             });
 
-        if close_now || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if close_now || over.back() || over.clicked_elsewhere(area.response.rect) {
             self.target_msg_id = None;
         }
         selected
@@ -2902,6 +2948,7 @@ impl ReactionsPickerState {
         colors: &HistoryColors,
     ) -> Option<ReactionsPickerAction> {
         let target_id = self.target_msg_id?;
+        let over = tg_ui::over::Over::menu(ui.ctx(), "tg_reactions_picker_popup");
         let mut action = None;
         let mut close_now = false;
         let ctx = ui.ctx().clone();
@@ -2936,7 +2983,7 @@ impl ReactionsPickerState {
         };
         let emojis = self.current_emoji_list();
 
-        egui::Area::new(Id::unique("tg_reactions_picker_popup"))
+        let area = egui::Area::new(Id::unique("tg_reactions_picker_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
@@ -3090,7 +3137,7 @@ impl ReactionsPickerState {
                     });
             });
 
-        if close_now || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if close_now || over.back() || over.clicked_elsewhere(area.response.rect) {
             self.target_msg_id = None;
         }
         action
@@ -3409,6 +3456,7 @@ impl TranslateBarState {
         // Options popover: "Do not translate <lang>", target language selector, skip-list toggles,
         // and Cocoon attribution entry (`history_view_translate_bar.cpp:487-515`).
         if self.menu_open {
+            let over = tg_ui::over::Over::menu(ui.ctx(), "tg_translate_options_popup");
             let screen = ui.ctx().viewport_rect();
             let popup_w = 276.0_f32.min((screen.width() - 16.0).max(220.0));
             let pop_x =
@@ -3416,7 +3464,7 @@ impl TranslateBarState {
             let pop_pos = Pos2::new(pop_x, rect.bottom() + 4.0);
             let inner_w = (popup_w - 16.0).max(200.0);
             let mut close_menu = false;
-            egui::Area::new(Id::unique("tg_translate_options_popup"))
+            let area = egui::Area::new(Id::unique("tg_translate_options_popup"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pop_pos)
                 .show(ui.ctx(), |ui| {
@@ -3532,7 +3580,7 @@ impl TranslateBarState {
                             }
                         });
                 });
-            if close_menu || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            if close_menu || over.back() || over.clicked_elsewhere(area.response.rect) {
                 self.menu_open = false;
             }
         }

@@ -203,6 +203,7 @@ impl SelfDestructionBoxState {
         backend: &mut dyn SelfDestructBackend,
         colors: &dyn Colors,
     ) -> Option<SelfDestructionBoxAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_self_destruct_modal");
         self.ensure_loaded(backend);
         let mut action = None;
 
@@ -277,7 +278,7 @@ impl SelfDestructionBoxState {
             });
         });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() {
             action = Some(SelfDestructionBoxAction::Cancelled);
         }
         action

@@ -385,6 +385,7 @@ fn live_start_bot_private_group_broadcast_and_empty_token() {
 
 #[test]
 fn live_check_url_auth_match_code_and_bot_recommendations() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
 
     rpc.enqueue_bool(
@@ -631,6 +632,7 @@ fn live_webview_get_bot_app_chat_join_and_all_bots_permission_rpcs() {
 
 #[test]
 fn live_flag_omission_and_prolong_options_conformance() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = build_live_session();
     let bot_peer = BotPeerId(DataPeerId::from_user(DataUserId(500)).0);
 

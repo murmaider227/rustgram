@@ -289,6 +289,32 @@ pub struct RichEditState {
     pub pending_cursor_char: Option<usize>,
     /// Optional friendly labels / glyph overrides for custom emoji document IDs.
     pub custom_emoji_labels: HashMap<u64, String>,
+    /// Tab is for a list over the field and does not leave it.
+    pub keeps_tab: bool,
+    /// Which text Ctrl+Z goes back in: another one after [`Self::forget_undo`].
+    undo: UndoHistory,
+    /// What an input method has not finished yet, in chars.
+    unfinished: Option<(usize, usize)>,
+}
+
+/// The number of a history of changes; two fields never have the same.
+#[derive(Debug, Clone)]
+struct UndoHistory(u64);
+
+/// It is no part of what the field holds.
+impl PartialEq for UndoHistory {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for UndoHistory {}
+
+impl Default for UndoHistory {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 impl RichEditState {
@@ -313,14 +339,56 @@ impl RichEditState {
             cursor_char: char_len,
             pending_cursor_char: Some(char_len),
             custom_emoji_labels: HashMap::new(),
+            keeps_tab: false,
+            undo: UndoHistory::default(),
+            unfinished: None,
         }
     }
 
     /// Replaces the entire buffer with `src` (preserving all entities).
     pub fn set_text_with_entities(&mut self, src: TextWithEntities) {
         let labels = std::mem::take(&mut self.custom_emoji_labels);
+        let undo = self.undo.clone();
         *self = Self::from_text_with_entities(src);
         self.custom_emoji_labels = labels;
+        self.undo = undo;
+    }
+
+    /// The text that is here now belongs to another chat or message than the one before, or that
+    /// one was sent: Ctrl+Z does not go back to it (`InputField::HistoryAction::Clear`).
+    pub fn forget_undo(&mut self) {
+        self.undo = UndoHistory::default();
+    }
+
+    /// What an input method has written and not finished yet. It is in the text, but not a part of
+    /// what the person wrote so far.
+    #[must_use]
+    pub fn unfinished_text(&self) -> Option<&str> {
+        let (from, to) = self.unfinished?;
+        let (from, to) = (
+            char_to_byte_offset(&self.text, from),
+            char_to_byte_offset(&self.text, to),
+        );
+        self.text.get(from..to).filter(|text| !text.is_empty())
+    }
+
+    /// What is not finished stays in the text as it is. Returns it.
+    pub fn finish_composition(&mut self) -> Option<String> {
+        let text = self.unfinished_text().map(str::to_owned);
+        self.unfinished = None;
+        text
+    }
+
+    /// The text without [`Self::unfinished_text`], for a draft that is saved meanwhile.
+    #[must_use]
+    pub fn finished_text(&self) -> TextWithEntities {
+        let mut rest = self.clone();
+        if self.unfinished_text().is_some()
+            && let Some((from, to)) = rest.unfinished.take()
+        {
+            rest.paste_rich(&TextWithEntities::default(), Some((from, to)));
+        }
+        rest.to_text_with_entities()
     }
 
     /// Returns a snapshot of the live text and entities (used for draft saving & rich copy).
@@ -1258,6 +1326,26 @@ pub fn show_rich_text_edit(
         crate::bidi::align_rtl_rows(ui.painter().layout_job(job), wrap_width)
     };
 
+    let history = id.with("undo_history");
+    let shown = ui.data(|data| data.get_temp::<u64>(history));
+    if shown != Some(state.undo.0) {
+        ui.data_mut(|data| data.insert_temp(history, state.undo.0));
+        if let Some(mut field) = TextEdit::load_state(ui.ctx(), id) {
+            field.clear_undoer();
+            field.store(ui.ctx(), id);
+        }
+    }
+
+    // Before the field is drawn: a letter of this frame goes to that place and moves the cursor on.
+    if let Some(target_char) = state.pending_cursor_char.take() {
+        let clamped = target_char.min(state.text.chars().count());
+        let mut field = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let range = CCursorRange::one(CCursor::new(clamped));
+        field.cursor.set_char_range(Some(range));
+        field.store(ui.ctx(), id);
+        state.cursor_char = clamped;
+        state.selection_chars = (clamped, clamped);
+    }
     swap_word_keys_in_rtl_paragraph(ui, id, &state.text, state.cursor_char);
     select_letter_for_delete(ui, id, &state.text);
 
@@ -1275,9 +1363,10 @@ pub fn show_rich_text_edit(
         .desired_width(desired_width)
         .desired_rows(1)
         .hint_text(placeholder)
+        .lock_focus(state.keeps_tab)
         .layouter(&mut layouter);
 
-    let mut output = edit.show(ui);
+    let output = edit.show(ui);
 
     if let Some(under_text) = own_selection {
         ui.visuals_mut().selection.bg_fill = selection_fill;
@@ -1310,15 +1399,24 @@ pub fn show_rich_text_edit(
     if state.text != prev_text {
         state.apply_text_diff(&prev_text);
     }
+    // egui selects what is not finished.
+    let composed = ui.input(|input| {
+        input.events.iter().rev().find_map(|event| match event {
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => Some(!text.is_empty()),
+            egui::Event::Ime(egui::ImeEvent::Commit(_)) | egui::Event::Text(_) => Some(false),
+            _ => None,
+        })
+    });
+    if !output.response.has_focus() || composed == Some(false) {
+        state.unfinished = None;
+    } else if composed == Some(true) {
+        state.unfinished = output.cursor_range.map(|range| {
+            let chars = range.as_sorted_char_range();
+            (chars.start.into(), chars.end.into())
+        });
+    }
 
-    if let Some(target_char) = state.pending_cursor_char.take() {
-        let clamped = target_char.min(state.text.chars().count());
-        let range = CCursorRange::one(CCursor::new(clamped));
-        output.state.cursor.set_char_range(Some(range));
-        output.state.clone().store(ui.ctx(), output.response.id);
-        state.cursor_char = clamped;
-        state.selection_chars = (clamped, clamped);
-    } else if let Some(range) = output.cursor_range {
+    if let Some(range) = output.cursor_range {
         state.sync_cursor_range(range);
     }
 
@@ -1338,6 +1436,8 @@ pub struct EditLinkDialogState {
     pub editing_existing: bool,
     /// Validation error hint if user clicked Save with empty fields.
     pub error: Option<String>,
+    /// The box was not drawn yet: one of its fields takes the keyboard then.
+    pub opened: bool,
 }
 
 /// Result emitted by [`EditLinkDialogState::show`].
@@ -1371,6 +1471,7 @@ impl EditLinkDialogState {
             target_range,
             editing_existing,
             error: None,
+            opened: true,
         }
     }
 
@@ -1384,6 +1485,7 @@ impl EditLinkDialogState {
         sub_fg: Color32,
         accent: Color32,
     ) -> Option<EditLinkDialogAction> {
+        let over = crate::over::Over::page(ui.ctx(), "tg_edit_link_dialog");
         let mut action = None;
         let screen = ui.ctx().content_rect();
         // Translucent backdrop.
@@ -1436,6 +1538,16 @@ impl EditLinkDialogState {
                                 .desired_width(f32::INFINITY)
                                 .hint_text("https://example.org"),
                         );
+
+                        // `EditLinkBox`: the address, unless there is no text for it yet.
+                        if std::mem::take(&mut self.opened) {
+                            let first = if self.text.is_empty() {
+                                &text_resp
+                            } else {
+                                &url_resp
+                            };
+                            first.request_focus();
+                        }
 
                         if let Some(ref err) = self.error {
                             ui.add_space(6.0);
@@ -1490,7 +1602,7 @@ impl EditLinkDialogState {
                     });
             });
 
-        if action.is_none() && ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+        if action.is_none() && over.back() {
             action = Some(EditLinkDialogAction::Cancel);
         }
         action
@@ -1544,6 +1656,7 @@ impl FormattingContextMenu {
         if !self.open {
             return None;
         }
+        let over = crate::over::Over::menu(ui.ctx(), "tg_compose_format_ctx_menu");
         let mut emitted = None;
         let mut close = false;
         let screen = ui.ctx().content_rect();
@@ -1625,7 +1738,7 @@ impl FormattingContextMenu {
                     });
             });
 
-        if close || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+        if close || over.back() {
             self.open = false;
         } else if ui.ctx().input(|i| i.pointer.primary_clicked())
             && let Some(ptr) = ui.ctx().pointer_interact_pos()

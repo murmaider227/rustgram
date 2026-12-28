@@ -17,8 +17,8 @@ use tg_ui::widgets::sliders::MediaSlider;
 
 use super::backend::{
     ActiveSession, DEFAULT_RINGTONE_MAX_SIZE, MAX_NOTIFICATIONS_COUNT, NotifyException,
-    NotifyScope, ReactionsNotifyFrom, ScopeNotifySettings, SettingsBackend, SettingsRead,
-    format_bytes,
+    NotifyScope, ReactionsNotifyFrom, ScopeNotifySettings, SettingsBackend, SettingsQueue,
+    SettingsRead, format_bytes,
 };
 use super::strings;
 use super::widgets::{
@@ -26,12 +26,67 @@ use super::widgets::{
     settings_divider_text, settings_row_pad_x, settings_section_divider, settings_split_toggle_row,
     settings_toggle_row, subsection_title,
 };
+use super::work::{self, Page, PageWork, Task, asking_button};
+
+/// Taking one sound off the account.
+const REMOVE_SOUND: &str = "remove sound";
+const UPLOAD_SOUND: Task = ("upload sound", 0);
 
 /// Persistent UI state for the Notifications & Sounds section.
 #[derive(Debug, Clone, Default)]
 pub struct NotificationsState {
     /// Currently expanded per-scope editor (`PrivateChats` / `Groups` / `Channels`).
     pub editing_scope: Option<NotifyScope>,
+    work: PageWork<Self>,
+}
+
+impl Page for NotificationsState {
+    fn work(&mut self) -> &mut PageWork<Self> {
+        &mut self.work
+    }
+
+    /// The questions of this page have no line for an error: it is a note.
+    fn show_error(&mut self, _task: Task, _error: String) {}
+}
+
+impl NotificationsState {
+    fn remove_sound(&mut self, id: i64, backend: &mut dyn SettingsBackend) {
+        work::ask(
+            self,
+            backend,
+            SettingsQueue::Notifications,
+            (REMOVE_SOUND, id),
+            move |backend| backend.save_ringtone(id, true),
+            |_, answer, _| {
+                Some(sound_note(
+                    answer,
+                    strings::RINGTONE_REMOVED_TOAST.to_owned(),
+                ))
+            },
+        );
+    }
+
+    fn upload_sound(&mut self, name: String, bytes: Vec<u8>, backend: &mut dyn SettingsBackend) {
+        work::ask(
+            self,
+            backend,
+            // A slow upload holds up nothing else.
+            SettingsQueue::Alone,
+            UPLOAD_SOUND,
+            move |backend| {
+                let mime = ringtone_mime_for_filename(&name);
+                backend.upload_ringtone(&name, mime, &bytes).map(drop)
+            },
+            |_, answer, _| Some(sound_note(answer, tr::lng_ringtones_toast_added())),
+        );
+    }
+}
+
+fn sound_note(answer: Result<(), String>, done: String) -> String {
+    match answer {
+        Ok(()) => done,
+        Err(raw) => tg_app_core::user_error::toast_error("notifications", &raw),
+    }
 }
 
 /// Output emitted by [`render_notifications_section`].
@@ -140,8 +195,12 @@ pub fn render_notifications_section(
         let mut scope_cfg = backend.scope_notifications(scope);
         // Until the scope's settings arrive the row shows no status and keeps its toggle, so
         // the defaults shown meanwhile are never saved over the server's values.
-        let loading = backend.settings_read_pending(SettingsRead::ScopeNotifications(scope));
-        let subtitle = if loading {
+        let read = SettingsRead::ScopeNotifications(scope);
+        let failed = backend.settings_read_failed(read);
+        let loading = failed || backend.settings_read_pending(read);
+        let subtitle = if failed {
+            strings::READ_FAILED.to_owned()
+        } else if loading {
             String::new()
         } else {
             scope_status(&scope_cfg)
@@ -176,7 +235,11 @@ pub fn render_notifications_section(
     let mut events = backend.notification_events();
     let mut events_changed = false;
     let react_title = tr::lng_notification_reactions();
-    let react_subtitle = if events.reactions_enabled() {
+    let events_missing = work::missing(backend, SettingsRead::NotificationEvents);
+    let events_known = events_missing.is_none();
+    let react_subtitle = if let Some(text) = events_missing {
+        text
+    } else if events.reactions_enabled() {
         events.reactions_summary()
     } else {
         tr::lng_notification_click_to_change()
@@ -190,7 +253,7 @@ pub fn render_notifications_section(
         &mut react_enabled,
         colors,
     );
-    if react_toggled {
+    if react_toggled && events_known {
         events.set_all_reactions_from(if react_enabled {
             ReactionsNotifyFrom::All
         } else {
@@ -203,7 +266,7 @@ pub fn render_notifications_section(
 
     if let Some(scope) = state.editing_scope {
         ui.add_space(6.0);
-        render_scope_editor(ui, scope, backend, colors, toast);
+        render_scope_editor(ui, scope, state, backend, colors, toast);
     }
 
     // 5. Events (`BuildEventNotificationsSection`).
@@ -218,7 +281,7 @@ pub fn render_notifications_section(
         None,
         Some(SettingsIconKind::Invite),
         &mut events.contact_joined,
-        true,
+        events_known,
         colors,
     ) {
         events_changed = true;
@@ -246,6 +309,7 @@ pub fn render_notifications_section(
         .active_sessions()
         .into_iter()
         .find(ActiveSession::is_current);
+    let sessions_known = work::missing(backend, SettingsRead::ActiveSessions).is_none();
     let mut accept_calls = current.as_ref().is_none_or(|s| s.accept_calls);
     if settings_toggle_row(
         ui,
@@ -253,7 +317,7 @@ pub fn render_notifications_section(
         None,
         Some(SettingsIconKind::Calls),
         &mut accept_calls,
-        true,
+        sessions_known,
         colors,
     ) {
         let accept_secret = current.as_ref().is_none_or(|s| s.accept_secret_chats);
@@ -343,6 +407,7 @@ pub fn render_notifications_section(
     }
 
     ui.add_space(16.0);
+    out.toast = out.toast.or_else(|| work::take_note(state, backend));
     out
 }
 
@@ -778,6 +843,7 @@ pub fn scope_sound_choices() -> [(&'static str, String); 2] {
 fn render_scope_editor(
     ui: &mut Ui,
     scope: NotifyScope,
+    state: &mut NotificationsState,
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
     toast: &mut Option<String>,
@@ -825,7 +891,8 @@ fn render_scope_editor(
                 let key = format!("Ringtone {}", tone.id);
                 let is_selected = cfg.sound == label || cfg.sound == key;
                 if ui.selectable_label(is_selected, &label).clicked() {
-                    cfg.sound = label;
+                    // By its number: a name is a sound of this computer for the server.
+                    cfg.sound = key;
                     changed = true;
                 }
             }
@@ -909,18 +976,19 @@ fn render_scope_editor(
         }
     });
 
-    if changed && !backend.settings_read_pending(SettingsRead::ScopeNotifications(scope)) {
+    if changed && work::missing(backend, SettingsRead::ScopeNotifications(scope)).is_none() {
         backend.set_scope_notifications(scope, cfg);
     }
 
     // `lng_notification_tone` opens `RingtonesBox`: saved cloud tones + upload.
     ui.add_space(6.0);
     subsection_title(ui, &tr::lng_notification_tone(), colors);
-    render_ringtones_subsection(ui, backend, colors, toast);
+    render_ringtones_subsection(ui, state, backend, colors, toast);
 }
 
 fn render_ringtones_subsection(
     ui: &mut Ui,
+    state: &mut NotificationsState,
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
     toast: &mut Option<String>,
@@ -936,9 +1004,12 @@ fn render_ringtones_subsection(
 
         if ringtones.is_empty() {
             ui.label(
-                egui::RichText::new(strings::RINGTONES_EMPTY_HINT)
-                    .font(font_id_from_style(st::normal_font))
-                    .color(colors.color("windowSubTextFg")),
+                egui::RichText::new(
+                    work::missing(backend, SettingsRead::Ringtones)
+                        .unwrap_or_else(|| strings::RINGTONES_EMPTY_HINT.to_owned()),
+                )
+                .font(font_id_from_style(st::normal_font))
+                .color(colors.color("windowSubTextFg")),
             );
         } else {
             let delete_lbl = tr::lng_box_delete();
@@ -960,16 +1031,10 @@ fn render_ringtones_subsection(
                             .color(colors.color("windowFg")),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(&delete_lbl).clicked() {
-                            match backend.save_ringtone(tone.id, true) {
-                                Ok(()) => *toast = Some(strings::RINGTONE_REMOVED_TOAST.to_owned()),
-                                Err(err) => {
-                                    *toast = Some(tg_app_core::user_error::toast_error(
-                                        "notifications",
-                                        &err,
-                                    ))
-                                }
-                            }
+                        let asks = state.work.is_busy((REMOVE_SOUND, tone.id));
+                        let button = egui::Button::new(&delete_lbl).small();
+                        if ui.add_enabled(!asks, button).clicked() {
+                            state.remove_sound(tone.id, backend);
                         }
                     });
                 });
@@ -977,16 +1042,17 @@ fn render_ringtones_subsection(
         }
 
         ui.add_space(8.0);
-        if RoundButton::new(
+        if asking_button(
+            ui,
             &tr::lng_ringtones_box_upload_button(),
             RoundButtonStyle::default_light(colors),
-        )
-        .show(ui)
-        .clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title(tr::lng_ringtones_box_upload_choose())
-                .add_filter("Audio files", &["mp3", "ogg", "opus", "wav"])
-                .pick_file()
+            state.work.is_busy(UPLOAD_SOUND),
+            true,
+            colors,
+        ) && let Some(path) = rfd::FileDialog::new()
+            .set_title(tr::lng_ringtones_box_upload_choose())
+            .add_filter("Audio files", &["mp3", "ogg", "opus", "wav"])
+            .pick_file()
         {
             match std::fs::read(&path) {
                 Ok(bytes) if bytes.len() > DEFAULT_RINGTONE_MAX_SIZE => {
@@ -999,14 +1065,7 @@ fn render_ringtones_subsection(
                         .and_then(|s| s.to_str())
                         .unwrap_or("ringtone.mp3")
                         .to_owned();
-                    let mime = ringtone_mime_for_filename(&file_name);
-                    match backend.upload_ringtone(&file_name, mime, &bytes) {
-                        Ok(_) => *toast = Some(tr::lng_ringtones_toast_added()),
-                        Err(err) => {
-                            *toast =
-                                Some(tg_app_core::user_error::toast_error("notifications", &err))
-                        }
-                    }
+                    state.upload_sound(file_name, bytes, backend);
                 }
                 Err(err) => *toast = Some(format!("Failed to read ringtone file: {err}")),
             }

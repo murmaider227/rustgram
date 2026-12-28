@@ -271,7 +271,6 @@ impl DialogsWidget {
                         dragging: false,
                         show_folder_tags: false,
                         anim_time_secs: anim_time,
-                        use_24h: true,
                     };
                     paint_dialog_row(
                         ui.painter(),

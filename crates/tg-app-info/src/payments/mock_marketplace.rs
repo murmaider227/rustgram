@@ -896,7 +896,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
         let item = self
             .gifts
             .iter_mut()
-            .find(|g| g.saved.info.id == gift_id)
+            .find(|g| g.saved.is_called(gift_id))
             .ok_or_else(|| format!("Gift #{gift_id} not found."))?;
         if item.saved.info.unique.is_some() {
             return Err("Gift is already a unique collectible.".to_owned());
@@ -942,7 +942,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
         let pos = self
             .gifts
             .iter()
-            .position(|g| g.saved.info.id == gift_id)
+            .position(|g| g.saved.is_called(gift_id))
             .ok_or_else(|| format!("Gift #{gift_id} not found."))?;
         if self.gifts[pos].saved.info.unique.is_none() {
             return Err("Only upgraded unique collectibles can be transferred.".to_owned());
@@ -964,7 +964,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
         let pos = self
             .gifts
             .iter()
-            .position(|g| g.saved.info.id == gift_id)
+            .position(|g| g.saved.is_called(gift_id))
             .ok_or_else(|| format!("Gift #{gift_id} not found."))?;
         if self.gifts[pos].saved.info.unique.is_some() {
             return Err("Unique collectibles cannot be converted back to Stars.".to_owned());
@@ -981,7 +981,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
         let item = self
             .gifts
             .iter_mut()
-            .find(|g| g.saved.info.id == gift_id)
+            .find(|g| g.saved.is_called(gift_id))
             .ok_or_else(|| format!("Gift #{gift_id} not found."))?;
         item.saved.hidden = unsave;
         Ok(if unsave {
@@ -997,7 +997,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
         }
         let mut toggled = 0usize;
         for &gid in gift_ids {
-            if let Some(item) = self.gifts.iter_mut().find(|g| g.saved.info.id == gid) {
+            if let Some(item) = self.gifts.iter_mut().find(|g| g.saved.is_called(gid)) {
                 item.saved.pinned = !item.saved.pinned;
                 toggled += 1;
             }
@@ -1039,7 +1039,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
         let id = self.next_collection_id;
         self.next_collection_id += 1;
         for &gid in gift_ids {
-            if let Some(item) = self.gifts.iter_mut().find(|g| g.saved.info.id == gid)
+            if let Some(item) = self.gifts.iter_mut().find(|g| g.saved.is_called(gid))
                 && !item.saved.collection_ids.contains(&id)
             {
                 item.saved.collection_ids.push(id);
@@ -1073,14 +1073,14 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
             return Err(format!("Collection #{collection_id} not found."));
         }
         for &gid in add_gift_ids {
-            if let Some(item) = self.gifts.iter_mut().find(|g| g.saved.info.id == gid)
+            if let Some(item) = self.gifts.iter_mut().find(|g| g.saved.is_called(gid))
                 && !item.saved.collection_ids.contains(&collection_id)
             {
                 item.saved.collection_ids.push(collection_id);
             }
         }
         for &gid in delete_gift_ids {
-            if let Some(item) = self.gifts.iter_mut().find(|g| g.saved.info.id == gid) {
+            if let Some(item) = self.gifts.iter_mut().find(|g| g.saved.is_called(gid)) {
                 item.saved.collection_ids.retain(|&id| id != collection_id);
             }
         }
@@ -1237,7 +1237,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
         let item = self
             .gifts
             .iter_mut()
-            .find(|g| g.saved.info.id == gift_id)
+            .find(|g| g.saved.is_called(gift_id))
             .ok_or_else(|| format!("Gift #{gift_id} not found."))?;
         let unique = item
             .saved
@@ -1283,7 +1283,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
         &mut self,
         slug: &str,
         recipient: &str,
-        ton: bool,
+        price: CreditsAmount,
         _message: &str,
     ) -> Result<String, String> {
         let target = if recipient.trim().is_empty() {
@@ -1291,7 +1291,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
         } else {
             recipient.trim()
         };
-        let currency = if ton { "TON" } else { "Stars" };
+        let currency = if price.is_ton() { "TON" } else { "Stars" };
         Ok(format!(
             "Placeholder: Resale purchase of \"{slug}\" for {target} ({currency}) is simulated in offline demo."
         ))
@@ -1371,7 +1371,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
             let item = self
                 .gifts
                 .iter()
-                .find(|g| g.saved.info.id == gid)
+                .find(|g| g.saved.is_called(gid))
                 .ok_or_else(|| format!("Craft input gift #{gid} not found."))?;
             let unique = item
                 .saved
@@ -1409,7 +1409,8 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
         crafted.model.crafted = true;
         let title = crafted.display_name();
 
-        self.gifts.retain(|g| !gift_ids.contains(&g.saved.info.id));
+        self.gifts
+            .retain(|g| !gift_ids.iter().any(|id| g.saved.is_called(*id)));
         self.gifts.insert(
             0,
             ReceivedGiftItem {
@@ -1697,7 +1698,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
                 crate::payments::mock::DEMO_CLOUD_PASSWORD
             ));
         }
-        let Some(pos) = self.gifts.iter().position(|g| g.saved.info.id == gift_id) else {
+        let Some(pos) = self.gifts.iter().position(|g| g.saved.is_called(gift_id)) else {
             return Err(format!("Gift #{gift_id} not found."));
         };
         if self.gifts[pos].saved.info.unique.is_none() {
@@ -1740,7 +1741,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
                 crate::payments::mock::DEMO_CLOUD_PASSWORD
             ));
         }
-        let Some(item) = self.gifts.iter().find(|g| g.saved.info.id == gift_id) else {
+        let Some(item) = self.gifts.iter().find(|g| g.saved.is_called(gift_id)) else {
             return Err(format!("Gift #{gift_id} not found."));
         };
         let Some(ref unique) = item.saved.info.unique else {
@@ -1758,7 +1759,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
     }
 
     fn delete_star_gift(&mut self, gift_id: u64) -> Result<String, String> {
-        let Some(pos) = self.gifts.iter().position(|g| g.saved.info.id == gift_id) else {
+        let Some(pos) = self.gifts.iter().position(|g| g.saved.is_called(gift_id)) else {
             return Err(format!("Gift #{gift_id} not found."));
         };
         let removed = self.gifts.remove(pos);
@@ -1774,7 +1775,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
     fn get_saved_star_gift(&self, gift_id: u64) -> Result<ReceivedGiftItem, String> {
         self.gifts
             .iter()
-            .find(|g| g.saved.info.id == gift_id)
+            .find(|g| g.saved.is_called(gift_id))
             .cloned()
             .ok_or_else(|| format!("Gift #{gift_id} not found."))
     }
@@ -1988,12 +1989,12 @@ macro_rules! delegate_marketplace_via_registry {
                 &mut self,
                 slug: &str,
                 recipient: &str,
-                ton: bool,
+                price: $crate::payments::mock_marketplace::__macro_reexports::CreditsAmount,
                 message: &str,
             ) -> Result<String, String> {
                 let key = (self as *const Self) as usize;
                 $crate::payments::mock_marketplace::__macro_reexports::with_mock_marketplace(key, |st| {
-                    st.buy_resale_star_gift(slug, recipient, ton, message)
+                    st.buy_resale_star_gift(slug, recipient, price, message)
                 })
             }
 

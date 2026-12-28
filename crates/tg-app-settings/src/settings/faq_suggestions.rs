@@ -5,6 +5,7 @@
 //! - `Telegram/SourceFiles/settings/settings_faq_suggestions.h`
 //! - `Telegram/SourceFiles/settings/settings_faq_suggestions.cpp`
 
+use tg_app_core::info::later::read_or_wait;
 use tg_lang::tr;
 
 use super::backend::{FaqEntry, SettingsBackend};
@@ -113,9 +114,21 @@ impl FaqSuggestionsState {
         let base_url = raw_link
             .split_once('#')
             .map_or(raw_link.as_str(), |(before, _)| before);
-        match backend.fetch_faq_suggestions(base_url) {
+        let (list, waits) = read_or_wait(
+            || backend.fetch_faq_suggestions(base_url),
+            Result::is_err,
+            || backend.are_faq_suggestions_loading(base_url),
+        );
+        match list {
             Ok(list) if !list.is_empty() => {
                 self.entries = list;
+            }
+            Err(_) if waits => {
+                // The known ones until then.
+                if self.entries.is_empty() {
+                    self.entries = default_offline_faq_entries();
+                }
+                return;
             }
             _ => {
                 self.entries = default_offline_faq_entries();

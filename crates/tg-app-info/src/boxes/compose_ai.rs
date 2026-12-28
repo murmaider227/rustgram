@@ -11,6 +11,8 @@
 //! Uses Telegram's server-side Layer-233 RPCs (`messages.composeMessageWithAI`,
 //! `messages.translateText`, `aicompose.*`) — never any third-party AI service.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use egui::accesskit::Role;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, ScrollArea, Sense, Stroke,
@@ -163,17 +165,28 @@ impl TranslateBoxState {
             .add_button(BoxButton::default_btn("close", "Close"))
     }
 
-    /// Renders the `TranslateBox` body inside a modal overlay.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        backend: &mut dyn ComposeAiBackend,
-        colors: &dyn Colors,
-    ) -> Option<TranslateBoxAction> {
-        if self.needs_refresh {
-            self.run_translation(backend);
+    /// Whether the server has to be asked for the shown language and tone; `true` once.
+    pub fn take_question(&mut self) -> bool {
+        let asks = std::mem::take(&mut self.needs_refresh);
+        if asks {
+            self.translated = None;
+            self.error = None;
         }
+        asks
+    }
 
+    /// Takes the translation a copy of the box got. Another language or tone was chosen since: it
+    /// waits for its own.
+    pub fn answered(&mut self, copy: Self) {
+        if (&copy.target_lang, &copy.tone) == (&self.target_lang, &self.tone) {
+            self.translated = copy.translated;
+            self.error = copy.error;
+        }
+    }
+
+    /// Renders the `TranslateBox` body inside a modal overlay.
+    pub fn show(&mut self, ui: &mut Ui, colors: &dyn Colors) -> Option<TranslateBoxAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_translate_box_modal");
         let mut action = None;
         show_modal_card(ui, "tg_translate_box_modal", 420.0, colors, |ui| {
             ui.horizontal(|ui| {
@@ -230,10 +243,6 @@ impl TranslateBoxState {
                     }
                 }
             });
-
-            if self.needs_refresh {
-                self.run_translation(backend);
-            }
 
             ui.add_space(8.0);
             // Collapsible original message card
@@ -335,7 +344,7 @@ impl TranslateBoxState {
             });
         });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() {
             action = Some(TranslateBoxAction::Close);
         }
         action
@@ -400,7 +409,32 @@ pub struct ComposeAiBoxState {
     /// Nested About Cocoon dialog opened from the header info button
     /// (`boxes/compose_ai_box.cpp:2233,2488`).
     pub about_cocoon: Option<AboutCocoonBoxState>,
+    /// Tells the boxes apart: an answer goes only to the one that asked.
+    pub number: u64,
+    /// What was clicked and has to ask the server.
+    question: Option<AiQuestion>,
+    /// The server is asked: only what closes the box works.
+    pub is_busy: bool,
 }
+
+/// What [`ComposeAiBoxState`] asks the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiQuestion {
+    /// The list of styles.
+    Tones,
+    /// The text in another style or language.
+    Compose,
+    /// The style in the open editor is saved.
+    SaveTone,
+    /// The style in the open editor is deleted.
+    DeleteTone,
+    /// The style on show is added to the own ones or taken away.
+    TogglePreview,
+    /// Another example of the style on show.
+    NextExample,
+}
+
+static LAST_AI_BOX: AtomicU64 = AtomicU64::new(0);
 
 impl ComposeAiBoxState {
     /// Opens Compose with AI for `source_text`.
@@ -421,6 +455,78 @@ impl ComposeAiBoxState {
             tone_editor: None,
             tone_preview: None,
             about_cocoon: None,
+            number: LAST_AI_BOX.fetch_add(1, Ordering::Relaxed),
+            question: None,
+            is_busy: false,
+        }
+    }
+
+    /// What has to be asked now; the box is busy with it from then on.
+    pub fn take_question(&mut self) -> Option<AiQuestion> {
+        let question = self.question.take()?;
+        self.is_busy = true;
+        Some(question)
+    }
+
+    /// Asks the server on a copy of the box, which then takes the place of the box.
+    pub fn ask(&mut self, question: AiQuestion, backend: &mut dyn ComposeAiBackend) {
+        self.is_busy = false;
+        match question {
+            AiQuestion::Tones => self.ensure_tones_loaded(backend),
+            AiQuestion::Compose => self.run_compose(backend),
+            AiQuestion::SaveTone => {
+                let saved = self
+                    .tone_editor
+                    .as_mut()
+                    .and_then(|e| e.submit(backend).ok());
+                if let Some(saved) = saved {
+                    self.tone_editor = None;
+                    self.tones_loaded = false;
+                    self.ensure_tones_loaded(backend);
+                    self.selected_tone_index = self.tones.iter().position(|t| t.id == saved.id);
+                    self.use_single_prompt = false;
+                    self.run_compose(backend);
+                }
+            }
+            AiQuestion::DeleteTone => {
+                let Some(editor) = &mut self.tone_editor else {
+                    return;
+                };
+                let Some(tone) = &editor.editing else {
+                    return;
+                };
+                match backend.delete_ai_tone(tone) {
+                    Ok(()) => {
+                        self.tone_editor = None;
+                        self.tones_loaded = false;
+                        self.ensure_tones_loaded(backend);
+                    }
+                    Err(err) => {
+                        editor.error = Some(tg_app_core::user_error::box_error("compose ai", &err));
+                    }
+                }
+            }
+            AiQuestion::TogglePreview => {
+                let Some(preview) = &mut self.tone_preview else {
+                    return;
+                };
+                match backend.save_ai_tone(&preview.tone, preview.installed) {
+                    Ok(()) => {
+                        self.tone_preview = None;
+                        self.tones_loaded = false;
+                        self.ensure_tones_loaded(backend);
+                    }
+                    Err(err) => {
+                        preview.error =
+                            Some(tg_app_core::user_error::box_error("compose ai", &err));
+                    }
+                }
+            }
+            AiQuestion::NextExample => {
+                if let Some(preview) = &mut self.tone_preview {
+                    preview.load_next_example(backend);
+                }
+            }
         }
     }
 
@@ -503,45 +609,33 @@ impl ComposeAiBoxState {
     }
 
     /// Renders the Compose with AI modal (or its nested Create/Preview Tone sub-modal).
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        backend: &mut dyn ComposeAiBackend,
-        colors: &dyn Colors,
-    ) -> Option<ComposeAiBoxAction> {
-        self.ensure_tones_loaded(backend);
+    pub fn show(&mut self, ui: &mut Ui, colors: &dyn Colors) -> Option<ComposeAiBoxAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_compose_ai_box_modal");
+        let is_busy = self.is_busy;
+        if !self.tones_loaded && !is_busy {
+            self.question = Some(AiQuestion::Tones);
+        }
 
         if let Some(ref mut editor) = self.tone_editor {
-            if let Some(ev) = editor.show(ui, backend, colors) {
-                match ev {
-                    CreateAiToneAction::Saved(saved) => {
-                        self.tones_loaded = false;
-                        self.ensure_tones_loaded(backend);
-                        self.selected_tone_index = self.tones.iter().position(|t| t.id == saved.id);
-                        self.use_single_prompt = false;
-                        self.run_compose(backend);
-                    }
-                    CreateAiToneAction::Deleted(_) => {
-                        self.tones_loaded = false;
-                        self.ensure_tones_loaded(backend);
-                    }
-                    CreateAiToneAction::Cancelled => {}
-                }
-                self.tone_editor = None;
+            match editor.show(ui, is_busy, colors) {
+                Some(CreateAiToneAction::Save) => self.question = Some(AiQuestion::SaveTone),
+                Some(CreateAiToneAction::Delete) => self.question = Some(AiQuestion::DeleteTone),
+                Some(CreateAiToneAction::Cancelled) => self.tone_editor = None,
+                None => {}
             }
             return None;
         }
 
         if let Some(ref mut preview) = self.tone_preview {
-            if let Some(ev) = preview.show(ui, backend, colors) {
-                if matches!(
-                    ev,
-                    PreviewAiToneAction::Saved | PreviewAiToneAction::Removed
-                ) {
-                    self.tones_loaded = false;
-                    self.ensure_tones_loaded(backend);
+            match preview.show(ui, is_busy, colors) {
+                Some(PreviewAiToneAction::Toggle) => {
+                    self.question = Some(AiQuestion::TogglePreview);
                 }
-                self.tone_preview = None;
+                Some(PreviewAiToneAction::NextExample) => {
+                    self.question = Some(AiQuestion::NextExample);
+                }
+                Some(PreviewAiToneAction::Closed) => self.tone_preview = None,
+                None => {}
             }
             return None;
         }
@@ -560,9 +654,9 @@ impl ComposeAiBoxState {
             return None;
         }
 
-        if self.result.is_none() && self.error.is_none() && !self.source_text.text.trim().is_empty()
-        {
-            self.run_compose(backend);
+        let has_text = !self.source_text.text.trim().is_empty();
+        if !is_busy && self.result.is_none() && self.error.is_none() && has_text {
+            self.question = Some(AiQuestion::Compose);
         }
 
         let mut action = None;
@@ -602,6 +696,9 @@ impl ComposeAiBoxState {
             });
             ui.add_space(6.0);
 
+            if is_busy {
+                ui.disable();
+            }
             // 3 Mode tabs: Translate / Style / Fix
             let mut needs_run = false;
             ui.horizontal_wrapped(|ui| {
@@ -737,7 +834,7 @@ impl ComposeAiBoxState {
             }
 
             if needs_run {
-                self.run_compose(backend);
+                self.question = Some(AiQuestion::Compose);
             }
 
             ui.add_space(8.0);
@@ -836,7 +933,10 @@ impl ComposeAiBoxState {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.button("Regenerate").clicked() {
-                    self.run_compose(backend);
+                    self.question = Some(AiQuestion::Compose);
+                }
+                if is_busy {
+                    crate::boxes::waits::show_waiting_button(ui, colors);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(ref res) = self.result
@@ -857,7 +957,7 @@ impl ComposeAiBoxState {
             return None;
         }
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if over.back() {
             action = Some(ComposeAiBoxAction::Close);
         }
         action
@@ -872,10 +972,10 @@ impl ComposeAiBoxState {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateAiToneAction {
-    /// Custom tone created or updated on Telegram.
-    Saved(AiComposeTone),
-    /// Existing custom tone deleted (`aicompose.deleteTone`).
-    Deleted(i64),
+    /// The tone is to be created or updated.
+    Save,
+    /// The tone is to be deleted (`aicompose.deleteTone`).
+    Delete,
     /// Cancelled.
     Cancelled,
 }
@@ -930,7 +1030,9 @@ impl CreateAiToneBoxState {
 
     /// Validates and submits create/update via `backend`.
     pub fn submit(&mut self, backend: &mut dyn ComposeAiBackend) -> Result<AiComposeTone, String> {
-        validate_ai_tone_fields(&self.title, &self.prompt)?;
+        validate_ai_tone_fields(&self.title, &self.prompt).inspect_err(|unfit| {
+            self.error = Some(tg_app_core::user_error::box_error("AI style", unfit));
+        })?;
         let res = if let Some(ref existing) = self.editing {
             backend.update_ai_tone(
                 existing,
@@ -959,16 +1061,22 @@ impl CreateAiToneBoxState {
         }
     }
 
-    /// Renders the Create/Edit AI Tone modal.
+    /// Renders the Create/Edit AI Tone modal; while it is saved only Cancel and Escape work.
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        backend: &mut dyn ComposeAiBackend,
+        is_busy: bool,
         colors: &dyn Colors,
     ) -> Option<CreateAiToneAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_create_ai_tone_modal");
         let mut action = None;
+        let mut closes = false;
         let is_edit = self.editing.is_some();
         show_modal_card(ui, "tg_create_ai_tone_modal", 410.0, colors, |ui| {
+            if is_busy {
+                closes = cancel_row(ui, colors);
+                ui.disable();
+            }
             ui.label(
                 egui::RichText::new(if is_edit {
                     "Edit AI Style"
@@ -1057,24 +1165,16 @@ impl CreateAiToneBoxState {
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if let Some(ref existing) = self.editing.clone()
+                if is_edit
                     && ui
                         .button(egui::RichText::new("Delete").color(colors.attention_fg()))
                         .clicked()
                 {
-                    match backend.delete_ai_tone(existing) {
-                        Ok(()) => action = Some(CreateAiToneAction::Deleted(existing.id)),
-                        Err(err) => {
-                            self.error =
-                                Some(tg_app_core::user_error::box_error("compose ai", &err))
-                        }
-                    }
+                    action = Some(CreateAiToneAction::Delete);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if paint_accent_button(ui, if is_edit { "Save" } else { "Create" }, colors)
-                        && let Ok(saved) = self.submit(backend)
-                    {
-                        action = Some(CreateAiToneAction::Saved(saved));
+                    if paint_accent_button(ui, if is_edit { "Save" } else { "Create" }, colors) {
+                        action = Some(CreateAiToneAction::Save);
                     }
                     ui.add_space(8.0);
                     if ui.button("Cancel").clicked() {
@@ -1084,7 +1184,7 @@ impl CreateAiToneBoxState {
             });
         });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if closes || over.back() {
             action = Some(CreateAiToneAction::Cancelled);
         }
         action
@@ -1098,10 +1198,10 @@ impl CreateAiToneBoxState {
 /// Action emitted by [`PreviewAiToneBoxState::show`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewAiToneAction {
-    /// Style saved to user's list.
-    Saved,
-    /// Style removed from user's list.
-    Removed,
+    /// The style is to be added to the own ones, or taken away.
+    Toggle,
+    /// Another example is to be shown.
+    NextExample,
     /// Closed.
     Closed,
 }
@@ -1210,15 +1310,21 @@ impl PreviewAiToneBoxState {
         }
     }
 
-    /// Renders the Preview AI Tone modal.
+    /// Renders the Preview AI Tone modal; while the server is asked only Close and Escape work.
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        backend: &mut dyn ComposeAiBackend,
+        is_busy: bool,
         colors: &dyn Colors,
     ) -> Option<PreviewAiToneAction> {
+        let over = tg_ui::over::Over::page(ui.ctx(), "tg_preview_ai_tone_modal");
         let mut action = None;
+        let mut closes = false;
         show_modal_card(ui, "tg_preview_ai_tone_modal", 400.0, colors, |ui| {
+            if is_busy {
+                closes = cancel_row(ui, colors);
+                ui.disable();
+            }
             ui.label(
                 egui::RichText::new(format!("{} {}", self.tone.emoji_label, self.tone.title))
                     .strong()
@@ -1270,7 +1376,7 @@ impl PreviewAiToneBoxState {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.small_button("Next Example").clicked() {
-                    self.load_next_example(backend);
+                    action = Some(PreviewAiToneAction::NextExample);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let btn_label = if self.installed {
@@ -1279,19 +1385,7 @@ impl PreviewAiToneBoxState {
                         "Add Style"
                     };
                     if paint_accent_button(ui, btn_label, colors) {
-                        match backend.save_ai_tone(&self.tone, self.installed) {
-                            Ok(()) => {
-                                action = Some(if self.installed {
-                                    PreviewAiToneAction::Removed
-                                } else {
-                                    PreviewAiToneAction::Saved
-                                });
-                            }
-                            Err(err) => {
-                                self.error =
-                                    Some(tg_app_core::user_error::box_error("compose ai", &err))
-                            }
-                        }
+                        action = Some(PreviewAiToneAction::Toggle);
                     }
                     ui.add_space(8.0);
                     if ui.button("Close").clicked() {
@@ -1301,7 +1395,7 @@ impl PreviewAiToneBoxState {
             });
         });
 
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if closes || over.back() {
             action = Some(PreviewAiToneAction::Closed);
         }
         action
@@ -1311,6 +1405,17 @@ impl PreviewAiToneBoxState {
 // ---------------------------------------------------------------------------
 // Shared modal shell helpers
 // ---------------------------------------------------------------------------
+
+/// The head of a card that is being saved: a turning circle, and the button that still works.
+pub(crate) fn cancel_row(ui: &mut Ui, colors: &dyn Colors) -> bool {
+    ui.horizontal(|ui| {
+        crate::boxes::waits::show_waiting_button(ui, colors);
+        let button = |ui: &mut Ui| ui.button(tr::lng_cancel()).clicked();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), button)
+            .inner
+    })
+    .inner
+}
 
 pub(crate) fn show_modal_card(
     ui: &mut Ui,

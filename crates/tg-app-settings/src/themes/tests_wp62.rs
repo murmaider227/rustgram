@@ -724,13 +724,7 @@ fn unique_gift_chat_theme_picker_kittest_selects_paginates_and_dispatches_rpc() 
         .build_ui_state(
             |ui, st: &mut HarnessState| {
                 let pal = st.tm.palette().clone();
-                let out = st.picker.show_with_backend(
-                    ui,
-                    &mut st.bg,
-                    false,
-                    &pal,
-                    Some(st.backend.as_ref()),
-                );
+                let out = st.picker.show(ui, &mut st.bg, false, &pal);
                 if let Some((peer_id, choice)) = out.applied_choice {
                     let _ = st.backend.set_chat_theme(peer_id, &choice);
                     st.last_applied = Some((peer_id, choice));
@@ -823,7 +817,11 @@ fn share_theme_picker_kittest_selects_backdrop_updates_preview_and_dispatches_rp
         .build_ui_state(
             |ui, st: &mut ShareHarnessState| {
                 let pal = st.tm.palette().clone();
-                st.picker.show(ui, &pal, &[], Some(st.backend.as_ref()));
+                let out = st.picker.show(ui, &pal, &[], true);
+                if let Some((peer_id, choice)) = out.applied {
+                    let result = st.backend.set_share_theme(peer_id, &choice);
+                    st.picker.saved(peer_id, &choice, result.is_ok());
+                }
             },
             state,
         );

@@ -384,6 +384,7 @@ fn drain_changes(rx: &mut broadcast::Receiver<ChangeEvent>) -> Vec<ChangeEvent> 
 
 #[test]
 fn returned_updates_applied_once_advances_pts_and_covers_all_cases() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, runtime, mut live) = build_harness(100, 1);
     let user_peer = PeerId::from_user(201);
     let data_user_peer = DataPeerId::from_user(DataUserId(201));
@@ -827,6 +828,7 @@ fn returned_updates_applied_once_advances_pts_and_covers_all_cases() {
 
 #[test]
 fn edit_message_message_not_modified_after_retry_syncs_difference_and_converges() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, _runtime, mut live) = build_harness(200, 1);
     let user_peer = PeerId::from_user(201);
     let data_user_peer = DataPeerId::from_user(DataUserId(201));

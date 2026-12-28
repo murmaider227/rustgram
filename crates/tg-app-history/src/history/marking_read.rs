@@ -64,7 +64,8 @@ pub fn window_marking_as_read(ctx: &egui::Context, covered: bool) -> bool {
 
 /// Time since the app's own last activity, kept in the egui context (`updateNonIdle`).
 fn app_idle_time(ctx: &egui::Context, active: bool) -> Duration {
-    let id = egui::Id::unique("tg_history_last_non_idle");
+    // Of each window: with two of them the focus would change all the time.
+    let id = egui::Id::unique("tg_history_last_non_idle").with(ctx.viewport_id());
     let now = std::time::Instant::now();
     let focused = ctx.input(|i| i.focused);
     let last = ctx.data_mut(|d| {
@@ -102,6 +103,37 @@ pub const fn unread_item_shown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The main window has not the focus while a separate one has it: that is no activity.
+    #[test]
+    fn two_windows_do_not_keep_each_other_awake() {
+        let ctx = egui::Context::default();
+        let away = Duration::from_millis(60);
+        let mut idle = Duration::ZERO;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                focused: true,
+                ..egui::RawInput::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                idle = app_idle_time(ui.ctx(), false);
+            });
+            out.textures_delta.clear();
+            let chat = egui::ViewportId::from_hash_of("chat");
+            let other = egui::RawInput {
+                viewport_id: chat,
+                viewports: std::iter::once((chat, egui::ViewportInfo::default())).collect(),
+                focused: false,
+                ..egui::RawInput::default()
+            };
+            let mut out = ctx.run_ui(other, |ui| {
+                let _ = app_idle_time(ui.ctx(), false);
+            });
+            out.textures_delta.clear();
+            std::thread::sleep(away);
+        }
+        assert!(idle >= away, "{idle:?}");
+    }
 
     fn present() -> WindowReadState {
         WindowReadState {
@@ -148,7 +180,8 @@ mod tests {
             app_idle_time(&ctx, false) < Duration::from_secs(1),
             "first frame is active"
         );
-        let id = egui::Id::unique("tg_history_last_non_idle");
+        // Of each window: with two of them the focus would change all the time.
+        let id = egui::Id::unique("tg_history_last_non_idle").with(ctx.viewport_id());
         let long_ago = std::time::Instant::now()
             .checked_sub(Duration::from_secs(120))
             .expect("clock");

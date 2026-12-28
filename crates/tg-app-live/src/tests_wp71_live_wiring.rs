@@ -233,7 +233,7 @@ fn make_live_session() -> (tokio::runtime::Runtime, FakeRpcClient, LiveSession) 
     (rt, rpc, live)
 }
 
-fn make_tl_photo(id: i64, access_hash: i64, file_reference: Vec<u8>) -> tl_enums::Photo {
+pub(super) fn make_tl_photo(id: i64, access_hash: i64, file_reference: Vec<u8>) -> tl_enums::Photo {
     tl_enums::Photo::Photo(tl_types::Photo {
         has_stickers: true,
         id,
@@ -291,7 +291,7 @@ fn make_empty_peer_settings() -> tl_enums::PeerSettings {
     })
 }
 
-fn make_tl_user_full(
+pub(super) fn make_tl_user_full(
     id: i64,
     profile_photo: Option<tl_enums::Photo>,
     personal_photo: Option<tl_enums::Photo>,
@@ -918,6 +918,7 @@ fn wp71_delete_participant_reactions_strips_only_target_participant_in_target_pe
 
 #[test]
 fn wp71_profile_saved_music_triggers_get_saved_music_ids_with_30s_throttle() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, live) = make_live_session();
     let other_peer = from_data_peer(DataPeerId::from_user(DataUserId(PEER_UID)));
 
@@ -989,6 +990,7 @@ fn wp71_profile_saved_music_triggers_get_saved_music_ids_with_30s_throttle() {
 
 #[test]
 fn wp71_bots_single_attach_menu_bot_lookup_triggers_get_attach_menu_bot() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = make_live_session();
 
     let make_bot_reply = |bot_id: i64, name: &str| {
@@ -1084,6 +1086,7 @@ fn wp71_payments_premium_promo_event_sends_no_app_log() {
 
 #[test]
 fn wp71_contact_statuses_periodic_reconnect_and_privacy_hooks_trigger_get_statuses() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
 
     let status_reply = |expires: i32| {
@@ -1148,8 +1151,10 @@ fn wp71_contact_statuses_periodic_reconnect_and_privacy_hooks_trigger_get_status
         tl_fns::contacts::GetStatuses::CONSTRUCTOR_ID,
         &status_reply(1_750_001_200),
     );
-    SettingsBackend::set_privacy_rule(&mut live, PrivacyKey::LastSeen, PrivacyRule::default())
-        .expect("accepted");
+    crate::window_waits::in_background(|| {
+        SettingsBackend::set_privacy_rule(&mut live, PrivacyKey::LastSeen, PrivacyRule::default())
+    })
+    .expect("accepted");
     assert_eq!(
         rpc.recorded_of(tl_fns::contacts::GetStatuses::CONSTRUCTOR_ID)
             .len(),
@@ -1200,6 +1205,7 @@ fn wp71_emoji_keyword_lookup_triggers_get_emoji_keywords_languages_with_ttl() {
         )],
     );
     let _ = ChatHelpersBackend::search_emoji(&mut live, "smile");
+    assert!(live.wait_for_lists(std::time::Duration::from_secs(20)));
     assert_eq!(
         rpc.recorded_of(tl_fns::messages::GetEmojiKeywordsLanguages::CONSTRUCTOR_ID)
             .len(),
@@ -1225,6 +1231,7 @@ fn wp71_emoji_keyword_lookup_triggers_get_emoji_keywords_languages_with_ttl() {
         )],
     );
     let _ = ChatHelpersBackend::search_emoji_suggestions(&mut live, "star", false);
+    assert!(live.wait_for_lists(std::time::Duration::from_secs(20)));
     assert_eq!(
         rpc.recorded_of(tl_fns::messages::GetEmojiKeywordsLanguages::CONSTRUCTOR_ID)
             .len(),
@@ -1234,6 +1241,7 @@ fn wp71_emoji_keyword_lookup_triggers_get_emoji_keywords_languages_with_ttl() {
 
 #[test]
 fn wp71_visible_messages_reactions_poll_triggers_get_messages_reactions_with_20s_throttle() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, live) = make_live_session();
     let ch_data = DataPeerId::from_channel(ChannelId(CHANNEL_ID));
     let ch_peer = from_data_peer(ch_data);

@@ -469,25 +469,118 @@ fn open_dialog_menu(harness: &mut Harness<'static, AppTestState>, peer: PeerId) 
 fn wp74i_dialog_dates_follow_format_dialogs_date() {
     let now = LocalDateTime::new(2026, 11, 22, 7, 0, 0);
     assert_eq!(
-        format_localized_dialogs_date(LocalDateTime::new(2026, 11, 22, 6, 5, 0), now, true),
+        format_localized_dialogs_date(LocalDateTime::new(2026, 11, 22, 6, 5, 0), now),
         "6:05",
         "QLocale::ShortFormat: no leading zero on the hour"
     );
     assert_eq!(
-        format_localized_dialogs_date(LocalDateTime::new(2026, 11, 21, 22, 40, 0), now, true),
+        format_localized_dialogs_date(LocalDateTime::new(2026, 11, 21, 22, 40, 0), now),
         "22:40",
         "yesterday 22:40 is within 20 hours of 07:00: time, not weekday"
     );
-    let three_days =
-        format_localized_dialogs_date(LocalDateTime::new(2026, 11, 19, 9, 0, 0), now, true);
+    let three_days = format_localized_dialogs_date(LocalDateTime::new(2026, 11, 19, 9, 0, 0), now);
     assert!(
         !three_days.contains(':') && !three_days.contains('.'),
         "within a week: weekday name, got {three_days}"
     );
+    // A system with a 12-hour clock.
+    let format = tg_history::time_format::TimeFormat::new("h:mm tt", "M/d/yy");
+    tg_history::time_format::set_for_test(Some(format));
     assert_eq!(
-        format_localized_dialogs_date(LocalDateTime::new(2026, 11, 22, 6, 5, 0), now, false),
+        format_localized_dialogs_date(LocalDateTime::new(2026, 11, 22, 6, 5, 0), now),
         "6:05 AM"
     );
+    assert_eq!(
+        format_localized_dialogs_date(LocalDateTime::new(2025, 3, 2, 6, 5, 0), now),
+        "3/2/25"
+    );
+    tg_history::time_format::set_for_test(None);
+}
+
+/// Texts on screen with their places.
+fn painted_texts(shape: &egui::Shape, found: &mut Vec<(Rect, String)>) {
+    match shape {
+        egui::Shape::Text(text) => {
+            let rect = text.galley.rect.translate(text.pos.to_vec2());
+            found.push((rect, text.galley.text().to_owned()));
+        }
+        egui::Shape::Vec(shapes) => {
+            for shape in shapes {
+                painted_texts(shape, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_clock(text: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    let Some((hour, minute)) = text.split_once(':') else {
+        return false;
+    };
+    digits(hour) && digits(minute) && minute.len() == 2
+}
+
+#[test]
+fn the_time_format_of_the_system_changes_while_a_chat_is_open() {
+    let mut app = build_harness(AppTestState::main_workspace(), WORKSPACE_SIZE);
+    settle_layout(&mut app);
+    let texts = |app: &Harness<'static, AppTestState>| {
+        let mut found = Vec::new();
+        for shape in &app.output().shapes {
+            painted_texts(&shape.shape, &mut found);
+        }
+        found
+    };
+    let before: Vec<_> = texts(&app).into_iter().filter(|t| is_clock(&t.1)).collect();
+    let list_right = app.state().controller.session().map(|s| s.layout());
+    let list_right = list_right.expect("session");
+    let list_right = (list_right.filters_width + list_right.dialogs_width) as f32;
+    let in_list = |texts: &[(Rect, String)]| {
+        let of_list = texts.iter().filter(|t| t.0.right() < list_right);
+        of_list.count()
+    };
+    assert!(in_list(&before) > 0 && in_list(&before) < before.len());
+
+    let format = tg_history::time_format::TimeFormat::new("h:mm tt", "M/d/yy");
+    tg_history::time_format::set_for_test(Some(format));
+    step_frames(&mut app, 3);
+    let after = texts(&app);
+    assert_eq!(after.iter().filter(|t| is_clock(&t.1)).count(), 0);
+    let clocks: Vec<_> = after
+        .iter()
+        .filter(|t| {
+            t.1.strip_suffix(" AM")
+                .or(t.1.strip_suffix(" PM"))
+                .is_some_and(is_clock)
+        })
+        .collect();
+    assert_eq!(clocks.len(), before.len());
+    // The rest makes room for them: a time is over no other text, and inside its bubble.
+    for (rect, text) in &clocks {
+        let over = after.iter().find(|(other, said)| {
+            said != text
+                && !said.trim().is_empty()
+                && other.shrink(1.0).intersects(rect.shrink(1.0))
+        });
+        assert!(over.is_none(), "{text} at {rect:?} over {over:?}");
+    }
+    let history = app.state_mut().controller.main_widget_mut().history_mut();
+    let list = history.list();
+    let bubbles: Vec<Rect> = list
+        .messages()
+        .iter()
+        .filter_map(|m| list.last_painted_bubble_rect(m.id))
+        .collect();
+    let of_chat = clocks.iter().filter(|t| t.0.left() > list_right);
+    for (rect, text) in of_chat {
+        let holds = |bubble: &Rect| bubble.contains_rect(rect.shrink(1.0));
+        assert!(
+            bubbles.iter().any(holds),
+            "{text} at {rect:?} in {bubbles:?}"
+        );
+    }
+    tg_history::time_format::set_for_test(None);
 }
 
 // ── 5. Search highlight ──────────────────────────────────────────────────────────────────────

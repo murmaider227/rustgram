@@ -220,7 +220,7 @@ fn make_live_session() -> (tokio::runtime::Runtime, FakeRpcClient, LiveSession) 
     (rt, rpc, live)
 }
 
-fn make_sticker_doc(
+pub(super) fn make_sticker_doc(
     id: i64,
     access_hash: i64,
     alt: &str,
@@ -268,7 +268,7 @@ fn make_sticker_doc(
     })
 }
 
-fn make_raw_set(
+pub(super) fn make_raw_set(
     id: i64,
     access_hash: i64,
     title: &str,
@@ -541,6 +541,7 @@ fn search_emoji_sticker_sets_exact_tl_bytes_not_modified_and_hydration() {
 
 #[test]
 fn get_old_featured_stickers_pagination_exact_tl_bytes_and_not_modified() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, live) = make_live_session();
     let cover1 = make_sticker_doc(9001, 19001, "🦊", 951, false);
     let set1 = make_raw_set(951, 9510, "Old Pack 1", "old_pack_1", 20, false, false);
@@ -643,6 +644,7 @@ fn get_old_featured_stickers_pagination_exact_tl_bytes_and_not_modified() {
 
 #[test]
 fn clear_recent_stickers_exact_tl_bytes_and_local_store_cleanup() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, mut live) = make_live_session();
 
     // Seed cloud recent stickers via `messages.getRecentStickers`.
@@ -693,6 +695,7 @@ fn clear_recent_stickers_exact_tl_bytes_and_local_store_cleanup() {
 
 #[test]
 fn get_attached_stickers_photo_document_and_session_message_resolution() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, live) = make_live_session();
 
     // Seed a photo message and a document message in Session for `AttachedStickersMedia::Message`.
@@ -874,6 +877,7 @@ fn get_attached_stickers_photo_document_and_session_message_resolution() {
 
 #[test]
 fn get_emoji_keywords_languages_exact_tl_bytes_and_ttl_cache() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, live) = make_live_session();
     rpc.enqueue_ok(
         tl_fns::messages::GetEmojiKeywordsLanguages::CONSTRUCTOR_ID,
@@ -935,6 +939,7 @@ fn get_emoji_keywords_languages_exact_tl_bytes_and_ttl_cache() {
 
 #[test]
 fn default_emoji_catalogs_all_four_rpcs_exact_tl_bytes_not_modified_and_error_reset() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, live) = make_live_session();
 
     let cases: [(DefaultEmojiCatalogKind, u32, i64, Vec<i64>); 4] = [
@@ -1039,6 +1044,7 @@ fn default_emoji_catalogs_all_four_rpcs_exact_tl_bytes_not_modified_and_error_re
 
 #[test]
 fn get_messages_reactions_exact_tl_bytes_and_applies_updates_via_session_actor() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, live) = make_live_session();
     let ch_peer = DataPeerId::from_channel(ChannelId(CHANNEL_ID));
     let full_id = DataFullMsgId::new(ch_peer, DataMsgId(101));
@@ -1134,6 +1140,7 @@ fn get_messages_reactions_exact_tl_bytes_and_applies_updates_via_session_actor()
 
 #[test]
 fn get_default_tag_reactions_exact_tl_bytes_not_modified_and_error_reset() {
+    let _background = crate::window_waits::as_background();
     let (_rt, rpc, live) = make_live_session();
     let server_hash: i64 = 0x7777_8888_9999_0001;
 
@@ -1223,6 +1230,7 @@ fn get_default_tag_reactions_exact_tl_bytes_not_modified_and_error_reset() {
 
 #[test]
 fn paid_reaction_privacy_get_toggle_and_live_update_push() {
+    let _background = crate::window_waits::as_background();
     let (rt, rpc, mut live) = make_live_session();
 
     // 1. `messages.getPaidReactionPrivacy` returning `Anonymous`.

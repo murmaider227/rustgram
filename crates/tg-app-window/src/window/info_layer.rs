@@ -13,6 +13,7 @@ use tg_app_info::info::{InfoWrapEvent, InfoWrapWidget};
 use tg_ui::tg_style::st;
 use tg_ui::theme::Colors;
 
+use crate::window::main_widget::show_info_page;
 use crate::window::main_widget::{
     MainWidgetAction, SETTINGS_LAYER_MIN_WIDTH, SETTINGS_LAYER_WIDTH,
 };
@@ -58,7 +59,7 @@ pub fn render_info_layer(
     ui: &mut Ui,
     body: Rect,
     info: &mut InfoWrapWidget,
-    peer_id: PeerId,
+    (peer_id, tab): (PeerId, InfoTab),
     session: &mut SessionController,
     session_backend: &mut dyn AppSession,
     palette: &Palette,
@@ -70,9 +71,10 @@ pub fn render_info_layer(
     let radius = st::box_radius.0.clamp(0, 32) as u8;
     let area_id = Id::unique("tg_info_layer");
     let mut events = Vec::new();
-    let mut close = false;
+    let over = tg_ui::over::Over::page(&ctx, "tg_info_layer");
+    let mut close = over.back() && !info.go_back();
     info.set_layer_wrap(true);
-    info.set_peer(peer_id);
+    show_info_page(info, peer_id, tab, session_backend);
     Area::new(area_id)
         .order(Order::Middle)
         .fixed_pos(body.min)
@@ -95,7 +97,7 @@ pub fn render_info_layer(
                     theme_colors,
                 );
             });
-            close = backdrop.clicked()
+            close |= over.beside(backdrop.clicked())
                 && ctx
                     .input(|i| i.pointer.interact_pos())
                     .is_some_and(|p| !layer.contains(p));
@@ -111,6 +113,7 @@ pub fn render_info_layer(
         }
     }
     if close {
+        info.forget_root();
         close_info_layer(session);
     }
 }

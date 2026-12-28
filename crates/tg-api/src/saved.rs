@@ -8,7 +8,8 @@
 use tg_data::{
     ChannelId, FullMsgId, MsgId, MsgRange, PeerId, ReactionId, SAVED_LIST_FIRST_PER_PAGE,
     SAVED_LIST_PER_PAGE, SAVED_MESSAGES_PER_PAGE, SAVED_STALE_PER_REQUEST, SERVER_MAX_MSG_ID,
-    SavedDialogsOffset, SavedMessagesState, SavedReactionTagData, Session, TimeId,
+    SavedDialogsOffset, SavedMessagesState, SavedReactionTagData, SavedReactionTagsState, Session,
+    TimeId,
 };
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 
@@ -638,15 +639,21 @@ pub async fn get_saved_reaction_tags<C: RpcClient>(
         }
     };
 
-    match resp {
-        tl_enums::messages::SavedReactionTags::NotModified => {
-            session
-                .saved_reaction_tags_mut()
-                .mark_not_modified(sublist_peer);
-            Ok(false)
-        }
+    let modified = !matches!(resp, tl_enums::messages::SavedReactionTags::NotModified);
+    apply_saved_reaction_tags(session.saved_reaction_tags_mut(), sublist_peer, resp);
+    Ok(modified)
+}
+
+/// Puts the answer to `messages.getSavedReactionTags` into the store.
+pub fn apply_saved_reaction_tags(
+    store: &mut SavedReactionTagsState,
+    sublist_peer: Option<PeerId>,
+    answer: tl_enums::messages::SavedReactionTags,
+) {
+    match answer {
+        tl_enums::messages::SavedReactionTags::NotModified => store.mark_not_modified(sublist_peer),
         tl_enums::messages::SavedReactionTags::SavedReactionTags(data) => {
-            let tags: Vec<SavedReactionTagData> = data
+            let tags = data
                 .tags
                 .into_iter()
                 .filter_map(|tl_enums::SavedReactionTag::SavedReactionTag(t)| {
@@ -658,10 +665,7 @@ pub async fn get_saved_reaction_tags<C: RpcClient>(
                     })
                 })
                 .collect();
-            session
-                .saved_reaction_tags_mut()
-                .apply_tags(sublist_peer, data.hash, tags);
-            Ok(true)
+            store.apply_tags(sublist_peer, data.hash, tags);
         }
     }
 }

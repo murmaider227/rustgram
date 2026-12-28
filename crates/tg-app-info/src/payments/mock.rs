@@ -38,8 +38,8 @@ use tg_payments::star_gifts::{
 };
 
 use crate::payments::backend::{
-    BoostsGiveawayBundle, CatalogGiftItem, CheckoutBundle, CreditsOverviewBundle, GiveawayInfoItem,
-    PaidMediaPreview, PaidReactionContext, PaidReactorEntry, PassportBackend,
+    BoostsGiveawayBundle, CatalogGiftItem, CheckoutBundle, CreditsOverviewBundle, GiftOrder,
+    GiveawayInfoItem, PaidMediaPreview, PaidReactionContext, PaidReactorEntry, PassportBackend,
     PassportSessionBundle, PassportUnlockResult, PassportVerificationChallenge,
     PaymentSubmitOutcome, PaymentsBackend, PremiumFeatureItem, PremiumInvoicePreview,
     PremiumPromoBundle, ReceivedGiftAction, ReceivedGiftItem, StarGiftsBundle, ValidatedInfoResult,
@@ -701,20 +701,21 @@ impl PaymentsBackend for MockPaymentsBackend {
         })
     }
 
-    fn send_star_gift(
-        &mut self,
-        gift_id: u64,
-        recipient: &str,
-        message: &str,
-        hide_name: bool,
-        include_upgrade: bool,
-    ) -> Result<String, String> {
-        let upgrade_note = if include_upgrade {
+    fn send_star_gift(&mut self, order: &GiftOrder) -> Result<String, String> {
+        let GiftOrder {
+            gift_id,
+            recipient,
+            message,
+            hide_name,
+            include_upgrade,
+            ..
+        } = order;
+        let upgrade_note = if *include_upgrade {
             " + upgrade pre-paid"
         } else {
             ""
         };
-        let anon_note = if hide_name { " (anonymous)" } else { "" };
+        let anon_note = if *hide_name { " (anonymous)" } else { "" };
         let msg_note = if message.trim().is_empty() {
             String::new()
         } else {
@@ -733,7 +734,7 @@ impl PaymentsBackend for MockPaymentsBackend {
         if let Some(item) = self
             .received_gifts
             .iter_mut()
-            .find(|g| g.saved.info.id == gift_id)
+            .find(|g| g.saved.is_called(gift_id))
         {
             match action {
                 ReceivedGiftAction::TogglePin => {
@@ -783,7 +784,7 @@ impl PaymentsBackend for MockPaymentsBackend {
         if let Some(item) = self
             .received_gifts
             .iter()
-            .find(|g| g.saved.info.id == gift_id)
+            .find(|g| g.saved.is_called(gift_id))
         {
             return Ok(format!(
                 "Placeholder: Transfer \"{}\" to {cleaned} is disabled in demo mode.",
@@ -1519,6 +1520,7 @@ impl PassportBackend for MockPassportBackend {
             has_recovery: true,
             has_secure_values: true,
             form: self.form.clone(),
+            number: 0,
         })
     }
 

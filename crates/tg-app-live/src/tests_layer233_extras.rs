@@ -597,6 +597,7 @@ fn live_todo_create_edit_toggle_batch_and_append() {
 
 #[test]
 fn live_sponsored_messages_view_click_report_and_premium_hide_ads() {
+    let _background = crate::window_waits::as_background();
     let (mut live, rpc) = make_live_session(true);
     let channel = PeerId::from_channel(3001);
     assert!(live.as_layer233_extras().is_some());
@@ -725,6 +726,7 @@ fn live_sponsored_messages_view_click_report_and_premium_hide_ads() {
 
 #[test]
 fn live_sponsored_report_maps_premium_required_error() {
+    let _background = crate::window_waits::as_background();
     let (mut live, rpc) = make_live_session(false);
     rpc.enqueue_err(
         tl_fns::messages::ReportSponsoredMessage::CONSTRUCTOR_ID,
@@ -746,6 +748,7 @@ fn live_sponsored_report_maps_premium_required_error() {
 
 #[test]
 fn live_factcheck_batched_get_edit_and_delete() {
+    let _background = crate::window_waits::as_background();
     let (mut live, rpc) = make_live_session(true);
     let channel = PeerId::from_channel(3001);
 
@@ -835,6 +838,7 @@ fn live_factcheck_batched_get_edit_and_delete() {
 
 #[test]
 fn live_monoforum_sublists_history_send_and_suggest_approval() {
+    let _background = crate::window_waits::as_background();
     let (mut live, rpc) = make_live_session(true);
     let mf_peer = PeerId::from_channel(3099);
     let mira = PeerId::from_user(1001);

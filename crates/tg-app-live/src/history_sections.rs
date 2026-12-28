@@ -34,7 +34,7 @@ use tracing::debug;
 use crate::background_edits::Edit;
 use crate::background_sends::{MediaSend, MediaSource, action_place};
 use crate::bridge::LiveBridgeState;
-use crate::chat_actions::{Change, Lane, Thing, ask_updates};
+use crate::chat_actions::{Answer, Change, Lane, Thing, ask_updates};
 use crate::chat_list_actions::changed;
 use crate::convert::{
     avatar_rgb_for_color_index, data_text_to_ui_text, from_data_msg, from_data_peer,
@@ -42,7 +42,9 @@ use crate::convert::{
     now_unix_i32, peer_display_title, to_data_msg, to_data_peer, ui_text_to_data_text,
     ui_text_to_tl_entities,
 };
+use crate::list_loads::Wanted;
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::preview_text::peer_real_name;
 use crate::section_sends::{SectionText, SentContent, SentInSection};
 use crate::session::LiveSession;
 use crate::upload::SendMediaOptions;
@@ -63,6 +65,7 @@ use tg_session::LaneRequest;
 
 /// Default timeout for synchronous history-section RPCs.
 const SECTIONS_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const CREATE_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Default page limit for `messages.getReplies`, `messages.getSavedHistory`, etc.
 const SECTION_HISTORY_LIMIT: i32 = 50;
@@ -173,11 +176,16 @@ impl AdminLogCacheKey {
     }
 }
 
+/// The name of a part of the admin log for [`LiveSession::load_named`].
+fn admin_log_name((peer_id, key): &(PeerId, AdminLogCacheKey)) -> String {
+    format!("admin log {} {key:?}", peer_id.0)
+}
+
 #[path = "list_pages.rs"]
 mod list_pages;
 #[path = "place_pages.rs"]
 mod place_pages;
-pub(crate) use list_pages::{lists_skipped, topic_changed};
+pub(crate) use list_pages::{lists_skipped, message_edited, topic_changed};
 pub(crate) use place_pages::{message_added, message_deleted, message_unheard, messages_skipped};
 use tg_app_core::history::places::PageAt;
 
@@ -204,7 +212,8 @@ struct LiveHistorySectionsState {
     discussion_threads: HashMap<(PeerId, MsgId), DiscussionThreadMeta>,
     // Admin log
     admin_log_cache: HashMap<(PeerId, AdminLogCacheKey), Vec<AdminLogEntry>>,
-    admin_log_admins_loaded: HashSet<PeerId>,
+    /// Counts [`LiveSession::invalidate_admin_log_cache`].
+    admin_log_changes: u64,
     admin_log_admins: HashMap<PeerId, Vec<AdminLogAdmin>>,
     // Saved messages sublists
     saved_sublists_loaded: HashSet<PeerId>,
@@ -241,7 +250,7 @@ impl LiveHistorySectionsState {
             scheduled_messages: HashMap::new(),
             discussion_threads: HashMap::new(),
             admin_log_cache: HashMap::new(),
-            admin_log_admins_loaded: HashSet::new(),
+            admin_log_changes: 0,
             admin_log_admins: HashMap::new(),
             saved_sublists_loaded: HashSet::new(),
             saved_sublists: HashMap::new(),
@@ -441,6 +450,30 @@ where
         let mut guard = arc.write().await;
         f(&mut guard)
     })
+}
+
+/// Whether a topic is shown as closed.
+fn topic_is_closed(live: &LiveSession, peer_id: PeerId, id: MsgId) -> Option<bool> {
+    let state = sections_state_for(live);
+    let state = state.lock().ok()?;
+    let topics = state.forum_topics.get(&peer_id)?;
+    let topic = topics.iter().find(|t| t.root_id == id)?;
+    Some(topic.is_closed)
+}
+
+fn show_topic_closed(live: &LiveSession, peer_id: PeerId, id: MsgId, closed: bool) {
+    let (peer, topic_id) = (to_data_peer(peer_id), to_data_msg(id));
+    write_session(live, |session| {
+        if let Some(topic) = session.ensure_forum(peer).topics.get_mut(&topic_id) {
+            topic.closed = closed;
+        }
+    });
+    if let Ok(mut state) = sections_state_for(live).lock()
+        && let Some(topics) = state.forum_topics.get_mut(&peer_id)
+        && let Some(topic) = topics.iter_mut().find(|t| t.root_id == id)
+    {
+        topic.is_closed = closed;
+    }
 }
 
 fn invoke_rpc<R>(live: &LiveSession, req: R) -> Result<R::Return, String>
@@ -1055,12 +1088,9 @@ impl LiveSession {
             .map(|g| g.forum_topic_icons_loaded)
             .unwrap_or(true);
         if !already_loaded {
-            if let Ok(mut guard) = state.lock() {
-                guard.forum_topic_icons_loaded = true;
-            }
-            if let Err(err) = self.refresh_forum_topic_icons() {
-                debug!(error = %err, "messages.getStickerSet(EmojiDefaultTopicIcons) failed");
-            }
+            self.load_named("icons of topics", |live| {
+                live.refresh_forum_topic_icons().map(drop)
+            });
         }
         let cached = state
             .lock()
@@ -1416,7 +1446,11 @@ impl LiveSession {
             random_id,
             send_as: None,
         };
-        let updates = invoke_rpc(self, req)?;
+        // A second try after no answer would make a second topic: this one waits longer.
+        let rpc = self.runtime().rpc().clone();
+        let updates = block_on_runtime(self.runtime().tokio_handle(), async move {
+            with_rpc_timeout(CREATE_RPC_TIMEOUT, async move { rpc.invoke(&req).await }).await
+        })?;
         let created_id = extract_created_topic_id(&updates).unwrap_or(MsgId(0));
 
         write_session(self, |session| {
@@ -1470,33 +1504,26 @@ impl LiveSession {
         topic_root_id: MsgId,
         edit: ForumTopicEdit,
     ) -> Result<ForumTopic, String> {
-        if input_peer(self, peer_id).is_none() {
+        let Some(peer) = input_peer(self, peer_id) else {
             return Err("Forum peer not found in session.".to_owned());
-        }
+        };
         let is_general = topic_root_id == FORUM_GENERAL_TOPIC_ID;
         let effective_icon_emoji_id = if is_general { None } else { edit.icon_emoji_id };
         let data_peer = to_data_peer(peer_id);
         let data_topic_id = to_data_msg(topic_root_id);
-        let api_edit = tg_api::forum::ForumTopicEdit {
+        let request = tl_fns::messages::EditForumTopic {
+            peer,
+            topic_id: topic_root_id.0,
             title: edit.title.clone(),
             icon_emoji_id: effective_icon_emoji_id,
             closed: edit.closed,
             hidden: edit.hidden,
         };
-        let rpc = self.runtime().rpc().clone();
-        let session_arc = Arc::clone(self.runtime().session());
-        let updates_opt = block_on_runtime(self.runtime().tokio_handle(), async move {
-            let fut = async move {
-                let session = session_arc.read().await;
-                tg_api::forum::edit_forum_topic(&rpc, &session, data_peer, data_topic_id, api_edit)
-                    .await
-            };
-            match tokio::time::timeout(SECTIONS_RPC_TIMEOUT, fut).await {
-                Ok(Ok(val)) => Ok(val),
-                Ok(Err(err)) => Err(err.to_string()),
-                Err(_) => Err("RPC timed out".to_owned()),
-            }
-        })?;
+        let updates_opt = match invoke_rpc(self, request) {
+            Ok(updates) => Some(updates),
+            Err(error) if error.contains("TOPIC_NOT_MODIFIED") => None,
+            Err(error) => return Err(error),
+        };
 
         let state = sections_state_for(self);
         write_session(self, |session| {
@@ -1585,28 +1612,43 @@ impl LiveSession {
         peer_id: PeerId,
         topic_root_id: MsgId,
     ) -> Result<bool, String> {
-        let state = sections_state_for(self);
-        let current = state
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.forum_topics
-                    .get(&peer_id)?
-                    .iter()
-                    .find(|t| t.root_id == topic_root_id)
-                    .map(|t| t.is_closed)
-            })
-            .unwrap_or(false);
+        let current = topic_is_closed(self, peer_id, topic_root_id).unwrap_or(false);
         let next = !current;
-        let updated = self.edit_forum_topic(
-            peer_id,
-            topic_root_id,
-            ForumTopicEdit {
-                closed: Some(next),
-                ..ForumTopicEdit::default()
+        let Some(input) = input_peer(self, peer_id) else {
+            return Err("Forum peer not found in session.".to_owned());
+        };
+        let peer = to_data_peer(peer_id);
+        let _click = self.chat_actions.click();
+        let show = move |live: &Self, closed: bool| {
+            show_topic_closed(live, peer_id, topic_root_id, closed);
+        };
+        let request = tl_fns::messages::EditForumTopic {
+            peer: input,
+            topic_id: topic_root_id.0,
+            title: None,
+            icon_emoji_id: None,
+            closed: Some(next),
+            hidden: None,
+        };
+        let change = Change::new(
+            Lane::Chat(peer),
+            ChatAction::CloseTopic,
+            move |live| show(live, next),
+            move |live| {
+                if topic_is_closed(live, peer_id, topic_root_id) == Some(next) {
+                    show(live, current);
+                }
             },
-        )?;
-        Ok(updated.is_closed)
+            move |live| async move {
+                match ask_updates(live, request).await {
+                    // It is so already.
+                    Err(error) if error.contains("TOPIC_NOT_MODIFIED") => Ok(Answer::Done),
+                    answer => answer,
+                }
+            },
+        );
+        self.act(change.of(Thing::TopicClosed(peer, topic_root_id)));
+        Ok(next)
     }
 
     /// Explicitly pins or unpins a forum topic via `messages.updatePinnedForumTopic`.
@@ -2322,30 +2364,46 @@ impl LiveSession {
         peer_id: PeerId,
         filter: &AdminLogFilter,
     ) -> Vec<AdminLogEntry> {
-        let state = sections_state_for(self);
-        let cache_key = (peer_id, AdminLogCacheKey::from_filter(filter));
-        if let Ok(g) = state.lock()
-            && let Some(cached) = g.admin_log_cache.get(&cache_key)
-        {
-            return cached.clone();
-        }
-
-        let Some(channel) = input_channel(self, peer_id) else {
-            return Vec::new();
-        };
-
         // Explicit empty admin list means "no admin matches" (matches `AdminLogFilter::matches`).
         if filter.admin_ids.as_deref() == Some(&[]) {
             return Vec::new();
         }
+        let key = (peer_id, AdminLogCacheKey::from_filter(filter));
+        if self.shown_admin_log(&key).is_none() {
+            let filter = filter.clone();
+            let name = admin_log_name(&key);
+            self.load_named(name, move |live| live.load_admin_log(peer_id, &filter));
+        }
+        self.shown_admin_log(&key).unwrap_or_default()
+    }
 
-        let events_filter = filter.flags.and_then(|f| {
-            if f.is_all() {
-                None
-            } else {
-                Some(admin_log_flags_to_tl(f))
-            }
-        });
+    fn shown_admin_log(&self, key: &(PeerId, AdminLogCacheKey)) -> Option<Vec<AdminLogEntry>> {
+        let state = sections_state_for(self);
+        let state = state.lock().ok()?;
+        state.admin_log_cache.get(key).cloned()
+    }
+
+    /// Whether the entries for `filter` are on their way.
+    pub(crate) fn admin_log_state_live(
+        &self,
+        peer_id: PeerId,
+        filter: &AdminLogFilter,
+    ) -> ListState {
+        let key = (peer_id, AdminLogCacheKey::from_filter(filter));
+        self.list_loads.state(Wanted::Named(admin_log_name(&key)))
+    }
+
+    fn load_admin_log(&self, peer_id: PeerId, filter: &AdminLogFilter) -> Result<(), String> {
+        let state = sections_state_for(self);
+        let count = |state: &Mutex<LiveHistorySectionsState>| {
+            state.lock().map_or(0, |state| state.admin_log_changes)
+        };
+        let changes = count(&state);
+        let channel =
+            input_channel(self, peer_id).ok_or_else(|| "The channel is not here.".to_owned())?;
+        let events_filter = filter
+            .flags
+            .and_then(|f| (!f.is_all()).then(|| admin_log_flags_to_tl(f)));
         let admins = filter.admin_ids.as_ref().map(|ids| {
             read_session(self, |session| {
                 ids.iter()
@@ -2357,7 +2415,6 @@ impl LiveSession {
                     .collect::<Vec<_>>()
             })
         });
-
         let req = tl_fns::channels::GetAdminLog {
             channel,
             q: filter.search_query.trim().to_owned(),
@@ -2367,26 +2424,20 @@ impl LiveSession {
             min_id: 0,
             limit: SECTION_LIST_LIMIT,
         };
-        let entries = match invoke_rpc(self, req) {
-            Ok(tl_enums::channels::AdminLogResults::AdminLogResults(res)) => {
-                write_session(self, |session| {
-                    apply_tl_users_and_chats(session, &res.users, &res.chats);
-                    res.events
-                        .iter()
-                        .map(|ev| admin_log_event_from_tl(session, ev))
-                        .collect::<Vec<_>>()
-                })
-            }
-            Err(err) => {
-                debug!(peer = peer_id.0, error = %err, "channels.getAdminLog failed");
-                Vec::new()
-            }
-        };
-
-        if let Ok(mut g) = state.lock() {
-            g.admin_log_cache.insert(cache_key, entries.clone());
+        let tl_enums::channels::AdminLogResults::AdminLogResults(res) = invoke_rpc(self, req)?;
+        let entries = write_session(self, |session| {
+            apply_tl_users_and_chats(session, &res.users, &res.chats);
+            let entry = |event| admin_log_event_from_tl(session, event);
+            res.events.iter().map(entry).collect::<Vec<_>>()
+        });
+        // Something was done meanwhile: the next read asks again.
+        if count(&state) == changes
+            && let Ok(mut state) = state.lock()
+        {
+            let key = (peer_id, AdminLogCacheKey::from_filter(filter));
+            state.admin_log_cache.insert(key, entries);
         }
-        entries
+        Ok(())
     }
 
     /// Loads channel administrators for the Admin Log Filter box via
@@ -2394,45 +2445,44 @@ impl LiveSession {
     #[must_use]
     pub fn admin_log_admins_live(&self, peer_id: PeerId) -> Vec<AdminLogAdmin> {
         let state = sections_state_for(self);
-        let first_request = state
-            .lock()
-            .is_ok_and(|mut g| g.admin_log_admins_loaded.insert(peer_id));
-        if first_request && let Some(channel) = input_channel(self, peer_id) {
-            let req = tl_fns::channels::GetParticipants {
-                channel,
-                filter: tl_enums::ChannelParticipantsFilter::ChannelParticipantsAdmins,
-                offset: 0,
-                limit: 200,
-                hash: 0,
-            };
-            match invoke_rpc(self, req) {
-                Ok(tl_enums::channels::ChannelParticipants::ChannelParticipants(cp)) => {
-                    let admins = write_session(self, |session| {
-                        apply_tl_users_and_chats(session, &cp.users, &cp.chats);
-                        cp.participants
-                            .iter()
-                            .filter_map(|p| channel_participant_to_admin(session, p))
-                            .collect::<Vec<_>>()
-                    });
-                    if let Ok(mut g) = state.lock() {
-                        g.admin_log_admins.insert(peer_id, admins);
-                    }
-                }
-                Ok(tl_enums::channels::ChannelParticipants::NotModified) => {}
-                Err(err) => {
-                    debug!(
-                        peer = peer_id.0,
-                        error = %err,
-                        "channels.getParticipants(Admins) failed"
-                    );
-                }
-            }
+        let shown = || {
+            let state = state.lock().ok()?;
+            state.admin_log_admins.get(&peer_id).cloned()
+        };
+        if shown().is_none() {
+            self.load_named(format!("admins of the log {}", peer_id.0), move |live| {
+                live.load_admin_log_admins(peer_id)
+            });
         }
-        state
-            .lock()
-            .ok()
-            .and_then(|g| g.admin_log_admins.get(&peer_id).cloned())
-            .unwrap_or_default()
+        shown().unwrap_or_default()
+    }
+
+    fn load_admin_log_admins(&self, peer_id: PeerId) -> Result<(), String> {
+        let channel =
+            input_channel(self, peer_id).ok_or_else(|| "The channel is not here.".to_owned())?;
+        let req = tl_fns::channels::GetParticipants {
+            channel,
+            filter: tl_enums::ChannelParticipantsFilter::ChannelParticipantsAdmins,
+            offset: 0,
+            limit: 200,
+            hash: 0,
+        };
+        let admins = match invoke_rpc(self, req)? {
+            tl_enums::channels::ChannelParticipants::ChannelParticipants(cp) => {
+                write_session(self, |session| {
+                    apply_tl_users_and_chats(session, &cp.users, &cp.chats);
+                    cp.participants
+                        .iter()
+                        .filter_map(|p| channel_participant_to_admin(session, p))
+                        .collect::<Vec<_>>()
+                })
+            }
+            tl_enums::channels::ChannelParticipants::NotModified => Vec::new(),
+        };
+        if let Ok(mut state) = sections_state_for(self).lock() {
+            state.admin_log_admins.insert(peer_id, admins);
+        }
+        Ok(())
     }
 
     /// Invalidates cached admin log entries for `peer_id`.
@@ -2440,7 +2490,8 @@ impl LiveSession {
         let state = sections_state_for(self);
         if let Ok(mut g) = state.lock() {
             g.admin_log_cache.retain(|(p, _), _| *p != peer_id);
-            g.admin_log_admins_loaded.remove(&peer_id);
+            g.admin_log_admins.remove(&peer_id);
+            g.admin_log_changes += 1;
         }
     }
 
@@ -3097,7 +3148,7 @@ impl LiveSession {
             session
                 .history(post)
                 .and_then(|h| h.draft(early))
-                .map(draft_from_data)
+                .map(|d| draft_from_data(session, post, d))
         });
         let Some(draft) =
             draft.filter(|_| self.draft_target(thread).0 != peer_id && !self.awaits_group(thread))
@@ -3189,6 +3240,7 @@ impl LiveSession {
                     }
                 });
 
+            let reply_to = self.reply_at_home(to_data_peer(target_peer), reply_to);
             let req = tl_fns::messages::SaveDraft {
                 no_webpage,
                 invert_media: false,
@@ -3224,6 +3276,12 @@ impl LiveSession {
     /// The text of `thread` went out: its draft goes here and on disk. The request that sent it
     /// carries `clear_draft`, which removes the server's copy.
     pub(crate) fn forget_sent_draft_live(&mut self, thread: ThreadKey) {
+        if self.local_drafts.on_the_way() > 0 {
+            // The text as a draft can reach the server after the message: it is taken back in the
+            // same queue (`ApiWrap::saveDraftsToCloud` cancels such a request).
+            self.save_thread_draft_as(thread, None, false);
+            return;
+        }
         drop(self.store_draft(thread, None, false));
         self.bridge_state().notify_ui();
     }
@@ -3282,7 +3340,7 @@ impl LiveSession {
         }
         write_session(self, |session| match draft {
             Some(d) => {
-                let data_draft = draft_to_data(d, top_msg_id, maybe_sent);
+                let data_draft = draft_to_data(session, data_peer, d, top_msg_id, maybe_sent);
                 let saved = local_drafts.set(session, data_peer, local_key, Some(&data_draft));
                 session.set_draft(data_peer, local_key, data_draft.clone());
                 if !is_article {
@@ -3367,7 +3425,7 @@ impl LiveSession {
             if d.is_empty() {
                 return None;
             }
-            let draft = draft_from_data(d);
+            let draft = draft_from_data(session, data_peer, d);
             if let Some(saved) = saved_here
                 && saved.text.text == draft.text.text
                 && saved.reply_to == draft.reply_to
@@ -3574,6 +3632,7 @@ impl LiveSession {
             )),
             (None, None) => None,
         });
+        let tl_reply = self.reply_at_home(to_data_peer(target_peer), tl_reply);
         // `ReplyToForMTP`: an answer names the person too.
         let person = self
             .direct_messages_of(thread_key)
@@ -3766,6 +3825,13 @@ fn apply_tl_updates_container(
     updates: &tl_enums::Updates,
 ) -> bool {
     let mut changed = false;
+    // The runtime takes the same update at the same time. A row made before it has them would keep
+    // a chat without a name.
+    match updates {
+        tl_enums::Updates::Updates(u) => apply_tl_users_and_chats(session, &u.users, &u.chats),
+        tl_enums::Updates::Combined(c) => apply_tl_users_and_chats(session, &c.users, &c.chats),
+        _ => {}
+    }
     match updates {
         tl_enums::Updates::Updates(u) => {
             for upd in &u.updates {
@@ -4797,7 +4863,7 @@ fn forum_topic_from_data(
             let sender = if topic.creator_id.is_zero() {
                 String::new()
             } else {
-                peer_display_title(session, topic.creator_id)
+                peer_real_name(session, topic.creator_id)
             };
             let date = if topic.last_message_date > 0 {
                 topic.last_message_date
@@ -5055,7 +5121,7 @@ fn channel_participant_to_admin(
     let dpid = DataPeerId::from_user(uid);
     Some(AdminLogAdmin {
         peer_id: from_data_peer(dpid),
-        name: peer_display_title(session, dpid),
+        name: peer_real_name(session, dpid),
         role,
     })
 }
@@ -5085,28 +5151,26 @@ fn tl_topic_title(topic: &tl_enums::ForumTopic) -> String {
 
 fn tl_participant_peer_name(session: &Session, p: &tl_enums::ChannelParticipant) -> String {
     match p {
-        tl_enums::ChannelParticipant::ChannelParticipant(x) => peer_display_title(
+        tl_enums::ChannelParticipant::ChannelParticipant(x) => peer_real_name(
             session,
             DataPeerId::from_user(DataUserId::from_tl(x.user_id)),
         ),
-        tl_enums::ChannelParticipant::Self_(x) => peer_display_title(
+        tl_enums::ChannelParticipant::Self_(x) => peer_real_name(
             session,
             DataPeerId::from_user(DataUserId::from_tl(x.user_id)),
         ),
-        tl_enums::ChannelParticipant::Creator(x) => peer_display_title(
+        tl_enums::ChannelParticipant::Creator(x) => peer_real_name(
             session,
             DataPeerId::from_user(DataUserId::from_tl(x.user_id)),
         ),
-        tl_enums::ChannelParticipant::Admin(x) => peer_display_title(
+        tl_enums::ChannelParticipant::Admin(x) => peer_real_name(
             session,
             DataPeerId::from_user(DataUserId::from_tl(x.user_id)),
         ),
         tl_enums::ChannelParticipant::Banned(x) => {
-            peer_display_title(session, peer_id_from_tl(&x.peer))
+            peer_real_name(session, peer_id_from_tl(&x.peer))
         }
-        tl_enums::ChannelParticipant::Left(x) => {
-            peer_display_title(session, peer_id_from_tl(&x.peer))
-        }
+        tl_enums::ChannelParticipant::Left(x) => peer_real_name(session, peer_id_from_tl(&x.peer)),
     }
 }
 
@@ -5126,7 +5190,7 @@ fn admin_log_event_from_tl(
     let tl_enums::ChannelAdminLogEvent::ChannelAdminLogEvent(ev) = event;
     let actor_data_peer = DataPeerId::from_user(DataUserId::from_tl(ev.user_id));
     let actor_id = from_data_peer(actor_data_peer);
-    let actor_name = peer_display_title(session, actor_data_peer);
+    let actor_name = peer_real_name(session, actor_data_peer);
 
     use tl_enums::ChannelAdminLogEventAction as A;
     let (flag, summary, before_text, after_text) = match &ev.action {
@@ -5368,7 +5432,7 @@ fn admin_log_event_from_tl(
             AdminLogFilterFlags::JOIN,
             format!(
                 "Joined via request (approved by {})",
-                peer_display_title(
+                peer_real_name(
                     session,
                     DataPeerId::from_user(DataUserId::from_tl(a.approved_by))
                 )
@@ -5445,7 +5509,7 @@ fn admin_log_event_from_tl(
             AdminLogFilterFlags::EDIT_RANK,
             format!(
                 "Edited rank for {}",
-                peer_display_title(
+                peer_real_name(
                     session,
                     DataPeerId::from_user(DataUserId::from_tl(a.user_id))
                 )
@@ -5500,6 +5564,8 @@ pub(crate) fn with_poll_terms(action: &SendAction, request: &CreatePollRequest) 
 
 /// A draft as the session and the drafts file have it.
 pub(crate) fn draft_to_data(
+    session: &Session,
+    peer: DataPeerId,
     d: &RichThreadDraft,
     top_msg_id: Option<MsgId>,
     maybe_sent: bool,
@@ -5511,11 +5577,15 @@ pub(crate) fn draft_to_data(
         })
     });
     let answers = d.reply_to.is_some() || top_msg_id.is_some();
+    let target = d
+        .reply_to
+        .map(|id| crate::old_part::reply_target(session, peer, to_data_msg(id)));
     Draft {
         date: now_unix_i32(),
         text: ui_text_to_data_text(&d.text),
         reply: answers.then(|| ReplyInfo {
-            reply_to_msg_id: d.reply_to.map(to_data_msg),
+            reply_to_msg_id: target.map(|(_, id)| id),
+            reply_to_peer_id: target.and_then(|(other, _)| other),
             top_msg_id: top_msg_id.map(to_data_msg),
             quote_text: quote_data,
             quote_offset: d.reply_quote.as_ref().map(|q| q.offset_utf16),
@@ -5535,11 +5605,11 @@ pub(crate) fn draft_to_data(
 }
 
 /// The other way round.
-pub(crate) fn draft_from_data(d: &Draft) -> RichThreadDraft {
+pub(crate) fn draft_from_data(session: &Session, peer: DataPeerId, d: &Draft) -> RichThreadDraft {
     let reply = d.reply.as_ref();
     RichThreadDraft {
         text: data_text_to_ui_text(&d.text),
-        reply_to: reply.and_then(|r| r.reply_to_msg_id).map(from_data_msg),
+        reply_to: reply.and_then(|r| crate::old_part::answered_in_view(session, peer, r)),
         reply_quote: reply.and_then(|r| {
             let quote = data_text_to_ui_text(r.quote_text.as_ref()?);
             Some(ReplyQuote {

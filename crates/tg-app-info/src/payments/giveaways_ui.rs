@@ -9,15 +9,19 @@ use tg_payments::giveaways::{
     GIVEAWAY_ADDITIONAL_PRIZE_MAX_LEN, GiveawayDraft, GiveawayPrizeKind, format_boost_cooldown,
 };
 
+use tg_payments::card::is_valid_country_iso2;
+
+use crate::payments::asking::{ListClick, Listed, asking_button, asking_pill, change, run_click};
 use crate::payments::credits::format_stars_count;
 use crate::payments::marketplace_backend::{
     GiveawayOptionsBundle, ReplaceBoostBundle, StarGiftsMarketplaceBackend,
 };
 use crate::payments::ui_helpers::{
-    PREMIUM_PURPLE, STAR_GOLD, SUCCESS_GREEN, format_unix_date, pill_button, primary_button,
-    subsection_title, thin_divider, with_alpha,
+    PREMIUM_PURPLE, STAR_GOLD, SUCCESS_GREEN, pill_button, primary_button, subsection_title,
+    thin_divider, with_alpha,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_app_core::view_work::{HasWork, ViewWork};
 
 /// Interactive Create Giveaway dialog state (`create_giveaway_box.cpp`).
 #[derive(Debug, Clone)]
@@ -48,6 +52,47 @@ pub struct CreateGiveawayPanel {
     pub pending_confirm: bool,
     /// Whether options have been loaded from the backend.
     pub loaded: bool,
+    /// The channel the options are for.
+    pub channel: String,
+    /// What the server was asked for.
+    pub work: ViewWork<Self>,
+    /// Something was changed: the list is read again.
+    pub is_stale: bool,
+}
+
+impl HasWork for CreateGiveawayPanel {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+impl Listed for CreateGiveawayPanel {
+    const SITE: &'static str = "giveaways ui";
+    type Page = GiveawayOptionsBundle;
+
+    fn question(
+        &self,
+    ) -> impl FnOnce(&dyn StarGiftsMarketplaceBackend) -> Result<Self::Page, String> + Send + 'static
+    {
+        let channel = self.channel.clone();
+        move |backend| backend.load_giveaway_options(&channel)
+    }
+
+    fn show_page(&mut self, page: Self::Page) {
+        self.options = page;
+        if let Some(&preset) = self.options.premium_catalog.available_presets.last() {
+            self.quantity = preset;
+        }
+        self.loaded = true;
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    fn stale(&mut self) -> &mut bool {
+        &mut self.is_stale
+    }
 }
 
 impl Default for CreateGiveawayPanel {
@@ -66,6 +111,9 @@ impl Default for CreateGiveawayPanel {
             selected_prepaid_id: None,
             pending_confirm: false,
             loaded: false,
+            channel: String::new(),
+            work: ViewWork::default(),
+            is_stale: false,
         }
     }
 }
@@ -77,12 +125,22 @@ impl CreateGiveawayPanel {
         channel_name: &str,
         backend: &dyn StarGiftsMarketplaceBackend,
     ) -> Result<(), String> {
-        self.options = backend.load_giveaway_options(channel_name)?;
-        if let Some(&first_preset) = self.options.premium_catalog.available_presets.last() {
-            self.quantity = first_preset;
-        }
-        self.loaded = true;
+        self.channel = channel_name.to_owned();
+        let page = self.question()(backend)?;
+        self.show_page(page);
         Ok(())
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
+    }
+
+    /// What was typed as a country and is none: the giveaway would be open to the whole world.
+    fn unknown_country(&self) -> Option<&str> {
+        let mut typed = self.countries_input.split(',').map(str::trim);
+        typed.find(|c| !c.is_empty() && !is_valid_country_iso2(&c.to_uppercase()))
     }
 
     /// Builds a [`GiveawayDraft`] from the current form state at reference timestamp `now`.
@@ -153,12 +211,10 @@ impl CreateGiveawayPanel {
         backend: &mut dyn StarGiftsMarketplaceBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
-        if !self.loaded
-            && let Err(err) = self.reload(channel_name, backend)
-        {
-            toast = Some(tg_app_core::user_error::toast_error("giveaways ui", &err));
-        }
+        self.channel = channel_name.to_owned();
+        let mut wrong_country = false;
+        let toast = self.load_first(ui, backend, palette);
+        let mut click: Option<ListClick<Self>> = None;
 
         Frame::NONE
             .fill(palette.window_bg)
@@ -440,7 +496,7 @@ impl CreateGiveawayPanel {
                 ui.label(
                     egui::RichText::new(format!(
                         "Expected channel boosts: +{expected_boosts}  •  Draw date: {}",
-                        format_unix_date(draft.until_date)
+                        tg_app_core::dates::near_date_time(draft.until_date)
                     ))
                     .size(11.5)
                     .strong()
@@ -457,7 +513,8 @@ impl CreateGiveawayPanel {
                     if primary_button(ui, &submit_label, PREMIUM_PURPLE, Color32::WHITE, 36.0)
                         .clicked()
                     {
-                        self.pending_confirm = true;
+                        self.pending_confirm = self.unknown_country().is_none();
+                        wrong_country = !self.pending_confirm;
                     }
                 } else {
                     Frame::NONE
@@ -475,6 +532,11 @@ impl CreateGiveawayPanel {
                                     draft.quantity
                                 )
                             };
+                            let confirm_copy = if draft.countries_iso2.is_empty() {
+                                confirm_copy
+                            } else {
+                                format!("{confirm_copy} ({})", draft.countries_iso2.join(", "))
+                            };
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(confirm_copy)
@@ -490,24 +552,30 @@ impl CreateGiveawayPanel {
                                 } else {
                                     "Confirm & Prepare Invoice"
                                 };
-                                if pill_button(
+                                if asking_pill(
                                     ui,
+                                    &self.work,
+                                    "launch",
                                     confirm_btn,
-                                    PREMIUM_PURPLE,
-                                    Color32::WHITE,
+                                    (PREMIUM_PURPLE, Color32::WHITE),
                                     None,
                                 )
                                 .clicked()
                                 {
-                                    self.pending_confirm = false;
-                                    match backend.create_or_launch_giveaway(&draft) {
-                                        Ok(msg) => {
-                                            toast = Some(msg);
-                                            self.selected_prepaid_id = None;
-                                            let _ = self.reload(channel_name, backend);
-                                        }
-                                        Err(err) => toast = Some(tg_app_core::user_error::toast_error("giveaways ui", &err)),
-                                    }
+                                    wrong_country = self.unknown_country().is_some();
+                                    click = Some(Box::new(move |view, backend| {
+                                        change(
+                                            view,
+                                            backend,
+                                            "launch",
+                                            move |mp| mp.create_or_launch_giveaway(&draft),
+                                            |view, told| {
+                                                view.pending_confirm = false;
+                                                view.selected_prepaid_id = None;
+                                                told
+                                            },
+                                        )
+                                    }));
                                 }
                                 if pill_button(
                                     ui,
@@ -525,7 +593,13 @@ impl CreateGiveawayPanel {
                 }
             });
 
-        toast
+        if wrong_country {
+            let country = self.unknown_country().unwrap_or_default();
+            return Some(format!(
+                "\"{country}\" is no country: write two letters, as in US, DE."
+            ));
+        }
+        run_click(self, backend, click).or(toast)
     }
 }
 
@@ -538,6 +612,45 @@ pub struct ReplaceBoostPanel {
     pub selected_slots: Vec<i32>,
     /// Whether slot data has been loaded.
     pub loaded: bool,
+    /// The channel the slots are for.
+    pub channel: String,
+    /// What the server was asked for.
+    pub work: ViewWork<Self>,
+    /// Something was changed: the list is read again.
+    pub is_stale: bool,
+}
+
+impl HasWork for ReplaceBoostPanel {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+impl Listed for ReplaceBoostPanel {
+    const SITE: &'static str = "giveaways ui";
+    type Page = ReplaceBoostBundle;
+
+    fn question(
+        &self,
+    ) -> impl FnOnce(&dyn StarGiftsMarketplaceBackend) -> Result<Self::Page, String> + Send + 'static
+    {
+        let channel = self.channel.clone();
+        move |backend| backend.load_boost_slots_for_channel(&channel)
+    }
+
+    fn show_page(&mut self, page: Self::Page) {
+        self.bundle = page;
+        self.selected_slots.clear();
+        self.loaded = true;
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    fn stale(&mut self) -> &mut bool {
+        &mut self.is_stale
+    }
 }
 
 impl ReplaceBoostPanel {
@@ -547,10 +660,16 @@ impl ReplaceBoostPanel {
         channel_name: &str,
         backend: &dyn StarGiftsMarketplaceBackend,
     ) -> Result<(), String> {
-        self.bundle = backend.load_boost_slots_for_channel(channel_name)?;
-        self.selected_slots.clear();
-        self.loaded = true;
+        self.channel = channel_name.to_owned();
+        let page = self.question()(backend)?;
+        self.show_page(page);
         Ok(())
+    }
+
+    /// Whether the server has answered everything.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.work.is_idle()
     }
 
     fn peer_name_for(&self, peer_id: tg_data::PeerId) -> String {
@@ -570,12 +689,9 @@ impl ReplaceBoostPanel {
         backend: &mut dyn StarGiftsMarketplaceBackend,
         palette: &Palette,
     ) -> Option<String> {
-        let mut toast = None;
-        if !self.loaded
-            && let Err(err) = self.reload(channel_name, backend)
-        {
-            toast = Some(tg_app_core::user_error::toast_error("giveaways ui", &err));
-        }
+        self.channel = channel_name.to_owned();
+        let toast = self.load_first(ui, backend, palette);
+        let mut click: Option<ListClick<Self>> = None;
 
         Frame::NONE
             .fill(palette.window_bg)
@@ -631,7 +747,7 @@ impl ReplaceBoostPanel {
                     } else {
                         format!(
                             "Ready to move (expires {})",
-                            format_unix_date(taken.expires)
+                            tg_app_core::dates::day_of_month(taken.expires)
                         )
                     };
                     ui.horizontal(|ui| {
@@ -663,8 +779,10 @@ impl ReplaceBoostPanel {
                         self.selected_slots.len()
                     )
                 };
-                if primary_button(
+                if asking_button(
                     ui,
+                    &self.work,
+                    "boost",
                     &btn_label,
                     if self.selected_slots.is_empty() {
                         with_alpha(PREMIUM_PURPLE, 0.4)
@@ -677,22 +795,22 @@ impl ReplaceBoostPanel {
                 .clicked()
                     && !self.selected_slots.is_empty()
                 {
-                    match backend.apply_boost_slots(channel_name, &self.selected_slots) {
-                        Ok(_) => {
-                            toast = Some(format!(
-                                "Applied {} boost slot(s) to {}.",
-                                self.selected_slots.len(),
-                                self.bundle.channel_title
-                            ));
-                            let _ = self.reload(channel_name, backend);
-                        }
-                        Err(err) => {
-                            toast = Some(tg_app_core::user_error::toast_error("giveaways ui", &err))
-                        }
-                    }
+                    let slots = self.selected_slots.clone();
+                    let channel = channel_name.to_owned();
+                    let title = self.bundle.channel_title.clone();
+                    click = Some(Box::new(move |view, backend| {
+                        let count = slots.len();
+                        change(
+                            view,
+                            backend,
+                            "boost",
+                            move |mp| mp.apply_boost_slots(&channel, &slots),
+                            move |_, _| format!("Applied {count} boost slot(s) to {title}."),
+                        )
+                    }));
                 }
             });
 
-        toast
+        run_click(self, backend, click).or(toast)
     }
 }

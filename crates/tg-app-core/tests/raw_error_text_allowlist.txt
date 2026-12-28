@@ -11,12 +11,9 @@ tg-app/src/live_host/host.rs|Failed to start live SessionRuntime for slot {slot}
 # Local files.
 tg-app-history/src/history/compose_boxes.rs|Failed to read file: {e}
 tg-app-history/src/history/edit_caption.rs|Failed to read file: {err}
-tg-app-info/src/payments/passport.rs|Failed to read scan file: {err}
-tg-app-info/src/payments/passport.rs|Failed to read translation file: {err}
 tg-app-info/src/statistics/mod.rs|Failed to save XLSX: {err}
 tg-app-media/src/media/overlay.rs|Failed to open file: {err}
 tg-app-media/src/media/overlay.rs|{}: {err}
-tg-app-settings/src/settings/information.rs|Could not read file: {e}
 tg-app-settings/src/settings/notifications.rs|Failed to read ringtone file: {err}
 tg-app-settings/src/themes/background_picker.rs|Could not load background ({err}). Check the file path and try again.
 tg-app-settings/src/themes/editor.rs|Export failed: {e}

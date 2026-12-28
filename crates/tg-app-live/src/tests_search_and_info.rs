@@ -685,6 +685,7 @@ impl Harness {
 
 #[test]
 fn global_search_pagination_folder_and_date_filters() {
+    let _background = crate::window_waits::as_background();
     let h = Harness::start();
     let uid_beta = 800_003i64;
     let user_beta = syn_user(uid_beta, "Beta", "beta_unit", false, false);
@@ -805,6 +806,7 @@ fn global_search_pagination_folder_and_date_filters() {
 
 #[test]
 fn dialogs_search_uses_search_global_and_contacts_search_with_tab_flags() {
+    let _background = crate::window_waits::as_background();
     let h = Harness::start();
     let ch_id = 900_101i64;
     let ch = syn_channel(ch_id, "Rust News", "rust_news_unit", false, 4200);
@@ -849,7 +851,7 @@ fn dialogs_search_uses_search_global_and_contacts_search_with_tab_flags() {
         messages_limit: 20,
     };
 
-    let res = h.live.search_dialogs(&req);
+    let res = crate::window_waits::once_loaded(&h.live, || h.live.search_dialogs(&req));
     assert_eq!(res.global_peers.len(), 1);
     assert_eq!(res.global_peers[0].username, "rust_news_unit");
     assert_eq!(res.messages.len(), 1);
@@ -884,6 +886,7 @@ fn dialogs_search_uses_search_global_and_contacts_search_with_tab_flags() {
 
 #[test]
 fn in_chat_search_bidirectional_pagination_offsets() {
+    let _background = crate::window_waits::as_background();
     // Known-answer check against `data_search_controller.cpp:159-181`.
     assert_eq!(
         prepare_search_offsets(MsgId(0), LoadDirection::Before, 50),
@@ -1311,6 +1314,7 @@ fn shared_media_tabs_and_pinned_filter_via_messages_search() {
 
 #[test]
 fn top_peers_fetch_hash_not_modified_and_reset_rating() {
+    let _background = crate::window_waits::as_background();
     // Known-answer hash check (`api/api_hash.h`: HashInit=0, xorshift + add).
     assert_eq!(compute_top_peers_hash(&[]), 0);
     assert_eq!(compute_top_peers_hash(&[42]), 42);
@@ -1392,6 +1396,7 @@ fn top_peers_fetch_hash_not_modified_and_reset_rating() {
     h.fake
         .enqueue_ok(tl_fns::contacts::ResetTopPeerRating::CONSTRUCTOR_ID, &true);
     h.live.remove_top_peer(PeerId::from_user(uid_top as u64));
+    assert!(h.live.wait_box_work(std::time::Duration::from_secs(10)));
     let after = h.live.top_peers();
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].peer_id, h.peer_alpha);
@@ -1765,6 +1770,7 @@ fn common_groups_pagination_skips_migrated_chats() {
 
 #[test]
 fn report_messages_option_based_flow_multi_step_and_comment() {
+    let _background = crate::window_waits::as_background();
     let mut h = Harness::start();
 
     // Step 1: initial option = b"" -> ChooseOption (root menu)
@@ -1966,6 +1972,7 @@ fn unpin_all_messages_loops_until_offset_zero_and_clears_local_flags() {
 
 #[test]
 fn channel_participants_admins_kicked_and_multi_page_pagination() {
+    let _background = crate::window_waits::as_background();
     let h = Harness::start();
     let ch_peer = h.seed_channel(902_000, "Paged Supergroup", true);
 
@@ -2131,6 +2138,7 @@ fn channel_participants_admins_kicked_and_multi_page_pagination() {
 
 #[test]
 fn shared_media_bidirectional_pagination_and_date_or_sender_only_search() {
+    let _background = crate::window_waits::as_background();
     let h = Harness::start();
     let ch_peer = h.seed_channel(903_000, "Media Hub", true);
     let ch_tl = tl_enums::Peer::Channel(tl_types::PeerChannel {
@@ -2314,6 +2322,7 @@ fn shared_media_bidirectional_pagination_and_date_or_sender_only_search() {
 
 #[test]
 fn top_peers_disabled_and_report_nested_choose_option_flow() {
+    let _background = crate::window_waits::as_background();
     let mut h = Harness::start();
 
     h.fake.enqueue_ok(
@@ -2392,6 +2401,7 @@ fn top_peers_disabled_and_report_nested_choose_option_flow() {
 /// server's total and ids newest first, and pages older results from the oldest id.
 #[test]
 fn history_search_bar_issues_messages_search_for_the_chat_and_pages_older() {
+    let _background = crate::window_waits::as_background();
     let h = Harness::start();
     let peer_tl = tl_enums::Peer::User(tl_types::PeerUser {
         user_id: h.uid_alpha,

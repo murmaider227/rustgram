@@ -30,6 +30,8 @@ mod tests_sec3a;
 #[cfg(test)]
 mod tests_sec_b;
 #[cfg(test)]
+mod tests_waits;
+#[cfg(test)]
 mod tests_wire2;
 
 use std::path::PathBuf;
@@ -41,8 +43,9 @@ use tg_lang::tr;
 use tg_theme::Palette as TgPalette;
 
 use crate::webview::backend::{
-    AppWebViewCallbacks, AppWebViewEvent, ClipboardAccess, ExternalOpener, PlatformExternalOpener,
-    WebDownloadStep, WebViewBackend, WebViewRequest,
+    AppWebViewCallbacks, AppWebViewEvent, BotInfo, ClipboardAccess, ExternalOpener,
+    PlatformExternalOpener, WebDownloadStep, WebViewBackend, WebViewBackendError,
+    WebViewLaunchInfo, WebViewRequest, ask_web,
 };
 use crate::webview::instant_view::InstantViewWindow;
 use crate::webview::mini_app::MiniAppWindow;
@@ -50,18 +53,26 @@ use crate::webview::mock::{MockWebViewBackend, SAMPLE_BOT_ID, SAMPLE_IV_URL};
 use crate::webview::runtime_error::RuntimeErrorKind;
 use crate::webview::theme::{build_webview_theme_params, tg_palette_for_mode};
 use tg_app_core::core_types::platform_call::PLATFORM_CALL_REPAINT_INTERVAL;
+use tg_app_core::info::later::read_or_wait;
 use tg_app_core::stand_in::theme::ThemeMode;
+use tg_app_core::user_error;
+use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 /// Top-level coordinator hosting both the Instant View window and Bot Mini App panel
 /// alongside [`crate::app::TgforkApp`].
 pub struct AppWebViewHost {
     backend: Box<dyn WebViewBackend>,
+    opening: Opening,
+    /// Mini Apps that were closed before the server had answered them.
+    left_apps: Vec<MiniAppWindow>,
     external: Box<dyn ExternalOpener>,
     clipboard: Box<dyn ClipboardAccess>,
     callbacks: AppWebViewCallbacks,
     theme_mode: ThemeMode,
     tg_palette: TgPalette,
     instant_view: Option<InstantViewWindow>,
+    /// The Instant View that opens when the server has sent its page.
+    waiting_view: Option<(String, Option<i64>, Option<String>)>,
     mini_app: Option<MiniAppWindow>,
     bot_storage_dir: Option<PathBuf>,
     save_dir: Option<PathBuf>,
@@ -71,6 +82,21 @@ pub struct AppWebViewHost {
     recent_events: Vec<AppWebViewEvent>,
     passcode_locked: bool,
 }
+
+/// The windows that open when the server has answered.
+#[derive(Default)]
+struct Opening {
+    work: ViewWork<Self>,
+    app: Option<Result<WebViewLaunchInfo, WebViewBackendError>>,
+}
+
+impl HasWork for Opening {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+}
+
+const APP: &str = "app";
 
 impl Default for AppWebViewHost {
     fn default() -> Self {
@@ -100,12 +126,15 @@ impl AppWebViewHost {
         let tg_palette = tg_palette_for_mode(theme_mode);
         Self {
             backend,
+            opening: Opening::default(),
+            left_apps: Vec::new(),
             external,
             clipboard,
             callbacks: AppWebViewCallbacks::default(),
             theme_mode,
             tg_palette,
             instant_view: None,
+            waiting_view: None,
             mini_app: None,
             bot_storage_dir: None,
             save_dir: None,
@@ -207,7 +236,17 @@ impl AppWebViewHost {
             return;
         }
 
-        match self.backend.fetch_iv_page(url, webpage_id) {
+        self.waiting_view = None;
+        let (page, waits) = read_or_wait(
+            || self.backend.fetch_iv_page(url, webpage_id),
+            Result::is_err,
+            || self.backend.is_iv_page_loading(url),
+        );
+        match page {
+            Err(_) if waits => {
+                let fragment = fragment.map(str::to_owned);
+                self.waiting_view = Some((url.to_owned(), webpage_id, fragment));
+            }
             Ok(Some(bundle)) => {
                 let win = if let Some(ref cache_dir) = self.iv_cache_dir {
                     InstantViewWindow::with_disk_cache(
@@ -247,6 +286,40 @@ impl AppWebViewHost {
         }
     }
 
+    /// Opens the windows whose answers are there.
+    fn show_opened(&mut self) {
+        self.opening.settle();
+        if let Some(launch) = self.opening.app.take() {
+            self.show_app(launch);
+        }
+    }
+
+    fn show_app(&mut self, launch: Result<WebViewLaunchInfo, WebViewBackendError>) {
+        // The window that waits for the page was closed: nobody wants it any more.
+        let is_wanted = self.mini_app.take().is_some_and(|window| window.is_open());
+        let launch = match launch {
+            Ok(launch) if !is_wanted => {
+                self.backend.close_web_view(launch.query_id);
+                return;
+            }
+            Ok(launch) => launch,
+            Err(err) => {
+                // Its window goes away: that is always told, also when there was no answer.
+                let told = user_error::open_mini_app(&err.to_string()).into_text();
+                let message = told.unwrap_or_else(user_error::no_answer_text);
+                self.process_events(vec![AppWebViewEvent::Toast { message }], None);
+                return;
+            }
+        };
+        let mut win = MiniAppWindow::new(launch);
+        let dir = self.bot_storage_dir.clone();
+        if let Some(dir) = dir.or_else(|| self.backend.bot_storage_dir()) {
+            win.set_bot_storage_dir(Some(dir));
+        }
+        win.set_save_dir(self.save_dir.clone());
+        self.mini_app = Some(win);
+    }
+
     /// Opens the built-in sample Instant View article (`MockWebViewBackend`).
     pub fn open_sample_instant_view(&mut self) {
         self.open_instant_view(SAMPLE_IV_URL, None, None);
@@ -267,6 +340,7 @@ impl AppWebViewHost {
         if locked {
             self.close_instant_view();
             self.close_mini_app();
+            self.opening = Opening::default();
         }
         self.passcode_locked = locked;
     }
@@ -282,32 +356,32 @@ impl AppWebViewHost {
         if self.passcode_locked {
             return;
         }
-        if let Some(existing) = self.mini_app.take() {
-            let mut ex = existing;
-            ex.close_immediately();
-            self.left_downloads.extend(ex.take_running_downloads());
-        }
-        match self.backend.request_web_view(request) {
-            Ok(launch) => {
-                let mut win = MiniAppWindow::new(launch);
-                if let Some(dir) = self
-                    .bot_storage_dir
-                    .clone()
-                    .or_else(|| self.backend.bot_storage_dir())
-                {
-                    win.set_bot_storage_dir(Some(dir));
-                }
-                win.set_save_dir(self.save_dir.clone());
-                self.mini_app = Some(win);
-            }
-            Err(err) => {
-                if let Some(message) =
-                    tg_app_core::user_error::open_mini_app(&err.to_string()).into_text()
-                {
-                    self.process_events(vec![AppWebViewEvent::Toast { message }], None);
-                }
-            }
-        }
+        self.close_mini_app();
+        let bot_id = request.bot_id;
+        // Its window opens at once and waits for the page.
+        let bot = self.backend.known_bot(bot_id).unwrap_or_else(|| BotInfo {
+            id: bot_id,
+            username: String::new(),
+            title: String::new(),
+            verified: false,
+            in_attach_menu: false,
+            in_main_menu: false,
+            allow_clipboard_read: false,
+            is_game: false,
+        });
+        self.mini_app = Some(MiniAppWindow::opening(bot));
+        ask_web(
+            &mut self.opening,
+            self.backend.as_mut(),
+            Asks::List,
+            APP,
+            move |backend| backend.request_web_view(request),
+            |opening, launch| {
+                opening.app = Some(launch);
+                None
+            },
+        );
+        self.show_opened();
     }
 
     /// Opens the built-in local demo Bot Mini App (`Catalog Bot`).
@@ -324,6 +398,7 @@ impl AppWebViewHost {
 
     /// Closes the Instant View window if open.
     pub fn close_instant_view(&mut self) {
+        self.waiting_view = None;
         if let Some(mut iv) = self.instant_view.take() {
             iv.close();
         }
@@ -331,10 +406,38 @@ impl AppWebViewHost {
 
     /// Closes the Bot Mini App panel immediately if open.
     pub fn close_mini_app(&mut self) {
+        self.opening.work.forget_list(APP);
         if let Some(mut ma) = self.mini_app.take() {
             ma.close_immediately();
-            self.left_downloads.extend(ma.take_running_downloads());
+            self.leave_app(ma);
         }
+    }
+
+    /// Tells the Mini App that opened the invoice `slug` how it ended.
+    pub fn invoice_closed(&mut self, slug: &str, status: &str) {
+        if let Some(app) = &mut self.mini_app {
+            app.invoice_closed(slug, status);
+        }
+    }
+
+    /// A closed Mini App: its downloads go on, and what it asked is still told.
+    fn leave_app(&mut self, mut app: MiniAppWindow) {
+        if app.query_id() != 0 {
+            self.backend.close_web_view(app.query_id());
+        }
+        self.left_downloads.extend(app.take_running_downloads());
+        if app.is_waiting() {
+            self.left_apps.push(app);
+        }
+    }
+
+    fn settle_left_apps(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        self.left_apps.retain_mut(|app| {
+            events.extend(app.take_answers());
+            app.is_waiting()
+        });
+        self.process_events(events, Some(ctx));
     }
 
     /// Syncs Day/Night theme mode from the main app to both open webview windows.
@@ -363,6 +466,11 @@ impl AppWebViewHost {
         }
         self.sync_theme(theme_mode);
         self.poll_left_downloads(ctx);
+        self.settle_left_apps(ctx);
+        self.show_opened();
+        if let Some((url, webpage_id, fragment)) = self.waiting_view.take() {
+            self.open_instant_view(&url, webpage_id, fragment.as_deref());
+        }
 
         // Developer / preview shortcuts from the main window:
         // Ctrl+Shift+I -> Open sample Instant View window
@@ -412,7 +520,7 @@ impl AppWebViewHost {
             if ma.is_open() {
                 self.mini_app = Some(ma);
             } else {
-                self.left_downloads.extend(ma.take_running_downloads());
+                self.leave_app(ma);
             }
             self.process_events(evs, Some(ctx));
         }

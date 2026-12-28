@@ -4,6 +4,7 @@
 //! (`TermsBox` / `showTermsOfService`).
 
 use egui::Ui;
+use tg_app_core::info::later::Loading;
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::layers::{BoxButton, BoxModal};
@@ -23,6 +24,7 @@ pub struct TermsOfServiceBoxState {
     pub age_confirmed: bool,
     /// Validation error message if the user clicks Accept without confirming age.
     pub error: Option<String>,
+    loading: Loading<TermsOfServiceData>,
 }
 
 impl TermsOfServiceBoxState {
@@ -33,6 +35,31 @@ impl TermsOfServiceBoxState {
             data,
             age_confirmed: false,
             error: None,
+            loading: Loading::new(),
+        }
+    }
+
+    /// A dialog that asks for the terms while it is open.
+    #[must_use]
+    pub fn load(backend: &dyn InfoBackend) -> Self {
+        let mut state = Self::new(TermsOfServiceData {
+            id: String::new(),
+            title: "Terms of Service".to_owned(),
+            body: String::new(),
+            min_age_confirm: None,
+            accepted: true,
+        });
+        state
+            .loading
+            .start(backend, |backend| backend.terms_of_service());
+        state.settle(backend);
+        state
+    }
+
+    /// Takes the terms when they came.
+    pub fn settle(&mut self, backend: &dyn InfoBackend) {
+        if let Some(data) = self.loading.take(backend) {
+            self.data = data;
         }
     }
 
@@ -62,6 +89,10 @@ impl TermsOfServiceBoxState {
 
     /// Renders the Terms of Service body and optional minimum-age checkbox.
     pub fn show_body(&mut self, ui: &mut Ui, colors: &dyn Colors) {
+        if self.loading.is_waiting() {
+            crate::boxes::waits::show_loading(ui, colors);
+            return;
+        }
         FlatLabel::plain(&self.data.body, FlatLabelStyle::box_label(colors))
             .id_salt("tos_body")
             .show(ui);

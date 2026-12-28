@@ -692,16 +692,15 @@ impl ScheduleDateTime {
         civil - offset(civil - offset(civil))
     }
 
-    /// Formats a friendly date/time label (e.g. `"Nov 22, 2026 at 14:30"`).
+    /// The date and time as the box that chooses them writes it (`DayString`,
+    /// `ui/boxes/choose_date_time.cpp`): `"November 22 at 14:30"`, with the year when it is another one.
     #[must_use]
     pub fn format_display(self) -> String {
-        format!(
-            "{} {}, {} at {:02}:{:02}",
-            short_month_name(self.month),
-            self.day,
-            self.year,
-            self.hour,
-            self.minute
+        let this_year = crate::dates::local_date(crate::dates::now_unix()).year;
+        let year = (self.year != this_year).then_some(self.year);
+        tg_lang::tr::lng_mediaview_date_time(
+            &crate::dates::day_text(self.day, self.month, year, true),
+            &crate::dates::time_of_day(self.hour, self.minute),
         )
     }
 }
@@ -767,46 +766,6 @@ pub const fn civil_from_days(days: i64) -> (i32, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-/// Full English month name for `1..=12`.
-#[must_use]
-pub const fn month_name(month: u32) -> &'static str {
-    match month {
-        1 => "January",
-        2 => "February",
-        3 => "March",
-        4 => "April",
-        5 => "May",
-        6 => "June",
-        7 => "July",
-        8 => "August",
-        9 => "September",
-        10 => "October",
-        11 => "November",
-        12 => "December",
-        _ => "Month",
-    }
-}
-
-/// Short 3-letter month name for `1..=12`.
-#[must_use]
-pub const fn short_month_name(month: u32) -> &'static str {
-    match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "Mon",
-    }
-}
-
 /// Validates that `target` is in the future relative to `now_unix` and within 1 year.
 pub fn validate_schedule_target(target: ScheduleTarget, now_unix: i32) -> Result<(), String> {
     match target {
@@ -830,7 +789,7 @@ pub fn format_schedule_badge(schedule_date: i32) -> String {
         "Send when online".to_owned()
     } else {
         let dt = ScheduleDateTime::from_unix_local(i64::from(schedule_date));
-        format!("Scheduled for {}", dt.format_display())
+        tg_lang::tr::lng_scheduled_date(&dt.format_display())
     }
 }
 

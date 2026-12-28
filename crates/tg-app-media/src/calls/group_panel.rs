@@ -7,6 +7,8 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Key, Painter, Pos2, Rect, RichText, Sense, Stroke, Ui,
     Vec2,
 };
+use tg_app_core::info::later::Loading;
+use tg_app_core::stand_in::types::PeerId;
 use tg_calls::{GroupCallState, InstanceState, MuteState};
 use tg_lang::tr;
 use tg_ui::fonts::ensure_tdesktop_fonts;
@@ -1325,6 +1327,10 @@ pub struct GroupInviteDialog {
     pub feedback: Option<String>,
     /// Last error message from `phone.inviteToGroupCall`.
     pub error: Option<String>,
+    /// The people on their way into a call: whose call, how many people were chosen.
+    pub(super) inviting: Loading<(PeerId, Result<usize, String>)>,
+    /// What the call window is to tell.
+    pub(super) note: Option<String>,
 }
 
 impl GroupInviteDialog {
@@ -1337,6 +1343,32 @@ impl GroupInviteDialog {
         self.error = None;
     }
 
+    /// The server answered an invitation. A note tells it when the dialog does not: it closes, was
+    /// closed before, or is about another call now.
+    pub(super) fn settle(&mut self, backend: &dyn CallsBackend, call: PeerId) {
+        let Some((of, answer)) = self.inviting.take_calls(backend) else {
+            return;
+        };
+        let is_shown = self.open && of == call;
+        self.note = match answer {
+            Ok(count) => {
+                let done = format!("Invited {count} member(s)");
+                if is_shown {
+                    self.selected_peers.clear();
+                    self.error = None;
+                    self.feedback = Some(done.clone());
+                    self.open = false;
+                }
+                Some(done)
+            }
+            Err(err) if is_shown => {
+                self.error = Some(tg_app_core::user_error::box_error("group panel", &err));
+                None
+            }
+            Err(err) => Some(tg_app_core::user_error::toast_error("group panel", &err)),
+        };
+    }
+
     /// Renders the Invite Members modal window when `self.open` is true.
     pub fn show(
         &mut self,
@@ -1345,11 +1377,14 @@ impl GroupInviteDialog {
         snapshot: &GroupCallSnapshot,
         palette: &CallPalette,
     ) {
+        let call = snapshot.group_peer.id;
+        self.settle(backend, call);
         if !self.open {
             return;
         }
         let mut keep_open = self.open;
         let mut close_requested = false;
+        let waits = self.inviting.is_waiting();
         let candidates = backend.group_invite_candidates();
         let query = self.search_query.trim().to_ascii_lowercase();
         let screen = ctx.viewport_rect();
@@ -1469,7 +1504,7 @@ impl GroupInviteDialog {
                         let invite_btn_text = tr::lng_group_call_invite_button();
                         if ui
                             .add_enabled(
-                                !self.selected_peers.is_empty(),
+                                !waits && !self.selected_peers.is_empty(),
                                 egui::Button::new(
                                     RichText::new(invite_btn_text)
                                         .strong()
@@ -1480,21 +1515,15 @@ impl GroupInviteDialog {
                             )
                             .clicked()
                         {
-                            match backend.invite_to_group_call(&self.selected_peers) {
-                                Ok(invited) => {
-                                    self.selected_peers.clear();
-                                    self.error = None;
-                                    self.feedback =
-                                        Some(format!("Invited {} member(s)", invited.len()));
-                                    close_requested = true;
-                                }
-                                Err(err) => {
-                                    self.error = Some(tg_app_core::user_error::box_error(
-                                        "group panel",
-                                        &err,
-                                    ));
-                                }
-                            }
+                            let people = self.selected_peers.clone();
+                            self.error = None;
+                            self.inviting.ask_calls(backend, move |backend| {
+                                let invited = backend.invite_to_group_call(&people);
+                                (call, invited.map(|invited| invited.len()))
+                            });
+                        }
+                        if waits {
+                            ui.spinner();
                         }
                         if ui.button(tr::lng_cancel()).clicked() {
                             close_requested = true;
@@ -1504,5 +1533,6 @@ impl GroupInviteDialog {
             });
 
         self.open = keep_open && !close_requested;
+        self.settle(backend, call);
     }
 }
