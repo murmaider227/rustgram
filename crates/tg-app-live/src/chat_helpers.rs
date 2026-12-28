@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tg_api::RpcClient;
 use tg_api::convert::{apply_tl_chat_full, apply_tl_users_and_chats, input_peer_for};
@@ -38,14 +38,14 @@ use crate::convert::{
     avatar_rgb_for_color_index, history_messages_ordered, known_peer_ids, now_unix_i32,
     to_data_peer,
 };
-use crate::list_loads::Wanted;
+use crate::list_loads::{Wanted, retry_after};
 use crate::media::{block_on_runtime, download_file_bytes_async, with_rpc_timeout};
 use crate::session::LiveSession;
 use tg_app_core::chat_helpers::backend::{
-    AttachedStickerSetSummary, AttachedStickersMedia, ChatHelpersBackend, DefaultEmojiCatalog,
-    DefaultEmojiCatalogKind, DefaultTagReactionsResult, EmojiGroupInfo, GifCategory, GifItem,
-    OldFeaturedStickersPage, PaidReactionPrivacy, SearchStickerSetsResult, SearchStickersPage,
-    SearchStickersRequest, StickerMedia,
+    AttachedStickerSetSummary, AttachedStickersMedia, ChatHelpersBackend, CustomEmojiSet,
+    CustomEmojiTile, DefaultEmojiCatalog, DefaultEmojiCatalogKind, DefaultTagReactionsResult,
+    EmojiGroupInfo, GifCategory, GifItem, OldFeaturedStickersPage, PaidReactionPrivacy,
+    SearchStickerSetsResult, SearchStickersPage, SearchStickersRequest, StickerMedia,
 };
 use tg_app_core::core_types::dto::rich_compose::MentionCandidate;
 use tg_app_core::core_types::erased_rpc::ErasedRpcClient;
@@ -406,6 +406,8 @@ pub(crate) struct LiveChatHelpersInner {
     sticker_keywords: HashMap<ChatDocId, Vec<String>>,
     gif_items: HashMap<ChatDocId, GifItem>,
     sticker_media_cache: HashMap<ChatDocId, Option<StickerMedia>>,
+    /// Pictures of gifts that did not load: when, and how many times in a row.
+    gift_media_failed: HashMap<ChatDocId, (Instant, u32)>,
     sticker_media_in_flight: HashSet<ChatDocId>,
     gif_frames_cache: HashMap<ChatDocId, Option<Vec<GifFrameRgba>>>,
     gif_frames_in_flight: HashSet<ChatDocId>,
@@ -453,6 +455,7 @@ impl LiveChatHelpersInner {
             sticker_keywords: HashMap::new(),
             gif_items: HashMap::new(),
             sticker_media_cache: HashMap::new(),
+            gift_media_failed: HashMap::new(),
             sticker_media_in_flight: HashSet::new(),
             gif_frames_cache: HashMap::new(),
             gif_frames_in_flight: HashSet::new(),
@@ -605,6 +608,34 @@ impl PanelRefresh {
             }
             Self::EmojiGroups => {}
         }
+    }
+}
+
+/// What of the emoji and sticker panel changed on another device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PanelPart {
+    /// Installed sets, their order, recent and favourite stickers.
+    Stickers,
+    EmojiSets,
+    Featured,
+    Gifs,
+}
+
+impl LiveSession {
+    /// The panel asks for `part` again when it looks at it next; what it has stays until then.
+    pub(crate) fn panel_changed_elsewhere(&self, part: PanelPart) {
+        let refresh = match part {
+            PanelPart::Stickers => PanelRefresh::MyStickers,
+            PanelPart::EmojiSets => PanelRefresh::EmojiSets,
+            PanelPart::Featured => PanelRefresh::Featured,
+            PanelPart::Gifs => PanelRefresh::SavedGifs,
+        };
+        if let Ok(mut state) = self.ch_state().inner.lock() {
+            // An answer that is on its way may be older than the change.
+            state.invalidation_epoch = state.invalidation_epoch.wrapping_add(1);
+            refresh.mark_stale(&mut state);
+        }
+        self.bridge_state().notify_ui();
     }
 }
 
@@ -936,7 +967,15 @@ pub(crate) fn ingest_gift_sticker_documents(
     }
 }
 
-/// Returns cached media for a registered gift sticker, or starts its download on `handle`.
+/// Whether the picture of a gift did not load and waits for its next try.
+#[cfg(test)]
+pub(crate) fn gift_sticker_failed(state: &LiveChatHelpersState, id: ChatDocId) -> bool {
+    let inner = state.inner.lock().expect("the state");
+    inner.gift_media_failed.contains_key(&id)
+}
+
+/// Returns cached media for a registered gift sticker, or starts its download on `handle`. One
+/// that did not load is asked for again after a pause that gets longer with every failure.
 pub(crate) fn gift_sticker_media<C: RpcClient + Clone + 'static>(
     state: &Arc<LiveChatHelpersState>,
     rpc: &C,
@@ -946,10 +985,14 @@ pub(crate) fn gift_sticker_media<C: RpcClient + Clone + 'static>(
 ) -> Option<StickerMedia> {
     let meta = {
         let mut g = state.inner.lock().ok()?;
-        if let Some(cached) = g.sticker_media_cache.get(&id) {
-            return cached.clone();
+        if let Some(Some(cached)) = g.sticker_media_cache.get(&id) {
+            return Some(cached.clone());
         }
-        if g.sticker_media_in_flight.contains(&id) {
+        let is_paused = g
+            .gift_media_failed
+            .get(&id)
+            .is_some_and(|(at, times)| at.elapsed() < retry_after(*times));
+        if is_paused || g.sticker_media_in_flight.contains(&id) {
             return None;
         }
         let meta = g.doc_meta.get(&id)?.clone();
@@ -960,13 +1003,19 @@ pub(crate) fn gift_sticker_media<C: RpcClient + Clone + 'static>(
     let rpc = rpc.clone();
     handle.spawn(async move {
         let resolved = fetch_sticker_media_async(&rpc, &meta).await;
+        let mut pause = None;
         if let Ok(mut g) = state.inner.lock() {
             g.sticker_media_in_flight.remove(&id);
-            g.sticker_media_cache.insert(id, resolved);
+            if resolved.is_some() {
+                g.gift_media_failed.remove(&id);
+                g.sticker_media_cache.insert(id, resolved);
+            } else {
+                let failed = g.gift_media_failed.entry(id).or_insert((Instant::now(), 0));
+                *failed = (Instant::now(), failed.1 + 1);
+                pause = Some(retry_after(failed.1));
+            }
         }
-        if let Some(b) = bridge.upgrade() {
-            b.notify_ui();
-        }
+        crate::web_thumb::notify_now_and_after(&bridge, pause).await;
     });
     None
 }
@@ -3508,6 +3557,45 @@ impl ChatHelpersBackend for LiveSession {
     fn set_premium(&mut self, premium: bool) {
         self.chat_helpers.is_premium = premium;
         self.ch_state().set_is_premium(premium);
+    }
+
+    fn custom_emoji_sets(&self) -> Vec<CustomEmojiSet> {
+        self.start_panel_refresh(PanelRefresh::EmojiSets);
+        let no_premium = !self.is_premium();
+        let Ok(state) = self.ch_state().inner.lock() else {
+            return Vec::new();
+        };
+        let store = &state.store;
+        let sets = store.emoji_sets_order.iter();
+        sets.filter_map(|id| store.sets.get(id))
+            .filter(|set| !set.stickers.is_empty())
+            .map(|set| {
+                let documents = set.stickers.iter();
+                let emoji: Vec<_> = documents
+                    .filter_map(|id| store.documents.get(id))
+                    .map(|document| CustomEmojiTile {
+                        document_id: document.id.0,
+                        emoji: document.alt_emoji.clone(),
+                        is_locked: no_premium && document.is_premium_emoji,
+                    })
+                    .collect();
+                CustomEmojiSet {
+                    id: set.id.0,
+                    title: set.title.clone(),
+                    icon: set
+                        .thumbnail_document_id
+                        .map(|id| id.0)
+                        .filter(|&id| id != 0)
+                        .or_else(|| emoji.first().map(|tile| tile.document_id)),
+                    is_premium_only: emoji.iter().any(|tile| tile.is_locked),
+                    emoji: emoji.into(),
+                }
+            })
+            .collect()
+    }
+
+    fn want_custom_emoji(&self, document_ids: &[u64]) {
+        crate::custom_emoji_loader::request(self, document_ids);
     }
 
     fn sticker_sections(&self) -> Vec<StickerPanelSection> {

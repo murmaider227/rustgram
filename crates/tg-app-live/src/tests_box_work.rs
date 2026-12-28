@@ -174,7 +174,7 @@ fn nothing_a_box_saves_holds_up_the_window() {
         let raw = done(&later, &live).expect_err(name);
         assert_eq!(
             user_error::box_error("box", &raw),
-            "CHAT_ADMIN_REQUIRED",
+            user_error::server_refusal("CHAT_ADMIN_REQUIRED"),
             "{name}: {raw}"
         );
         assert!(live.wait_box_work(SOON), "{name}");
@@ -666,7 +666,7 @@ fn a_transfer_without_an_answer_is_told_without_technical_words() {
         (None, user_error::no_answer_text()),
         (
             Some("USER_PRIVACY_RESTRICTED"),
-            "USER_PRIVACY_RESTRICTED".to_owned(),
+            user_error::server_refusal("USER_PRIVACY_RESTRICTED"),
         ),
     ] {
         rpc.refuse_with(refusal);
@@ -702,4 +702,72 @@ fn the_bar_comes_back_when_the_contact_was_not_added() {
         assert_eq!(shown, bar);
         assert_eq!(failures(&mut live).len(), 1);
     }
+}
+
+/// The box "Location" opens at once; the map goes to the country when the server has said it.
+#[test]
+fn the_country_of_the_map_is_asked_for_in_the_background() {
+    let (rpc, live) = session();
+    rpc.hold();
+    rpc.set_handler(|constructor, _| {
+        (constructor == tl_fns::help::GetNearestDc::CONSTRUCTOR_ID).then(|| {
+            let answer = tg_tl::types::NearestDc {
+                country: "JP".to_owned(),
+                this_dc: 5,
+                nearest_dc: 5,
+            };
+            tg_tl::Serializable::to_bytes(&tg_tl::enums::NearestDc::NearestDc(answer))
+        })
+    });
+    let country = || while_drawing(|| live.default_location_country_iso2());
+    assert_eq!(country(), None);
+    assert!(wait_until(|| !rpc.constructors().is_empty()));
+    assert_eq!(country(), None, "no answer yet");
+    rpc.answer();
+    assert!(wait_until(|| country().as_deref() == Some("JP")));
+    assert_eq!(rpc.constructors().len(), 1, "it is asked once");
+}
+
+/// A click on a track of the saved music: the window goes on while its first part is on its way.
+#[test]
+fn a_track_of_the_saved_music_starts_without_waiting_for_its_first_part() {
+    use tg_app_core::media::backend::MediaBackend;
+    use tg_audio::{AudioMsgId, MediaKind};
+    let (rpc, live) = session();
+    rpc.hold();
+    let peer = DataPeerId::from_user(DataUserId(PEER_ID as u64));
+    let id = tg_data::MsgId(77);
+    let document = tg_data::DocumentData {
+        id: tg_data::DocumentId(5_005),
+        dc_id: 2,
+        size: 400_000,
+        mime_type: "audio/mpeg".to_owned(),
+        kind: tg_data::DocumentKind::Audio,
+        ..tg_data::DocumentData::default()
+    };
+    let track = AudioMsgId::new(
+        document.id,
+        tg_data::FullMsgId::new(peer, id),
+        MediaKind::AudioFile,
+        60_000,
+        0,
+    );
+    live.write_session(move |session| {
+        let text = tg_data::TextWithEntities::plain("");
+        let mut message = tg_data::Message::new_text(peer, id, Some(peer), 1, text.clone());
+        message.content = tg_data::MessageContent::Regular {
+            text,
+            media: tg_data::MessageMedia::Document(Box::new(document)),
+        };
+        session.insert_message(message);
+    });
+    let source = live.audio_data_source();
+    let stream = while_drawing(|| source.open_stream(&track));
+    assert!(
+        stream.is_ok(),
+        "it plays as soon as the first part is there"
+    );
+    let part = tl_fns::upload::GetFile::CONSTRUCTOR_ID;
+    assert!(wait_until(|| rpc.constructors().contains(&part)));
+    rpc.answer();
 }

@@ -128,6 +128,82 @@ fn a_reply_to_a_photo_shows_the_media_text_and_the_inline_thumbnail() {
     assert!(text.preview_thumb_rgb.is_none());
 }
 
+/// The server marks the photo as one for adults.
+fn for_adults(mut message: tl_enums::Message) -> tl_enums::Message {
+    if let tl_enums::Message::Message(m) = &mut message {
+        let reason = tl_types::RestrictionReason {
+            platform: "all".to_owned(),
+            reason: "sensitive".to_owned(),
+            text: String::new(),
+        };
+        let reason = tl_enums::RestrictionReason::RestrictionReason(reason);
+        m.restriction_reason = Some(vec![reason]);
+    }
+    message
+}
+
+/// Covered in the chat, it is not on the screen in the viewer either when one goes on from another.
+#[test]
+fn the_viewer_does_not_go_on_to_media_for_adults() {
+    use tg_app_core::media::backend::{MediaBackend, MediaItemId};
+    let peer = user_peer();
+    let (_rpc, live) = build_live(
+        DataPeerId(peer.0),
+        vec![
+            photo_message(10, "", false),
+            for_adults(photo_message(11, "", false)),
+            for_adults(photo_message(12, "", false)),
+            photo_message(13, "", false),
+        ],
+    );
+    let beside = |id: u64| {
+        let items = live.siblings_in_chat(peer.0, MediaItemId(id + 9000));
+        items.iter().map(|item| item.msg_id).collect::<Vec<_>>()
+    };
+    assert_eq!(beside(10), [10, 13]);
+    assert_eq!(beside(11), [10, 11, 12, 13], "agreed to");
+}
+
+/// The first question about media for adults offers "Always show" already.
+#[test]
+fn the_settings_are_asked_for_before_the_question_about_adults() {
+    let peer = user_peer();
+    let photos = vec![
+        photo_message(10, "", false),
+        for_adults(photo_message(11, "", false)),
+    ];
+    let (rpc, live) = build_live(DataPeerId(peer.0), photos);
+    let asked = || rpc.calls::<tl_fns::account::GetContentSettings>().len();
+    let _ = live.inline_media_descriptor(peer, MsgId(10));
+    assert_eq!(asked(), 0);
+    let _ = live.inline_media_descriptor(peer, MsgId(11));
+    assert!(wait_until(|| asked() > 0));
+}
+
+/// The header of a reply shows it as blurred as the chat does.
+#[test]
+fn a_reply_to_a_photo_for_adults_stays_blurred() {
+    let peer = user_peer();
+    let (_rpc, live) = build_live(
+        DataPeerId(peer.0),
+        vec![
+            for_adults(photo_message(10, "", false)),
+            photo_message(11, "", false),
+            reply_to(20, 10),
+            reply_to(21, 11),
+        ],
+    );
+    let slice = crate::window_waits::in_background(|| {
+        live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0)
+    });
+    let blurred = |id: i32| {
+        let header = reply_header(&slice.messages, id);
+        header.preview_thumb.expect("a preview").spoiler
+    };
+    assert!(blurred(20));
+    assert!(!blurred(21));
+}
+
 #[test]
 fn the_thumbnail_of_the_replied_to_photo_is_downloaded() {
     let peer = user_peer();

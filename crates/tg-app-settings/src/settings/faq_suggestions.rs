@@ -32,22 +32,22 @@ pub fn default_offline_faq_entries() -> Vec<FaqEntry> {
             url: format!("{base}#q-chat-folders"),
         },
         FaqEntry {
-            section: "Privacy and Security".to_owned(),
+            section: tg_lang::tr::lng_settings_section_privacy(),
             title: "How secure is Telegram? Two-Step Verification & Passcodes".to_owned(),
             url: format!("{base}#q-how-secure-is-telegram"),
         },
         FaqEntry {
-            section: "Privacy and Security".to_owned(),
+            section: tg_lang::tr::lng_settings_section_privacy(),
             title: "Who can see my phone number and last seen time?".to_owned(),
             url: format!("{base}#q-who-can-see-my-phone-number"),
         },
         FaqEntry {
-            section: "Privacy and Security".to_owned(),
+            section: tg_lang::tr::lng_settings_section_privacy(),
             title: "How do I set up Two-Step Verification (Cloud Password)?".to_owned(),
             url: format!("{base}#q-how-does-2-step-verification-work"),
         },
         FaqEntry {
-            section: "Privacy and Security".to_owned(),
+            section: tg_lang::tr::lng_settings_section_privacy(),
             title: "How do I manage active sessions and connected devices?".to_owned(),
             url: format!("{base}#q-how-do-i-log-out"),
         },

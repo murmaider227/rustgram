@@ -30,6 +30,7 @@ use crate::dialogs::layout::{
     paint_global_peer_row, paint_message_search_row, paint_peer_userpic, paint_section_bar,
     paint_semibold_text, paint_sponsored_peer_row,
 };
+use crate::dialogs::search_in_chat::{InChatSearch, show_in_chat_header};
 use crate::dialogs::strings;
 use tg_app_core::core_types::dto::contacts_extras::SponsoredPeerInfo;
 use tg_app_core::history::backend::ListState;
@@ -108,6 +109,8 @@ pub fn fix_hashtag_search_query(query: &str, tag: HashOrCashtag) -> String {
 /// Events emitted by the search results / suggestions renderer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchViewAction {
+    /// Jump to a date in the chat that is searched.
+    JumpToDate(PeerId),
     /// Open a peer conversation (from local chats, global search, top peers, or recent peers).
     OpenPeer(PeerId),
     /// Jump to a specific message inside a peer's history.
@@ -170,6 +173,8 @@ pub struct DialogsSearchState {
     pub chat_type_filter: ChatTypeFilter,
     /// Optional peer restriction ("Search in this chat").
     pub in_peer: Option<PeerId>,
+    /// The chat the search began in, with what narrows it.
+    pub in_chat: Option<InChatSearch>,
     /// True when searching inside the Archive folder.
     pub in_archive: bool,
     /// Currently selected Saved Messages search tag.
@@ -238,6 +243,7 @@ impl Default for DialogsSearchState {
             tab: SearchTab::Chats,
             chat_type_filter: ChatTypeFilter::All,
             in_peer: None,
+            in_chat: None,
             in_archive: false,
             selected_tag: None,
             top_peers_expanded: false,
@@ -262,7 +268,10 @@ impl DialogsSearchState {
     /// Builds a [`SearchRequest`] from the current query and filter state.
     #[must_use]
     pub fn build_request(&self, query: &str) -> SearchRequest {
+        let (place, from) = self.place_and_sender();
         SearchRequest {
+            place,
+            from,
             query: query.to_owned(),
             tab: self.tab,
             chat_type_filter: self.chat_type_filter,
@@ -279,6 +288,7 @@ impl DialogsSearchState {
         self.tab = SearchTab::Chats;
         self.chat_type_filter = ChatTypeFilter::All;
         self.in_peer = None;
+        self.in_chat = None;
         self.in_archive = false;
         self.selected_tag = None;
         self.top_peers_expanded = false;
@@ -689,13 +699,19 @@ fn show_global_media_results(
     }
 }
 
-/// Renders the search scope tab strip and optional search tags.
+/// Renders the search scope tab strip and optional search tags. A search that began in a chat has
+/// its own strip instead ([`super::search_in_chat`]).
 pub fn show_search_header_tabs(
     ui: &mut Ui,
+    query: &str,
     state: &mut DialogsSearchState,
     backend: &dyn DialogsBackend,
     palette: &Palette,
 ) -> Option<SearchViewAction> {
+    if state.in_chat.is_some() {
+        let action = show_in_chat_header(ui, query, state, backend, palette);
+        return action.or(show_search_tags(ui, state, backend, palette));
+    }
     let colors = DialogColors::new(palette);
     let mut action = None;
     let width = ui.available_width();
@@ -727,7 +743,17 @@ pub fn show_search_header_tabs(
         Stroke::new(1.0, colors.divider()),
     );
 
-    // Optional Saved Messages / tag filter strip (`dialogs_search_tags.cpp`).
+    action.or(show_search_tags(ui, state, backend, palette))
+}
+
+/// Optional Saved Messages / tag filter strip (`dialogs_search_tags.cpp`).
+fn show_search_tags(
+    ui: &mut Ui,
+    state: &DialogsSearchState,
+    backend: &dyn DialogsBackend,
+    palette: &Palette,
+) -> Option<SearchViewAction> {
+    let mut action = None;
     let in_saved =
         state.in_peer.is_some() && state.in_peer == Some(backend.saved_messages_peer_id());
     let tags = if in_saved {
@@ -790,7 +816,21 @@ pub fn show_search_body(
         return show_global_media_results(ui, state, media, palette);
     }
 
-    if query.trim().is_empty() && state.selected_tag.is_none() {
+    let (_, sender) = state.place_and_sender();
+    let nothing_asked = query.trim().is_empty() && state.selected_tag.is_none() && sender.is_none();
+    if nothing_asked && state.in_peer.is_some() && state.in_chat.is_some() {
+        // `SearchEmpty`: nothing is suggested in a chat.
+        ui.add_space(36.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new(tg_lang::tr::lng_dlg_search_for_messages())
+                    .font(FontId::new(13.0, family_regular()))
+                    .color(colors.sub_text_fg()),
+            );
+        });
+        return None;
+    }
+    if nothing_asked {
         if state.tab == SearchTab::PublicPosts {
             show_public_posts_intro(ui, width, results.posts_flood.as_ref(), &colors);
             return None;
@@ -1047,7 +1087,7 @@ pub fn show_search_body(
             strings::search_found_results(results.total_messages as i64)
         };
         let filter_label = state.chat_type_filter.label();
-        let show_chat_filter = state.tab != SearchTab::PublicPosts;
+        let show_chat_filter = state.tab != SearchTab::PublicPosts && state.in_peer.is_none();
         let filter_hovered = show_chat_filter
             && ui
                 .ctx()
@@ -1080,10 +1120,15 @@ pub fn show_search_body(
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
+            if !ui.is_rect_visible(row_rect) {
+                flat_idx += 1;
+                continue;
+            }
+            let in_chat = state.in_peer.is_some().then(|| msg.in_its_chat());
             paint_message_search_row(
                 ui.painter(),
                 row_rect,
-                msg,
+                in_chat.as_ref().unwrap_or(msg),
                 query,
                 now,
                 false,

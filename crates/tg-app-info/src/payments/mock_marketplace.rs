@@ -36,9 +36,9 @@ use tg_tl::{enums as tl_enums, types as tl_types};
 
 use crate::payments::backend::ReceivedGiftItem;
 use crate::payments::marketplace_backend::{
-    ConnectedStarRefItem, CraftExecutionOutcome, GiveawayOptionsBundle, PeerGiftsPage,
-    ReplaceBoostBundle, StarGiftsMarketplaceBackend, StarRefOverviewBundle, SuggestedStarRefItem,
-    UniqueGiftDetailBundle,
+    AuctionBid, ConnectedStarRefItem, CraftExecutionOutcome, GiftOffer, GiveawayOptionsBundle,
+    PeerGiftsPage, ReplaceBoostBundle, StarGiftsMarketplaceBackend, StarRefOverviewBundle,
+    SuggestedStarRefItem, UniqueGiftDetailBundle,
 };
 use crate::payments::mock::MockPaymentsBackend;
 
@@ -80,6 +80,8 @@ pub struct MockMarketplaceState {
     pub withdrawn_gifts: Vec<(u64, bool)>,
     /// Recorded fake Fragment/TON withdrawal URLs `(gift_id, url)`.
     pub withdrawal_urls: Vec<(u64, String)>,
+    /// Bids, purchases and offers, as they were asked for.
+    pub deals: Vec<String>,
 }
 
 impl Default for MockMarketplaceState {
@@ -579,6 +581,7 @@ impl MockMarketplaceState {
             next_serial: 250,
             chat_notifications_enabled: true,
             withdrawn_gifts: Vec::new(),
+            deals: Vec::new(),
             withdrawal_urls: Vec::new(),
         }
     }
@@ -884,6 +887,7 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
             owner_name,
             value_info,
             is_worn,
+            owner_fee: 0,
         })
     }
 
@@ -1780,6 +1784,39 @@ impl StarGiftsMarketplaceBackend for MockMarketplaceState {
             .ok_or_else(|| format!("Gift #{gift_id} not found."))
     }
 
+    fn load_auction_by_slug(&self, slug: &str) -> Result<GiftAuctionState, String> {
+        let is_it = |a: &&GiftAuctionState| a.gift.as_ref().is_some_and(|g| g.auction_slug == slug);
+        let found = self.auctions.iter().find(is_it).or(self.auctions.first());
+        let found = found.filter(|_| slug != "gone").cloned();
+        found.ok_or_else(|| "RPC error 400: AUCTION_SLUG_INVALID".to_owned())
+    }
+
+    fn place_bid(&mut self, bid: &AuctionBid) -> Result<(), String> {
+        self.deals.push(format!("{bid:?}"));
+        let (id, amount) = (bid.gift_id, bid.amount);
+        self.place_auction_bid(id, amount, bid.raises, bid.hide_name, "", &bid.text)
+            .map(drop)
+    }
+
+    fn buy_unique_gift(
+        &mut self,
+        slug: &str,
+        recipient: tg_app_core::stand_in::types::PeerId,
+        price: CreditsAmount,
+    ) -> Result<(), String> {
+        self.deals.push(format!(
+            "buy {slug} for {} at {}",
+            recipient.0,
+            price.value()
+        ));
+        Ok(())
+    }
+
+    fn offer_for_gift(&mut self, offer: &GiftOffer) -> Result<(), String> {
+        self.deals.push(format!("{offer:?}"));
+        Ok(())
+    }
+
     fn chat_star_gift_notifications_enabled(&self, _peer_name: &str) -> bool {
         self.chat_notifications_enabled
     }
@@ -1832,11 +1869,13 @@ pub mod __macro_reexports {
 
     pub use super::with_mock_marketplace;
     pub use crate::payments::backend::ReceivedGiftItem;
+    pub use crate::payments::marketplace_backend::{AuctionBid, GiftOffer};
     pub use crate::payments::marketplace_backend::{
         ConnectedStarRefItem, CraftExecutionOutcome, GiveawayOptionsBundle, PeerGiftsPage,
         ReplaceBoostBundle, StarGiftsMarketplaceBackend, StarRefOverviewBundle,
         SuggestedStarRefItem, UniqueGiftDetailBundle,
     };
+    pub use tg_app_core::stand_in::types::PeerId as ShownPeerId;
 }
 
 /// Delegates [`StarGiftsMarketplaceBackend`] for `$ty` via the per-instance mock registry.
@@ -2194,6 +2233,26 @@ macro_rules! delegate_marketplace_via_registry {
                 $crate::payments::mock_marketplace::__macro_reexports::with_mock_marketplace(key, |st| {
                     st.toggle_chat_star_gift_notifications(peer_name, enabled)
                 })
+            }
+
+            fn load_auction_by_slug(&self, slug: &str) -> Result<$crate::payments::mock_marketplace::__macro_reexports::GiftAuctionState, String> {
+                let key = (self as *const Self) as usize;
+                $crate::payments::mock_marketplace::__macro_reexports::with_mock_marketplace(key, |st| st.load_auction_by_slug(slug))
+            }
+
+            fn place_bid(&mut self, bid: &$crate::payments::mock_marketplace::__macro_reexports::AuctionBid) -> Result<(), String> {
+                let key = (self as *const Self) as usize;
+                $crate::payments::mock_marketplace::__macro_reexports::with_mock_marketplace(key, |st| st.place_bid(bid))
+            }
+
+            fn buy_unique_gift(&mut self, slug: &str, recipient: $crate::payments::mock_marketplace::__macro_reexports::ShownPeerId, price: $crate::payments::mock_marketplace::__macro_reexports::CreditsAmount) -> Result<(), String> {
+                let key = (self as *const Self) as usize;
+                $crate::payments::mock_marketplace::__macro_reexports::with_mock_marketplace(key, |st| st.buy_unique_gift(slug, recipient, price))
+            }
+
+            fn offer_for_gift(&mut self, offer: &$crate::payments::mock_marketplace::__macro_reexports::GiftOffer) -> Result<(), String> {
+                let key = (self as *const Self) as usize;
+                $crate::payments::mock_marketplace::__macro_reexports::with_mock_marketplace(key, |st| st.offer_for_gift(offer))
             }
         }
     };

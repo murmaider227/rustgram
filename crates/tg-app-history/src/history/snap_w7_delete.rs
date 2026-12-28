@@ -31,6 +31,7 @@ fn open_box(h: &mut DeleteHarness, peer: PeerId, ids: Vec<MsgId>) {
         summary.is_saved_messages,
         false,
         info.can_delete,
+        None,
     );
     let messages = h.state().widget.inner().messages().to_vec();
     h.state_mut().widget.delete_box = Some(DeleteConfirmBoxState::for_messages(
@@ -38,6 +39,7 @@ fn open_box(h: &mut DeleteHarness, peer: PeerId, ids: Vec<MsgId>) {
         &chat,
         &messages,
         1_800_000_000,
+        crate::history::delete_box::RevokeLimits::default(),
     ));
 }
 

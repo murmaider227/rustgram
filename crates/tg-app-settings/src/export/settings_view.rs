@@ -246,7 +246,11 @@ impl SettingsView {
 
                             if should_show_media_section(settings) {
                                 if !single_peer {
-                                    add_section_header(ui, "Media export settings", palette);
+                                    add_section_header(
+                                        ui,
+                                        &tg_lang::tr::lng_export_header_media(),
+                                        palette,
+                                    );
                                 }
                                 self.show_media_options(
                                     ui,
@@ -312,11 +316,18 @@ impl SettingsView {
                 .inner_margin(Margin::symmetric(14, 9))
                 .show(ui, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if can_start && RoundButton::new("Export", box_btn_st).show(ui).clicked() {
+                        if can_start
+                            && RoundButton::new(&tg_lang::tr::lng_export_start(), box_btn_st)
+                                .show(ui)
+                                .clicked()
+                        {
                             actions.push(SettingsViewAction::Start);
                         }
                         ui.add_space(6.0);
-                        if RoundButton::new("Cancel", box_btn_st).show(ui).clicked() {
+                        if RoundButton::new(&tg_lang::tr::lng_cancel(), box_btn_st)
+                            .show(ui)
+                            .clicked()
+                        {
                             actions.push(SettingsViewAction::Cancel);
                         }
                     });
@@ -338,9 +349,9 @@ impl SettingsView {
         add_option_with_about(
             ui,
             settings,
-            "Account information",
+            &tg_lang::tr::lng_export_option_info(),
             ExportTypes::PERSONAL_INFO | ExportTypes::USERPICS,
-            "Your chosen display name, username, phone number and profile photos.",
+            &tg_lang::tr::lng_export_option_info_about(),
             palette,
             cb_st,
             check_st,
@@ -349,9 +360,9 @@ impl SettingsView {
         add_option_with_about(
             ui,
             settings,
-            "Contacts list",
+            &tg_lang::tr::lng_export_option_contacts(),
             ExportTypes::CONTACTS,
-            "If you allow access, contacts are continuously synced with Telegram. You can adjust this in Settings > Privacy & Security on mobile devices.",
+            &tg_lang::tr::lng_export_option_contacts_about(),
             palette,
             cb_st,
             check_st,
@@ -360,9 +371,9 @@ impl SettingsView {
         add_option_with_about(
             ui,
             settings,
-            "Story archive",
+            &tg_lang::tr::lng_export_option_stories(),
             ExportTypes::STORIES,
-            "All stories you posted from Telegram mobile apps.",
+            &tg_lang::tr::lng_export_option_stories_about(),
             palette,
             cb_st,
             check_st,
@@ -371,21 +382,21 @@ impl SettingsView {
         add_option_with_about(
             ui,
             settings,
-            "Music on Profiles",
+            &tg_lang::tr::lng_export_option_profile_music(),
             ExportTypes::PROFILE_MUSIC,
-            "All tracks you saved to your playlist.",
+            &tg_lang::tr::lng_export_option_profile_music_about(),
             palette,
             cb_st,
             check_st,
             actions,
         );
 
-        add_section_header(ui, "Chat export settings", palette);
+        add_section_header(ui, &tg_lang::tr::lng_export_header_chats(), palette);
 
         add_type_checkbox(
             ui,
             settings,
-            "Personal chats",
+            &tg_lang::tr::lng_export_option_personal_chats(),
             ExportTypes::PERSONAL_CHATS,
             cb_st,
             check_st,
@@ -394,7 +405,7 @@ impl SettingsView {
         add_type_checkbox(
             ui,
             settings,
-            "Bot chats",
+            &tg_lang::tr::lng_export_option_bot_chats(),
             ExportTypes::BOT_CHATS,
             cb_st,
             check_st,
@@ -403,7 +414,7 @@ impl SettingsView {
         add_chat_option(
             ui,
             settings,
-            "Private groups",
+            &tg_lang::tr::lng_export_option_private_groups(),
             ExportTypes::PRIVATE_GROUPS,
             false,
             cb_st,
@@ -413,7 +424,7 @@ impl SettingsView {
         add_chat_option(
             ui,
             settings,
-            "Private channels",
+            &tg_lang::tr::lng_export_option_private_channels(),
             ExportTypes::PRIVATE_CHANNELS,
             false,
             cb_st,
@@ -423,7 +434,7 @@ impl SettingsView {
         add_chat_option(
             ui,
             settings,
-            "Public groups",
+            &tg_lang::tr::lng_export_option_public_groups(),
             ExportTypes::PUBLIC_GROUPS,
             true,
             cb_st,
@@ -433,7 +444,7 @@ impl SettingsView {
         add_chat_option(
             ui,
             settings,
-            "Public channels",
+            &tg_lang::tr::lng_export_option_public_channels(),
             ExportTypes::PUBLIC_CHANNELS,
             true,
             cb_st,
@@ -454,12 +465,24 @@ impl SettingsView {
         actions: &mut Vec<SettingsViewAction>,
     ) {
         let items = [
-            ("Photos", MediaTypes::PHOTO),
-            ("Videos", MediaTypes::VIDEO),
-            ("Voice messages", MediaTypes::VOICE_MESSAGE),
-            ("Video messages", MediaTypes::VIDEO_MESSAGE),
-            ("Stickers", MediaTypes::STICKER),
-            ("GIFs", MediaTypes::GIF),
+            (&tg_lang::tr::lng_export_option_photos(), MediaTypes::PHOTO),
+            (
+                &tg_lang::tr::lng_export_option_video_files(),
+                MediaTypes::VIDEO,
+            ),
+            (
+                &tg_lang::tr::lng_export_option_voice_messages(),
+                MediaTypes::VOICE_MESSAGE,
+            ),
+            (
+                &tg_lang::tr::lng_export_option_video_messages(),
+                MediaTypes::VIDEO_MESSAGE,
+            ),
+            (
+                &tg_lang::tr::lng_export_option_stickers(),
+                MediaTypes::STICKER,
+            ),
+            (&tg_lang::tr::lng_export_option_gifs(), MediaTypes::GIF),
         ];
         for (label, flag) in items {
             let mut checked = settings.media.types.contains(flag);
@@ -477,9 +500,14 @@ impl SettingsView {
         let size_label = format_size_limit_label(settings.media.size_limit);
         ui.horizontal(|ui| {
             let mut files_checked = settings.media.types.contains(MediaTypes::FILE);
-            if Checkbox::new(&mut files_checked, "Files", cb_st, check_st)
-                .show(ui)
-                .changed()
+            if Checkbox::new(
+                &mut files_checked,
+                &tg_lang::tr::lng_export_option_files(),
+                cb_st,
+                check_st,
+            )
+            .show(ui)
+            .changed()
             {
                 settings.media.types.set(MediaTypes::FILE, files_checked);
                 actions.push(SettingsViewAction::Changed);
@@ -523,13 +551,13 @@ impl SettingsView {
         check_st: CheckStyle,
         actions: &mut Vec<SettingsViewAction>,
     ) {
-        add_section_header(ui, "Other", palette);
+        add_section_header(ui, &tg_lang::tr::lng_export_header_other(), palette);
         add_option_with_about(
             ui,
             settings,
-            "Active sessions",
+            &tg_lang::tr::lng_export_option_sessions(),
             ExportTypes::SESSIONS,
-            "We may store this to display your connected devices in Settings > Privacy & Security > Show all sessions.",
+            &tg_lang::tr::lng_export_option_sessions_about(),
             palette,
             cb_st,
             check_st,
@@ -538,9 +566,9 @@ impl SettingsView {
         add_option_with_about(
             ui,
             settings,
-            "Miscellaneous data",
+            &tg_lang::tr::lng_export_option_other(),
             ExportTypes::OTHER_DATA,
-            "Other types of data not mentioned above (beta).",
+            &tg_lang::tr::lng_export_option_other_about(),
             palette,
             cb_st,
             check_st,
@@ -560,7 +588,7 @@ impl SettingsView {
         link_st: LinkButtonStyle,
         actions: &mut Vec<SettingsViewAction>,
     ) {
-        add_section_header(ui, "Location and format", palette);
+        add_section_header(ui, &tg_lang::tr::lng_export_header_format(), palette);
 
         let path_display = display_export_path(&settings.path, default_download_path);
         ui.horizontal_wrapped(|ui| {
@@ -577,9 +605,12 @@ impl SettingsView {
         ui.add_space(8.0);
 
         let formats = [
-            (OutputFormat::Html, "Human-readable HTML"),
-            (OutputFormat::Json, "Machine-readable JSON"),
-            (OutputFormat::HtmlAndJson, "Both"),
+            (OutputFormat::Html, &tg_lang::tr::lng_export_option_html()),
+            (OutputFormat::Json, &tg_lang::tr::lng_export_option_json()),
+            (
+                OutputFormat::HtmlAndJson,
+                &tg_lang::tr::lng_export_option_html_and_json(),
+            ),
         ];
         for (fmt, label) in formats {
             if Radio::new(&mut settings.format, fmt, label, cb_st, radio_st)
@@ -685,9 +716,12 @@ impl SettingsView {
                         .show(ui, |ui| {
                             ui.set_min_width(196.0);
                             let opts = [
-                                (OutputFormat::Html, "Human-readable HTML"),
-                                (OutputFormat::Json, "Machine-readable JSON"),
-                                (OutputFormat::HtmlAndJson, "Both"),
+                                (OutputFormat::Html, &tg_lang::tr::lng_export_option_html()),
+                                (OutputFormat::Json, &tg_lang::tr::lng_export_option_json()),
+                                (
+                                    OutputFormat::HtmlAndJson,
+                                    &tg_lang::tr::lng_export_option_html_and_json(),
+                                ),
                             ];
                             for (fmt, label) in opts {
                                 let selected = settings.format == fmt;
@@ -868,10 +902,15 @@ fn add_chat_option(
             } else {
                 !settings.full_chats.contains(flags)
             };
-            if Checkbox::new(&mut only_my, "Only my messages", cb_st, check_st)
-                .enabled(!force_only_my)
-                .show(ui)
-                .changed()
+            if Checkbox::new(
+                &mut only_my,
+                &tg_lang::tr::lng_export_option_only_my(),
+                cb_st,
+                check_st,
+            )
+            .enabled(!force_only_my)
+            .show(ui)
+            .changed()
                 && !force_only_my
             {
                 settings.full_chats.set(flags, !only_my);
@@ -1237,11 +1276,17 @@ impl DatePickerState {
         ui.add_space(10.0);
         let btn_st = RoundButtonStyle::default_box(colors);
         ui.horizontal(|ui| {
-            if RoundButton::new("Reset", btn_st).show(ui).clicked() {
+            if RoundButton::new(&tg_lang::tr::lng_signin_reset(), btn_st)
+                .show(ui)
+                .clicked()
+            {
                 outcome = Some(Some(0));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if RoundButton::new("Cancel", btn_st).show(ui).clicked() {
+                if RoundButton::new(&tg_lang::tr::lng_cancel(), btn_st)
+                    .show(ui)
+                    .clicked()
+                {
                     outcome = Some(None);
                 }
             });
@@ -1316,11 +1361,17 @@ impl TimePickerState {
         ui.add_space(12.0);
         let btn_st = RoundButtonStyle::default_box(colors);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if RoundButton::new("Save", btn_st).show(ui).clicked() {
+            if RoundButton::new(&tg_lang::tr::lng_settings_save(), btn_st)
+                .show(ui)
+                .clicked()
+            {
                 outcome = Some(Some(self.as_seconds()));
             }
             ui.add_space(6.0);
-            if RoundButton::new("Cancel", btn_st).show(ui).clicked() {
+            if RoundButton::new(&tg_lang::tr::lng_cancel(), btn_st)
+                .show(ui)
+                .clicked()
+            {
                 outcome = Some(None);
             }
         });

@@ -81,7 +81,7 @@ use crate::boxes::bot_info_extras::{
     BotIntroPreviewBoxState, MusicAttachBoxState, TranslateBotInfoBoxState,
 };
 use crate::boxes::calendar::{CalendarBoxAction, CalendarBoxState};
-use crate::boxes::chat_import::{ChatImportBoxAction, ChatImportBoxState, ChatImportStep};
+use crate::boxes::chat_import::{ChatImportBoxState, ChatImportStep};
 use crate::boxes::click_handlers::{
     BankCardActionBoxState, BankCardBodyAction, PhoneActionBodyAction, PhoneActionBoxState,
     UrlAuthConfirmBoxState,
@@ -634,6 +634,8 @@ pub enum BoxEvent {
         url: Option<String>,
         /// Optional start parameter.
         start_param: Option<String>,
+        /// Where it was clicked.
+        origin: tg_app_core::webview::backend::MiniAppOrigin,
     },
     /// User pressed START in [`BoxKind::BotStartConfirm`].
     BotStartConfirmed {
@@ -2087,6 +2089,7 @@ fn act_on_box(
                 bot_id: s.bot_id,
                 url: s.url.clone(),
                 start_param: s.start_param.clone(),
+                origin: s.origin.clone(),
             });
             should_pop = true;
         }
@@ -2565,21 +2568,7 @@ fn render_box_kind_body(
         BoxKind::JoinRequests(s) => s.show_body(ui, backend, colors),
         BoxKind::EditPeerColor(s) => s.show_body(ui, colors),
         BoxKind::OwnershipTransfer(s) => s.show_body(ui, backend, colors),
-        BoxKind::ChatImport(s) => {
-            if let Some(act) = s.show_body(ui, backend, all_peers, colors) {
-                match act {
-                    ChatImportBoxAction::RefreshModal => *body_refresh_modal = true,
-                    ChatImportBoxAction::Completed(sum) => {
-                        body_events.push(BoxEvent::ChatHistoryImported {
-                            peer_id: sum.peer_id,
-                            import_id: sum.import_id,
-                            uploaded_media_count: sum.uploaded_media_count,
-                        });
-                        *body_refresh_modal = true;
-                    }
-                }
-            }
-        }
+        BoxKind::ChatImport(s) => s.show_body(ui, all_peers, colors),
         BoxKind::PeerQr(s) => {
             if let Some(act) = s.show_body(ui, colors) {
                 match act {

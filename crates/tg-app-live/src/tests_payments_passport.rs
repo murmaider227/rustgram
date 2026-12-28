@@ -1105,6 +1105,24 @@ fn news_channel() -> tg_app_core::stand_in::types::PeerId {
     tg_app_core::stand_in::types::PeerId::from_channel(200_001)
 }
 
+/// The form for Stars says who gets them, and whether they are taken every month.
+#[test]
+fn a_form_for_stars_names_the_seller_and_the_period() {
+    let _background = crate::window_waits::as_background();
+    let (_runtime, rpc, live) = make_live_session();
+    let mut form = stars_form(50);
+    if let tl_enums::payments::PaymentForm::Stars(form) = &mut form {
+        let seller = synthetic_user(form.bot_id, "Cloud Shop", "cloud_shop", false);
+        form.users = vec![tl_enums::User::User(seller)];
+        let tl_enums::Invoice::Invoice(invoice) = &mut form.invoice;
+        invoice.subscription_period = Some(2_592_000);
+    }
+    rpc.enqueue_ok(tl_fns::payments::GetPaymentForm::CONSTRUCTOR_ID, &form);
+    let form = live.load_checkout_form("slug").expect("form").form;
+    assert!(form.invoice.cover.seller.starts_with("Cloud Shop"));
+    assert_eq!(form.invoice.subscription_period, Some(2_592_000));
+}
+
 #[test]
 fn a_paid_post_never_costs_more_than_the_button_said() {
     let _background = crate::window_waits::as_background();

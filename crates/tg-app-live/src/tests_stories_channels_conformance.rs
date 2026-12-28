@@ -144,7 +144,12 @@ impl RpcClient for FakeRpcClient {
     }
 }
 
-fn synthetic_tl_user(id: i64, first_name: &str, username: &str, is_self: bool) -> tl_types::User {
+pub(super) fn synthetic_tl_user(
+    id: i64,
+    first_name: &str,
+    username: &str,
+    is_self: bool,
+) -> tl_types::User {
     tl_types::User {
         self_: is_self,
         contact: !is_self,

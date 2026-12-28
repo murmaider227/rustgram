@@ -163,7 +163,7 @@ pub(super) fn make_live_session() -> (FakeRpcClient, LiveSession) {
         self_user.last_name = "Account".to_owned();
         s.upsert_user(self_user, PeerUpdateFlags::empty());
     });
-    let live = LiveSession::new(Arc::new(runtime), 1);
+    let live = crate::common::live_session(Arc::new(runtime), 1);
     (rpc, live)
 }
 

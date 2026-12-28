@@ -198,7 +198,7 @@ impl CreateManagedBotBoxState {
                 return Err(msg);
             }
             BotUsernameStatus::BadSymbols => {
-                let msg = "Username can only contain a-z, 0-9, and underscores.".to_owned();
+                let msg = tg_lang::tr::lng_create_bot_username_bad_symbols();
                 self.error = Some(msg.clone());
                 return Err(msg);
             }
@@ -246,7 +246,10 @@ impl CreateManagedBotBoxState {
         BoxModal::new(id, "Create a Bot")
             .width(st::box_width.0 as f32 + 36.0)
             .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
-            .add_button(BoxButton::default_btn("create_bot", "Create Bot"))
+            .add_button(BoxButton::default_btn(
+                "create_bot",
+                tg_lang::tr::lng_create_bot_title(),
+            ))
     }
 
     /// Renders the Create Managed Bot body.
@@ -265,11 +268,16 @@ impl CreateManagedBotBoxState {
         ui.add_space(10.0);
 
         let name_err = self.error.is_some() && self.name.trim().is_empty();
-        InputField::single_line("managed_bot_name", &mut self.name, "Bot Name", input_st)
-            .max_length(MAX_GROUP_CHANNEL_TITLE)
-            .error(name_err)
-            .main_field()
-            .show(ui);
+        InputField::single_line(
+            "managed_bot_name",
+            &mut self.name,
+            &tg_lang::tr::lng_create_bot_name_placeholder(),
+            input_st,
+        )
+        .max_length(MAX_GROUP_CHANNEL_TITLE)
+        .error(name_err)
+        .main_field()
+        .show(ui);
 
         ui.add_space(8.0);
         let resp = InputField::single_line(
@@ -290,11 +298,11 @@ impl CreateManagedBotBoxState {
         let (status_text, status_color) = match &self.username_status {
             BotUsernameStatus::Empty => (String::new(), colors.color("windowSubTextFg")),
             BotUsernameStatus::BadSymbols => (
-                "Username can only contain a-z, 0-9, and underscores.".to_owned(),
+                tg_lang::tr::lng_create_bot_username_bad_symbols(),
                 colors.color("boxTextFgError"),
             ),
             BotUsernameStatus::TooShort => (
-                "Username must be at least 5 characters.".to_owned(),
+                tg_lang::tr::lng_create_bot_username_too_short(),
                 colors.color("boxTextFgError"),
             ),
             BotUsernameStatus::Taken => (
@@ -375,7 +383,7 @@ impl EditBotInfoBoxState {
     pub fn new(bot_id: PeerId, bot_username: impl Into<String>) -> Self {
         let username = bot_username.into();
         let preview_name = if username.is_empty() {
-            "Bot".to_owned()
+            tg_lang::tr::lng_sr_chat_bot()
         } else {
             format!("@{username}")
         };
@@ -527,9 +535,12 @@ impl EditBotInfoBoxState {
 
         // Language selector header + batch translation modal launcher (`Translate to...`).
         ui.horizontal(|ui| {
-            FlatLabel::plain("Language", FlatLabelStyle::subsection_title(colors))
-                .id_salt("bot_info_lang_hdr")
-                .show(ui);
+            FlatLabel::plain(
+                &tg_lang::tr::lng_languages(),
+                FlatLabelStyle::subsection_title(colors),
+            )
+            .id_salt("bot_info_lang_hdr")
+            .show(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tr_label = tr::lng_bot_languages_translate();
                 if tg_ui::widgets::RoundButton::new(
@@ -572,10 +583,15 @@ impl EditBotInfoBoxState {
         let input_st = InputFieldStyle::default_input(colors);
         let cur = self.draft.current_mut(&self.active_lang);
 
-        InputField::single_line("edit_bot_name", &mut cur.name, "Bot Name", input_st)
-            .max_length(MAX_BOT_NAME_LENGTH)
-            .main_field()
-            .show(ui);
+        InputField::single_line(
+            "edit_bot_name",
+            &mut cur.name,
+            &tg_lang::tr::lng_create_bot_name_placeholder(),
+            input_st,
+        )
+        .max_length(MAX_BOT_NAME_LENGTH)
+        .main_field()
+        .show(ui);
         ui.add_space(8.0);
 
         InputField::multi_line(

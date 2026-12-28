@@ -299,6 +299,8 @@ fn everywhere(query: &str) -> SearchRequest {
         tab: SearchTab::Chats,
         chat_type_filter: ChatTypeFilter::All,
         in_peer: None,
+        place: None,
+        from: None,
         in_archive: false,
         selected_tag: None,
         messages_offset: 0,

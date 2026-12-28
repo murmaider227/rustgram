@@ -413,7 +413,8 @@ fn show_rule(
                         }
                     }
                     PrivacyKey::GiftsAutoSave => {
-                        if gift_button(ui, state, premium, backend, colors) {
+                        let asks_for_premium = gift_button(ui, state, premium, backend, colors);
+                        if asks_for_premium {
                             wanted = Some(Wanted::Premium);
                         }
                     }
@@ -541,7 +542,10 @@ fn show_rule(
             let title = tr::lng_edit_privacy_profile_photo_public_set();
             if let Some(path) = rfd::FileDialog::new()
                 .set_title(title)
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                .add_filter(
+                    tg_lang::tr::lng_local_storage_image_title(),
+                    &["png", "jpg", "jpeg", "webp"],
+                )
                 .pick_file()
             {
                 state.extras.public_photo = Some(Some(path));

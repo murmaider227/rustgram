@@ -4,7 +4,7 @@
 //! (`history_view_element.cpp`) and `Reply::_colorPeer` (`history_view_reply.cpp`), and of
 //! `Api::PeerColors::apply` (`api_peer_colors.cpp`) feeding `ChatStyle::setColorIndices`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tg_app_core::themes::backend::PeerColorOptionRecord;
 use tg_data::{Message, PeerId as DataPeerId, Session};
@@ -33,12 +33,21 @@ pub fn peer_accent(session: &Session, peer: DataPeerId) -> PeerAccent {
 }
 
 /// The peer whose colours a message's name and the replies to it use
-/// (`HistoryItem::contentColorsFrom`): the original sender of a forward, else the sender.
+/// (`HistoryItem::contentColorsFrom`): the original sender of a forward, else the sender. One
+/// who hides the account has the colour of the name (`HiddenSenderInfo::colorIndex`): the id is
+/// one that nobody has.
 #[must_use]
 pub fn content_colors_from(msg: &Message) -> DataPeerId {
-    msg.forward_from
-        .as_ref()
-        .and_then(|f| f.from_id)
+    let Some(forward) = &msg.forward_from else {
+        return msg.from_id.unwrap_or(msg.peer_id);
+    };
+    let hidden = || {
+        let name = forward.from_name.as_deref().filter(|name| !name.is_empty());
+        name.map(tg_data::fake_peer_id_for_just_name)
+    };
+    forward
+        .from_id
+        .or_else(hidden)
         .unwrap_or_else(|| msg.from_id.unwrap_or(msg.peer_id))
 }
 
@@ -71,15 +80,42 @@ pub fn color_indices_from(options: &[PeerColorOptionRecord]) -> ColorIndices {
     table
 }
 
+/// `kRequestEach` (`api/api_peer_colors.cpp`).
+const COLORS_EACH: Duration = Duration::from_secs(3600);
+
 impl crate::session::LiveSession {
-    /// Asks `help.getPeerColors` at session start (`Api::PeerColors::request`), at most once an
-    /// hour; the answer goes to [`apply_color_sets`] and repaints.
+    /// Asks for the colours of names and of profiles (`Api::PeerColors::request`), each at most
+    /// once an hour; the answer goes to [`apply_color_sets`] and repaints.
     pub fn request_peer_color_sets(&self) {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         if let Err(err) = self.refresh_peer_colors_if_due(now_ms, false) {
             tracing::debug!(error = %err, "help.getPeerColors failed");
+        }
+        if let Err(err) = self.refresh_peer_profile_colors_if_due(now_ms, false) {
+            tracing::debug!(error = %err, "help.getPeerProfileColors failed");
+        }
+    }
+
+    /// Asks for the colours again an hour after `last` (`PeerColors::_timer`), in the background.
+    /// Called in every frame; [`crate::app_config`] wakes the window once an hour.
+    pub fn follow_peer_colors(&self, last: &mut Option<Instant>) {
+        let due = last.is_some_and(|asked| asked.elapsed() >= COLORS_EACH);
+        if last.is_some() && !due {
+            return;
+        }
+        *last = Some(Instant::now());
+        if !due {
+            // The session asked when it started.
+            return;
+        }
+        let live = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("peer-colors".to_owned())
+            .spawn(move || live.request_peer_color_sets());
+        if let Err(err) = spawned {
+            tracing::warn!("peer colours not asked: {err}");
         }
     }
 }

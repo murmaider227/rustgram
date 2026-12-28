@@ -318,9 +318,15 @@ impl EditPeerColorBoxState {
         let mut modal = BoxModal::new(id, "Peer Appearance")
             .width(st::box_wide_width.0 as f32 + 32.0)
             .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
-            .add_button(BoxButton::default_btn("apply_color", "Apply Color"));
+            .add_button(BoxButton::default_btn(
+                "apply_color",
+                tg_lang::tr::lng_wallet_card_apply_color(),
+            ));
         if self.active_tab == PeerColorTab::Profile && self.profile_color_index.is_some() {
-            modal = modal.with_left_button(BoxButton::default_btn("reset_profile_color", "Reset"));
+            modal = modal.with_left_button(BoxButton::default_btn(
+                "reset_profile_color",
+                tg_lang::tr::lng_signin_reset(),
+            ));
         }
         modal
     }
@@ -340,7 +346,7 @@ impl EditPeerColorBoxState {
             ui.add_space(8.0);
             if tab_pill(
                 ui,
-                "Profile",
+                &tg_lang::tr::lng_settings_color_tab_profile(),
                 self.active_tab == PeerColorTab::Profile,
                 colors,
             ) {

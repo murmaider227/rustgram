@@ -416,3 +416,17 @@ pub enum BackgroundFailure {
         error: String,
     },
 }
+
+impl BackgroundFailure {
+    /// It is about money: its note must be seen.
+    #[must_use]
+    pub const fn is_payment(&self) -> bool {
+        matches!(
+            self,
+            Self::Action {
+                action: ChatAction::PaidReaction,
+                ..
+            }
+        )
+    }
+}

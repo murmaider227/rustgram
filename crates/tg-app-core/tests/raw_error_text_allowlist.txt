@@ -3,40 +3,31 @@
 #   <path under crates/>|<format string exactly as in the source>
 # A request (RPC) failure never belongs here: map it with tg_app_core::user_error instead.
 
-# Startup / account storage (local tdata and runtime start, shown on the bootstrap error screen).
-tg-app/src/live_host/host.rs|Failed to persist signed-in session to tdata: {err}
-tg-app/src/live_host/host.rs|Failed to start live SessionRuntime: {err}
-tg-app/src/live_host/host.rs|Failed to start live SessionRuntime for slot {slot}: {err}
-
 # Local files.
 tg-app-history/src/history/compose_boxes.rs|Failed to read file: {e}
-tg-app-history/src/history/edit_caption.rs|Failed to read file: {err}
-tg-app-info/src/statistics/mod.rs|Failed to save XLSX: {err}
-tg-app-media/src/media/overlay.rs|Failed to open file: {err}
+tg-app-history/src/history/edit_caption.rs|The file could not be read ({err}).
+tg-app-info/src/statistics/mod.rs|The file could not be saved: {err}
 tg-app-media/src/media/overlay.rs|{}: {err}
-tg-app-settings/src/themes/background_picker.rs|Could not load background ({err}). Check the file path and try again.
+tg-app-settings/src/themes/background_picker.rs|The background could not be loaded. Is it a picture? ({err})
 tg-app-settings/src/themes/editor.rs|Export failed: {e}
 tg-app-settings/src/themes/editor.rs|Import failed: {e}
 tg-app-settings/src/themes/editor.rs|Failed to save color: {e}
 
 # Local editors and parsers.
-tg-app-history/src/history/video_editor.rs|Split failed: {err}
-tg-app-history/src/history/video_editor.rs|Overlay timing: {err}
-tg-app-history/src/history/video_editor.rs|Draft save error: {err}
-tg-app-history/src/history/video_editor.rs|Draft restore error: {err}
+tg-app-history/src/history/video_editor.rs|The clip could not be split: {err}
+tg-app-history/src/history/video_editor.rs|This time does not fit: {err}
+tg-app-history/src/history/video_editor.rs|The draft could not be saved: {err}
+tg-app-history/src/history/video_editor.rs|The draft could not be opened: {err}
 tg-app-media/src/webview/rich_editor.rs|Formula error: {err}
 tg-app-media/src/webview/rich_editor.rs|Invalid formula: {err}
 tg-app-media/src/webview/rich_editor.rs|Markdown import error: {err}
 
 # Local webviews and OS integration.
-tg-app-history/src/history/mod.rs|Widget sandbox: {err}
-tg-app-info/src/payments/checkout.rs|Could not open 3-D Secure verification: {err}
+tg-app-history/src/history/mod.rs|The widget could not be opened: {err}
 tg-app-info/src/payments/checkout.rs|3-D Secure verification failed: {err}
-tg-app-settings/src/settings/advanced.rs|Couldn't open Startup Apps settings: {err}
-tg-app-settings/src/settings/advanced.rs|Preference saved (SendTo shortcut: {err})
-tg-app-settings/src/settings/advanced.rs|Failed to apply proxy settings: {err}
-tg-app-settings/src/settings/passkeys.rs|! {} ({err})
-tg-app-window/src/window/lock_widgets.rs|Windows Hello failed: {err}
+tg-app-settings/src/settings/advanced.rs|The settings of Windows could not be opened: {err}
+tg-app-settings/src/settings/advanced.rs|The entry in \"Send to\" could not be changed: {err}
+tg-app-settings/src/settings/advanced.rs|The proxy could not be used: {err}
 
 # TON wallet (local key storage and TonConnect parsing, not Telegram requests).
 tg-app-settings/src/wallet/backup.rs|! {err}

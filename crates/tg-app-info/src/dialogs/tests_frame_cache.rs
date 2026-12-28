@@ -38,6 +38,8 @@ struct VersionedBackend {
     list_reads: Cell<u64>,
     rows_converted: Cell<u64>,
     search_runs: Cell<u64>,
+    /// Chats whose found messages were forgotten.
+    forgotten: std::cell::RefCell<Vec<PeerId>>,
     /// No chat is in the archive.
     empty_archive: bool,
 }
@@ -50,6 +52,7 @@ impl VersionedBackend {
             list_reads: Cell::new(0),
             rows_converted: Cell::new(0),
             search_runs: Cell::new(0),
+            forgotten: std::cell::RefCell::default(),
             empty_archive: false,
         }
     }
@@ -163,6 +166,10 @@ impl DialogsBackend for VersionedBackend {
 
     fn delete_dialog(&mut self, peer_id: PeerId) {
         self.change(|s| s.delete_dialog(peer_id));
+    }
+
+    fn forget_found_in(&self, peer_id: PeerId) {
+        self.forgotten.borrow_mut().push(peer_id);
     }
 
     fn search_version(&self) -> u64 {
@@ -833,6 +840,15 @@ fn search_view_searches_only_when_the_query_or_the_backend_changed() {
     panel.search_query.push('b');
     frame(&mut panel, &mut backend);
     assert_eq!(backend.search_runs.get(), runs + 2, "a new query searches");
+
+    // Every search in a chat that is begun looks at what is there now, once.
+    assert!(backend.forgotten.borrow().is_empty());
+    for _ in 0..2 {
+        panel.search_in(peer, None, "ab");
+        frame(&mut panel, &mut backend);
+        frame(&mut panel, &mut backend);
+    }
+    assert_eq!(*backend.forgotten.borrow(), [peer, peer]);
 }
 
 /// Hidden stories stand in the archive only: without archived chats its row is still the way there

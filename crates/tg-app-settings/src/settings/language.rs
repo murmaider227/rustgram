@@ -332,7 +332,7 @@ pub fn render_language_section(
         settings_toggle_row(
             ui,
             "Use system translation",
-            Some("Prefer offline system translation before Telegram servers"),
+            Some("Windows translates, and Telegram only when it cannot"),
             None,
             &mut core.use_platform_translation,
             true,

@@ -44,7 +44,7 @@ impl TermsOfServiceBoxState {
     pub fn load(backend: &dyn InfoBackend) -> Self {
         let mut state = Self::new(TermsOfServiceData {
             id: String::new(),
-            title: "Terms of Service".to_owned(),
+            title: tg_lang::tr::lng_terms_header(),
             body: String::new(),
             min_age_confirm: None,
             accepted: true,

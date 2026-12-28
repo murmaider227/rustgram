@@ -322,6 +322,11 @@ impl StoryViewerOverlay {
         }
     }
 
+    /// Asks the window to show `stream`: the "LIVE" badge of a live story was clicked.
+    pub fn watch_live_story(&mut self, stream: crate::media::VideoStreamDescriptor) {
+        self.pending_video_stream = Some(stream);
+    }
+
     /// Takes a pending live-story video stream open request emitted when the user clicks the
     /// `"LIVE"` badge on a live story (`StoryMedia::VideoStream`).
     pub fn take_pending_video_stream(&mut self) -> Option<crate::media::VideoStreamDescriptor> {
@@ -448,6 +453,11 @@ impl StoryViewerOverlay {
         now_ms: i64,
     ) {
         if self.open_peer(store, backend, peer_id, context, now_secs, now_ms) {
+            if store.stealth_mode().is_active(now_secs) {
+                // `SetupStealthMode`: on already, nothing to ask.
+                self.show_toast(tg_lang::tr::lng_stealth_mode_already_title(), now_ms);
+                return;
+            }
             self.modal = Some(StoryModalBox::StealthMode {
                 pending_open_peer: Some(peer_id),
             });
@@ -629,6 +639,9 @@ impl StoryViewerOverlay {
         let right_sib = self.controller.sibling_right().cloned();
         for sib in left_sib.iter().chain(right_sib.iter()) {
             let sid = sib.full_id();
+            if let Ok(story) = store.lookup(sid) {
+                media_cache.follow_edits(story);
+            }
             if media_cache.preview_texture(sid).is_none()
                 && let Some(asset) = backend.load_story_media(sid)
             {
@@ -851,6 +864,13 @@ impl StoryViewerOverlay {
                 self.modal = Some(modal);
             } else {
                 self.close_box(now_ms);
+                // "View Anonymously" was not agreed to: the story must not count as seen.
+                close_requested |= matches!(
+                    modal,
+                    StoryModalBox::StealthMode {
+                        pending_open_peer: Some(_)
+                    }
+                );
             }
         }
 
@@ -904,6 +924,7 @@ impl StoryViewerOverlay {
             return;
         };
         self.adopt_shared_volume(media_cache);
+        media_cache.follow_edits(&story);
         match &story.media {
             StoryMedia::Photo(_) | StoryMedia::VideoStream(_) => {
                 media_cache.clear_active_video();
@@ -1214,7 +1235,7 @@ impl StoryViewerOverlay {
             );
             if live_resp.clicked() {
                 let peer_title = backend.peer_profile(stream.peer_id).name;
-                self.pending_video_stream = Some(crate::media::VideoStreamDescriptor {
+                self.watch_live_story(crate::media::VideoStreamDescriptor {
                     call_id: stream.call_id.0 as i64,
                     access_hash: stream.access_hash as u64,
                     peer_id: stream.peer_id.0,
@@ -2422,7 +2443,7 @@ impl StoryViewerOverlay {
         let profile = backend.peer_profile(peer_id);
         ViewerConfig {
             account_premium: backend.account_premium(),
-            premium_possible: true,
+            premium_possible: backend.is_premium_possible(),
             can_view_channel_reactions: profile.can_view_channel_reactions,
             reply_ctx: ReplyContext {
                 account_premium: backend.account_premium(),

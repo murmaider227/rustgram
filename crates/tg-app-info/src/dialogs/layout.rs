@@ -1187,7 +1187,7 @@ pub fn paint_sponsored_peer_row(
         (_, _) => peer
             .additional_info
             .clone()
-            .unwrap_or_else(|| "Sponsored".to_owned()),
+            .unwrap_or_else(tg_lang::tr::lng_sr_chat_sponsored),
     };
     let sub_font = font_id_from_style(st::dialogs_text_font);
     let sub_max_w = (right_edge - name_left).max(16.0) as i32;

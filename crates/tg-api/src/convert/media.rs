@@ -10,9 +10,9 @@ use tg_data::{
     MessageReactionsSummary, MsgId, PaidMediaData, PeerId, PhoneCallDiscardReason, PhotoData,
     PhotoId, PhotoSize, PollAnswer, PollAnswerVoters, PollData, PollId, PollMedia, PollResults,
     ReactionId, RecentReactor, ServiceAction, Session, StarsAmount, StickerMeta, StoryMediaData,
-    TextWithEntities, TimeId, TodoCompletionData, TodoItemData, TodoListData, UniqueGiftName,
-    UserId, VenueData, VideoStreamData, WallPaperId, WebDocumentData, WebPageData, WebPageId,
-    WidgetData,
+    TextWithEntities, TimeId, TodoCompletionData, TodoItemData, TodoListData, TopPaidReactor,
+    UniqueGiftName, UserId, VenueData, VideoStreamData, WallPaperId, WebDocumentData, WebPageData,
+    WebPageId, WidgetData,
 };
 use tg_tl::enums as tl_enums;
 use tg_tl::types as tl_types;
@@ -367,7 +367,21 @@ pub fn reactions_from_tl(reactions: &tl_enums::MessageReactions) -> MessageReact
             })
         })
         .collect();
+    let top_paid = r.top_reactors.as_deref().unwrap_or_default().iter();
+    let mut top_paid: Vec<TopPaidReactor> = top_paid
+        .map(|tl_enums::MessageReactor::MessageReactor(reactor)| {
+            let peer = reactor.peer_id.as_ref().filter(|_| !reactor.anonymous);
+            TopPaidReactor {
+                peer: peer.map(peer_id_from_tl),
+                count: reactor.count,
+                top: reactor.top,
+                my: reactor.my,
+            }
+        })
+        .collect();
+    top_paid.sort_by_key(|reactor| std::cmp::Reverse(reactor.count));
     MessageReactionsSummary {
+        top_paid,
         results,
         recent_reactors,
         can_see_list: r.can_see_list,
@@ -415,7 +429,8 @@ pub(crate) fn extended_media_from_tl(em: &tl_enums::MessageExtendedMedia) -> Ext
 }
 
 /// Converts a TL `WebDocument` (`Images::FromWebDocument`): its location and image size.
-fn web_document_from_tl(doc: &tl_enums::WebDocument) -> WebDocumentData {
+#[must_use]
+pub fn web_document_from_tl(doc: &tl_enums::WebDocument) -> WebDocumentData {
     let (url, access_hash, size, mime_type, attributes) = match doc {
         tl_enums::WebDocument::WebDocument(d) => (
             &d.url,

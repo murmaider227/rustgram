@@ -162,7 +162,7 @@ fn make_live_session() -> (LiveSession, FakeRpcClient, PeerId) {
         cfg,
     )
     .expect("start SessionRuntime");
-    let live = LiveSession::new(Arc::new(rt), 1);
+    let live = crate::common::live_session(Arc::new(rt), 1);
 
     live.runtime().tokio_handle().block_on(async {
         let mut s = live.runtime().session().write().await;

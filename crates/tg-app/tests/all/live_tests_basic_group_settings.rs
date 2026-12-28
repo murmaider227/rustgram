@@ -36,6 +36,7 @@ use tg_tl::{
 
 use crate::common::build_widget_harness;
 use crate::send_wait::wait_screen;
+use tg_app_core::user_error::server_refusal as refused;
 
 const OLD: u64 = 7001;
 const NEW: u64 = 7100;
@@ -261,7 +262,7 @@ fn group_window() -> (Window, PeerId) {
         },
     )
     .expect("start the session");
-    let live = LiveSession::new(Arc::new(runtime), 1);
+    let live = crate::common::live_session(Arc::new(runtime), 1);
     live.write_session(|s| {
         let mut me = User::new(DataUserId(100), true);
         me.set_name("Taylor", "Kim", "Taylor Kim", "taylor");
@@ -427,7 +428,7 @@ fn a_refused_migration_is_told_where_the_person_is() {
     });
     let window = harness.state_mut();
     let toast = window.ctrl.layer_stack().toast_text();
-    assert_eq!(toast, Some("CHAT_ADMIN_REQUIRED"));
+    assert_eq!(toast, Some(refused("CHAT_ADMIN_REQUIRED").as_str()));
     let state = edited(window);
     assert_eq!(state.peer_id, old());
     assert!(!state.mgmt.is_forum);
@@ -498,20 +499,10 @@ fn steps(harness: &mut Harness<'_, Window>, count: usize) {
     }
 }
 
-/// Requests this thread waited for: it is the one that draws.
-fn waited_for(run: impl FnOnce()) -> Vec<&'static str> {
-    use tg_app_core::core_types::drawing_thread;
-    static WAITED: Mutex<Vec<(std::thread::ThreadId, &'static str)>> = Mutex::new(Vec::new());
-    drawing_thread::watch(|name| {
-        let me = std::thread::current().id();
-        WAITED.lock().unwrap().push((me, name));
-    });
-    let before = drawing_thread::mark(true);
+/// What the person does while the window is drawn: a request it waits for fails the test.
+fn while_drawing(run: impl FnOnce()) {
+    let _draws = tg_app_core::core_types::drawing_thread::draws();
     run();
-    drawing_thread::mark(before);
-    let me = std::thread::current().id();
-    let waited = WAITED.lock().unwrap();
-    waited.iter().filter(|w| w.0 == me).map(|w| w.1).collect()
 }
 
 #[test]
@@ -521,14 +512,13 @@ fn the_window_goes_on_while_a_channel_is_created() {
     server.be_slow(true);
     server.refuse::<tl_fns::channels::CreateChannel>("USER_RESTRICTED");
     let save = tg_lang::tr::lng_settings_save();
-    let waited = waited_for(|| {
+    while_drawing(|| {
         harness.get_by_label(&save).click();
         steps(&mut harness, 5);
         // The button turns; a second click asks nothing.
         harness.get_by_label(&save).click();
         steps(&mut harness, 5);
     });
-    assert_eq!(waited, Vec::<&str>::new());
     assert!(harness.state().ctrl.box_host().is_waiting());
 
     server.be_slow(false);
@@ -540,7 +530,10 @@ fn the_window_goes_on_while_a_channel_is_created() {
         panic!("the box is gone with what was typed");
     };
     assert_eq!(state.name, "Weekend news");
-    assert_eq!(state.error.as_deref(), Some("USER_RESTRICTED"));
+    assert_eq!(
+        state.error.as_deref(),
+        Some(refused("USER_RESTRICTED").as_str())
+    );
 
     server.answer::<tl_fns::channels::CreateChannel>(&created());
     // The box grows by the line of the error, and its buttons move.
@@ -583,15 +576,14 @@ fn topics_are_switched_on_while_the_window_goes_on() {
     let server = harness.state().server.clone();
     server.be_slow(true);
     server.refuse::<tl_fns::channels::ToggleForum>("CHAT_ADMIN_REQUIRED");
-    let waited = waited_for(|| click_topics(&mut harness));
-    assert_eq!(waited, Vec::<&str>::new());
+    while_drawing(|| click_topics(&mut harness));
     assert!(edited(harness.state_mut()).mgmt.is_forum, "shown at once");
     server.be_slow(false);
     wait_screen(&mut harness, "the switch goes back", |h| {
         !edited(h.state_mut()).mgmt.is_forum
     });
     let toast = harness.state().ctrl.layer_stack().toast_text();
-    assert_eq!(toast, Some("CHAT_ADMIN_REQUIRED"));
+    assert_eq!(toast, Some(refused("CHAT_ADMIN_REQUIRED").as_str()));
 }
 
 /// Pictures of a box while it saves and after an error, 1024x768.

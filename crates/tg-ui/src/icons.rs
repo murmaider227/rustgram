@@ -310,6 +310,24 @@ pub fn paint_style_icon(
     true
 }
 
+/// Paints `icon` over all of `rect`, stretched (`style::icon::fill`): for shadows.
+pub fn fill_with_style_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) -> bool {
+    let ctx = painter.ctx();
+    let cache = context_icon_cache(ctx);
+    let cached = cache.lock().ok().and_then(|mut cache| {
+        let resolver = &crate::tg_style::DefaultPaletteResolver;
+        cache
+            .get_or_rasterize(ctx, icon, resolver, scale(), 1, Some(color))
+            .ok()
+    });
+    let Some(cached) = cached else {
+        return false;
+    };
+    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(cached.texture.id(), rect, uv, Color32::WHITE);
+    true
+}
+
 /// Paint a `tg_style::Icon` using an explicit [`IconTextureCache`].
 pub fn paint_style_icon_with_cache(
     ctx: &egui::Context,

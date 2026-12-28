@@ -6,7 +6,8 @@
 //! (`Session::registerRestricted`, `data/data_session.cpp`).
 //!
 //! Internal design differs from tdesktop: there every place that shows a message asks for the
-//! reason first. Here a restricted message holds the reason as its content and keeps the
+//! reason first, and a chat that is restricted as a whole is only not opened. Here its messages
+//! say so as well, wherever they are listed. Here a restricted message holds the reason as its content and keeps the
 //! original aside, so the chat, the chat list, reply headers, the viewer, copy, search and
 //! notifications cannot show what is restricted, whichever of them forgets to ask.
 
@@ -55,7 +56,7 @@ impl Message {
                 reasons,
                 hidden: None,
             }));
-            let _ = self.apply_restrictions(&[]);
+            let _ = self.apply_restrictions(&[], None);
         }
     }
 
@@ -67,13 +68,20 @@ impl Message {
             .is_some_and(|restrictions| restrictions.hidden.is_some())
     }
 
-    /// Hides or shows the content for the `ignored` reasons. Returns whether that changed.
-    pub(super) fn apply_restrictions(&mut self, ignored: &[String]) -> bool {
+    /// Hides or shows the content for the `ignored` reasons and for `chat`, the reason why the
+    /// whole chat cannot be shown. Returns whether that changed.
+    pub(super) fn apply_restrictions(&mut self, ignored: &[String], chat: Option<&str>) -> bool {
+        if self.restrictions.is_none() && chat.is_some() {
+            self.restrictions = Some(Box::new(MessageRestrictions {
+                reasons: Vec::new(),
+                hidden: None,
+            }));
+        }
         let Some(restrictions) = self.restrictions.as_deref_mut() else {
             return false;
         };
         match (
-            applying(&restrictions.reasons, ignored),
+            applying(&restrictions.reasons, ignored).or(chat),
             &restrictions.hidden,
         ) {
             (Some(reason), hidden) => {
@@ -115,6 +123,22 @@ impl Session {
         applying(reasons, &self.ignored_restriction_reasons)
     }
 
+    /// Whether the media of `message` is for adults and stays covered until the person agrees
+    /// (`HistoryItem::isMediaSensitive`): it or its chat is marked, and the app config does not
+    /// say that the account wants to see such media (`UnavailableReason::IgnoreSensitiveMark`).
+    #[must_use]
+    pub fn is_media_sensitive(&self, message: &Message) -> bool {
+        let marked = message.flags.contains(MessageFlags::SENSITIVE_CONTENT)
+            || self
+                .peer(message.peer_id)
+                .is_some_and(|peer| peer.common().sensitive_content);
+        marked
+            && !self
+                .ignored_restriction_reasons
+                .iter()
+                .any(|reason| reason == "sensitive")
+    }
+
     /// Applies `ignore_restriction_reasons` of the app config
     /// (`AppConfig::updateIgnoredRestrictionReasons`) to every loaded message. Returns whether
     /// the list changed.
@@ -125,9 +149,34 @@ impl Session {
             return false;
         }
         self.ignored_restriction_reasons = ignored;
+        let ids: Vec<_> = self.messages.keys().copied().collect();
+        self.restrict_again(ids);
+        true
+    }
+
+    /// The reasons of `peer` may have changed: its messages hide or show what they say.
+    pub(super) fn restrict_chat_again(&mut self, peer: PeerId) {
+        let ids = self.peer_message_ids.get(&peer).into_iter().flatten();
+        let ids: Vec<_> = ids.map(|&msg| FullMsgId::new(peer, msg)).collect();
+        self.restrict_again(ids);
+    }
+
+    fn restrict_again(&mut self, ids: Vec<FullMsgId>) {
+        let ignored = &self.ignored_restriction_reasons;
+        let mut chat: Option<(PeerId, Option<&str>)> = None;
         let mut changed = Vec::new();
-        for (&id, message) in &mut self.messages {
-            if message.apply_restrictions(&self.ignored_restriction_reasons) {
+        for id in ids {
+            let reason = match chat {
+                Some((peer, reason)) if peer == id.peer => reason,
+                _ => {
+                    let peer = self.peers.get(&id.peer);
+                    peer.and_then(|peer| applying(&peer.common().unavailable_reasons, ignored))
+                }
+            };
+            chat = Some((id.peer, reason));
+            if let Some(message) = self.messages.get_mut(&id)
+                && message.apply_restrictions(ignored, reason)
+            {
                 changed.push(id);
             }
         }
@@ -143,6 +192,5 @@ impl Session {
         for peer in peers {
             self.sync_dialog_lists(peer);
         }
-        true
     }
 }

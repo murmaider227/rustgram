@@ -286,7 +286,7 @@ fn start_minimal_live_session(
         .expect("start SessionRuntime"),
     );
     runtime.wait_ready_blocking().expect("runtime ready");
-    let live = LiveSession::new(Arc::clone(&runtime), 1);
+    let live = crate::common::live_session(Arc::clone(&runtime), 1);
     (runtime, live)
 }
 

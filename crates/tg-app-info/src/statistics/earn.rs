@@ -10,9 +10,9 @@ use egui::{
 use tg_lang::tr;
 use tg_stats::format::MINUS_SIGN;
 use tg_stats::{
-    ChartPalette, ChartViewType, CreditsAmount, EarnHistoryEntry, EarnOverviewRow, credits_to_usd,
-    earn_chart_view_type, earn_overview_rows, format_credits_amount_decimal, major_part_credits,
-    minor_part_credits,
+    ChartPalette, ChartViewType, CreditsAmount, EarnHistoryEntry, EarnHistorySlice,
+    EarnOverviewRow, credits_to_usd, earn_chart_view_type, earn_overview_rows,
+    format_credits_amount_decimal, major_part_credits, minor_part_credits,
 };
 use tg_ui::tg_style::st;
 
@@ -20,7 +20,9 @@ use tg_app_core::user_error;
 use tg_app_core::view_work::{Asks, HasWork, ViewWork};
 
 use crate::payments::asking::paint_turning;
-use crate::statistics::backend::{BotEarnBundle, ChannelEarnBundle, StatsBackend, ask_stats};
+use crate::statistics::backend::{
+    BotEarnBundle, ChannelEarnBundle, StarsHistoryKind, StatsBackend, ask_stats,
+};
 use crate::statistics::chart_widget::{ChartWidgetState, to_color32, to_color32_alpha};
 use crate::statistics::sections::{
     render_section_divider, render_section_header, render_show_more_button,
@@ -47,6 +49,16 @@ pub enum BotEarnHistoryTab {
     Incoming,
     /// Outgoing / withdrawn Stars only.
     Outgoing,
+}
+
+impl BotEarnHistoryTab {
+    const fn kind(self) -> StarsHistoryKind {
+        match self {
+            Self::All => StarsHistoryKind::All,
+            Self::Incoming => StarsHistoryKind::Incoming,
+            Self::Outgoing => StarsHistoryKind::Outgoing,
+        }
+    }
 }
 
 /// Formats a transaction history date or ad-proceeds range (`info_channel_earn_list.cpp:1089-1102`).
@@ -128,8 +140,31 @@ impl HasWork for WithdrawalPromptState {
 
 /// The link of a withdrawal.
 const LINK: &str = "link";
-/// The next page of the history.
+/// The next page of the TON history.
 const MORE: &str = "more";
+
+/// The next page of a Stars history.
+const fn more_stars(kind: StarsHistoryKind) -> &'static str {
+    match kind {
+        StarsHistoryKind::All => "more stars",
+        StarsHistoryKind::Incoming => "more stars in",
+        StarsHistoryKind::Outgoing => "more stars out",
+    }
+}
+
+/// Puts `next` behind what is shown of a history, when nothing else came since `token`.
+fn add_page(shown: &mut EarnHistorySlice, token: &str, next: EarnHistorySlice) {
+    if shown.token != token {
+        return;
+    }
+    if token.is_empty() {
+        // The first page did not come with the screen.
+        shown.list.clear();
+    }
+    shown.list.extend(next.list);
+    shown.all_loaded = next.all_loaded;
+    shown.token = next.token;
+}
 
 impl WithdrawalPromptState {
     /// Opens the 2FA withdrawal card for TON (`ton = true`) or Stars (`ton = false`).
@@ -338,7 +373,7 @@ impl ChannelEarnView {
     #[must_use]
     pub fn new(bundle: ChannelEarnBundle, palette: &ChartPalette) -> Self {
         let mut charts = Vec::with_capacity(3);
-        if bundle.can_view_currency && !bundle.ton.top_hours_graph.chart.is_empty() {
+        if bundle.can_view_currency && ChartWidgetState::may_show(&bundle.ton.top_hours_graph) {
             charts.push(ChartWidgetState::new(
                 tr::lng_channel_earn_chart_top_hours(),
                 bundle.ton.top_hours_graph.clone(),
@@ -346,7 +381,7 @@ impl ChannelEarnView {
                 palette,
             ));
         }
-        if bundle.can_view_currency && !bundle.ton.revenue_graph.chart.is_empty() {
+        if bundle.can_view_currency && ChartWidgetState::may_show(&bundle.ton.revenue_graph) {
             let mut graph = bundle.ton.revenue_graph.clone();
             graph.chart.currency_rate = bundle.ton.usd_rate;
             charts.push(ChartWidgetState::new(
@@ -356,7 +391,7 @@ impl ChannelEarnView {
                 palette,
             ));
         }
-        if bundle.can_view_credits && !bundle.credits.revenue_graph.chart.is_empty() {
+        if bundle.can_view_credits && ChartWidgetState::may_show(&bundle.credits.revenue_graph) {
             let mut graph = bundle.credits.revenue_graph.clone();
             graph.chart.currency_rate = bundle.credits.usd_rate;
             charts.push(ChartWidgetState::new(
@@ -386,6 +421,16 @@ impl ChannelEarnView {
         }
     }
 
+    /// Whether TON and Stars have a tab each. A list whose first page did not come has one too:
+    /// its "Show more" asks for it.
+    pub(super) fn has_both_histories(&self) -> bool {
+        let bundle = &self.bundle;
+        let (ton, stars) = (&bundle.ton.first_history_slice, &bundle.credits_history);
+        let has_ton = !ton.list.is_empty() || (bundle.can_view_currency && !ton.all_loaded);
+        let has_stars = !stars.list.is_empty() || (bundle.can_view_credits && !stars.all_loaded);
+        has_ton && has_stars
+    }
+
     /// Re-applies theme colors to all revenue charts.
     pub fn apply_palette(&mut self, palette: &ChartPalette) {
         for chart in &mut self.charts {
@@ -413,12 +458,34 @@ impl ChannelEarnView {
                     Ok(next) => next,
                     Err(raw) => return Some(user_error::toast_error("earn", &raw)),
                 };
-                let slice = &mut view.bundle.ton.first_history_slice;
-                if slice.token == token {
-                    slice.list.extend(next.list);
-                    slice.all_loaded = next.all_loaded;
-                    slice.token = next.token;
-                }
+                add_page(&mut view.bundle.ton.first_history_slice, &token, next);
+                None
+            },
+        )
+    }
+
+    /// Loads the next page of the Stars history (`InnerWidget::fillHistory`, the list of
+    /// `Info::Statistics::AddCreditsHistoryList`). Returns what to tell when it did not come.
+    pub fn load_more_stars_history(&mut self, backend: &dyn StatsBackend) -> Option<String> {
+        let slice = &self.bundle.credits_history;
+        if slice.all_loaded {
+            return None;
+        }
+        let token = slice.token.clone();
+        let from = token.clone();
+        let kind = StarsHistoryKind::All;
+        ask_stats(
+            self,
+            backend,
+            Asks::List,
+            more_stars(kind),
+            move |backend| backend.load_more_stars_history(kind, &from),
+            move |view, next| {
+                let next = match next {
+                    Ok(next) => next,
+                    Err(raw) => return Some(user_error::toast_error("earn", &raw)),
+                };
+                add_page(&mut view.bundle.credits_history, &token, next);
                 None
             },
         )
@@ -447,8 +514,12 @@ impl ChannelEarnView {
             });
 
         // 2. Revenue & Ad Impression Charts.
-        for (i, chart) in self.charts.iter_mut().enumerate() {
-            if i > 0 {
+        let mut is_first = true;
+        for chart in &mut self.charts {
+            if !chart.load_points(ui.ctx(), backend, palette) {
+                continue;
+            }
+            if !std::mem::take(&mut is_first) {
                 render_section_divider(ui, palette);
             }
             egui::Frame::NONE
@@ -573,9 +644,7 @@ impl ChannelEarnView {
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(20, 10))
             .show(ui, |ui| {
-                let has_ton = !self.bundle.ton.first_history_slice.list.is_empty();
-                let has_stars = !self.bundle.credits_history.list.is_empty();
-                if has_ton && has_stars {
+                if self.has_both_histories() {
                     render_channel_history_tabs(ui, &mut self.history_tab, palette);
                     ui.add_space(8.0);
                 } else {
@@ -602,12 +671,21 @@ impl ChannelEarnView {
                     }
                 }
 
-                if is_ton_tab && !all_loaded {
+                if !all_loaded {
                     ui.add_space(4.0);
                     let label = tr::lng_stories_show_more();
-                    let loads = self.work.is_running(MORE);
+                    let key = if is_ton_tab {
+                        MORE
+                    } else {
+                        more_stars(StarsHistoryKind::All)
+                    };
+                    let loads = self.work.is_running(key);
                     if render_show_more_button(ui, &label, loads, palette) {
-                        toast = self.load_more_ton_history(backend);
+                        toast = if is_ton_tab {
+                            self.load_more_ton_history(backend)
+                        } else {
+                            self.load_more_stars_history(backend)
+                        };
                     }
                 }
 
@@ -670,13 +748,27 @@ pub struct BotEarnView {
     pub withdrawal_prompt: WithdrawalPromptState,
     /// Set to `true` when the user clicks the direct Affiliate Program ("Earn Stars") button.
     pub open_affiliate_requested: bool,
+    work: ViewWork<Self>,
+}
+
+impl HasWork for BotEarnView {
+    fn work(&mut self) -> &mut ViewWork<Self> {
+        &mut self.work
+    }
+
+    fn settle(&mut self) -> Vec<String> {
+        let ends = self.work.take_ends();
+        let mut notes: Vec<String> = ends.into_iter().filter_map(|end| end(self)).collect();
+        notes.extend(self.withdrawal_prompt.settle());
+        notes
+    }
 }
 
 impl BotEarnView {
     /// Creates a new bot Stars earn view from `bundle`.
     #[must_use]
     pub fn new(bundle: BotEarnBundle, palette: &ChartPalette) -> Self {
-        let revenue_chart = if !bundle.credits.revenue_graph.chart.is_empty() {
+        let revenue_chart = if ChartWidgetState::may_show(&bundle.credits.revenue_graph) {
             let mut graph = bundle.credits.revenue_graph.clone();
             graph.chart.currency_rate = bundle.credits.usd_rate;
             Some(ChartWidgetState::new(
@@ -696,6 +788,7 @@ impl BotEarnView {
             withdrawal_placeholder: None,
             withdrawal_prompt: WithdrawalPromptState::default(),
             open_affiliate_requested: false,
+            work: ViewWork::default(),
         }
     }
 
@@ -731,6 +824,41 @@ impl BotEarnView {
         }
     }
 
+    fn history(&mut self, kind: StarsHistoryKind) -> &mut EarnHistorySlice {
+        match kind {
+            StarsHistoryKind::All => &mut self.bundle.full_history,
+            StarsHistoryKind::Incoming => &mut self.bundle.in_history,
+            StarsHistoryKind::Outgoing => &mut self.bundle.out_history,
+        }
+    }
+
+    /// Loads the next page of the history that is shown (`InnerWidget::fillHistory`,
+    /// `Info::Statistics::AddCreditsHistoryList`). Returns what to tell when it did not come.
+    pub fn load_more_history(&mut self, backend: &dyn StatsBackend) -> Option<String> {
+        let kind = self.history_tab.kind();
+        let slice = self.history(kind);
+        if slice.all_loaded {
+            return None;
+        }
+        let token = slice.token.clone();
+        let from = token.clone();
+        ask_stats(
+            self,
+            backend,
+            Asks::List,
+            more_stars(kind),
+            move |backend| backend.load_more_stars_history(kind, &from),
+            move |view, next| {
+                let next = match next {
+                    Ok(next) => next,
+                    Err(raw) => return Some(user_error::toast_error("earn", &raw)),
+                };
+                add_page(view.history(kind), &token, next);
+                None
+            },
+        )
+    }
+
     /// Renders the bot Stars earn screen and returns an optional toast message.
     pub fn show(
         &mut self,
@@ -741,7 +869,9 @@ impl BotEarnView {
     ) -> Option<String> {
         let mut toast = None;
 
-        if let Some(ref mut chart) = self.revenue_chart {
+        if let Some(ref mut chart) = self.revenue_chart
+            && chart.load_points(ui.ctx(), backend, palette)
+        {
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(20, 12))
                 .show(ui, |ui| {
@@ -920,6 +1050,15 @@ impl BotEarnView {
                 for entry in &entries {
                     if render_earn_history_row(ui, entry, palette) {
                         self.selected_entry = Some(entry.clone());
+                    }
+                }
+                let kind = self.history_tab.kind();
+                if !self.history(kind).all_loaded {
+                    ui.add_space(4.0);
+                    let label = tr::lng_stories_show_more();
+                    let loads = self.work.is_running(more_stars(kind));
+                    if render_show_more_button(ui, &label, loads, palette) {
+                        toast = self.load_more_history(backend);
                     }
                 }
                 if let Some(entry) = self.selected_entry.clone() {

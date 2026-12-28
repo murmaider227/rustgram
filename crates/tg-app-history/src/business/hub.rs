@@ -65,7 +65,7 @@ impl BusinessHubView {
         ui.painter().text(
             Pos2::new(hero_rect.center().x, hero_rect.top() + 84.0),
             Align2::CENTER_CENTER,
-            "Telegram Business",
+            tg_lang::tr::lng_business_title(),
             FontId::proportional(20.0),
             Color32::WHITE,
         );
@@ -275,7 +275,7 @@ impl BusinessHubView {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                             if pill_button(
                                 ui,
-                                "Telegram Premium",
+                                &tg_lang::tr::lng_premium_summary_title(),
                                 PREMIUM_PURPLE,
                                 Color32::WHITE,
                                 None,
@@ -326,14 +326,14 @@ fn feature_status_summary(
                     true,
                 )
             } else {
-                ("Off".to_owned(), false)
+                (tg_lang::tr::lng_settings_ttl_after_off(), false)
             }
         }
         BusinessFeatureKey::AwayMessage => {
             if snapshot.away.is_enabled() {
                 ("On".to_owned(), true)
             } else {
-                ("Off".to_owned(), false)
+                (tg_lang::tr::lng_settings_ttl_after_off(), false)
             }
         }
         BusinessFeatureKey::QuickReplies => {
@@ -352,11 +352,11 @@ fn feature_status_summary(
                 } else if mon.is_non_empty() {
                     join_intervals(&mon)
                 } else {
-                    "Custom".to_owned()
+                    tg_lang::tr::lng_group_invite_usage_custom()
                 };
                 (label, true)
             } else {
-                ("Off".to_owned(), false)
+                (tg_lang::tr::lng_settings_ttl_after_off(), false)
             }
         }
         BusinessFeatureKey::BusinessLocation => {
@@ -374,18 +374,18 @@ fn feature_status_summary(
             if snapshot.details.intro.is_set() {
                 ("Customized".to_owned(), true)
             } else {
-                ("Default".to_owned(), false)
+                (tg_lang::tr::lng_font_default(), false)
             }
         }
         BusinessFeatureKey::BusinessBots => match &snapshot.chatbots.bot {
             Some(bot) => (format!("@{}", bot.username), true),
-            None => ("None".to_owned(), false),
+            None => (tg_lang::tr::lng_settings_sticker_suggestions_none(), false),
         },
         BusinessFeatureKey::FolderTags => (
             if snapshot.is_premium {
                 "Included".to_owned()
             } else {
-                "Premium".to_owned()
+                tg_lang::tr::lng_premium()
             },
             snapshot.is_premium,
         ),

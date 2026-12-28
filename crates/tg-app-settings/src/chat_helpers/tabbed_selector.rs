@@ -90,6 +90,15 @@ pub enum ChatHelpersEvent {
         /// Full Unicode emoji text (including skin tone modifier or `U+FE0F`).
         emoji: String,
     },
+    /// A custom emoji was chosen for the field.
+    CustomEmojiChosen {
+        /// Its document.
+        document_id: u64,
+        /// The usual emoji it stands for.
+        emoji: String,
+        /// It needs Telegram Premium outside of Saved Messages, and this account has none.
+        is_locked: bool,
+    },
     /// User chose a sticker to send immediately.
     StickerChosen {
         /// Selected sticker document ID.
@@ -311,9 +320,7 @@ impl TabbedSelector {
         match self.active_tab {
             SelectorTab::Emoji => {
                 let (_, ev) = self.emoji_list.handle_keyboard(ctx, backend);
-                if let Some(EmojiListEvent::Chosen(emoji)) = ev {
-                    events.push(ChatHelpersEvent::EmojiChosen { emoji });
-                }
+                events.extend(ev.map(map_emoji_event));
             }
             SelectorTab::Stickers => {
                 let (_, ev) = self.stickers_list.handle_keyboard(ctx, backend);
@@ -378,11 +385,8 @@ impl TabbedSelector {
             ui.set_clip_rect(clip_rect.intersect(ui.clip_rect()));
             match self.active_tab {
                 SelectorTab::Emoji => {
-                    if let Some(EmojiListEvent::Chosen(emoji)) =
-                        self.emoji_list.show(ui, backend, emoji_cache, palette)
-                    {
-                        events.push(ChatHelpersEvent::EmojiChosen { emoji });
-                    }
+                    let ev = self.emoji_list.show(ui, backend, emoji_cache, palette);
+                    events.extend(ev.map(map_emoji_event));
                 }
                 SelectorTab::Stickers => {
                     if let Some(ev) = self.stickers_list.show(ui, backend, palette) {
@@ -485,6 +489,17 @@ impl TabbedSelector {
             ],
             Stroke::new(1.0, theme_color(ui.ctx(), "shadowFg", palette.divider)),
         );
+    }
+}
+
+fn map_emoji_event(event: EmojiListEvent) -> ChatHelpersEvent {
+    match event {
+        EmojiListEvent::Chosen(emoji) => ChatHelpersEvent::EmojiChosen { emoji },
+        EmojiListEvent::CustomChosen(tile) => ChatHelpersEvent::CustomEmojiChosen {
+            document_id: tile.document_id,
+            emoji: tile.emoji,
+            is_locked: tile.is_locked,
+        },
     }
 }
 

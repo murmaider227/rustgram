@@ -172,6 +172,33 @@ const NIGHT_PEER_NAME_FG: [Color32; 8] = [
     Color32::from_rgb(0xFA, 0xA3, 0x57),
 ];
 
+/// The widgets of `tg-ui` in the colors of the window: what the palette has, with the accent and a
+/// theme of one's own, and the rest from the built-in day or night theme.
+impl Colors for Palette {
+    fn get(&self, name: &str) -> Option<Color32> {
+        static BUILT_IN: std::sync::OnceLock<[ThemeManager; 2]> = std::sync::OnceLock::new();
+        let color = match name {
+            "windowBg" => self.window_bg,
+            "windowBgOver" | "lightButtonBgOver" => self.window_bg_over,
+            "windowFg" => self.window_fg,
+            "windowBoldFg" => self.window_bold_fg,
+            "windowSubTextFg" => self.window_sub_text_fg,
+            "windowBgActive" | "activeButtonBg" => self.window_bg_active,
+            "windowFgActive" | "activeButtonFg" => self.window_fg_active,
+            "windowActiveTextFg" | "lightButtonFg" => self.window_active_text_fg,
+            "attentionButtonFg" => self.attention_fg,
+            _ => {
+                let [day, night] = BUILT_IN.get_or_init(|| {
+                    [EmbeddedType::Default, EmbeddedType::Night].map(ThemeManager::with_embedded)
+                });
+                let is_night = self.window_bg.r() < 128;
+                return if is_night { night } else { day }.get(name);
+            }
+        };
+        Some(color)
+    }
+}
+
 impl Palette {
     /// Returns the palette corresponding to `mode`.
     #[must_use]

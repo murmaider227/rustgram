@@ -261,7 +261,7 @@ impl PeerListBoxState {
 }
 
 /// Whether `peer` fits a search for `query` (lower case, trimmed; empty fits all).
-pub(super) fn title_or_username_matches(peer: &PeerProfile, query: &str) -> bool {
+pub(crate) fn title_or_username_matches(peer: &PeerProfile, query: &str) -> bool {
     query.is_empty()
         || peer.title.to_lowercase().contains(query)
         || peer
@@ -302,7 +302,7 @@ fn selected_chip(ui: &mut Ui, label: &str, colors: &dyn Colors) -> bool {
 }
 
 /// One peer of a list; `selected` is `None` where a click opens it instead of choosing it.
-pub(super) fn peer_row(
+pub(crate) fn peer_row(
     ui: &mut Ui,
     peer: &PeerProfile,
     selected: Option<bool>,

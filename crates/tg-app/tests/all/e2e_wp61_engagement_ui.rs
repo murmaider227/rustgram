@@ -984,7 +984,7 @@ fn make_wp61_live_session() -> (LiveSession, FakeRpcClient, PeerId, PeerId, Peer
         s.upsert_channel(channel, PeerUpdateFlags::NAME);
     });
 
-    let live = LiveSession::new(runtime, 1);
+    let live = crate::common::live_session(runtime, 1);
     (
         live,
         fake,

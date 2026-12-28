@@ -16,6 +16,7 @@
 //!   `stats.getBroadcastRevenueStats` — and Stars `ton: false`) + `payments.getStarsTransactions`
 //!   + `payments.getStarsRevenueAdsAccountUrl`
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -46,8 +47,8 @@ use crate::session::LiveSession;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::statistics::backend::{
     BoostStatusBundle, BotEarnBundle, ChannelEarnBundle, ChannelStatsBundle, MessageStatsBundle,
-    PeerDisplayInfo, PublicForwardRow, RecentPostPreview, STATS_NOT_AVAILABLE, StatsBackend,
-    StatsJob, StatsPeerKind, SupergroupStatsBundle,
+    PeerDisplayInfo, PublicForwardRow, RecentPostPreview, STATS_NOT_AVAILABLE, StarsHistoryKind,
+    StatsBackend, StatsJob, StatsPeerKind, SupergroupStatsBundle,
 };
 
 /// Default timeout for synchronous statistics RPCs triggered from UI trait methods.
@@ -718,49 +719,60 @@ impl LiveSession {
         }
     }
 
+    /// The same for one graph of many. After one that got no answer the page does not wait for the
+    /// others: the charts that are not here ask for themselves ([`Self::load_async_graph`]).
+    fn resolve_while(
+        &self,
+        answers: &Cell<bool>,
+        dc_id: Option<i32>,
+        graph: StatisticalGraph,
+    ) -> StatisticalGraph {
+        if !answers.get() {
+            return graph;
+        }
+        let was_async = !graph.zoom_token.is_empty() && graph.chart.is_empty();
+        let graph = self.resolve_async_graph(dc_id, graph);
+        if was_async && graph.chart.is_empty() && graph.error.is_empty() {
+            answers.set(false);
+        }
+        graph
+    }
+
     fn hydrate_channel_graphs(&self, dc_id: Option<i32>, stats: &mut ChannelStatistics) {
-        stats.member_count_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.member_count_graph));
-        stats.join_graph = self.resolve_async_graph(dc_id, std::mem::take(&mut stats.join_graph));
-        stats.mute_graph = self.resolve_async_graph(dc_id, std::mem::take(&mut stats.mute_graph));
+        let answers = Cell::new(true);
+        let resolve = |graph| self.resolve_while(&answers, dc_id, graph);
+        stats.member_count_graph = resolve(std::mem::take(&mut stats.member_count_graph));
+        stats.join_graph = resolve(std::mem::take(&mut stats.join_graph));
+        stats.mute_graph = resolve(std::mem::take(&mut stats.mute_graph));
         stats.view_count_by_hour_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.view_count_by_hour_graph));
+            resolve(std::mem::take(&mut stats.view_count_by_hour_graph));
         stats.view_count_by_source_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.view_count_by_source_graph));
-        stats.join_by_source_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.join_by_source_graph));
-        stats.language_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.language_graph));
+            resolve(std::mem::take(&mut stats.view_count_by_source_graph));
+        stats.join_by_source_graph = resolve(std::mem::take(&mut stats.join_by_source_graph));
+        stats.language_graph = resolve(std::mem::take(&mut stats.language_graph));
         stats.message_interaction_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.message_interaction_graph));
-        stats.instant_view_interaction_graph = self.resolve_async_graph(
-            dc_id,
-            std::mem::take(&mut stats.instant_view_interaction_graph),
-        );
+            resolve(std::mem::take(&mut stats.message_interaction_graph));
+        stats.instant_view_interaction_graph =
+            resolve(std::mem::take(&mut stats.instant_view_interaction_graph));
         stats.reactions_by_emotion_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.reactions_by_emotion_graph));
+            resolve(std::mem::take(&mut stats.reactions_by_emotion_graph));
         stats.story_interactions_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.story_interactions_graph));
-        stats.story_reactions_by_emotion_graph = self.resolve_async_graph(
-            dc_id,
-            std::mem::take(&mut stats.story_reactions_by_emotion_graph),
-        );
+            resolve(std::mem::take(&mut stats.story_interactions_graph));
+        stats.story_reactions_by_emotion_graph =
+            resolve(std::mem::take(&mut stats.story_reactions_by_emotion_graph));
     }
 
     fn hydrate_supergroup_graphs(&self, dc_id: Option<i32>, stats: &mut SupergroupStatistics) {
-        stats.member_count_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.member_count_graph));
-        stats.join_graph = self.resolve_async_graph(dc_id, std::mem::take(&mut stats.join_graph));
-        stats.join_by_source_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.join_by_source_graph));
-        stats.language_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.language_graph));
-        stats.message_content_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.message_content_graph));
-        stats.action_graph =
-            self.resolve_async_graph(dc_id, std::mem::take(&mut stats.action_graph));
-        stats.day_graph = self.resolve_async_graph(dc_id, std::mem::take(&mut stats.day_graph));
-        stats.week_graph = self.resolve_async_graph(dc_id, std::mem::take(&mut stats.week_graph));
+        let answers = Cell::new(true);
+        let resolve = |graph| self.resolve_while(&answers, dc_id, graph);
+        stats.member_count_graph = resolve(std::mem::take(&mut stats.member_count_graph));
+        stats.join_graph = resolve(std::mem::take(&mut stats.join_graph));
+        stats.join_by_source_graph = resolve(std::mem::take(&mut stats.join_by_source_graph));
+        stats.language_graph = resolve(std::mem::take(&mut stats.language_graph));
+        stats.message_content_graph = resolve(std::mem::take(&mut stats.message_content_graph));
+        stats.action_graph = resolve(std::mem::take(&mut stats.action_graph));
+        stats.day_graph = resolve(std::mem::take(&mut stats.day_graph));
+        stats.week_graph = resolve(std::mem::take(&mut stats.week_graph));
     }
 
     fn resolve_broadcast_channel(
@@ -1397,9 +1409,15 @@ impl StatsBackend for LiveSession {
     }
 
     fn load_more_boosts(&self, token: &BoostsOffsetToken) -> Result<BoostsListSlice, String> {
+        self.load_more_boosters(token).map(|(slice, _)| slice)
+    }
+
+    fn load_more_boosters(
+        &self,
+        token: &BoostsOffsetToken,
+    ) -> Result<(BoostsListSlice, BTreeMap<u64, PeerDisplayInfo>), String> {
         let (_peer_id, input_peer, _, _, _) = self.resolve_any_channel()?;
-        let (slice, _) = self.fetch_boosts_slice(input_peer, token)?;
-        Ok(slice)
+        self.fetch_boosts_slice(input_peer, token)
     }
 
     fn channel_earn(&self) -> Result<ChannelEarnBundle, String> {
@@ -1562,6 +1580,26 @@ impl StatsBackend for LiveSession {
             EARN_PAGE_LIMIT
         };
         self.fetch_stars_transactions_slice(input_peer, true, false, false, token, limit)
+    }
+
+    fn load_more_stars_history(
+        &self,
+        kind: StarsHistoryKind,
+        token: &str,
+    ) -> Result<EarnHistorySlice, String> {
+        let input_peer = if self.stats_peer_kind() == Some(StatsPeerKind::Bot) {
+            self.resolve_bot_peer()?.1
+        } else {
+            self.resolve_any_channel()?.1
+        };
+        let limit = if token.is_empty() {
+            EARN_FIRST_SLICE
+        } else {
+            EARN_PAGE_LIMIT
+        };
+        let inbound = kind == StarsHistoryKind::Incoming;
+        let outbound = kind == StarsHistoryKind::Outgoing;
+        self.fetch_stars_transactions_slice(input_peer, false, inbound, outbound, token, limit)
     }
 
     fn bot_earn(&self) -> Result<BotEarnBundle, String> {
@@ -1774,5 +1812,99 @@ impl LiveSession {
         )?;
         let _ = self.apply_updates_to_session(&updates);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tg_tl::Deserializable;
+
+    use super::*;
+    use crate::tests_money::{Server, session, spent};
+    use crate::window_waits::as_background;
+
+    fn shop_statistics(server: &Server) -> LiveSession {
+        let live = session(server);
+        let shop = DataPeerId::from_channel(tg_data::ChannelId(600));
+        live.set_stats_target_peer(PeerId(shop.0));
+        live
+    }
+
+    /// `premium.getBoostsList` names the people of the page it sends, and no others.
+    #[test]
+    fn a_later_page_of_boosts_brings_its_names() {
+        let _background = as_background();
+        let server = Server::default();
+        let live = shop_statistics(&server);
+        let booster = crate::tests_stories_channels_conformance::synthetic_tl_user(
+            7_001, "Vera", "vera", false,
+        );
+        let boost = tl_types::Boost {
+            gift: false,
+            giveaway: false,
+            unclaimed: false,
+            id: "b".to_owned(),
+            user_id: Some(7_001),
+            giveaway_msg_id: None,
+            date: 1_765_000_000,
+            expires: 1_767_592_000,
+            used_gift_slug: None,
+            multiplier: None,
+            stars: None,
+        };
+        server.answers::<tl_fns::premium::GetBoostsList>(
+            &tl_enums::premium::BoostsList::BoostsList(tl_types::premium::BoostsList {
+                count: 40,
+                boosts: vec![tl_enums::Boost::Boost(boost)],
+                next_offset: None,
+                users: vec![tl_enums::User::User(booster)],
+            }),
+        );
+        let token = BoostsOffsetToken {
+            next: "page 2".to_owned(),
+            gifts: false,
+        };
+        let (slice, users) = live.load_more_boosters(&token).expect("page");
+        assert_eq!(slice.list[0].user_id, 7_001);
+        assert_eq!(users[&7_001].title, "Vera Fixture");
+    }
+
+    /// `Api::CreditsHistory`: the next page, of what came in only.
+    #[test]
+    fn the_stars_history_is_asked_for_page_by_page() {
+        let _background = as_background();
+        type History = tl_fns::payments::GetStarsTransactions;
+        let server = Server::default();
+        let live = shop_statistics(&server);
+        server.answers::<History>(&spent(&["one", "two"]));
+        let kind = StarsHistoryKind::Incoming;
+        let page = live.load_more_stars_history(kind, "page 2").expect("page");
+        assert_eq!((page.list.len(), page.all_loaded), (2, true));
+        let asked = History::from_bytes(&server.requests::<History>()[0]).expect("decode");
+        assert_eq!(asked.offset, "page 2");
+        assert!(asked.inbound && !asked.outbound && !asked.ton);
+    }
+
+    /// Twelve charts that get no answer must not hold the page up twelve times.
+    #[test]
+    fn a_page_does_not_wait_for_every_chart_of_a_silent_server() {
+        let _background = as_background();
+        type Graph = tl_fns::stats::LoadAsyncGraph;
+        let server = Server::default();
+        let live = shop_statistics(&server);
+        server.refuses::<Graph>(500, "RPC_CALL_FAIL");
+        let later = |token: &str| StatisticalGraph {
+            zoom_token: token.to_owned(),
+            ..StatisticalGraph::default()
+        };
+        let mut stats = SupergroupStatistics {
+            member_count_graph: later("a"),
+            join_graph: later("b"),
+            day_graph: later("c"),
+            ..SupergroupStatistics::default()
+        };
+        live.hydrate_supergroup_graphs(None, &mut stats);
+        assert_eq!(server.times::<Graph>(), 1);
+        assert_eq!(stats.day_graph.zoom_token, "c", "its chart asks for itself");
     }
 }

@@ -1224,6 +1224,7 @@ fn build_message_corpus(dialogs: &[DialogItem]) -> Vec<MessageSearchResult> {
                 verified: false,
                 premium: false,
                 emoji_status_id: None,
+                from: None,
             });
         }
     }
@@ -1292,6 +1293,7 @@ fn build_message_corpus(dialogs: &[DialogItem]) -> Vec<MessageSearchResult> {
             verified: false,
             premium: false,
             emoji_status_id: None,
+            from: None,
         });
     }
     out.sort_by(|a, b| {

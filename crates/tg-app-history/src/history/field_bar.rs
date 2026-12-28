@@ -95,7 +95,9 @@ impl BarPicture {
                 self.ask_at = now + ASK_AGAIN.as_secs_f64();
                 ui.ctx().request_repaint_after(ASK_AGAIN);
             }
-            SharedMediaThumb::Unavailable => self.has_none = true,
+            SharedMediaThumb::Covered { .. } | SharedMediaThumb::Unavailable => {
+                self.has_none = true;
+            }
         }
         !self.has_none
     }

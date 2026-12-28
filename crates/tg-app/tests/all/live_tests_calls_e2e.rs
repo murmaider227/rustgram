@@ -748,7 +748,7 @@ fn build_live_session(
         let mut s = session_arc.write().await;
         tg_api::convert::apply_tl_users_and_chats(&mut s, &all_users, &chats);
     });
-    let mut live = LiveSession::new(Arc::new(rt), self_user.id as u64);
+    let mut live = crate::common::live_session(Arc::new(rt), self_user.id as u64);
     let (mcfg, gcfg) = make_virtual_configs();
     live.set_calls_media_config(mcfg, gcfg);
     live

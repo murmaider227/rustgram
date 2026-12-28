@@ -108,8 +108,6 @@ pub enum SettingsAction {
     ToggleFoldersSidebar,
     /// Open local passcode setup modal.
     OpenPasscodeSetup,
-    /// Immediately lock the application (when passcode is configured).
-    LockNow,
     /// Update simulated connection status.
     SetConnectionStatus(ConnectionStatus),
     /// Toggle simulated proxy indicator.
@@ -548,6 +546,11 @@ impl SettingsController {
                 return true;
             }
         }
+        if self.current_section() == SettingsSection::LocalPasscode
+            && self.local_passcode.step_back()
+        {
+            return true;
+        }
         if self.section_stack.len() > 1 {
             self.section_stack.pop();
             true
@@ -589,13 +592,13 @@ impl SettingsController {
                     "Moderate mode disabled.".to_owned()
                 }
             }
-            SecretCodeAction::GetDifference => "Requested updates.getDifference sync.".to_owned(),
+            SecretCodeAction::GetDifference => "Asked the server for what was missed.".to_owned(),
             SecretCodeAction::LoadColors => {
                 self.push_section(SettingsSection::Chat);
                 "Opened Chat Settings to load palette colors.".to_owned()
             }
             SecretCodeAction::LoadEndpoints => {
-                "DC endpoints loader ready (offline mock).".to_owned()
+                "The list of servers cannot be loaded here.".to_owned()
             }
             SecretCodeAction::ToggleTestMode => {
                 self.debug_options.test_dc_environment = !self.debug_options.test_dc_environment;
@@ -756,7 +759,7 @@ impl SettingsController {
             .languages()
             .into_iter()
             .find(|l| l.lang_code == *code)
-            .map_or_else(|| "English".to_owned(), |l| l.name)
+            .map_or_else(tg_lang::tr::lng_language_name, |l| l.name)
     }
 
     /// Renders the complete interactive Settings panel inside `ui`.
@@ -776,6 +779,10 @@ impl SettingsController {
             self.cloud_password.close();
             self.section_stack
                 .retain(|there| *there != SettingsSection::CloudPassword);
+        }
+        if self.local_passcode.take_leaves() {
+            self.section_stack
+                .retain(|there| *there != SettingsSection::LocalPasscode);
         }
         self.ask_again(&ctx);
 
@@ -1014,13 +1021,9 @@ impl SettingsController {
                                         &mut self.global_config,
                                         &colors,
                                     );
-                                    if out.lock_now {
-                                        action = Some(SettingsAction::LockNow);
-                                    }
                                     if let Some(cmd) = out.command {
                                         self.pending_passcode_command = Some(cmd);
                                     }
-                                    pending_toast = out.toast;
                                 }
                                 SettingsSection::CloudPassword => {
                                     pending_toast = render_cloud_password_section(
@@ -1314,8 +1317,7 @@ mod tests {
     use super::codes::{SecretCodeAction, SecretCodeTracker};
     use super::language::{LanguageState, apply_language_switch, filter_languages};
     use super::local_passcode::{
-        LocalPasscodeHash, LocalPasscodeState, PasscodeStrength, format_auto_lock,
-        parse_auto_lock_hhmm,
+        LocalPasscodeHash, LocalPasscodeState, format_auto_lock, parse_auto_lock_hhmm,
     };
     use super::main_page::search_settings;
     use super::mock::{MOCK_EMAIL_CONFIRM_CODE, MockSettingsBackend};
@@ -1479,14 +1481,6 @@ mod tests {
         assert!(hash.verify("S3cur3!Pass"));
         assert!(!hash.verify("wrong"));
 
-        assert_eq!(PasscodeStrength::evaluate(""), PasscodeStrength::Empty);
-        assert_eq!(PasscodeStrength::evaluate("123"), PasscodeStrength::Weak);
-        assert_eq!(PasscodeStrength::evaluate("abcd12"), PasscodeStrength::Fair);
-        assert_eq!(
-            PasscodeStrength::evaluate("Correct-Horse-99!"),
-            PasscodeStrength::Strong
-        );
-
         let mut state = LocalPasscodeState::default();
         let mut core = CoreSettings::new();
         let mut global = GlobalConfig::default();
@@ -1524,7 +1518,7 @@ mod tests {
         assert_eq!(parse_auto_lock_hhmm("0:00"), None);
         assert_eq!(parse_auto_lock_hhmm("bad"), None);
         assert_eq!(format_auto_lock(3600), "1 hour");
-        assert_eq!(format_auto_lock(5400), "1:30");
+        assert_eq!(format_auto_lock(5400), "1h 30m");
     }
 
     #[test]

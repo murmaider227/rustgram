@@ -124,7 +124,7 @@ pub fn render_send(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Done")
+                                        RichText::new(tg_lang::tr::lng_box_done())
                                             .strong()
                                             .color(palette.window_fg_active),
                                     )
@@ -234,7 +234,7 @@ pub fn render_send(
 
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Edit").clicked() {
+                    if ui.button(tg_lang::tr::lng_proxy_menu_edit()).clicked() {
                         state.pending_quote = None;
                         state.error = None;
                     }
@@ -370,7 +370,7 @@ pub fn render_send(
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                     state.reset();
                     outcome = SendOutcome::Back;
                 }
@@ -378,7 +378,7 @@ pub fn render_send(
                     .add_sized(
                         Vec2::new(150.0, 34.0),
                         egui::Button::new(
-                            RichText::new("Continue")
+                            RichText::new(tg_lang::tr::lng_continue())
                                 .strong()
                                 .color(palette.window_fg_active),
                         )

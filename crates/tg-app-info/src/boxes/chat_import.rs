@@ -17,6 +17,7 @@ use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
+use crate::boxes::waits::Asked;
 use crate::boxes::{BoxHost, BoxKind};
 use crate::info::backend::{InfoBackend, PeerProfile};
 use tg_app_core::stand_in::types::PeerId;
@@ -64,6 +65,8 @@ pub struct ChatImportBoxState {
     pub summary: Option<ChatImportSummary>,
     /// Validation or RPC error message.
     pub error: Option<String>,
+    /// What was clicked and has to ask the server.
+    pub asked: Asked<Self>,
 }
 
 impl Default for ChatImportBoxState {
@@ -91,6 +94,7 @@ impl ChatImportBoxState {
             status_text: String::new(),
             summary: None,
             error: None,
+            asked: Asked::default(),
         }
     }
 
@@ -239,35 +243,39 @@ impl ChatImportBoxState {
         let mut modal = BoxModal::new(id, title).width(st::box_wide_width.0 as f32 + 24.0);
         match self.step {
             ChatImportStep::SelectFile => {
-                modal = modal.add_button(BoxButton::default_btn("cancel", "Cancel"));
+                modal =
+                    modal.add_button(BoxButton::default_btn("cancel", tg_lang::tr::lng_cancel()));
             }
             ChatImportStep::SelectPeer => {
                 modal = modal
-                    .with_left_button(BoxButton::default_btn("import_back", "Back"))
-                    .add_button(BoxButton::default_btn("cancel", "Cancel"));
+                    .with_left_button(BoxButton::default_btn(
+                        "import_back",
+                        tg_lang::tr::lng_create_group_back(),
+                    ))
+                    .add_button(BoxButton::default_btn("cancel", tg_lang::tr::lng_cancel()));
             }
             ChatImportStep::Confirm => {
                 modal = modal
-                    .with_left_button(BoxButton::default_btn("import_back", "Back"))
-                    .add_button(BoxButton::default_btn("cancel", "Cancel"))
-                    .add_button(BoxButton::default_btn("import_start", "Import"));
+                    .with_left_button(BoxButton::default_btn(
+                        "import_back",
+                        tg_lang::tr::lng_create_group_back(),
+                    ))
+                    .add_button(BoxButton::default_btn("cancel", tg_lang::tr::lng_cancel()))
+                    .add_button(BoxButton::default_btn(
+                        "import_start",
+                        tg_lang::tr::lng_wallet_import_button(),
+                    ));
             }
             ChatImportStep::Completed => {
-                modal = modal.add_button(BoxButton::default_btn("close", "Done"));
+                modal =
+                    modal.add_button(BoxButton::default_btn("close", tg_lang::tr::lng_box_done()));
             }
         }
         modal
     }
 
     /// Renders the body of the Chat History Import modal box.
-    pub fn show_body(
-        &mut self,
-        ui: &mut Ui,
-        backend: &dyn InfoBackend,
-        all_peers: &[PeerProfile],
-        colors: &dyn Colors,
-    ) -> Option<ChatImportBoxAction> {
-        let mut action = None;
+    pub fn show_body(&mut self, ui: &mut Ui, all_peers: &[PeerProfile], colors: &dyn Colors) {
         let text_fg = colors.color("windowFg");
         let sub_fg = colors.color("windowSubTextFg");
         let accent = colors.color("windowBgActive");
@@ -298,8 +306,12 @@ impl ChatImportBoxState {
                     };
                     if let Some(path) = picked {
                         let initial = self.preferred_peer.clone();
-                        let _ = self.load_file_path(&path, initial, backend);
-                        action = Some(ChatImportBoxAction::RefreshModal);
+                        self.asked.ask(move |state, backend| {
+                            if let Err(err) = state.load_file_path(&path, initial, &*backend) {
+                                state.error = Some(err); // local error: the file, or what box_error made of a refusal
+                            }
+                            Vec::new()
+                        });
                     }
                 }
 
@@ -382,10 +394,14 @@ impl ChatImportBoxState {
                     }
                 }
 
-                if let Some((pid, title)) = picked
-                    && self.select_peer(pid, title, backend).is_ok()
-                {
-                    action = Some(ChatImportBoxAction::RefreshModal);
+                if let Some((pid, title)) = picked {
+                    self.asked.ask(move |state, backend| {
+                        if let Err(err) = state.select_peer(pid, title, &*backend) {
+                            state.error =
+                                Some(tg_app_core::user_error::box_error("chat import", &err));
+                        }
+                        Vec::new()
+                    });
                 }
             }
             ChatImportStep::Confirm => {
@@ -456,8 +472,6 @@ impl ChatImportBoxState {
                     .color(err_fg),
             );
         }
-
-        action
     }
 }
 
@@ -519,7 +533,6 @@ fn paint_archive_summary_card(
 pub fn try_handle_dropped_import_files(
     ctx: &egui::Context,
     box_host: &mut BoxHost,
-    backend: &dyn InfoBackend,
     colors: &dyn Colors,
     active_peer: Option<(PeerId, String)>,
 ) -> bool {
@@ -551,7 +564,12 @@ pub fn try_handle_dropped_import_files(
         };
 
         if let Some((archive, file_path)) = parsed {
-            let state = ChatImportBoxState::from_archive(archive, file_path, active_peer, backend);
+            let mut state = ChatImportBoxState::new();
+            state.file_path = file_path;
+            state.asked.ask(move |state, backend| {
+                state.load_parsed_archive(archive, active_peer, &*backend);
+                Vec::new()
+            });
             box_host.push(ctx, BoxKind::ChatImport(state), colors);
             return true;
         }

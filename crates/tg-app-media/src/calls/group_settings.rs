@@ -37,7 +37,7 @@ pub struct GroupSettingsDialog {
     pub export_error: Option<String>,
     /// Set to `true` when the admin clicks "Start/Stop Recording..." in settings.
     pub request_recording_box: bool,
-    /// Set to `true` when the admin clicks "Stream With (RTMP)..." in settings.
+    /// Set to `true` when the admin clicks tg_lang::tr::lng_group_call_rtmp_title() in settings.
     pub request_rtmp_box: bool,
     /// Set to `true` when the user clicks "Invite Members..." in settings.
     pub request_invite_box: bool,
@@ -220,7 +220,10 @@ impl GroupSettingsDialog {
                             if ui.button(rec_label).clicked() {
                                 self.request_recording_box = true;
                             }
-                            if ui.button("Stream With (RTMP)...").clicked() {
+                            if ui
+                                .button(tg_lang::tr::lng_group_call_rtmp_title())
+                                .clicked()
+                            {
                                 self.request_rtmp_box = true;
                             }
                         });
@@ -556,9 +559,9 @@ impl GroupRecordingDialog {
         let mut keep_open = self.open;
         let mut close_now = false;
         let title_str = if snapshot.recording {
-            "Stop Recording"
+            &tg_lang::tr::lng_group_call_recording_stop()
         } else {
-            "Start Recording"
+            &tg_lang::tr::lng_group_call_recording_start()
         };
 
         egui::Window::new(title_str)
@@ -584,7 +587,7 @@ impl GroupRecordingDialog {
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Stop").clicked() {
+                            if ui.button(tg_lang::tr::lng_stop_button()).clicked() {
                                 backend.toggle_group_recording(false, None, false, false);
                                 close_now = true;
                             }
@@ -629,7 +632,7 @@ impl GroupRecordingDialog {
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Start").clicked() {
+                            if ui.button(tg_lang::tr::lng_group_call_recording_start_button()).clicked() {
                                 let trimmed = self.title.trim().to_owned();
                                 let title_opt = (!trimmed.is_empty()).then_some(trimmed);
                                 backend.toggle_group_recording(
@@ -741,7 +744,7 @@ impl GroupRtmpDialog {
         let mut close_now = false;
         let mut do_revoke = false;
 
-        egui::Window::new("Stream With (RTMP)")
+        egui::Window::new(tg_lang::tr::lng_group_call_rtmp_title())
             .id(egui::Id::unique("group_call_rtmp_box"))
             .collapsible(false)
             .resizable(false)
@@ -779,7 +782,7 @@ impl GroupRtmpDialog {
 
                 if let Some(ref info) = self.info {
                     ui.label(
-                        RichText::new("Server URL")
+                        RichText::new(tg_lang::tr::lng_group_call_rtmp_url_subtitle())
                             .strong()
                             .size(12.0)
                             .color(palette.group_active_fg),
@@ -792,7 +795,7 @@ impl GroupRtmpDialog {
                                 .color(palette.group_members_fg),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Copy").clicked() {
+                            if ui.button(tg_lang::tr::lng_mac_menu_copy()).clicked() {
                                 ctx.copy_text(info.url.clone());
                                 self.copied_feedback = Some("Server URL copied.".to_owned());
                             }
@@ -801,7 +804,7 @@ impl GroupRtmpDialog {
 
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Stream Key")
+                        RichText::new(tg_lang::tr::lng_group_call_rtmp_key_subtitle())
                             .strong()
                             .size(12.0)
                             .color(palette.group_active_fg),
@@ -819,11 +822,11 @@ impl GroupRtmpDialog {
                                 .color(palette.group_members_fg),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Copy").clicked() {
+                            if ui.button(tg_lang::tr::lng_mac_menu_copy()).clicked() {
                                 ctx.copy_text(info.key.clone());
                                 self.copied_feedback = Some("Stream key copied.".to_owned());
                             }
-                            let toggle_lbl = if self.key_visible { "Hide" } else { "Show" };
+                            let toggle_lbl = if self.key_visible { &tg_lang::tr::lng_translate_menu_hide() } else { &tg_lang::tr::lng_gift_menu_show() };
                             if ui.button(toggle_lbl).clicked() {
                                 self.key_visible = !self.key_visible;
                             }
@@ -842,7 +845,7 @@ impl GroupRtmpDialog {
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    let revoke = egui::Button::new("Revoke Stream Key");
+                    let revoke = egui::Button::new(tg_lang::tr::lng_group_call_rtmp_revoke());
                     if ui
                         .add_enabled(!self.loading.is_waiting(), revoke)
                         .clicked()
@@ -850,7 +853,7 @@ impl GroupRtmpDialog {
                         do_revoke = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
+                        if ui.button(tg_lang::tr::lng_close()).clicked() {
                             close_now = true;
                         }
                     });

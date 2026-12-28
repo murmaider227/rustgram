@@ -303,7 +303,7 @@ fn build_live_widget_fixture() -> (tokio::runtime::Runtime, FakeRpcClient, LiveS
     rpc.wait_for_pinned_request();
     rpc.clear_recorded();
 
-    let live = LiveSession::new(runtime, 701);
+    let live = crate::common::live_session(runtime, 701);
     (rt, rpc, live, PeerId(bot_peer.0))
 }
 

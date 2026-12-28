@@ -7,7 +7,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Context, CornerRadius, Rect, Sense, Ui, Vec2};
+use egui::{
+    Color32, ColorImage, Context, CornerRadius, Id, Pos2, Rect, Sense, TextureHandle,
+    TextureOptions, Ui, Vec2,
+};
 use tg_core::{CoreSettings, GlobalConfig};
 use tg_crypto::{LOCAL_ENCRYPT_SALT_SIZE, const_time_eq, create_local_key, random_bytes};
 use tg_lang::tr;
@@ -17,8 +20,8 @@ use tg_platform::windows_hello::{
 use tg_ui::fonts::font_id_from_style;
 use tg_ui::stand_in::{Colors, InputFieldStyle, RoundButtonStyle};
 use tg_ui::tg_style::st;
-use tg_ui::widgets::buttons::RoundButton;
-use tg_ui::widgets::input_field::{InputField, submitted};
+use tg_ui::widgets::buttons::{IconButton, RoundButton};
+use tg_ui::widgets::input_field::{InputField, select_all, submitted};
 
 use tg_app_core::core_types::platform_call::{
     PLATFORM_CALL_REPAINT_INTERVAL, PlatformCall, PlatformCallState,
@@ -26,10 +29,8 @@ use tg_app_core::core_types::platform_call::{
 
 use super::backend::AUTO_LOCK_PRESETS_SECS;
 use super::boxes::{BoxButton, Pressed, SettingsBox, box_error, box_row, confirm_box};
-use super::strings;
 use super::widgets::{
-    SettingsIconKind, settings_card, settings_divider, settings_radio_row, settings_row,
-    settings_toggle_row, subsection_title,
+    SettingsIconKind, settings_divider_text, settings_radio_row, settings_row, settings_toggle_row,
 };
 
 /// Grace period after scheduled lock deadline to catch system sleep/wake (`kAutoLockTimeoutLateMs`).
@@ -207,90 +208,11 @@ impl LocalPasscodeHash {
     }
 }
 
-/// Passcode strength score matching `Ui::PasscodeStrengthMeter`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PasscodeStrength {
-    Empty,
-    Weak,
-    Fair,
-    Good,
-    Strong,
-}
-
-impl PasscodeStrength {
-    /// Evaluates passcode strength from length and character classes.
-    #[must_use]
-    pub fn evaluate(passcode: &str) -> Self {
-        let len = passcode.chars().count();
-        if len == 0 {
-            return Self::Empty;
-        }
-        let mut classes = 0u8;
-        if passcode.chars().any(|c| c.is_ascii_lowercase()) {
-            classes += 1;
-        }
-        if passcode.chars().any(|c| c.is_ascii_uppercase()) {
-            classes += 1;
-        }
-        if passcode.chars().any(|c| c.is_ascii_digit()) {
-            classes += 1;
-        }
-        if passcode.chars().any(|c| !c.is_alphanumeric()) {
-            classes += 1;
-        }
-        let score = len + usize::from(classes) * 2;
-        if len < 4 || score < 7 {
-            Self::Weak
-        } else if score < 11 {
-            Self::Fair
-        } else if score < 15 {
-            Self::Good
-        } else {
-            Self::Strong
-        }
-    }
-
-    /// Label shown beside the strength meter.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Empty => "",
-            Self::Weak => strings::PASSCODE_STRENGTH_WEAK,
-            Self::Fair => strings::PASSCODE_STRENGTH_FAIR,
-            Self::Good => strings::PASSCODE_STRENGTH_GOOD,
-            Self::Strong => strings::PASSCODE_STRENGTH_STRONG,
-        }
-    }
-
-    /// Fill fraction `0.0..=1.0`.
-    #[must_use]
-    pub const fn ratio(self) -> f32 {
-        match self {
-            Self::Empty => 0.0,
-            Self::Weak => 0.25,
-            Self::Fair => 0.50,
-            Self::Good => 0.75,
-            Self::Strong => 1.0,
-        }
-    }
-
-    /// Meter bar color.
-    #[must_use]
-    pub fn color(self, colors: &dyn Colors) -> Color32 {
-        match self {
-            Self::Empty => Color32::TRANSPARENT,
-            Self::Weak => colors.color("boxTextFgError"),
-            Self::Fair => colors.color("settingsIconBg3"),
-            Self::Good => colors.color("windowBgActive"),
-            Self::Strong => colors.color("boxTextFgGood"),
-        }
-    }
-}
-
 /// Active screen mode inside Local Passcode settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LocalPasscodeStep {
-    /// Overview / Start when passcode is disabled or Manage when unlocked.
+    /// The rows of a passcode that is set (`LocalPasscodeManage`). Without one it is
+    /// [`Self::Create`].
     #[default]
     Overview,
     /// Creating a new passcode (first time).
@@ -301,6 +223,15 @@ pub enum LocalPasscodeStep {
     Change,
     /// Confirming passcode removal.
     DisableConfirm,
+}
+
+/// A field of the pages where a passcode is typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasscodeField {
+    /// The current or the new passcode.
+    First,
+    /// The new passcode once more.
+    Again,
 }
 
 /// Persistent state for Local Passcode settings.
@@ -328,10 +259,18 @@ pub struct LocalPasscodeState {
     pub confirm_input: String,
     /// Validation error message.
     pub error: Option<String>,
+    /// The field that is red (`MaskedInputField::showError`).
+    red_field: Option<PasscodeField>,
+    /// The passcode was turned off, or nobody was there for a minute: the page closes.
+    leaves: bool,
+    /// The fields of the page drawn last.
+    field_ids: Option<(Id, Option<Id>)>,
+    /// When somebody used the open page the last time (`PasscodeCountdown`).
+    used_at: Option<f64>,
     /// Whether the box of the auto-lock is open.
     pub editing_auto_lock: bool,
-    /// Why the time typed there was not taken.
-    auto_lock_error: Option<String>,
+    /// The time typed there is none: its field is red.
+    auto_lock_error: bool,
     /// The place of a link that is not opened yet.
     link: Option<String>,
     /// Custom auto-lock `HH:MM` text input (`AutoLockBox`).
@@ -348,6 +287,8 @@ pub struct LocalPasscodeState {
     pub window_hwnd: isize,
     /// Windows Hello prompt in flight on a worker thread.
     hello_pending: Option<PlatformCall<Result<WindowsHelloResult, String>>>,
+    /// Asks the system whether it can say who is there (`base::SystemUnlockStatus`).
+    hello_check: Option<PlatformCall<WindowsHelloAvailability>>,
 }
 
 impl std::fmt::Debug for LocalPasscodeState {
@@ -395,7 +336,9 @@ impl LocalPasscodeState {
         self.confirm_input.clear();
         self.editing_auto_lock = false;
         self.error = None;
-        self.auto_lock_error = None;
+        self.red_field = None;
+        self.used_at = None;
+        self.auto_lock_error = false;
         self.was_shown = false;
         self.step = LocalPasscodeStep::Overview;
     }
@@ -408,11 +351,76 @@ impl LocalPasscodeState {
         }
     }
 
+    /// Goes back inside the page: from the change to the rows. `false` when the page closes.
+    pub(super) fn step_back(&mut self) -> bool {
+        if self.step != LocalPasscodeStep::Change || !self.unlocked_for_manage {
+            return false;
+        }
+        self.clear_fields();
+        self.step = LocalPasscodeStep::Overview;
+        true
+    }
+
+    /// Whether the page is to be closed, once (`LocalPasscodeManage::leaveArea`).
+    pub(super) fn take_leaves(&mut self) -> bool {
+        std::mem::take(&mut self.leaves)
+    }
+
+    fn clear_fields(&mut self) {
+        self.new_input.clear();
+        self.confirm_input.clear();
+        self.error = None;
+        self.red_field = None;
+    }
+
+    /// The storage did what `command` asks for: a new passcode leads to its rows, without one the
+    /// page closes.
+    pub fn change_stored(&mut self, command: &LocalPasscodeCommand) {
+        match command {
+            LocalPasscodeCommand::Set { new_passcode, .. } => {
+                self.clear_fields();
+                self.proof = Some(PasscodeProof::Typed(new_passcode.clone()));
+                self.unlocked_for_manage = true;
+                self.used_at = None;
+                self.step = LocalPasscodeStep::Overview;
+            }
+            LocalPasscodeCommand::Remove { .. } => {
+                self.clear_manage_session();
+                self.leaves = true;
+            }
+        }
+    }
+
+    /// Whether nobody did anything for a minute on a page that holds the passcode
+    /// (`kPasscodeSectionTimeout`): it closes then.
+    fn is_left_alone(&mut self, ctx: &Context) -> bool {
+        const TIMEOUT: f64 = 60.0;
+        let (now, is_used) = ctx.input(|i| {
+            let used = i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerButton { pressed: true, .. }
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            });
+            (i.time, used)
+        });
+        let since = *self.used_at.get_or_insert(now);
+        if is_used {
+            self.used_at = Some(now);
+        }
+        let left = TIMEOUT - (now - since);
+        if left > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
+        }
+        left <= 0.0
+    }
+
     /// Opens the box of the auto-lock with the time there is.
     fn open_auto_lock(&mut self, seconds: i32) {
         let minutes = seconds / 60;
         self.custom_auto_lock_hhmm = format!("{}:{:02}", minutes / 60, minutes % 60);
-        self.auto_lock_error = None;
+        self.auto_lock_error = false;
         self.editing_auto_lock = true;
     }
 
@@ -444,7 +452,8 @@ impl LocalPasscodeState {
             self.was_shown = true;
             self.error = Some(tr::lng_passcode_wrong());
         } else {
-            self.error = Some(tg_app_core::user_error::box_error("local passcode", err));
+            tracing::warn!(error = err, "the local passcode could not be stored");
+            self.error = Some(tg_lang::hardcoded::secure_save_error().to_owned());
         }
     }
 
@@ -456,7 +465,7 @@ impl LocalPasscodeState {
         now_ms: i64,
     ) -> Result<(), String> {
         if !global.passcode_can_try(now_ms) {
-            return Err(strings::PASSCODE_TOO_MANY_ATTEMPTS.to_owned());
+            return Err(tr::lng_flood_error());
         }
         let ok = if let Some(verifier) = &self.external_verifier {
             verifier(candidate)
@@ -480,7 +489,7 @@ impl LocalPasscodeState {
     /// What is wrong with a new passcode (`PasscodeBox::save`).
     fn check_new(new_pass: &str, confirm: &str) -> Result<(), String> {
         if new_pass.is_empty() {
-            return Err(strings::PASSCODE_EMPTY_ERROR.to_owned());
+            return Err(String::new());
         }
         if new_pass != confirm {
             return Err(tr::lng_passcode_differ());
@@ -493,36 +502,35 @@ impl LocalPasscodeState {
     /// anything told.
     fn save_new(&mut self, global: &mut GlobalConfig, out: &mut LocalPasscodeOutput) {
         let (new, again) = (self.new_input.clone(), self.confirm_input.clone());
+        self.error = None;
+        if new.is_empty() {
+            self.red_field = Some(PasscodeField::First);
+            return;
+        }
+        if again.is_empty() {
+            self.red_field = Some(PasscodeField::Again);
+            return;
+        }
         if let Err(error) = Self::check_new(&new, &again) {
-            let text = tg_app_core::user_error::box_error("local passcode", &error);
-            self.error = Some(text);
+            self.red_field = Some(PasscodeField::Again);
+            self.error = Some(error); // local error: a check of what was typed
             return;
         }
         if matches!(&self.proof, Some(PasscodeProof::Typed(old)) if *old == new) {
+            self.red_field = Some(PasscodeField::First);
             self.error = Some(tr::lng_passcode_is_same());
             return;
         }
-        let is_first = !self.is_enabled();
-        self.error = None;
-        out.passcode_changed = true;
-        out.command = Some(LocalPasscodeCommand::Set {
+        let command = LocalPasscodeCommand::Set {
             proof: self.proof(),
             new_passcode: new.clone(),
-        });
+        };
+        out.command = Some(command.clone());
         if self.is_stored {
             return;
         }
         if self.apply_new_passcode(&new, &again, global).is_ok() {
-            self.proof = Some(PasscodeProof::Typed(new));
-            self.new_input.clear();
-            self.confirm_input.clear();
-            self.step = LocalPasscodeStep::Overview;
-            let told = if is_first {
-                strings::PASSCODE_ENABLED_TOAST
-            } else {
-                strings::PASSCODE_CHANGED_TOAST
-            };
-            out.toast = Some(told.to_owned());
+            self.change_stored(&command);
         }
     }
 
@@ -535,13 +543,13 @@ impl LocalPasscodeState {
     ) {
         self.error = None;
         self.step = LocalPasscodeStep::Overview;
-        out.passcode_changed = true;
-        out.command = Some(LocalPasscodeCommand::Remove {
+        let command = LocalPasscodeCommand::Remove {
             proof: self.proof(),
-        });
+        };
+        out.command = Some(command.clone());
         if !self.is_stored {
             self.disable_passcode(core, global);
-            out.toast = Some(strings::PASSCODE_DISABLED_TOAST.to_owned());
+            self.change_stored(&command);
         }
     }
 
@@ -613,7 +621,7 @@ impl LocalPasscodeState {
             return Ok(false);
         }
         if !core.system_unlock_enabled {
-            return Err("Windows Hello unlock is disabled in Local Passcode settings.".to_owned());
+            return Err("the system may not unlock".to_owned());
         }
         let verifier = self.active_windows_hello_verifier();
         let hwnd = self.window_hwnd;
@@ -682,26 +690,43 @@ impl LocalPasscodeState {
                 Ok(())
             }
             Ok(WindowsHelloResult::RetriesExhausted) => {
-                let err = strings::PASSCODE_TOO_MANY_ATTEMPTS.to_owned();
-                self.error = Some(tg_app_core::user_error::box_error("local passcode", &err));
-                Err(err)
+                self.error = Some(tr::lng_flood_error());
+                Err(tr::lng_flood_error())
             }
-            Ok(WindowsHelloResult::Canceled) => {
-                let err = "Windows Hello verification was cancelled.".to_owned();
-                self.error = Some(tg_app_core::user_error::box_error("local passcode", &err));
-                Err(err)
-            }
-            Ok(other) => {
-                let err = format!("Windows Hello unavailable ({other:?}).");
-                self.error = Some(tg_app_core::user_error::box_error("local passcode", &err));
-                Err(err)
-            }
+            // The passcode can be typed: nothing is told (`systemUnlockDone`).
+            Ok(other) => Err(format!("{other:?}")),
             Err(err) => {
-                let msg = format!("Windows Hello error: {err}");
-                self.error = Some(msg.clone());
-                Err(msg)
+                tracing::warn!(error = %err, "Windows Hello failed");
+                Err(err)
             }
         }
+    }
+
+    /// Whether the system can say who is there. It is asked once in the background: the answer can
+    /// take a while.
+    fn system_unlock_available(&mut self, ctx: &Context) -> bool {
+        if let Some(known) = self.windows_hello_availability {
+            return known.is_available();
+        }
+        let Some(check) = &self.hello_check else {
+            let verifier = self.active_windows_hello_verifier();
+            let repaint = Some(ctx.clone());
+            self.hello_check = Some(PlatformCall::spawn("winhello-status", repaint, move || {
+                verifier.check_availability().unwrap_or_default()
+            }));
+            return false;
+        };
+        let answer = match check.poll() {
+            PlatformCallState::Pending => {
+                ctx.request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL);
+                return false;
+            }
+            PlatformCallState::Done(answer) => answer,
+            PlatformCallState::Lost => WindowsHelloAvailability::Unavailable,
+        };
+        self.hello_check = None;
+        self.windows_hello_availability = Some(answer);
+        answer.is_available()
     }
 }
 
@@ -735,27 +760,32 @@ pub fn format_auto_lock(seconds: i32) -> String {
             } else if h == 0 {
                 tr::lng_minutes(i64::from(m))
             } else {
-                format!("{h}:{m:02}")
+                tr::lng_passcode_autolock_hours_minutes(&h.to_string(), &m.to_string())
             }
         }
+    }
+}
+
+/// The name of the row of the auto-lock: whether the whole computer counts, or only the input the
+/// program sees (`LastUserInputTimeSupported`).
+#[must_use]
+pub fn auto_lock_title() -> String {
+    if tg_platform::system_info::idle_time().is_some() {
+        tr::lng_passcode_autolock_away()
+    } else {
+        tr::lng_passcode_autolock_inactive()
     }
 }
 
 /// Output emitted by [`render_local_passcode_section`].
 #[derive(Debug, Clone, Default)]
 pub struct LocalPasscodeOutput {
-    /// Emit `SettingsAction::LockNow` to lock the app immediately.
-    pub lock_now: bool,
-    /// Emit `SettingsAction::OpenPasscodeSetup` to sync shell-level passcode if desired.
-    pub passcode_changed: bool,
     /// Persistence command to re-encrypt `tdata/key_datas` via `AccountManager`.
     pub command: Option<LocalPasscodeCommand>,
-    /// Toast feedback message.
-    pub toast: Option<String>,
 }
 
-/// The boxes over the page: a new passcode, and whether to turn it off.
-fn show_change_box(
+/// `LocalPasscodeManage::confirmDisable`.
+fn show_disable_box(
     ctx: &Context,
     state: &mut LocalPasscodeState,
     core: &mut CoreSettings,
@@ -763,61 +793,19 @@ fn show_change_box(
     colors: &dyn Colors,
     out: &mut LocalPasscodeOutput,
 ) {
-    let pressed = match state.step {
-        LocalPasscodeStep::Change => SettingsBox::new("passcode_change", tr::lng_passcode_change())
-            .button(BoxButton::new(tr::lng_settings_save()))
-            .button(BoxButton::new(tr::lng_cancel()))
-            .show(
-                ctx,
-                colors,
-                |_| {},
-                |ui| {
-                    box_row(ui, |ui| {
-                        let style = InputFieldStyle::default_input(colors);
-                        let hint = tr::lng_passcode_enter_new();
-                        let new = &mut state.new_input;
-                        InputField::single_line("passcode_change_new", new, &hint, style)
-                            .password(true)
-                            .main_field()
-                            .show(ui);
-                        render_strength_meter(ui, &state.new_input, colors);
-                        ui.add_space(6.0);
-                        let style = InputFieldStyle::default_input(colors);
-                        let hint = tr::lng_passcode_confirm_new();
-                        let again = &mut state.confirm_input;
-                        InputField::single_line("passcode_change_confirm", again, &hint, style)
-                            .password(true)
-                            .show(ui);
-                    });
-                    box_error(ui, state.error.as_deref(), colors);
-                    ui.add_space(8.0);
-                },
-            ),
-        LocalPasscodeStep::DisableConfirm => confirm_box(
-            ctx,
-            "passcode_disable",
-            &tr::lng_settings_passcode_disable(),
-            &tr::lng_settings_passcode_disable_sure(),
-            BoxButton::attention(tr::lng_passcode_remove_button()),
-            |_| {},
-            colors,
-        ),
-        _ => return,
-    };
-    if pressed == Pressed::Nothing {
-        return;
-    }
-    if pressed != Pressed::Button(0) {
-        state.new_input.clear();
-        state.confirm_input.clear();
-        state.error = None;
-        state.step = LocalPasscodeStep::Overview;
-        return;
-    }
-    if state.step == LocalPasscodeStep::DisableConfirm {
+    let pressed = confirm_box(
+        ctx,
+        "passcode_disable",
+        "",
+        &tr::lng_settings_passcode_disable_sure(),
+        BoxButton::attention(tr::lng_settings_auto_night_disable()),
+        |_| {},
+        colors,
+    );
+    if pressed == Pressed::Button(0) {
         state.remove(core, global, out);
-    } else {
-        state.save_new(global, out);
+    } else if pressed != Pressed::Nothing {
+        state.step = LocalPasscodeStep::Overview;
     }
 }
 
@@ -827,14 +815,12 @@ fn show_auto_lock_box(
     state: &mut LocalPasscodeState,
     core: &mut CoreSettings,
     colors: &dyn Colors,
-    out: &mut LocalPasscodeOutput,
 ) {
     let mut chosen = core.auto_lock;
     let title = tr::lng_passcode_autolock();
-    let pressed = SettingsBox::new("passcode_auto_lock", title.clone())
+    let pressed = SettingsBox::new("passcode_auto_lock", title)
         .narrow()
-        .button(BoxButton::new(tr::lng_settings_save()))
-        .button(BoxButton::new(tr::lng_cancel()))
+        .button(BoxButton::new(tr::lng_box_ok()))
         .show(
             ctx,
             colors,
@@ -847,29 +833,269 @@ fn show_auto_lock_box(
                 ui.add_space(6.0);
                 box_row(ui, |ui| {
                     let style = InputFieldStyle::default_input(colors);
-                    let hint = strings::PASSCODE_CUSTOM_HHMM_PH;
                     let typed = &mut state.custom_auto_lock_hhmm;
-                    InputField::single_line("autolock_custom", typed, hint, style).show(ui);
+                    // `kDefaultCustom`.
+                    let field = InputField::single_line("autolock_custom", typed, "10:00", style)
+                        .error(state.auto_lock_error)
+                        .show(ui);
+                    if field.changed() {
+                        state.auto_lock_error = false;
+                    }
                 });
-                box_error(ui, state.auto_lock_error.as_deref(), colors);
                 ui.add_space(8.0);
             },
         );
     if pressed == Pressed::Button(0) {
-        state.auto_lock_error = None;
-        match parse_auto_lock_hhmm(&state.custom_auto_lock_hhmm) {
-            Some(seconds) => chosen = seconds,
-            None => state.auto_lock_error = Some(strings::PASSCODE_CUSTOM_HINT.to_owned()),
-        }
+        let typed = parse_auto_lock_hhmm(&state.custom_auto_lock_hhmm);
+        state.auto_lock_error = typed.is_none();
+        chosen = typed.unwrap_or(chosen);
     }
-    let is_wrong = pressed == Pressed::Button(0) && state.auto_lock_error.is_some();
+    let is_wrong = pressed == Pressed::Button(0) && state.auto_lock_error;
     let is_saved = chosen != core.auto_lock || pressed == Pressed::Button(0);
     if is_saved && !is_wrong {
         core.auto_lock = chosen;
-        out.toast = Some(format!("{title}: {}", format_auto_lock(chosen)));
         state.editing_auto_lock = false;
     } else if pressed.closes(1) {
         state.editing_auto_lock = false;
+    }
+}
+
+/// The lock of the pages where a passcode is typed (`local_passcode_enter.tgs`): it moves once when
+/// the page opens (`anim::repeat::once`).
+fn paint_lock(ui: &mut Ui) {
+    const LOCK_TGS: &[u8] = include_bytes!("../../assets/animations/local_passcode_enter.tgs");
+    /// The picture shown now, and since when the page is open.
+    #[derive(Clone)]
+    struct Shown {
+        texture: TextureHandle,
+        frame: u32,
+        since: f64,
+        drawn: u64,
+    }
+    thread_local! {
+        static LOCK: Option<tg_lottie::Instance> =
+            tg_lottie::Instance::from_bytes(LOCK_TGS, None).ok();
+    }
+    let size = st::normal_box_lottie_size;
+    let size = Vec2::new(size.width.scaled() as f32, size.height.scaled() as f32);
+    let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+    let ctx = ui.ctx().clone();
+    let key = Id::unique("tg_passcode_lock_icon");
+    let side = (size.x * ctx.pixels_per_point()).round().max(1.0) as u32;
+    LOCK.with(|lock| {
+        let Some(lock) = lock else {
+            return;
+        };
+        let draw = |frame: u32| {
+            let mut buffer = tg_lottie::FrameBuffer::new(tg_lottie::Size::new(side, side));
+            lock.render_to_prepared(&mut buffer, frame);
+            let pixels = [buffer.width as usize, buffer.height as usize];
+            ColorImage::from_rgba_premultiplied(pixels, &buffer.data)
+        };
+        let now = ctx.input(|i| i.time);
+        let pass = ctx.cumulative_frame_nr();
+        let last = lock.frames_count().saturating_sub(1);
+        let mut shown = ctx.data(|d| d.get_temp::<Shown>(key)).unwrap_or_else(|| {
+            let texture = ctx.load_texture("tg_passcode_lock", draw(0), TextureOptions::LINEAR);
+            Shown {
+                texture,
+                frame: 0,
+                since: now,
+                drawn: pass,
+            }
+        });
+        if shown.drawn + 1 < pass {
+            shown.since = now;
+        }
+        shown.drawn = pass;
+        let frame = ((now - shown.since) * lock.frame_rate().max(1.0)) as u32;
+        let frame = frame.min(last);
+        if frame < last {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        if frame != shown.frame || shown.texture.size()[0] != side as usize {
+            shown.texture.set(draw(frame), TextureOptions::LINEAR);
+            shown.frame = frame;
+        }
+        let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        ui.painter()
+            .image(shown.texture.id(), place, whole, Color32::WHITE);
+        ctx.data_mut(|d| d.insert_temp(key, shown));
+    });
+}
+
+/// A line of text in the middle of the page.
+fn centered_text(ui: &mut Ui, text: &str, font: tg_ui::tg_style::Font, color: Color32, width: f32) {
+    let text = egui::RichText::new(text)
+        .font(font_id_from_style(font))
+        .color(color);
+    ui.scope(|ui| {
+        ui.set_max_width(width);
+        ui.add(egui::Label::new(text).halign(egui::Align::Center));
+    });
+}
+
+/// What was pressed on a page where a passcode is typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entered {
+    Nothing,
+    Passcode,
+    System,
+}
+
+/// The page where a passcode is created, typed or changed (`LocalPasscodeEnter::setupContent`).
+fn show_enter_page(
+    ui: &mut Ui,
+    state: &mut LocalPasscodeState,
+    step: LocalPasscodeStep,
+    has_system: bool,
+    colors: &dyn Colors,
+) -> Entered {
+    let is_check = step == LocalPasscodeStep::VerifyCurrent;
+    let (title, first_hint, button) = match step {
+        LocalPasscodeStep::Create => (
+            tr::lng_passcode_create_title(),
+            tr::lng_passcode_enter_first(),
+            tr::lng_passcode_create_button(),
+        ),
+        LocalPasscodeStep::VerifyCurrent => (
+            tr::lng_passcode_check_title(),
+            tr::lng_passcode_enter(),
+            tr::lng_passcode_check_button(),
+        ),
+        _ => (
+            tr::lng_passcode_change_title(),
+            tr::lng_passcode_enter(),
+            tr::lng_passcode_change_button(),
+        ),
+    };
+    let skip = st::default_vertical_list_skip.scaled() as f32;
+    let field_style = InputFieldStyle::from_tg(&st::setting_local_passcode_input_field, colors);
+    let width = st::setting_local_passcode_input_field.width.scaled() as f32;
+    let sub_text = colors.color("windowSubTextFg");
+    let mut entered = Entered::Nothing;
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let icon_padding = st::setting_local_passcode_icon_padding;
+        ui.add_space(icon_padding.top.scaled() as f32);
+        paint_lock(ui);
+        ui.add_space(icon_padding.bottom.scaled() as f32 + skip);
+
+        let padding = st::change_phone_title_padding;
+        ui.add_space(padding.top.scaled() as f32);
+        let font = st::change_phone_title.style.font;
+        centered_text(ui, &title, font, colors.color("boxTitleFg"), 2.0 * width);
+        ui.add_space(padding.bottom.scaled() as f32);
+
+        let padding = st::change_phone_description_padding;
+        for (skipped, about) in [
+            (0.0, tr::lng_passcode_about1()),
+            (skip, tr::lng_passcode_about2()),
+        ] {
+            ui.add_space(skipped + padding.top.scaled() as f32);
+            let font = st::setting_local_passcode_description.style.font;
+            centered_text(ui, &about, font, sub_text, width);
+            ui.add_space(padding.bottom.scaled() as f32);
+        }
+        ui.add_space(st::setting_local_passcode_description_bottom_skip.scaled() as f32);
+
+        let (salt, typed) = if is_check {
+            ("passcode_verify", &mut state.current_input)
+        } else {
+            ("passcode_new", &mut state.new_input)
+        };
+        let is_red = |field| state.red_field == Some(field);
+        let first = InputField::single_line(salt, typed, &first_hint, field_style)
+            .password(true)
+            .width(width)
+            .error(is_red(PasscodeField::First))
+            .main_field()
+            .show(ui);
+        let again = (!is_check).then(|| {
+            let hint = tr::lng_passcode_confirm_new();
+            let typed = &mut state.confirm_input;
+            InputField::single_line("passcode_confirm", typed, &hint, field_style)
+                .password(true)
+                .width(width)
+                .error(is_red(PasscodeField::Again))
+                .show(ui)
+        });
+        for (field, response) in [
+            (PasscodeField::First, Some(&first)),
+            (PasscodeField::Again, again.as_ref()),
+        ] {
+            if response.is_some_and(egui::Response::changed) {
+                state.error = None;
+                if state.red_field == Some(field) {
+                    state.red_field = None;
+                }
+            }
+        }
+
+        ui.add_space(padding.top.scaled() as f32);
+        // The line is there without an error too: the button does not jump.
+        let error = state.error.as_deref().unwrap_or("\u{a0}");
+        let font = st::setting_local_passcode_error.style.font;
+        centered_text(ui, error, font, colors.color("boxTextFgError"), width);
+        ui.add_space(padding.bottom.scaled() as f32);
+
+        let padding = st::setting_local_passcode_button_padding;
+        ui.add_space(padding.top.scaled() as f32);
+        let button_style = RoundButtonStyle::from_tg(&st::change_phone_button, colors);
+        let mut is_done = RoundButton::new(&button, button_style)
+            .full_width(st::change_phone_button.width.scaled() as f32)
+            .show(ui)
+            .clicked();
+        ui.add_space(padding.bottom.scaled() as f32);
+
+        // Enter goes to the second field first.
+        if submitted(ui, &first) {
+            match &again {
+                Some(again) => again.request_focus(),
+                None => is_done = true,
+            }
+        }
+        if again.as_ref().is_some_and(|again| submitted(ui, again)) {
+            is_done = true;
+        }
+        if is_done {
+            entered = Entered::Passcode;
+        }
+
+        if has_system {
+            let style = &st::passcode_system_unlock;
+            let size = Vec2::new(style.width.scaled() as f32, style.height.scaled() as f32);
+            let end = first.rect.right();
+            let corner = Pos2::new(end - size.x, first.rect.bottom() - size.y);
+            let place = Rect::from_min_size(corner, size);
+            let builder = egui::UiBuilder::new().max_rect(place);
+            let pressed = ui.scope_builder(builder, |ui| {
+                IconButton::from_tg_style(style, colors)
+                    .accessible_name(tr::lng_settings_use_winhello())
+                    .show(ui)
+            });
+            if pressed.inner.clicked() {
+                entered = Entered::System;
+            }
+        }
+        state.field_ids = Some((first.id, again.map(|again| again.id)));
+    });
+    entered
+}
+
+/// Gives the keyboard to the field that is wrong. What does not fit there is selected.
+fn go_to_red_field(ctx: &Context, state: &LocalPasscodeState, is_check: bool) {
+    let (Some(red), Some((first, again))) = (state.red_field, state.field_ids) else {
+        return;
+    };
+    let (id, text) = match red {
+        PasscodeField::First if is_check => (Some(first), &state.current_input),
+        PasscodeField::First => (Some(first), &state.new_input),
+        PasscodeField::Again => (again, &state.confirm_input),
+    };
+    if let Some(id) = id {
+        ctx.memory_mut(|m| m.request_focus(id));
+        select_all(ctx, id, text);
     }
 }
 
@@ -885,109 +1111,18 @@ pub fn render_local_passcode_section(
     let now_ms = (ui.ctx().input(|i| i.time) * 1000.0) as i64;
     state.last_tick_ms = now_ms;
     state.was_shown = true;
+    let has_system = state.system_unlock_available(ui.ctx());
 
     if !state.is_enabled() {
-        match state.step {
-            LocalPasscodeStep::Create => {
-                subsection_title(ui, &tr::lng_passcode_create_title(), colors);
-                settings_card(ui, colors, |ui| {
-                    ui.label(
-                        egui::RichText::new(tr::lng_passcode_about())
-                            .font(font_id_from_style(st::normal_font))
-                            .color(colors.color("windowSubTextFg")),
-                    );
-                    ui.add_space(8.0);
-                    let first = InputField::single_line(
-                        "passcode_new",
-                        &mut state.new_input,
-                        &tr::lng_passcode_enter_first(),
-                        InputFieldStyle::default_input(colors),
-                    )
-                    .password(true)
-                    .main_field()
-                    .show(ui);
-                    render_strength_meter(ui, &state.new_input, colors);
-                    ui.add_space(6.0);
-                    let again = InputField::single_line(
-                        "passcode_confirm",
-                        &mut state.confirm_input,
-                        &tr::lng_passcode_confirm_new(),
-                        InputFieldStyle::default_input(colors),
-                    )
-                    .password(true)
-                    .show(ui);
-                    let mut is_done = submitted(ui, &again);
-                    if submitted(ui, &first) {
-                        again.request_focus();
-                    }
-                    if let Some(err) = &state.error {
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(err)
-                                .font(font_id_from_style(st::normal_font))
-                                .color(colors.color("boxTextFgError")),
-                        );
-                    }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        is_done |= RoundButton::new(
-                            &tr::lng_passcode_create_button(),
-                            RoundButtonStyle::default_active(colors),
-                        )
-                        .show(ui)
-                        .clicked();
-                        if is_done {
-                            state.save_new(global, &mut out);
-                        }
-                        ui.add_space(8.0);
-                        if RoundButton::new(
-                            &tr::lng_cancel(),
-                            RoundButtonStyle::default_light(colors),
-                        )
-                        .show(ui)
-                        .clicked()
-                        {
-                            state.new_input.clear();
-                            state.confirm_input.clear();
-                            state.error = None;
-                            state.step = LocalPasscodeStep::Overview;
-                        }
-                    });
-                });
-            }
-            _ => {
-                subsection_title(ui, &tr::lng_settings_passcode_title(), colors);
-                settings_card(ui, colors, |ui| {
-                    ui.label(
-                        egui::RichText::new(strings::PASSCODE_PROTECT_HEADING)
-                            .font(font_id_from_style(st::semibold_font))
-                            .color(colors.color("windowBoldFg")),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(strings::PASSCODE_PROTECT_DESC)
-                            .font(font_id_from_style(st::normal_font))
-                            .color(colors.color("windowSubTextFg")),
-                    );
-                    ui.add_space(12.0);
-                    if RoundButton::new(
-                        &tr::lng_passcode_create_title(),
-                        RoundButtonStyle::default_active(colors),
-                    )
-                    .show(ui)
-                    .clicked()
-                    {
-                        state.step = LocalPasscodeStep::Create;
-                        state.error = None;
-                    }
-                });
-            }
+        let entered = show_enter_page(ui, state, LocalPasscodeStep::Create, false, colors);
+        if entered == Entered::Passcode {
+            state.save_new(global, &mut out);
+            go_to_red_field(ui.ctx(), state, false);
         }
-        ui.add_space(16.0);
         return out;
     }
 
-    // Passcode IS enabled: require verification if not yet unlocked in this visit.
+    // Whoever comes to the page types the passcode first (`LocalPasscodeCheck`).
     if !state.unlocked_for_manage {
         match state.poll_windows_hello_unlock(global) {
             Some(Ok(())) => {
@@ -1003,213 +1138,115 @@ pub fn render_local_passcode_section(
         }
     }
     if !state.unlocked_for_manage {
-        subsection_title(ui, &tr::lng_passcode_enter(), colors);
-        settings_card(ui, colors, |ui| {
-            let field = InputField::single_line(
-                "passcode_verify",
-                &mut state.current_input,
-                &tr::lng_passcode_enter_old(),
-                InputFieldStyle::default_input(colors),
-            )
-            .password(true)
-            .error(state.error.is_some())
-            .main_field()
-            .show(ui);
-            let mut is_done = submitted(ui, &field);
-            if let Some(err) = &state.error {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(err)
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("boxTextFgError")),
-                );
+        let has_system = has_system && core.system_unlock_enabled;
+        let step = LocalPasscodeStep::VerifyCurrent;
+        match show_enter_page(ui, state, step, has_system, colors) {
+            Entered::Nothing => {}
+            Entered::System => {
+                let _ = state.start_windows_hello_unlock(core, Some(ui.ctx().clone()));
             }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                is_done |= RoundButton::new(
-                    &tr::lng_passcode_submit(),
-                    RoundButtonStyle::default_active(colors),
-                )
-                .show(ui)
-                .clicked();
-                if is_done {
-                    let candidate = state.current_input.clone();
-                    match state.try_verify(&candidate, global, now_ms) {
-                        Ok(()) => {
-                            state.current_input.clear();
-                            state.error = None;
-                            state.step = LocalPasscodeStep::Overview;
-                        }
-                        Err(e) => {
-                            state.error =
-                                Some(tg_app_core::user_error::box_error("local passcode", &e))
-                        }
+            Entered::Passcode => {
+                let candidate = state.current_input.clone();
+                match state.try_verify(&candidate, global, now_ms) {
+                    Ok(()) => {
+                        state.current_input.clear();
+                        state.error = None;
+                        state.red_field = None;
+                        state.used_at = None;
+                        state.step = LocalPasscodeStep::Overview;
+                    }
+                    Err(error) => {
+                        state.error = Some(error); // local error: a check of what was typed
+                        state.red_field = Some(PasscodeField::First);
+                        go_to_red_field(ui.ctx(), state, true);
                     }
                 }
-                if core.system_unlock_enabled {
-                    ui.add_space(8.0);
-                    let waiting = state.is_windows_hello_pending();
-                    let label = if waiting {
-                        "Waiting for Windows Hello\u{2026}"
-                    } else {
-                        &tr::lng_settings_use_winhello()
-                    };
-                    if RoundButton::new(label, RoundButtonStyle::default_light(colors))
-                        .show(ui)
-                        .clicked()
-                        && !waiting
-                        && let Err(e) =
-                            state.start_windows_hello_unlock(core, Some(ui.ctx().clone()))
-                    {
-                        state.error =
-                            Some(tg_app_core::user_error::box_error("local passcode", &e));
-                    }
-                }
-            });
-        });
-        ui.add_space(16.0);
+            }
+        }
         return out;
     }
 
-    // Enabled & unlocked: Manage local passcode.
-    subsection_title(ui, &tr::lng_settings_passcode_title(), colors);
-
-    let change_lbl = tr::lng_passcode_change();
-    if settings_row(
-        ui,
-        &change_lbl,
-        None,
-        None,
-        Some(SettingsIconKind::Lock),
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
-        state.step = LocalPasscodeStep::Change;
-        state.error = None;
+    if state.is_left_alone(ui.ctx()) {
+        state.clear_manage_session();
+        state.leaves = true;
+        return out;
     }
-
-    if settings_row(
-        ui,
-        strings::PASSCODE_LOCK_NOW,
-        Some(strings::PASSCODE_LOCK_SHORTCUT),
-        None,
-        Some(SettingsIconKind::Key),
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
-        out.lock_now = true;
-    }
-
-    let remove_lbl = tr::lng_passcode_remove();
-    if settings_row(
-        ui,
-        &remove_lbl,
-        None,
-        None,
-        Some(SettingsIconKind::Blocked),
-        true,
-        false,
-        colors,
-    )
-    .clicked()
-    {
-        state.step = LocalPasscodeStep::DisableConfirm;
-    }
-
-    // A change that was asked in a box which is closed now.
-    if state.step == LocalPasscodeStep::Overview {
-        box_error(ui, state.error.as_deref(), colors);
-    }
-
     state.open_link(core);
-    show_change_box(ui.ctx(), state, core, global, colors, &mut out);
+    if state.step == LocalPasscodeStep::Change {
+        let entered = show_enter_page(ui, state, LocalPasscodeStep::Change, false, colors);
+        if entered == Entered::Passcode {
+            state.save_new(global, &mut out);
+            go_to_red_field(ui.ctx(), state, false);
+        }
+        return out;
+    }
 
-    settings_divider(ui, None, colors);
-
-    // Auto-lock & System Unlock (`CoreSettings::auto_lock`, `CoreSettings::system_unlock_enabled`).
-    subsection_title(ui, &tr::lng_passcode_autolock(), colors);
-    let auto_lock_str = format_auto_lock(core.auto_lock);
-    if settings_row(
+    // `BuildManageContent`.
+    let skip = st::default_vertical_list_skip.scaled() as f32;
+    let row = |ui: &mut Ui, title: &str, value: Option<&str>, icon| {
+        settings_row(ui, title, None, value, Some(icon), false, false, colors).clicked()
+    };
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.add_space(skip);
+    if row(ui, &tr::lng_passcode_change(), None, SettingsIconKind::Lock) {
+        state.clear_fields();
+        state.step = LocalPasscodeStep::Change;
+    }
+    let time = format_auto_lock(core.auto_lock);
+    if row(
         ui,
-        &tr::lng_passcode_autolock_away(),
-        None,
-        Some(&auto_lock_str),
-        Some(SettingsIconKind::Timer),
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
+        &auto_lock_title(),
+        Some(&time),
+        SettingsIconKind::AutoLock,
+    ) {
         state.open_auto_lock(core.auto_lock);
     }
-
     if state.editing_auto_lock {
-        show_auto_lock_box(ui.ctx(), state, core, colors, &mut out);
+        show_auto_lock_box(ui.ctx(), state, core, colors);
     }
-
-    let prev_hello = core.system_unlock_enabled;
-    let hello_subtitle = match state.windows_hello_availability {
-        Some(avail) if !avail.is_available() => {
-            "Windows Hello is not currently configured on this device."
-        }
-        _ => strings::PASSCODE_WINHELLO_SUBTITLE,
-    };
-    if settings_toggle_row(
-        ui,
-        &tr::lng_settings_use_winhello(),
-        Some(hello_subtitle),
-        None,
-        &mut core.system_unlock_enabled,
-        true,
-        colors,
-    ) && core.system_unlock_enabled
-        && !prev_hello
-    {
-        let avail = state.refresh_windows_hello_availability();
-        if !avail.is_available() {
-            core.system_unlock_enabled = false;
-            out.toast = Some("Windows Hello is not available on this device.".to_owned());
-        } else {
-            out.toast = Some("Windows Hello unlock enabled.".to_owned());
-        }
-    }
-
-    ui.add_space(16.0);
-    out
-}
-
-fn render_strength_meter(ui: &mut Ui, passcode: &str, colors: &dyn Colors) {
-    let strength = PasscodeStrength::evaluate(passcode);
-    if strength == PasscodeStrength::Empty {
-        return;
-    }
-    let meter_color = strength.color(colors);
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(140.0, 6.0), Sense::hover());
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(3),
-            colors.color("sliderBgInactive"),
+    // A change that was asked in a box which is closed now.
+    box_error(ui, state.error.as_deref(), colors);
+    ui.add_space(skip);
+    let about = format!(
+        "{}\n\n{}",
+        tr::lng_passcode_about1(),
+        tr::lng_passcode_about3()
+    );
+    settings_divider_text(ui, &about, colors);
+    if has_system {
+        ui.add_space(skip);
+        settings_toggle_row(
+            ui,
+            &tr::lng_settings_use_winhello(),
+            None,
+            Some(SettingsIconKind::WinHello),
+            &mut core.system_unlock_enabled,
+            true,
+            colors,
         );
-        let fill_rect = Rect::from_min_size(
-            rect.min,
-            Vec2::new(rect.width() * strength.ratio(), rect.height()),
-        );
+        ui.add_space(skip);
+        settings_divider_text(ui, &tr::lng_settings_use_winhello_about(), colors);
+    }
+
+    // `CreateBottomDisableButton`: at the lower end of the page, gray above it.
+    let row_height = st::settings_button_no_icon.height.scaled() as f32
+        + st::settings_button_no_icon.padding.top.scaled() as f32
+        + st::settings_button_no_icon.padding.bottom.scaled() as f32;
+    let free = ui.clip_rect().bottom() - ui.cursor().top() - skip - row_height;
+    if free >= 1.0 {
+        let size = Vec2::new(ui.available_width(), free.floor());
+        let (gray, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter()
-            .rect_filled(fill_rect, CornerRadius::same(3), meter_color);
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(strength.label())
-                .font(egui::FontId::new(11.5, tg_ui::fonts::family_semibold()))
-                .color(meter_color),
-        );
-    });
+            .rect_filled(gray, CornerRadius::ZERO, colors.color("boxDividerBg"));
+    }
+    ui.add_space(skip);
+    let disable = tr::lng_settings_passcode_disable();
+    if settings_row(ui, &disable, None, None, None, true, false, colors).clicked() {
+        state.error = None;
+        state.step = LocalPasscodeStep::DisableConfirm;
+    }
+    if state.step == LocalPasscodeStep::DisableConfirm {
+        show_disable_box(ui.ctx(), state, core, global, colors, &mut out);
+    }
+    out
 }

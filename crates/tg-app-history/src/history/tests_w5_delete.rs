@@ -121,6 +121,7 @@ pub(crate) fn delete_with_box(harness: &mut DeleteHarness, ids: &[MsgId]) {
         false,
         false,
         true,
+        None,
     );
     harness.state_mut().widget.delete_box = Some(DeleteConfirmBoxState::new(
         ids.to_vec(),
@@ -209,6 +210,12 @@ fn w5_delete_frames() {
     );
 }
 
+/// The dust of a userpic, not of a message.
+fn is_userpic(rect: &Rect) -> bool {
+    let side = tg_history::consts::MSG_PHOTO_SIZE as f32;
+    (rect.width() - side).abs() < 1.0 && (rect.height() - side).abs() < 1.0
+}
+
 /// tdesktop dissolves the snapshot of the deleted message at the place it was painted
 /// (`captureView`: the view's own rect, mapped to the window).
 #[test]
@@ -220,8 +227,16 @@ fn the_dust_starts_from_the_deleted_bubble() {
     delete_with_box(&mut harness, &[last]);
     harness.run_steps(4);
     let items = harness.state().widget.thanos_effect.items();
-    assert_eq!(items.len(), 1, "one message turns to dust");
-    let rect = items[0].rect;
+    let (userpics, bubbles): (Vec<Rect>, Vec<Rect>) =
+        items.iter().map(|i| i.rect).partition(is_userpic);
+    assert_eq!(bubbles.len(), 1, "one message turns to dust");
+    let rect = bubbles[0];
+    assert_eq!(userpics.len(), 1, "with the userpic beside it");
+    assert!(
+        userpics[0].right() <= painted.left() && userpics[0].bottom() <= painted.bottom() + 1.0,
+        "the userpic {:?} stands beside {painted:?}",
+        userpics[0]
+    );
     assert!(
         (rect.min - painted.min).length() < 1.0 && (rect.max - painted.max).length() < 1.0,
         "the dust covers the painted bubble {painted:?}, not {rect:?}"
@@ -249,7 +264,8 @@ fn only_messages_on_screen_turn_to_dust() {
         .collect();
     harness.run_steps(3);
     let items = harness.state().widget.thanos_effect.items();
-    assert_eq!(items.len(), 2, "two of the deleted messages were on screen");
+    let bubbles = items.iter().filter(|i| !is_userpic(&i.rect)).count();
+    assert_eq!(bubbles, 2, "two of the deleted messages were on screen");
     for rect in painted {
         assert!(
             items

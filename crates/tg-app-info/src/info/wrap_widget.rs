@@ -19,7 +19,7 @@ use tg_ui::widgets::menu::MenuItem;
 
 use crate::info::actions::{ProfileAction, ProfileActionsView};
 use crate::info::backend::{
-    InfoBackend, InfoPeerKind, PeerProfile, ProfilePeerGiftsPage, ProfilePhotoRef, SharedMediaTab,
+    InfoBackend, InfoPeerKind, PeerProfile, ProfilePhotoRef, SharedMediaTab,
 };
 use crate::info::balance_pill::BalancePillClick;
 use crate::info::birthday_effect::{
@@ -35,6 +35,7 @@ use crate::info::global_media::{GLOBAL_MEDIA_PAGE_SIZE, GlobalMediaAction, Globa
 use crate::info::media::{MediaListAction, MediaListWidget};
 use crate::info::members::{CommonGroupsSection, MembersAction, MembersSection};
 use crate::info::mute_menu::{MuteMenuCommand, ProfileMuteMenu};
+use crate::info::peer_gifts::PeerGifts;
 use crate::info::profile_controls::{
     ContactNoteDraft, ContactNoteOutcome, ContactPhotoDraft, ContactPhotoOutcome,
     DeleteContactDraft, DeleteContactOutcome, DeleteOwnPhotoDraft, DeleteOwnPhotoOutcome,
@@ -46,8 +47,7 @@ use crate::info::profile_controls::{
     show_report_profile_photo_card, show_suggest_birthday_card,
 };
 use crate::info::profile_tabs::{
-    PeerGiftsAction, PeerGiftsSection, ProfileStoriesAction, ProfileStoriesSection,
-    SavedMusicAction, SavedMusicSection,
+    ProfileStoriesAction, ProfileStoriesSection, SavedMusicAction, SavedMusicSection,
 };
 use tg_app_core::core_types::dto::community::CommunityPeerLinkAction;
 
@@ -398,10 +398,8 @@ pub struct InfoWrapWidget {
     selected_media_ids: HashSet<i32>,
     selected_global_media: HashSet<(PeerId, i32)>,
     selected_story_album: Option<i32>,
-    peer_gifts_filter: tg_payments::star_gifts::PeerGiftsFilter,
-    /// The gifts that are shown until others came.
-    last_gifts: Option<(PeerId, ProfilePeerGiftsPage)>,
-    selected_gift_id: Option<u64>,
+    /// The page with the gifts of a profile.
+    pub(super) gifts: PeerGifts,
     saved_music_search: String,
     /// The song that plays now, set by the window.
     pub playing_music_doc_id: Option<i64>,
@@ -466,9 +464,7 @@ impl InfoWrapWidget {
             selected_media_ids: HashSet::new(),
             selected_global_media: HashSet::new(),
             selected_story_album: None,
-            peer_gifts_filter: tg_payments::star_gifts::PeerGiftsFilter::default(),
-            last_gifts: None,
-            selected_gift_id: None,
+            gifts: PeerGifts::default(),
             saved_music_search: String::new(),
             playing_music_doc_id: None,
             personal_channel_picker_open: false,
@@ -655,7 +651,6 @@ impl InfoWrapWidget {
     /// Navigates to the Peer Star Gifts tab for the current peer.
     pub fn open_peer_gifts(&mut self) {
         let peer_id = self.current.peer_id();
-        self.selected_gift_id = None;
         self.push_section(InfoSection::PeerGifts { peer_id });
     }
 
@@ -713,6 +708,11 @@ impl InfoWrapWidget {
             peer_id,
             media_tab: SharedMediaTab::PhotosVideos,
         });
+    }
+
+    /// The page with the media of one kind (`OverlayWidget::showMediaOverview` leads here).
+    pub fn show_media_root(&mut self, peer_id: PeerId, tab: SharedMediaTab) {
+        self.set_root(InfoSection::SharedMedia { peer_id, tab });
     }
 
     /// The page the window asks for in every frame.
@@ -816,6 +816,8 @@ impl InfoWrapWidget {
             && self.back_stack.is_empty()
         {
             Vec::new()
+        } else if matches!(self.current, InfoSection::PeerGifts { .. }) {
+            self.gifts.top_menu()
         } else {
             with_tdesktop_menu_icons(menu_items)
         };
@@ -1126,6 +1128,28 @@ impl InfoWrapWidget {
             return events;
         };
 
+        if let InfoSection::PeerGifts { peer_id } = self.current {
+            let notify = self
+                .clicked_gift_notes(peer_id)
+                .or_else(|| backend.chat_star_gift_notifications_enabled(peer_id));
+            let page = self.gifts.show(
+                ui,
+                (
+                    peer_id,
+                    peer.primary_username(),
+                    short_name(&peer.title).as_str(),
+                ),
+                notify,
+                backend,
+                colors,
+            );
+            events.extend(page.events);
+            if let Some(enabled) = page.notify {
+                self.ask_gift_notes(backend, peer_id, enabled);
+            }
+            return events;
+        }
+
         ScrollArea::vertical()
             .id_salt(("tg_info_wrap_scroll", peer.id.0, self.back_stack.len()))
             .auto_shrink([false, false])
@@ -1194,7 +1218,10 @@ impl InfoWrapWidget {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if ui.small_button("Edit Note").clicked() {
+                                                    if ui
+                                                        .small_button(tg_lang::tr::lng_edit_note())
+                                                        .clicked()
+                                                    {
                                                         self.clear_inline_drafts();
                                                         self.contact_note_draft =
                                                             Some(ContactNoteDraft::new(
@@ -1638,55 +1665,6 @@ impl InfoWrapWidget {
                     }
                     ui.add_space(16.0);
                 }
-                InfoSection::PeerGifts { peer_id } => {
-                    let page = backend.peer_saved_gifts(peer_id, &self.peer_gifts_filter);
-                    let missing = page.as_ref().err().cloned();
-                    if let Ok(page) = page {
-                        self.last_gifts = Some((peer_id, page));
-                    }
-                    let page = match &self.last_gifts {
-                        Some((of, page)) if *of == peer_id => page.clone(),
-                        _ => Default::default(),
-                    };
-                    let can_manage = peer.can_edit || peer.kind == InfoPeerKind::SavedMessages;
-                    let notify_enabled = self
-                        .clicked_gift_notes(peer_id)
-                        .or_else(|| backend.chat_star_gift_notifications_enabled(peer_id));
-                    if let Some(gift_act) = PeerGiftsSection::show_with_notifications(
-                        ui,
-                        peer_id,
-                        can_manage,
-                        notify_enabled,
-                        &mut self.peer_gifts_filter,
-                        &mut self.selected_gift_id,
-                        &page,
-                        missing.as_deref(),
-                        colors,
-                    ) {
-                        match gift_act {
-                            PeerGiftsAction::ToggleVisibility {
-                                msg_id,
-                                saved_id,
-                                unsave,
-                            } => {
-                                let told = if unsave {
-                                    "Gift hidden from profile"
-                                } else {
-                                    "Gift displayed on profile"
-                                };
-                                self.ask(backend, peer_id, "gifts", move |backend| {
-                                    backend
-                                        .toggle_peer_gift_saved(peer_id, msg_id, saved_id, unsave)
-                                        .map(|()| told.to_owned())
-                                });
-                            }
-                            PeerGiftsAction::ToggleNotifications(enabled) => {
-                                self.ask_gift_notes(backend, peer_id, enabled);
-                            }
-                        }
-                    }
-                    ui.add_space(16.0);
-                }
                 InfoSection::SavedMusic { peer_id } => {
                     let tracks = backend.saved_music_tracks(peer_id);
                     let can_manage = peer.can_edit || peer.kind == InfoPeerKind::SavedMessages;
@@ -1727,6 +1705,7 @@ impl InfoWrapWidget {
                 }
                 InfoSection::Community { .. }
                 | InfoSection::CommunityRequests { .. }
+                | InfoSection::PeerGifts { .. }
                 | InfoSection::MyProfile { .. } => {}
             });
 
@@ -1987,7 +1966,6 @@ impl InfoWrapWidget {
                 });
             }
             ProfileAction::OpenPeerGifts => {
-                self.selected_gift_id = None;
                 self.push_section(InfoSection::PeerGifts { peer_id: peer.id });
             }
             ProfileAction::OpenSavedMusic => {
@@ -2349,6 +2327,7 @@ impl InfoWrapWidget {
             return;
         };
         match cmd {
+            line if line.starts_with("gifts:") => self.gifts.top_command(line),
             "own:edit" => events.push(InfoWrapEvent::EditMyInfo),
             "own:photo" => events.push(InfoWrapEvent::OpenPhotoCrop(peer.id)),
             "own:color" => events.push(InfoWrapEvent::OpenMyColor),
@@ -2544,7 +2523,7 @@ fn build_top_bar_meta(
     match section {
         InfoSection::Community { .. } => {
             return (
-                peer.map_or_else(|| "Community".to_owned(), |p| p.title.clone()),
+                peer.map_or_else(tg_lang::tr::lng_community_title, |p| p.title.clone()),
                 None,
                 false,
                 false,
@@ -2644,8 +2623,11 @@ fn build_top_bar_meta(
                     .with_icon(IconKind::Plus),
             );
             items.push(
-                MenuItem::action("export_chat_history", "Export chat history")
-                    .with_icon(IconKind::Settings),
+                MenuItem::action(
+                    "export_chat_history",
+                    tg_lang::tr::lng_profile_export_chat(),
+                )
+                .with_icon(IconKind::Settings),
             );
             items.push(
                 MenuItem::action("import_chat_history", "Import Chat History")
@@ -2737,7 +2719,7 @@ fn build_top_bar_meta(
             if archive {
                 "Stories Archive".to_owned()
             } else {
-                "Stories".to_owned()
+                tg_lang::tr::lng_media_type_stories()
             },
             Some(peer.title.clone()),
             false,
@@ -2745,22 +2727,26 @@ fn build_top_bar_meta(
             Vec::new(),
         ),
         InfoSection::PeerGifts { .. } => (
-            "Gifts".to_owned(),
+            tr::lng_peer_gifts_title(),
             Some(peer.title.clone()),
             false,
             false,
             Vec::new(),
         ),
         InfoSection::SavedMusic { .. } => (
-            "Saved Music".to_owned(),
+            tg_lang::tr::lng_settings_saved_music_privacy(),
             Some(peer.title.clone()),
             false,
             false,
             Vec::new(),
         ),
-        InfoSection::Community { .. } | InfoSection::CommunityRequests { .. } => {
-            ("Community".to_owned(), None, false, false, Vec::new())
-        }
+        InfoSection::Community { .. } | InfoSection::CommunityRequests { .. } => (
+            tg_lang::tr::lng_community_title(),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
     }
 }
 
@@ -2773,11 +2759,19 @@ fn push_profile_extra_items(items: &mut Vec<MenuItem>, peer: &PeerProfile, has_p
         items.push(
             MenuItem::action("profile:stories", "Stories & Albums").with_icon(IconKind::Star),
         );
-        items.push(MenuItem::action("profile:gifts", "Gifts").with_icon(IconKind::Star));
+        items.push(
+            MenuItem::action("profile:gifts", tg_lang::tr::lng_qr_box_gifts())
+                .with_icon(IconKind::Star),
+        );
     }
     if user_like {
-        items
-            .push(MenuItem::action("profile:saved_music", "Saved Music").with_icon(IconKind::Star));
+        items.push(
+            MenuItem::action(
+                "profile:saved_music",
+                tg_lang::tr::lng_settings_saved_music_privacy(),
+            )
+            .with_icon(IconKind::Star),
+        );
     }
     // Without a username only an invite link can be shown as a code.
     if peer.primary_username().is_none() && peer.invite_link.is_some() {

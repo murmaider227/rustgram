@@ -149,6 +149,25 @@ pub(crate) async fn topic_changed(
     }
 }
 
+/// A group was muted or sounds again, here, on another device or because the time is over: its
+/// topics without settings of their own follow it.
+pub(crate) async fn group_muted(session: &Arc<RwLock<Session>>, peer: DataPeerId) {
+    let Some(state) = known_sections_state(session) else {
+        return;
+    };
+    let session = session.read().await;
+    let Some(forum) = session.forum(peer) else {
+        return;
+    };
+    let topics = forum.topics.values();
+    let follow = topics.filter(|topic| topic.notify.mute_until.is_none());
+    if let Ok(mut state) = state.lock() {
+        for topic in follow {
+            show_topic(&mut state, &session, peer, topic.root_id);
+        }
+    }
+}
+
 /// The session has the new text of a message. When it is the last one of a topic, the topic shows
 /// it: what the update itself put there may have been replaced by the text from before.
 pub(crate) async fn message_edited(session: &Arc<RwLock<Session>>, id: tg_data::FullMsgId) {

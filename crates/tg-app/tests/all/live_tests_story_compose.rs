@@ -298,7 +298,7 @@ impl StoryComposeHarness {
             s.ensure_history(contact_peer).in_chat_list = true;
             s.sync_dialog_lists(contact_peer);
         });
-        let live = LiveSession::new(Arc::clone(&runtime), 1);
+        let live = crate::common::live_session(Arc::clone(&runtime), 1);
         Self {
             fake,
             runtime,
@@ -946,6 +946,7 @@ fn kittest_story_drafts_save_resume_delete_and_upload_progress_strip() {
     let mut store = StoriesStore::new(self_id);
     mock.bootstrap_store(&mut store, NOW_SECS);
     mock.set_pending_uploads(vec![StoryUploadStatus {
+        id: 1,
         peer_id: self_id,
         peer_name: "My Story".to_owned(),
         progress: 0.65,

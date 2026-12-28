@@ -653,7 +653,7 @@ pub fn paint_voice_recording_bar(
         ui.painter().text(
             cancel_rect.center(),
             Align2::CENTER_CENTER,
-            "Discard",
+            tg_lang::tr::lng_record_lock_discard(),
             FontId::proportional(12.0),
             colors.attention_fg,
         );
@@ -667,7 +667,9 @@ pub fn paint_voice_recording_bar(
             Vec2::new(52.0, 24.0),
         );
         let lock_resp = ui.interact(lock_rect, Id::unique("tg_voice_lock"), Sense::click());
-        lock_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Lock recording"));
+        lock_resp.widget_info(|| {
+            WidgetInfo::labeled(Role::Button, true, tg_lang::tr::lng_record_lock())
+        });
         if lock_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
@@ -1010,7 +1012,7 @@ impl RoundVideoRecorderState {
                 ui.painter().text(
                     cancel_r.center(),
                     Align2::CENTER_CENTER,
-                    "Cancel",
+                    tg_lang::tr::lng_cancel(),
                     FontId::proportional(12.0),
                     colors.attention_fg,
                 );
@@ -1024,7 +1026,7 @@ impl RoundVideoRecorderState {
                 ui.painter().text(
                     send_r.center(),
                     Align2::CENTER_CENTER,
-                    "Send",
+                    tg_lang::tr::lng_send_button(),
                     FontId::proportional(12.0),
                     Color32::WHITE,
                 );
@@ -1496,7 +1498,8 @@ impl ComposeSpellchecker {
                             if ui
                                 .selectable_label(
                                     false,
-                                    egui::RichText::new("Add to Dictionary").size(12.5),
+                                    egui::RichText::new(tg_lang::tr::lng_spellchecker_add())
+                                        .size(12.5),
                                 )
                                 .clicked()
                             {
@@ -1511,7 +1514,10 @@ impl ComposeSpellchecker {
                                 close = true;
                             }
                             if ui
-                                .selectable_label(false, egui::RichText::new("Close").size(12.0))
+                                .selectable_label(
+                                    false,
+                                    egui::RichText::new(tg_lang::tr::lng_close()).size(12.0),
+                                )
                                 .clicked()
                             {
                                 close = true;
@@ -2256,7 +2262,7 @@ impl SendAsChooserState {
                     .show(ui, |ui| {
                         ui.set_min_width(230.0);
                         ui.label(
-                            egui::RichText::new("Send message as...")
+                            egui::RichText::new(tg_lang::tr::lng_send_as_title())
                                 .size(12.0)
                                 .color(colors.active_text_fg),
                         );
@@ -2592,7 +2598,7 @@ impl MessageEffectsPickerState {
                     .show(ui, |ui| {
                         ui.set_min_width(220.0);
                         ui.label(
-                            egui::RichText::new("Message Effects")
+                            egui::RichText::new(tg_lang::tr::lng_premium_summary_subtitle_effects())
                                 .size(12.0)
                                 .strong()
                                 .color(colors.active_text_fg),
@@ -2922,7 +2928,7 @@ impl ReactionsPickerState {
                         // Header + Quick Reactions bar
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("Reactions")
+                                egui::RichText::new(tg_lang::tr::lng_manage_peer_reactions())
                                     .strong()
                                     .size(13.0)
                                     .color(colors.bold_fg),

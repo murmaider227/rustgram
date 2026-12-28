@@ -1545,9 +1545,9 @@ impl HistoryMediaRuntime {
         let audio_id = AudioMsgId::new(doc_id, full, kind, dur_ms, 0);
 
         let subtitle = if is_round {
-            "Video message".to_owned()
+            tg_lang::tr::lng_media_round()
         } else {
-            "Voice message".to_owned()
+            tg_lang::tr::lng_media_audio()
         };
         if self.streams_voice(msg_id) {
             // TGB-3000 / TGB-3116: not cached, so the track streams the file instead of a

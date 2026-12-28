@@ -1013,7 +1013,7 @@ impl ChooseChatThemeState {
                             let num_text = if gift.record.num > 0 {
                                 format!("#{}", gift.record.num)
                             } else {
-                                "Gift".to_owned()
+                                tg_lang::tr::lng_gift_link_label_gift()
                             };
                             let badge_rect = Rect::from_min_size(
                                 Pos2::new(preview_rect.left() + 6.0, preview_rect.top() + 5.0),
@@ -1191,7 +1191,7 @@ impl ChooseChatThemeState {
                                 self.peer_name
                             ));
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                             self.pending_gift_replace = None;
                         }
                     });

@@ -211,6 +211,47 @@ fn round_video_state_machine_silent_loop_click_sound_pause_and_offscreen() {
     assert_eq!(rt.round_video_phase(msg), RoundVideoPhase::SilentLoop);
 }
 
+/// A video message for adults, or one under a spoiler, does not play in the chat before it is
+/// uncovered.
+#[test]
+fn a_covered_round_video_does_not_play() {
+    use crate::history::inline_media::CoverTag;
+    let Some(mp4) = generated_round_mp4("covered") else {
+        return;
+    };
+    let peer = PeerId::from_channel(77_105);
+    let msg = MsgId(51);
+    let size = Vec2::new(560.0, 520.0);
+    for tag in [Some(CoverTag::Sensitive), None] {
+        let post = round_post(peer, msg.0, 3, 10);
+        let mut harness = build_round_harness(peer, vec![post], ThemeMode::Day, size);
+        let covered = InlineMediaDescriptor {
+            has_spoiler: true,
+            cover_tag: tag,
+            photo_load: Some(PhotoLoadState::Ready {
+                bytes: thumb_jpeg().into(),
+            }),
+            ..loaded_descriptor(&mp4)
+        };
+        let runtime = harness.state_mut().inner.media_runtime_mut();
+        runtime.register_descriptor(msg, covered);
+        for _ in 0..5 {
+            harness.step();
+        }
+        let runtime = harness.state_mut().inner.media_runtime_mut();
+        let clip = media_item_id_for_msg(msg);
+        assert!(runtime.is_spoiler_hidden(msg));
+        assert_eq!(runtime.inline.item_position_ms(clip), None, "{tag:?}");
+        // Uncovered, it plays.
+        runtime.reveal_spoiler(msg, 0.0);
+        for _ in 0..5 {
+            harness.step();
+        }
+        let runtime = harness.state_mut().inner.media_runtime_mut();
+        assert!(runtime.inline.item_position_ms(clip).is_some(), "{tag:?}");
+    }
+}
+
 #[test]
 fn downloaded_audio_replaces_the_synthesized_stand_in_track() {
     let peer = PeerId::from_channel(77_104);

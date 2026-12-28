@@ -118,6 +118,18 @@ fn reply_author_accent_follows_the_replied_message_and_its_forward_origin() {
         content_colors_from(&forwarded),
         PeerId::from_user(UserId(ORIGIN))
     );
+    // One who hides the account: the colour of the name, not of who forwarded it.
+    let mut hidden = target.clone();
+    hidden.forward_from = Some(ForwardInfo {
+        from_name: Some("Hidden Person".to_owned()),
+        ..ForwardInfo::default()
+    });
+    let named = tg_data::fake_peer_id_for_just_name("Hidden Person");
+    assert_eq!(content_colors_from(&hidden), named);
+    assert_eq!(
+        peer_accent(&session, named).index,
+        tg_ui::userpic::decide_color_index(named.bare())
+    );
     let header = reply_header_for(&session, &reply, ReplyTargetState::Found(&forwarded));
     assert_eq!(
         header.and_then(|h| h.author_accent).map(|a| a.index),

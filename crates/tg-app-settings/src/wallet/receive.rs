@@ -46,7 +46,7 @@ pub fn render_receive(
 
     let Some(addr) = address else {
         ui.label(RichText::new("No wallet address available.").color(palette.window_sub_text_fg));
-        if ui.button("Back").clicked() {
+        if ui.button(tg_lang::tr::lng_create_group_back()).clicked() {
             outcome = ReceiveOutcome::Back;
         }
         return outcome;
@@ -128,7 +128,7 @@ pub fn render_receive(
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button("Back").clicked() {
+                if ui.button(tg_lang::tr::lng_create_group_back()).clicked() {
                     outcome = ReceiveOutcome::Back;
                 }
                 if ui

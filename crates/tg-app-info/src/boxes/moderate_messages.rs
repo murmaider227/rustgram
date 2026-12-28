@@ -295,7 +295,7 @@ impl ModerateMessagesBoxState {
             let del_label = if is_single {
                 format!("Delete all from {single_name}")
             } else {
-                "Delete all messages".to_owned()
+                tg_lang::tr::lng_delete_sub_messages()
             };
             ui.horizontal(|ui| {
                 let mut combined = self.delete_all_messages && self.delete_all_reactions;
@@ -335,7 +335,7 @@ impl ModerateMessagesBoxState {
                     .show(ui);
                     Checkbox::new(
                         &mut self.delete_all_reactions,
-                        "All reactions",
+                        &tg_lang::tr::lng_manage_peer_reactions_all(),
                         cb_st,
                         check_st,
                     )
@@ -355,7 +355,7 @@ impl ModerateMessagesBoxState {
                 ui.add_space(4.0);
                 Checkbox::new(
                     &mut self.delete_all_reactions,
-                    "Delete all reactions",
+                    &tg_lang::tr::lng_delete_sub_reactions(),
                     cb_st,
                     check_st,
                 )
@@ -369,7 +369,7 @@ impl ModerateMessagesBoxState {
             let ban_label = if is_single {
                 format!("Ban {single_name}")
             } else {
-                "Ban users".to_owned()
+                tg_lang::tr::lng_ban_users()
             };
             ui.horizontal(|ui| {
                 Checkbox::new(&mut self.ban_or_restrict, &ban_label, cb_st, check_st).show(ui);

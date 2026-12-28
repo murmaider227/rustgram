@@ -101,6 +101,22 @@ fn finished(peer_id: PeerId, msg_id: MsgId, error: Option<String>) -> FinishedSu
     }
 }
 
+/// `InputField::keyPressEventInner`: the key that sends never makes a line.
+#[test]
+fn enter_in_an_empty_field_makes_no_line() {
+    let (mut backend, peer, _) = backend();
+    let ctx = egui::Context::default();
+    let mut widget = HistoryWidget::new();
+    frame(&mut widget, &mut backend, &ctx, peer, Vec::new());
+    widget.compose.focus_requested = true;
+    frame(&mut widget, &mut backend, &ctx, peer, Vec::new());
+    frame(&mut widget, &mut backend, &ctx, peer, enter());
+    assert_eq!(widget.compose.text, "");
+    let letter = vec![Event::Text("a".to_owned())];
+    frame(&mut widget, &mut backend, &ctx, peer, letter);
+    assert_eq!(widget.compose.text, "a", "the field has the keyboard");
+}
+
 #[test]
 fn an_edit_stays_in_the_field_until_the_server_has_it() {
     let (mut widget, mut backend, ctx, peer) = saving_edit();

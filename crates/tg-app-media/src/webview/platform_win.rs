@@ -5,6 +5,35 @@
 
 use raw_window_handle::RawWindowHandle;
 
+/// Windows that hold a web view already: two accounts can open pages with the same title.
+static TAKEN: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+fn taken() -> std::sync::MutexGuard<'static, Vec<isize>> {
+    TAKEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A window that [`find_thread_window_by_title`] does not find again while this lives.
+#[derive(Debug)]
+pub(super) struct TakenWindow(isize);
+
+impl TakenWindow {
+    pub(super) fn new(hwnd: isize) -> Self {
+        taken().push(hwnd);
+        Self(hwnd)
+    }
+}
+
+impl Drop for TakenWindow {
+    fn drop(&mut self) {
+        let mut taken = taken();
+        if let Some(at) = taken.iter().position(|hwnd| *hwnd == self.0) {
+            taken.swap_remove(at);
+        }
+    }
+}
+
 /// Finds a top-level window on the current UI thread whose title matches `title` exactly.
 ///
 /// Used to obtain the Win32 `HWND` of an `eframe` secondary viewport so `tg_webview::WebView`
@@ -143,7 +172,7 @@ mod win_impl {
         let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
         if copied > 0 {
             let text = String::from_utf16_lossy(&buf[..copied as usize]);
-            if text == state.target_title {
+            if text == state.target_title && !super::taken().contains(&(hwnd.0 as isize)) {
                 // Prefer visible windows, but remember first exact match.
                 // SAFETY: `hwnd` is valid.
                 let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();

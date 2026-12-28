@@ -5,7 +5,11 @@
 //! date and choose-sender buttons plus the "N of M" counter on the left, previous / next arrows
 //! on the right. Typing searches after `AutoSearchTimeout` (0.9 s) or at once on Enter through
 //! [`HistoryBackend::search_chat_messages`] (`messages.search`); the newest match is shown
-//! first and the arrows walk older / newer matches, loading further pages on demand.
+//! first and the arrows walk older / newer matches, loading further pages on demand. The window
+//! does not wait for the server: an answer to words that are not looked for any more is dropped.
+//!
+//! In a window with a list of chats the search is there (`dialogs::search_in_chat`), as
+//! `MainWidget::searchMessages` decides; this one is for one column and for separate windows.
 
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Pos2, Rect, RichText, Sense,
@@ -13,9 +17,10 @@ use egui::{
 };
 use tg_ui::tg_style::st;
 
-use crate::history::backend::HistoryBackend;
+use crate::history::backend::{ChatSearchPage, HistoryBackend};
 use crate::history::theme::HistoryColors;
 use tg_app_core::core_types::dto::rich_compose::MentionCandidate;
+use tg_app_core::info::later::{Later, Progress};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// `AutoSearchTimeout` (config.h): delay between the last keystroke and the request.
@@ -42,6 +47,19 @@ pub enum ComposeSearchEvent {
     ShowCalendar,
 }
 
+/// What a page of matches was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Question {
+    peer_id: PeerId,
+    query: String,
+    from: Option<PeerId>,
+    offset: MsgId,
+    /// The match to show when the page is there (1-based).
+    show: usize,
+}
+
+type Page = Result<ChatSearchPage, String>;
+
 /// State of the in-chat search (top field, results, counter, sender filter).
 #[derive(Debug, Default)]
 pub struct ComposeSearch {
@@ -57,6 +75,7 @@ pub struct ComposeSearch {
     focus_pending: bool,
     from_picker: Option<String>,
     pending_step: Option<i32>,
+    asked: Option<(Question, Later<Page>)>,
     last_error: Option<String>,
 }
 
@@ -102,6 +121,12 @@ impl ComposeSearch {
     /// Counter text of the results bar (`BottomBar::updateText`).
     #[must_use]
     pub fn counter_text(&self) -> String {
+        if let Some(error) = &self.last_error {
+            return error.lines().next().unwrap_or_default().to_owned();
+        }
+        if self.total.is_none() && self.asked.is_some() {
+            return tg_lang::tr::lng_contacts_loading();
+        }
         match self.total {
             None => String::new(),
             Some(0) => tg_lang::tr::lng_search_messages_none(),
@@ -129,51 +154,110 @@ impl ComposeSearch {
         self.pending_since = Some(f64::NEG_INFINITY);
     }
 
-    /// Runs a due search and returns the match to show (`newFounds` -> first result).
+    /// Runs a due search, and returns the match to show once the answer is there (`newFounds` ->
+    /// first result, `nextFounds` -> `_pendingJump`).
     pub fn poll(
         &mut self,
         now: f64,
         backend: &dyn HistoryBackend,
         peer_id: PeerId,
     ) -> Option<ComposeSearchEvent> {
-        let since = self.pending_since?;
-        if now - since < AUTO_SEARCH_TIMEOUT_SECS {
-            return None;
+        let due = self
+            .pending_since
+            .is_some_and(|since| now - since >= AUTO_SEARCH_TIMEOUT_SECS);
+        if due {
+            self.pending_since = None;
+            self.search(backend, peer_id);
         }
-        self.pending_since = None;
+        self.settle(backend)
+    }
+
+    fn search(&mut self, backend: &dyn HistoryBackend, peer_id: PeerId) {
         let query = self.query.trim().to_owned();
         let from = self.from.as_ref().map(|(p, _)| *p);
         if self.searched.as_ref() == Some(&(query.clone(), from)) {
-            return None;
+            return;
         }
         self.ids.clear();
         self.next_offset = None;
         self.current = 0;
         self.last_error = None;
+        self.total = None;
+        self.asked = None;
         if query.is_empty() && from.is_none() {
             self.searched = None;
-            self.total = None;
-            return None;
+            return;
         }
         self.searched = Some((query.clone(), from));
-        match backend.search_chat_messages(peer_id, &query, from, MsgId(0), SEARCH_PER_PAGE) {
+        let question = Question {
+            peer_id,
+            query,
+            from,
+            offset: MsgId(0),
+            show: 1,
+        };
+        self.ask(question, backend);
+    }
+
+    fn ask(&mut self, question: Question, backend: &dyn HistoryBackend) {
+        let asked = question.clone();
+        let later = Later::read_in_chat(backend, move |backend| {
+            let Question {
+                peer_id,
+                query,
+                from,
+                offset,
+                ..
+            } = asked;
+            backend.search_chat_messages(peer_id, &query, from, offset, SEARCH_PER_PAGE)
+        });
+        self.asked = Some((question, later));
+    }
+
+    /// Takes the answer when it is there.
+    fn settle(&mut self, backend: &dyn HistoryBackend) -> Option<ComposeSearchEvent> {
+        let (question, later) = self.asked.take()?;
+        let page = match later.poll_in_chat(backend) {
+            Progress::Waiting => {
+                self.asked = Some((question, later));
+                return None;
+            }
+            Progress::Done(page) => page,
+            Progress::Lost => Err("the session was closed".to_owned()),
+        };
+        let first = question.offset == MsgId(0);
+        match page {
             Ok(page) => {
-                self.total = Some(page.total.max(page.ids.len()));
                 self.next_offset = page.next_offset;
-                self.ids = page.ids;
-                if let Some(&first) = self.ids.first() {
-                    self.current = 1;
-                    return Some(ComposeSearchEvent::Jump(first));
+                for id in page.ids {
+                    if !self.ids.contains(&id) {
+                        self.ids.push(id);
+                    }
                 }
-                self.total = Some(0);
-                None
+                if first {
+                    self.total = Some(if self.ids.is_empty() {
+                        0
+                    } else {
+                        page.total.max(self.ids.len())
+                    });
+                }
             }
             Err(err) => {
-                self.total = Some(0);
+                if first {
+                    self.total = Some(0);
+                    // Asked again by Enter.
+                    self.searched = None;
+                }
                 self.last_error = tg_app_core::user_error::chat_search(&err).into_text();
-                None
             }
         }
+        self.show(question.show)
+    }
+
+    fn show(&mut self, number: usize) -> Option<ComposeSearchEvent> {
+        let id = *self.ids.get(number.checked_sub(1)?)?;
+        self.current = number;
+        Some(ComposeSearchEvent::Jump(id))
     }
 
     /// Moves to the next older (`way = 1`) or newer (`way = -1`) match, loading the next page
@@ -185,31 +269,31 @@ impl ComposeSearch {
         peer_id: PeerId,
     ) -> Option<ComposeSearchEvent> {
         let total = self.total?;
-        let target = self.current as i64 + i64::from(way);
-        if target < 1 || target as usize > total {
+        let target = usize::try_from(self.current as i64 + i64::from(way)).ok()?;
+        if target < 1 || target > total {
             return None;
         }
-        let target = target as usize;
-        if target > self.ids.len()
-            && let (Some(offset), Some((query, from))) = (self.next_offset, self.searched.clone())
-        {
-            match backend.search_chat_messages(peer_id, &query, from, offset, SEARCH_PER_PAGE) {
-                Ok(page) => {
-                    self.next_offset = page.next_offset;
-                    for id in page.ids {
-                        if !self.ids.contains(&id) {
-                            self.ids.push(id);
-                        }
-                    }
-                }
-                Err(err) => {
-                    self.last_error = tg_app_core::user_error::chat_search(&err).into_text()
-                }
+        if target > self.ids.len() {
+            // The page is on its way already.
+            if self.asked.is_some() {
+                return None;
             }
+            let (offset, (query, from)) = self.next_offset.zip(self.searched.clone())?;
+            let question = Question {
+                peer_id,
+                query,
+                from,
+                offset,
+                show: target,
+            };
+            self.ask(question, backend);
+            return self.settle(backend);
         }
-        let id = *self.ids.get(target - 1)?;
-        self.current = target;
-        Some(ComposeSearchEvent::Jump(id))
+        // The page that is on its way does not take the person from here (`_pendingJump.data = {}`).
+        if let Some((question, _)) = &mut self.asked {
+            question.show = 0;
+        }
+        self.show(target)
     }
 
     /// Paints the search top bar over `rect` (`TopBar`: back arrow + search field).
@@ -603,5 +687,57 @@ impl ComposeSearch {
         } else if keep {
             self.from_picker = Some(filter);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::mock::MockHistoryStore;
+
+    /// Three matches, two of them loaded, and the third asked for from the second.
+    fn waiting(page: Page) -> (ComposeSearch, MockHistoryStore) {
+        let store = MockHistoryStore::new();
+        let peer_id = PeerId::from_chat(2001);
+        let question = Question {
+            peer_id,
+            query: "tea".to_owned(),
+            from: None,
+            offset: MsgId(20),
+            show: 3,
+        };
+        let later = Later::read_in_chat(&store, move |_| page);
+        let search = ComposeSearch {
+            searched: Some(("tea".to_owned(), None)),
+            ids: vec![MsgId(30), MsgId(20)],
+            total: Some(3),
+            next_offset: Some(MsgId(20)),
+            current: 2,
+            asked: Some((question, later)),
+            ..ComposeSearch::default()
+        };
+        (search, store)
+    }
+
+    #[test]
+    fn a_page_that_comes_late_does_not_take_the_person_back() {
+        let page = ChatSearchPage {
+            ids: vec![MsgId(10)],
+            total: 3,
+            next_offset: None,
+        };
+        let (mut search, store) = waiting(Ok(page));
+        let peer = PeerId::from_chat(2001);
+        let back = search.step(-1, &store, peer);
+        assert_eq!(back, Some(ComposeSearchEvent::Jump(MsgId(30))));
+        assert_eq!(search.poll(0.0, &store, peer), None);
+        assert_eq!(search.counter_text(), "1 of 3");
+        search.step(1, &store, peer);
+        let last = search.step(1, &store, peer);
+        assert_eq!(
+            last,
+            Some(ComposeSearchEvent::Jump(MsgId(10))),
+            "it is here"
+        );
     }
 }

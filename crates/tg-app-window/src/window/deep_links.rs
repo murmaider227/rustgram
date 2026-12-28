@@ -1396,7 +1396,7 @@ fn dispatch_parsed_deep_link(
                 DeepLinkOutcome::show_box(BoxKind::Confirm(ConfirmBoxState::new(
                     "Add Chat Folder",
                     body,
-                    "Add Folder",
+                    tg_lang::tr::lng_filters_by_link_title(),
                     ConfirmTag::JoinChatlist {
                         slug: preview.slug,
                         peers: preview.peers,
@@ -1679,7 +1679,7 @@ fn dispatch_parsed_deep_link(
         DeepLink::StarGiftAuction { slug } => {
             DeepLinkOutcome::OpenOverlay(DeepLinkOverlayRequest::OpenPayments {
                 screen: PaymentsScreen::StarGifts,
-                slug: Some(slug),
+                slug: Some(format!("auction:{slug}")),
             })
         }
         DeepLink::ConferenceCall { slug } => {
@@ -1806,7 +1806,7 @@ fn dispatch_parsed_deep_link(
                     title: if info.update_app {
                         "Update Required".to_owned()
                     } else {
-                        "Telegram".to_owned()
+                        tg_lang::tr::lng_gift_value_telegram()
                     },
                     body: info.message,
                 })
@@ -2752,7 +2752,7 @@ fn match_settings_exact(path: &str, query_highlight: &Option<String>) -> Option<
             url: "https://telegram.org/faq".to_owned(),
         }),
         "ask-question" => Some(RouterDeepLink::Inform {
-            title: "Ask a Question".to_owned(),
+            title: tg_lang::tr::lng_settings_ask_question(),
             body: "Telegram support is answered by volunteers. Open https://telegram.org/faq for common answers.".to_owned(),
         }),
         "features" => Some(RouterDeepLink::OpenExternalInfo {

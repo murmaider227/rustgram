@@ -44,7 +44,7 @@ use crate::media::{
     photo_to_location,
 };
 use tg_app_core::core_types::dto::inline_media::{
-    FileLoadState, InlineMediaDescriptor, PhotoLoadState, VoiceLoadState,
+    CoverTag, FileLoadState, InlineMediaDescriptor, PhotoLoadState, VoiceLoadState,
 };
 use tg_app_core::core_types::misc::InlineDocumentData;
 use tg_app_core::info::backend::SharedMediaThumb;
@@ -327,14 +327,30 @@ const fn plays_from_stream(doc: &DocumentData) -> bool {
 }
 
 /// Whether the file of a video or a GIF is in the cache, or can get there.
+/// Whether the file may be downloaded into the cache as a whole; a larger one only plays from a
+/// stream.
+const fn fits_cache(doc: &DocumentData) -> bool {
+    doc.size.unsigned_abs() <= MAX_INLINE_AUTO_DOWNLOAD_BYTES
+}
+
 const fn file_load_state(doc: &DocumentData, cached: bool) -> FileLoadState {
     if cached {
         FileLoadState::Loaded
-    } else if doc.size.unsigned_abs() > MAX_INLINE_AUTO_DOWNLOAD_BYTES {
+    } else if !fits_cache(doc) {
         FileLoadState::StreamOnly
     } else {
         FileLoadState::NotLoaded
     }
+}
+
+/// The tile of media for adults: the blurred preview only.
+pub(crate) fn covered_thumb(msg: &Message) -> SharedMediaThumb {
+    let stripped_thumb = match msg.media() {
+        Some(MessageMedia::Photo(photo)) => photo.stripped_thumb.clone(),
+        Some(MessageMedia::Document(doc)) => doc.stripped_thumb.clone(),
+        _ => None,
+    };
+    SharedMediaThumb::Covered { stripped_thumb }
 }
 
 impl LiveMediaCache {
@@ -1371,6 +1387,31 @@ impl LiveMediaCache {
         self.descriptor_for_media(media, photo_autoload, refresh.as_ref(), rpc, handle, bridge)
     }
 
+    /// Covers the media of a message for adults until the person agrees to see it
+    /// (`Photo::_sensitiveSpoiler`). A preview in a web page has no cover, as in tdesktop.
+    #[must_use]
+    pub fn cover_sensitive(
+        msg: &Message,
+        mut descriptor: Option<InlineMediaDescriptor>,
+    ) -> Option<InlineMediaDescriptor> {
+        let covered = matches!(
+            msg.media(),
+            Some(MessageMedia::Photo(_) | MessageMedia::PaidMedia(_))
+        ) || matches!(msg.media(), Some(MessageMedia::Document(doc)) if matches!(
+            doc.kind,
+            DocumentKind::Video
+                | DocumentKind::Gif
+                | DocumentKind::RoundVideo
+                | DocumentKind::Sticker
+        ));
+        if covered {
+            let shown = descriptor.get_or_insert_default();
+            shown.has_spoiler = true;
+            shown.cover_tag = Some(CoverTag::Sensitive);
+        }
+        descriptor
+    }
+
     fn descriptor_for_media<C: RpcClient + Clone + 'static>(
         &self,
         media: &MessageMedia,
@@ -1440,8 +1481,10 @@ impl LiveMediaCache {
                     }
                 }
                 if !paid.extended_media.is_empty() {
+                    let price = paid.stars_amount;
                     Some(InlineMediaDescriptor {
                         has_spoiler: true,
+                        cover_tag: (price > 0).then_some(CoverTag::Price(price)),
                         ..InlineMediaDescriptor::default()
                     })
                 } else {
@@ -1576,7 +1619,9 @@ impl LiveMediaCache {
                         } else {
                             VoiceLoadState::NotLoaded
                         });
-                        if autoload {
+                        // A view-once one does not play by itself, but may be too large.
+                        let once = doc.ttl_seconds.is_some_and(|ttl| ttl > 0);
+                        if autoload || (once && !fits_cache(doc)) {
                             desc.file_load = Some(FileLoadState::StreamOnly);
                         }
                         self.populate_doc_thumb(doc, &mut desc, refresh, rpc, handle, bridge);
@@ -1629,6 +1674,9 @@ impl LiveMediaCache {
                         } else {
                             VoiceLoadState::NotLoaded
                         });
+                        if !fits_cache(doc) {
+                            desc.file_load = Some(FileLoadState::StreamOnly);
+                        }
                     }
                 }
                 Some(desc)

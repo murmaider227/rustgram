@@ -24,10 +24,11 @@ use crate::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, ContactAttachment, CreatePollRequest, ForumTopic,
     ForwardOptions, InlineBotResult, LinkPage, LinkPreviewAnswer, LinkPreviewData,
     MessageReportReason, SavedSublist, ScheduleTarget, SendAsPeer, SlowModeState, ThreadKey,
-    VenueItem,
+    TopicMenu, VenueItem,
 };
 use crate::history::text_bridge::parse_compose_markdown;
 use tg_app_core::history::file_sending::FileSendRights;
+use tg_app_core::history::paid_reactions::DemoStars;
 use tg_app_core::stand_in::backend::{Backend, MockBackend};
 use tg_app_core::stand_in::types::{MessageItem, MsgId, PeerId, PeerKind, PeerSummary};
 
@@ -264,6 +265,8 @@ pub struct MockHistoryStore {
     copy_restricted: HashSet<PeerId>,
     /// `mark_ttl_media_viewed` ("viewed") and `expire_ttl_media` ("expired") calls.
     ttl_calls: Vec<(&'static str, MsgId)>,
+    /// Stars under posts.
+    pub stars: DemoStars,
 }
 
 impl Default for MockHistoryStore {
@@ -1238,6 +1241,7 @@ impl MockHistoryStore {
             blocked_from_replies: Vec::new(),
             copy_restricted: HashSet::new(),
             ttl_calls: Vec::new(),
+            stars: DemoStars::default(),
         }
     }
 
@@ -1421,7 +1425,58 @@ impl MockHistoryStore {
     }
 }
 
+impl tg_app_core::history::paid_reactions::PaidReactionsBackend for MockHistoryStore {
+    fn add_paid_reaction(
+        &mut self,
+        post: tg_app_core::history::paid_reactions::Post,
+        stars: i32,
+        shown: Option<tg_app_core::chat_helpers::backend::PaidReactionPrivacy>,
+    ) -> tg_app_core::history::paid_reactions::PaidClick {
+        let channel = self.peer_info(post.0);
+        let channel = channel.map_or(String::new(), |info| info.summary.title);
+        let click = self.stars.add(post, stars, shown, &channel);
+        if click == tg_app_core::history::paid_reactions::PaidClick::Added {
+            for copy in self.copies_mut(post.0, post.1) {
+                DemoStars::count(&mut copy.reactions, stars);
+            }
+        }
+        click
+    }
+
+    fn undo_paid_reaction(&mut self, post: tg_app_core::history::paid_reactions::Post) {
+        let undone = self.stars.undo(post);
+        for copy in self.copies_mut(post.0, post.1) {
+            DemoStars::count(&mut copy.reactions, -undone);
+        }
+    }
+
+    fn paid_note(&self) -> Option<tg_app_core::history::paid_reactions::PaidNote> {
+        self.stars.note()
+    }
+
+    fn paid_shown(
+        &self,
+        _post: tg_app_core::history::paid_reactions::Post,
+    ) -> Option<tg_app_core::chat_helpers::backend::PaidReactionPrivacy> {
+        Some(self.stars.shown)
+    }
+
+    fn paid_box(
+        &self,
+        post: tg_app_core::history::paid_reactions::Post,
+    ) -> Option<tg_app_core::history::paid_reactions::PaidBoxInfo> {
+        let channel = self.peer_info(post.0)?.summary.title;
+        Some(self.stars.info(post, &channel, self.self_peer()))
+    }
+}
+
 impl HistoryBackend for MockHistoryStore {
+    fn as_paid_reactions(
+        &mut self,
+    ) -> Option<&mut dyn tg_app_core::history::paid_reactions::PaidReactionsBackend> {
+        Some(self)
+    }
+
     fn self_peer(&self) -> (PeerId, String) {
         (self.self_peer_id, self.self_name.clone())
     }
@@ -2465,6 +2520,63 @@ impl HistoryBackend for MockHistoryStore {
             .ok_or_else(|| "Topic not found.".to_owned())?;
         t.is_closed = !t.is_closed;
         Ok(t.is_closed)
+    }
+
+    fn reorder_pinned_forum_topics(
+        &mut self,
+        peer_id: PeerId,
+        order: &[MsgId],
+    ) -> Result<(), String> {
+        let topics = self.ext.forum_topics.get_mut(&peer_id);
+        let place = |t: &ForumTopic| order.iter().position(|&id| id == t.root_id);
+        topics
+            .ok_or("Forum not found.")?
+            .sort_by_key(|t| place(t).unwrap_or(usize::MAX));
+        Ok(())
+    }
+
+    fn topic_menu(&self, peer_id: PeerId, topic_root_id: MsgId) -> Option<TopicMenu> {
+        let topics = self.ext.forum_topics.get(&peer_id)?;
+        let topic = topics.iter().find(|t| t.root_id == topic_root_id)?;
+        Some(TopicMenu {
+            can_edit: true,
+            can_close: true,
+            can_pin: true,
+            can_delete: !topic.is_general,
+            pinned_limit: 5,
+            link: Some(format!(
+                "https://t.me/c/{}/{}",
+                peer_id.bare(),
+                topic_root_id.0
+            )),
+            is_public: false,
+            mute_until: topic.muted.then_some(i32::MAX),
+            last_message: topic_root_id,
+        })
+    }
+
+    fn mute_topic(
+        &mut self,
+        peer_id: PeerId,
+        topic_root_id: MsgId,
+        seconds: i32,
+    ) -> Result<(), String> {
+        let topics = self.ext.forum_topics.get_mut(&peer_id);
+        let topic = topics.and_then(|t| t.iter_mut().find(|t| t.root_id == topic_root_id));
+        topic.ok_or("Topic not found.")?.muted = seconds > 0;
+        Ok(())
+    }
+
+    fn delete_topic(&mut self, peer_id: PeerId, topic_root_id: MsgId) -> Result<(), String> {
+        let topics = self.ext.forum_topics.get_mut(&peer_id);
+        topics
+            .ok_or("Forum not found.")?
+            .retain(|t| t.root_id != topic_root_id);
+        Ok(())
+    }
+
+    fn is_topic_deleted(&self, peer_id: PeerId, topic_root_id: MsgId) -> bool {
+        self.ext.deleted_topics.contains(&(peer_id, topic_root_id))
     }
 
     fn load_topic_messages(&self, peer_id: PeerId, topic_root_id: MsgId) -> Vec<HistoryMessage> {
@@ -3539,6 +3651,20 @@ impl HistoryBackend for MockHistoryBackendAdapter {
         })
     }
 
+    fn topic_menu(&self, peer_id: PeerId, topic_root_id: MsgId) -> Option<TopicMenu> {
+        MOCK_HISTORY_STORE.with(|s| s.borrow().topic_menu(peer_id, topic_root_id))
+    }
+    fn mute_topic(
+        &mut self,
+        peer_id: PeerId,
+        topic_root_id: MsgId,
+        seconds: i32,
+    ) -> Result<(), String> {
+        MOCK_HISTORY_STORE.with(|s| s.borrow_mut().mute_topic(peer_id, topic_root_id, seconds))
+    }
+    fn delete_topic(&mut self, peer_id: PeerId, topic_root_id: MsgId) -> Result<(), String> {
+        MOCK_HISTORY_STORE.with(|s| s.borrow_mut().delete_topic(peer_id, topic_root_id))
+    }
     fn load_topic_messages(&self, peer_id: PeerId, topic_root_id: MsgId) -> Vec<HistoryMessage> {
         MOCK_HISTORY_STORE.with(|s| s.borrow().load_topic_messages(peer_id, topic_root_id))
     }

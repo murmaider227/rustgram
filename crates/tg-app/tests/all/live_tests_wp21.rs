@@ -381,7 +381,7 @@ fn boot_live_session(
         tg_api::convert::apply_tl_users_and_chats(&mut s, &[tl_enums::User::User(peer_user)], &[]);
     });
 
-    let live = LiveSession::new(Arc::clone(&runtime), self_uid as u64);
+    let live = crate::common::live_session(Arc::clone(&runtime), self_uid as u64);
     (live, fake, runtime)
 }
 

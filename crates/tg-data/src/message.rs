@@ -1679,6 +1679,19 @@ pub struct RecentReactor {
     pub my: bool,
 }
 
+/// Who sent Stars to a message (`MessageReactionsTopPaid`).
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct TopPaidReactor {
+    /// `None`: they did not say who they are.
+    pub peer: Option<PeerId>,
+    /// How many Stars.
+    pub count: i32,
+    /// Among the first three.
+    pub top: bool,
+    /// The Stars of this account.
+    pub my: bool,
+}
+
 /// Summary of reactions on a message (`MessageReactions`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct MessageReactionsSummary {
@@ -1692,9 +1705,44 @@ pub struct MessageReactionsSummary {
     pub reactions_as_tags: bool,
     /// Whether this summary came from a `min` object (preserve local chosen state).
     pub min: bool,
+    /// Who sent the most Stars, and what this account sent.
+    pub top_paid: Vec<TopPaidReactor>,
 }
 
 impl MessageReactionsSummary {
+    /// How many Stars this account sent, as far as the server told.
+    #[must_use]
+    pub fn my_stars(&self) -> i32 {
+        let mine = self.top_paid.iter().find(|entry| entry.my);
+        mine.map_or(0, |entry| entry.count)
+    }
+
+    /// `MessageReactions::change` for the Stars: a `min` update does not say what is of this
+    /// account, so that stays as it `was`.
+    pub fn keep_own_stars(&mut self, was: &Self, own: PeerId) {
+        for entry in &mut self.top_paid {
+            // `IsMyTop`.
+            let was_mine = || was.top_paid.iter().any(|w| w.my && w.peer == entry.peer);
+            entry.my = entry.peer == Some(own) || if self.min { was_mine() } else { entry.my };
+        }
+        if !self.min {
+            return;
+        }
+        if !self.top_paid.is_empty()
+            && !self.top_paid.iter().any(|entry| entry.my)
+            && let Some(mine) = was.top_paid.iter().find(|entry| entry.my && !entry.top)
+        {
+            self.top_paid.push(mine.clone());
+        }
+        let paid = |r: &&MessageReactionCount| r.id == ReactionId::Paid;
+        let order = was.results.iter().find(paid).and_then(|r| r.chosen_order);
+        for result in &mut self.results {
+            if result.id == ReactionId::Paid {
+                result.chosen_order = result.chosen_order.or(order);
+            }
+        }
+    }
+
     /// Optimistically strips all reactions by `participant_id` from this summary,
     /// decrementing aggregate counts and removing zeroed entries, matching
     /// `MessageReactions::removeFromParticipant` (`data/data_message_reactions.cpp:2036-2099`).

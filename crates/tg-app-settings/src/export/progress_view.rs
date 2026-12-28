@@ -209,7 +209,7 @@ impl ProgressView {
                 ui.add_space(pad_x);
                 if show_skip {
                     let link_style = LinkButtonStyle::default_link(colors);
-                    if LinkButton::new("Skip this file", link_style)
+                    if LinkButton::new(&tg_lang::tr::lng_export_skip_file(), link_style)
                         .show(ui)
                         .clicked()
                     {
@@ -222,10 +222,11 @@ impl ProgressView {
 
             // About / completion explanation (`lng_export_progress` vs `lng_export_about_done`).
             ui.add_space(10.0);
+            let progress = tg_lang::tr::lng_export_progress();
             let about_text = if self.done {
-                "Your data was successfully exported."
+                &tg_lang::tr::lng_export_about_done()
             } else {
-                "You can close this window now. Please don't quit Telegram until the data export is completed."
+                &progress
             };
             ui.horizontal(|ui| {
                 ui.add_space(pad_x);
@@ -258,7 +259,7 @@ impl ProgressView {
                 st.full_radius = true;
                 st.style.font.size = 15.0;
                 st.style.font.semibold = true;
-                if RoundButton::new("Show my data", st)
+                if RoundButton::new(&tg_lang::tr::lng_export_done(), st)
                     .full_width(btn_w)
                     .full_radius(true)
                     .show(ui)
@@ -271,7 +272,7 @@ impl ProgressView {
                 st.height = btn_h;
                 st.style.font.size = 15.0;
                 st.style.font.semibold = true;
-                if RoundButton::new("Stop", st)
+                if RoundButton::new(&tg_lang::tr::lng_stop_button(), st)
                     .full_width(btn_w)
                     .show(ui)
                     .clicked()

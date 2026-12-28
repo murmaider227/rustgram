@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use egui::{
     Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui, Vec2, WidgetInfo,
 };
-use tg_app_core::payments::backend::CatalogGiftItem;
+use tg_app_core::payments::backend::{CatalogGiftItem, GiftBoxFacts};
 use tg_app_core::stand_in::theme::Palette;
 use tg_lang::tr;
 use tg_ui::fonts::{family_regular, family_semibold};
@@ -18,6 +18,8 @@ use crate::payments::gift_card::{
     BOX_WIDE_WIDTH, GIFT_BOX_PADDING, GiftBadge, GiftCardSpec, GiftPrice, colors,
     format_gift_price, gift_card, gift_grid_height, gift_grid_rects,
 };
+use crate::payments::gift_flow::GiftFor;
+use crate::payments::gift_resale::unique_card;
 
 /// `defaultVerticalListSkip`.
 const LIST_SKIP: f32 = 6.0;
@@ -74,6 +76,8 @@ pub struct GiftBoxEntry {
 pub struct GiftBoxOutcome {
     /// Clicked card.
     pub clicked: Option<GiftBoxEntry>,
+    /// Clicked card of the own unique gifts.
+    pub clicked_mine: Option<usize>,
     /// "Back" pressed.
     pub back: bool,
 }
@@ -83,6 +87,18 @@ pub struct GiftBoxOutcome {
 pub struct GiftBoxState {
     /// Selected tab.
     pub tab: GiftBoxTab,
+}
+
+/// Whether the recipient takes `item` (`GiftsStars` leaves out what `disallowedGiftTypes` has).
+fn is_taken(item: &CatalogGiftItem, facts: &GiftBoxFacts, resale: bool) -> bool {
+    if resale {
+        return !facts.no_unique;
+    }
+    if item.gift.limited_count == 0 {
+        return !facts.no_unlimited;
+    }
+    // Somebody who takes unique gifts only can get a limited one that is upgraded.
+    !facts.no_limited || (!facts.no_unique && item.gift.stars_to_upgrade > 0)
 }
 
 fn is_sold_out(item: &CatalogGiftItem) -> bool {
@@ -289,12 +305,12 @@ pub fn show_gift_box(
     ui: &mut Ui,
     state: &mut GiftBoxState,
     catalog: &[CatalogGiftItem],
-    recipient_name: &str,
-    recipient_peer_id: u64,
-    for_self: bool,
+    to: &GiftFor,
     now_unix: i64,
     palette: &Palette,
 ) -> GiftBoxOutcome {
+    let (recipient_name, for_self) = (to.name.as_str(), to.is_self);
+    let facts = &to.facts;
     let mut outcome = GiftBoxOutcome::default();
     let full = ui.max_rect();
     let width = full.width();
@@ -302,11 +318,15 @@ pub fn show_gift_box(
     ui.painter()
         .rect_filled(full, CornerRadius::ZERO, divider_bg);
 
-    let tabs = gift_box_tabs(catalog, for_self, false);
+    let has_mine = !facts.my_unique.is_empty() && !facts.no_unique;
+    let tabs = gift_box_tabs(catalog, for_self, has_mine);
     if !tabs.contains(&state.tab) {
         state.tab = GiftBoxTab::All;
     }
-    let entries = gift_box_entries(catalog, state.tab);
+    let mut entries = gift_box_entries(catalog, state.tab);
+    if !for_self {
+        entries.retain(|e| is_taken(&catalog[e.catalog_index], facts, e.resale));
+    }
 
     let content_rect = Rect::from_min_max(
         full.min,
@@ -331,14 +351,19 @@ pub fn show_gift_box(
                 Pos2::new(left + (width - USERPIC_SIZE) / 2.0, y),
                 Vec2::splat(USERPIC_SIZE),
             );
-            EmptyUserpic::for_peer(recipient_peer_id, recipient_name, day_palette())
-                .paint_circle(ui.painter(), userpic);
+            if !tg_ui::userpic_images::paint_userpic_image(ui.painter(), userpic, to.peer.0) {
+                let id = to.peer.0.unsigned_abs();
+                EmptyUserpic::for_peer(id, recipient_name, day_palette())
+                    .paint_circle(ui.painter(), userpic);
+            }
             y += USERPIC_SIZE + LIST_SKIP * 4.0;
 
             // Block subtitle (`giftBoxSubtitle`, `boxTitleFont`).
             y += BLOCK_MARGIN_V;
             let subtitle = if for_self {
                 tr::lng_gift_self_title()
+            } else if facts.is_channel {
+                tr::lng_gift_channel_title()
             } else {
                 tr::lng_gift_stars_subtitle()
             };
@@ -361,11 +386,17 @@ pub fn show_gift_box(
             y += BLOCK_MARGIN_V;
             let about = if for_self {
                 tr::lng_gift_self_about()
+            } else if facts.is_channel {
+                tr::lng_gift_channel_about(&format!("**{recipient_name}**"))
+            } else if state.tab == GiftBoxTab::Collectibles {
+                tr::lng_gift_stars_about_collectibles(&tr::lng_gift_stars_link())
             } else {
-                tr::lng_gift_stars_about(
-                    &format!("**{recipient_name}**"),
-                    &tr::lng_gift_stars_link(),
-                )
+                let short = if facts.short_name.is_empty() {
+                    recipient_name
+                } else {
+                    &facts.short_name
+                };
+                tr::lng_gift_stars_about(&format!("**{short}**"), &tr::lng_gift_stars_link())
             };
             let about_galley = marked_galley(
                 ui,
@@ -461,7 +492,23 @@ pub fn show_gift_box(
                     outcome.clicked = Some(*entry);
                 }
             }
-            y += gift_grid_height(entries.len(), false) + GIFT_BOX_PADDING[3];
+            let mut count = entries.len();
+            if state.tab == GiftBoxTab::My {
+                count = facts.my_unique.len();
+                let rects = gift_grid_rects(grid_left, y, grid_w, count, false);
+                for (at, (saved, rect)) in facts.my_unique.iter().zip(rects).enumerate() {
+                    let Some(unique) = &saved.info.unique else {
+                        continue;
+                    };
+                    let mut spec = unique_card(&saved.info, unique);
+                    spec.price = GiftPrice::Text(tr::lng_gift_transfer_button());
+                    let id = Id::unique(("tg_gift_box_mine", saved.copy_key()));
+                    if gift_card(ui, rect, id, &spec, palette.window_bg).clicked() {
+                        outcome.clicked_mine = Some(at);
+                    }
+                }
+            }
+            y += gift_grid_height(count, false) + GIFT_BOX_PADDING[3];
 
             let used = y - ui.max_rect().top();
             ui.allocate_space(Vec2::new(width, used.max(0.0)));

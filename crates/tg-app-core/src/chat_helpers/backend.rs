@@ -261,6 +261,32 @@ pub struct GifCategory {
     pub query: String,
 }
 
+/// One custom emoji of the emoji panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomEmojiTile {
+    /// Its document.
+    pub document_id: u64,
+    /// The usual emoji it stands for.
+    pub emoji: String,
+    /// It needs Telegram Premium outside of Saved Messages, and this account has none.
+    pub is_locked: bool,
+}
+
+/// A set of custom emoji in the emoji panel (`EmojiListWidget::CustomSet`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomEmojiSet {
+    /// Its id.
+    pub id: u64,
+    /// Its name.
+    pub title: String,
+    /// The emoji on its icon in the footer; the first of the set when it has none of its own.
+    pub icon: Option<u64>,
+    /// It can only be used with Telegram Premium, which this account does not have.
+    pub is_premium_only: bool,
+    /// Its emoji in order.
+    pub emoji: std::sync::Arc<[CustomEmojiTile]>,
+}
+
 /// Hook for inline-bot GIF searches (e.g. `@gif <query>`), matching `GifsListWidget::sendInlineRequest`.
 pub trait InlineGifQueryHook {
     /// Executes an inline-bot GIF query and returns matching [`GifItem`] results.
@@ -305,6 +331,15 @@ pub trait ChatHelpersBackend {
     fn emoji_groups(&self) -> Result<Vec<EmojiGroupInfo>, String> {
         Ok(Vec::new())
     }
+
+    /// The installed sets of custom emoji in the order of the server
+    /// (`EmojiListWidget::refreshCustom`). They are asked for in the background.
+    fn custom_emoji_sets(&self) -> Vec<CustomEmojiSet> {
+        Vec::new()
+    }
+
+    /// Loads the pictures of these custom emoji in the background: they are on screen.
+    fn want_custom_emoji(&self, _document_ids: &[u64]) {}
 
     // --- Stickers ---
 

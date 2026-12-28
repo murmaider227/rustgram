@@ -414,7 +414,7 @@ pub fn render_main_settings_page_with_extras(
         ui.horizontal(|ui| {
             ui.add_space(pad_x);
             ui.label(
-                egui::RichText::new("Recent")
+                egui::RichText::new(tg_lang::tr::lng_recent_title())
                     .font(font_id_from_style(st::semibold_font))
                     .color(colors.color("windowActiveTextFg")),
             );
@@ -422,7 +422,7 @@ pub fn render_main_settings_page_with_extras(
                 ui.add_space(pad_x);
                 let clear_resp = ui.add(
                     egui::Label::new(
-                        egui::RichText::new("Clear")
+                        egui::RichText::new(tg_lang::tr::lng_recent_clear())
                             .font(font_id_from_style(st::normal_font))
                             .color(colors.color("windowActiveTextFg")),
                     )

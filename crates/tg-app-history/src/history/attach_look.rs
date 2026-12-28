@@ -1624,7 +1624,12 @@ impl AttachFilesBoxState {
         let emoji = Rect::from_min_size(at, size);
         self.look.emoji_button = self.has_emoji_panel.then_some(emoji);
         if self.has_emoji_panel {
-            let response = button(ui, emoji, Id::unique("tg_send_files_emoji"), "Emoji");
+            let response = button(
+                ui,
+                emoji,
+                Id::unique("tg_send_files_emoji"),
+                &tg_lang::tr::lng_switch_emoji(),
+            );
             let (icon, fg) = if response.hovered() || response.has_focus() {
                 (inner.icon_over, st::history_attach_emoji.line_fg_over)
             } else {

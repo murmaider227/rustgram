@@ -16,8 +16,12 @@ pub use tg_app_core::payments::backend;
 pub mod asking;
 pub mod checkout;
 pub mod credits;
+pub mod gift_auction;
 pub mod gift_box;
 pub mod gift_card;
+pub mod gift_flow;
+pub mod gift_resale;
+mod gift_transfer;
 pub mod giveaways_ui;
 pub use tg_app_core::payments::marketplace_backend;
 pub mod mock;
@@ -50,6 +54,7 @@ use crate::payments::checkout::{
     CheckoutSubView, CheckoutView, PaymentVerificationHost, TgWebViewVerificationHost,
 };
 use crate::payments::credits::StarsView;
+use crate::payments::gift_flow::FlowEnd;
 use crate::payments::mock::{MockPassportBackend, MockPaymentsBackend};
 use crate::payments::passport::PassportView;
 use crate::payments::premium::{BoostsGiveawaysView, PremiumView};
@@ -227,6 +232,8 @@ trait Aside: Send {
     fn is_done(&self) -> bool;
     /// Whether it pays or changes something right now.
     fn is_changing(&mut self) -> bool;
+    /// Nobody looks at it any more: what still ends is told by a note.
+    fn leave(&mut self);
 }
 
 macro_rules! aside {
@@ -243,6 +250,8 @@ macro_rules! aside {
             fn is_changing(&mut self) -> bool {
                 self.work().is_busy()
             }
+
+            fn leave(&mut self) {}
         })*
     };
 }
@@ -250,12 +259,29 @@ macro_rules! aside {
 aside!(
     CheckoutView,
     StarsView,
-    StarGiftsView,
     PremiumView,
     BoostsGiveawaysView,
     StarRefView,
     PassportView,
 );
+
+impl Aside for StarGiftsView {
+    fn settle_aside(&mut self) -> Vec<String> {
+        self.settle()
+    }
+
+    fn is_done(&self) -> bool {
+        self.is_settled()
+    }
+
+    fn is_changing(&mut self) -> bool {
+        self.work().is_busy() || self.flow.work().is_busy()
+    }
+
+    fn leave(&mut self) {
+        self.flow.leave();
+    }
+}
 
 /// Multi-screen Payments & Passport controller with lazy loading and toast feedback.
 pub struct PaymentsScreenHost {
@@ -284,6 +310,9 @@ pub struct PaymentsScreenHost {
     /// The channel, and the giveaway in it, the boosts are for.
     boosts_target: Option<(PeerId, Option<MsgId>)>,
     gift_recipient: Option<PeerId>,
+    sent_gift: Option<(PeerId, String)>,
+    /// The gifts were opened from the list of recipients: "Back" leads there.
+    chose_recipient: bool,
     /// Links that are on their way: a failure is told in the window.
     links: Vec<PaymentsScreen>,
     failed_links: Vec<(PaymentsScreen, String)>,
@@ -353,6 +382,8 @@ impl PaymentsScreenHost {
             aside: Vec::new(),
             boosts_target: None,
             gift_recipient: None,
+            sent_gift: None,
+            chose_recipient: false,
             links: Vec::new(),
             failed_links: Vec::new(),
             toast_message: None,
@@ -363,7 +394,8 @@ impl PaymentsScreenHost {
 
     /// Puts a screen aside until the server has answered what it asked for.
     fn put_aside(&mut self, view: Option<impl Aside + 'static>) {
-        if let Some(view) = view.filter(|view| !view.is_done()) {
+        if let Some(mut view) = view.filter(|view| !view.is_done()) {
+            view.leave();
             self.aside.push(Box::new(view));
         }
     }
@@ -401,6 +433,9 @@ impl PaymentsScreenHost {
         if let Some(view) = &mut self.checkout_view {
             view.closed();
         }
+        if let Some(view) = &mut self.gifts_view {
+            view.flow.leave();
+        }
     }
 
     /// One step back: the box over the page, then the page inside of it. `false` when there is
@@ -434,7 +469,14 @@ impl PaymentsScreenHost {
         match self.active_screen {
             PaymentsScreen::Checkout => step(self.checkout_view.as_mut(), CheckoutView::go_back),
             PaymentsScreen::Stars => step(self.stars_view.as_mut(), StarsView::go_back),
-            PaymentsScreen::StarGifts => step(self.gifts_view.as_mut(), StarGiftsView::go_back),
+            PaymentsScreen::StarGifts => {
+                let went = step(self.gifts_view.as_mut(), StarGiftsView::go_back);
+                if !went && self.chose_recipient {
+                    self.choose_gift_recipient();
+                    return true;
+                }
+                went
+            }
             PaymentsScreen::Premium => step(self.premium_view.as_mut(), |_| false),
             PaymentsScreen::Affiliate => step(self.starref_view.as_mut(), |_| false),
             PaymentsScreen::BoostsGiveaways => {
@@ -765,6 +807,12 @@ impl PaymentsScreenHost {
                     pending_toast = toast;
                     closed = back;
                 }
+                if closed && self.chose_recipient {
+                    self.choose_gift_recipient();
+                    closed = false;
+                }
+                self.follow_gift_flow();
+                closed |= self.sent_gift.is_some();
             }
             PaymentsScreen::Premium => {
                 if let Some(ref mut view) = self.premium_view {
@@ -879,20 +927,11 @@ impl PaymentsScreenHost {
         if cleaned.is_empty() {
             return Err("Unique gift slug cannot be empty.".to_owned());
         }
-        self.select_screen(PaymentsScreen::StarGifts);
-        // A `t.me/nft/<slug>` link must open even when the gift catalog cannot load.
-        self.set_error(PaymentsScreen::StarGifts, None);
-        let gv = self.gifts_view.get_or_insert_with(|| {
-            StarGiftsView::new(StarGiftsBundle {
-                balance: tg_payments::credits::CreditsAmount::ZERO_STARS,
-                default_recipient: String::new(),
-                recipient_peer_id: 0,
-                recipient_is_self: true,
-                catalog: Vec::new(),
-                received: Vec::new(),
-            })
-            .without_catalog()
-        });
+        // A gift of a link is for oneself, whoever the box was open for before.
+        self.empty_gifts();
+        let Some(gv) = &mut self.gifts_view else {
+            return Ok(());
+        };
         gv.slug_lookup_input = cleaned.to_owned();
         gv.failed_link = None;
         let note = gv.open_slug(
@@ -954,8 +993,10 @@ impl PaymentsScreenHost {
         slug: Option<&str>,
     ) -> Result<(), String> {
         let Some(raw) = slug.map(str::trim).filter(|s| !s.is_empty()) else {
-            if screen == PaymentsScreen::StarGifts {
+            if screen == PaymentsScreen::StarGifts && self.dev_tabs {
                 self.open_gifts_for(None);
+            } else if screen == PaymentsScreen::StarGifts {
+                self.choose_gift_recipient();
             } else {
                 self.select_screen(screen);
             }
@@ -988,6 +1029,9 @@ impl PaymentsScreenHost {
             PaymentsScreen::StarGifts => {
                 if let Some(id) = raw.strip_prefix("peer:").and_then(|id| id.parse().ok()) {
                     self.open_gifts_for(Some(PeerId(id)));
+                    Ok(())
+                } else if let Some(slug) = raw.strip_prefix("auction:") {
+                    self.empty_gifts().flow.open_auction_link(slug);
                     Ok(())
                 } else {
                     self.open_unique_gift_slug(raw)
@@ -1044,10 +1088,69 @@ impl PaymentsScreenHost {
         }
     }
 
+    /// The Star Gifts screen before anything of it was loaded.
+    fn empty_gifts(&mut self) -> &mut StarGiftsView {
+        self.active_screen = PaymentsScreen::StarGifts;
+        self.set_error(PaymentsScreen::StarGifts, None);
+        // Nobody the gifts were for before gets this one.
+        self.payments_backend.set_gift_recipient(None);
+        self.gift_recipient = None;
+        self.chose_recipient = false;
+        self.loads
+            .work
+            .forget_list(PaymentsScreen::StarGifts.title());
+        let before = self.gifts_view.take();
+        self.put_aside(before);
+        self.gifts_view.insert(empty_gifts_view())
+    }
+
+    /// "Send a Gift" without a recipient begins with the list of them (`ChooseStarGiftRecipient`).
+    fn choose_gift_recipient(&mut self) {
+        self.empty_gifts();
+        let backend = self.payments_backend.as_mut();
+        if let Some(view) = &mut self.gifts_view {
+            view.flow.choose_recipient(backend);
+        }
+    }
+
+    /// The boxes over the gifts, while they are on screen: their text takes emoji.
+    pub fn gift_text(&mut self) -> Option<&mut gift_flow::GiftFlow> {
+        let is_shown = self.active_screen == PaymentsScreen::StarGifts && !self.dev_tabs;
+        let view = self.gifts_view.as_mut().filter(|_| is_shown)?;
+        view.flow.emoji_button().is_some().then_some(&mut view.flow)
+    }
+
+    /// Whether the box on screen needs nothing of the page with all gifts.
+    fn needs_no_catalog(&self) -> bool {
+        self.gifts_view.as_ref().is_some_and(|view| {
+            !view.has_catalog() && (view.flow.is_open() || view.is_opening_slug())
+        })
+    }
+
+    /// A gift was sent or bought: whose chat is shown now, and the note. The panel closes.
+    pub fn take_sent_gift(&mut self) -> Option<(PeerId, String)> {
+        self.sent_gift.take()
+    }
+
+    /// What a box over the gifts asks the panel for.
+    fn follow_gift_flow(&mut self) {
+        let end = self.gifts_view.as_mut().and_then(|v| v.flow.take_end());
+        match end {
+            Some(FlowEnd::GiftsFor(peer)) => {
+                self.open_gifts_for(Some(peer));
+                self.chose_recipient = true;
+            }
+            Some(FlowEnd::Sent(peer, note)) => self.sent_gift = Some((peer, note)),
+            Some(FlowEnd::Premium) => self.select_screen(PaymentsScreen::Premium),
+            None => {}
+        }
+    }
+
     /// The Star Gifts screen with `recipient` filled in; `None` is a gift to yourself.
     fn open_gifts_for(&mut self, recipient: Option<PeerId>) {
         self.payments_backend.set_gift_recipient(recipient);
         self.gift_recipient = recipient;
+        self.chose_recipient = false;
         self.loads
             .work
             .forget_list(PaymentsScreen::StarGifts.title());
@@ -1070,6 +1173,7 @@ impl PaymentsScreenHost {
     /// Asks for the first page of `screen` when it is missing and due.
     fn load_page(&mut self, screen: PaymentsScreen, is_opened: bool) {
         let is_due = self.loads.work.may_load(screen.title());
+        let needs_no_catalog = self.needs_no_catalog();
         let backend = self.payments_backend.as_mut();
         match screen {
             PaymentsScreen::Checkout => {
@@ -1098,7 +1202,7 @@ impl PaymentsScreenHost {
                     .gifts_view
                     .as_ref()
                     .is_some_and(StarGiftsView::has_catalog);
-                if !is_here && is_due {
+                if !is_here && is_due && !needs_no_catalog {
                     let recipient = self.gift_recipient;
                     self.loads.ask(backend, screen, move |backend| {
                         backend.set_gift_recipient(recipient);
@@ -1287,13 +1391,31 @@ impl PaymentsScreenHost {
                                     ui.spacing_mut().item_spacing.x =
                                         if narrow { 6.0 } else { 12.0 };
                                     let tabs = [
-                                        (PaymentsScreen::Checkout, "Checkout"),
-                                        (PaymentsScreen::Stars, "Stars"),
-                                        (PaymentsScreen::StarGifts, "Gifts"),
-                                        (PaymentsScreen::Premium, "Premium"),
-                                        (PaymentsScreen::BoostsGiveaways, "Boosts"),
-                                        (PaymentsScreen::Affiliate, "Affiliate"),
-                                        (PaymentsScreen::Passport, "Passport"),
+                                        (
+                                            PaymentsScreen::Checkout,
+                                            &tg_lang::tr::lng_payments_checkout_title(),
+                                        ),
+                                        (
+                                            PaymentsScreen::Stars,
+                                            &tg_lang::tr::lng_manage_peer_bot_balance_credits(),
+                                        ),
+                                        (
+                                            PaymentsScreen::StarGifts,
+                                            &tg_lang::tr::lng_qr_box_gifts(),
+                                        ),
+                                        (PaymentsScreen::Premium, &tg_lang::tr::lng_premium()),
+                                        (
+                                            PaymentsScreen::BoostsGiveaways,
+                                            &tg_lang::tr::lng_boosts_title(),
+                                        ),
+                                        (
+                                            PaymentsScreen::Affiliate,
+                                            &tg_lang::tr::lng_credits_box_history_entry_affiliate(),
+                                        ),
+                                        (
+                                            PaymentsScreen::Passport,
+                                            &tg_lang::tr::lng_passport_title(),
+                                        ),
                                     ];
                                     for (screen, label) in tabs {
                                         let selected = self.active_screen == screen;
@@ -1583,10 +1705,11 @@ impl AppPaymentsHost {
         let state_arc = Self::get_or_init_state(ctx);
         state_arc.lock().is_ok_and(|g| {
             g.screen_host.gifts_view.as_ref().is_some_and(|gv| {
-                matches!(
-                    gv.modal,
-                    Some(crate::payments::star_gifts::StarGiftModal::UniqueSlugDetail(_))
-                )
+                gv.flow.unique_slug().is_some()
+                    || matches!(
+                        gv.modal,
+                        Some(crate::payments::star_gifts::StarGiftModal::UniqueSlugDetail(_))
+                    )
             })
         })
     }
@@ -1669,10 +1792,26 @@ impl AppPaymentsHost {
 }
 
 #[cfg(test)]
-mod tests_tgb2892;
+mod tests_gift_flow;
+#[cfg(test)]
+pub(crate) mod tests_tgb2892;
 
 #[cfg(test)]
 mod tests_link_decode;
+
+/// The gifts before their first page: the boxes of a link need nothing of it.
+fn empty_gifts_view() -> StarGiftsView {
+    StarGiftsView::new(StarGiftsBundle {
+        balance: tg_payments::credits::CreditsAmount::ZERO_STARS,
+        default_recipient: String::new(),
+        recipient_peer_id: 0,
+        recipient_is_self: true,
+        catalog: Vec::new(),
+        received: Vec::new(),
+        facts: Default::default(),
+    })
+    .without_catalog()
+}
 
 fn current_month() -> tg_payments::card::YearMonth {
     let today = tg_app_core::dates::local_date(now_unix());

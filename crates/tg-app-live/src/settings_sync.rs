@@ -719,6 +719,7 @@ pub fn set_content_settings_live(
     if let Ok(mut c) = live.cache.lock() {
         c.global_privacy.disable_sensitive_content_filtering = sensitive_enabled;
     }
+    live.bridge.state().app_config_asked.notify_one();
     live.bridge.state().notify_ui();
     Ok(())
 }
@@ -957,6 +958,7 @@ pub fn save_global_privacy_live(
             }) {
                 Ok(_) => {
                     effective.disable_sensitive_content_filtering = enabled;
+                    live.bridge.state().app_config_asked.notify_one();
                 }
                 Err(err) => {
                     warn!(enabled, error = %err, "account.setContentSettings failed");

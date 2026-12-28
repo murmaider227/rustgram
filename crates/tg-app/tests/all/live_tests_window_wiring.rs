@@ -52,7 +52,6 @@ use tg_app::live::upload::register_test_upload_for;
 use tg_app::media::backend::MediaItemId;
 use tg_app::notifications::manager::NotificationSystem;
 use tg_app::payments::credits::StarsModal;
-use tg_app::payments::star_gifts::StarGiftModal;
 use tg_app::payments::{AppPaymentsHost, PaymentsScreen};
 use tg_app::session_api::AppSession;
 use tg_app::settings::SettingsSection;
@@ -416,7 +415,7 @@ impl LiveTestEnv {
             s.set_filter(folder);
         });
 
-        let live = LiveSession::new(Arc::clone(&runtime), self_uid as u64);
+        let live = crate::common::live_session(Arc::clone(&runtime), self_uid as u64);
         let workspace = LiveActiveWorkspace::new_headless(
             live,
             ShellSettings::default(),
@@ -960,6 +959,36 @@ fn settings_main_payments_and_business_rows_reachable_in_demo_and_live_mode() {
     }
 }
 
+/// The lock closes the panel of the payments as its cross does. A gift whose payment ends under the
+/// lock would otherwise wait for a box that nobody sees again, and nothing is told.
+#[test]
+fn the_lock_leaves_the_boxes_of_a_gift() {
+    let env = LiveTestEnv::boot(722_501, 722_502, 722_503);
+    env.fake.enqueue_ok(
+        tl_fns::payments::GetUniqueStarGift::CONSTRUCTOR_ID,
+        &sample_tl_unique_star_gift("PlushPepe-1"),
+    );
+    let mut harness = build_live_harness(env.workspace);
+    let window = harness.state_mut().controller_mut();
+    window.open_link("https://t.me/nft/PlushPepe-1");
+    harness.step();
+    crate::send_wait::wait_asked(harness.state().live_session());
+    harness.step();
+    let is_open = |ws: &mut LiveActiveWorkspace| {
+        let gifts = ws.payments_host_mut().and_then(|h| h.gifts_view_mut());
+        gifts.is_some_and(|gifts| gifts.flow.is_open())
+    };
+    assert!(is_open(harness.state_mut()));
+    let ctx = harness.ctx.clone();
+    harness.state_mut().close_for_passcode_lock(&ctx);
+    assert!(!harness.state().payments_open());
+    assert!(!is_open(harness.state_mut()), "nobody waits for this box");
+    drop(harness);
+    if let Ok(rt) = Arc::try_unwrap(env.runtime) {
+        rt.shutdown();
+    }
+}
+
 #[test]
 fn deep_link_payments_forwarding_invoice_passport_and_unique_gift_in_live_and_demo() {
     // Live mode: invoice deep link, passport deep link, and unique-gift slug lookup.
@@ -1045,8 +1074,8 @@ fn deep_link_payments_forwarding_invoice_passport_and_unique_gift_in_live_and_de
             .state_mut()
             .payments_host_mut()
             .and_then(|h| h.gifts_view_mut())
-            .is_some_and(|gv| matches!(gv.modal, Some(StarGiftModal::UniqueSlugDetail(_)))),
-        "live unique gift deep link must open UniqueSlugDetail modal"
+            .is_some_and(|gv| gv.flow.unique_slug().is_some()),
+        "live unique gift deep link must open the page of the gift"
     );
     assert_eq!(
         crate::common::reaches(1, || fake

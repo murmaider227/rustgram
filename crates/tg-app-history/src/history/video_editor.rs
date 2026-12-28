@@ -280,7 +280,9 @@ impl VideoEditorModalState {
                 Ok((left, right))
             }
             Err(err) => {
-                self.status_message = Some(format!("Split failed: {err}"));
+                self.status_message = Some(tg_app_core::user_error::in_plain_words(&format!(
+                    "The clip could not be split: {err}"
+                )));
                 Err(err)
             }
         }
@@ -367,7 +369,9 @@ impl VideoEditorModalState {
             .timeline
             .set_item_visibility(item_id, start_ms, end_ms);
         if let Err(ref err) = res {
-            self.status_message = Some(format!("Overlay timing: {err}"));
+            self.status_message = Some(tg_app_core::user_error::in_plain_words(&format!(
+                "This time does not fit: {err}"
+            )));
         } else {
             self.status_message = None;
         }
@@ -910,7 +914,10 @@ impl VideoEditorModalState {
                 self.model.rotate_cw();
                 self.cover_tex = None;
             }
-            if ui.small_button("Flip").clicked() {
+            if ui
+                .small_button(tg_lang::tr::lng_photo_editor_menu_flip())
+                .clicked()
+            {
                 self.model.toggle_flip();
                 self.cover_tex = None;
             }
@@ -922,10 +929,15 @@ impl VideoEditorModalState {
                 let mid = (self.model.timeline.from_ms() + self.model.timeline.till_ms()) / 2;
                 self.model.timeline.set_cover(mid);
             }
-            if ui.small_button("Save Draft").clicked() {
+            if ui
+                .small_button(tg_lang::tr::lng_story_save_draft())
+                .clicked()
+            {
                 if let Some(path) = self.draft_path.clone() {
                     if let Err(err) = self.save_draft_to_path(&path) {
-                        self.status_message = Some(format!("Draft save error: {err}"));
+                        self.status_message = Some(tg_app_core::user_error::in_plain_words(
+                            &format!("The draft could not be saved: {err}"),
+                        ));
                     }
                 } else {
                     let draft = self.build_scene_draft();
@@ -942,18 +954,21 @@ impl VideoEditorModalState {
             {
                 if let Some(draft) = self.saved_draft.clone() {
                     if let Err(err) = self.apply_scene_draft(&draft) {
-                        self.status_message = Some(format!("Draft restore error: {err}"));
+                        self.status_message = Some(tg_app_core::user_error::in_plain_words(
+                            &format!("The draft could not be opened: {err}"),
+                        ));
                     } else {
-                        self.status_message =
-                            Some(format!("Draft restored ({:08x})", draft.fingerprint()));
+                        self.status_message = Some("The draft is back.".to_owned());
                     }
                 } else if let Some(path) = self.draft_path.clone()
                     && let Err(err) = self.load_draft_from_path(&path)
                 {
-                    self.status_message = Some(format!("Draft restore error: {err}"));
+                    self.status_message = Some(tg_app_core::user_error::in_plain_words(&format!(
+                        "The draft could not be opened: {err}"
+                    )));
                 }
             }
-            if ui.small_button("Reset").clicked() {
+            if ui.small_button(tg_lang::tr::lng_signin_reset()).clicked() {
                 self.model.reset();
                 self.audio_timeline.clear_track();
                 self.overlay_scene = PaintScene::from_size(self.model.source_info.dimensions);
@@ -1011,7 +1026,7 @@ impl VideoEditorModalState {
                     *outcome = Some(Some(self.finalize_outcome()));
                 }
                 ui.add_space(8.0);
-                if ui.button("Cancel").clicked() {
+                if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                     *outcome = Some(None);
                 }
             });
@@ -1026,7 +1041,7 @@ impl VideoEditorModalState {
             let center = PointF::new(f64::from(dim.width) * 0.5, f64::from(dim.height) * 0.5);
             if ui.small_button("+ Text").clicked() {
                 let id = self.overlay_scene.add_text(TextItem::new(
-                    "Caption",
+                    tg_lang::tr::lng_photo_caption(),
                     EditorColor::WHITE,
                     28.0,
                     TextStyle::SemiTransparent,
@@ -1053,7 +1068,7 @@ impl VideoEditorModalState {
                     LocationData {
                         lat: 47.3769,
                         lon: 8.5417,
-                        title: "Location".to_owned(),
+                        title: tg_lang::tr::lng_maps_point(),
                         ..LocationData::default()
                     },
                     dim,
@@ -1126,7 +1141,7 @@ impl VideoEditorModalState {
         // Header + transport readout row
         ui.horizontal_wrapped(|ui| {
             let play_label = if self.clip_player.is_playing() {
-                "Pause"
+                &tg_lang::tr::lng_mac_menu_player_pause()
             } else {
                 "Play"
             };

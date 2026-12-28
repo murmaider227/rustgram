@@ -139,9 +139,12 @@ impl CommunityInfoSection {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
-                FlatLabel::plain("Your Chats", FlatLabelStyle::subsection_title(colors))
-                    .id_salt("info_comm_joined")
-                    .show(ui);
+                FlatLabel::plain(
+                    &tg_lang::tr::lng_forward_your_chats(),
+                    FlatLabelStyle::subsection_title(colors),
+                )
+                .id_salt("info_comm_joined")
+                .show(ui);
             });
             if let Some(ev) = CommunityChatsListWidget::show(
                 ui,
@@ -187,9 +190,12 @@ impl CommunityInfoSection {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
-                FlatLabel::plain("Bots", FlatLabelStyle::subsection_title(colors))
-                    .id_salt("info_comm_bots")
-                    .show(ui);
+                FlatLabel::plain(
+                    &tg_lang::tr::lng_filters_type_bots(),
+                    FlatLabelStyle::subsection_title(colors),
+                )
+                .id_salt("info_comm_bots")
+                .show(ui);
             });
             if let Some(ev) = CommunityChatsListWidget::show(
                 ui,
@@ -300,7 +306,11 @@ impl CommunityRequestsSection {
                             .font(FontId::new(13.5, family_semibold()))
                             .color(colors.color("windowBoldFg")),
                     );
-                    let vis = if req.visible { "Visible" } else { "Hidden" };
+                    let vis = if req.visible {
+                        &tg_lang::tr::lng_community_visibility_visible()
+                    } else {
+                        &tg_lang::tr::lng_community_visibility_hidden()
+                    };
                     let by = if req.requested_by_name.is_empty() {
                         vis.to_owned()
                     } else {
@@ -314,7 +324,10 @@ impl CommunityRequestsSection {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(12.0);
-                    if ui.small_button("Reject").clicked() {
+                    if ui
+                        .small_button(tg_lang::tr::lng_community_request_decline())
+                        .clicked()
+                    {
                         action = Some(CommunityRequestsSectionAction::Reject(req.peer_id));
                     }
                     if ui.small_button("Approve").clicked() {

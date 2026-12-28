@@ -102,7 +102,7 @@ fn removing_a_member_is_told_when_the_profile_shows_something_else() {
     for (refusal, wanted) in [
         (None, "Member removed".to_owned()),
         (Some("RPC error 400: CHAT_ADMIN_REQUIRED"), {
-            "CHAT_ADMIN_REQUIRED".to_owned()
+            user_error::server_refusal("CHAT_ADMIN_REQUIRED")
         }),
         (Some(NO_ANSWER), user_error::no_answer_text()),
     ] {

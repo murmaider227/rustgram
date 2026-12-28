@@ -10,9 +10,9 @@ use tg_webview::{HostEvent, WebMessage};
 
 use crate::webview::AppWebViewHost;
 use crate::webview::backend::{
-    AppWebViewEvent, BotInfo, ClipboardAccess, ExternalOpener, IvPageBundle,
-    PreparedInlineMessageInfo, WebViewBackend, WebViewBackendError, WebViewJob, WebViewLaunchInfo,
-    WebViewRequest,
+    AppWebViewEvent, BotInfo, ClipboardAccess, ExternalOpener, IvPageBundle, MiniAppOrigin,
+    MiniAppSource, PreparedInlineMessageInfo, WebViewBackend, WebViewBackendError, WebViewJob,
+    WebViewLaunchInfo, WebViewRequest,
 };
 use crate::webview::mini_app::{ActiveMiniAppModal, MiniAppWindow};
 use crate::webview::mock::{
@@ -30,6 +30,8 @@ struct Server {
     refuses: bool,
     /// The pages that are here.
     pages: Vec<String>,
+    /// Queries whose result the bot has sent.
+    sent: Vec<u64>,
 }
 
 /// A session whose server answers when the test says so.
@@ -101,6 +103,7 @@ impl WebViewBackend for Later {
     fn request_web_view(&mut self, request: WebViewRequest) -> Answer<WebViewLaunchInfo> {
         let mut page = launch(request.bot_id);
         page.query_id = request.bot_id;
+        page.origin = request.origin;
         self.ask("open", || Ok(page))
     }
 
@@ -108,8 +111,13 @@ impl WebViewBackend for Later {
         let _ = self.ask("closed", || Ok(()));
     }
 
-    fn send_web_app_data(&mut self, _: u64, _: &str, _: &str) -> Answer<()> {
+    fn send_web_app_data(&mut self, _: u64, button: &str, _: &str) -> Answer<()> {
+        assert_eq!(button, "Order", "the text of the button, not of the page");
         self.ask("data", || Ok(()))
+    }
+
+    fn is_web_view_result_sent(&self, query_id: u64) -> bool {
+        self.0.lock().expect("server").sent.contains(&query_id)
     }
 
     fn invoke_custom_method(&mut self, _: u64, _: &str, params: Value) -> Result<Value, String> {
@@ -200,6 +208,8 @@ fn launch(bot_id: u64) -> WebViewLaunchInfo {
         same_origin: true,
         fullscreen: false,
         local_routes: None,
+        origin: MiniAppOrigin::in_chat(MiniAppSource::ReplyButton, PeerId::from_user(bot_id))
+            .with_text("Order"),
     }
 }
 
@@ -210,6 +220,7 @@ fn request(bot_id: u64) -> WebViewRequest {
         url_override: None,
         fullscreen: false,
         theme_params_json: "{}".to_owned(),
+        origin: Default::default(),
     }
 }
 
@@ -226,20 +237,30 @@ impl App {
         }
     }
 
+    /// An app that was opened there.
+    fn opened(origin: MiniAppOrigin) -> Self {
+        let mut page = launch(SAMPLE_BOT_ID);
+        page.origin = origin;
+        Self {
+            win: MiniAppWindow::new(page),
+            server: Later::default(),
+        }
+    }
+
     /// The page posts an event.
-    fn posts(&mut self, event: &Value) {
+    fn posts(&mut self, event: &Value) -> Vec<AppWebViewEvent> {
         let msg = WebMessage {
             text: event.to_string(),
             source_url: PAGE.to_owned(),
         };
-        let _ = self.win.handle_web_message(
+        self.win.handle_web_message(
             &msg,
             &TgPalette::default(),
             &mut self.server.clone(),
             &Outside::default(),
             &NoClipboard,
             Instant::now(),
-        );
+        )
     }
 
     fn click(&mut self, button: &str) -> Vec<AppWebViewEvent> {
@@ -547,4 +568,136 @@ fn a_closed_mini_app_is_not_kept_alive() {
     server.answer();
     host.show_opened();
     assert_eq!(server.times("closed"), 2);
+}
+
+const CHAT: PeerId = PeerId(3);
+
+#[test]
+fn only_a_page_of_a_reply_button_sends_data() {
+    let own = PeerId::from_user(SAMPLE_BOT_ID);
+    let places = [
+        MiniAppOrigin::default(),
+        MiniAppOrigin::in_chat(MiniAppSource::InlineButton, own),
+        MiniAppOrigin::in_chat(MiniAppSource::BotMenu, own),
+        MiniAppOrigin::in_chat(MiniAppSource::AttachMenu, CHAT),
+        // A keyboard in a group: the bot would not know whom it is from.
+        MiniAppOrigin::in_chat(MiniAppSource::ReplyButton, CHAT),
+    ];
+    for place in places {
+        let mut app = App::opened(place.clone());
+        app.posts(&json!(["web_app_setup_main_button", { "is_visible": true, "text": "Pay" }]));
+        app.posts(&json!(["web_app_data_send", { "data": "order" }]));
+        app.answer();
+        assert_eq!(app.server.times("data"), 0, "{place:?}");
+        assert!(app.win.is_open(), "{place:?}");
+    }
+    let mut app = App::new();
+    app.posts(&json!(["web_app_data_send", { "data": "order" }]));
+    app.answer();
+    assert_eq!(app.server.times("data"), 1);
+}
+
+#[test]
+fn a_link_to_a_wallet_waits_for_a_click() {
+    let wallets = [
+        "/wallet",
+        "/sendgrams?startapp=tonconnect-v__2",
+        "/resolve?domain=wallet",
+    ];
+    for path in &wallets[..2] {
+        let mut app = App::new();
+        let open = json!(["web_app_open_tg_link", { "path_full": path }]);
+        assert!(app.posts(&open).is_empty(), "{path}");
+        assert!(app.posts(&open).is_empty(), "{path}");
+        assert_eq!(app.win.pending_modals().len(), 1, "one question");
+        assert!(app.win.promote_next_modal_headless());
+        assert!(app.click("cancel").is_empty());
+
+        app.posts(&open);
+        assert!(app.win.promote_next_modal_headless());
+        let opened = app.click("open");
+        assert!(matches!(
+            opened[..],
+            [AppWebViewEvent::OpenTelegramLink { .. }]
+        ));
+        assert!(app.win.is_open(), "the page stays");
+
+        app.win.clicked_at(Instant::now());
+        assert_eq!(app.posts(&open).len(), 1, "a click is enough");
+        assert!(app.posts(&open).is_empty(), "for one link");
+    }
+    let mut app = App::new();
+    for path in [
+        "/durov",
+        "/wallet?start=1",
+        "/shop?startapp=tonconnect-v__2",
+        wallets[2],
+    ] {
+        let open = json!(["web_app_open_tg_link", { "path_full": path }]);
+        assert_eq!(app.posts(&open).len(), 1, "{path}");
+    }
+}
+
+/// Every way to the wallet that the links of the window know: a page fills in no transfer by itself.
+#[test]
+fn no_link_goes_around_the_question_to_the_wallet() {
+    for path in [
+        "/sendgrams",
+        "/sendgrams/",
+        "/sendgrams?to=EQabc&amount=100",
+        "/sendgrams/?to=EQabc&amount=100",
+        "/SendGrams#x",
+        "/shop?domain=sendgrams&startapp=tonconnect-v__2",
+        "/sendgrams/x?startapp=tonconnect-v__2",
+        "/sendgrams?startapp=x&startapp=tonconnect-v__2",
+    ] {
+        let mut app = App::new();
+        let open = json!(["web_app_open_tg_link", { "path_full": path }]);
+        assert!(app.posts(&open).is_empty(), "{path}");
+        assert_eq!(app.win.pending_modals().len(), 1, "{path}");
+    }
+}
+
+#[test]
+fn a_query_goes_to_the_chat_the_app_was_opened_in() {
+    let mut app = App::opened(MiniAppOrigin::in_chat(MiniAppSource::AttachMenu, CHAT));
+    let events = app.posts(&json!(["web_app_switch_inline_query", { "query": "cats" }]));
+    assert!(matches!(
+        &events[..],
+        [AppWebViewEvent::SwitchInlineQuery { chat: Some(CHAT), query, .. }] if query == "cats"
+    ));
+    assert!(!app.win.is_open());
+
+    let mut app = App::opened(MiniAppOrigin::in_chat(MiniAppSource::AttachMenu, CHAT));
+    let ask = json!(["web_app_switch_inline_query", { "query": "", "chat_types": ["users"] }]);
+    let events = app.posts(&ask);
+    assert!(matches!(
+        events[..],
+        [AppWebViewEvent::SwitchInlineQuery { chat: None, .. }]
+    ));
+}
+
+/// One frame of the windows of `host`.
+fn frame(host: &mut AppWebViewHost) {
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        host.render_windows(ui.ctx(), tg_app_core::stand_in::theme::ThemeMode::Day);
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
+fn the_window_closes_when_the_bot_has_sent_the_result() {
+    let server = Later::default();
+    let mut host = host(&server, &Outside::default());
+    host.open_mini_app(request(7));
+    server.answer();
+    frame(&mut host);
+    assert!(host.mini_app().is_some_and(|app| app.query_id() == 7));
+    server.0.lock().expect("server").sent.push(8);
+    frame(&mut host);
+    assert!(host.mini_app().is_some(), "the result of another page");
+    server.0.lock().expect("server").sent.push(7);
+    frame(&mut host);
+    assert!(host.mini_app().is_none());
 }

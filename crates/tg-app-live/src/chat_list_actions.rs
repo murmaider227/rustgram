@@ -18,10 +18,10 @@ use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tg_app_core::history::backend::HistoryBackend;
 use tg_app_core::history::pending_sends::{BackgroundFailure, ChatAction};
 use tg_app_core::notifications::settings::NotifySound;
-use tg_app_core::stand_in::types::{FilterId, PeerId};
+use tg_app_core::stand_in::types::{FilterId, MsgId, PeerId};
 
 use crate::chat_actions::{Answer, Change, Lane, Thing, ask_updates};
-use crate::convert::{history_messages_ordered, now_unix_i32, to_data_peer};
+use crate::convert::{history_messages_ordered, now_unix_i32, to_data_msg, to_data_peer};
 use crate::dialogs_actions::{build_input_notify_settings, ui_sound_to_tl_and_token};
 use crate::media::with_rpc_timeout;
 use crate::session::{LIVE_RPC_TIMEOUT, LiveSession, MAIN_FOLDER_ID, data_filter_to_tl};
@@ -160,6 +160,8 @@ impl LiveSession {
                 s.set_history_muted(peer, muted);
                 s.community_mute_changed(peer, now_unix_i32());
             });
+            // Topics without settings of their own follow the group.
+            live.topics_changed(peer_id);
             live.notify_settings_changed();
         };
         let after = (Some(until), until > now_unix_i32());
@@ -180,6 +182,61 @@ impl LiveSession {
             move |live| async move { live.ask_notify_settings(peer, Some(until), None).await },
         );
         self.act(change.of(Thing::Muted(peer)).shown_again());
+    }
+
+    /// Mutes a topic until `until`; `0` lets it sound again, in a muted group, too.
+    pub(crate) fn mute_topic_until(
+        &self,
+        peer_id: PeerId,
+        topic: MsgId,
+        until: i32,
+    ) -> Result<(), String> {
+        let (peer, root) = (to_data_peer(peer_id), to_data_msg(topic));
+        let state = move |s: &Session| {
+            s.forum_topic(peer, root)
+                .map(|t| (t.notify.mute_until, t.muted))
+        };
+        let Some(before) = self.read_session(state) else {
+            return Err("Topic not found.".to_owned());
+        };
+        let _click = self.chat_actions.click();
+        let show = move |live: &Self, (until, muted): (Option<i32>, bool)| {
+            live.write_session(|s| s.set_topic_muted(peer, root, until, muted));
+            live.topics_changed(peer_id);
+            live.notify_settings_changed();
+        };
+        let after = (Some(until), until > now_unix_i32());
+        let change = Change::new(
+            Lane::Chat(peer),
+            ChatAction::Mute,
+            move |live| show(live, after),
+            move |live| {
+                if live.read_session(state) == Some(after) {
+                    show(live, before);
+                }
+            },
+            move |live| async move {
+                let request = {
+                    let session = live.runtime().session().read().await;
+                    let now = session.forum_topic(peer, root).map(|t| t.notify.clone());
+                    let topic = tl_types::InputNotifyForumTopic {
+                        peer: input_peer_for(&session, peer),
+                        top_msg_id: topic.0,
+                    };
+                    tl_fns::account::UpdateNotifySettings {
+                        peer: tl_enums::InputNotifyPeer::InputNotifyForumTopic(topic),
+                        settings: build_input_notify_settings(
+                            &now.unwrap_or_default(),
+                            Some(until),
+                            None,
+                        ),
+                    }
+                };
+                ask(&live, request).await
+            },
+        );
+        self.act(change.of(Thing::TopicMuted(peer, topic)).shown_again());
+        Ok(())
     }
 
     /// Mutes a chat for ever, or takes that away; returns whether it is muted now.

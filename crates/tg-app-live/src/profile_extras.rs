@@ -27,9 +27,9 @@ use tg_api::convert::{
 };
 use tg_data::{Peer, PeerId as DataPeerId, Session};
 use tg_payments::star_gifts::{
-    GIFTS_PER_PAGE, PeerGiftsFilter, SavedStarGift, build_get_saved_star_gifts_filtered,
-    build_get_star_gift_collections, build_save_star_gift, gift_collections_from_tl,
-    saved_star_gifts_from_tl,
+    GIFTS_PER_PAGE, GiftCollection, PeerGiftsFilter, SavedStarGift,
+    build_get_saved_star_gifts_filtered, build_get_star_gift_collections, build_save_star_gift,
+    gift_collections_from_tl, saved_star_gifts_from_tl,
 };
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 
@@ -45,6 +45,7 @@ use tg_app_core::info::backend::{
     ProfileMainTab, ProfilePeerGiftsPage, ProfilePhotoRef, ProfileStoriesPage, ProfileStoryAlbum,
     ProfileStoryItem, ReportReason, SavedMusicTrack, default_standard_reactions,
 };
+use tg_app_core::info::peer_gifts::GiftsSlice;
 use tg_app_core::info::values::Birthday;
 use tg_app_core::payments::backend::ReceivedGiftItem;
 use tg_app_core::settings::backend::SupportContact;
@@ -376,21 +377,20 @@ fn story_media_video_duration(media: &tl_enums::MessageMedia) -> (bool, u32) {
 // 2. Peer Star Gifts (`payments.getSavedStarGifts`, `getStarGiftCollections`, `saveStarGift`)
 // =============================================================================
 
-/// Fetches saved Star Gifts and collections for `peer_id` reusing `tg_payments::star_gifts`.
-pub fn peer_saved_gifts(
+/// A part of the saved Star Gifts of `peer_id` from `offset` on (`InnerWidget::loadMore`).
+pub(crate) fn saved_gifts_slice(
     live: &LiveSession,
     peer_id: PeerId,
     filter: &PeerGiftsFilter,
-) -> Result<ProfilePeerGiftsPage, String> {
-    let Some(peer) = input_peer(live, peer_id) else {
-        return Err("Peer not found.".to_owned());
-    };
+    offset: &str,
+) -> Result<GiftsSlice, String> {
+    let peer = input_peer(live, peer_id).ok_or("Peer not found.")?;
     let data_peer = to_data_peer(peer_id);
     let is_self = read_session(live, |s| s.self_peer_id() == data_peer);
 
     let saved_tl = invoke_rpc(
         live,
-        build_get_saved_star_gifts_filtered(peer.clone(), filter, "", GIFTS_PER_PAGE),
+        build_get_saved_star_gifts_filtered(peer, filter, offset, GIFTS_PER_PAGE),
     )?;
     let tl_enums::payments::SavedStarGifts::SavedStarGifts(ref inner) = saved_tl;
     write_session(live, |s| {
@@ -401,24 +401,38 @@ pub fn peer_saved_gifts(
     if let Some(enabled) = slice.chat_notifications_enabled {
         crate::star_gifts::record_chat_star_gift_notifications_enabled(live, data_peer, enabled);
     }
-
-    let collections = match invoke_rpc(live, build_get_star_gift_collections(peer, 0)) {
-        Ok(cols_tl) => gift_collections_from_tl(&cols_tl).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-
-    let gifts: Vec<ReceivedGiftItem> = read_session(live, |s| {
-        slice
-            .list
-            .iter()
-            .map(|saved| saved_gift_to_received_item(saved, s))
-            .collect()
+    let gifts = read_session(live, |s| {
+        let items = slice.list.iter();
+        items.map(|g| saved_gift_to_received_item(g, s)).collect()
     });
-
-    Ok(ProfilePeerGiftsPage {
-        total_count: slice.count,
+    Ok(GiftsSlice {
         gifts,
-        collections,
+        next: (!slice.offset.is_empty()).then_some(slice.offset),
+        total: slice.count,
+    })
+}
+
+/// The gift collections of `peer_id`.
+pub(crate) fn gift_collections(
+    live: &LiveSession,
+    peer_id: PeerId,
+) -> Result<Vec<GiftCollection>, String> {
+    let peer = input_peer(live, peer_id).ok_or("Peer not found.")?;
+    let answer = invoke_rpc(live, build_get_star_gift_collections(peer, 0))?;
+    Ok(gift_collections_from_tl(&answer).unwrap_or_default())
+}
+
+/// Fetches saved Star Gifts and collections for `peer_id` reusing `tg_payments::star_gifts`.
+pub fn peer_saved_gifts(
+    live: &LiveSession,
+    peer_id: PeerId,
+    filter: &PeerGiftsFilter,
+) -> Result<ProfilePeerGiftsPage, String> {
+    let slice = saved_gifts_slice(live, peer_id, filter, "")?;
+    Ok(ProfilePeerGiftsPage {
+        total_count: slice.total,
+        gifts: slice.gifts,
+        collections: gift_collections(live, peer_id).unwrap_or_default(),
     })
 }
 

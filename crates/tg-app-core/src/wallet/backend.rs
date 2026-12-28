@@ -442,8 +442,20 @@ pub trait WalletBackend: Send {
     /// Returns any pending TON Connect `sendTransaction` approval box.
     fn pending_tx_approval(&self) -> Option<PendingTxApproval>;
 
-    /// Parses a pasted `tc://` or `tonconnect-...` link and queues a connect approval box.
+    /// Parses a pasted `tc://` or `tonconnect-...` link and queues a connect approval box. What the
+    /// app says about itself can come later: [`Self::settle_ton_connect_link`].
     fn handle_ton_connect_link(&mut self, raw_link: &str) -> Result<(), String>;
+
+    /// Whether what the app of the last link says about itself is still on its way.
+    fn is_ton_connect_link_loading(&self) -> bool {
+        false
+    }
+
+    /// Queues the approval box of the last link once the app has answered. Returns why it did not,
+    /// once.
+    fn settle_ton_connect_link(&mut self) -> Option<String> {
+        None
+    }
 
     /// Approves the pending TON Connect connection request.
     fn approve_ton_connect(&mut self) -> Result<TonConnectSessionCard, String>;
@@ -474,7 +486,7 @@ pub trait WalletBackend: Send {
         _request_id: &str,
         _content_hash: &str,
     ) -> Result<SignDataResult, String> {
-        Err("signData is not supported by this backend".to_owned())
+        Err("This is not available.".to_owned())
     }
 
     /// Declines and dismisses the pending TON Connect `signData` request.
@@ -510,7 +522,7 @@ pub trait WalletBackend: Send {
         _jetton_amount: u128,
         _comment: &str,
     ) -> Result<JettonTransferQuote, String> {
-        Err("Jetton transfers are not supported by this backend".to_owned())
+        Err("Jetton transfers are not available.".to_owned())
     }
 
     /// Signs and broadcasts a previously quoted TEP-74 Jetton transfer.
@@ -518,7 +530,7 @@ pub trait WalletBackend: Send {
         &mut self,
         _quote: &JettonTransferQuote,
     ) -> Result<SendReceipt, String> {
-        Err("Jetton transfers are not supported by this backend".to_owned())
+        Err("Jetton transfers are not available.".to_owned())
     }
 
     /// Validates and quotes a TEP-62 NFT collectible transfer (`transfer#5fcc3d14`).
@@ -528,12 +540,12 @@ pub trait WalletBackend: Send {
         _new_owner_input: &str,
         _comment: &str,
     ) -> Result<NftTransferQuote, String> {
-        Err("NFT transfers are not supported by this backend".to_owned())
+        Err("NFT transfers are not available.".to_owned())
     }
 
     /// Signs and broadcasts a previously quoted TEP-62 NFT transfer.
     fn confirm_nft_transfer(&mut self, _quote: &NftTransferQuote) -> Result<SendReceipt, String> {
-        Err("NFT transfers are not supported by this backend".to_owned())
+        Err("NFT transfers are not available.".to_owned())
     }
 
     /// Lists available read-only fiat onramp providers (`payments.getOnrampProviders`).
@@ -548,7 +560,7 @@ pub trait WalletBackend: Send {
         _provider_id: &str,
         _base_currency: Option<&str>,
     ) -> Result<OnrampHandoffSession, String> {
-        Err("Onramp handoff is not supported by this backend".to_owned())
+        Err("Onramp handoff is not available.".to_owned())
     }
 
     /// Returns the active Toncenter transport kind (`Mtproto` or `Http`), if configured.
@@ -564,12 +576,12 @@ pub trait WalletBackend: Send {
     /// Enables Telegram encrypted cloud backup across holder DCs
     /// (`wallet.getBackupHolderDcs` + `wallet.enableBackup`).
     fn enable_cloud_backup(&mut self) -> Result<CloudBackupStatus, String> {
-        Err("Cloud backup is not supported by this backend".to_owned())
+        Err("Cloud backup is not available.".to_owned())
     }
 
     /// Disables Telegram encrypted cloud backup (`wallet.disableBackup`).
     fn disable_cloud_backup(&mut self, _update_phrase: bool) -> Result<CloudBackupStatus, String> {
-        Err("Cloud backup is not supported by this backend".to_owned())
+        Err("Cloud backup is not available.".to_owned())
     }
 
     /// Returns active gasless transfer eligibility terms (`wallet.getGaslessInfo`), if available.
@@ -588,7 +600,7 @@ pub trait WalletBackend: Send {
         _stickers: &[CardStickerInput],
         _bg_nft_address: Option<&str>,
     ) -> Result<WalletCardState, String> {
-        Err("Wallet card customization is not supported by this backend".to_owned())
+        Err("Wallet card customization is not available.".to_owned())
     }
 
     /// Requests and verifies a Star Gift deposit payload (`payments.depositStarGift`) ready
@@ -599,7 +611,7 @@ pub trait WalletBackend: Send {
         _slug: &str,
         _hide_sender: bool,
     ) -> Result<MoveToGiftsQuote, String> {
-        Err("Move to Gifts is not supported by this backend".to_owned())
+        Err("Move to Gifts is not available.".to_owned())
     }
 
     /// Signs and submits a previously verified Star Gift deposit quote after explicit user
@@ -609,12 +621,12 @@ pub trait WalletBackend: Send {
         _quote: &MoveToGiftsQuote,
         _also_display_in_gifts: bool,
     ) -> Result<MoveToGiftsReceipt, String> {
-        Err("Move to Gifts is not supported by this backend".to_owned())
+        Err("Move to Gifts is not available.".to_owned())
     }
 
     /// Toggles displaying an owned collectible NFT gift on the user's Telegram Gifts list
     /// (`payments.displayStarGift`).
     fn display_star_gift(&mut self, _nft_address: &str, _display: bool) -> Result<(), String> {
-        Err("Displaying Star Gifts is not supported by this backend".to_owned())
+        Err("Displaying Star Gifts is not available.".to_owned())
     }
 }

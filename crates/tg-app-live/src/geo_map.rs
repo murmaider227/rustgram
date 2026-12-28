@@ -8,7 +8,8 @@
 //! - `Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.cpp` (location events)
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use tg_api::RpcClient;
 use tg_app_core::core_types::country_bounds::{country_bounds, country_iso2_from_phone};
@@ -16,6 +17,7 @@ use tg_app_core::core_types::platform_call::PlatformCall;
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 
 use crate::bridge::LiveBridgeState;
+use crate::media::{MEDIA_RPC_TIMEOUT, with_rpc_timeout};
 use crate::session::LiveSession;
 
 /// Chunk size requested per `upload.getWebFile` call (`128 KiB`, matches tdesktop webfile loader).
@@ -183,12 +185,20 @@ pub(super) fn load_static_map_tile_async(
 
 struct CachedNearestDcCountry {
     owner: Weak<LiveBridgeState>,
+    /// `None` until the server answered.
     iso2: Option<String>,
+    asked: Instant,
 }
 
-fn nearest_dc_country_cache() -> &'static Mutex<HashMap<usize, CachedNearestDcCountry>> {
+/// How long the server is not asked again when it did not say a country.
+const NEAREST_DC_AGAIN: Duration = Duration::from_secs(60);
+
+fn nearest_dc_countries() -> MutexGuard<'static, HashMap<usize, CachedNearestDcCountry>> {
     static CACHE: OnceLock<Mutex<HashMap<usize, CachedNearestDcCountry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Resolves the user's ISO 3166-1 alpha-2 country code for the location picker's default map
@@ -210,41 +220,42 @@ pub(super) fn default_location_country_iso2(live: &LiveSession) -> Option<String
     }
 
     let key = Arc::as_ptr(live.bridge_state()) as usize;
+    let mut cache = nearest_dc_countries();
+    cache.retain(|_, entry| entry.owner.strong_count() > 0);
+    if let Some(entry) = cache.get(&key)
+        && (entry.iso2.is_some() || entry.asked.elapsed() < NEAREST_DC_AGAIN)
     {
-        let mut cache = nearest_dc_country_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.retain(|_, entry| entry.owner.strong_count() > 0);
-        if let Some(entry) = cache.get(&key) {
-            return entry.iso2.clone();
-        }
+        return entry.iso2.clone();
     }
+    cache.insert(
+        key,
+        CachedNearestDcCountry {
+            owner: Arc::downgrade(live.bridge_state()),
+            iso2: None,
+            asked: Instant::now(),
+        },
+    );
+    drop(cache);
 
-    let fetched = match live.invoke_rpc(tl_fns::help::GetNearestDc {}) {
-        Ok(tl_enums::NearestDc::NearestDc(dc)) => {
-            let iso2 = dc.country.trim().to_ascii_uppercase();
-            if country_bounds(&iso2).is_some() {
-                Some(iso2)
-            } else {
-                None
-            }
+    // The answer moves the map of the box that is open then.
+    let rpc = live.runtime().rpc().clone();
+    let bridge = Arc::clone(live.bridge_state());
+    live.runtime().tokio_handle().spawn(async move {
+        let request = tl_fns::help::GetNearestDc {};
+        let answer = with_rpc_timeout(MEDIA_RPC_TIMEOUT, rpc.invoke(&request)).await;
+        let Ok(tl_enums::NearestDc::NearestDc(dc)) = answer else {
+            return;
+        };
+        let iso2 = dc.country.trim().to_ascii_uppercase();
+        if country_bounds(&iso2).is_none() {
+            return;
         }
-        Err(_) => None,
-    };
-
-    if fetched.is_some() {
-        let mut cache = nearest_dc_country_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(
-            key,
-            CachedNearestDcCountry {
-                owner: Arc::downgrade(live.bridge_state()),
-                iso2: fetched.clone(),
-            },
-        );
-    }
-    fetched
+        if let Some(entry) = nearest_dc_countries().get_mut(&key) {
+            entry.iso2 = Some(iso2);
+        }
+        bridge.notify_ui();
+    });
+    None
 }
 
 /// Decodes raw PNG/JPEG static map tile bytes into `(width, height, rgba8)` pixels, enforcing

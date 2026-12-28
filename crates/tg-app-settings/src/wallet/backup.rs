@@ -238,7 +238,7 @@ pub fn render_backup(
                         .color(palette.window_bold_fg),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Back").clicked() {
+                    if ui.button(tg_lang::tr::lng_create_group_back()).clicked() {
                         outcome = BackupOutcome::Back;
                     }
                 });
@@ -378,9 +378,15 @@ fn render_cloud_backup_card(
                         ok_color,
                     )
                 } else if status.can_enable_backup {
-                    ("Off".to_owned(), palette.window_sub_text_fg)
+                    (
+                        tg_lang::tr::lng_settings_ttl_after_off(),
+                        palette.window_sub_text_fg,
+                    )
                 } else {
-                    ("Unavailable".to_owned(), palette.window_sub_text_fg)
+                    (
+                        tg_lang::tr::lng_settings_devices_inactive(),
+                        palette.window_sub_text_fg,
+                    )
                 };
                 Frame::NONE
                     .fill(palette.window_bg)
@@ -466,7 +472,7 @@ fn render_cloud_backup_card(
                                     }
                                 }
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                                 state.confirm_disable_cloud_backup = false;
                             }
                         });
@@ -892,7 +898,7 @@ fn render_recover_tab(
                     }
                     if input_count > 2 {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Remove").clicked() {
+                            if ui.small_button(tg_lang::tr::lng_box_remove()).clicked() {
                                 remove_idx = Some(idx);
                             }
                         });
@@ -945,7 +951,10 @@ fn render_recover_tab(
                 }
 
                 if ui
-                    .add(egui::Button::new("Clear").min_size(Vec2::new(0.0, 34.0)))
+                    .add(
+                        egui::Button::new(tg_lang::tr::lng_recent_clear())
+                            .min_size(Vec2::new(0.0, 34.0)),
+                    )
                     .clicked()
                 {
                     state.recover_inputs = vec![String::new(), String::new()];

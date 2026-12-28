@@ -26,6 +26,11 @@ use super::websites::{WebsitesState, render_websites_section};
 const SIZE: Vec2 = Vec2::new(520.0, 2600.0);
 const REFUSED: &str = "FROZEN_METHOD_INVALID";
 
+/// What a person reads instead of it.
+fn refused() -> String {
+    tg_app_core::user_error::server_refusal(REFUSED)
+}
+
 type Draw<S> =
     fn(&mut egui::Ui, &mut S, &mut MockSettingsBackend, &LiveThemeColors) -> Option<String>;
 
@@ -149,7 +154,7 @@ fn a_refused_name_stays_in_its_card_with_the_error() {
         panic!("the card is closed");
     };
     assert_eq!(first_name, "Ann");
-    assert_eq!(error.as_deref(), Some(REFUSED));
+    assert_eq!(error.as_deref(), Some(refused().as_str()));
     // It can be tried again.
     h.state_mut().backend.server.refusal = None;
     click(&mut h, &tr::lng_settings_save());
@@ -278,7 +283,7 @@ fn a_privacy_rule_stays_in_its_card_until_the_server_agreed() {
     h.state_mut().backend.server.refusal = Some(format!("RPC error 400: {REFUSED}"));
     answer(&mut h);
     assert_eq!(h.state().state.editor, rule_card());
-    assert_eq!(h.state().state.error.as_deref(), Some(REFUSED));
+    assert_eq!(h.state().state.error.as_deref(), Some(refused().as_str()));
     let now = h.state().backend.privacy_rule(PrivacyKey::LastSeen);
     assert_eq!(now, before);
 
@@ -325,7 +330,7 @@ fn a_privacy_switch_shows_its_state_at_once_and_goes_back_with_a_note() {
     h.state_mut().backend.server.refusal = Some(format!("RPC error 400: {REFUSED}"));
     answer(&mut h);
     assert!(!is_on(&h, title), "back");
-    assert_eq!(h.state().notes, [REFUSED]);
+    assert_eq!(h.state().notes, [refused()]);
 
     // On, off, on: the last state counts, and nothing else of the settings is touched.
     h.state_mut().backend.server.refusal = None;

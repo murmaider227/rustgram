@@ -612,6 +612,26 @@ pub fn open_url(url: &str) -> Result<()> {
     }
 }
 
+/// Opens an address of another program the person agreed to (`File::OpenExternalAppUrl`): only
+/// those of [`crate::url_policy::validate_external_app_url`].
+pub fn open_external_app_url(url: &str) -> Result<()> {
+    let validated = crate::url_policy::validate_external_app_url(url)
+        .map_err(|err| crate::error::PlatformError::InvalidArgument(err.to_string()))?;
+    #[cfg(windows)]
+    {
+        win_sys::shell_open(&validated)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::system::xdg_open(validated.as_ref())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = validated;
+        Err(crate::error::PlatformError::Unsupported)
+    }
+}
+
 /// Returns the exact string [`open_url`] hands to the OS shell for `url`, or the policy error.
 pub fn validate_open_url_target(url: &str) -> Result<String> {
     crate::url_policy::validate_external_url(url)

@@ -60,8 +60,7 @@ pub const PHOTO_UPDATED_TOAST: &str = "Profile avatar updated";
 
 /// Notifications section Rustgram copy.
 pub const NATIVE_NOTIFICATIONS_LABEL: &str = "Use Windows notifications";
-pub const NATIVE_NOTIFICATIONS_SUBTITLE: &str =
-    "Deliver via native WinRT toast notifications (tg-platform)";
+pub const NATIVE_NOTIFICATIONS_SUBTITLE: &str = "Windows shows them and keeps them in its list";
 pub const NOTIFICATION_VOLUME_LABEL: &str = "Notification volume";
 pub const FLASH_TASKBAR_LABEL: &str = "Flash taskbar icon on new messages";
 pub const SKIP_TOASTS_FOCUS_LABEL: &str = "Skip notifications when window is focused";
@@ -87,26 +86,7 @@ pub const WEBSITES_DISCONNECTED_ALL_TOAST: &str = "Disconnected all websites";
 /// Privacy & Security Rustgram copy.
 pub const SECURITY_SECTION_TITLE: &str = "Security";
 
-/// Local passcode Rustgram copy.
-pub const PASSCODE_STRENGTH_WEAK: &str = "Weak";
-pub const PASSCODE_STRENGTH_FAIR: &str = "Fair";
-pub const PASSCODE_STRENGTH_GOOD: &str = "Good";
-pub const PASSCODE_STRENGTH_STRONG: &str = "Strong";
-pub const PASSCODE_TOO_MANY_ATTEMPTS: &str =
-    "Too many attempts. Please wait a few seconds before trying again.";
-pub const PASSCODE_EMPTY_ERROR: &str = "Passcode cannot be empty.";
-pub const PASSCODE_PROTECT_HEADING: &str = "Protect your local chats with a passcode";
-pub const PASSCODE_PROTECT_DESC: &str = "Your local passcode encrypts local storage using PBKDF2-HMAC-SHA512 (tg-crypto) and lets you lock Rustgram manually or after inactivity.";
-pub const PASSCODE_LOCK_NOW: &str = "Lock Now";
-pub const PASSCODE_LOCK_SHORTCUT: &str = "Shortcut: Ctrl+L";
-pub const PASSCODE_CUSTOM_HHMM_PH: &str = "Custom HH:MM";
-pub const PASSCODE_CUSTOM_HINT: &str = "Enter custom timeout as HH:MM (e.g. 0:15)";
-pub const PASSCODE_WINHELLO_SUBTITLE: &str =
-    "Allow biometric / OS authentication to unlock Rustgram";
-pub const PASSCODE_ENABLED_TOAST: &str = "Local passcode enabled";
-pub const PASSCODE_CHANGED_TOAST: &str = "Local passcode changed";
-pub const PASSCODE_DISABLED_TOAST: &str = "Local passcode disabled";
-
+/// Two-step verification Rustgram copy.
 pub const CLOUD_PWD_NO_HINT: &str = "No hint set";
 pub const CLOUD_PWD_EMAIL_NOT_SET: &str = "Recovery email: not set";
 pub const CLOUD_PWD_ENTER_OR_SKIP: &str = "Enter an email or click Skip.";
@@ -161,7 +141,7 @@ pub const DOWNLOAD_PATH_TITLE: &str = "Download path";
 pub const DOWNLOAD_PATH_DEFAULT: &str = "Default folder";
 pub const DOWNLOAD_PATH_PH: &str = "Leave empty for default Downloads folder";
 pub const ASK_DOWNLOAD_PATH: &str = "Ask download path for each file";
-pub const EXPORT_DATA_SUBTITLE: &str = "Export chats and media to HTML or JSON (tg-export)";
+pub const EXPORT_DATA_SUBTITLE: &str = "Save chats and media as web pages or data";
 pub const AUTO_MEDIA_DOWNLOAD_TITLE: &str = "Automatic media download";
 pub const PERF_POWER_SAVING_TITLE: &str = "Performance and power saving";
 pub const POWER_REDUCE_SUBTITLE: &str = "Reduce animations, stickers, and effects to save battery";
@@ -171,7 +151,7 @@ pub const DISABLE_OPENGL: &str = "Disable OpenGL (software fallback)";
 pub const MONOCHROME_TRAY_ICON: &str = "Monochrome tray icon";
 pub const CLOSE_BEHAVIOR_QUIT: &str = "Quit Rustgram";
 pub const CLOSE_BEHAVIOR_BACKGROUND: &str = "Keep running in background (tray)";
-pub const AUTOSTART_SUBTITLE: &str = "Managed via Windows Startup shortcut (tg-platform)";
+pub const AUTOSTART_SUBTITLE: &str = "Rustgram starts together with Windows";
 pub const AUTOSTART_CREATED_TOAST: &str = "Autostart shortcut created";
 pub const AUTOSTART_REMOVED_TOAST: &str = "Autostart shortcut removed";
 pub const SEND_TO_UPDATED_TOAST: &str = "Explorer 'Send to' menu updated";
@@ -213,7 +193,7 @@ pub const PROXY_SAVE_BTN: &str = "Save Proxy";
 pub const PROXY_ADDED_TOAST: &str = "Proxy added and enabled";
 pub const PROXY_CONNECTING_LABEL: &str = "Connecting to proxy...";
 pub const PROXY_CONNECTED_LABEL: &str = "Proxy";
-pub const PROXY_SIMULATOR_LABEL: &str = "Connection state simulator (offline mock)";
+pub const PROXY_SIMULATOR_LABEL: &str = "Try the states of the connection";
 pub const CONN_CONNECTED: &str = "Connected";
 pub const CONN_CONNECTING: &str = "Connecting";
 pub const CONN_WAITING_8S: &str = "Waiting (8s)";
@@ -268,8 +248,8 @@ pub const LANG_INTERFACE_LANGUAGE: &str = "Interface Language";
 pub const LANG_RECENT_LANGUAGES: &str = "Recent / Custom Languages";
 pub const LANG_SEARCH_PH: &str = "Search language...";
 pub const LANG_LINK_PH: &str = "tg://setlanguage?lang=... or https://t.me/setlanguage/...";
-pub const LANG_TEST_PSEUDO_BTN: &str = "Test Pseudo-Locale (#TEST_X)";
-pub const LANG_TEST_PSEUDO_TOAST: &str = "Switched tg-lang to #TEST_X pseudo-locale";
+pub const LANG_TEST_PSEUDO_BTN: &str = "Test language (#TEST_X)";
+pub const LANG_TEST_PSEUDO_TOAST: &str = "The test language is on";
 
 /// Scale controls Rustgram copy.
 pub const SCALE_DEFAULT_TITLE: &str = "Default interface scale";

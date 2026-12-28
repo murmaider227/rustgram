@@ -10,13 +10,16 @@ use egui::{
 };
 use tg_ui::fonts::{ensure_tdesktop_fonts, font_id_from_style};
 use tg_ui::icons::paint_style_icon;
+use tg_ui::style::{PopupMenuStyle, ToggleStyle};
 use tg_ui::tg_style::st;
 use tg_ui::theme::Colors;
+use tg_ui::widgets::buttons::IconButton;
+use tg_ui::widgets::menu::{MenuItem, PopupMenuState};
 
 use std::sync::Arc;
 
 use crate::dialogs::backend::{
-    ChatFolder, DialogListQuery, DialogsBackend, SearchRequest, SearchResults,
+    ChatFolder, DialogListQuery, DialogsBackend, SearchPlace, SearchRequest, SearchResults,
 };
 use crate::dialogs::filters_menu::{
     FiltersMenuAction, FiltersMenuWidget, show_folder_tabs_counting,
@@ -54,6 +57,12 @@ pub enum DialogsPanelAction {
         /// Target message ID.
         msg_id: MsgId,
     },
+    /// Choose a date to jump to in the chat that is searched.
+    JumpToDate(PeerId),
+    /// The lock at the search field (`_lockUnlock`): lock the program.
+    LockApp,
+    /// "Local passcode" in the menu of the lock.
+    OpenPasscodeSettings,
     /// Active folder filter changed (via click, tabs, or `Ctrl+1..9`).
     SelectFolder(FilterId),
     /// User clicked the "Edit" button in the vertical folders sidebar.
@@ -241,9 +250,16 @@ pub struct DialogsPanel {
     pub quick_dialog_action: tg_core::settings::QuickDialogAction,
     /// Reduced-motion flag (`PowerSavingFlags::ANIMATIONS`).
     pub reduced_motion: bool,
+    /// A local passcode is set: the lock is shown at the search field.
+    pub has_passcode: bool,
+    lock_menu: PopupMenuState,
     last_promo_snapshot: Option<PromoDataSnapshot>,
     last_birthdays_date: Option<(i32, u8, u8)>,
     request_search_focus: bool,
+    /// A search in a chat was started since the last frame.
+    search_begins: bool,
+    /// The search in a chat had the keyboard last, see [`Self::keep_search_focus`].
+    keeps_search_focus: bool,
     /// Folder list for the sidebar and the tabs, read only when the backend's version moves.
     folders: VersionedRead<Vec<ChatFolder>>,
     /// The search field drawn this frame, `None` when the search bar is not shown.
@@ -273,6 +289,8 @@ pub struct DialogsSearchRow {
     pub list_scroll_max: f32,
     /// The archive is open: `field_rect` is the free part of its bar.
     pub archive: bool,
+    /// The width of the lock that is drawn at the right end of the field, `0` without one.
+    pub lock_width: f32,
 }
 
 /// `dialogsMenuToggle` width / height.
@@ -302,9 +320,13 @@ impl DialogsPanel {
             promo_suggestions: PromoSuggestionsState::new(),
             quick_dialog_action: tg_core::settings::QuickDialogAction::Disabled,
             reduced_motion: false,
+            has_passcode: false,
+            lock_menu: PopupMenuState::new(),
             last_promo_snapshot: None,
             last_birthdays_date: None,
             request_search_focus: false,
+            search_begins: false,
+            keeps_search_focus: false,
             folders: VersionedRead::default(),
             search_field_rect: None,
             search_field_id: None,
@@ -337,6 +359,12 @@ impl DialogsPanel {
     /// The results for the current query: searched again only when the request or the
     /// backend's [`DialogsBackend::search_version`] changed (TGB-2921).
     fn search_results(&mut self, backend: &dyn DialogsBackend) -> Arc<SearchResults> {
+        if std::mem::take(&mut self.search_begins)
+            && let Some(chat) = self.search_state.in_peer
+        {
+            backend.forget_found_in(chat);
+            self.search_cache = None;
+        }
         let request = self.search_state.build_request(&self.search_query);
         let version = backend.search_version();
         if let Some(cache) = &self.search_cache
@@ -389,6 +417,7 @@ impl DialogsPanel {
         if !self.search_active
             && self.search_query.is_empty()
             && self.search_state.in_peer.is_none()
+            && self.search_state.in_chat.is_none()
         {
             return false;
         }
@@ -396,6 +425,51 @@ impl DialogsPanel {
         self.search_active = false;
         self.search_state.reset();
         true
+    }
+
+    /// Escape, one step at a time: what is looked for in a chat goes first, then its search
+    /// (`Widget::cancelSearch`).
+    pub fn escape_search(&mut self) -> bool {
+        if self.searches_in_chat() && !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.search_state.keyboard_index = None;
+            self.request_search_focus = true;
+            return true;
+        }
+        self.cancel_search()
+    }
+
+    /// Searches in `peer`, or in the open `place` of it, for `query`
+    /// (`MainWidget::searchMessages`, `Widget::searchMessages`). The field takes the keyboard.
+    pub fn search_in(&mut self, peer: PeerId, place: Option<SearchPlace>, query: &str) {
+        self.opened_archive = false;
+        self.search_state.search_in(peer, place);
+        self.search_begins = true;
+        self.search_query = query.to_owned();
+        self.search_active = true;
+        self.request_search_focus = true;
+    }
+
+    /// The chat the search is in.
+    #[must_use]
+    pub fn searched_chat(&self) -> Option<PeerId> {
+        self.search_state
+            .in_peer
+            .filter(|_| self.searches_in_chat())
+    }
+
+    /// Whether the search is about one chat.
+    #[must_use]
+    pub const fn searches_in_chat(&self) -> bool {
+        self.search_state.in_peer.is_some() && self.search_state.in_chat.is_some()
+    }
+
+    /// A search in one chat goes on in every chat.
+    pub fn search_everywhere(&mut self) {
+        if self.searches_in_chat() {
+            self.search_state
+                .set_scope(super::search_in_chat::InChatScope::Everywhere);
+        }
     }
 
     /// Handles a [`DialogsShortcut`] against `backend` and returns any resulting [`DialogsPanelAction`].
@@ -416,7 +490,7 @@ impl DialogsPanel {
                     self.inner.close_context_menu();
                     return None;
                 }
-                if self.cancel_search() {
+                if self.escape_search() {
                     return None;
                 }
                 if self.opened_archive {
@@ -666,7 +740,7 @@ impl DialogsPanel {
             enable_shortcuts,
             palette,
             strings,
-            &mut |_, _| {},
+            &mut |_, _| None,
         )
     }
 
@@ -675,6 +749,26 @@ impl DialogsPanel {
     pub fn search_has_focus(&self, ctx: &egui::Context) -> bool {
         self.search_field_id
             .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+    }
+
+    /// A click among the messages leaves the search in their chat its keyboard
+    /// (`MainWidget::setInnerFocus`: `_dialogs->searchHasFocus()`). egui takes the focus from a
+    /// field when something else is pressed. `free` is `false` while the messages need the keys.
+    pub fn keep_search_focus(&mut self, ctx: &egui::Context, free: bool) {
+        let focused = ctx.memory(|m| m.focused());
+        if !self.searches_in_chat() || focused.is_some() {
+            self.keeps_search_focus = self.searches_in_chat() && focused == self.search_field_id;
+            return;
+        }
+        let busy = tg_ui::over::is_covered(ctx)
+            || tg_ui::over::has_keys(ctx)
+            || ctx.input(|i| i.pointer.any_down() || !i.focused);
+        if let Some(id) = self.search_field_id.filter(|_| self.keeps_search_focus)
+            && free
+            && !busy
+        {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
     }
 
     /// [`Self::search_has_focus`] before the keys of this frame: egui takes the focus from a field
@@ -772,6 +866,8 @@ impl DialogsPanel {
     /// [`Self::show_column`] that calls `search_row` right after the search bar while the bar
     /// shows the main chat list (no search, not the Archive, not the narrow column), with `ui`'s
     /// cursor under the bar: what it allocates there sits between the bar and the folder tabs.
+    /// It returns where the lock has to end when something else is at the right end of the field
+    /// (`updateTopBarActionsPosition`).
     #[allow(clippy::too_many_arguments)]
     pub fn show_column_with_search_row(
         &mut self,
@@ -784,7 +880,7 @@ impl DialogsPanel {
         enable_shortcuts: bool,
         palette: &Palette,
         strings: &dyn Strings,
-        search_row: &mut dyn FnMut(&mut Ui, &DialogsSearchRow),
+        search_row: &mut dyn FnMut(&mut Ui, &DialogsSearchRow) -> Option<f32>,
     ) -> Option<DialogsPanelAction> {
         self.search_field_rect = None;
         ensure_tdesktop_fonts(ui.ctx());
@@ -843,7 +939,14 @@ impl DialogsPanel {
             && in_archive == self.opened_archive
             && let Some(field_rect) = field_rect
         {
-            search_row(
+            // The bar of the archive covers the search field with all that is in it.
+            let has_lock = self.has_passcode && !in_archive;
+            let lock_width = if has_lock {
+                st::dialogs_lock.width.scaled() as f32
+            } else {
+                0.0
+            };
+            let lock_right = search_row(
                 ui,
                 &DialogsSearchRow {
                     field_rect,
@@ -856,8 +959,17 @@ impl DialogsPanel {
                     list_scroll_y: self.inner.scroll_offset_y(),
                     list_scroll_max: self.inner.scroll_max_y(),
                     archive: in_archive,
+                    lock_width,
                 },
             );
+            if has_lock {
+                let right = lock_right.unwrap_or(field_rect.right());
+                if let Some(a) = self.show_lock_button(ui, right, full_rect.top(), &colors) {
+                    action = Some(a);
+                }
+            }
+        } else {
+            self.lock_menu.close();
         }
 
         // 2. Horizontal folder tabs when vertical sidebar is hidden and not searching/in archive.
@@ -887,8 +999,9 @@ impl DialogsPanel {
 
         // 3. Body: Search view OR Virtualized dialogs list.
         if self.search_active && !compact_small_column {
-            if let Some(act) = show_search_header_tabs(ui, &mut self.search_state, backend, palette)
-            {
+            let query = self.search_query.as_str();
+            let state = &mut self.search_state;
+            if let Some(act) = show_search_header_tabs(ui, query, state, backend, palette) {
                 self.handle_search_action(act, backend, &mut action);
             }
 
@@ -1061,6 +1174,47 @@ impl DialogsPanel {
         action
     }
 
+    /// The lock that locks the program (`_lockUnlock`), with its menu.
+    fn show_lock_button(
+        &mut self,
+        ui: &mut Ui,
+        right: f32,
+        top: f32,
+        colors: &DialogColors<'_>,
+    ) -> Option<DialogsPanelAction> {
+        let style = &st::dialogs_lock;
+        let size = Vec2::new(style.width.scaled() as f32, style.height.scaled() as f32);
+        let corner = Pos2::new(
+            right - size.x,
+            top + st::dialogs_filter_padding.y.scaled() as f32,
+        );
+        let place = Rect::from_min_size(corner, size);
+        // A scope would move the rows under the field: what follows begins after it.
+        let mut over_field = ui.new_child(egui::UiBuilder::new().max_rect(place));
+        let button = IconButton::from_tg_style(style, colors)
+            .accessible_name(tg_lang::tr::lng_shortcuts_lock())
+            .show(&mut over_field);
+        let menu_style = PopupMenuStyle::default_popup(colors);
+        if button.secondary_clicked() {
+            let anchor = button.interact_pointer_pos().unwrap_or(place.center());
+            self.lock_menu.open_at(ui.ctx(), anchor, &menu_style);
+        }
+        let mut action = button.clicked().then_some(DialogsPanelAction::LockApp);
+        if self.lock_menu.is_open() {
+            let settings = MenuItem::action("passcode", tg_lang::tr::lng_settings_passcode_title())
+                .with_style_icon(st::menu_icon_lock);
+            let toggle = ToggleStyle::default_toggle(colors);
+            let id = Id::unique("tg_dialogs_lock_menu");
+            let chosen = self
+                .lock_menu
+                .show(ui.ctx(), id, &[settings], &menu_style, &toggle);
+            if chosen.is_some() {
+                action = Some(DialogsPanelAction::OpenPasscodeSettings);
+            }
+        }
+        action
+    }
+
     fn handle_search_action(
         &mut self,
         act: SearchViewAction,
@@ -1075,6 +1229,9 @@ impl DialogsPanel {
             SearchViewAction::OpenMessage { peer_id, msg_id } => {
                 backend.add_recent_search_peer(peer_id);
                 *out = Some(DialogsPanelAction::SelectMessage { peer_id, msg_id });
+            }
+            SearchViewAction::JumpToDate(peer_id) => {
+                *out = Some(DialogsPanelAction::JumpToDate(peer_id));
             }
             SearchViewAction::CompleteHashtag(tag) => {
                 let kind = is_hash_or_cashtag_search_query(&tag);
@@ -1313,7 +1470,12 @@ impl DialogsPanel {
                         );
                     }
 
-                    let inner_rect = pill_rect.shrink2(Vec2::new(12.0, 4.0));
+                    let mut inner_rect = pill_rect.shrink2(Vec2::new(12.0, 4.0));
+                    // What is typed ends at the lock, and a press on the lock is not one on the field.
+                    if self.has_passcode && !self.search_active {
+                        inner_rect.max.x =
+                            pill_rect.right() - st::dialogs_lock.width.scaled() as f32;
+                    }
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
                     child.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1372,6 +1534,7 @@ impl DialogsPanel {
 
                 // Optional search-in-archive / search-in-peer scope chip.
                 if self.search_active
+                    && self.search_state.in_chat.is_none()
                     && (self.search_state.in_archive || self.search_state.in_peer.is_some())
                 {
                     ui.add_space(6.0);

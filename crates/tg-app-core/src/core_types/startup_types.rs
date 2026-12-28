@@ -221,7 +221,7 @@ impl UpdateSnapshot {
                 }
             }
             UpdateState::Idle => format!("Version {}", self.current_version),
-            UpdateState::Checking => "Checking for updates...".to_owned(),
+            UpdateState::Checking => tg_lang::tr::lng_settings_update_checking(),
             UpdateState::UpToDate { .. } => {
                 format!("Up to date (v{})", self.current_version)
             }

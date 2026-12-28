@@ -29,7 +29,7 @@ use tg_ui::fonts::font_id_from_style;
 use tg_ui::tg_style::st;
 
 use tg_app_core::user_error;
-use tg_app_core::view_work::{Asks, HasWork, ViewWork};
+use tg_app_core::view_work::{Asks, HasWork, ViewWork, may_come_later};
 
 use crate::payments::asking::paint_turning;
 use crate::statistics::backend::{StatsBackend, ask_stats};
@@ -354,6 +354,8 @@ pub struct ZoomedSubChart {
 
 /// The day a chart is asked for.
 const ZOOM: &str = "zoom";
+/// The points of a chart that came without them.
+const POINTS: &str = "points";
 
 /// Complete interactive state of a Telegram statistics chart widget (`Statistic::ChartWidget`).
 #[derive(Debug, Clone)]
@@ -398,6 +400,9 @@ pub struct ChartWidgetState {
     last_chart_rect: RectF,
     /// Hovered pie slice line ID when locally zoomed into Pie mode.
     hovered_pie_line_id: Option<i32>,
+    /// The day that is asked for, until it is here or refused, or the person does something else with
+    /// the chart: it must not jump away then.
+    wanted_day: Option<f64>,
     work: ViewWork<Self>,
 }
 
@@ -492,6 +497,7 @@ impl ChartWidgetState {
             last_width: 480.0,
             last_chart_rect: RectF::new(0.0, 0.0, 480.0, f64::from(STATISTICS_CHART_HEIGHT)),
             hovered_pie_line_id: None,
+            wanted_day: None,
             work: ViewWork::default(),
         }
     }
@@ -567,6 +573,7 @@ impl ChartWidgetState {
             }
             return false;
         }
+        self.wanted_day = None;
         let enabled = self.filter.is_enabled(line_id);
         if let Some(chip) = self.chips.iter_mut().find(|c| c.id == line_id) {
             chip.set_checked(enabled, true, effective_now);
@@ -604,6 +611,7 @@ impl ChartWidgetState {
             return;
         }
 
+        self.wanted_day = None;
         let add_ruler = self.anim.set_x_percentage_limits(
             &self.chart,
             limits,
@@ -674,7 +682,74 @@ impl ChartWidgetState {
         if self.zoom_token.is_empty() {
             return Err(strings::ZOOM_NO_TOKEN.to_owned());
         }
-        let x_ts = self.chart.x[x_index];
+        self.wanted_day = Some(self.chart.x[x_index]);
+        self.work.retry_now(ZOOM);
+        self.ask_day(backend, palette);
+        self.zoom_error.clone().map_or(Ok(()), Err)
+    }
+
+    /// Whether the chart is worth a place: it has points, or they may still come
+    /// (`statisticalGraph.zoomToken` of an empty chart).
+    #[must_use]
+    pub fn may_show(graph: &StatisticalGraph) -> bool {
+        !graph.chart.is_empty() || (graph.error.is_empty() && !graph.zoom_token.is_empty())
+    }
+
+    /// Asks for the points of a chart that came without them, again when there was no answer.
+    /// Returns whether the chart can be drawn (`FillStatistic` hides it until then).
+    pub fn load_points(
+        &mut self,
+        ctx: &egui::Context,
+        backend: &dyn StatsBackend,
+        palette: &ChartPalette,
+    ) -> bool {
+        self.settle();
+        if !self.chart.is_empty() {
+            return true;
+        }
+        if self.zoom_token.is_empty() {
+            return false;
+        }
+        if self.work.may_load(POINTS) {
+            let token = self.zoom_token.clone();
+            let palette = *palette;
+            ask_stats(
+                self,
+                backend,
+                Asks::List,
+                POINTS,
+                move |backend| backend.load_async_graph(&token),
+                move |chart, graph| {
+                    let error = graph.as_ref().err().map(String::as_str);
+                    chart.work.loaded(POINTS, error);
+                    if let Ok(graph) = graph {
+                        chart.take_points(graph, &palette);
+                    }
+                    None
+                },
+            );
+        } else if let Some(due) = self.work.due_in(POINTS) {
+            ctx.request_repaint_after(due);
+        }
+        !self.chart.is_empty()
+    }
+
+    fn take_points(&mut self, mut graph: StatisticalGraph, palette: &ChartPalette) {
+        if graph.chart.is_empty() {
+            // Nothing to show, and the same question brings nothing else.
+            self.zoom_token.clear();
+            return;
+        }
+        graph.chart.currency_rate = self.chart.currency_rate;
+        let title = std::mem::take(&mut self.title);
+        *self = Self::new(title, graph, self.view_type, palette);
+    }
+
+    /// Asks for the wanted day.
+    fn ask_day(&mut self, backend: &dyn StatsBackend, palette: &ChartPalette) {
+        let Some(x_ts) = self.wanted_day else {
+            return;
+        };
         let token = self.zoom_token.clone();
         let palette = *palette;
         // The last point that was clicked counts.
@@ -685,14 +760,36 @@ impl ChartWidgetState {
             ZOOM,
             move |backend| backend.load_zoom_graph(&token, x_ts),
             move |chart, graph| {
+                let error = graph.as_ref().err().map(String::as_str);
+                chart.work.loaded(ZOOM, error);
+                chart.zoom_error = None;
                 match graph {
-                    Ok(graph) => chart.show_zoomed(graph, x_ts, &palette),
-                    Err(raw) => chart.zoom_error = Some(user_error::box_error("stats", &raw)),
+                    Ok(graph) => {
+                        chart.wanted_day = None;
+                        chart.show_zoomed(graph, x_ts, &palette);
+                    }
+                    Err(raw) => {
+                        if !may_come_later(&raw) {
+                            chart.wanted_day = None;
+                        }
+                        chart.zoom_error = Some(user_error::box_error("stats", &raw));
+                    }
                 }
                 None
             },
         );
-        self.zoom_error.clone().map_or(Ok(()), Err)
+    }
+
+    /// Asks again for a day that did not come, more and more seldom.
+    fn retry_day(&mut self, ctx: &egui::Context, backend: &dyn StatsBackend, p: &ChartPalette) {
+        if self.wanted_day.is_none() {
+            return;
+        }
+        if self.work.may_load(ZOOM) {
+            self.ask_day(backend, p);
+        } else if let Some(due) = self.work.due_in(ZOOM) {
+            ctx.request_repaint_after(due);
+        }
     }
 
     fn show_zoomed(&mut self, graph: StatisticalGraph, x_ts: f64, palette: &ChartPalette) {
@@ -860,6 +957,7 @@ impl ChartWidgetState {
         now_ms: i64,
     ) {
         self.settle();
+        self.retry_day(ui.ctx(), backend, palette);
         if self.tick(now_ms) {
             ui.ctx().request_repaint();
         }
@@ -1120,6 +1218,9 @@ impl ChartWidgetState {
                     chart_rect,
                     f64::from(pos.x),
                 );
+                if response.clicked() {
+                    self.wanted_day = None;
+                }
                 if let Some(idx) = nearest {
                     let was_same = self.popup.selected_x_index == Some(idx);
                     if response.clicked() && was_same {
@@ -2208,5 +2309,207 @@ fn paint_point_details_popup_egui(
             to_color32_alpha(row.value_color, row_alpha),
         );
         y += 17.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use tg_stats::{BoostsListSlice, BoostsOffsetToken, EarnHistorySlice};
+
+    use super::*;
+    use crate::statistics::backend::{
+        BoostStatusBundle, BotEarnBundle, ChannelEarnBundle, ChannelStatsBundle,
+        MessageStatsBundle, SupergroupStatsBundle,
+    };
+    use crate::statistics::mock::MockStatsBackend;
+
+    const NO_ANSWER: &str = "request timed out after 10s";
+
+    /// Answers a question about a graph with the first of these errors that is left.
+    struct Server {
+        mock: MockStatsBackend,
+        errors: Mutex<Vec<&'static str>>,
+        asked: Mutex<usize>,
+    }
+
+    impl Server {
+        fn new(errors: &[&'static str]) -> Self {
+            Self {
+                mock: MockStatsBackend::new(),
+                errors: Mutex::new(errors.to_vec()),
+                asked: Mutex::new(0),
+            }
+        }
+
+        fn asked(&self) -> usize {
+            *self.asked.lock().expect("asked")
+        }
+
+        fn answer(&self, graph: StatisticalGraph) -> Result<StatisticalGraph, String> {
+            *self.asked.lock().expect("asked") += 1;
+            let mut errors = self.errors.lock().expect("errors");
+            if errors.is_empty() {
+                return Ok(graph);
+            }
+            Err(errors.remove(0).to_owned())
+        }
+    }
+
+    impl StatsBackend for Server {
+        fn load_zoom_graph(&self, token: &str, x: f64) -> Result<StatisticalGraph, String> {
+            self.answer(self.mock.load_zoom_graph(token, x)?)
+        }
+        fn load_async_graph(&self, _: &str) -> Result<StatisticalGraph, String> {
+            self.answer(self.mock.channel_statistics()?.stats.join_graph)
+        }
+        fn channel_statistics(&self) -> Result<ChannelStatsBundle, String> {
+            self.mock.channel_statistics()
+        }
+        fn supergroup_statistics(&self) -> Result<SupergroupStatsBundle, String> {
+            self.mock.supergroup_statistics()
+        }
+        fn message_statistics(&self, id: i32) -> Result<MessageStatsBundle, String> {
+            self.mock.message_statistics(id)
+        }
+        fn story_statistics(&self, id: i32) -> Result<MessageStatsBundle, String> {
+            self.mock.story_statistics(id)
+        }
+        fn boost_status(&self) -> Result<BoostStatusBundle, String> {
+            self.mock.boost_status()
+        }
+        fn load_more_boosts(&self, token: &BoostsOffsetToken) -> Result<BoostsListSlice, String> {
+            self.mock.load_more_boosts(token)
+        }
+        fn channel_earn(&self) -> Result<ChannelEarnBundle, String> {
+            self.mock.channel_earn()
+        }
+        fn load_more_channel_earn_history(&self, token: &str) -> Result<EarnHistorySlice, String> {
+            self.mock.load_more_channel_earn_history(token)
+        }
+        fn bot_earn(&self) -> Result<BotEarnBundle, String> {
+            self.mock.bot_earn()
+        }
+    }
+
+    /// What one frame of the page does with the chart. Returns whether it is drawn.
+    fn frame(chart: &mut ChartWidgetState, server: &Server) -> bool {
+        frame_with(&egui::Context::default(), chart, server, Vec::new())
+    }
+
+    fn frame_with(
+        ctx: &egui::Context,
+        chart: &mut ChartWidgetState,
+        server: &Server,
+        events: Vec<egui::Event>,
+    ) -> bool {
+        let palette = ChartPalette::light();
+        let mut is_drawn = false;
+        let size = Vec2::new(500.0, 600.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            is_drawn = chart.load_points(ui.ctx(), server, &palette);
+            if is_drawn {
+                chart.show(ui, server, &palette, 0);
+            }
+        });
+        output.textures_delta.clear();
+        is_drawn
+    }
+
+    fn chart_of(graph: StatisticalGraph) -> ChartWidgetState {
+        let palette = ChartPalette::light();
+        ChartWidgetState::new("Growth", graph, ChartViewType::Linear, &palette)
+    }
+
+    fn without_points() -> StatisticalGraph {
+        StatisticalGraph {
+            zoom_token: "later".to_owned(),
+            ..StatisticalGraph::default()
+        }
+    }
+
+    #[test]
+    fn a_chart_that_did_not_come_is_asked_for_again() {
+        let server = Server::new(&[NO_ANSWER]);
+        assert!(ChartWidgetState::may_show(&without_points()));
+        let mut chart = chart_of(without_points());
+        assert!(!frame(&mut chart, &server));
+        assert!(!frame(&mut chart, &server));
+        assert_eq!(server.asked(), 1, "not in every frame");
+        chart.work.retry_now(POINTS); // the pause is over
+        assert!(frame(&mut chart, &server));
+        assert_eq!((server.asked(), chart.title.as_str()), (2, "Growth"));
+        assert!(frame(&mut chart, &server));
+        assert_eq!(server.asked(), 2);
+    }
+
+    #[test]
+    fn a_refused_chart_is_not_asked_for_again() {
+        let server = Server::new(&["RPC error 400: GRAPH_EXPIRED_RELOAD"]);
+        let mut chart = chart_of(without_points());
+        assert!(!frame(&mut chart, &server));
+        assert!(!frame(&mut chart, &server));
+        assert!(!chart.work.may_load(POINTS) && chart.work.due_in(POINTS).is_none());
+        assert_eq!(server.asked(), 1);
+    }
+
+    #[test]
+    fn a_day_that_did_not_come_is_asked_for_again() {
+        let server = Server::new(&[NO_ANSWER]);
+        let graph = server.mock.channel_statistics().expect("page").stats;
+        let mut chart = chart_of(graph.join_graph);
+        let palette = ChartPalette::light();
+        assert!(chart.trigger_zoom(3, &server, &palette, 0).is_err());
+        frame(&mut chart, &server);
+        assert!(!chart.is_zoomed() && server.asked() == 1);
+        chart.work.retry_now(ZOOM);
+        frame(&mut chart, &server);
+        assert!(chart.is_zoomed() && chart.zoom_error.is_none());
+        chart.zoom_out(0);
+        frame(&mut chart, &server);
+        assert!(!chart.is_zoomed() && server.asked() == 2);
+    }
+
+    /// The mouse rests where the day was clicked: that is not another wish.
+    #[test]
+    fn a_day_is_asked_for_again_under_a_resting_mouse_until_a_click() {
+        use egui::Event;
+        let ctx = egui::Context::default();
+        let palette = ChartPalette::light();
+        for clicks in [false, true] {
+            let server = Server::new(&[NO_ANSWER]);
+            let graph = server.mock.channel_statistics().expect("page").stats;
+            let mut chart = chart_of(graph.join_graph);
+            frame_with(&ctx, &mut chart, &server, Vec::new());
+            assert!(chart.trigger_zoom(3, &server, &palette, 0).is_err());
+            let rect = chart.last_chart_rect;
+            let at = Pos2::new(
+                (rect.x + rect.width * 0.8) as f32,
+                (rect.y + rect.height * 0.8) as f32,
+            );
+            for _ in 0..3 {
+                let moved = vec![Event::PointerMoved(at)];
+                frame_with(&ctx, &mut chart, &server, moved);
+            }
+            assert!(chart.popup.selected_x_index.is_some(), "it is over a point");
+            for pressed in [true, false].into_iter().filter(|_| clicks) {
+                let button = Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame_with(&ctx, &mut chart, &server, vec![button]);
+            }
+            chart.work.retry_now(ZOOM);
+            frame_with(&ctx, &mut chart, &server, Vec::new());
+            assert_eq!(chart.is_zoomed(), !clicks);
+        }
     }
 }

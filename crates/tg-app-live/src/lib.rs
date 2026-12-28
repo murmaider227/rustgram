@@ -43,6 +43,7 @@ pub mod engagement;
 mod exit_drafts;
 pub mod export;
 pub mod geo_map;
+mod gift_facts;
 mod gift_stickers;
 pub mod history_sections;
 pub mod inline_bot_query;
@@ -69,12 +70,14 @@ mod open_chat_prefetch;
 mod optimistic_send;
 mod own_profile;
 pub mod paid_messages;
+mod paid_reactions;
 mod parallel_rpc;
 pub mod passkeys;
 pub mod passport_upload;
 pub mod payments;
 pub mod peer_accent;
 pub mod peer_emoji_status;
+mod peer_gifts;
 pub mod peer_menu_caps;
 pub mod polls_stats;
 pub mod preview_text;
@@ -216,7 +219,13 @@ mod tests_optimistic_send;
 #[cfg(test)]
 mod tests_own_profile;
 #[cfg(test)]
+mod tests_paid_reactions;
+#[cfg(test)]
+mod tests_payment_pictures;
+#[cfg(test)]
 mod tests_payments_passport;
+#[cfg(test)]
+mod tests_peer_gifts;
 #[cfg(test)]
 mod tests_peer_management;
 #[cfg(test)]

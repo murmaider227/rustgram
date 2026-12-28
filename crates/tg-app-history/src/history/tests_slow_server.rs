@@ -74,10 +74,7 @@ impl View {
     }
 
     pub(super) fn toast(&self) -> Option<String> {
-        self.widget
-            .status_toast
-            .as_ref()
-            .map(|(text, _)| text.clone())
+        self.widget.active_toast().map(str::to_owned)
     }
 
     /// Frames until the note is on screen.

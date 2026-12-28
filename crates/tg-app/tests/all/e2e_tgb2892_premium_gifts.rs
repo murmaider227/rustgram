@@ -77,6 +77,18 @@ fn open_settings_row(label: &str) -> (Harness<'static, WindowController>, TempDi
     (harness, tmp)
 }
 
+/// "Send a Gift" asks who gets it first (`ChooseStarGiftRecipient`); then come the gifts.
+fn open_gift_box() -> (Harness<'static, WindowController>, TempDir) {
+    let (mut harness, tmp) = open_settings_row("Send a Gift");
+    assert!(AppPaymentsHost::is_open(&harness.ctx));
+    assert_no_developer_overlay(&harness);
+    harness.get_by_label("Sam Taylor").click();
+    for _ in 0..4 {
+        harness.step();
+    }
+    (harness, tmp)
+}
+
 fn assert_no_developer_overlay(harness: &Harness<'_, WindowController>) {
     for tab in DEV_TABS {
         assert!(
@@ -102,7 +114,7 @@ fn settings_send_a_gift_opens_gift_box_not_developer_overlay() {
     if dev_overlay_enabled() {
         return;
     }
-    let (harness, _tmp) = open_settings_row("Send a Gift");
+    let (harness, _tmp) = open_gift_box();
     assert!(AppPaymentsHost::is_open(&harness.ctx));
     assert_eq!(
         AppPaymentsHost::active_screen(&harness.ctx),
@@ -142,12 +154,19 @@ fn gift_box_back_button_closes_the_box() {
     if dev_overlay_enabled() {
         return;
     }
-    let (mut harness, _tmp) = open_settings_row("Send a Gift");
+    let (mut harness, _tmp) = open_gift_box();
     harness
         .get_by_label(&tg_lang::tr::lng_create_group_back())
         .click();
     harness.step();
     harness.step();
+    // The gifts are gone, and the list of recipients is there again; Escape closes that too.
+    let all = tg_lang::tr::lng_gift_stars_tabs_all();
+    assert!(harness.query_by_role_and_label(Role::Tab, &all).is_none());
+    harness.key_press(egui::Key::Escape);
+    for _ in 0..4 {
+        harness.step();
+    }
     assert!(!AppPaymentsHost::is_open(&harness.ctx));
 }
 

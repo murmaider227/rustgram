@@ -71,6 +71,69 @@ pub struct BotInfo {
     pub is_game: bool,
 }
 
+/// What opened a Mini App (`InlineBots::WebViewSource`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MiniAppSource {
+    /// A link, the profile or the chat list (`WebViewSourceLinkBotProfile`, `BotProfile`).
+    #[default]
+    Bot,
+    /// A button of the reply keyboard (`WebViewSourceButton { simple: true }`): the only page that
+    /// may send data back.
+    ReplyButton,
+    /// A button under a message (`WebViewSourceButton { simple: false }`).
+    InlineButton,
+    /// The button above the results of an inline bot (`WebViewSourceSwitch`).
+    Switch,
+    /// The menu button beside the field (`WebViewSourceBotMenu`).
+    BotMenu,
+    /// The attachment menu of a chat (`WebViewSourceAttachMenu`).
+    AttachMenu,
+    /// A game (`WebViewSourceGame`): its address is opened as it is.
+    Game,
+}
+
+/// Where a Mini App was opened (`InlineBots::WebViewContext` and the button).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MiniAppOrigin {
+    /// What was clicked.
+    pub source: MiniAppSource,
+    /// The chat it was clicked in; `None` is the chat with the bot.
+    pub chat: Option<PeerId>,
+    /// The topic it was clicked in.
+    pub topic_root: Option<i32>,
+    /// The message the field was about to answer.
+    pub reply_to: Option<i32>,
+    /// The text of the button.
+    pub button_text: String,
+}
+
+impl MiniAppOrigin {
+    /// A click on `source` in `chat`.
+    #[must_use]
+    pub fn in_chat(source: MiniAppSource, chat: PeerId) -> Self {
+        Self {
+            source,
+            chat: Some(chat),
+            ..Self::default()
+        }
+    }
+
+    /// With the text of the button.
+    #[must_use]
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.button_text = text.into();
+        self
+    }
+
+    /// Whether a page opened here may send data to the bot (`WebViewInstance::botSendData`): only
+    /// one that a button of the reply keyboard opened in the chat with that bot.
+    #[must_use]
+    pub fn may_send_data(&self, bot_id: u64) -> bool {
+        let bot = PeerId::from_user(bot_id);
+        self.source == MiniAppSource::ReplyButton && self.chat.is_none_or(|chat| chat == bot)
+    }
+}
+
 /// Parameters for requesting a bot Mini App launch URL (`messages.requestWebView` / `requestAppWebView`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebViewRequest {
@@ -84,6 +147,8 @@ pub struct WebViewRequest {
     pub fullscreen: bool,
     /// Compact JSON of active `tg-theme` palette parameters (`theme_params`).
     pub theme_params_json: String,
+    /// Where it was opened.
+    pub origin: MiniAppOrigin,
 }
 
 /// Launch descriptor returned by [`WebViewBackend::request_web_view`].
@@ -101,6 +166,8 @@ pub struct WebViewLaunchInfo {
     pub same_origin: bool,
     /// Optional custom-scheme router for local Mini App assets (`rustgram-internal://`).
     pub local_routes: Option<Arc<SchemeRouter>>,
+    /// Where it was opened.
+    pub origin: MiniAppOrigin,
 }
 
 impl fmt::Debug for WebViewLaunchInfo {
@@ -112,6 +179,7 @@ impl fmt::Debug for WebViewLaunchInfo {
             .field("fullscreen", &self.fullscreen)
             .field("same_origin", &self.same_origin)
             .field("has_local_routes", &self.local_routes.is_some())
+            .field("source", &self.origin.source)
             .finish()
     }
 }
@@ -182,6 +250,22 @@ pub trait WebViewBackend {
     /// The window of the Mini App was closed: its query is not kept alive any more.
     fn close_web_view(&mut self, _query_id: u64) {}
 
+    /// Whether the bot has sent the result of this query (`updateWebViewResultSent`): the window
+    /// closes then (`WebViewInstance::started`).
+    fn is_web_view_result_sent(&self, _query_id: u64) -> bool {
+        false
+    }
+
+    /// The bot whose own chat is an old wallet (`old_wallet_bot_username` of the app config).
+    fn old_wallet_bot(&self) -> String {
+        "wallet".to_owned()
+    }
+
+    /// Whether `@bot` answers in other chats (`BotInfo::inlinePlaceholder`).
+    fn is_inline_bot(&self, _bot_id: u64) -> bool {
+        true
+    }
+
     /// Sends Mini App service data (`messages.sendWebViewData`) back to the bot.
     fn send_web_app_data(
         &mut self,
@@ -247,7 +331,7 @@ pub trait WebViewBackend {
     ) -> Result<BotAppLookupResult, WebViewBackendError> {
         Err(WebViewBackendError::new(
             "UNSUPPORTED",
-            "get_bot_app is not supported by this backend",
+            "This is not available.",
         ))
     }
 
@@ -262,7 +346,7 @@ pub trait WebViewBackend {
     ) -> Result<WebViewLaunchInfo, WebViewBackendError> {
         Err(WebViewBackendError::new(
             "UNSUPPORTED",
-            "request_chat_join_web_view is not supported by this backend",
+            "This is not available.",
         ))
     }
 
@@ -320,7 +404,7 @@ pub trait WebViewBackend {
     ) -> Result<RequestedWebViewButton, WebViewBackendError> {
         Err(WebViewBackendError::new(
             "UNSUPPORTED",
-            "get_requested_web_view_button is not supported by this backend",
+            "This is not available.",
         ))
     }
 
@@ -350,7 +434,7 @@ pub trait WebViewBackend {
     ) -> Result<(), WebViewBackendError> {
         Err(WebViewBackendError::new(
             "UNKNOWN_ERROR",
-            "set_suggested_emoji_status is not supported by this backend",
+            "This is not available.",
         ))
     }
 
@@ -370,7 +454,7 @@ pub trait WebViewBackend {
     ) -> Result<(), WebViewBackendError> {
         Err(WebViewBackendError::new(
             "UNKNOWN_ERROR",
-            "send_requested_chat is not supported by this backend",
+            "This is not available.",
         ))
     }
 
@@ -487,6 +571,8 @@ pub enum AppWebViewEvent {
         chat_types: Vec<InlineChatType>,
         /// Inline query text.
         query: String,
+        /// The chat the Mini App was opened in, when no chat has to be chosen.
+        chat: Option<PeerId>,
     },
     /// Mini App requested opening a Telegram payment invoice.
     OpenInvoice {
@@ -574,6 +660,11 @@ pub trait ExternalOpener {
     /// Opens an external HTTP/HTTPS/tel URL in the default OS handler.
     fn open_url(&self, url: &str) -> Result<(), String>;
 
+    /// Opens an address of another program the person agreed to (`File::OpenExternalAppUrl`).
+    fn open_app(&self, url: &str) -> Result<(), String> {
+        self.open_url(url)
+    }
+
     /// Opens a `mailto:` URL in the default mail client.
     fn open_mailto(&self, address: &str) -> Result<(), String> {
         let uri = if address.to_ascii_lowercase().starts_with("mailto:") {
@@ -592,6 +683,10 @@ pub struct PlatformExternalOpener;
 impl ExternalOpener for PlatformExternalOpener {
     fn open_url(&self, url: &str) -> Result<(), String> {
         tg_platform::system_info::open_url(url).map_err(|e| e.to_string())
+    }
+
+    fn open_app(&self, url: &str) -> Result<(), String> {
+        tg_platform::system_info::open_external_app_url(url).map_err(|e| e.to_string())
     }
 
     fn open_mailto(&self, address: &str) -> Result<(), String> {

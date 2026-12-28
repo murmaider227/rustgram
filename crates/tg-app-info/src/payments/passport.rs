@@ -1171,7 +1171,7 @@ impl PassportView {
                                 }
                                 if pill_button(
                                     ui,
-                                    "Cancel",
+                                    &tg_lang::tr::lng_cancel(),
                                     palette.window_bg_over,
                                     palette.window_fg,
                                     Some(palette.divider),
@@ -1484,7 +1484,10 @@ impl PassportView {
                                         .scans
                                         .retain(|s| !s.eq_ignore_ascii_case(slot));
                                 } else if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
+                                    .add_filter(
+                                        tg_lang::tr::lng_local_storage_image_title(),
+                                        &["jpg", "jpeg", "png", "webp"],
+                                    )
                                     .pick_file()
                                 {
                                     toast = self.attach_scan(
@@ -1537,7 +1540,10 @@ impl PassportView {
                                 )
                                 .clicked()
                                 && let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
+                                    .add_filter(
+                                        tg_lang::tr::lng_local_storage_image_title(),
+                                        &["jpg", "jpeg", "png", "webp"],
+                                    )
                                     .pick_file()
                             {
                                 let n = self.identity_draft.translations.len() + 1;
@@ -1561,7 +1567,7 @@ impl PassportView {
                     ui.add_space(8.0);
                 }
 
-                subsection_title(ui, "Personal Details", palette);
+                subsection_title(ui, &tg_lang::tr::lng_passport_personal_details(), palette);
                 ui.add_space(4.0);
                 passport_field(
                     ui,
@@ -1793,7 +1799,10 @@ impl PassportView {
                             .clicked()
                             && let Some(path) = rfd::FileDialog::new()
                                 .set_title("Select Address Document Scan")
-                                .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
+                                .add_filter(
+                                    tg_lang::tr::lng_local_storage_image_title(),
+                                    &["jpg", "jpeg", "png", "webp"],
+                                )
                                 .pick_file()
                         {
                             let name = path.file_name().and_then(|s| s.to_str());
@@ -1852,7 +1861,10 @@ impl PassportView {
                                 .clicked()
                                 && let Some(path) = rfd::FileDialog::new()
                                     .set_title("Select Certified Translation")
-                                    .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
+                                    .add_filter(
+                                        tg_lang::tr::lng_local_storage_image_title(),
+                                        &["jpg", "jpeg", "png", "webp"],
+                                    )
                                     .pick_file()
                             {
                                 let name = path.file_name().and_then(|s| s.to_str());
@@ -2267,7 +2279,7 @@ fn passport_field(
 
 fn scope_title(scope: &PassportScope) -> String {
     match scope.scope_type {
-        ScopeType::PersonalDetails => "Personal Details".to_owned(),
+        ScopeType::PersonalDetails => tg_lang::tr::lng_passport_personal_details(),
         ScopeType::Identity => {
             if scope.documents.len() == 1 {
                 scope.documents[0].display_name().to_owned()
@@ -2277,8 +2289,8 @@ fn scope_title(scope: &PassportScope) -> String {
         }
         ScopeType::AddressDetails => "Residential Address".to_owned(),
         ScopeType::Address => "Residential Address".to_owned(),
-        ScopeType::Phone => "Phone Number".to_owned(),
-        ScopeType::Email => "Email".to_owned(),
+        ScopeType::Phone => tg_lang::tr::lng_contact_phone(),
+        ScopeType::Email => tg_lang::tr::lng_passport_email_title(),
     }
 }
 

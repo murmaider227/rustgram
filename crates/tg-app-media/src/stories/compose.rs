@@ -886,6 +886,8 @@ pub enum StoryDraftsOutcome {
 pub struct StoryDraftsBox {
     /// Whether the box also offers a primary `"New Story"` action (`choosing` mode in tdesktop).
     pub choosing_media: bool,
+    /// Whom a new story is posted as; `None`: the own account.
+    pub peer_id: Option<PeerId>,
     just_opened: bool,
 }
 
@@ -901,7 +903,17 @@ impl StoryDraftsBox {
     pub const fn new(choosing_media: bool) -> Self {
         Self {
             choosing_media,
+            peer_id: None,
             just_opened: true,
+        }
+    }
+
+    /// The box of the composer for `peer_id`.
+    #[must_use]
+    pub const fn for_peer(peer_id: PeerId) -> Self {
+        Self {
+            peer_id: Some(peer_id),
+            ..Self::new(true)
         }
     }
 
@@ -934,6 +946,9 @@ impl StoryDraftsBox {
             });
         });
 
+        if let Some(peer) = self.peer_id {
+            show_posted_as(ui, backend, peer);
+        }
         ui.add_space(10.0);
 
         if drafts.is_empty() {
@@ -1019,6 +1034,7 @@ impl StoryDraftsBox {
                                                 .size(11.5)
                                                 .color(Color32::from_rgb(0x98, 0xA8, 0xB8)),
                                         );
+                                        show_posted_as(ui, backend, draft.peer_id);
                                     });
 
                                     ui.with_layout(
@@ -1152,6 +1168,8 @@ pub enum SendStoryOutcome {
     None,
     /// Close composer without posting.
     Close,
+    /// Forget what was typed in an edit that was closed before; the story is shown as it is.
+    DiscardEdit,
     /// Open [`StoryDraftsBox`].
     OpenDrafts,
     /// Save the current composer state as a local draft.
@@ -1164,6 +1182,16 @@ pub enum SendStoryOutcome {
     UpdateCloseFriends(Vec<PeerId>),
     /// Bulk-replace the hidden-stories blocklist (`contacts.setBlocked(my_stories_from=true)`).
     SaveStoriesBlocklist(Vec<PeerId>),
+}
+
+/// An edit that was closed before it was saved.
+pub(super) struct UnsentEdit {
+    /// The story when its box was opened.
+    was: StoryDraft,
+    /// What it was to become.
+    now: StoryDraft,
+    /// The upload it was sent with last.
+    pub(super) upload: Option<u64>,
 }
 
 /// Story composer & editor modal (`boxes/send_story_box.cpp` + `media_stories_post.cpp`).
@@ -1194,10 +1222,19 @@ pub struct SendStoryBox {
     privacy_backup: Option<StoryPrivacyBox>,
     /// The story as it was when the box opened.
     opened_with: Option<Box<StoryDraft>>,
+    /// The upload this was sent with last: the next try takes its place.
+    pub(super) upload: Option<u64>,
+    /// What was sent then.
+    pub(super) sent: Option<Box<StoryDraft>>,
+    /// The changes are from an edit that was closed before.
+    is_resumed: bool,
     /// "Your changes won't be saved" is on the screen.
     close_question: bool,
     /// Whether the privacy editor sub-screen is currently displayed.
     pub show_privacy_editor: bool,
+    /// The story is one of the account itself. One of a channel has no audience to choose: whoever
+    /// sees the channel sees it (`SendStoryBox`, `peer->isSelf()`).
+    pub(super) has_audience: bool,
     /// Attached interactive media areas.
     pub areas: StoryMediaAreasInput,
     /// Active interactive area editor tab.
@@ -1252,8 +1289,12 @@ impl SendStoryBox {
             privacy_box: StoryPrivacyBox::from_input(&StoryPrivacyInput::default(), close_friends),
             privacy_backup: None,
             opened_with: None,
+            upload: None,
+            sent: None,
+            is_resumed: false,
             close_question: false,
             show_privacy_editor: false,
+            has_audience: true,
             areas: StoryMediaAreasInput::default(),
             area_tab: MediaAreaEditorKind::Reaction,
             show_areas_editor: false,
@@ -1317,6 +1358,71 @@ impl SendStoryBox {
         composer.privacy_box = StoryPrivacyBox::from_input(&draft.privacy, close_friends);
         composer.areas = draft.areas.clone();
         composer
+    }
+
+    /// Goes on with an edit of the story that was closed before ([`Self::unsent_edit`]). Only what
+    /// the person changed comes back; the rest is as the story has it now.
+    pub(super) fn resume_edit(&mut self, kept: &UnsentEdit, close_friends: &[PeerId]) {
+        let UnsentEdit { was, now, upload } = kept;
+        self.opened_with = Some(Box::new(self.to_draft(0, 0)));
+        if now.media != was.media {
+            self.media = now.media.clone();
+            self.preview_dirty = self.media.is_some();
+        }
+        if now.caption != was.caption {
+            self.caption_text = now.caption.text.clone();
+            self.caption_entities = now.caption.entities.clone();
+        }
+        if now.privacy != was.privacy {
+            self.privacy_box = StoryPrivacyBox::from_input(&now.privacy, close_friends);
+        }
+        if now.areas != was.areas {
+            self.areas = now.areas.clone();
+        }
+        self.upload = *upload;
+        self.is_resumed = true;
+    }
+
+    /// The server has the changes: nothing is to be kept.
+    pub(super) fn edit_is_saved(&mut self) {
+        self.opened_with = None;
+    }
+
+    /// Whether something is not as it was when the box opened. A box that was not shown yet counts.
+    pub(super) fn is_changed(&self) -> bool {
+        self.opened_with.as_deref() != Some(&self.to_draft(0, 0))
+    }
+
+    /// Whether somebody could type something.
+    pub(super) const fn was_shown(&self) -> bool {
+        self.opened_with.is_some()
+    }
+
+    /// The server has taken `sent` from an earlier box of this story: only what was changed after
+    /// that is still to be saved.
+    pub(super) fn edit_was_taken(&mut self, sent: &StoryDraft) {
+        if self.media == sent.media {
+            self.media = None;
+            self.preview_dirty = true;
+        }
+        let taken = StoryDraft {
+            media: None,
+            ..sent.clone()
+        };
+        self.opened_with = Some(Box::new(taken));
+        self.is_resumed = self.is_changed();
+    }
+
+    /// What was changed in the story and not saved.
+    pub(super) fn unsent_edit(&self) -> Option<UnsentEdit> {
+        self.editing_story_id?;
+        let now = self.to_draft(0, 0);
+        let was = self.opened_with.as_deref().filter(|was| **was != now)?;
+        Some(UnsentEdit {
+            was: was.clone(),
+            now,
+            upload: self.upload,
+        })
     }
 
     /// Attaches or replaces the selected media payload and marks the preview dirty.
@@ -1383,7 +1489,11 @@ impl SendStoryBox {
             peer_id: self.peer_id,
             media,
             caption: self.build_caption(),
-            privacy: self.privacy_box.to_input(),
+            privacy: if self.has_audience {
+                self.privacy_box.to_input()
+            } else {
+                StoryPrivacyInput::default()
+            },
             period: Some(self.period_secs),
             pinned: self.pinned,
             noforwards: !self.allow_forwards,
@@ -1405,13 +1515,25 @@ impl SendStoryBox {
         let full_id = self
             .editing_story_id
             .ok_or_else(|| "Composer is not in edit mode.".to_owned())?;
+        let was = self.opened_with.as_deref();
+        let now = self.to_draft(0, 0);
+        // What nobody touched is not sent: it may have been changed on another device.
+        let is_changed = was.is_some_and(|was| *was != now);
+        let was = was.filter(|_| is_changed);
+        let is_new_media = self.media.is_some();
         Ok(EditStoryRequest {
             peer_id: full_id.peer,
             story_id: full_id.story,
             media: self.media.clone(),
-            media_areas: Some(self.areas.clone()),
-            caption: Some(self.build_caption()),
-            privacy: Some(self.privacy_box.to_input()),
+            // They lie on the picture and go with it (`Flag::f_media_areas`).
+            media_areas: was
+                .is_none_or(|was| is_new_media || was.areas != now.areas)
+                .then_some(now.areas),
+            caption: was
+                .is_none_or(|was| was.caption != now.caption)
+                .then_some(now.caption),
+            privacy: (self.has_audience && was.is_none_or(|was| was.privacy != now.privacy))
+                .then_some(now.privacy),
         })
     }
 
@@ -1491,6 +1613,7 @@ impl SendStoryBox {
             });
         });
 
+        show_posted_as(ui, backend, self.peer_id);
         ui.add_space(4.0);
 
         let scroll_max_h = (ui.ctx().content_rect().height() - 150.0).clamp(220.0, 540.0);
@@ -1515,8 +1638,10 @@ impl SendStoryBox {
                 }
 
                 // 4. Privacy summary row -> opens StoryPrivacyBox.
-                self.paint_privacy_row(ui, backend);
-                ui.add_space(4.0);
+                if self.has_audience {
+                    self.paint_privacy_row(ui, backend);
+                    ui.add_space(4.0);
+                }
 
                 // 5. Interactive media areas editor (Reaction / Link / Location / Weather).
                 self.paint_media_areas_section(ui);
@@ -1535,6 +1660,12 @@ impl SendStoryBox {
         ui.horizontal(|ui| {
             if ui.button("Cancel").clicked() {
                 outcome = SendStoryOutcome::Close;
+            }
+            if self.is_resumed && !self.is_busy {
+                let discard = ui.button(tg_lang::tr::lng_story_discard_title());
+                if discard.clicked() {
+                    outcome = SendStoryOutcome::DiscardEdit;
+                }
             }
             if !is_edit
                 && ui
@@ -1579,6 +1710,9 @@ impl SendStoryBox {
                         self.error_message = Some(format!(
                             "Caption is too long ({caption_len}/{limit} characters)."
                         ));
+                    } else if is_edit && !self.is_changed() {
+                        // Nothing is sent: the story may be another one on the server by now.
+                        outcome = SendStoryOutcome::Close;
                     } else if is_edit {
                         match self.build_edit_request() {
                             Ok(req) => {
@@ -1674,11 +1808,12 @@ impl SendStoryBox {
     }
 
     /// Closes the box; with something in it that would be lost only after a question. A story that
-    /// is on its way comes back as a draft when it fails.
+    /// is on its way comes back as a draft when it fails, and the changes of an edit are there when
+    /// it is opened again.
     fn close_or_ask(&mut self) -> SendStoryOutcome {
         let now = self.to_draft(0, 0);
         let is_changed = self.opened_with.as_deref().is_some_and(|was| *was != now);
-        if self.is_busy || !is_changed {
+        if self.is_busy || !is_changed || self.editing_story_id.is_some() {
             return SendStoryOutcome::Close;
         }
         self.close_question = true;
@@ -2275,6 +2410,19 @@ fn paint_mini_area_dot(painter: &egui::Painter, preview: Rect, area: StoryArea, 
             * preview.height();
     painter.circle_filled(Pos2::new(cx, cy), 4.0, color);
     painter.circle_stroke(Pos2::new(cx, cy), 4.0, Stroke::new(1.0, Color32::WHITE));
+}
+
+/// Whom the story is posted as (`SendAsRow`), when it is not the own account.
+fn show_posted_as(ui: &mut Ui, backend: &dyn StoriesBackend, peer: PeerId) {
+    if peer == backend.self_peer_id() {
+        return;
+    }
+    let name = backend.peer_profile(peer).name;
+    ui.label(
+        RichText::new(format!("{}: {name}", tg_lang::tr::lng_story_post_as()))
+            .size(11.5)
+            .color(Color32::from_rgb(0x88, 0xC8, 0xF8)),
+    );
 }
 
 fn paint_modal_backdrop(ctx: &egui::Context, viewport: Rect, id_salt: &str) -> bool {

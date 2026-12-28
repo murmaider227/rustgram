@@ -22,7 +22,9 @@ use egui_kittest::kittest::Queryable;
 use tg_app::stories::AppStoriesHost;
 use tg_app::window::controller::WindowController;
 
-use crate::common::{AppTestState, apply_deterministic_style, click_at, step_frames};
+use crate::common::{
+    AppTestState, apply_deterministic_style, click_at, right_click_at, step_frames,
+};
 
 const WORKSPACE: Vec2 = Vec2::new(1280.0, 800.0);
 /// `st::topBarHeight - filterTop - dialogsFilter.heightMin`: the search bar below the field.
@@ -266,4 +268,44 @@ fn clicking_collapsed_stories_expands_the_full_strip_below_the_search_bar() {
         field.contains_rect(collapsed),
         "collapsed again inside the search field, got {collapsed:?}"
     );
+}
+
+/// `Dialogs::Stories::FillSourceMenu`: the menu of the own userpic leads to the story archive, that
+/// of somebody else to their chat.
+#[test]
+fn the_menu_of_a_userpic_leads_to_the_pages_of_its_stories() {
+    let mut harness = build();
+    let strip = strip_rect(&harness);
+    click_at(&mut harness, strip.center());
+    step_frames(&mut harness, 40);
+    let band = strip_rect(&harness);
+    let cell = tg_app::stories::StoriesStripMetrics::default().single_full_width();
+    let userpic = |place: f32| Pos2::new(band.left() + cell * (place + 0.6), band.top() + 30.0);
+
+    right_click_at(&mut harness, userpic(0.0));
+    step_frames(&mut harness, 20);
+    snapshot(&mut harness, "own_menu");
+    harness.get_by_label("Story Archive").click();
+    step_frames(&mut harness, 20);
+    let is_archive = |harness: &StoriesHarness| {
+        let main = harness.state().controller().main_widget();
+        let is_shown = |info: &tg_app::info::InfoWrapWidget| {
+            let section = info.current_section();
+            matches!(section, tg_app::info::InfoSection::Stories { archive, .. } if archive)
+        };
+        is_shown(main.main_info()) || is_shown(main.third_info())
+    };
+    assert!(is_archive(&harness));
+
+    right_click_at(&mut harness, userpic(1.0));
+    step_frames(&mut harness, 20);
+    snapshot(&mut harness, "menu");
+    let hidden = |harness: &StoriesHarness| {
+        let store = harness.state().stories.store();
+        store.sources(tg_stories::StorySourcesList::Hidden).len()
+    };
+    let before = hidden(&harness);
+    harness.get_by_label("Hide Stories").click();
+    step_frames(&mut harness, 20);
+    assert_eq!(hidden(&harness), before + 1);
 }

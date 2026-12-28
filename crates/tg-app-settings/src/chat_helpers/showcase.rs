@@ -380,7 +380,8 @@ impl ChatHelpersShowcase {
         );
         for ev in collected {
             match ev {
-                ChatHelpersEvent::EmojiChosen { emoji } => {
+                ChatHelpersEvent::EmojiChosen { emoji }
+                | ChatHelpersEvent::CustomEmojiChosen { emoji, .. } => {
                     self.draft.push_str(&emoji);
                     self.status_note = format!("Inserted emoji {emoji}");
                 }

@@ -37,12 +37,15 @@ use tg_payments::star_gifts::{
     UniqueGiftPattern, UniqueGiftRarity,
 };
 
+use tg_app_core::stand_in::types::PeerId as ShownPeerId;
+
 use crate::payments::backend::{
-    BoostsGiveawayBundle, CatalogGiftItem, CheckoutBundle, CreditsOverviewBundle, GiftOrder,
-    GiveawayInfoItem, PaidMediaPreview, PaidReactionContext, PaidReactorEntry, PassportBackend,
-    PassportSessionBundle, PassportUnlockResult, PassportVerificationChallenge,
-    PaymentSubmitOutcome, PaymentsBackend, PremiumFeatureItem, PremiumInvoicePreview,
-    PremiumPromoBundle, ReceivedGiftAction, ReceivedGiftItem, StarGiftsBundle, ValidatedInfoResult,
+    BoostsGiveawayBundle, CatalogGiftItem, CheckoutBundle, CreditsOverviewBundle, GiftBoxFacts,
+    GiftOrder, GiftRecipient, GiftRecipientKind, GiveawayInfoItem, PaidMediaPreview,
+    PaidReactionContext, PaidReactorEntry, PassportBackend, PassportSessionBundle,
+    PassportUnlockResult, PassportVerificationChallenge, PaymentSubmitOutcome, PaymentsBackend,
+    PremiumFeatureItem, PremiumInvoicePreview, PremiumPromoBundle, ReceivedGiftAction,
+    ReceivedGiftItem, StarGiftsBundle, ValidatedInfoResult,
 };
 
 /// Default sample invoice identifier served by [`MockPaymentsBackend`].
@@ -64,6 +67,10 @@ pub struct MockPaymentsBackend {
     channel_boost_count: i32,
     saved_info: RequestedInformation,
     next_tx_seq: u64,
+    /// Gifts that were sent.
+    pub gift_orders: Vec<GiftOrder>,
+    /// Own unique gifts that went to somebody: which, to whom, for how much.
+    pub gave_away: Vec<(u64, ShownPeerId, tg_app_core::info::peer_gifts::GiftCost)>,
 }
 
 impl Default for MockPaymentsBackend {
@@ -268,6 +275,8 @@ impl MockPaymentsBackend {
             channel_boost_count: 58,
             saved_info,
             next_tx_seq: 200,
+            gift_orders: Vec::new(),
+            gave_away: Vec::new(),
         }
     }
 
@@ -301,7 +310,32 @@ impl MockPaymentsBackend {
     }
 }
 
+/// The product of the demo: bars of a sound.
+fn product_picture() -> Option<Vec<u8>> {
+    let bars = [36_u32, 64, 90, 55, 80, 43];
+    let picture = image::RgbaImage::from_fn(160, 160, |x, y| {
+        let bar = bars.get((x.saturating_sub(20) / 20) as usize);
+        let is_bar = x >= 20 && (x - 20) % 20 < 14;
+        let is_high = bar.is_some_and(|high| y.abs_diff(80) * 2 < *high);
+        image::Rgba(if is_bar && is_high {
+            [0x5E, 0xC4, 0xF7, 0xFF]
+        } else {
+            [0x23, 0x3D, 0x5B, 0xFF]
+        })
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let written = picture.write_to(&mut bytes, image::ImageFormat::Png);
+    written.is_ok().then(|| bytes.into_inner())
+}
+
 impl PaymentsBackend for MockPaymentsBackend {
+    fn invoice_photo(
+        &self,
+        _invoice_id: &str,
+    ) -> Option<tg_app_core::info::backend::SharedMediaThumb> {
+        product_picture().map(|bytes| tg_app_core::info::backend::SharedMediaThumb::Ready { bytes })
+    }
+
     fn load_checkout_form(&self, invoice_id: &str) -> Result<CheckoutBundle, String> {
         let mut form = PaymentForm::new("+1 555 010 2468", "US");
         form.invoice = Invoice {
@@ -698,10 +732,82 @@ impl PaymentsBackend for MockPaymentsBackend {
             recipient_is_self: false,
             catalog: build_sample_catalog_gifts(),
             received: self.received_gifts.clone(),
+            facts: GiftBoxFacts {
+                short_name: "Sam".to_owned(),
+                own_name: "Alex".to_owned(),
+                ..GiftBoxFacts::default()
+            },
         })
     }
 
+    fn own_gift_cost(
+        &mut self,
+        gift: &tg_payments::star_gifts::SavedStarGift,
+        to: ShownPeerId,
+    ) -> Result<tg_app_core::info::peer_gifts::GiftCost, String> {
+        let _ = (gift, to);
+        Ok(tg_app_core::info::peer_gifts::GiftCost::Stars(25))
+    }
+
+    fn give_own_gift(
+        &mut self,
+        gift: &tg_payments::star_gifts::SavedStarGift,
+        to: ShownPeerId,
+        cost: tg_app_core::info::peer_gifts::GiftCost,
+    ) -> Result<(), String> {
+        self.gave_away.push((gift.copy_key(), to, cost));
+        Ok(())
+    }
+
+    fn own_peer(&self) -> ShownPeerId {
+        ShownPeerId(1)
+    }
+
+    fn gift_recipients(&self) -> Vec<GiftRecipient> {
+        let to = |id, name: &str, username: &str, kind| GiftRecipient {
+            peer_id: ShownPeerId(id),
+            name: name.to_owned(),
+            username: username.to_owned(),
+            kind,
+        };
+        vec![
+            to(1, "Alex River", "", GiftRecipientKind::Own),
+            to(
+                1_000_009,
+                "Jordan Lee",
+                "jordan_demo",
+                GiftRecipientKind::Contact,
+            ),
+            to(
+                1_000_007,
+                "Sam Taylor",
+                "sam_demo",
+                GiftRecipientKind::Contact,
+            ),
+            to(
+                -1_000_000_000_600,
+                "Design Notes",
+                "notes",
+                GiftRecipientKind::Channel,
+            ),
+        ]
+    }
+
+    fn load_gift_facts(&self, peer: ShownPeerId) -> Result<(String, bool, GiftBoxFacts), String> {
+        let list = self.gift_recipients();
+        let to = list.into_iter().find(|to| to.peer_id == peer);
+        let to = to.ok_or_else(|| "400: PEER_ID_INVALID".to_owned())?;
+        let facts = GiftBoxFacts {
+            short_name: to.name.split(' ').next().unwrap_or_default().to_owned(),
+            is_channel: to.kind == GiftRecipientKind::Channel,
+            own_name: "Alex".to_owned(),
+            ..GiftBoxFacts::default()
+        };
+        Ok((to.name, to.kind == GiftRecipientKind::Own, facts))
+    }
+
     fn send_star_gift(&mut self, order: &GiftOrder) -> Result<String, String> {
+        self.gift_orders.push(order.clone());
         let GiftOrder {
             gift_id,
             recipient,

@@ -162,7 +162,7 @@ impl TranslateBoxState {
     pub fn to_modal(&self, id: &str) -> BoxModal {
         BoxModal::new(id, "Translate Message")
             .width(420.0)
-            .add_button(BoxButton::default_btn("close", "Close"))
+            .add_button(BoxButton::default_btn("close", tg_lang::tr::lng_close()))
     }
 
     /// Whether the server has to be asked for the shown language and tone; `true` once.
@@ -191,7 +191,7 @@ impl TranslateBoxState {
         show_modal_card(ui, "tg_translate_box_modal", 420.0, colors, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Translate")
+                    egui::RichText::new(tg_lang::tr::lng_context_translate())
                         .strong()
                         .size(16.0)
                         .color(colors.window_bold_fg()),
@@ -254,7 +254,7 @@ impl TranslateBoxState {
                 };
                 if tg_app_core::ui_icons::icon_label_button(
                     ui,
-                    "Original",
+                    &tg_lang::tr::lng_ai_compose_original(),
                     true,
                     move |p, c, s, col| {
                         tg_app_core::ui_icons::paint_triangle(p, c, s * 0.72, dir, col);
@@ -321,7 +321,7 @@ impl TranslateBoxState {
                                 );
                             } else {
                                 ui.label(
-                                    egui::RichText::new("Translating...")
+                                    egui::RichText::new(tg_lang::tr::lng_news_translating())
                                         .size(12.5)
                                         .color(colors.window_sub_text_fg()),
                                 );
@@ -337,7 +337,7 @@ impl TranslateBoxState {
                     action = Some(TranslateBoxAction::Copy(tr.text.clone()));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if paint_accent_button(ui, "Close", colors) {
+                    if paint_accent_button(ui, &tg_lang::tr::lng_close(), colors) {
                         action = Some(TranslateBoxAction::Close);
                     }
                 });
@@ -604,8 +604,11 @@ impl ComposeAiBoxState {
     pub fn to_modal(&self, id: &str) -> BoxModal {
         BoxModal::new(id, "Compose with AI")
             .width(470.0)
-            .add_button(BoxButton::default_btn("apply", "Apply"))
-            .add_button(BoxButton::default_btn("cancel", "Cancel"))
+            .add_button(BoxButton::default_btn(
+                "apply",
+                tg_lang::tr::lng_settings_apply(),
+            ))
+            .add_button(BoxButton::default_btn("cancel", tg_lang::tr::lng_cancel()))
     }
 
     /// Renders the Compose with AI modal (or its nested Create/Preview Tone sub-modal).
@@ -753,7 +756,7 @@ impl ComposeAiBoxState {
                         && ui
                             .selectable_label(
                                 !self.use_single_prompt && self.selected_tone_index.is_none(),
-                                "Neutral",
+                                tg_lang::tr::lng_ai_compose_style_neutral(),
                             )
                             .clicked()
                     {
@@ -793,7 +796,7 @@ impl ComposeAiBoxState {
                                 .desired_width(340.0)
                                 .hint_text("Describe how to rewrite your message..."),
                         );
-                        if ui.button("Generate").clicked() {
+                        if ui.button(tg_lang::tr::lng_ai_compose_generate()).clicked() {
                             needs_run = true;
                         }
                     });
@@ -815,10 +818,17 @@ impl ComposeAiBoxState {
                                 .color(colors.window_sub_text_fg()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if sel.creator && ui.small_button("Edit Style").clicked() {
+                            if sel.creator
+                                && ui
+                                    .small_button(tg_lang::tr::lng_ai_compose_tone_edit())
+                                    .clicked()
+                            {
                                 open_edit = Some(sel.clone());
                             }
-                            if ui.small_button("Preview").clicked() {
+                            if ui
+                                .small_button(tg_lang::tr::lng_wallet_connect_request_preview())
+                                .clicked()
+                            {
                                 self.tone_preview =
                                     Some(PreviewAiToneBoxState::new(sel.clone(), true));
                             }
@@ -839,7 +849,7 @@ impl ComposeAiBoxState {
 
             ui.add_space(8.0);
             ui.label(
-                egui::RichText::new("Original")
+                egui::RichText::new(tg_lang::tr::lng_ai_compose_original())
                     .size(11.5)
                     .color(colors.window_sub_text_fg()),
             );
@@ -940,12 +950,12 @@ impl ComposeAiBoxState {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(ref res) = self.result
-                        && paint_accent_button(ui, "Apply", colors)
+                        && paint_accent_button(ui, &tg_lang::tr::lng_settings_apply(), colors)
                     {
                         action = Some(ComposeAiBoxAction::Apply(res.result_text.clone()));
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         action = Some(ComposeAiBoxAction::Close);
                     }
                 });
@@ -1167,7 +1177,10 @@ impl CreateAiToneBoxState {
             ui.horizontal(|ui| {
                 if is_edit
                     && ui
-                        .button(egui::RichText::new("Delete").color(colors.attention_fg()))
+                        .button(
+                            egui::RichText::new(tg_lang::tr::lng_box_delete())
+                                .color(colors.attention_fg()),
+                        )
                         .clicked()
                 {
                     action = Some(CreateAiToneAction::Delete);
@@ -1177,7 +1190,7 @@ impl CreateAiToneBoxState {
                         action = Some(CreateAiToneAction::Save);
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         action = Some(CreateAiToneAction::Cancelled);
                     }
                 });
@@ -1253,14 +1266,14 @@ impl PreviewAiToneBoxState {
     pub fn to_modal(&self, id: &str) -> BoxModal {
         let title = format!("{} {}", self.tone.emoji_label, self.tone.title);
         let primary_label = if self.installed {
-            "Remove Style"
+            &tg_lang::tr::lng_ai_compose_tone_remove()
         } else {
-            "Add Style"
+            &tg_lang::tr::lng_ai_compose_tone_preview_add()
         };
         BoxModal::new(id, title)
             .width(420.0)
             .with_left_button(BoxButton::default_btn("next_example", "Next Example"))
-            .add_button(BoxButton::default_btn("cancel", "Close"))
+            .add_button(BoxButton::default_btn("cancel", tg_lang::tr::lng_close()))
             .add_button(BoxButton::default_btn("toggle_save_tone", primary_label))
     }
 
@@ -1380,15 +1393,15 @@ impl PreviewAiToneBoxState {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let btn_label = if self.installed {
-                        "Remove Style"
+                        &tg_lang::tr::lng_ai_compose_tone_remove()
                     } else {
-                        "Add Style"
+                        &tg_lang::tr::lng_ai_compose_tone_preview_add()
                     };
                     if paint_accent_button(ui, btn_label, colors) {
                         action = Some(PreviewAiToneAction::Toggle);
                     }
                     ui.add_space(8.0);
-                    if ui.button("Close").clicked() {
+                    if ui.button(tg_lang::tr::lng_close()).clicked() {
                         action = Some(PreviewAiToneAction::Closed);
                     }
                 });

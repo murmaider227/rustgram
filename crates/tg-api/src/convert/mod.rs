@@ -18,7 +18,7 @@ pub use dialogs::{
 pub use media::{
     apply_tl_web_page, document_from_tl, geo_point_from_tl, message_action_from_tl,
     message_media_from_tl, photo_from_tl, reaction_from_tl, reaction_to_tl, reactions_from_tl,
-    stars_amount_from_tl, webpage_from_tl,
+    stars_amount_from_tl, web_document_from_tl, webpage_from_tl,
 };
 pub use messages::{
     apply_tl_existing_message, apply_tl_message, entities_from_tl, entities_from_tl_for_text,

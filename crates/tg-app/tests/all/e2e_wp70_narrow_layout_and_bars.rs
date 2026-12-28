@@ -37,7 +37,7 @@ use tg_app::history::sponsored::{
 };
 use tg_app::history::theme::HistoryColors;
 use tg_app::info::reactions_list::{ReactionsListAction, ReactionsListWidget};
-use tg_app::live::{ErasedRpcClient, LiveSession};
+use tg_app::live::ErasedRpcClient;
 use tg_app::stand_in::theme::Palette;
 use tg_app::stand_in::types::{MsgId, PeerId, PeerKind, PeerSummary};
 use tg_app_core::chat_helpers::backend::{
@@ -848,7 +848,7 @@ fn live_wp70_all_rpc_wire_roundtrip() {
         s.upsert_channel(chan, PeerUpdateFlags::NAME);
     });
 
-    let mut live = LiveSession::new(runtime, 1);
+    let mut live = crate::common::live_session(runtime, 1);
     let stranger_peer = PeerId::from_user(stranger_uid.0);
     let group_peer = PeerId::from_chat(spam_chat_id.0);
     let chan_peer = PeerId::from_channel(spam_chan_id.0);

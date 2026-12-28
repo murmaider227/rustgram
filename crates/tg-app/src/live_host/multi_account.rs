@@ -1189,6 +1189,7 @@ impl MultiAccountWorkspaceHost {
     /// Renders one complete frame for the active account while polling background accounts,
     /// cross-account notifications, tray menu actions, and unread badge aggregation.
     pub fn show(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> MultiAccountFrameAction {
+        let _draws = tg_app_core::core_types::drawing_thread::draws();
         // 1. Poll background accounts' SessionEvents so cached views stay fresh and
         //    background ForceLogout is detected promptly.
         let mut background_force_logout: Option<i32> = None;
@@ -1270,6 +1271,8 @@ impl MultiAccountWorkspaceHost {
         let mut active_session_id = 1u64;
 
         let mut updated_badge_prefs: Option<(bool, bool)> = None;
+        // The account that is drawn in this frame, also when another one comes to the front now.
+        let drawn = self.active_slot;
         if let Some(entry) = self.accounts.get_mut(&self.active_slot) {
             for (slot, text) in background_drop_boxes {
                 entry
@@ -1320,6 +1323,14 @@ impl MultiAccountWorkspaceHost {
         }
         if let Some((include_muted, count_messages)) = updated_badge_prefs {
             self.set_all_accounts_unread_prefs(include_muted, count_messages);
+        }
+
+        // 3b. The windows of the other accounts stay open and work.
+        if let Some(slot) = self.show_windows_behind(ctx, Some(drawn))
+            && matches!(action, MultiAccountFrameAction::None)
+            && self.switch_to(slot)
+        {
+            action = MultiAccountFrameAction::SwitchedAccount(slot);
         }
 
         // 4. Drive the ONE shared AppNotifyTrayHost (all accounts' notifications + tray menu + summed badge).
@@ -1383,6 +1394,37 @@ impl MultiAccountWorkspaceHost {
         action
     }
 
+    /// Draws the Mini Apps and articles of every account but the one in front. Returns the account
+    /// whose page asked for the main window (`WebViewInstance::botHandleLocalUri` activates it).
+    pub(super) fn show_windows_behind(
+        &mut self,
+        ctx: &egui::Context,
+        front: Option<i32>,
+    ) -> Option<i32> {
+        let active = self.accounts.get(&self.active_slot)?;
+        let theme_mode = active.workspace.controller().theme_mode();
+        let locked = active.workspace.controller().root_screen() == RootScreen::PasscodeLock;
+        let mut comes = None;
+        let mut notes = Vec::new();
+        for (&slot, entry) in &mut self.accounts {
+            if Some(slot) == front {
+                continue;
+            }
+            let (wants, said) = entry.workspace.show_windows_behind(ctx, theme_mode, locked);
+            notes.extend(said);
+            if wants {
+                comes = Some(slot);
+            }
+        }
+        let shown = comes.unwrap_or(self.active_slot);
+        if let Some(entry) = self.accounts.get_mut(&shown) {
+            for note in notes {
+                entry.workspace.controller_mut().show_toast(note);
+            }
+        }
+        comes
+    }
+
     /// Polls all running accounts, tray updates, and cross-account notifications while the UI is
     /// temporarily showing the `"Add Account"` login intro screen.
     ///
@@ -1429,7 +1471,7 @@ impl MultiAccountWorkspaceHost {
 
         self.sync_tray_and_menus();
 
-        let mut switch_target: Option<i32> = None;
+        let mut switch_target = self.show_windows_behind(ctx, None);
         let active_palette = self
             .accounts
             .get(&self.active_slot)

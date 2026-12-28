@@ -318,6 +318,10 @@ impl HistoryWidget {
             move |view, _, outcome, now_secs| {
                 let shown = view.report_sponsored_box.as_mut();
                 match (shown.filter(|b| b.asks == Some(click)), outcome) {
+                    (Some(_), SponsoredReportOutcome::PremiumRequired) => {
+                        view.report_sponsored_box = None;
+                        view.show_user_error(sponsored::premium_without_ads(), now_secs);
+                    }
                     (Some(shown), outcome) => shown.apply_outcome(outcome),
                     // The box was closed: a failure is still told.
                     (None, SponsoredReportOutcome::Error(raw)) => {

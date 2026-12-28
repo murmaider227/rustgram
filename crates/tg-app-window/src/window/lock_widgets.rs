@@ -6,14 +6,25 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Align, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke, TextEdit, Ui, Vec2};
-use tg_platform::windows_hello::{WindowsHelloResult, WindowsHelloVerifier};
+use egui::{Align, Label, Pos2, Rect, RichText, Ui, UiBuilder, Vec2};
+use tg_platform::windows_hello::{
+    WindowsHelloAvailability, WindowsHelloResult, WindowsHelloVerifier,
+};
+use tg_ui::fonts::font_id_from_style;
+use tg_ui::style::{InputFieldStyle, LinkButtonStyle, RoundButtonStyle};
+use tg_ui::tg_style::st;
+use tg_ui::theme::Colors;
+use tg_ui::widgets::buttons::{IconButton, LinkButton, RoundButton};
+use tg_ui::widgets::input_field::{InputField, select_all, submitted};
 
 use crate::window::platform_call::{
     PLATFORM_CALL_REPAINT_INTERVAL, PlatformCall, PlatformCallState,
 };
 use tg_app_core::stand_in::strings::Strings;
 use tg_app_core::stand_in::theme::Palette;
+
+/// How long the system is not asked again on its own after it said no (`kSystemUnlockDelay`).
+const SYSTEM_UNLOCK_DELAY: Duration = Duration::from_secs(1);
 
 /// Result of one Windows Hello prompt as delivered by the worker thread.
 type HelloOutcome = Result<WindowsHelloResult, String>;
@@ -42,11 +53,16 @@ pub enum PasscodeLockAction {
     RequestLogout,
 }
 
-/// Stateful local passcode lock screen (`Window::PasscodeLockWidget`).
+/// Stateful local passcode lock screen (`Window::PasscodeLockWidget`): over the window of an
+/// account, and before the first window when the program starts.
 #[derive(Default)]
 pub struct PasscodeLockWidget {
     input: String,
     error: String,
+    /// The field is red (`MaskedInputField::showError`).
+    field_error: bool,
+    /// The accounts are not open yet: the system cannot unlock them (`Domain::started`).
+    at_start: bool,
     bad_tries: u32,
     last_bad_try: Option<Instant>,
     deriving: bool,
@@ -56,6 +72,13 @@ pub struct PasscodeLockWidget {
     windows_hello_verifier: Option<Arc<dyn WindowsHelloVerifier>>,
     /// Windows Hello prompt in flight on a worker thread (`suggestSystemUnlock`).
     hello_pending: Option<PlatformCall<HelloOutcome>>,
+    /// Whether the system can say who is there, once it is known (`_systemUnlockAvailable`).
+    system_unlock: Option<bool>,
+    system_unlock_check: Option<PlatformCall<bool>>,
+    /// When the system said no the last time (`_systemUnlockCooldown`).
+    system_unlock_refused: Option<Instant>,
+    /// The window had the keyboard on the last frame.
+    was_active: Option<bool>,
 }
 
 impl std::fmt::Debug for PasscodeLockWidget {
@@ -81,10 +104,30 @@ impl PasscodeLockWidget {
         }
     }
 
+    /// The page of a program that starts: no account is open before the passcode is typed.
+    #[must_use]
+    pub fn at_start() -> Self {
+        Self {
+            at_start: true,
+            ..Self::new()
+        }
+    }
+
+    /// Shows why the passcode did not help although it may be right.
+    pub fn show_error(&mut self, error: String) {
+        self.error = error;
+        self.field_error = true;
+    }
+
     /// Resets transient input/error when locking again.
     pub fn reset_on_lock(&mut self) {
         self.input.clear();
         self.error.clear();
+        self.field_error = false;
+        self.was_active = None;
+        self.system_unlock = None;
+        self.system_unlock_check = None;
+        self.system_unlock_refused = None;
         self.deriving = false;
         self.request_focus = true;
         // An answer to the question of an earlier lock does not open this one.
@@ -176,10 +219,14 @@ impl PasscodeLockWidget {
         outcome: HelloOutcome,
         strings: &dyn Strings,
     ) -> PasscodeAttempt {
+        if !matches!(outcome, Ok(WindowsHelloResult::Verified)) {
+            self.system_unlock_refused = Some(tg_app_core::clock::now());
+        }
         match outcome {
             Ok(WindowsHelloResult::Verified) => {
                 self.input.clear();
                 self.error.clear();
+                self.field_error = false;
                 self.bad_tries = 0;
                 self.last_bad_try = None;
                 PasscodeAttempt::Unlocked
@@ -188,13 +235,10 @@ impl PasscodeLockWidget {
                 self.error = strings.passcode_flood().to_owned();
                 PasscodeAttempt::Flood
             }
-            Ok(WindowsHelloResult::Canceled) => PasscodeAttempt::Wrong,
-            Ok(_) => {
-                self.error = "Windows Hello is unavailable.".to_owned();
-                PasscodeAttempt::Wrong
-            }
+            // `systemUnlockDone` tells nothing else: the passcode can be typed.
+            Ok(_) => PasscodeAttempt::Wrong,
             Err(err) => {
-                self.error = format!("Windows Hello failed: {err}");
+                tracing::warn!(error = %err, "Windows Hello failed");
                 PasscodeAttempt::Wrong
             }
         }
@@ -248,6 +292,7 @@ impl PasscodeLockWidget {
         if self.deriving {
             return PasscodeAttempt::Busy;
         }
+        self.field_error = true;
         if self.input.is_empty() {
             return PasscodeAttempt::Empty;
         }
@@ -258,6 +303,7 @@ impl PasscodeLockWidget {
         if verify(&self.input) {
             self.input.clear();
             self.error.clear();
+            self.field_error = false;
             self.bad_tries = 0;
             self.last_bad_try = None;
             PasscodeAttempt::Unlocked
@@ -285,7 +331,8 @@ impl PasscodeLockWidget {
         )
     }
 
-    /// Renders the full-window passcode lock screen verifying submissions via `verify`.
+    /// Renders the full-window passcode lock screen verifying submissions via `verify`
+    /// (`PasscodeLockWidget::resizeEvent`, `paintContent`).
     pub fn show_with(
         &mut self,
         ui: &mut Ui,
@@ -303,130 +350,198 @@ impl PasscodeLockWidget {
                     .request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL),
             }
         }
-        let rect = ui.max_rect();
-        ui.painter().rect_filled(rect, 0.0, palette.window_bg);
+        self.follow_system_unlock(ui.ctx());
 
-        let card_width = 320.0_f32.min(rect.width() - 32.0).max(220.0);
-        let top_skip = (rect.height() * 0.28).max(40.0);
+        tg_ui::fonts::ensure_tdesktop_fonts(ui.ctx());
+        let colors = palette;
+        let page = ui.max_rect();
+        ui.painter()
+            .rect_filled(page, 0.0, colors.color("windowBg"));
 
-        ui.vertical_centered(|ui| {
-            ui.add_space(top_skip);
+        let input_style = InputFieldStyle::from_tg(&st::passcode_input, colors);
+        let width = st::passcode_input.width.scaled() as f32;
+        let left = page.left() + ((page.width() - width) / 2.0).floor();
+        let field_rect = Rect::from_min_size(
+            Pos2::new(left, page.top() + (page.height() / 3.0).floor()),
+            Vec2::new(width, input_style.height_min),
+        );
 
-            Frame::NONE
-                .fill(palette.window_bg)
-                .inner_margin(Margin::symmetric(16, 12))
-                .show(ui, |ui| {
-                    ui.set_width(card_width);
-                    ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(strings.passcode_enter())
-                                .size(19.0)
-                                .strong()
-                                .color(palette.window_bold_fg),
-                        );
-                        ui.add_space(18.0);
+        let header_height = st::passcode_header_height.scaled() as f32;
+        let header = RichText::new(strings.passcode_enter())
+            .font(font_id_from_style(st::passcode_header_font))
+            .color(colors.color("windowFg"));
+        ui.put(
+            Rect::from_x_y_ranges(
+                page.x_range(),
+                field_rect.top() - header_height..=field_rect.top(),
+            ),
+            Label::new(header).selectable(false),
+        );
 
-                        let prev_len = self.input.len();
-                        let edit = ui.add_sized(
-                            Vec2::new(card_width, 38.0),
-                            TextEdit::singleline(&mut self.input)
-                                .password(true)
-                                .hint_text(strings.passcode_placeholder()),
-                        );
-                        tg_ui::widgets::input_field::forget_undo(ui.ctx(), edit.id);
-                        // `setInnerFocus`: after Escape or a box it has the keyboard again.
-                        // Not in the frame of Enter, which is looked at below.
-                        let nobody = !ui.input(|i| i.key_pressed(Key::Enter))
-                            && ui.memory(|m| m.focused()).is_none()
-                            && !tg_ui::over::has_keys(ui.ctx());
-                        if self.request_focus || nobody {
-                            edit.request_focus();
-                            self.request_focus = false;
-                        }
-                        if self.input.len() != prev_len && !self.error.is_empty() {
-                            self.error.clear();
-                        }
-
-                        let enter_pressed =
-                            edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-
-                        ui.add_space(10.0);
-                        if !self.error.is_empty() {
-                            ui.label(
-                                RichText::new(&self.error)
-                                    .size(13.0)
-                                    .color(palette.attention_fg),
-                            );
-                        } else {
-                            ui.add_space(16.0);
-                        }
-
-                        ui.add_space(10.0);
-                        let submit_btn = ui.add_sized(
-                            Vec2::new(card_width, 40.0),
-                            egui::Button::new(
-                                RichText::new(strings.passcode_submit())
-                                    .size(14.5)
-                                    .strong()
-                                    .color(palette.window_fg_active),
-                            )
-                            .fill(palette.window_bg_active)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6)),
-                        );
-
-                        if submit_btn.clicked() || enter_pressed {
-                            if self.try_passcode_with(verify, tg_app_core::clock::now(), strings)
-                                == PasscodeAttempt::Unlocked
-                            {
-                                action = Some(PasscodeLockAction::Unlock);
-                            } else {
-                                self.request_focus = true;
-                            }
-                        }
-
-                        if self.system_unlock_enabled && self.windows_hello_verifier.is_some() {
-                            ui.add_space(10.0);
-                            let waiting = self.hello_pending.is_some();
-                            let label = if waiting {
-                                "Waiting for Windows Hello\u{2026}"
-                            } else {
-                                "Unlock with Windows Hello"
-                            };
-                            let hello_btn = ui.add_enabled(
-                                !waiting,
-                                egui::Button::new(
-                                    RichText::new(label)
-                                        .size(13.5)
-                                        .color(palette.window_active_text_fg),
-                                )
-                                .min_size(Vec2::new(card_width, 36.0))
-                                .fill(palette.window_bg_over)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(6)),
-                            );
-                            if hello_btn.clicked() {
-                                let _ = self.start_windows_hello_unlock(Some(ui.ctx().clone()));
-                            }
-                        }
-
-                        ui.add_space(16.0);
-                        let logout_btn = ui.add(
-                            egui::Button::new(
-                                RichText::new(strings.menu_logout())
-                                    .size(13.5)
-                                    .color(palette.window_active_text_fg),
-                            )
-                            .frame(false),
-                        );
-                        if logout_btn.clicked() {
-                            action = Some(PasscodeLockAction::RequestLogout);
-                        }
-                    });
-                });
+        let unlock_button = !self.at_start && self.system_unlock == Some(true);
+        let field = ui
+            .scope_builder(UiBuilder::new().max_rect(field_rect), |ui| {
+                InputField::single_line(
+                    "tg_passcode_lock",
+                    &mut self.input,
+                    strings.passcode_placeholder(),
+                    input_style,
+                )
+                .password(true)
+                .width(width)
+                .error(self.field_error)
+                .show(ui)
+            })
+            .inner;
+        ui.ctx().accesskit_node_builder(field.id, |node| {
+            node.set_label(strings.passcode_placeholder());
         });
+        if field.changed() {
+            self.error.clear();
+            self.field_error = false;
+        }
+        let entered = submitted(ui, &field);
+        // `setInnerFocus`: after Escape or a box it has the keyboard again.
+        let nobody = ui.memory(|m| m.focused()).is_none() && !tg_ui::over::has_keys(ui.ctx());
+        if self.request_focus || nobody {
+            field.request_focus();
+            self.request_focus = false;
+        }
+
+        let submit_style = RoundButtonStyle::from_tg(&st::passcode_submit, colors);
+        let submit_skip = st::passcode_submit_skip.scaled() as f32;
+        let submit_rect = Rect::from_min_size(
+            Pos2::new(left, field_rect.bottom() + submit_skip),
+            Vec2::new(width, submit_style.height),
+        );
+        let submit = ui
+            .scope_builder(UiBuilder::new().max_rect(submit_rect), |ui| {
+                RoundButton::new(strings.passcode_submit(), submit_style)
+                    .full_width(width)
+                    .show(ui)
+            })
+            .inner;
+        if submit.clicked() || entered {
+            match self.try_passcode_with(verify, tg_app_core::clock::now(), strings) {
+                PasscodeAttempt::Unlocked => action = Some(PasscodeLockAction::Unlock),
+                PasscodeAttempt::Wrong => select_all(ui.ctx(), field.id, &self.input),
+                PasscodeAttempt::Empty | PasscodeAttempt::Flood | PasscodeAttempt::Busy => {}
+            }
+            self.request_focus = action.is_none();
+        }
+        if unlock_button {
+            let button = &st::passcode_system_unlock;
+            let size = Vec2::new(button.width.scaled() as f32, button.height.scaled() as f32);
+            let place = Rect::from_min_size(field_rect.max - size, size);
+            let pressed = ui
+                .scope_builder(UiBuilder::new().max_rect(place), |ui| {
+                    IconButton::from_tg_style(button, colors)
+                        .accessible_name(tg_lang::tr::lng_settings_use_winhello())
+                        .show(ui)
+                })
+                .inner;
+            if pressed.clicked() {
+                let _ = self.start_windows_hello_unlock(Some(ui.ctx().clone()));
+            }
+        }
+        if !self.error.is_empty() {
+            let error = RichText::new(&self.error)
+                .font(font_id_from_style(st::box_text_font))
+                .color(colors.color("boxTextFgError"));
+            ui.put(
+                Rect::from_x_y_ranges(page.x_range(), field_rect.bottom()..=submit_rect.top()),
+                Label::new(error).selectable(false),
+            );
+        }
+
+        // `st::linkFont->ascent` under the button.
+        let log_out = tg_lang::tr::lng_passcode_logout();
+        let link_style = LinkButtonStyle::default_link(colors);
+        let link_font = font_id_from_style(st::link_font);
+        let link_text = ui
+            .painter()
+            .layout_no_wrap(log_out.clone(), link_font, link_style.color);
+        let ascent = link_text.rows.first().map_or(0.0, |row| {
+            row.glyphs.first().map_or(0.0, |glyph| glyph.font_ascent)
+        });
+        let link_rect = Rect::from_min_size(
+            Pos2::new(
+                page.center().x - link_text.size().x / 2.0,
+                submit_rect.bottom() + ascent,
+            ),
+            link_text.size(),
+        );
+        let link = ui
+            .scope_builder(UiBuilder::new().max_rect(link_rect), |ui| {
+                LinkButton::new(&log_out, link_style).show(ui)
+            })
+            .inner;
+        if link.clicked() {
+            action = Some(PasscodeLockAction::RequestLogout);
+        }
+
+        // `setupSystemUnlockInfo`: before the first unlock the passcode has to be typed.
+        if self.at_start && self.system_unlock == Some(true) {
+            let about = RichText::new(tg_lang::tr::lng_passcode_winhello())
+                .font(font_id_from_style(st::normal_font))
+                .color(colors.color("windowSubTextFg"));
+            let top = link.rect.bottom() + st::passcode_system_unlock_skip.scaled() as f32;
+            let place = Rect::from_x_y_ranges(
+                page.x_range()
+                    .shrink(st::box_row_padding.left.scaled() as f32),
+                top..=page.bottom().max(top),
+            );
+            ui.scope_builder(UiBuilder::new().max_rect(place), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(Label::new(about).halign(Align::Center).selectable(false));
+                });
+            });
+        }
 
         action
+    }
+
+    /// Learns whether the system can unlock now (`base::SystemUnlockStatus`), and asks it when the
+    /// person comes back to the locked window (`setupSystemUnlock`).
+    fn follow_system_unlock(&mut self, ctx: &egui::Context) {
+        let active = ctx.input(|i| i.focused);
+        let came_back = self.was_active == Some(false) && active;
+        self.was_active = Some(active);
+        if !self.system_unlock_enabled {
+            return;
+        }
+        if let Some(call) = &self.system_unlock_check {
+            match call.poll() {
+                PlatformCallState::Pending => {
+                    ctx.request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL);
+                }
+                PlatformCallState::Done(available) => {
+                    self.system_unlock = Some(available);
+                    self.system_unlock_check = None;
+                }
+                PlatformCallState::Lost => {
+                    self.system_unlock = Some(false);
+                    self.system_unlock_check = None;
+                }
+            }
+        } else if (self.system_unlock.is_none() || came_back)
+            && let Some(verifier) = self.windows_hello_verifier.clone()
+        {
+            let label = "winhello-status";
+            let check = PlatformCall::spawn(label, Some(ctx.clone()), move || {
+                verifier
+                    .check_availability()
+                    .is_ok_and(WindowsHelloAvailability::is_available)
+            });
+            self.system_unlock_check = Some(check);
+        }
+        let now = tg_app_core::clock::now();
+        let is_too_soon = self
+            .system_unlock_refused
+            .is_some_and(|at| now.saturating_duration_since(at) < SYSTEM_UNLOCK_DELAY);
+        if came_back && !self.at_start && self.system_unlock == Some(true) && !is_too_soon {
+            let _ = self.start_windows_hello_unlock(Some(ctx.clone()));
+        }
     }
 }
 
@@ -515,11 +630,11 @@ mod tests {
             h.run_steps(20);
         }
         h.run_steps(60);
-        h.key_press(Key::Enter);
+        h.key_press(egui::Key::Enter);
         h.run_steps(5);
         assert_eq!(h.state().1, 1, "the passcode is right");
         for _ in 0..3 {
-            h.key_press_modifiers(egui::Modifiers::COMMAND, Key::Z);
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
             h.run_steps(2);
             assert!(h.state().0.input.is_empty(), "nothing comes back");
         }

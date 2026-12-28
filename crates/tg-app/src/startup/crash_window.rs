@@ -164,7 +164,7 @@ impl CrashRecoveryState {
         F: FnOnce(&Path) -> Result<(), String>,
     {
         if let Err(err) = fs::create_dir_all(&self.dumps_dir) {
-            let msg = format!("Could not access dumps folder: {err}");
+            let msg = format!("The folder of the reports could not be opened: {err}");
             self.status_notice = Some(msg.clone());
             return Err(msg);
         }

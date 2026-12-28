@@ -5,10 +5,13 @@
 //! - `Telegram/SourceFiles/data/components/factchecks.cpp`
 //! - `Telegram/SourceFiles/ui/boxes/edit_factcheck_box.cpp`
 
-use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Sense, TextEdit, Ui, Vec2,
-};
+use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui, Vec2};
+use tg_lang::tr;
 use tg_text::TextWithEntities;
+use tg_ui::widgets::rich_input::{
+    EditLinkDialogAction, EditLinkDialogState, FormatAction, RichEditState, RichInputPalette,
+    detect_format_shortcut, show_rich_text_edit,
+};
 
 use crate::history::theme::HistoryColors;
 use tg_app_core::stand_in::types::MsgId;
@@ -142,7 +145,7 @@ pub fn paint_factcheck_footer(
         ui.painter().text(
             edit_rect.center(),
             Align2::CENTER_CENTER,
-            "Edit",
+            tg_lang::tr::lng_proxy_menu_edit(),
             FontId::proportional(11.0),
             accent,
         );
@@ -182,7 +185,11 @@ pub fn paint_factcheck_footer(
 
     // Expandable toggle button ("Show more" / "Show less")
     if factcheck.is_expandable() {
-        let toggle_label = if expanded { "Show less" } else { "Show more" };
+        let toggle_label = if expanded {
+            &tg_lang::tr::lng_channels_your_less()
+        } else {
+            &tg_lang::tr::lng_stories_show_more()
+        };
         let toggle_rect = Rect::from_min_size(Pos2::new(left, y), Vec2::new(72.0, 16.0));
         let toggle_resp = ui.interact(
             toggle_rect,
@@ -244,7 +251,6 @@ pub enum EditFactCheckBoxAction {
 }
 
 /// Stateful modal for editing or removing a post's fact-check note (`EditFactcheckBox`).
-#[derive(Debug, Clone)]
 pub struct EditFactCheckBoxState {
     /// The channel of the post.
     pub peer_id: tg_app_core::stand_in::types::PeerId,
@@ -252,10 +258,12 @@ pub struct EditFactCheckBoxState {
     pub msg_id: MsgId,
     /// The server is asked: the button turns.
     pub asks: Option<u64>,
-    /// Original fact-check text before editing.
-    pub original_text: String,
-    /// Live input buffer.
-    pub draft_text: String,
+    /// The note before editing.
+    pub original: TextWithEntities,
+    /// The field, with links and formatting.
+    pub draft: RichEditState,
+    /// The box for the address of a link (Ctrl+K).
+    link: Option<EditLinkDialogState>,
     /// Maximum allowed length (`factcheck_length_limit`, default 1024).
     pub limit: usize,
     /// Optional inline validation error.
@@ -271,16 +279,14 @@ impl EditFactCheckBoxState {
         current: Option<&FactCheckData>,
         limit: usize,
     ) -> Self {
-        let original = current
-            .and_then(|fc| fc.text.as_ref())
-            .map(|t| t.text.clone())
-            .unwrap_or_default();
+        let original = current.and_then(|fc| fc.text.clone()).unwrap_or_default();
         Self {
             peer_id,
             msg_id,
             asks: None,
-            draft_text: original.clone(),
-            original_text: original,
+            draft: RichEditState::from_text_with_entities(original.clone()),
+            original,
+            link: None,
             limit: limit.max(1),
             error: None,
         }
@@ -289,9 +295,10 @@ impl EditFactCheckBoxState {
     /// Computes the current [`EditFactCheckPhase`] (`Initial` / `Changed` / `Removed`).
     #[must_use]
     pub fn phase(&self) -> EditFactCheckPhase {
-        let now = self.draft_text.trim();
-        let orig = self.original_text.trim();
-        if now == orig {
+        let now = self.draft.text.trim();
+        let orig = self.original.text.trim();
+        // A word made bold is a change too.
+        if now == orig && (now.is_empty() || self.draft.entities == self.original.entities) {
             EditFactCheckPhase::Initial
         } else if now.is_empty() {
             if orig.is_empty() {
@@ -308,27 +315,15 @@ impl EditFactCheckBoxState {
     pub fn show(&mut self, ui: &mut Ui, colors: &HistoryColors) -> Option<EditFactCheckBoxAction> {
         let over = tg_ui::over::Over::page(ui.ctx(), "tg_edit_factcheck_box");
         let mut action = None;
-        egui::Window::new("Fact-Check")
+        egui::Window::new(tr::lng_factcheck_title())
             .id(Id::unique("tg_edit_factcheck_box"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .fixed_size(Vec2::new(380.0, 210.0))
             .show(ui.ctx(), |ui| {
-                let field = ui.add(
-                    TextEdit::multiline(&mut self.draft_text)
-                        .id(Id::unique("tg_factcheck_input"))
-                        .hint_text("Enter fact-check note...")
-                        .desired_rows(4)
-                        .desired_width(350.0),
-                );
-                tg_ui::widgets::input_field::focus_on_open(ui, &field);
-                // Strip newlines matching `Ui::InputField::Mode::NoNewlines`
-                if self.draft_text.contains('\n') || self.draft_text.contains('\r') {
-                    self.draft_text = self.draft_text.replace(['\r', '\n'], " ");
-                }
-
-                let len = self.draft_text.trim().chars().count();
+                self.show_field(ui, colors);
+                let len = self.draft.text.trim().encode_utf16().count();
                 let rem = self.limit as isize - len as isize;
                 let count_col = if rem < 0 {
                     colors.attention_fg
@@ -348,7 +343,7 @@ impl EditFactCheckBoxState {
                 ui.add_space(8.0);
                 let phase = self.phase();
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr::lng_cancel()).clicked() {
                         action = Some(EditFactCheckBoxAction::Cancelled);
                     }
                     if self.asks.is_some() {
@@ -358,7 +353,10 @@ impl EditFactCheckBoxState {
                     match phase {
                         EditFactCheckPhase::Removed => {
                             if ui
-                                .button(egui::RichText::new("Remove").color(colors.attention_fg))
+                                .button(
+                                    egui::RichText::new(tr::lng_box_remove())
+                                        .color(colors.attention_fg),
+                                )
                                 .clicked()
                             {
                                 action = Some(EditFactCheckBoxAction::Remove {
@@ -367,8 +365,8 @@ impl EditFactCheckBoxState {
                             }
                         }
                         EditFactCheckPhase::Initial => {
-                            if ui.button("Save").clicked() {
-                                if self.original_text.trim().is_empty() {
+                            if ui.button(tr::lng_settings_save()).clicked() {
+                                if self.original.text.trim().is_empty() {
                                     self.error = Some("Please enter a fact-check note.".to_owned());
                                 } else {
                                     action = Some(EditFactCheckBoxAction::Cancelled);
@@ -376,9 +374,10 @@ impl EditFactCheckBoxState {
                             }
                         }
                         EditFactCheckPhase::Changed => {
-                            if ui.button("Save").clicked() {
-                                let trimmed = self.draft_text.trim();
-                                if trimmed.chars().count() > self.limit {
+                            if ui.button(tr::lng_settings_save()).clicked() {
+                                // `getTextWithAppliedMarkdown`: with links and formatting.
+                                let text = self.draft.to_send_text_with_entities();
+                                if text.text.encode_utf16().count() > self.limit {
                                     self.error = Some(format!(
                                         "Note exceeds {} character limit.",
                                         self.limit
@@ -387,7 +386,7 @@ impl EditFactCheckBoxState {
                                     self.error = None;
                                     action = Some(EditFactCheckBoxAction::Save {
                                         msg_id: self.msg_id,
-                                        text: TextWithEntities::simple(trimmed.to_owned()),
+                                        text,
                                     });
                                 }
                             }
@@ -396,11 +395,93 @@ impl EditFactCheckBoxState {
                 });
             });
 
+        // The box of a link is over this one and takes Escape before it.
+        self.show_link(ui, colors);
         if over.back() {
             action = Some(EditFactCheckBoxAction::Cancelled);
         }
         action
     }
+
+    fn show_field(&mut self, ui: &mut Ui, colors: &HistoryColors) {
+        let id = Id::unique("tg_factcheck_input");
+        // `FactcheckFieldIniter`: bold, italic and links.
+        if self.link.is_none()
+            && ui.memory(|memory| memory.has_focus(id))
+            && let Some(format) = detect_format_shortcut(ui.ctx())
+        {
+            match format {
+                FormatAction::CreateLink => {
+                    let range = self.draft.normalized_selection();
+                    let chars = self.draft.text.chars().skip(range.0);
+                    let chosen = chars.take(range.1 - range.0).collect();
+                    let address = self.draft.existing_link_for_range(range);
+                    self.link = Some(EditLinkDialogState::open(chosen, address, range));
+                }
+                FormatAction::Bold | FormatAction::Italic | FormatAction::ClearFormatting => {
+                    self.draft.toggle_format(format, None);
+                }
+                _ => {}
+            }
+        }
+        let palette =
+            RichInputPalette::from_colors(colors.text_fg, colors.link_in_fg, colors.is_night);
+        let frame = egui::Frame::NONE
+            .stroke(egui::Stroke::new(1.0, colors.divider))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::same(6));
+        let field = frame.show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("tg_factcheck_scroll")
+                .max_height(72.0)
+                .min_scrolled_height(72.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let hint = tr::lng_factcheck_placeholder();
+                    let draft = &mut self.draft;
+                    show_rich_text_edit(ui, id, draft, &hint, 13.0, 350.0, &palette, false)
+                })
+                .inner
+        });
+        tg_ui::widgets::input_field::focus_on_open(ui, &field.inner.response);
+        // `Ui::InputField::Mode::NoNewlines`. As many letters as before: the formats stay in place.
+        if self.draft.text.contains(['\n', '\r']) {
+            self.draft.text = self.draft.text.replace(['\r', '\n'], " ");
+        }
+    }
+
+    fn show_link(&mut self, ui: &mut Ui, colors: &HistoryColors) {
+        let Some(link) = &mut self.link else {
+            return;
+        };
+        let done = link.show(
+            ui,
+            colors.bar_bg,
+            colors.divider,
+            colors.text_fg,
+            colors.sub_text_fg,
+            colors.accent,
+        );
+        match done {
+            None => return,
+            Some(EditLinkDialogAction::Confirm { range, text, url }) => {
+                if !is_good_factcheck_url(&url) {
+                    link.error = Some(tr::lng_factcheck_links().replace("**", ""));
+                    return;
+                }
+                self.draft.set_link(Some(range), &text, &url);
+            }
+            Some(EditLinkDialogAction::Cancel) => {}
+        }
+        self.link = None;
+    }
+}
+
+/// `IsGoodFactcheckUrl`: a note links only to Telegram.
+fn is_good_factcheck_url(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .unwrap_or(url)
+        .starts_with("t.me/")
 }
 
 #[cfg(test)]
@@ -494,10 +575,113 @@ mod tests {
         );
         assert_eq!(box_state.phase(), EditFactCheckPhase::Initial);
 
-        box_state.draft_text = "Updated fact check".to_owned();
+        box_state.draft.text = "Updated fact check".to_owned();
         assert_eq!(box_state.phase(), EditFactCheckPhase::Changed);
 
-        box_state.draft_text = "   ".to_owned();
+        box_state.draft.text = "   ".to_owned();
         assert_eq!(box_state.phase(), EditFactCheckPhase::Removed);
+    }
+
+    fn linked_note() -> FactCheckData {
+        use tg_text::{EntityInText, EntityType};
+        let mut text = TextWithEntities::simple("The bridge opened in 1902, see the archive.");
+        text.entities = vec![
+            EntityInText::new(EntityType::Bold, 21, 4),
+            EntityInText::with_data(EntityType::CustomUrl, 35, 7, "https://t.me/archive/7"),
+        ];
+        FactCheckData {
+            need_check: false,
+            country: Some("DE".to_owned()),
+            text: Some(text),
+            hash: 7,
+        }
+    }
+
+    struct Edit {
+        shown: EditFactCheckBoxState,
+        saved: Option<TextWithEntities>,
+    }
+
+    fn open() -> egui_kittest::Harness<'static, Edit> {
+        let note = linked_note();
+        let peer = PeerId::from_channel(3001);
+        let shown = EditFactCheckBoxState::new(peer, MsgId(1), Some(&note), 1024);
+        let palette = tg_app_core::stand_in::theme::Palette::day();
+        let colors = HistoryColors::from_palette(&palette);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(600.0, 400.0))
+            .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
+            .build_ui_state(
+                move |ui, edit: &mut Edit| {
+                    if let Some(EditFactCheckBoxAction::Save { text, .. }) =
+                        edit.shown.show(ui, &colors)
+                    {
+                        edit.saved = Some(text);
+                    }
+                },
+                Edit { shown, saved: None },
+            );
+        harness.run_steps(4);
+        harness
+    }
+
+    /// The parts of a text that have a format, with the format.
+    fn formats(text: &TextWithEntities) -> Vec<(String, tg_text::EntityType)> {
+        let units: Vec<u16> = text.text.encode_utf16().collect();
+        let part = |e: &tg_text::EntityInText| {
+            let from = e.offset() as usize;
+            String::from_utf16_lossy(&units[from..from + e.length() as usize])
+        };
+        text.entities
+            .iter()
+            .map(|e| (part(e), e.entity_type()))
+            .collect()
+    }
+
+    #[test]
+    fn an_edited_note_keeps_its_links_and_formats() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = open();
+        let field = harness.get_by_role(egui::accesskit::Role::MultilineTextInput);
+        field.focus();
+        harness.run_steps(2);
+        harness.state_mut().shown.draft.pending_cursor_char = Some(0);
+        harness.run_steps(2);
+        harness.event(egui::Event::Text("Yes. ".to_owned()));
+        harness.run_steps(2);
+        harness.get_by_label(&tr::lng_settings_save()).click();
+        harness.run_steps(2);
+        let saved = harness.state().saved.clone().expect("saved");
+        assert_eq!(
+            saved.text,
+            "Yes. The bridge opened in 1902, see the archive."
+        );
+        assert_eq!(
+            formats(&saved),
+            [
+                ("1902".to_owned(), tg_text::EntityType::Bold),
+                ("archive".to_owned(), tg_text::EntityType::CustomUrl),
+            ]
+        );
+        let link = saved
+            .entities
+            .iter()
+            .find(|e| e.data() == "https://t.me/archive/7");
+        assert!(link.is_some());
+    }
+
+    #[test]
+    fn a_new_format_alone_is_a_change() {
+        let note = linked_note();
+        let peer = PeerId::from_channel(3001);
+        let mut shown = EditFactCheckBoxState::new(peer, MsgId(1), Some(&note), 1024);
+        assert_eq!(shown.phase(), EditFactCheckPhase::Initial);
+        shown
+            .draft
+            .toggle_format(FormatAction::Italic, Some((4, 10)));
+        assert_eq!(shown.phase(), EditFactCheckPhase::Changed);
+        assert!(is_good_factcheck_url("https://t.me/archive"));
+        assert!(!is_good_factcheck_url("https://t.me.example.org/archive"));
+        assert!(!is_good_factcheck_url("https://example.org"));
     }
 }

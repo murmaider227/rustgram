@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, CentralPanel, Color32, CornerRadius, Frame, Id, Key, Layout, Modifiers, Order, Pos2,
-    Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
+    Align, CentralPanel, CornerRadius, Frame, Id, Key, Layout, Modifiers, Order, Pos2, Rect,
+    RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
 use tg_api::{ApiCredentials, LoginStep};
 use tg_app_core::core_types::startup_types::StartupPrefs;
@@ -31,6 +31,7 @@ use tracing::{info, warn};
 
 use crate::business::BusinessScreenHost;
 use crate::calls::AppCallsHost;
+use crate::chat_helpers::{ChatHelpersEvent, TabbedPanel};
 use crate::core_types::erased_rpc::ErasedRpcClient;
 use crate::history::inline_media::default_hardware_audio_enabled;
 use crate::intro::{IntroAction, IntroWidget};
@@ -46,6 +47,7 @@ use crate::notifications::AppNotifyTrayHost;
 use crate::notifications::settings::NotifySettingsStore;
 use crate::payments::PaymentsScreenHost;
 use crate::session_api::AppSession;
+use crate::settings::boxes::{BoxButton, Pressed, confirm_box};
 use crate::settings::local_passcode::{
     AutoLockController, LocalPasscodeCommand, PasscodeProof, PasscodeVerifierFn,
 };
@@ -67,7 +69,12 @@ use crate::webview::backend::{
 use crate::webview::platform_win::PlatformClipboard;
 use crate::webview::theme::build_webview_theme_params;
 use crate::window::controller::{RootScreen, WebViewHostRequest, WindowController};
-use crate::window::lock_widgets::PasscodeLockWidget;
+use crate::window::lock_widgets::{PasscodeLockAction, PasscodeLockWidget};
+
+/// What the page before the first window says when the accounts cannot be used.
+const NOT_OPENED: &str = "The saved accounts could not be opened.";
+const NOT_SAVED: &str = "The account could not be saved on this computer. Log in again.";
+const NO_FOLDER: &str = "The folder of the accounts could not be opened. Is there free space, and may Rustgram write there?";
 
 /// How long the end of the program waits for changes that are still being sent.
 const SAVES_WAIT: Duration = Duration::from_millis(1500);
@@ -115,13 +122,13 @@ impl Backend for IntroStatusShim {
         None
     }
     fn send_login_code(&mut self, _phone: &str) -> Result<CodeSentInfo, String> {
-        Err("Use IntroWidget RPC login.".to_owned())
+        Err("This is not available.".to_owned())
     }
     fn verify_login_code(&mut self, _code: &str) -> Result<CodeVerifyOutcome, String> {
-        Err("Use IntroWidget RPC login.".to_owned())
+        Err("This is not available.".to_owned())
     }
     fn verify_cloud_password(&mut self, _password: &str) -> Result<AuthUser, String> {
-        Err("Use IntroWidget RPC login.".to_owned())
+        Err("This is not available.".to_owned())
     }
     fn logout(&mut self) {}
     fn folders(&self) -> Vec<FolderFilter> {
@@ -187,6 +194,8 @@ impl ClipboardAccess for NoopClipboard {
 pub struct LiveActiveWorkspace {
     controller: WindowController,
     live_session: LiveSession,
+    /// When the colours of names were asked for (`Api::PeerColors`).
+    colors_asked: Option<std::time::Instant>,
     applied_theme_gen: u64,
     calls_host: AppCallsHost,
     stories_host: AppStoriesHost,
@@ -196,6 +205,8 @@ pub struct LiveActiveWorkspace {
     business_open: bool,
     payments_host: Option<PaymentsScreenHost>,
     payments_open: bool,
+    /// The emoji panel over the text of a gift.
+    gift_emoji: GiftEmoji,
     platform_overlays_enabled: bool,
     web_proxy_carrier: crate::live::web_proxy_carrier::WebProxyCarrierHost,
     /// Stories lists loading on a background thread (see [`spawn_stories_bootstrap`]).
@@ -224,7 +235,8 @@ fn spawn_stories_bootstrap(
         .name("stories-bootstrap".to_owned())
         .spawn(move || {
             let mut store = StoriesStore::new(self_story_peer);
-            session.bootstrap_stories_store(&mut store, now_unix_i32());
+            let now = StoriesBackend::server_now(&session);
+            session.bootstrap_stories_store(&mut store, now);
             let _ = tx.send(store);
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -232,6 +244,13 @@ fn spawn_stories_bootstrap(
         })
         .ok()
         .map(|_| rx)
+}
+
+/// The emoji panel over the text of a gift, while it was opened.
+#[derive(Default)]
+struct GiftEmoji {
+    panel: Option<TabbedPanel>,
+    cache: tg_emoji::EmojiTextureCache,
 }
 
 impl LiveActiveWorkspace {
@@ -279,7 +298,8 @@ impl LiveActiveWorkspace {
         let mut stories_store = StoriesStore::new(self_story_peer);
         let pending_stories = spawn_stories_bootstrap(&live_session, self_story_peer, egui_ctx);
         if pending_stories.is_none() {
-            live_session.bootstrap_stories_store(&mut stories_store, now_unix_i32());
+            let now = StoriesBackend::server_now(&live_session);
+            live_session.bootstrap_stories_store(&mut stories_store, now);
         }
         let stories_host =
             AppStoriesHost::with_backend(stories_store, live_session.create_stories_backend());
@@ -317,6 +337,7 @@ impl LiveActiveWorkspace {
             controller,
             live_session: live_session_clone,
             applied_theme_gen,
+            colors_asked: None,
             calls_host,
             stories_host,
             notify_tray,
@@ -325,6 +346,7 @@ impl LiveActiveWorkspace {
             business_open: false,
             payments_host: None,
             payments_open: false,
+            gift_emoji: GiftEmoji::default(),
             platform_overlays_enabled: true,
             web_proxy_carrier: crate::live::web_proxy_carrier::WebProxyCarrierHost::new(),
             pending_stories,
@@ -348,7 +370,8 @@ impl LiveActiveWorkspace {
         let self_story_peer = StoriesBackend::self_peer_id(&live_session);
         let mut stories_store = StoriesStore::new(self_story_peer);
         if bootstrap_stories {
-            live_session.bootstrap_stories_store(&mut stories_store, now_unix_i32());
+            let now = StoriesBackend::server_now(&live_session);
+            live_session.bootstrap_stories_store(&mut stories_store, now);
         } else {
             live_session.attach_stories_updates_listener();
         }
@@ -367,6 +390,7 @@ impl LiveActiveWorkspace {
             controller,
             live_session: live_session_clone,
             applied_theme_gen: u64::MAX,
+            colors_asked: None,
             calls_host,
             stories_host,
             notify_tray: None,
@@ -375,6 +399,7 @@ impl LiveActiveWorkspace {
             business_open: false,
             payments_host: None,
             payments_open: false,
+            gift_emoji: GiftEmoji::default(),
             platform_overlays_enabled: false,
             web_proxy_carrier: crate::live::web_proxy_carrier::WebProxyCarrierHost::new(),
             pending_stories: None,
@@ -517,6 +542,7 @@ impl LiveActiveWorkspace {
 
     /// Renders one complete frame of the live workspace, returning `true` if logout was requested.
     pub fn show(&mut self, ctx: &egui::Context, ui: &mut Ui) -> bool {
+        let _draws = tg_app_core::core_types::drawing_thread::draws();
         self.live_session.set_egui_ctx(ctx.clone());
 
         let current_gen = self.controller.theme_generation();
@@ -528,6 +554,7 @@ impl LiveActiveWorkspace {
         let mut request_logout = false;
 
         // 1. Drain high-level SessionEvents (ForceLogout, SyncError, Ready).
+        self.live_session.follow_peer_colors(&mut self.colors_asked);
         let session_events = self.live_session.bridge_state().drain_session_events();
         for ev in session_events {
             self.live_session.settings_changed_elsewhere(&ev);
@@ -568,9 +595,10 @@ impl LiveActiveWorkspace {
         //    story updates into the StoriesStore (they stay queued until the lists are installed).
         self.poll_pending_stories();
         if self.pending_stories.is_none() {
+            let now = StoriesBackend::server_now(&self.live_session);
             let _ = self
                 .live_session
-                .drain_story_updates(self.stories_host.store_mut(), now_unix_i32());
+                .drain_story_updates(self.stories_host.store_mut(), now);
         }
 
         // 3. Dispatch pre-queued deep-link overlays (e.g. IPC `tg://call?slug=`) and render Calls.
@@ -769,7 +797,8 @@ impl LiveActiveWorkspace {
         self.webview_host.set_passcode_locked(true);
         self.stories_host.close_for_passcode_lock();
         self.business_open = false;
-        self.payments_open = false;
+        // What is still paid for tells its end after the lock.
+        self.close_payments();
         crate::wallet::AppWalletHost::close(ctx);
         let now_ms = self.controller.elapsed_ms();
         crate::live::video_stream_loop::sync_live_video_stream(
@@ -777,6 +806,41 @@ impl LiveActiveWorkspace {
             self.controller.media_overlay_mut(),
             now_ms,
         );
+    }
+
+    /// Draws the windows of an account that is not in the main window. Returns whether it has to
+    /// come there (a page opened a link, a chat or an invoice), and the notes for whoever is there.
+    pub(super) fn show_windows_behind(
+        &mut self,
+        ctx: &egui::Context,
+        theme_mode: crate::stand_in::theme::ThemeMode,
+        locked: bool,
+    ) -> (bool, Vec<String>) {
+        self.webview_host.set_passcode_locked(locked);
+        if locked || !self.webview_host.has_windows() {
+            return (false, Vec::new());
+        }
+        self.webview_host.render_windows(ctx, theme_mode);
+        let mut comes = false;
+        let mut notes = Vec::new();
+        for event in self.webview_host.take_events() {
+            use crate::webview::backend::AppWebViewEvent as Event;
+            comes |= matches!(
+                event,
+                Event::OpenTelegramLink { .. }
+                    | Event::OpenChannel { .. }
+                    | Event::OpenInvoice { .. }
+                    | Event::OpenTonSite { .. }
+                    | Event::ShareLink { .. }
+                    | Event::SwitchInlineQuery { .. }
+            );
+            if let Event::Toast { message } = event {
+                notes.push(message);
+            } else {
+                self.controller.handle_webview_event(event, ctx);
+            }
+        }
+        (comes, notes)
     }
 
     /// Returns `true` when any window that must not show over the lock is open (for tests).
@@ -919,6 +983,7 @@ impl LiveActiveWorkspace {
                 WebViewHostRequest::OpenMiniApp {
                     bot_id,
                     start_param,
+                    origin,
                 } => {
                     let bot_u64 = bot_id.max(0) as u64;
                     let url_override = self
@@ -931,6 +996,7 @@ impl LiveActiveWorkspace {
                         url_override,
                         fullscreen: false,
                         theme_params_json: theme_params_json.clone(),
+                        origin,
                     });
                 }
                 WebViewHostRequest::OpenExternalUrl(url) => {
@@ -939,6 +1005,70 @@ impl LiveActiveWorkspace {
                     }
                 }
             }
+        }
+    }
+
+    /// The emoji panel of the text of a gift (`AddStarGiftMessageField`).
+    fn show_gift_emoji(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let is_open = self.payments_open;
+        let text = self
+            .payments_host
+            .as_mut()
+            .filter(|_| is_open)
+            .and_then(PaymentsScreenHost::gift_text);
+        let Some(flow) = text else {
+            self.gift_emoji.panel = None;
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        if flow.take_emoji_pressed() {
+            self.gift_emoji
+                .panel
+                .get_or_insert_with(|| {
+                    let mut panel = TabbedPanel::new();
+                    panel.selector_mut().set_emoji_only(true);
+                    panel.set_active_tab(crate::chat_helpers::SelectorTab::Emoji);
+                    panel
+                })
+                .toggle_animated(now);
+        }
+        let (Some(panel), Some(button)) = (&mut self.gift_emoji.panel, flow.emoji_button()) else {
+            return;
+        };
+        let cache = &mut self.gift_emoji.cache;
+        let mut chosen = Vec::new();
+        let _ = panel.show(
+            ctx,
+            button,
+            &mut self.live_session,
+            cache,
+            palette,
+            |event| {
+                if let ChatHelpersEvent::EmojiChosen { emoji } = event {
+                    chosen.push(emoji);
+                }
+            },
+        );
+        for emoji in chosen {
+            flow.insert_emoji(&emoji);
+        }
+        let layer = egui::Id::unique("tg_tabbed_panel_area");
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, layer));
+    }
+
+    /// A gift was sent: its box is gone, and the chat with it is shown (`SendGiftBox`).
+    fn follow_sent_gift(&mut self) {
+        let Some(host) = self.payments_host.as_mut() else {
+            return;
+        };
+        let Some((peer, note)) = host.take_sent_gift() else {
+            return;
+        };
+        host.closed();
+        self.payments_open = false;
+        self.controller.show_chat(peer);
+        if !note.is_empty() {
+            self.controller.show_toast(note);
         }
     }
 
@@ -1045,6 +1175,8 @@ impl LiveActiveWorkspace {
             host.closed();
             self.payments_open = false;
         }
+        self.show_gift_emoji(ctx, palette);
+        self.follow_sent_gift();
         if let Some(host) = self.payments_host.as_mut() {
             // While the panel is closed the window tells what became of what was asked in it.
             let notes = if self.payments_open {
@@ -1215,6 +1347,30 @@ fn put_manager(slot: &ManagerSlot, manager: AccountManager) {
     }
 }
 
+/// `Main::Account::destroyStaleAuthorizationKeys`: the keys of a login that is over are taken from
+/// the servers when the program starts. One that is not gone from there stays on disk for the next
+/// start.
+fn destroy_stale_keys(rt: &tokio::runtime::Runtime, manager: &ManagerSlot) {
+    let work = with_manager(manager, |mgr| {
+        let slots = mgr.account_slots();
+        let work = slots
+            .iter()
+            .map(|s| (s.index, mgr.pending_keys_work(s.index)));
+        let work = work.filter_map(|(slot, work)| Some((slot, work?)));
+        work.collect::<Vec<_>>()
+    });
+    for (slot, work) in work.unwrap_or_default() {
+        let manager = Arc::clone(manager);
+        rt.spawn(async move {
+            let result = work.await;
+            let kept = with_manager(&manager, |mgr| mgr.keys_destroyed(slot, &result));
+            if let Some(Err(err)) = kept {
+                warn!(slot, error = %err, "the destroyed keys are not taken from the disk");
+            }
+        });
+    }
+}
+
 fn make_passcode_verifier(manager: &ManagerSlot) -> PasscodeVerifierFn {
     let mgr = Arc::clone(manager);
     Arc::new(move |candidate: &str| {
@@ -1226,32 +1382,36 @@ fn make_passcode_verifier(manager: &ManagerSlot) -> PasscodeVerifierFn {
     })
 }
 
-/// Stores what the page of the local passcode asks for and says what is stored now. A person whom
-/// the system knows needs no passcode, as long as the system may unlock the program.
+/// Stores what the page of the local passcode asks for. A person whom the system knows needs no
+/// passcode, as long as the system may unlock the program.
 pub fn store_passcode(
     manager: &mut AccountManager,
     command: &LocalPasscodeCommand,
-) -> tg_session::Result<&'static str> {
-    let (proof, new, told) = match command {
-        LocalPasscodeCommand::Set {
-            proof: proof @ PasscodeProof::NotNeeded,
-            new_passcode,
-        } => (proof, new_passcode.as_str(), "Local passcode enabled."),
+) -> tg_session::Result<()> {
+    let (proof, new) = match command {
         LocalPasscodeCommand::Set {
             proof,
             new_passcode,
-        } => (proof, new_passcode.as_str(), "Local passcode changed."),
-        LocalPasscodeCommand::Remove { proof } => (proof, "", "Local passcode turned off."),
+        } => (proof, new_passcode.as_bytes()),
+        LocalPasscodeCommand::Remove { proof } => (proof, b"".as_slice()),
     };
-    let new = new.as_bytes();
     match proof {
-        PasscodeProof::NotNeeded => manager.set_local_passcode(None, new)?,
+        PasscodeProof::NotNeeded => {
+            manager.set_local_passcode(None, new)?;
+            // `LocalPasscodeEnter`: Windows Hello may unlock from the first passcode on.
+            if cfg!(windows) {
+                manager.core_settings_mut().system_unlock_enabled = true;
+                if let Err(err) = manager.persist_core_settings() {
+                    warn!(error = %err, "failed to save that Windows Hello may unlock");
+                }
+            }
+        }
         PasscodeProof::Typed(current) => {
             manager.set_local_passcode(Some(current.as_bytes()), new)?;
         }
         PasscodeProof::System => manager.set_local_passcode_by_system(new)?,
     }
-    Ok(told)
+    Ok(())
 }
 
 /// The folder of Settings > "Download path" (`Core::Settings::downloadPath`): empty is the
@@ -1784,7 +1944,8 @@ impl LiveActivePhase {
         };
 
         match result {
-            Ok(told) => {
+            Ok(()) => {
+                let shown = self.host.active_slot();
                 let (has_passcode, updated_core) = with_manager(&self.manager, |m| {
                     (m.has_local_passcode(), m.core_settings().clone())
                 })
@@ -1806,15 +1967,16 @@ impl LiveActivePhase {
                                 updated_core.system_unlock_enabled;
                             settings_ctrl
                                 .sync_local_passcode_from_tdata(has_passcode, verifier.clone());
-                            settings_ctrl.local_passcode.clear_manage_session();
+                            if slot == shown {
+                                settings_ctrl.local_passcode.change_stored(&cmd);
+                            } else {
+                                settings_ctrl.local_passcode.clear_manage_session();
+                            }
                         }
                     }
                 }
                 self.last_persisted_core.system_unlock_enabled = updated_core.system_unlock_enabled;
                 self.auto_lock.reset();
-                if let Some(ws) = self.host.active_workspace_mut() {
-                    ws.controller_mut().show_toast(told);
-                }
             }
             Err(err) => {
                 let ws = self.host.active_workspace_mut();
@@ -1901,9 +2063,9 @@ enum LivePhase {
     PasscodeRequired {
         rt: tokio::runtime::Runtime,
         manager: Box<AccountManager>,
-        passcode_input: String,
-        error: Option<String>,
-        tries: BadTries,
+        page: Box<PasscodeLockWidget>,
+        /// "Are you sure you want to log out?" is on screen.
+        asks_logout: bool,
     },
     Intro(Box<LiveIntroPhase>),
     Active(Box<LiveActivePhase>),
@@ -1917,21 +2079,6 @@ struct LiveLogoutPhase {
     /// The account that is shown afterwards.
     remaining_slot: Option<i32>,
     answer: std::sync::mpsc::Receiver<AccountManager>,
-}
-
-/// The wrong passcodes on the page before the first window (`passcodeCanTry`, `cPasscodeBadTries`).
-#[derive(Debug, Default, Clone, Copy)]
-struct BadTries {
-    count: u32,
-    last: Option<Instant>,
-}
-
-impl BadTries {
-    fn can_try(&self, now: Instant) -> bool {
-        let wait = PasscodeLockWidget::flood_cooldown_for_tries(self.count);
-        self.last
-            .is_none_or(|last| now.saturating_duration_since(last) >= wait)
-    }
 }
 
 /// Top-level live-mode coordinator owned by [`crate::app::TgforkApp`] when launched with
@@ -1952,6 +2099,8 @@ pub struct LiveAppHost {
     native_hwnd: isize,
     /// Activations received before `tdata` was unlocked, replayed once an account is active.
     queued_activations: Vec<crate::startup::ipc::IncomingActivation>,
+    /// The passcode was forgotten: the other accounts log out after this one.
+    logs_out_everyone: bool,
 }
 
 impl LiveAppHost {
@@ -2095,6 +2244,7 @@ impl LiveAppHost {
             window_hwnd: 0,
             native_hwnd: 0,
             queued_activations: Vec::new(),
+            logs_out_everyone: false,
         }
     }
 
@@ -2348,12 +2498,13 @@ impl LiveAppHost {
 
     /// Renders one frame of the live host inside `ui`.
     pub fn show(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let _draws = tg_app_core::core_types::drawing_thread::draws();
         if self.egui_ctx.is_none() {
             self.egui_ctx = Some(ctx.clone());
         }
 
         let mut retry_bootstrap = false;
-        let mut unlocked_passcode: Option<String> = None;
+        let mut is_unlocked = false;
         let mut completed_login: Option<tg_tl::types::User> = None;
         let mut password_news = None;
         let mut cancel_add_account_to_slot: Option<i32> = None;
@@ -2374,6 +2525,11 @@ impl LiveAppHost {
                 let color = palette.window_active_text_fg;
                 ui.centered_and_justified(|ui| ui.add(egui::Spinner::new().color(color)));
             });
+            // A window that is left out of one frame is destroyed: the Mini Apps of the accounts that
+            // stay would come back empty.
+            if let LivePhase::LoggingOut(leaving) = &mut self.phase {
+                let _ = leaving.active.host.show_windows_behind(ctx, None);
+            }
             return;
         }
 
@@ -2384,7 +2540,7 @@ impl LiveAppHost {
                 render_status_screen(
                     ui,
                     &palette,
-                    "Live Mode Requires Telegram API Credentials",
+                    "This build has no access to Telegram",
                     message,
                     true,
                     &mut retry_bootstrap,
@@ -2395,25 +2551,64 @@ impl LiveAppHost {
                 render_status_screen(
                     ui,
                     &palette,
-                    "Could Not Start Live Session",
+                    "Rustgram could not start",
                     message,
                     true,
                     &mut retry_bootstrap,
                 );
             }
             LivePhase::PasscodeRequired {
-                passcode_input,
-                error,
+                manager,
+                page,
+                asks_logout,
                 ..
             } => {
                 let palette = Palette::from_theme_manager(&self.theme_manager);
-                render_passcode_unlock_screen(
-                    ui,
-                    &palette,
-                    passcode_input,
-                    error.as_deref(),
-                    &mut unlocked_passcode,
-                );
+                let mut failure = None;
+                let action = CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ui, |ui| {
+                        let unlock = |typed: &str| match manager.unlock(typed.as_bytes()) {
+                            Ok(()) => true,
+                            Err(tg_session::SessionError::IncorrectPasscode) => false,
+                            Err(err) => {
+                                failure = Some(err);
+                                false
+                            }
+                        };
+                        page.show_with(ui, unlock, &palette, &self.strings)
+                    })
+                    .inner;
+                if let Some(err) = failure {
+                    warn!(error = %err, "the accounts could not be opened");
+                    page.show_error(NOT_OPENED.to_owned());
+                }
+                match action {
+                    Some(PasscodeLockAction::Unlock) => is_unlocked = true,
+                    Some(PasscodeLockAction::RequestLogout) => *asks_logout = true,
+                    None => {}
+                }
+                if *asks_logout {
+                    let pressed = confirm_box(
+                        ctx,
+                        "start_logout",
+                        "",
+                        &tg_lang::tr::lng_sure_logout(),
+                        BoxButton::attention(tg_lang::tr::lng_settings_logout()),
+                        |_| {},
+                        &self.theme_manager,
+                    );
+                    *asks_logout = pressed == Pressed::Nothing;
+                    if pressed == Pressed::Button(0) {
+                        match manager.reset_with_forgotten_passcode() {
+                            Ok(()) => is_unlocked = true,
+                            Err(err) => {
+                                warn!(error = %err, "could not log out without the passcode");
+                                page.show_error(tg_lang::hardcoded::server_error().to_owned());
+                            }
+                        }
+                    }
+                }
             }
             LivePhase::Intro(intro_phase) if intro_phase.is_locked() => {
                 if let Some(host) = intro_phase.background_host.as_mut() {
@@ -2428,31 +2623,12 @@ impl LiveAppHost {
                 let idle = intro_phase.auto_lock.idle(ctx, now);
                 intro_phase.lock_when_idle(idle, now, ctx);
                 let palette = Palette::from_theme_manager(&self.theme_manager);
+                let mut others = None;
                 if let Some(bg) = intro_phase.background_host.as_mut() {
+                    others = Some(bg.active_slot());
                     if let Some(target_slot) = bg.poll_background_only(ctx) {
                         cancel_add_account_to_slot = Some(target_slot);
                     }
-                    let back_label = format!("Back to {}", bg.active_display_name());
-                    egui::Panel::top("tg_add_account_cancel_bar")
-                        .frame(
-                            Frame::NONE
-                                .fill(palette.window_bg_over)
-                                .inner_margin(egui::Margin::symmetric(12, 6)),
-                        )
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if tg_app_core::ui_icons::back_button(ui, &back_label).clicked() {
-                                    cancel_add_account_to_slot =
-                                        intro_phase.return_to_slot.or(Some(bg.active_slot()));
-                                }
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(tg_lang::tr::lng_menu_add_account())
-                                        .size(13.0)
-                                        .color(palette.window_sub_text_fg),
-                                );
-                            });
-                        });
                 }
                 let mut open_proxy_settings = false;
                 CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
@@ -2471,6 +2647,9 @@ impl LiveAppHost {
                             password_news = intro_phase.intro.take_password_news();
                         }
                         Some(IntroAction::OpenSettings) => open_proxy_settings = true,
+                        Some(IntroAction::LeaveLogin) => {
+                            cancel_add_account_to_slot = intro_phase.return_to_slot.or(others);
+                        }
                         None => {}
                     }
                 });
@@ -2533,8 +2712,8 @@ impl LiveAppHost {
             return;
         }
 
-        if let Some(passcode) = unlocked_passcode {
-            self.try_unlock_passcode(&passcode);
+        if is_unlocked {
+            self.open_after_passcode();
             ctx.request_repaint();
             return;
         }
@@ -2583,6 +2762,11 @@ impl LiveAppHost {
             MultiAccountFrameAction::LogoutAccount(slot) => {
                 // "Log out" on the lock over the page of a second login.
                 self.cancel_add_account(slot);
+                if let LivePhase::Active(active) = &mut self.phase
+                    && let Some(ws) = active.host.active_workspace_mut()
+                {
+                    self.logs_out_everyone = ws.controller_mut().take_forgot_passcode();
+                }
                 self.perform_logout(slot);
                 ctx.request_repaint();
             }
@@ -2661,62 +2845,29 @@ impl LiveAppHost {
         }
     }
 
-    fn try_unlock_passcode(&mut self, passcode: &str) {
+    /// The accounts are open: goes on from the page of the passcode.
+    fn open_after_passcode(&mut self) {
         let placeholder = LivePhase::BootstrapError {
             message: String::new(),
         };
         let prev = std::mem::replace(&mut self.phase, placeholder);
-        let LivePhase::PasscodeRequired {
-            rt,
-            mut manager,
-            mut tries,
-            ..
-        } = prev
-        else {
+        let LivePhase::PasscodeRequired { rt, manager, .. } = prev else {
             self.phase = prev;
             return;
         };
-        let now = crate::clock::now();
-        if passcode.is_empty() || !tries.can_try(now) {
-            let error = (!passcode.is_empty()).then(tg_lang::tr::lng_flood_error);
-            self.phase = LivePhase::PasscodeRequired {
-                rt,
-                manager,
-                passcode_input: passcode.to_owned(),
-                error,
-                tries,
-            };
-            return;
-        }
-
-        match manager.unlock(passcode.as_bytes()) {
-            Ok(()) => {
-                self.phase = build_phase_after_unlock(
-                    self.egui_ctx.clone(),
-                    &self.settings,
-                    self.settings_path.clone(),
-                    &self.update_snapshot,
-                    rt,
-                    *manager,
-                );
-                self.sync_window_hwnd_to_phase();
-                if let LivePhase::Active(active) = &mut self.phase {
-                    active.host.set_native_hwnd(self.native_hwnd);
-                    if let Some(ref helper_path) = self.widget_helper_path {
-                        active.host.set_widget_helper_path(helper_path.clone());
-                    }
-                }
-            }
-            Err(err) => {
-                tries.count = tries.count.saturating_add(1);
-                tries.last = Some(now);
-                self.phase = LivePhase::PasscodeRequired {
-                    rt,
-                    manager,
-                    passcode_input: String::new(),
-                    error: Some(err.to_string()),
-                    tries,
-                };
+        self.phase = build_phase_after_unlock(
+            self.egui_ctx.clone(),
+            &self.settings,
+            self.settings_path.clone(),
+            &self.update_snapshot,
+            rt,
+            *manager,
+        );
+        self.sync_window_hwnd_to_phase();
+        if let LivePhase::Active(active) = &mut self.phase {
+            active.host.set_native_hwnd(self.native_hwnd);
+            if let Some(ref helper_path) = self.widget_helper_path {
+                active.host.set_widget_helper_path(helper_path.clone());
             }
         }
     }
@@ -2749,6 +2900,7 @@ impl LiveAppHost {
                 let mut intro = IntroWidget::with_rpc_client(credentials, bridged_rpc);
                 intro.set_passkey_window_hwnd(self.window_hwnd);
                 intro.disable_language_link();
+                intro.begin_second_login();
                 let mut shim = IntroStatusShim::default();
                 if let Some(enabled) =
                     with_manager(&active.manager, |mgr| mgr.proxy_settings().is_enabled())
@@ -2898,13 +3050,13 @@ impl LiveAppHost {
                 Some(Err(err)) => {
                     warn!(error = %err, "complete_login failed after IntroWidget authorization");
                     self.phase = LivePhase::BootstrapError {
-                        message: format!("Failed to persist signed-in session to tdata: {err}"),
+                        message: NOT_SAVED.to_owned(),
                     };
                     return;
                 }
                 None => {
                     self.phase = LivePhase::BootstrapError {
-                        message: "AccountManager unavailable after login.".to_owned(),
+                        message: NOT_SAVED.to_owned(),
                     };
                     return;
                 }
@@ -2913,7 +3065,7 @@ impl LiveAppHost {
         let user_id = UserId::from_tl(user.id);
         let Some((rpc, is_test_mode)) = acc_info else {
             self.phase = LivePhase::BootstrapError {
-                message: "Active account slot missing after login.".to_owned(),
+                message: NOT_SAVED.to_owned(),
             };
             return;
         };
@@ -2926,8 +3078,9 @@ impl LiveAppHost {
         ) {
             Ok(r) => Arc::new(r),
             Err(err) => {
+                warn!(error = %err, "the session could not be started");
                 self.phase = LivePhase::BootstrapError {
-                    message: format!("Failed to start live SessionRuntime: {err}"),
+                    message: NOT_OPENED.to_owned(),
                 };
                 return;
             }
@@ -3051,7 +3204,7 @@ impl LiveAppHost {
 
         let Some(mut manager) = take_manager(&active.manager) else {
             self.phase = LivePhase::BootstrapError {
-                message: "Could not reclaim AccountManager during logout.".to_owned(),
+                message: "The log out did not come to an end. Start Rustgram again.".to_owned(),
             };
             return;
         };
@@ -3100,7 +3253,7 @@ impl LiveAppHost {
         } = *leaving;
         let Ok(mut manager) = answer else {
             self.phase = LivePhase::BootstrapError {
-                message: "Could not reclaim AccountManager during logout.".to_owned(),
+                message: "The log out did not come to an end. Start Rustgram again.".to_owned(),
             };
             return true;
         };
@@ -3122,7 +3275,12 @@ impl LiveAppHost {
             crate::live::export::sync_live_export_hooks(self.egui_ctx.as_ref(), mode, next_session);
             crate::live::themes::sync_live_themes_hooks(self.egui_ctx.as_ref(), next_session);
             self.phase = LivePhase::Active(active);
+            if self.logs_out_everyone {
+                self.perform_logout(target_slot);
+                return !matches!(self.phase, LivePhase::LoggingOut(_));
+            }
         } else {
+            self.logs_out_everyone = false;
             drop(active.host);
             self.phase = build_phase_after_unlock(
                 self.egui_ctx.clone(),
@@ -3148,14 +3306,13 @@ fn sync_host_premium_to_manager(host: &MultiAccountWorkspaceHost, manager: &mut 
 
 fn format_missing_credentials_message(reason: &str) -> String {
     format!(
-        "Rustgram was started in live mode (`--live` / `RUSTGRAM_LIVE=1`), but Telegram API \
-         credentials could not be loaded ({reason}).\n\n\
-         This build has no built-in API credentials. Please obtain your own `api_id` \
-         and `api_hash` from https://my.telegram.org and set both environment variables before \
-         launching live mode:\n\n\
+        "Telegram gives every program two keys of its own, and this build came without them \
+         ({reason}).\n\n\
+         A download from the releases page has them. For a build of your own get `api_id` and \
+         `api_hash` at https://my.telegram.org and set these variables before the start:\n\n\
            {ENV_API_ID}=<your_numeric_api_id>\n\
            {ENV_API_HASH}=<your_api_hash>\n\n\
-         Or launch with `--demo` to run the offline demo mode."
+         `--demo` shows the program without an account."
     )
 }
 
@@ -3202,9 +3359,8 @@ fn prepare_account_manager(
     {
         Ok(rt) => rt,
         Err(err) => {
-            return PreparedAccountManager::Failed(format!(
-                "Failed to start async Tokio runtime: {err}"
-            ));
+            warn!(error = %err, "the runtime could not be started");
+            return PreparedAccountManager::Failed(NOT_OPENED.to_owned());
         }
     };
     crate::startup::profiler::mark("live_tokio_rt");
@@ -3213,9 +3369,8 @@ fn prepare_account_manager(
     let mut manager = match AccountManager::open(opts) {
         Ok(m) => m,
         Err(err) => {
-            return PreparedAccountManager::Failed(format!(
-                "Failed to open tdata working directory: {err}"
-            ));
+            warn!(error = %err, "tdata could not be opened");
+            return PreparedAccountManager::Failed(NO_FOLDER.to_owned());
         }
     };
     crate::startup::profiler::mark("live_account_manager_open");
@@ -3232,10 +3387,14 @@ fn prepare_account_manager(
                     early_runtimes,
                 }
             }
-            Err(err) => PreparedAccountManager::Failed(format!("Failed to unlock tdata: {err}")),
+            Err(err) => {
+                warn!(error = %err, "tdata could not be unlocked");
+                PreparedAccountManager::Failed(NOT_OPENED.to_owned())
+            }
         },
         Err(err) => {
-            PreparedAccountManager::Failed(format!("Failed to inspect tdata passcode state: {err}"))
+            warn!(error = %err, "it is not known whether tdata has a passcode");
+            PreparedAccountManager::Failed(NOT_OPENED.to_owned())
         }
     }
 }
@@ -3248,13 +3407,19 @@ fn finish_account_manager_phase(
 ) -> LivePhase {
     match prepared {
         PreparedAccountManager::Failed(message) => LivePhase::BootstrapError { message },
-        PreparedAccountManager::PasscodeRequired { rt, manager } => LivePhase::PasscodeRequired {
-            rt,
-            manager: Box::new(manager),
-            passcode_input: String::new(),
-            error: None,
-            tries: BadTries::default(),
-        },
+        PreparedAccountManager::PasscodeRequired { rt, manager } => {
+            let mut page = PasscodeLockWidget::at_start();
+            page.set_system_unlock_enabled(manager.core_settings().system_unlock_enabled);
+            page.set_windows_hello_verifier(Some(Arc::new(
+                tg_platform::windows_hello::WinRtWindowsHelloVerifier::new(),
+            )));
+            LivePhase::PasscodeRequired {
+                rt,
+                manager: Box::new(manager),
+                page: Box::new(page),
+                asks_logout: false,
+            }
+        }
         PreparedAccountManager::Unlocked {
             rt,
             manager,
@@ -3388,7 +3553,7 @@ fn build_phase_after_unlock_with(
 ) -> LivePhase {
     let Some(active_index) = manager.active_index() else {
         return LivePhase::BootstrapError {
-            message: "No active account slot found in tdata.".to_owned(),
+            message: NOT_OPENED.to_owned(),
         };
     };
 
@@ -3445,10 +3610,9 @@ fn build_phase_after_unlock_with(
             let runtime = match started {
                 Ok(r) => r,
                 Err(err) => {
+                    warn!(slot, error = %err, "the session could not be started");
                     return LivePhase::BootstrapError {
-                        message: format!(
-                            "Failed to start live SessionRuntime for slot {slot}: {err}"
-                        ),
+                        message: NOT_OPENED.to_owned(),
                     };
                 }
             };
@@ -3516,6 +3680,7 @@ fn build_phase_after_unlock_with(
         crate::live::export::sync_live_export_hooks(egui_ctx.as_ref(), mode, active_session);
         crate::live::themes::sync_live_themes_hooks(egui_ctx.as_ref(), active_session);
 
+        destroy_stale_keys(&rt, &manager_slot);
         return LivePhase::Active(Box::new(LiveActivePhase {
             rt,
             manager: manager_slot,
@@ -3533,7 +3698,7 @@ fn build_phase_after_unlock_with(
 
     let Some(account) = manager.account(active_index) else {
         return LivePhase::BootstrapError {
-            message: format!("Account slot {active_index} is missing."),
+            message: NOT_OPENED.to_owned(),
         };
     };
 
@@ -3543,9 +3708,11 @@ fn build_phase_after_unlock_with(
     let mut shim = IntroStatusShim::default();
     let initial_proxy_enabled = manager.proxy_settings().is_enabled();
     shim.set_proxy_enabled(initial_proxy_enabled);
+    let manager_slot: ManagerSlot = Arc::new(Mutex::new(Some(manager)));
+    destroy_stale_keys(&rt, &manager_slot);
     LivePhase::Intro(Box::new(LiveIntroPhase {
         rt,
-        manager: Arc::new(Mutex::new(Some(manager))),
+        manager: manager_slot,
         active_index,
         intro,
         shim,
@@ -3592,10 +3759,14 @@ fn render_status_screen(
                                 );
                                 ui.add_space(18.0);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("Quit").clicked() {
+                                    if ui.button(tg_lang::tr::lng_quit_from_tray()).clicked() {
                                         tg_app_media::tray::window_close::request_quit(ui.ctx());
                                     }
-                                    if show_retry && ui.button("Retry").clicked() {
+                                    if show_retry
+                                        && ui
+                                            .button(tg_lang::tr::lng_bot_download_retry())
+                                            .clicked()
+                                    {
                                         *retry_clicked = true;
                                     }
                                 });
@@ -3603,71 +3774,6 @@ fn render_status_screen(
                         });
                 },
             );
-        });
-}
-
-fn render_passcode_unlock_screen(
-    ui: &mut Ui,
-    palette: &Palette,
-    passcode_input: &mut String,
-    error: Option<&str>,
-    submitted: &mut Option<String>,
-) {
-    CentralPanel::default()
-        .frame(Frame::NONE.fill(palette.window_bg))
-        .show(ui, |ui| {
-            ui.with_layout(Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-                Frame::NONE
-                    .fill(palette.window_bg_over)
-                    .stroke(Stroke::new(1.0, palette.divider))
-                    .corner_radius(10.0)
-                    .inner_margin(24.0)
-                    .show(ui, |ui| {
-                        ui.set_max_width(380.0);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("Enter Local Passcode")
-                                    .size(19.0)
-                                    .strong()
-                                    .color(palette.window_fg),
-                            );
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(
-                                    "Your saved live session in tdata is protected by a local passcode.",
-                                )
-                                .size(13.0)
-                                .color(palette.window_sub_text_fg),
-                            );
-                            ui.add_space(12.0);
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(passcode_input)
-                                    .password(true)
-                                    .hint_text("Passcode")
-                                    .desired_width(f32::INFINITY),
-                            );
-                            // `PasscodeLockWidget::setInnerFocus`.
-                            let entered = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if !entered && ui.memory(|m| m.focused()).is_none() {
-                                resp.request_focus();
-                            }
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if let Some(err) = error {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(err)
-                                        .size(12.5)
-                                        .color(Color32::from_rgb(0xE0, 0x52, 0x52)),
-                                );
-                            }
-                            ui.add_space(14.0);
-                            if ui.button("Unlock").clicked() || enter {
-                                *submitted = Some(passcode_input.clone());
-                            }
-                        });
-                    });
-            });
         });
 }
 

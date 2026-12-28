@@ -290,10 +290,12 @@ pub fn paint_round_video_inline(
     let circle = Rect::from_min_size(rect.min, Vec2::splat(side));
     let target_px = ((side * ctx.pixels_per_point()).round() as u32).clamp(64, 720);
 
+    // Under a cover nothing plays and nothing of it is seen (`Gif::draw` with `_spoiler`).
+    let covered = runtime.is_spoiler_hidden(msg_id);
     runtime.sync_round_video(msg_id, rv.duration_secs, now_ms);
     // A long one that autoplays does so from a stream (`Gif::autoplayEnabled` with
     // `canBeStreamed`): only the parts it shows are loaded, and only once it is on screen.
-    if runtime.round_autoplays_from_stream(msg_id) {
+    if !covered && runtime.round_autoplays_from_stream(msg_id) {
         let _ = runtime.stream_round(msg_id);
     }
     let phase = runtime.round_video_phase(msg_id);
@@ -302,15 +304,17 @@ pub fn paint_round_video_inline(
         RoundVideoPhase::SoundPlaying | RoundVideoPhase::SoundPaused
     );
     let (_, _, audio_progress, _, _) = runtime.audio_item_state(msg_id, AudioType::Voice);
-    let clip = runtime.round_clip_frame(&ctx, msg_id, target_px, sound, now_ms);
+    let clip = (!covered)
+        .then(|| runtime.round_clip_frame(&ctx, msg_id, target_px, sound, now_ms))
+        .flatten();
     let has_descriptor = runtime.descriptor(msg_id).is_some();
 
     // 1. Video frame, else the blurred thumbnail, else a plain plate.
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    let frame = clip
-        .as_ref()
-        .and_then(|c| c.texture.clone())
-        .or_else(|| runtime.round_thumb_texture(&ctx, msg_id, target_px));
+    let frame = clip.as_ref().and_then(|c| c.texture.clone()).or_else(|| {
+        let thumb = (!covered).then(|| runtime.round_thumb_texture(&ctx, msg_id, target_px));
+        thumb.flatten()
+    });
     if let Some(texture) = frame {
         ui.painter().image(texture.id(), circle, uv, Color32::WHITE);
     } else if has_descriptor {
@@ -416,6 +420,7 @@ pub fn paint_round_video_inline(
     // 3. Centre button: radial loader while downloading, play when autoplay is off.
     let center_rect = Rect::from_center_size(circle.center(), Vec2::splat(CENTER_BUTTON_SIZE));
     match phase {
+        _ if covered => {}
         RoundVideoPhase::NotLoaded => {
             ui.painter().circle_filled(
                 center_rect.center(),
@@ -547,7 +552,10 @@ pub fn paint_round_video_inline(
     }
     if resp.clicked() && !seeking {
         if spoiler_hidden {
-            runtime.reveal_spoiler(msg_id, now_secs);
+            // With a tag the click is for the question.
+            if runtime.cover_tag(msg_id).is_none() {
+                runtime.reveal_spoiler(msg_id, now_secs);
+            }
         } else if sound
             && in_band
             && let Some(pt) = pointer

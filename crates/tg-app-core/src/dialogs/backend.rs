@@ -583,6 +583,15 @@ impl ChatTypeFilter {
     }
 }
 
+/// The part of a chat a search looks in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SearchPlace {
+    /// A topic, or the comments under a post: the id of its first message (`top_msg_id`).
+    Thread(MsgId),
+    /// The messages saved from one chat (`saved_peer_id`).
+    Saved(PeerId),
+}
+
 /// Query parameters for [`DialogsBackend::search_dialogs`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchRequest {
@@ -594,6 +603,10 @@ pub struct SearchRequest {
     pub chat_type_filter: ChatTypeFilter,
     /// Optional peer restriction (e.g. searching inside one chat).
     pub in_peer: Option<PeerId>,
+    /// Only this part of [`Self::in_peer`].
+    pub place: Option<SearchPlace>,
+    /// Only messages of this sender in [`Self::in_peer`].
+    pub from: Option<PeerId>,
     /// True when searching inside the Archive folder.
     pub in_archive: bool,
     /// Optional tag filter (Saved Messages reaction/tag search).
@@ -674,6 +687,40 @@ pub struct MessageSearchResult {
     pub premium: bool,
     /// Emoji status of the chat, shown after its name.
     pub emoji_status_id: Option<u64>,
+    /// Who wrote it (`HistoryItem::displayFrom`), `None` for posts of a channel.
+    pub from: Option<FoundSender>,
+}
+
+/// The sender of a message that was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundSender {
+    /// The person, or the chat they write as.
+    pub peer_id: PeerId,
+    /// Their name.
+    pub name: String,
+    /// The colour of their picture without a photo.
+    pub color_index: u8,
+}
+
+impl MessageSearchResult {
+    /// The row of a search in one chat: it is about who wrote, for the chat is known
+    /// (`RowPainter::Paint(FakeRow)` with `searchInChat()`).
+    #[must_use]
+    pub fn in_its_chat(&self) -> Self {
+        let mut row = self.clone();
+        if let Some(from) = &self.from {
+            row.peer_id = from.peer_id;
+            row.peer_title.clone_from(&from.name);
+            row.color_index = from.color_index;
+            row.kind = DialogPeerKind::User;
+            row.special = SpecialRowKind::None;
+            row.sender_name = None;
+            row.verified = false;
+            row.premium = false;
+            row.emoji_status_id = None;
+        }
+        row
+    }
 }
 
 /// Top (frequently contacted) peer item shown in the horizontal `TopPeersStrip`.
@@ -941,6 +988,15 @@ pub trait DialogsBackend: Send {
     /// Removes a hashtag from recent hashtags.
     fn remove_recent_hashtag(&mut self, tag: &str);
 
+    /// A search in `peer_id` begins: what was found there before is asked for again.
+    fn forget_found_in(&self, _peer_id: PeerId) {}
+
+    /// The people of `peer_id` a search can be narrowed to, as far as they are known; the rest is
+    /// asked for in the background.
+    fn search_senders(&self, _peer_id: PeerId) -> Vec<(PeerId, String)> {
+        Vec::new()
+    }
+
     /// Returns available search tags (for Saved Messages tag filtering).
     fn search_tags(&self) -> Vec<SearchTagChip>;
 
@@ -1003,7 +1059,7 @@ pub trait DialogsBackend: Send {
     /// Enables or disables top-peers suggestions (`contacts.toggleTopPeers`,
     /// `data/components/top_peers.cpp:195-216`).
     fn toggle_top_peers(&mut self, _enabled: bool) -> Result<bool, String> {
-        Err("Toggling top peers is not supported by this backend.".to_owned())
+        Err("Toggling top peers is not available.".to_owned())
     }
 
     /// Returns whether top-peers suggestions are currently enabled.
@@ -1031,7 +1087,7 @@ pub trait DialogsBackend: Send {
     /// Hides a promoted / PSA peer from the dialog list (`help.hidePromoData`,
     /// `window/window_peer_menu.cpp:525-530`).
     fn hide_promo_data(&mut self, _peer_id: PeerId) -> Result<bool, String> {
-        Err("Hiding promo data is not supported by this backend.".to_owned())
+        Err("Hiding promo data is not available.".to_owned())
     }
 
     // -----------------------------------------------------------------------
@@ -1047,7 +1103,7 @@ pub trait DialogsBackend: Send {
     ///
     /// Returns `Ok(true)` if the dialog is now muted, `Ok(false)` if unmuted.
     fn mute_dialog_for(&mut self, _peer_id: PeerId, _seconds: i32) -> Result<bool, String> {
-        Err("Timed dialog mute is not supported by this backend.".to_owned())
+        Err("Timed dialog mute is not available.".to_owned())
     }
 
     /// Returns the active mute expiration Unix timestamp for `peer_id` (`Some(ts)` where `ts > 0`,
@@ -1070,7 +1126,7 @@ pub trait DialogsBackend: Send {
         _peer_id: PeerId,
         _enabled: bool,
     ) -> Result<bool, String> {
-        Err("Toggling per-chat notification sound is not supported by this backend.".to_owned())
+        Err("Toggling per-chat notification sound is not available.".to_owned())
     }
 
     /// Sets a per-chat notification tone (`Default`, `Silent`, local sound, or uploaded cloud
@@ -1081,7 +1137,7 @@ pub trait DialogsBackend: Send {
         _peer_id: PeerId,
         _sound: crate::notifications::settings::NotifySound,
     ) -> Result<(), String> {
-        Err("Setting per-chat notification tone is not supported by this backend.".to_owned())
+        Err("Setting per-chat notification tone is not available.".to_owned())
     }
 
     /// Returns `true` when `peer_id` carries `PeerBarSettings::REPORT_SPAM`, so the block
@@ -1100,7 +1156,7 @@ pub trait DialogsBackend: Send {
         _report_spam: bool,
         _delete_chat: bool,
     ) -> Result<(), String> {
-        Err("Blocking with report/delete options is not supported by this backend.".to_owned())
+        Err("Blocking with report/delete options is not available.".to_owned())
     }
 
     /// Deletes/leaves a conversation (`messages.deleteHistory` for DMs, `messages.deleteChatUser`
@@ -1108,7 +1164,7 @@ pub trait DialogsBackend: Send {
     /// channels), draining `AffectedHistory` pagination and removing the dialog locally
     /// (`ApiWrap::deleteConversation`, `window/window_peer_menu.cpp:2864`).
     fn delete_chat(&mut self, _peer_id: PeerId, _revoke: bool) -> Result<(), String> {
-        Err("Deleting chat is not supported by this backend.".to_owned())
+        Err("Deleting chat is not available.".to_owned())
     }
 
     /// Clears the history with `peer_id` (`ApiWrap::clearHistory`), also for the other side or
@@ -1163,6 +1219,6 @@ pub trait DialogsBackend: Send {
     /// Unblocks `peer_id` (`contacts.unblock`) and, when `peer_id` is a non-support bot, sends
     /// `/start` (`PeerMenuUnblockUserWithBotRestart`, `window/window_peer_menu.cpp:2879-2887`).
     fn unblock_and_restart_bot(&mut self, _peer_id: PeerId) -> Result<(), String> {
-        Err("Unblocking and restarting bot is not supported by this backend.".to_owned())
+        Err("Unblocking and restarting bot is not available.".to_owned())
     }
 }

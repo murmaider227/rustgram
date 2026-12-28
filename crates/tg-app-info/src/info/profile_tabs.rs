@@ -1,34 +1,27 @@
 //! Extended Profile tabs for `InfoSection`:
 //! - Profile Stories / Albums (`info/stories/*`, `stories.getPinnedStories` / `getStoriesArchive` / albums)
-//! - Peer Gifts (`info/peer_gifts/*`, reusing `tg-payments` `star_gifts` models & `payments/ui_helpers` artwork)
 //! - Saved Music on Profile (`info/saved/info_saved_music*`, `users.getSavedMusic` / `account.saveMusic`)
 //!
 //! Port origin: `Telegram/SourceFiles/info/stories/info_stories_widget.cpp`,
 //! `Telegram/SourceFiles/info/stories/info_stories_inner_widget.cpp`,
 //! `Telegram/SourceFiles/info/stories/info_stories_albums.cpp`,
-//! `Telegram/SourceFiles/info/peer_gifts/info_peer_gifts_widget.cpp`,
-//! `Telegram/SourceFiles/info/peer_gifts/info_peer_gifts_collections.cpp`,
 //! and `Telegram/SourceFiles/info/saved/info_saved_music_widget.cpp`.
 
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Role, Sense, Stroke, Ui, Vec2,
     WidgetInfo,
 };
-use tg_payments::star_gifts::{PeerGiftsFilter, SavedStarGiftId};
 use tg_ui::fonts::{family_regular, family_semibold, font_id_from_style};
 use tg_ui::stand_in::{Colors, InputFieldStyle};
 use tg_ui::tg_style::st;
 use tg_ui::widgets::input_field::InputField;
 
-use crate::info::backend::{
-    ProfilePeerGiftsPage, ProfileStoriesPage, ProfileStoryAlbum, STILL_LOADING, SavedMusicTrack,
-};
+use crate::info::backend::{ProfileStoriesPage, ProfileStoryAlbum, STILL_LOADING, SavedMusicTrack};
 pub use crate::info::birthday_effect::{
     BIRTHDAY_EFFECT_DURATION_SECS, CONFETTI_PALETTE, ProfileBirthdayEffect, birthday_age,
     current_local_ymd, is_birthday_today,
 };
 use crate::info::values::{format_duration, format_file_size};
-use crate::payments::ui_helpers::format_unix_datetime;
 use tg_app_core::stand_in::types::PeerId;
 
 /// What is in the place of a list that is not here: `why` is the error of the backend.
@@ -109,7 +102,12 @@ impl ProfileStoriesSection {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(12.0);
-                if tab_pill(ui, "All Stories", selected_album.is_none(), colors) {
+                if tab_pill(
+                    ui,
+                    &tg_lang::tr::lng_stories_album_all(),
+                    selected_album.is_none(),
+                    colors,
+                ) {
                     action = Some(ProfileStoriesAction::SelectAlbum(None));
                 }
                 for album in albums {
@@ -196,22 +194,22 @@ impl ProfileStoriesSection {
 
                 // Top-left pinned badge
                 if story.pinned {
+                    let text = ui.painter().layout_no_wrap(
+                        tg_lang::tr::lng_sr_chat_pinned(),
+                        FontId::new(9.5, family_semibold()),
+                        Color32::WHITE,
+                    );
                     let badge = Rect::from_min_size(
                         Pos2::new(tile.left() + 5.0, tile.top() + 5.0),
-                        Vec2::new(38.0, 16.0),
+                        Vec2::new(text.size().x + 10.0, 16.0),
                     );
                     ui.painter().rect_filled(
                         badge,
                         CornerRadius::same(4),
                         Color32::from_rgba_unmultiplied(0, 0, 0, 130),
                     );
-                    ui.painter().text(
-                        badge.center(),
-                        Align2::CENTER_CENTER,
-                        "PIN",
-                        FontId::new(9.5, family_semibold()),
-                        Color32::WHITE,
-                    );
+                    let at = badge.center() - text.size() / 2.0;
+                    ui.painter().galley(at, text, Color32::WHITE);
                 }
 
                 // Top-right video duration pill
@@ -280,245 +278,7 @@ impl ProfileStoriesSection {
 }
 
 // =============================================================================
-// 2. Peer Gifts (`info/peer_gifts/*`, reusing tg-payments & payments/ui_helpers)
-// =============================================================================
-
-/// User-triggered actions emitted by [`PeerGiftsSection::show`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PeerGiftsAction {
-    /// Toggle whether a saved gift is hidden (`unsave = true`) or displayed (`unsave = false`).
-    ToggleVisibility {
-        /// Message ID (user gift) or `0`.
-        msg_id: i32,
-        /// Saved ID (channel gift) or gift ID.
-        saved_id: u64,
-        /// New hidden/unsaved state.
-        unsave: bool,
-    },
-    /// Toggle channel Star Gift notifications (`payments.toggleChatStarGiftNotifications`,
-    /// `info_peer_gifts_widget.cpp:2639-2666`).
-    ToggleNotifications(bool),
-}
-
-/// Renders the Profile Peer Gifts tab (`info/peer_gifts/*`), reusing `tg_payments::star_gifts`
-/// models and `payments::ui_helpers::paint_gift_artwork`.
-pub struct PeerGiftsSection;
-
-impl PeerGiftsSection {
-    /// Renders collection chips, filter checkboxes, 3-column Star Gifts grid, and selected gift detail bar.
-    #[allow(clippy::too_many_arguments)]
-    pub fn show(
-        ui: &mut Ui,
-        peer_id: PeerId,
-        can_manage: bool,
-        filter: &mut PeerGiftsFilter,
-        selected_gift_id: &mut Option<u64>,
-        page: &ProfilePeerGiftsPage,
-        colors: &dyn Colors,
-    ) -> Option<PeerGiftsAction> {
-        Self::show_with_notifications(
-            ui,
-            peer_id,
-            can_manage,
-            None,
-            filter,
-            selected_gift_id,
-            page,
-            None,
-            colors,
-        )
-    }
-
-    /// Renders Peer Gifts with an optional channel gift notifications checkbox
-    /// (`setupNotifyCheckbox` in `info_peer_gifts_widget.cpp:2639-2666`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn show_with_notifications(
-        ui: &mut Ui,
-        peer_id: PeerId,
-        can_manage: bool,
-        notify_enabled: Option<bool>,
-        filter: &mut PeerGiftsFilter,
-        selected_gift_id: &mut Option<u64>,
-        page: &ProfilePeerGiftsPage,
-        missing: Option<&str>,
-        colors: &dyn Colors,
-    ) -> Option<PeerGiftsAction> {
-        let mut action = None;
-        let width = ui.available_width().max(220.0);
-
-        // Channel Star Gift notifications bar (`setupNotifyCheckbox`, `info_peer_gifts_widget.cpp:2639`).
-        if let Some(mut notify) = notify_enabled {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                let lbl = tg_lang::tr::lng_peer_gifts_notify();
-                if ui.checkbox(&mut notify, lbl).changed() {
-                    action = Some(PeerGiftsAction::ToggleNotifications(notify));
-                }
-            });
-        }
-
-        // 1. Gift Collections strip (`info_peer_gifts_collections.cpp`)
-        if !page.collections.is_empty() {
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(12.0);
-                if tab_pill(
-                    ui,
-                    &format!("All Gifts ({})", page.total_count),
-                    filter.collection_id.is_none(),
-                    colors,
-                ) {
-                    filter.collection_id = None;
-                }
-                for col in &page.collections {
-                    let lbl = format!("{} ({})", col.title, col.count);
-                    if tab_pill(ui, &lbl, filter.collection_id == Some(col.id), colors) {
-                        filter.collection_id = Some(col.id);
-                    }
-                }
-            });
-        }
-
-        // 2. `PeerGiftsFilter` controls (sort by value / hide unlimited / hide hidden)
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(12.0);
-            ui.checkbox(&mut filter.sort_by_value, "Sort by Value");
-            ui.checkbox(&mut filter.skip_unlimited, "Hide Unlimited");
-            ui.checkbox(&mut filter.skip_unsaved, "Displayed Only");
-        });
-
-        ui.add_space(8.0);
-
-        // The gifts from before stay until the ones for the new filter are here.
-        if let Some(why) = missing {
-            show_missing(ui, why, "The gifts could not be loaded.", colors);
-            if page.gifts.is_empty() {
-                return action;
-            }
-        }
-        if page.gifts.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(
-                    egui::RichText::new("No Star Gifts match the current filter.")
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("windowSubTextFg")),
-                );
-            });
-            return action;
-        }
-
-        // 3. 3-column grid of `GiftButtonMode::Minimal` cards (`info_peer_gifts_common.cpp`).
-        let skip = crate::payments::gift_card::GIFT_BOX_GIFT_SKIP;
-        let pad_x = crate::payments::gift_card::GIFT_BOX_PADDING[0];
-        let cols = crate::payments::gift_card::GIFTS_PER_ROW;
-        let cell_w = ((width - pad_x * 2.0 - skip.x * (cols as f32 - 1.0)) / cols as f32)
-            .floor()
-            .max(76.0);
-        let cell_h = crate::payments::gift_card::GIFT_BOX_GIFT_SMALL;
-        let card_bg = colors.color("windowBg");
-
-        for row_items in page.gifts.chunks(cols) {
-            let (row_rect, _) =
-                ui.allocate_exact_size(Vec2::new(width, cell_h + skip.y), Sense::hover());
-            for (c_idx, item) in row_items.iter().enumerate() {
-                let x = row_rect.left() + pad_x + c_idx as f32 * (cell_w + skip.x);
-                let card =
-                    Rect::from_min_size(Pos2::new(x, row_rect.top()), Vec2::new(cell_w, cell_h));
-                let is_selected = *selected_gift_id == Some(item.saved.copy_key());
-                let spec = crate::payments::gift_card::profile_gift_card_spec(item);
-                let resp = crate::payments::gift_card::gift_card(
-                    ui,
-                    card,
-                    ui.make_persistent_id(("peer_gift_card", peer_id.0, item.saved.copy_key())),
-                    &spec,
-                    card_bg,
-                );
-                if resp.clicked() {
-                    *selected_gift_id = if is_selected {
-                        None
-                    } else {
-                        Some(item.saved.copy_key())
-                    };
-                }
-            }
-        }
-
-        // 4. Inline selected gift detail summary card
-        if let Some(sel_id) = *selected_gift_id
-            && let Some(item) = page.gifts.iter().find(|g| g.saved.copy_key() == sel_id)
-        {
-            ui.add_space(8.0);
-            egui::Frame::NONE
-                .fill(colors.color("windowBgOver"))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_min_width((width - 48.0).max(160.0));
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(&item.title)
-                                .font(font_id_from_style(st::semibold_font))
-                                .color(colors.color("windowFg")),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(format_unix_datetime(item.saved.date))
-                                    .font(FontId::new(11.0, family_regular()))
-                                    .color(colors.color("windowSubTextFg")),
-                            );
-                        });
-                    });
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "From: {} · Lifecycle: {:?}",
-                            item.sender_name,
-                            item.saved.lifecycle_state()
-                        ))
-                        .font(FontId::new(11.5, family_regular()))
-                        .color(colors.color("windowSubTextFg")),
-                    );
-                    if !item.saved.message.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(format!("\"{}\"", item.saved.message))
-                                .font(font_id_from_style(st::normal_font))
-                                .color(colors.color("windowFg")),
-                        );
-                    }
-                    if can_manage {
-                        ui.add_space(8.0);
-                        let toggle_lbl = if item.saved.hidden {
-                            "Show on Profile"
-                        } else {
-                            "Hide from Profile"
-                        };
-                        if ui.button(toggle_lbl).clicked() {
-                            let (msg_id, saved_id) = match item.saved.manage_id {
-                                Some(SavedStarGiftId::User(mid)) => {
-                                    (mid.0 as i32, item.saved.info.id)
-                                }
-                                Some(SavedStarGiftId::Chat { saved_id, .. }) => (0, saved_id),
-                                _ => (0, item.saved.info.id),
-                            };
-                            action = Some(PeerGiftsAction::ToggleVisibility {
-                                msg_id,
-                                saved_id,
-                                unsave: !item.saved.hidden,
-                            });
-                        }
-                    }
-                });
-        }
-
-        action
-    }
-}
-
-// =============================================================================
-// 3. Saved Music on Profile (`info/saved/info_saved_music*`)
+// 2. Saved Music on Profile (`info/saved/info_saved_music*`)
 // =============================================================================
 
 /// User-triggered actions emitted by [`SavedMusicSection::show`].
@@ -668,9 +428,9 @@ impl SavedMusicSection {
                     Vec2::new(68.0, 26.0),
                 );
                 let btn_lbl = if track.saved_on_profile {
-                    "Remove"
+                    &tg_lang::tr::lng_box_remove()
                 } else {
-                    "Save"
+                    &tg_lang::tr::lng_settings_save()
                 };
                 let btn_resp = ui.interact(
                     btn_rect,

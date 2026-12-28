@@ -4,7 +4,10 @@
 
 use tg_lang::tr;
 
-use super::{ApiFailure, LimitBoxKind, UserFacingError, error_type_toast, refused_text, silent};
+use super::{
+    ApiFailure, LimitBoxKind, UserFacingError, error_type_toast, refused_text, server_refusal,
+    silent,
+};
 
 fn toast(text: String) -> UserFacingError {
     UserFacingError::Toast(text)
@@ -20,7 +23,7 @@ fn inform(text: String) -> UserFacingError {
 fn flood_or_error_type(failure: &ApiFailure) -> UserFacingError {
     match failure.rpc() {
         Some(rpc) if rpc.is_flood_error() => toast(tr::lng_flood_error()),
-        Some(rpc) if !rpc.is_ignored() => toast(rpc.name.clone()),
+        Some(rpc) if !rpc.is_ignored() => toast(server_refusal(&rpc.name)),
         _ => UserFacingError::Silent,
     }
 }
@@ -262,31 +265,41 @@ pub fn send_payment_form(raw: &str) -> UserFacingError {
     };
     toast(match id {
         "INVOICE_ALREADY_PAID" => tr::lng_payments_already_paid(),
-        "PAYMENT_FAILED" => tr::lng_payments_payment_failed(),
-        "BOT_PRECHECKOUT_FAILED" => tr::lng_payments_precheckout_failed(),
-        "BOT_PRECHECKOUT_TIMEOUT" => tr::lng_payments_precheckout_timeout(),
-        "REQUESTED_INFO_INVALID"
+        "PAYMENT_FAILED"
+        | "REQUESTED_INFO_INVALID"
         | "SHIPPING_OPTION_INVALID"
         | "PAYMENT_CREDENTIALS_INVALID"
-        | "PAYMENT_CREDENTIALS_ID_INVALID" => format!(
-            "{}\nError: {id}. Your card has not been billed.",
-            tr::lng_payments_payment_failed()
-        ),
-        _ => format!("Error: {id}"),
+        | "PAYMENT_CREDENTIALS_ID_INVALID" => tr::lng_payments_payment_failed(),
+        "BOT_PRECHECKOUT_FAILED" => tr::lng_payments_precheckout_failed(),
+        "BOT_PRECHECKOUT_TIMEOUT" => tr::lng_payments_precheckout_timeout(),
+        _ => server_refusal(id),
     })
 }
 
 /// `payments.validateRequestedInfo` (`payments/payments_checkout_process.cpp:489-535`). Field
-/// errors highlight fields in tdesktop; here they show `Error: <id>`.
+/// errors highlight fields in tdesktop; here they name the field.
 #[must_use]
 pub fn validate_requested_info(raw: &str) -> UserFacingError {
     let failure = ApiFailure::parse("payments.validateRequestedInfo", raw);
-    match failure.error_type() {
-        Some("SHIPPING_BOT_TIMEOUT") => toast("Error: Bot Timeout!".to_owned()),
-        Some("SHIPPING_NOT_AVAILABLE") => toast(tr::lng_payments_shipping_not_available()),
-        Some(id) => toast(format!("Error: {id}")),
-        None => UserFacingError::Silent,
-    }
+    let field = match failure.error_type() {
+        Some("SHIPPING_BOT_TIMEOUT") => {
+            return toast("The shop did not answer. Try again.".to_owned());
+        }
+        Some("SHIPPING_NOT_AVAILABLE") => return toast(tr::lng_payments_shipping_not_available()),
+        Some("REQ_INFO_NAME_INVALID") => tr::lng_payments_info_name(),
+        Some("REQ_INFO_EMAIL_INVALID") => tr::lng_payments_info_email(),
+        Some("REQ_INFO_PHONE_INVALID") => tr::lng_payments_info_phone(),
+        Some("ADDRESS_STREET_LINE1_INVALID") => tr::lng_payments_address_street1(),
+        Some("ADDRESS_CITY_INVALID") => tr::lng_payments_address_city(),
+        Some("ADDRESS_STATE_INVALID") => tr::lng_payments_address_state(),
+        Some("ADDRESS_COUNTRY_INVALID") => tr::lng_payments_address_country(),
+        Some("ADDRESS_POSTCODE_INVALID") => tr::lng_payments_address_postcode(),
+        Some(id) => return toast(server_refusal(id)),
+        None => return UserFacingError::Silent,
+    };
+    toast(format!(
+        "The shop does not take what is in this field: {field}."
+    ))
 }
 
 /// `payments.getPaymentForm` and the other payment screens' loads
@@ -296,7 +309,7 @@ pub fn load_payment_screen(raw: &str) -> UserFacingError {
     let failure = ApiFailure::parse("payments.getPaymentForm", raw);
     match failure.error_type() {
         Some("INVOICE_ALREADY_PAID") => toast(tr::lng_payments_already_paid()),
-        Some(id) => toast(format!("Error: {id}")),
+        Some(id) => toast(server_refusal(id)),
         None => UserFacingError::Silent,
     }
 }
@@ -322,7 +335,7 @@ pub fn call_error(error_type: &str, user: &str) -> UserFacingError {
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
             {
-                inform(name.to_owned())
+                inform(server_refusal(name))
             } else {
                 UserFacingError::Silent
             }
@@ -350,7 +363,7 @@ pub fn join_group_call(raw: &str) -> UserFacingError {
         Some("GROUPCALL_FORBIDDEN" | "GROUPCALL_INVALID") => {
             toast(tr::lng_confcall_not_accessible())
         }
-        Some(name) => toast(name.to_owned()),
+        Some(name) => toast(server_refusal(name)),
         None => UserFacingError::Silent,
     }
 }
@@ -363,7 +376,7 @@ pub fn business_auto_message(raw: &str) -> UserFacingError {
     match failure.error_type() {
         Some("BUSINESS_RECIPIENTS_EMPTY") => toast(tr::lng_greeting_recipients_empty()),
         Some("SHORTCUT_INVALID") | None => UserFacingError::Silent,
-        Some(name) => toast(name.to_owned()),
+        Some(name) => toast(server_refusal(name)),
     }
 }
 
@@ -398,7 +411,7 @@ pub fn rename_quick_reply(raw: &str) -> UserFacingError {
     match failure.error_type() {
         Some("SHORTCUT_OCCUPIED") => toast(tr::lng_replies_error_occupied()),
         Some("SHORTCUT_ID_INVALID") | None => UserFacingError::Silent,
-        Some(name) => toast(name.to_owned()),
+        Some(name) => toast(server_refusal(name)),
     }
 }
 

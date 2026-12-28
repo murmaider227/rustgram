@@ -31,7 +31,8 @@ use tg_payments::star_gift_auctions::{
     ActiveAuctionsSnapshot, GiftAuctionAcquiredGift, GiftAuctionState, acquired_gifts_from_tl,
     active_auctions_from_tl, auction_state_from_tl, build_auction_bid_invoice,
     build_get_star_gift_active_auctions, build_get_star_gift_auction_acquired_gifts,
-    build_get_star_gift_auction_state_by_id, compute_active_auctions_hash,
+    build_get_star_gift_auction_state_by_id, build_get_star_gift_auction_state_by_slug,
+    compute_active_auctions_hash,
 };
 use tg_payments::star_gift_craft::{
     build_craft_star_gift, build_get_craft_star_gifts, parse_craft_too_early_error,
@@ -65,7 +66,7 @@ use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use crate::bridge::LiveBridgeState;
 use crate::convert::{now_unix_i32, peer_display_title};
 use crate::media::{block_on_runtime, with_rpc_timeout};
-use crate::money::{Shown, Trace, pay_from_balance, won_gifts};
+use crate::money::{Shown, Trace, own_bid, owner_of, pay_from_balance, won_gifts};
 use crate::payments::{
     cached_received_gift, cached_valid_tmp_password, clear_tmp_password, named_peer,
     obtain_tmp_password, remove_cached_received_gift,
@@ -246,7 +247,7 @@ fn resolve_input_user(
     }
 }
 
-fn saved_gift_to_input(
+pub(crate) fn saved_gift_to_input(
     live: &LiveSession,
     saved: &SavedStarGift,
 ) -> Option<tl_enums::InputSavedStarGift> {
@@ -295,6 +296,15 @@ fn input_for_cached_gift(
     let input = saved_gift_to_input(live, &saved)
         .ok_or_else(|| format!("Saved Star Gift #{gift_id} has no manageable ID."))?;
     Ok((saved, input))
+}
+
+/// Keeps saved gifts, so that they can be transferred.
+pub(crate) fn keep_saved_gifts(live: &LiveSession, list: &[SavedStarGift]) {
+    with_sg_state(live, |st| {
+        for gift in list {
+            st.saved_gifts.insert(gift.copy_key(), gift.clone());
+        }
+    });
 }
 
 fn artwork_kind_for(index: usize) -> String {
@@ -477,7 +487,12 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         let worn = with_sg_state(self, |st| st.worn_collectible_id);
         let is_worn = gift.unique.as_ref().is_some_and(|u| worn == Some(u.id));
 
+        let owner_fee = gift
+            .unique
+            .as_ref()
+            .map_or(0, |u| crate::gift_facts::message_fee(self, u.owner_id));
         Ok(UniqueGiftDetailBundle {
+            owner_fee,
             gift,
             owner_name,
             value_info,
@@ -1374,6 +1389,100 @@ impl StarGiftsMarketplaceBackend for LiveSession {
         });
         self.bridge_state().notify_ui();
         Ok(enabled)
+    }
+
+    fn load_auction_by_slug(&self, slug: &str) -> Result<GiftAuctionState, String> {
+        let answer = invoke_rpc(self, build_get_star_gift_auction_state_by_slug(slug, 0))?;
+        let tl_enums::payments::StarGiftAuctionState::StarGiftAuctionState(ref inner) = answer;
+        write_session(self, |s| {
+            apply_tl_users_and_chats(s, &inner.users, &inner.chats);
+        });
+        if let tl_enums::StarGift::StarGift(_) = &inner.gift {
+            crate::gift_stickers::register_gift_stickers(
+                self,
+                &crate::gift_stickers::sticker_documents(std::slice::from_ref(&inner.gift)),
+            );
+        }
+        Ok(auction_state_from_tl(&answer))
+    }
+
+    fn place_bid(
+        &mut self,
+        bid: &tg_app_core::payments::marketplace_backend::AuctionBid,
+    ) -> Result<(), String> {
+        let gift_id = bid.gift_id;
+        // Raising keeps the recipient, the text and the name of the first bid unless others were
+        // chosen (`InvoiceStarGiftAuctionBid`).
+        let keeps = bid.raises && bid.recipient.is_zero();
+        let (peer, text) = if keeps {
+            (None, None)
+        } else {
+            let peer = crate::gift_facts::known_input(self, bid.recipient)?;
+            let text = crate::gift_facts::text_of_gift(self, &bid.text, &bid.entities);
+            (Some(peer), text)
+        };
+        let hide_name = bid.hide_name && !keeps;
+        let invoice =
+            build_auction_bid_invoice(gift_id, bid.amount, bid.raises, hide_name, peer, text);
+        pay_from_balance(
+            self,
+            &format!("bid:{gift_id}"),
+            invoice,
+            Shown::Bid(bid.amount),
+            || {
+                // The button named the difference to the own bid. One that has won or was given
+                // back meanwhile would cost all of it.
+                let (own, got) = own_bid(self, gift_id)?;
+                if own != bid.own {
+                    return Err("The price has changed. Nothing was paid.".to_owned());
+                }
+                Ok(Trace::Bid {
+                    gift_id,
+                    bid: bid.amount,
+                    got: Some(got),
+                })
+            },
+        )?;
+        self.bridge_state().notify_ui();
+        Ok(())
+    }
+
+    fn buy_unique_gift(
+        &mut self,
+        slug: &str,
+        recipient: tg_app_core::stand_in::types::PeerId,
+        price: CreditsAmount,
+    ) -> Result<(), String> {
+        let to = crate::gift_facts::known_input(self, recipient)?;
+        let invoice = build_resale_invoice(slug, to, price.is_ton(), true, None);
+        pay_from_balance(
+            self,
+            &format!("resale:{slug}"),
+            invoice,
+            Shown::Price(price),
+            || {
+                let to = crate::convert::to_data_peer(recipient).0;
+                // The new owner is how a payment without an answer is found.
+                if owner_of(self, slug)? == Some(to) {
+                    return Err("The gift belongs to this person. Nothing was paid.".to_owned());
+                }
+                Ok(Trace::Resale {
+                    slug: slug.to_owned(),
+                    to,
+                })
+            },
+        )?;
+        self.bridge_state().notify_ui();
+        Ok(())
+    }
+
+    fn offer_for_gift(
+        &mut self,
+        offer: &tg_app_core::payments::marketplace_backend::GiftOffer,
+    ) -> Result<(), String> {
+        crate::gift_facts::offer_for_gift(self, offer)?;
+        self.bridge_state().notify_ui();
+        Ok(())
     }
 }
 

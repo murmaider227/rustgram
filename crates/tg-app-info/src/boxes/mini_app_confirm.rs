@@ -9,6 +9,7 @@
 
 use egui::{Color32, Pos2, Sense, Ui, Vec2};
 use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::webview::backend::MiniAppOrigin;
 use tg_lang::tr;
 use tg_ui::fonts::{family_regular, family_semibold};
 use tg_ui::layers::{BoxButton, BoxModal};
@@ -36,6 +37,8 @@ pub struct MiniAppOpenConfirmBoxState {
     pub url: Option<String>,
     /// Optional `startapp` / `startattach` parameter.
     pub start_param: Option<String>,
+    /// Where it was clicked.
+    pub origin: MiniAppOrigin,
 }
 
 impl MiniAppOpenConfirmBoxState {
@@ -46,12 +49,14 @@ impl MiniAppOpenConfirmBoxState {
         bot_name: impl Into<String>,
         url: Option<String>,
         start_param: Option<String>,
+        origin: MiniAppOrigin,
     ) -> Self {
         Self {
             bot_id,
             bot_name: bot_name.into(),
             url,
             start_param,
+            origin,
         }
     }
 

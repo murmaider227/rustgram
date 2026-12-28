@@ -46,7 +46,6 @@ use tg_app::info::values::{
     format_collectible_crypto_amount, format_collectible_date, format_collectible_entity,
     format_collectible_fiat_amount, is_collectible_phone,
 };
-use tg_app::live::LiveSession;
 use tg_app::live::wallet::{
     LiveWalletBackend, RpcOnrampProvider, request_onramp_session_url_async,
 };
@@ -724,7 +723,7 @@ fn wp39_fragment_get_collectible_info_fake_rpc_and_modal() {
         let mut store = runtime.session().write().await;
         apply_tl_users_and_chats(&mut store, &[tl_enums::User::User(peer_tl)], &[]);
     });
-    let live = LiveSession::new(runtime, 1);
+    let live = crate::common::live_session(runtime, 1);
     let peer_id = PeerId(DataPeerId::from_user(DataUserId::from_tl(200)).0);
 
     // 1. Collectible Username lookup (`InputCollectible::Username`).

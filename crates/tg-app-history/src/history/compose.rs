@@ -1832,7 +1832,12 @@ impl ComposeControls {
             let silent_resp =
                 ui.interact(silent_rect, self.id("tg_compose_silent"), Sense::click());
             silent_resp.widget_info(|| {
-                WidgetInfo::selected(Role::Button, true, self.silent_mode, "Silent send")
+                WidgetInfo::selected(
+                    Role::Button,
+                    true,
+                    self.silent_mode,
+                    tg_lang::tr::lng_shortcuts_silent_send(),
+                )
             });
             if silent_resp.hovered() || self.silent_mode {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2033,12 +2038,15 @@ impl ComposeControls {
                 && !self.mention_autocomplete.is_visible()
                 && !self.quick_reply_autocomplete.is_visible()
                 && shortcut_triggered
-                && has_sendable_content
             {
+                // Also with nothing to send: the key that sends never makes a line
+                // (`InputField::keyPressEventInner`).
                 ui.ctx().input_mut(|i| {
                     i.consume_key(modifiers, Key::Enter);
                 });
-                if slowmode_blocks {
+                if !has_sendable_content {
+                    // Nothing happens.
+                } else if slowmode_blocks {
                     events.push(ComposeEvent::SlowModeBlocked(slow_mode_remaining_secs));
                 } else {
                     submit_now = true;
@@ -2193,9 +2201,9 @@ impl ComposeControls {
             if matches!(self.mode, ComposeMode::Edit { .. }) {
                 "Save edit"
             } else if self.asks_time() {
-                "Schedule"
+                &tg_lang::tr::lng_schedule_button()
             } else {
-                "Send"
+                &tg_lang::tr::lng_send_button()
             }
         } else {
             match self.record_mode {

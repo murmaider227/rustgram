@@ -15,7 +15,8 @@ use tg_stats::{
 
 use crate::statistics::backend::{
     BoostStatusBundle, BotEarnBundle, ChannelEarnBundle, ChannelStatsBundle, MessageStatsBundle,
-    PeerDisplayInfo, PublicForwardRow, RecentPostPreview, StatsBackend, SupergroupStatsBundle,
+    PeerDisplayInfo, PublicForwardRow, RecentPostPreview, StarsHistoryKind, StatsBackend,
+    SupergroupStatsBundle,
 };
 
 /// Sample JSON charts embedded directly from `crates/tg-stats/assets/`.
@@ -1096,6 +1097,44 @@ impl StatsBackend for MockStatsBackend {
                 },
             })
         }
+    }
+
+    fn load_more_boosters(
+        &self,
+        token: &BoostsOffsetToken,
+    ) -> Result<(BoostsListSlice, BTreeMap<u64, PeerDisplayInfo>), String> {
+        let slice = self.load_more_boosts(token)?;
+        let mut users = Self::mock_users();
+        users.retain(|id, _| slice.list.iter().any(|boost| boost.user_id == *id));
+        Ok((slice, users))
+    }
+
+    fn load_more_stars_history(
+        &self,
+        kind: StarsHistoryKind,
+        _token: &str,
+    ) -> Result<EarnHistorySlice, String> {
+        let (id, incoming) = match kind {
+            StarsHistoryKind::All => ("stars_all", true),
+            StarsHistoryKind::Incoming => ("stars_in", true),
+            StarsHistoryKind::Outgoing => ("stars_out", false),
+        };
+        Ok(EarnHistorySlice {
+            list: vec![EarnHistoryEntry {
+                id: id.to_owned(),
+                title: "Export Pack Purchase".to_owned(),
+                date: 1_699_040_000,
+                ads_proceeds_to_date: 0,
+                provider: "Contributor Beta".to_owned(),
+                credits: CreditsAmount::from_whole(90, CreditsType::Stars),
+                incoming,
+                pending: false,
+                failed: false,
+            }],
+            total: 1,
+            all_loaded: true,
+            token: String::new(),
+        })
     }
 
     fn channel_earn(&self) -> Result<ChannelEarnBundle, String> {

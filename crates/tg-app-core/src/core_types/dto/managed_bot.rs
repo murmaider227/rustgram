@@ -165,13 +165,13 @@ impl BotInfoDraft {
     /// Serializes all current localizations to pretty JSON (`bot_info_file.cpp`).
     pub fn export_json(&self) -> Result<String, String> {
         serde_json::to_string_pretty(&self.current)
-            .map_err(|e| format!("Failed to serialize bot info JSON: {e}"))
+            .map_err(|e| format!("The description could not be written: {e}"))
     }
 
     /// Imports localization entries from JSON into the draft (`bot_info_file.cpp`).
     pub fn import_json(&mut self, json: &str) -> Result<usize, String> {
-        let parsed: BTreeMap<String, BotInfoTexts> =
-            serde_json::from_str(json).map_err(|e| format!("Invalid bot info JSON: {e}"))?;
+        let parsed: BTreeMap<String, BotInfoTexts> = serde_json::from_str(json)
+            .map_err(|e| format!("This is not the description of a bot: {e}"))?;
         let count = parsed.len();
         for (lang, texts) in parsed {
             self.current.insert(lang, texts);

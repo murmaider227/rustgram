@@ -24,6 +24,7 @@ use tg_payments::star_gifts::{
 use tg_payments::starref::{ConnectedStarRefBot, StarRefProgram, SuggestedStarRefSort};
 
 use crate::payments::backend::ReceivedGiftItem;
+use crate::stand_in::types::PeerId as ShownPeerId;
 
 /// Paginated peer gifts slice with active collections and worn collectible ID.
 #[derive(Debug, Clone, Default)]
@@ -53,6 +54,8 @@ pub struct UniqueGiftDetailBundle {
     pub value_info: Option<UniqueGiftValue>,
     /// Whether the current user is wearing this gift as their emoji status.
     pub is_worn: bool,
+    /// The Stars a message to the owner costs (`starsPerMessageChecked`): an offer is one.
+    pub owner_fee: i64,
 }
 
 /// Result of invoking `payments.craftStarGift`.
@@ -376,7 +379,7 @@ pub trait StarGiftsMarketplaceBackend: Send {
         _password: &str,
         _keep_on_profile: bool,
     ) -> Result<String, String> {
-        Err("Star Gift TON withdrawal is not supported by this backend.".to_owned())
+        Err("Star Gift TON withdrawal is not available.".to_owned())
     }
 
     /// Requests a blockchain/Fragment withdrawal URL for a unique Star Gift
@@ -389,17 +392,17 @@ pub trait StarGiftsMarketplaceBackend: Send {
         _gift_id: u64,
         _password: &str,
     ) -> Result<String, String> {
-        Err("Star Gift withdrawal URL export is not supported by this backend.".to_owned())
+        Err("Star Gift withdrawal URL export is not available.".to_owned())
     }
 
     /// Permanently deletes a saved Star Gift (`payments.deleteStarGift`).
     fn delete_star_gift(&mut self, _gift_id: u64) -> Result<String, String> {
-        Err("Deleting Star Gifts is not supported by this backend.".to_owned())
+        Err("Deleting Star Gifts is not available.".to_owned())
     }
 
     /// Fetches a single saved Star Gift by its cached ID (`payments.getSavedStarGift`).
     fn get_saved_star_gift(&self, _gift_id: u64) -> Result<ReceivedGiftItem, String> {
-        Err("Fetching a single saved Star Gift is not supported by this backend.".to_owned())
+        Err("Fetching a single saved Star Gift is not available.".to_owned())
     }
 
     /// Returns whether channel/chat Star Gift notifications are currently enabled for `peer_name`.
@@ -413,8 +416,71 @@ pub trait StarGiftsMarketplaceBackend: Send {
         _peer_name: &str,
         _enabled: bool,
     ) -> Result<bool, String> {
-        Err("Toggling channel Star Gift notifications is not supported by this backend.".to_owned())
+        Err("Toggling channel Star Gift notifications is not available.".to_owned())
     }
+
+    /// Loads the state of an auction a link leads to (`payments.getStarGiftAuctionState`).
+    fn load_auction_by_slug(&self, _slug: &str) -> Result<GiftAuctionState, String> {
+        Err("Auctions are not supported by this backend.".to_owned())
+    }
+
+    /// Places or raises a bid of exactly `bid.amount` Stars.
+    fn place_bid(&mut self, _bid: &AuctionBid) -> Result<(), String> {
+        Err("Auctions are not supported by this backend.".to_owned())
+    }
+
+    /// Buys the unique gift `slug` for `recipient`, for `price` only
+    /// (`inputInvoiceStarGiftResale`).
+    fn buy_unique_gift(
+        &mut self,
+        _slug: &str,
+        _recipient: ShownPeerId,
+        _price: CreditsAmount,
+    ) -> Result<(), String> {
+        Err("The resale of gifts is not supported by this backend.".to_owned())
+    }
+
+    /// Offers `price` for a gift of somebody else (`payments.sendStarGiftOffer`). The server holds
+    /// it back until the owner answers.
+    fn offer_for_gift(&mut self, _offer: &GiftOffer) -> Result<(), String> {
+        Err("Offers for gifts are not supported by this backend.".to_owned())
+    }
+}
+
+/// A bid as the person chose and saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuctionBid {
+    /// The gift of the auction.
+    pub gift_id: u64,
+    /// All Stars of the bid, with those of the last one.
+    pub amount: i64,
+    /// There is a bid already: it is raised.
+    pub raises: bool,
+    /// The bid the button counted from; zero without one.
+    pub own: i64,
+    /// Who gets the gift. Zero when a bid is raised: the rest of it stays as it is.
+    pub recipient: ShownPeerId,
+    /// The profile does not show who sent it.
+    pub hide_name: bool,
+    /// The text sent with it.
+    pub text: String,
+    /// Its formatting and custom emoji.
+    pub entities: Vec<tg_text::EntityInText>,
+}
+
+/// An offer for a unique gift of somebody else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GiftOffer {
+    /// The gift.
+    pub slug: String,
+    /// Who owns it.
+    pub owner: ShownPeerId,
+    /// The offered Stars.
+    pub price: i64,
+    /// What a message to the owner costs besides, as it was shown.
+    pub fee: i64,
+    /// How long the owner can take it, in seconds.
+    pub duration: i32,
 }
 
 crate::asks_server! {

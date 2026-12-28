@@ -961,6 +961,10 @@ pub struct MessageExtra {
     /// The text is the server's reason why the message cannot be shown
     /// (`Element::unavailableReasonShown`): it is not translated, quoted or edited.
     pub restricted: bool,
+    /// The post of a channel this message was forwarded from.
+    pub forward_post: Option<MsgId>,
+    /// What the media of a paid post costs (`MediaInvoice::isPaidMedia`).
+    pub paid: Option<PaidMediaPrice>,
     /// Who reacted, per reaction, when the reaction buttons show userpics instead of counts in
     /// a group or channel (`InlineListData::recent`). Empty: the buttons show counts.
     pub recent_reactors: Vec<RecentReactors>,
@@ -974,6 +978,24 @@ impl MessageExtra {
     pub fn has_timer(&self) -> bool {
         self.ttl_seconds.is_some_and(|ttl| ttl > 0)
     }
+}
+
+/// What the question about media for adults can offer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SensitiveMedia {
+    /// The account may switch the filter off for good (`SensitiveContent::canChange`).
+    pub can_change: bool,
+    /// The age has to be verified first (`AppConfig::ageVerifyNeeded`).
+    pub age_check: bool,
+}
+
+/// The price of paid media.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaidMediaPrice {
+    /// Telegram Stars.
+    pub stars: i64,
+    /// It is not bought: only a blurred preview is here.
+    pub locked: bool,
 }
 
 /// The recent reactors of one reaction button (`InlineListData::recent` entry).
@@ -1086,20 +1108,20 @@ impl HistoryMessage {
                 if body.is_empty() {
                     return format!("Album ({} items)", items.len());
                 }
-                "Album"
+                &tg_lang::tr::lng_in_dlg_album()
             }
             Some(HistoryMedia::Video(v)) => {
                 if v.is_gif {
                     "GIF"
                 } else {
-                    "Video"
+                    &tg_lang::tr::lng_media_video()
                 }
             }
             Some(HistoryMedia::Document(d)) => {
                 if body.is_empty() {
                     return d.file_name.clone();
                 }
-                "File"
+                &tg_lang::tr::lng_attach_file()
             }
             Some(HistoryMedia::Voice(v)) => {
                 return format!(
@@ -1135,7 +1157,7 @@ impl HistoryMessage {
             }
             Some(HistoryMedia::TodoList(todo)) => {
                 let title = if todo.title.text.is_empty() {
-                    "Checklist"
+                    &tg_lang::tr::lng_todo_title()
                 } else {
                     todo.title.text.as_str()
                 };
@@ -1147,7 +1169,7 @@ impl HistoryMessage {
             }
             Some(HistoryMedia::Widget(w)) => {
                 return if w.title.is_empty() {
-                    "Widget".to_owned()
+                    tg_lang::tr::lng_in_dlg_widget()
                 } else {
                     format!("🧩 {}", w.title)
                 };
@@ -1516,6 +1538,43 @@ pub struct DeleteItem {
     pub date_unix: i32,
     /// A channel post (`HistoryItem::isPost`).
     pub is_post: bool,
+    /// An animated dice: in a private chat it stays with the other side for a day
+    /// (`MediaDice::allowsRevoke`).
+    pub is_dice: bool,
+}
+
+/// How long messages can be deleted for everyone (`help.getConfig`: `revoke_time_limit`,
+/// `revoke_pm_time_limit`, `revoke_pm_inbox`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokeLimits {
+    /// Seconds a group message can still be deleted for everyone.
+    pub time_limit: i32,
+    /// Seconds a private-chat message can still be deleted for everyone.
+    pub private_time_limit: i32,
+    /// Whether incoming private messages can be deleted for both sides.
+    pub private_inbox: bool,
+}
+
+impl Default for RevokeLimits {
+    /// The values Telegram's servers send today (no time limit, inbox revoke allowed).
+    fn default() -> Self {
+        Self {
+            time_limit: i32::MAX,
+            private_time_limit: i32::MAX,
+            private_inbox: true,
+        }
+    }
+}
+
+/// The other side of a private chat, as the box about deleting needs it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeletePartner {
+    /// `UserData::firstName`.
+    pub first_name: String,
+    /// A bot, and not the support one: it has read every message already.
+    pub is_bot: bool,
+    /// A deleted account (`UserData::isInaccessible`).
+    pub is_deleted: bool,
 }
 
 impl From<&HistoryMessage> for DeleteItem {
@@ -1524,6 +1583,7 @@ impl From<&HistoryMessage> for DeleteItem {
             outgoing: msg.outgoing,
             date_unix: msg.date_unix,
             is_post: msg.is_post,
+            is_dice: false,
         }
     }
 }
@@ -1981,6 +2041,23 @@ pub trait HistoryBackend: Send {
         let _ = local_ids;
     }
 
+    /// Whether `author` can be banned from `group` (`ChannelData::canRestrictParticipant`).
+    /// `None`: this is nobody to report or ban, but the group itself (an anonymous administrator)
+    /// or the channel it belongs to (`CalculateModerateOptions`).
+    fn moderated_author(&self, group: PeerId, author: PeerId) -> Option<bool> {
+        (group != author).then_some(true)
+    }
+
+    /// The server's time limits of deleting for everyone.
+    fn revoke_limits(&self) -> RevokeLimits {
+        RevokeLimits::default()
+    }
+
+    /// Who is on the other side of the private chat `peer_id`, when that is known.
+    fn delete_partner(&self, _peer_id: PeerId) -> Option<DeletePartner> {
+        None
+    }
+
     /// What the delete box asks about a message outside the message list, e.g. the one of the media
     /// viewer. `None` when it is not loaded.
     fn delete_item_of(&self, peer_id: PeerId, msg_id: MsgId) -> Option<DeleteItem> {
@@ -2093,7 +2170,7 @@ pub trait HistoryBackend: Send {
         _thread_key: Option<ThreadKey>,
         _request: CreatePollRequest,
     ) -> Result<HistoryMessage, String> {
-        Err("Polls are not supported by this backend.".to_owned())
+        Err("Polls are not available.".to_owned())
     }
 
     /// Forwards `msg_ids` from `from_peer` into `to_peer` with optional hide-sender / hide-captions flags.
@@ -2204,7 +2281,7 @@ pub trait HistoryBackend: Send {
         _peer_id: PeerId,
         _msg_id: MsgId,
     ) -> Result<HistoryMessage, String> {
-        Err("Scheduled messages are not supported by this backend.".to_owned())
+        Err("Scheduled messages are not available.".to_owned())
     }
 
     /// Dispatches all parts of a scheduled album at once, so that they stay one album
@@ -2231,7 +2308,7 @@ pub trait HistoryBackend: Send {
         _msg_id: MsgId,
         _target: ScheduleTarget,
     ) -> Result<HistoryMessage, String> {
-        Err("Rescheduling is not supported by this backend.".to_owned())
+        Err("Rescheduling is not available.".to_owned())
     }
 
     /// Deletes one or more scheduled messages.
@@ -2304,7 +2381,7 @@ pub trait HistoryBackend: Send {
         _icon_color: u32,
         _custom_emoji: Option<String>,
     ) -> Result<ForumTopic, String> {
-        Err("Forum topics are not supported by this backend.".to_owned())
+        Err("Forum topics are not available.".to_owned())
     }
 
     /// Toggles pin state of a forum topic, returning the new `is_pinned` value.
@@ -2313,7 +2390,7 @@ pub trait HistoryBackend: Send {
         _peer_id: PeerId,
         _topic_root_id: MsgId,
     ) -> Result<bool, String> {
-        Err("Forum topics are not supported by this backend.".to_owned())
+        Err("Forum topics are not available.".to_owned())
     }
 
     /// Toggles closed/locked state of a forum topic, returning the new `is_closed` value.
@@ -2322,7 +2399,36 @@ pub trait HistoryBackend: Send {
         _peer_id: PeerId,
         _topic_root_id: MsgId,
     ) -> Result<bool, String> {
-        Err("Forum topics are not supported by this backend.".to_owned())
+        Err("Forum topics are not available.".to_owned())
+    }
+
+    /// What the menu of a topic offers; `None` for a topic that is not known.
+    fn topic_menu(
+        &self,
+        _peer_id: PeerId,
+        _topic_root_id: MsgId,
+    ) -> Option<crate::history::sections_model::TopicMenu> {
+        None
+    }
+
+    /// Mutes a topic for `seconds`: `0` lets it sound again, [`i32::MAX`] is for ever.
+    fn mute_topic(
+        &mut self,
+        _peer_id: PeerId,
+        _topic_root_id: MsgId,
+        _seconds: i32,
+    ) -> Result<(), String> {
+        Err("Forum topics are not available.".to_owned())
+    }
+
+    /// Deletes a topic with all its messages (`PeerMenuDeleteTopic`). Waits for the server.
+    fn delete_topic(&mut self, _peer_id: PeerId, _topic_root_id: MsgId) -> Result<(), String> {
+        Err("Forum topics are not available.".to_owned())
+    }
+
+    /// Whether a topic was deleted, here or by somebody else (`Forum::topicDeleted`).
+    fn is_topic_deleted(&self, _peer_id: PeerId, _topic_root_id: MsgId) -> bool {
+        false
     }
 
     /// Loads messages belonging to a specific forum topic.
@@ -2344,7 +2450,7 @@ pub trait HistoryBackend: Send {
         _title: Option<String>,
         _icon_emoji_id: Option<i64>,
     ) -> Result<ForumTopic, String> {
-        Err("Editing forum topics is not supported by this backend.".to_owned())
+        Err("Editing forum topics is not available.".to_owned())
     }
 
     /// Reorders pinned forum topics (`messages.reorderPinnedForumTopics`).
@@ -2452,7 +2558,7 @@ pub trait HistoryBackend: Send {
 
     /// Joins the group or channel (`channels.joinChannel`, `ApiWrap::joinChannel`).
     fn join_chat(&mut self, _peer_id: PeerId) -> Result<(), String> {
-        Err("Joining is not supported by this backend.".to_owned())
+        Err("Joining is not available.".to_owned())
     }
 
     /// The account's own quick replies for `/` in a private chat, as far as they are loaded
@@ -2556,7 +2662,7 @@ pub trait HistoryBackend: Send {
         _zoom: u8,
         _scale: u8,
     ) -> Result<Vec<u8>, String> {
-        Err("Static map tiles are unavailable offline.".to_owned())
+        Err("The map is not available.".to_owned())
     }
 
     /// Starts downloading a static map tile image for `(lat, lon)` asynchronously via
@@ -2675,7 +2781,7 @@ pub trait HistoryBackend: Send {
         _msg_id: MsgId,
         _target_lang: &str,
     ) -> Result<String, String> {
-        Err("Translation is not available for this backend.".to_owned())
+        Err("Translation is not available.".to_owned())
     }
 
     /// Batch-translates multiple messages in `peer_id` to `target_lang` (whole-chat translate bar).
@@ -2888,7 +2994,7 @@ pub trait HistoryBackend: Send {
 
     /// Closes/stops an active poll (`messages.editMessage` with `Poll::closed = true`).
     fn stop_poll(&mut self, _peer_id: PeerId, _msg_id: MsgId) -> Result<(), String> {
-        Err("Stopping polls is not supported by this backend.".to_owned())
+        Err("Stopping polls is not available.".to_owned())
     }
 
     /// Refreshes poll results from the server (`messages.getPollResults`, `api/api_polls.cpp:461-480`),
@@ -2909,7 +3015,7 @@ pub trait HistoryBackend: Send {
         _msg_id: MsgId,
         _dark: bool,
     ) -> Result<tg_stats::StatisticalGraph, String> {
-        Err("Poll statistics are not supported by this backend.".to_owned())
+        Err("Poll statistics are not available.".to_owned())
     }
 
     /// Reports `msg_ids` in `peer_id` with `reason` and optional `comment`.
@@ -3030,6 +3136,13 @@ pub trait HistoryBackend: Send {
         None
     }
 
+    /// Stars under posts.
+    fn as_paid_reactions(
+        &mut self,
+    ) -> Option<&mut dyn crate::history::paid_reactions::PaidReactionsBackend> {
+        None
+    }
+
     /// Returns active outgoing media uploads for `peer_id` (empty if none or unsupported).
     fn pending_media_uploads(&self, _peer_id: PeerId) -> Vec<MediaUploadStatus> {
         Vec::new()
@@ -3050,7 +3163,7 @@ pub trait HistoryBackend: Send {
         _reply_to: Option<MsgId>,
         _silent: bool,
     ) -> Result<HistoryMessage, String> {
-        Err("Rich messages are not supported by this backend.".to_owned())
+        Err("Rich messages are not available.".to_owned())
     }
 
     /// [`Self::send_rich_message`] for an Article that is not the draft of its chat: the draft
@@ -3076,7 +3189,7 @@ pub trait HistoryBackend: Send {
         _input: tg_tl::types::InputRichMessage,
         _page: tg_iv::rich_page::RichPage,
     ) -> Result<HistoryMessage, String> {
-        Err("Rich messages are not supported by this backend.".to_owned())
+        Err("Rich messages are not available.".to_owned())
     }
 
     /// Returns optional read-only access to [`Layer233ExtrasBackend`] for checklists, sponsored
@@ -3112,9 +3225,7 @@ pub trait HistoryBackend: Send {
         _duration_secs: u32,
         _is_round_video: bool,
     ) -> TranscribeToggleOutcome {
-        TranscribeToggleOutcome::Failed(
-            "Transcription is not available for this backend.".to_owned(),
-        )
+        TranscribeToggleOutcome::Failed("Transcription is not available.".to_owned())
     }
 
     /// Rates a completed transcription via `messages.rateTranscribedAudio`.
@@ -3151,7 +3262,7 @@ pub trait HistoryBackend: Send {
         _user_id: PeerId,
         _approved: bool,
     ) -> Result<(), String> {
-        Err("Join request actions are not supported by this backend.".to_owned())
+        Err("Join request actions are not available.".to_owned())
     }
 
     /// Approves or dismisses all pending join requests for `peer_id`, returning count resolved.
@@ -3160,7 +3271,7 @@ pub trait HistoryBackend: Send {
         _peer_id: PeerId,
         _approved: bool,
     ) -> Result<usize, String> {
-        Err("Bulk join request actions are not supported by this backend.".to_owned())
+        Err("Bulk join request actions are not available.".to_owned())
     }
 
     /// Invokes a bot widget query (`messages.getBotWidgetQueryAnswer`) for a sandboxed HTML widget.
@@ -3171,7 +3282,7 @@ pub trait HistoryBackend: Send {
         _data: &[u8],
         _with_wallet: bool,
     ) -> Result<tg_tgw::WidgetRequestOutcome, String> {
-        Err("Widget queries are not supported by this backend.".to_owned())
+        Err("Widget queries are not available.".to_owned())
     }
 
     /// Polls shared public data (`messages.getWidgetPublicData`) for a widget message.
@@ -3181,7 +3292,7 @@ pub trait HistoryBackend: Send {
         _msg_id: MsgId,
         _hash: i64,
     ) -> Result<tg_tgw::PublicDataPollResult, String> {
-        Err("Widget public data polling is not supported by this backend.".to_owned())
+        Err("Widget public data polling is not available.".to_owned())
     }
 
     /// Edits per-message widget data (`messages.editMessageWidgetData`).
@@ -3192,7 +3303,7 @@ pub trait HistoryBackend: Send {
         _public_data: Option<&str>,
         _chat_data: Option<&str>,
     ) -> Result<(), String> {
-        Err("Editing widget data is not supported by this backend.".to_owned())
+        Err("Editing widget data is not available.".to_owned())
     }
     /// Returns the connected Telegram Business chatbot bar state for `peer_id`
     /// (`history_view_contact_status.cpp` `BusinessBotStatus`), if a bot manages this chat.
@@ -3207,12 +3318,12 @@ pub trait HistoryBackend: Send {
         _peer_id: PeerId,
         _paused: bool,
     ) -> Result<(), String> {
-        Err("Business bot pause/resume is not supported by this backend.".to_owned())
+        Err("Business bot pause/resume is not available.".to_owned())
     }
 
     /// Disconnects the Business bot from `peer_id` (`account.disablePeerConnectedBot`).
     fn disable_business_bot(&mut self, _peer_id: PeerId) -> Result<(), String> {
-        Err("Disconnecting a Business bot is not supported by this backend.".to_owned())
+        Err("Disconnecting a Business bot is not available.".to_owned())
     }
 
     // -----------------------------------------------------------------------
@@ -3237,7 +3348,7 @@ pub trait HistoryBackend: Send {
         _msg_id: MsgId,
         _request: AddPollOptionRequest,
     ) -> Result<HistoryMessage, String> {
-        Err("Adding poll options is not supported by this backend.".to_owned())
+        Err("Adding poll options is not available.".to_owned())
     }
 
     /// Removes a previously added poll option (`messages.deletePollAnswer`).
@@ -3247,7 +3358,7 @@ pub trait HistoryBackend: Send {
         _msg_id: MsgId,
         _option_bytes: &[u8],
     ) -> Result<(), String> {
-        Err("Deleting poll options is not supported by this backend.".to_owned())
+        Err("Deleting poll options is not available.".to_owned())
     }
 
     /// Marks a view-once / self-destructing media message as viewed
@@ -3261,6 +3372,24 @@ pub trait HistoryBackend: Send {
     /// (`PeerData::computeUnavailableReason`); `None` for a chat that can.
     fn peer_unavailable_reason(&self, _peer_id: PeerId) -> Option<String> {
         None
+    }
+
+    /// What the question about media for adults offers. The settings are asked for in the
+    /// background when they are not known (`SensitiveContent::preload`).
+    fn sensitive_media(&self) -> SensitiveMedia {
+        SensitiveMedia::default()
+    }
+
+    /// "Always show 18+ media" (`SensitiveContent::update`, `account.setContentSettings`). Waits
+    /// for the server: call it in the background.
+    fn always_show_sensitive(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether the media of a message is for adults and has to be asked about
+    /// (`HistoryItem::isMediaSensitive`).
+    fn is_media_sensitive(&self, _peer_id: PeerId, _msg_id: MsgId) -> bool {
+        false
     }
 
     /// Drops the file of received view-once media that was viewed and is closed now
@@ -3488,7 +3617,7 @@ pub trait HistoryBackend: Send {
         _msg_id: MsgId,
         _to_lang: Option<&str>,
     ) -> Result<MessageSummaryEntry, String> {
-        Err("AI message summary is not available for this backend.".to_owned())
+        Err("AI message summary is not available.".to_owned())
     }
 
     /// Applies a suggested birthday from a `SuggestBirthday` card (`account.updateBirthday`).
@@ -3755,7 +3884,7 @@ pub trait HistoryBackend: Send {
         _receiver_user_id: PeerId,
         _ephemeral_id: i32,
     ) -> Result<bool, String> {
-        Err("Deleting ephemeral messages is not supported by this backend.".to_owned())
+        Err("Deleting ephemeral messages is not available.".to_owned())
     }
 
     /// Reports an ephemeral message via `ephemeral.reportMessage`
@@ -3767,7 +3896,7 @@ pub trait HistoryBackend: Send {
         _option: &[u8],
         _comment: &str,
     ) -> Result<EphemeralReportOutcome, String> {
-        Err("Reporting ephemeral messages is not supported by this backend.".to_owned())
+        Err("Reporting ephemeral messages is not available.".to_owned())
     }
 
     /// Exports a direct message link via `channels.exportMessageLink`
@@ -3779,7 +3908,7 @@ pub trait HistoryBackend: Send {
         _grouped: bool,
         _thread: bool,
     ) -> Result<ExportedMessageLinkInfo, String> {
-        Err("Exporting message links is not supported by this backend.".to_owned())
+        Err("Exporting message links is not available.".to_owned())
     }
 
     /// Resolves the author of an anonymous/channel message via `channels.getMessageAuthor`
@@ -3789,13 +3918,13 @@ pub trait HistoryBackend: Send {
         _peer_id: PeerId,
         _msg_id: MsgId,
     ) -> Result<MessageAuthorInfo, String> {
-        Err("Looking up message author is not supported by this backend.".to_owned())
+        Err("Looking up message author is not available.".to_owned())
     }
 
     /// Upgrades a basic group chat to a supergroup via `messages.migrateChat`
     /// (`ApiWrap::migrateChat` in `apiwrap.cpp:1400-1476`).
     fn migrate_chat(&mut self, _chat_peer_id: PeerId) -> Result<ChatMigrationResult, String> {
-        Err("Migrating chats is not supported by this backend.".to_owned())
+        Err("Migrating chats is not available.".to_owned())
     }
 
     /// What the menu of the send button offers in `peer_id` (`HistoryWidget::sendMenuDetails`).
@@ -3849,19 +3978,19 @@ pub trait HistoryBackend: Send {
     /// Shares phone number / accepts a non-contact user via `contacts.acceptContact`
     /// (`history/view/history_view_contact_status.cpp:916-925`) and clears `PeerBarSettings`.
     fn accept_contact(&mut self, _peer_id: PeerId) -> Result<(), String> {
-        Err("Accepting contacts is not supported by this backend.".to_owned())
+        Err("Accepting contacts is not available.".to_owned())
     }
 
     /// Reports a peer for spam via `messages.reportSpam`
     /// (`history/view/history_view_contact_status.cpp:967-969`) and clears `PeerBarSettings`.
     fn report_spam(&mut self, _peer_id: PeerId) -> Result<bool, String> {
-        Err("Reporting spam is not supported by this backend.".to_owned())
+        Err("Reporting spam is not available.".to_owned())
     }
 
     /// Dismisses the peer settings / contact status bar via `messages.hidePeerSettingsBar`
     /// (`history/view/history_view_contact_status.cpp:1014-1017`) and clears `PeerBarSettings`.
     fn hide_peer_settings_bar(&mut self, _peer_id: PeerId) -> Result<bool, String> {
-        Err("Hiding peer settings bar is not supported by this backend.".to_owned())
+        Err("Hiding peer settings bar is not available.".to_owned())
     }
 
     /// Blocks a sender from the Replies chat via `contacts.blockFromReplies`
@@ -3870,7 +3999,7 @@ pub trait HistoryBackend: Send {
         &mut self,
         _request: crate::core_types::dto::contacts_extras::BlockFromRepliesRequest,
     ) -> Result<(), String> {
-        Err("Blocking from replies is not supported by this backend.".to_owned())
+        Err("Blocking from replies is not available.".to_owned())
     }
 }
 

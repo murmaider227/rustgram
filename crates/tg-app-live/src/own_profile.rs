@@ -14,7 +14,6 @@ use tg_app_core::info::backend::{STILL_LOADING, SharedMediaThumb};
 use tg_app_core::info::own_profile::{
     CoverColors, CoverLook, OwnHours, OwnProfile, SavedChatRow, SavedChats, SavedTag,
 };
-use tg_app_core::info::values::format_phone;
 use tg_app_core::settings::backend::SettingsBackend;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::themes::backend::PeerProfileColorSet;
@@ -152,7 +151,6 @@ impl LiveSession {
         // `Data::OnlineText`: whoever looks at the page is online.
         profile.status = tg_lang::tr::lng_status_online();
         profile.is_online = true;
-        profile.phone = profile.phone.map(|phone| format_phone(&phone));
         if let Some(color) = color {
             let sets = self.profile_color_sets(color);
             (look.day, look.night) = sets.unwrap_or_default();

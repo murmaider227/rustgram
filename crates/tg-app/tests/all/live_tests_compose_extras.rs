@@ -514,7 +514,7 @@ fn build_live_fixture(
         );
     });
 
-    let live = LiveSession::new(session_rt, 99);
+    let live = crate::common::live_session(session_rt, 99);
     (
         rt,
         rpc,

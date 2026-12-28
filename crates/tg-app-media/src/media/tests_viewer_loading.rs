@@ -483,3 +483,121 @@ fn a_video_starts_at_the_asked_moment_and_a_time_in_its_caption_goes_there() {
     let after = click(11);
     assert!(after < 2_500, "{after}");
 }
+
+fn press(harness: &mut Harness<'_, Viewer>, pos: Pos2, button: egui::PointerButton) {
+    harness.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+    }
+}
+
+#[test]
+fn the_title_and_the_menu_lead_to_all_photos_of_the_chat() {
+    use egui_kittest::kittest::Queryable;
+    use tg_app_core::info::backend::SharedMediaTab;
+    let window = Window::new(vec![item(1, MediaItemKind::Photo)], Vec::new());
+    window.0.open.store(true, Ordering::Release);
+    let asked = |harness: &Harness<'_, Viewer>| {
+        harness.state().events.iter().any(|event| {
+            matches!(
+                event,
+                OverlayEvent::ShowOverview {
+                    peer_id: 7,
+                    tab: SharedMediaTab::PhotosVideos,
+                }
+            )
+        })
+    };
+    let mut harness = viewer(&window, 1);
+    step_until(&mut harness, "the photo", |v| !v.overlay.is_loading());
+    let title = tg_lang::tr::lng_mediaview_single_photo();
+    harness.get_by_label(&title).click();
+    harness.step();
+    assert!(asked(&harness));
+    assert!(!harness.state().overlay.is_open());
+
+    // The menu of a right click on the picture has the same.
+    let mut harness = viewer(&window, 1);
+    step_until(&mut harness, "the photo", |v| !v.overlay.is_loading());
+    let middle = (SIZE / 2.0).to_pos2();
+    press(&mut harness, middle, egui::PointerButton::Secondary);
+    harness.step();
+    harness
+        .get_by_label(&tg_lang::tr::lng_mediaview_photos_all())
+        .click();
+    harness.step();
+    assert!(asked(&harness));
+}
+
+/// The next video comes, or the viewer closes, while the space bar is held.
+#[test]
+fn the_double_speed_ends_with_the_video_it_was_for() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("clip.mp4");
+    generate_test_mp4(&path, 160, 90, 2, false).expect("mp4");
+    let videos = vec![item(1, MediaItemKind::Video), item(2, MediaItemKind::Video)];
+    let window = Window::new(videos, std::fs::read(&path).expect("mp4"));
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    let key = |pressed| egui::Event::Key {
+        key: egui::Key::Space,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for next in [true, false] {
+        step_until(&mut harness, "the video", |v| !v.overlay.is_loading());
+        harness.event(key(true));
+        step_until(&mut harness, "double speed", |v| v.overlay.speed == 2.0);
+        let now = harness.state().now_ms;
+        let overlay = &mut harness.state_mut().overlay;
+        if next {
+            assert!(overlay.navigate(&window, 1, now));
+        } else {
+            overlay.close();
+        }
+        assert_eq!((overlay.speed, overlay.controls.speed), (1.0, 1.0));
+        harness.event(key(false));
+        harness.step();
+        assert_eq!(harness.state().overlay.speed, 1.0);
+    }
+}
+
+#[test]
+fn keys_and_chapters_of_a_video() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("clip.mp4");
+    generate_test_mp4(&path, 160, 90, 4, false).expect("mp4");
+    let video = std::fs::read(&path).expect("mp4");
+    let mut clip = item(1, MediaItemKind::Video);
+    clip.duration_ms = 4_000;
+    clip.caption = TextWithEntities::simple("0:01 Tea\n0:03 - Cake");
+    let window = Window::new(vec![clip], video);
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    step_until(&mut harness, "the video", |v| !v.overlay.is_loading());
+    let marks: Vec<_> = harness.state().overlay.controls().timestamps.clone();
+    let names: Vec<_> = marks.iter().map(|mark| mark.label.as_str()).collect();
+    assert_eq!(names, ["Tea", "Cake"]);
+    assert!((marks[0].position - 0.25).abs() < 1e-6);
+
+    let full = |h: &Harness<'_, Viewer>| h.state().overlay.zoom_state().full_screen_video;
+    assert!(!full(&harness));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    harness.step();
+    assert!(full(&harness));
+    harness.key_press(egui::Key::Num5);
+    harness.step();
+    let position = harness.state().overlay.controls().position_ms;
+    assert!((1_900..=2_600).contains(&position), "{position}");
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    harness.step();
+    assert!(!full(&harness));
+}

@@ -624,7 +624,7 @@ pub fn render_recipients_selector(
             subsection_title(ui, "Included Chats", palette);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let lbl = if picker_state.editing_included {
-                    "Done"
+                    &tg_lang::tr::lng_box_done()
                 } else {
                     "+ Add Chats"
                 };
@@ -687,7 +687,7 @@ pub fn render_recipients_selector(
             subsection_title(ui, "Excluded Chats", palette);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let lbl = if picker_state.editing_excluded {
-                    "Done"
+                    &tg_lang::tr::lng_box_done()
                 } else {
                     "- Exclude Chats"
                 };
@@ -753,10 +753,22 @@ fn render_chats_chips(
 ) -> bool {
     let mut changed = false;
     let flags = [
-        (BusinessChatTypes::NEW_CHATS, "New Chats"),
-        (BusinessChatTypes::EXISTING_CHATS, "Existing Chats"),
-        (BusinessChatTypes::CONTACTS, "Contacts"),
-        (BusinessChatTypes::NON_CONTACTS, "Non-Contacts"),
+        (
+            BusinessChatTypes::NEW_CHATS,
+            &tg_lang::tr::lng_filters_type_new(),
+        ),
+        (
+            BusinessChatTypes::EXISTING_CHATS,
+            &tg_lang::tr::lng_filters_type_existing(),
+        ),
+        (
+            BusinessChatTypes::CONTACTS,
+            &tg_lang::tr::lng_menu_contacts(),
+        ),
+        (
+            BusinessChatTypes::NON_CONTACTS,
+            &tg_lang::tr::lng_filters_type_non_contacts(),
+        ),
     ];
     let has_any = !types.is_empty() || !user_ids.is_empty();
     if !has_any {
@@ -837,10 +849,22 @@ fn render_chats_picker_drawer(
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let flags = [
-                        (BusinessChatTypes::NEW_CHATS, "New Chats"),
-                        (BusinessChatTypes::EXISTING_CHATS, "Existing Chats"),
-                        (BusinessChatTypes::CONTACTS, "Contacts"),
-                        (BusinessChatTypes::NON_CONTACTS, "Non-Contacts"),
+                        (
+                            BusinessChatTypes::NEW_CHATS,
+                            &tg_lang::tr::lng_filters_type_new(),
+                        ),
+                        (
+                            BusinessChatTypes::EXISTING_CHATS,
+                            &tg_lang::tr::lng_filters_type_existing(),
+                        ),
+                        (
+                            BusinessChatTypes::CONTACTS,
+                            &tg_lang::tr::lng_menu_contacts(),
+                        ),
+                        (
+                            BusinessChatTypes::NON_CONTACTS,
+                            &tg_lang::tr::lng_filters_type_non_contacts(),
+                        ),
                     ];
                     for (flag, label) in flags {
                         let mut active = types.contains(flag);

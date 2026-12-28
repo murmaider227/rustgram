@@ -266,7 +266,7 @@ impl SettingsSyncHarness {
                 );
             });
         }
-        let live = LiveSession::new(Arc::clone(&runtime), self_uid as u64);
+        let live = crate::common::live_session(Arc::clone(&runtime), self_uid as u64);
         let peer_id = PeerId(DataPeerId::from_user(DataUserId::from_tl(peer_uid)).0);
 
         Self {
@@ -1090,7 +1090,10 @@ fn the_passcode_is_changed_on_disk_by_whom_the_system_knows() {
         new_passcode: new.to_owned(),
     };
     let first = store_passcode(&mut mgr, &set(PasscodeProof::NotNeeded, "old one"));
-    assert_eq!(first.expect("set"), "Local passcode enabled.");
+    first.expect("set");
+    // Windows Hello may unlock from the first passcode on, where there is one.
+    assert_eq!(mgr.core_settings().system_unlock_enabled, cfg!(windows));
+    mgr.core_settings_mut().system_unlock_enabled = false;
 
     // The system may not unlock the program, or nobody proved anything: the old one stays.
     for proof in [PasscodeProof::System, PasscodeProof::NotNeeded] {
@@ -1101,14 +1104,14 @@ fn the_passcode_is_changed_on_disk_by_whom_the_system_knows() {
 
     mgr.core_settings_mut().system_unlock_enabled = true;
     let changed = store_passcode(&mut mgr, &set(PasscodeProof::System, "new one"));
-    assert_eq!(changed.expect("changed"), "Local passcode changed.");
+    changed.expect("changed");
     assert!(open(b"old one").is_err());
     let mut mgr = open(b"new one").expect("the new one opens the files");
 
     mgr.core_settings_mut().system_unlock_enabled = true;
     let proof = PasscodeProof::System;
     let off = store_passcode(&mut mgr, &LocalPasscodeCommand::Remove { proof });
-    assert_eq!(off.expect("off"), "Local passcode turned off.");
+    off.expect("off");
     assert!(!mgr.core_settings().system_unlock_enabled);
     assert!(open(b"").is_ok_and(|mgr| !mgr.has_local_passcode()));
 }

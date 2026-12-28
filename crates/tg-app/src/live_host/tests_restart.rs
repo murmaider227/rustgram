@@ -350,9 +350,14 @@ fn adding_an_account(run: LiveActivePhase, dir: &std::path::Path) -> LiveAppHost
 }
 
 fn frame(app: &mut LiveAppHost, ctx: &egui::Context) {
+    frame_with(app, ctx, Vec::new());
+}
+
+fn frame_with(app: &mut LiveAppHost, ctx: &egui::Context, events: Vec<egui::Event>) {
     let size = egui::Vec2::new(900.0, 700.0);
     let raw = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        events,
         ..Default::default()
     };
     let mut out = ctx.run_ui(raw, |ui| {
@@ -360,6 +365,22 @@ fn frame(app: &mut LiveAppHost, ctx: &egui::Context) {
         app.show(&ctx, ui);
     });
     out.textures_delta.clear();
+}
+
+/// Types `passcode` over what is selected in the field and presses Enter.
+fn type_passcode(app: &mut LiveAppHost, ctx: &egui::Context, passcode: &str) {
+    let key = |pressed| egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    if !passcode.is_empty() {
+        frame_with(app, ctx, vec![egui::Event::Text(passcode.to_owned())]);
+    }
+    frame_with(app, ctx, vec![key(true)]);
+    frame_with(app, ctx, vec![key(false)]);
 }
 
 /// "Back to …" of the page leads to the chats: it is locked like they are, and stays.
@@ -469,18 +490,122 @@ fn the_passcode_of_the_start_cannot_be_guessed_without_a_pause() {
         Some("0123456789abcdef0123456789abcdef"),
     );
     assert_eq!(app.state(), LiveHostState::PasscodeRequired);
+    crate::clock::init_test_clock();
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx);
+    // The field has the keyboard, and after a wrong passcode the typed one is selected: the next
+    // one replaces it.
     for wrong in ["1", "2", "3"] {
-        app.try_unlock_passcode(wrong);
+        type_passcode(&mut app, &ctx, wrong);
     }
-    app.try_unlock_passcode("2468");
+    type_passcode(&mut app, &ctx, "2468");
     assert_eq!(app.state(), LiveHostState::PasscodeRequired, "too soon");
-    if let LivePhase::PasscodeRequired { tries, .. } = &mut app.phase {
-        tries.last = tries
-            .last
-            .and_then(|at| at.checked_sub(Duration::from_secs(6)));
-    }
-    app.try_unlock_passcode("2468");
+    crate::clock::advance_test_now(Duration::from_secs(6));
+    type_passcode(&mut app, &ctx, "");
     assert_ne!(app.state(), LiveHostState::PasscodeRequired);
+    crate::clock::reset_test_clock();
+}
+
+/// Who forgot the passcode can log out before the first window, after a question.
+#[test]
+fn one_can_log_out_without_the_passcode_when_the_program_starts() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let dir = tempfile::tempdir().expect("dir");
+    let run = start(dir.path());
+    with_manager(&run.manager, |mgr| {
+        let user = synthetic_tl_user(42, "Ann", true);
+        mgr.complete_login(0, &user).expect("login");
+        mgr.set_local_passcode_with_kdf(None, b"2468", KDF)
+            .expect("a passcode");
+    });
+    drop(run);
+    // What is kept by the number of the user: photos of story drafts and the storage of bots.
+    let of_user = ["story_drafts/42/1.jpg", "bot_storage/user_42/1.tdef"];
+    let of_user = of_user.map(|name| dir.path().join("tdata").join(name));
+    for file in &of_user {
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("a folder");
+        std::fs::write(file, b"private").expect("a file");
+    }
+    let app = LiveAppHost::bootstrap_with_env_vars(
+        None,
+        ShellSettings::default(),
+        dir.path().join("shell.json"),
+        dir.path().to_path_buf(),
+        "data".to_owned(),
+        Some("24680"),
+        Some("0123456789abcdef0123456789abcdef"),
+    );
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::Vec2::new(900.0, 700.0))
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, app: &mut LiveAppHost| {
+                let ctx = ui.ctx().clone();
+                app.show(&ctx, ui);
+            },
+            app,
+        );
+    h.run_steps(5);
+    let click = |h: &mut egui_kittest::Harness<'_, LiveAppHost>, label: &str| {
+        h.get_by_label(label).click();
+        h.run_steps(20);
+    };
+    click(&mut h, &tg_lang::tr::lng_passcode_logout());
+    assert!(h.query_by_label(&tg_lang::tr::lng_sure_logout()).is_some());
+    click(&mut h, &tg_lang::tr::lng_cancel());
+    assert_eq!(h.state().state(), LiveHostState::PasscodeRequired);
+    assert!(h.query_by_label(&tg_lang::tr::lng_sure_logout()).is_none());
+    click(&mut h, &tg_lang::tr::lng_passcode_logout());
+    let sure = tg_lang::tr::lng_settings_logout();
+    h.get_all_by_label(&sure)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+        .expect("the button of the question")
+        .click();
+    h.run_steps(20);
+    assert_eq!(h.state().state(), LiveHostState::Intro, "a login follows");
+    let LivePhase::Intro(intro) = &h.state().phase else {
+        panic!("the login is open");
+    };
+    let left = with_manager(&intro.manager, |mgr| {
+        (mgr.accounts_authed_count(), mgr.has_local_passcode())
+    });
+    assert_eq!(left, Some((0, false)), "nothing of the accounts is left");
+    for file in &of_user {
+        assert!(!file.exists(), "{} is left", file.display());
+    }
+}
+
+/// The page of a second login has no bar over it: its back arrow leads to the account that was open.
+#[test]
+fn the_back_arrow_of_a_second_login_leads_to_the_account() {
+    use egui_kittest::kittest::Queryable;
+    let dir = tempfile::tempdir().expect("dir");
+    let run = start(dir.path());
+    with_manager(&run.manager, |mgr| {
+        let user = synthetic_tl_user(42, "Ann", true);
+        mgr.complete_login(0, &user).expect("login");
+    });
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::Vec2::new(900.0, 700.0))
+        .with_accessibility_check(false)
+        .build_ui_state(
+            |ui, app: &mut LiveAppHost| {
+                let ctx = ui.ctx().clone();
+                app.show(&ctx, ui);
+            },
+            adding_an_account(run, dir.path()),
+        );
+    h.run_steps(5);
+    assert_eq!(h.state().state(), LiveHostState::Intro);
+    assert!(h.query_by_label_contains("Back to").is_none());
+    let back = tg_lang::tr::lng_go_back();
+    assert_eq!(h.query_all_by_label(&back).count(), 1);
+    h.get_by_label(&back).click();
+    h.run_steps(20);
+    let LivePhase::Active(active) = &h.state().phase else {
+        panic!("the chats are open");
+    };
+    assert_eq!(active.host.active_slot(), 0);
 }
 
 /// A server that never answers.
@@ -639,10 +764,27 @@ fn a_log_out_does_not_hold_the_window() {
         None,
         None,
     );
+    // The account that stays has a window open.
+    let other = run.host.account_mut(1).expect("slot");
+    other
+        .workspace
+        .webview_host_mut()
+        .open_instant_view_with_error(
+            "https://telegra.ph/x",
+            tg_app_media::webview::runtime_error::RuntimeErrorKind::InitFailed {
+                details: "none".to_owned(),
+            },
+        );
     app.phase = LivePhase::Active(Box::new(run));
     let started = Instant::now();
     app.perform_logout(0);
     frame(&mut app, &ctx);
+    let windows = ctx.memory(|m| {
+        let layers = m.areas().visible_layer_ids();
+        let above = layers.iter().filter(|l| l.order != egui::Order::Background);
+        above.count()
+    });
+    assert!(windows > 0, "a window that is not drawn is destroyed");
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "the window waited"
@@ -660,4 +802,87 @@ fn a_log_out_does_not_hold_the_window() {
     assert_eq!(active.host.slot_indices(), [1]);
     let left = with_manager(&active.manager, |mgr| mgr.account(0).is_none());
     assert_eq!(left, Some(true), "its files are gone");
+}
+
+/// Pictures of the passcode page before the first window, of the page of a second login, and of the
+/// main menu with several accounts.
+#[test]
+#[ignore = "captures PNGs under RUSTGRAM_SNAPSHOT_DIR (or temp dir)"]
+fn capture_start_pages() {
+    let dir = std::env::var_os("RUSTGRAM_SNAPSHOT_DIR").map_or_else(
+        || std::env::temp_dir().join("rustgram-snap"),
+        std::path::PathBuf::from,
+    );
+    std::fs::create_dir_all(&dir).expect("folder");
+    let shot = |app: LiveAppHost, name: &str, typed: Option<&str>| {
+        let mut h = egui_kittest::HarnessBuilder::default()
+            .with_size(egui::Vec2::new(900.0, 640.0))
+            .with_step_dt(1.0 / 30.0)
+            .with_pixels_per_point(2.0)
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .renderer(tg_test_support::serialized_wgpu_renderer())
+            .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
+            .build_ui_state(
+                |ui, app: &mut LiveAppHost| {
+                    let ctx = ui.ctx().clone();
+                    app.show(&ctx, ui);
+                },
+                app,
+            );
+        h.run_steps(40);
+        if let Some(typed) = typed {
+            h.event(egui::Event::Text(typed.to_owned()));
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(40);
+        }
+        let image = h.render().expect("picture");
+        image.save(dir.join(format!("{name}.png"))).expect("saved");
+    };
+
+    let place = tempfile::tempdir().expect("dir");
+    let run = start(place.path());
+    with_manager(&run.manager, |mgr| {
+        mgr.set_local_passcode_with_kdf(None, b"2468", KDF)
+            .expect("a passcode");
+    });
+    drop(run);
+    for (name, typed) in [("start_passcode", None), ("start_wrong", Some("1234"))] {
+        let app = LiveAppHost::bootstrap_with_env_vars(
+            None,
+            ShellSettings::default(),
+            place.path().join("shell.json"),
+            place.path().to_path_buf(),
+            "data".to_owned(),
+            Some("24680"),
+            Some("0123456789abcdef0123456789abcdef"),
+        );
+        shot(app, name, typed);
+    }
+
+    let place = tempfile::tempdir().expect("dir");
+    let mut run = start(place.path());
+    with_manager(&run.manager, |mgr| {
+        mgr.complete_login(0, &synthetic_tl_user(42, "Ann", true))
+            .expect("login");
+    });
+    shot(adding_an_account(run, place.path()), "add_account", None);
+    run = start(place.path());
+    run.host
+        .active_workspace_mut()
+        .expect("window")
+        .controller_mut()
+        .open_main_menu();
+    let mut app = LiveAppHost::bootstrap_with_env_vars(
+        None,
+        ShellSettings::default(),
+        place.path().join("shell.json"),
+        place.path().join("nothing"),
+        "data".to_owned(),
+        None,
+        None,
+    );
+    app.phase = LivePhase::Active(Box::new(run));
+    shot(app, "main_menu", None);
 }

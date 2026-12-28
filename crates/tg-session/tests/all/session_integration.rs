@@ -694,7 +694,8 @@ async fn multi_account_add_switch_remove_and_logout_cleanup() {
         // Fresh reopen confirms account 0 is logged out and passcode was cleared on disk too.
         let reopen_opts = WorkingDirOpenOptions::new(tmp.path(), creds)
             .with_transport_factory(Arc::new(FakeTransportFactory::new()))
-            .with_pfs(false);
+            .with_pfs(false)
+            .with_destroy_keys_timeout(Duration::from_millis(150));
         let mut reopened = AccountManager::open(reopen_opts).expect("reopen");
         assert!(
             !reopened.needs_passcode().expect("needs_passcode"),
@@ -711,7 +712,46 @@ async fn multi_account_add_switch_remove_and_logout_cleanup() {
                 .is_empty(),
             "residual keys_to_destroy should survive restart"
         );
+
+        // The program tells the servers in the background: what is not confirmed is kept.
+        let work = reopened.pending_keys_work(0).expect("a key is left");
+        let mut result = work.await;
+        assert!(!result.all_destroyed(), "no server is there");
+        let left = reopened.account(0).expect("slot 0").keys_to_destroy.len();
+        reopened.keys_destroyed(0, &result).expect("saved");
+        assert_eq!(
+            reopened.account(0).expect("slot 0").keys_to_destroy.len(),
+            left
+        );
+        // A key that came meanwhile was not asked about, and stays too.
+        let newer = AuthKey::new([0x33u8; 256]);
+        reopened
+            .account_mut(0)
+            .expect("slot 0")
+            .keys_to_destroy
+            .push((2, newer.clone()));
+        result.remaining.clear();
+        reopened.keys_destroyed(0, &result).expect("saved");
         reopened.shutdown();
+        drop(reopened);
+
+        let opts = WorkingDirOpenOptions::new(tmp.path(), synthetic_credentials())
+            .with_transport_factory(Arc::new(FakeTransportFactory::new()))
+            .with_pfs(false);
+        let mut again = AccountManager::open_and_unlock(opts, b"").expect("open again");
+        let kept: Vec<_> = again
+            .account(0)
+            .expect("slot 0")
+            .keys_to_destroy
+            .iter()
+            .map(|(dc, key)| (*dc, key.key_id_u64()))
+            .collect();
+        assert_eq!(
+            kept,
+            [(2, newer.key_id_u64())],
+            "only the destroyed keys leave the disk"
+        );
+        again.shutdown();
     })
     .await
     .expect("test timed out");

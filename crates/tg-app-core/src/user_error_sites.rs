@@ -4,8 +4,8 @@
 use tg_lang::tr;
 
 use super::{
-    ApiFailure, LimitBoxKind, UserFacingError, channels_limit_box, error_type_toast, plain, silent,
-    spambot_inform,
+    ApiFailure, LimitBoxKind, UserFacingError, channels_limit_box, error_type_toast, plain,
+    server_refusal, silent, spambot_inform,
 };
 
 fn toast(text: String) -> UserFacingError {
@@ -19,7 +19,7 @@ fn inform(text: String) -> UserFacingError {
 /// The bare type for an RPC error unless `MTP::IgnoreError` (`406`); nothing otherwise.
 fn error_type_unless_ignored(failure: &ApiFailure) -> UserFacingError {
     match failure.rpc() {
-        Some(rpc) if !rpc.is_ignored() => toast(rpc.name.clone()),
+        Some(rpc) if !rpc.is_ignored() => toast(server_refusal(&rpc.name)),
         _ => UserFacingError::Silent,
     }
 }
@@ -75,7 +75,7 @@ pub fn join_chatlist(raw: &str) -> UserFacingError {
         Some("CHATLISTS_TOO_MUCH") => UserFacingError::LimitBox(LimitBoxKind::ShareableFilters),
         Some("INVITE_SLUG_EXPIRED") => toast(tr::lng_group_invite_bad_link()),
         Some(name) if name.starts_with("FLOOD_WAIT_") => toast(tr::lng_flood_error()),
-        Some(name) => toast(name.to_owned()),
+        Some(name) => toast(server_refusal(name)),
         None => UserFacingError::Silent,
     }
 }
@@ -115,7 +115,7 @@ pub fn apply_gift_code(raw: &str) -> UserFacingError {
                 .parse()
                 .unwrap_or_default(),
         ),
-        Some(name) => toast(name.to_owned()),
+        Some(name) => toast(server_refusal(name)),
         None => UserFacingError::Silent,
     }
 }
@@ -329,7 +329,7 @@ pub fn send_rich_message(raw: &str, target: SendTarget) -> UserFacingError {
 pub fn edit_rich_message(raw: &str) -> UserFacingError {
     match ApiFailure::parse("messages.editMessage", raw).error_type() {
         Some("MESSAGE_NOT_MODIFIED") => UserFacingError::Silent,
-        Some(name) => toast(name.to_owned()),
+        Some(name) => toast(server_refusal(name)),
         None => toast(tr::lng_edit_error()),
     }
 }
@@ -363,7 +363,7 @@ pub fn send_message(raw: &str, target: SendTarget) -> UserFacingError {
         _ if name.starts_with("ALLOW_PAYMENT_REQUIRED_") => {
             toast("Payment requirements changed. Please, try again.".to_owned())
         }
-        _ => toast(name.to_owned()),
+        _ => toast(server_refusal(name)),
     }
 }
 

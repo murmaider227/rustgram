@@ -10,6 +10,7 @@
 //! - `Telegram/SourceFiles/chat_helpers/emoji_suggestions_widget.cpp`
 
 pub use tg_app_core::chat_helpers::backend;
+pub mod custom_emoji_sets;
 pub mod emoji_list_widget;
 pub mod field_autocomplete;
 pub mod gifs_list_widget;

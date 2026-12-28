@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tg_data::{FullStoryId, PeerId, StoryId, TimeId};
 use tg_stories::{
@@ -361,6 +363,41 @@ pub struct ReportedStoryRecord {
     pub reason: String,
 }
 
+/// Who may post stories, by the key `stories_posting` of the app config
+/// (`AppConfig::storiesPostingAvailable`, `AppConfig::storiesPostingPremiumOnly`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StoriesPosting {
+    /// Everyone.
+    #[default]
+    Enabled,
+    /// Only with Telegram Premium.
+    Premium,
+    /// Nobody.
+    Disabled,
+}
+
+impl StoriesPosting {
+    /// Reads the value of the key; without one everyone may post.
+    #[must_use]
+    pub fn from_config(value: Option<&str>) -> Self {
+        match value {
+            Some("disabled") => Self::Disabled,
+            Some("premium") => Self::Premium,
+            _ => Self::Enabled,
+        }
+    }
+}
+
+/// What an upload ends with that the person stopped or replaced: there is nothing to tell.
+pub const UPLOAD_CANCELLED: &str = "upload cancelled";
+
+/// A number for a new upload: no two have the same, also not in two accounts.
+#[must_use]
+pub fn next_upload_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// Work a session is asked to run in the background ([`StoriesBackend::run_stories_later`]).
 pub type StoriesJob = Box<dyn FnOnce(&mut dyn StoriesBackend) + Send>;
 
@@ -394,6 +431,30 @@ pub trait StoriesBackend {
 
     /// Updates Premium status (useful in tests / mock toggles for Stealth Mode).
     fn set_account_premium(&mut self, premium: bool);
+
+    /// The time of the server (`base::unixtime::now`): the clock of the computer may be wrong, and
+    /// Stealth Mode ends by the time of the server.
+    fn server_now(&self) -> TimeId {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        now.map_or(0, |now| {
+            TimeId::try_from(now.as_secs()).unwrap_or(TimeId::MAX)
+        })
+    }
+
+    /// Whether Premium is there or can be bought (`Session::premiumPossible`).
+    fn is_premium_possible(&self) -> bool {
+        true
+    }
+
+    /// Who may post stories.
+    fn stories_posting(&self) -> StoriesPosting {
+        StoriesPosting::Enabled
+    }
+
+    /// Whether the account may post stories as `peer_id` (`Media::Stories::CanPostStory`).
+    fn can_post_stories_as(&self, peer_id: PeerId) -> bool {
+        self.stories_posting() != StoriesPosting::Disabled && self.peer_profile(peer_id).is_self
+    }
 
     /// Returns display metadata for `peer_id`.
     fn peer_profile(&self, peer_id: PeerId) -> PeerProfile;
@@ -480,6 +541,35 @@ pub trait StoriesBackend {
     /// Dismisses any failed outgoing story upload indicators for `peer_id`.
     fn dismiss_failed_uploads(&mut self, _peer_id: PeerId) {}
 
+    /// Posts a new story as the upload `upload`, in the place of an earlier try with that number.
+    fn post_story(
+        &mut self,
+        _upload: u64,
+        request: SendStoryRequest,
+        now_secs: TimeId,
+    ) -> Result<(), String> {
+        self.send_story(None, request, now_secs).map(drop)
+    }
+
+    /// Edits a story as the upload `upload`. Earlier edits of the same story that failed or are on
+    /// their way end: they must not come after this one.
+    fn post_edit(
+        &mut self,
+        _upload: u64,
+        request: EditStoryRequest,
+        now_secs: TimeId,
+    ) -> Result<(), String> {
+        self.edit_story(None, request, now_secs)
+    }
+
+    /// Posts a failed upload again (`Api::Stories::retry`). Waits for the server.
+    fn retry_upload(&mut self, _upload: u64, _now_secs: TimeId) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Stops an upload, or takes the mark of a failed one away (`Api::Stories::remove`).
+    fn remove_upload(&mut self, _upload: u64) {}
+
     /// Returns the list of user peer IDs currently marked as Close Friends.
     fn close_friends(&self) -> Vec<PeerId> {
         Vec::new()
@@ -503,7 +593,7 @@ pub trait StoriesBackend {
     /// Bulk-replaces the hidden-stories blocklist (`contacts.setBlocked` with
     /// `my_stories_from = true`, `api/api_stories.cpp:595-621`).
     fn save_stories_blocklist(&mut self, _peers: &[PeerId]) -> Result<bool, String> {
-        Err("Saving stories blocklist is not supported by this backend.".to_owned())
+        Err("Saving stories blocklist is not available.".to_owned())
     }
 }
 

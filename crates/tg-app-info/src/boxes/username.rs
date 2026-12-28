@@ -388,7 +388,11 @@ impl UsernameBoxState {
                 }
 
                 if !item.is_editable {
-                    let tog_lbl = if item.is_active { "Hide" } else { "Show" };
+                    let tog_lbl = if item.is_active {
+                        &tg_lang::tr::lng_translate_menu_hide()
+                    } else {
+                        &tg_lang::tr::lng_gift_menu_show()
+                    };
                     let tog_rect = Rect::from_center_size(
                         Pos2::new(rx - 24.0, row_rect.center().y),
                         Vec2::new(46.0, 24.0),
@@ -415,7 +419,7 @@ impl UsernameBoxState {
                     ui,
                     ("uname_copy", &item.username),
                     copy_rect,
-                    "Copy",
+                    &tg_lang::tr::lng_mac_menu_copy(),
                     format!("Copy link for @{}", item.username),
                     true,
                     colors,

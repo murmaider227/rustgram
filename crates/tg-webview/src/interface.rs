@@ -195,6 +195,8 @@ pub struct WebViewCallbacks {
     pub on_navigation_done: Option<NavigationDoneHandler>,
     /// Invoked to open an approved `target=_blank` / `window.open` URL in the OS browser.
     pub on_external_link: Option<ExternalLinkHandler>,
+    /// Invoked for an address the view itself never opens: one of another program.
+    pub on_external_scheme: Option<ExternalLinkHandler>,
     /// Invoked on JS `alert`/`confirm`/`prompt`.
     pub on_dialog: Option<DialogHandler>,
     /// Invoked on camera/microphone permission requests.
@@ -218,6 +220,7 @@ impl std::fmt::Debug for WebViewCallbacks {
         f.debug_struct("WebViewCallbacks")
             .field("on_message", &self.on_message.is_some())
             .field("on_navigation_policy", &self.on_navigation_policy.is_some())
+            .field("on_external_scheme", &self.on_external_scheme.is_some())
             .field("on_navigation_start", &self.on_navigation_start.is_some())
             .field("on_navigation_done", &self.on_navigation_done.is_some())
             .field("on_external_link", &self.on_external_link.is_some())

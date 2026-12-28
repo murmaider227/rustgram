@@ -41,14 +41,16 @@ use crate::convert::{
 };
 use crate::list_loads::Wanted;
 use crate::media::{block_on_runtime, with_rpc_timeout};
+use crate::preview_text::peer_real_name;
 use crate::session::LiveSession;
 use crate::upload::{LiveUploadConfig, upload_file_bytes_async};
 use tg_app_core::core_types::dto::calendar::{CalendarDayInfo, month_end_unix, month_start_unix};
 use tg_app_core::core_types::dto::edit_caption::{EditMediaCaptionRequest, ReplacementMediaFile};
 use tg_app_core::core_types::dto::global_media::{GlobalMediaEntry, GlobalMediaPage};
 use tg_app_core::dialogs::backend::{
-    ChatTypeFilter, DialogListQuery, GlobalPeerResult, HashtagSuggestion, MessageSearchResult,
-    PostsSearchFloodInfo, SearchRequest, SearchResults, SearchTab, SpecialRowKind, TopPeerItem,
+    ChatTypeFilter, DialogListQuery, FoundSender, GlobalPeerResult, HashtagSuggestion,
+    MessageSearchResult, PostsSearchFloodInfo, SearchPlace, SearchRequest, SearchResults,
+    SearchTab, SpecialRowKind, TopPeerItem,
 };
 use tg_app_core::history::backend::{HistoryMessage, PinnedMessageSummary};
 use tg_app_core::history::backend::{ListState, ServerList};
@@ -525,6 +527,8 @@ struct InChatCacheKey {
     query: String,
     filter: SharedMediaFilter,
     selected_tag: Option<String>,
+    place: Option<SearchPlace>,
+    from: Option<PeerId>,
 }
 
 #[derive(Default)]
@@ -855,6 +859,38 @@ pub(crate) fn message_to_search_result(
         emoji_status_id: signed.and_then(|p| {
             crate::peer_emoji_status::row_emoji_status_id(p, crate::convert::now_unix_i32())
         }),
+        from: found_sender(session, msg),
+    })
+}
+
+/// `HistoryItem::displayFrom`: of a message kept in Saved Messages it is who wrote it first.
+fn found_sender(session: &Session, msg: &tg_data::Message) -> Option<FoundSender> {
+    let own = session.self_peer_id();
+    let from = if msg.is_post() {
+        None
+    } else if msg.peer_id == own {
+        let forward = msg.forward_from.as_ref();
+        let hidden = forward.filter(|forward| forward.from_id.is_none());
+        if let Some(name) = hidden.and_then(|forward| forward.from_name.clone()) {
+            // `HiddenSenderInfo`: only the name is known.
+            let stand_in = tg_data::fake_peer_id_for_just_name(&name);
+            return Some(FoundSender {
+                peer_id: PeerId(0),
+                color_index: tg_data::decide_color_index(stand_in) % 7,
+                name,
+            });
+        }
+        forward.map_or(Some(own), |forward| forward.from_id)
+    } else if msg.peer_id.is_user() {
+        Some(if msg.is_outgoing() { own } else { msg.peer_id })
+    } else {
+        msg.from_id
+    }?;
+    Some(FoundSender {
+        peer_id: from_data_peer(from),
+        // The own account has its name here: that the chat is Saved Messages is known.
+        name: peer_real_name(session, from),
+        color_index: session.peer(from).map_or(0, |p| p.common().color_index % 7),
     })
 }
 
@@ -2761,6 +2797,8 @@ pub(super) fn search_dialogs_state(live: &LiveSession, request: &SearchRequest) 
     } else if let Some(peer_id) = request.in_peer {
         let tag = request.selected_tag.as_deref().map(str::trim);
         let key = InChatCacheKey {
+            place: request.place,
+            from: request.from,
             peer_id,
             query: query.to_owned(),
             filter: SharedMediaFilter::Empty,
@@ -2818,6 +2856,48 @@ fn found_in_chat_from(live: &LiveSession, key: &InChatCacheKey, needed: usize) -
     })
 }
 
+/// Messages came and went since the last search in `peer_id` (`Widget::clearSearchCache`). The
+/// lists of its media follow by themselves and stay.
+pub(super) fn forget_found_in(live: &LiveSession, peer_id: PeerId) {
+    let old = live.old_part(peer_id);
+    with_state(live, |st| {
+        st.in_chat_search.retain(|key, _| {
+            let here = key.peer_id == peer_id || Some(key.peer_id) == old;
+            !here || key.filter != SharedMediaFilter::Empty
+        });
+    });
+}
+
+/// The same search in the basic group a supergroup was (`_migratedProcess` in
+/// `dialogs/dialogs_widget.cpp`). It has no topics, and Saved Messages have no old part.
+fn found_in_old_part(live: &LiveSession, key: &InChatCacheKey) -> Option<InChatCacheKey> {
+    if key.place.is_some() || key.selected_tag.is_some() {
+        return None;
+    }
+    Some(InChatCacheKey {
+        peer_id: live.old_part(key.peer_id)?,
+        ..key.clone()
+    })
+}
+
+/// How many messages of the old group are wanted when `needed` are in all: one for the number of
+/// both from the start, and the rest once the supergroup has no more.
+fn needed_of_old_part(live: &LiveSession, key: &InChatCacheKey, needed: usize) -> usize {
+    with_state(live, |st| {
+        let entry = st.in_chat_search.get(key).filter(|entry| entry.exhausted);
+        entry.map_or(1, |entry| needed.saturating_sub(entry.message_ids.len()))
+    })
+}
+
+/// A message of the old group as the view of the supergroup `chat` knows it.
+fn shown_in_chat(mut found: MessageSearchResult, chat: PeerId) -> Option<MessageSearchResult> {
+    if found.peer_id != chat {
+        found.msg_id = found.msg_id.to_old_part()?;
+        found.peer_id = chat;
+    }
+    Some(found)
+}
+
 fn load_found_in_chat(
     live: &LiveSession,
     key: &InChatCacheKey,
@@ -2827,6 +2907,12 @@ fn load_found_in_chat(
     while let Some(from) = found_in_chat_from(live, key, needed) {
         let mut params = InChatSearchParams::new(key.peer_id, &key.query, SharedMediaFilter::Empty);
         params.saved_reaction = reactions.to_vec();
+        params.from_peer = key.from;
+        match key.place {
+            Some(SearchPlace::Thread(root)) => params.top_msg_id = Some(root),
+            Some(SearchPlace::Saved(peer)) => params.saved_peer = Some(peer),
+            None => {}
+        }
         params.around_id = from;
         params.direction = LoadDirection::Before;
         params.limit = SEARCH_PER_PAGE;
@@ -3011,7 +3097,8 @@ pub(super) fn search_dialogs(
         .into_iter()
         .collect();
 
-    if query.is_empty() && !(request.in_peer.is_some() && !selected_reactions.is_empty()) {
+    let narrowed = !selected_reactions.is_empty() || request.from.is_some();
+    if query.is_empty() && !(request.in_peer.is_some() && narrowed) {
         return results;
     }
 
@@ -3101,30 +3188,66 @@ pub(super) fn search_dialogs(
 
     if let Some(in_peer) = request.in_peer {
         let cache_key = InChatCacheKey {
+            place: request.place,
+            from: request.from,
             peer_id: in_peer,
             query: query.to_owned(),
             filter: SharedMediaFilter::Empty,
             selected_tag: selected_tag_norm.clone(),
         };
-        if found_in_chat_from(live, &cache_key, needed).is_some() {
+        let old_key = found_in_old_part(live, &cache_key);
+        let in_old = |old: &InChatCacheKey| {
+            let needed = needed_of_old_part(live, &cache_key, needed);
+            found_in_chat_from(live, old, needed).is_some()
+        };
+        if found_in_chat_from(live, &cache_key, needed).is_some()
+            || old_key.as_ref().is_some_and(in_old)
+        {
             let (key, reactions) = (cache_key.clone(), selected_reactions.clone());
+            let old_key = old_key.clone();
             live.ask_typed(FOUND_MESSAGES, format!("{key:?}"), move |live| {
-                load_found_in_chat(live, &key, &reactions, needed)
+                load_found_in_chat(live, &key, &reactions, needed)?;
+                if let Some(old) = &old_key {
+                    let needed = needed_of_old_part(live, &key, needed);
+                    // Without an answer about the old group the rest is shown all the same.
+                    if let Err(error) = load_found_in_chat(live, old, &[], needed) {
+                        debug!(%error, "the old group was not searched");
+                        with_state(live, |st| {
+                            let entry = st.in_chat_search.entry(old.clone()).or_default();
+                            entry.exhausted = true;
+                        });
+                    }
+                }
+                Ok(())
             });
         }
 
-        let (rpc_ok, ids_desc, total_count, exhausted) = with_state(live, |st| {
-            let entry = st.in_chat_search.get(&cache_key);
-            match entry {
-                Some(e) => (
-                    e.rpc_ok,
-                    e.message_ids.values().rev().copied().collect::<Vec<_>>(),
-                    e.total_count,
-                    e.exhausted,
-                ),
-                None => (false, Vec::new(), 0, true),
+        let found = |key: &InChatCacheKey| {
+            with_state(live, |st| {
+                let entry = st.in_chat_search.get(key);
+                match entry {
+                    Some(e) => (
+                        e.rpc_ok,
+                        e.message_ids.values().rev().copied().collect::<Vec<_>>(),
+                        e.total_count,
+                        e.exhausted,
+                    ),
+                    None => (false, Vec::new(), 0, true),
+                }
+            })
+        };
+        let (rpc_ok, mut ids_desc, mut total_count, mut exhausted) = found(&cache_key);
+        if let Some(old) = old_key.as_ref().filter(|_| rpc_ok) {
+            let (_, older, total, all) = found(old);
+            total_count += total;
+            // Those of the old group come after all of the supergroup.
+            if exhausted {
+                ids_desc.extend(older);
+                exhausted = all;
+            } else {
+                exhausted = false;
             }
-        });
+        }
 
         if rpc_ok {
             let all_msgs: Vec<MessageSearchResult> = read_session(live, |session| {
@@ -3132,6 +3255,7 @@ pub(super) fn search_dialogs(
                     .iter()
                     .filter_map(|&fid| session.message(fid))
                     .filter_map(|m| message_to_search_result(session, m))
+                    .filter_map(|found| shown_in_chat(found, in_peer))
                     .collect()
             });
             let total = total_count.max(all_msgs.len());
@@ -3164,6 +3288,11 @@ pub(super) fn search_dialogs(
             results.messages = all_msgs.into_iter().skip(offset).take(limit).collect();
             return results;
         }
+    }
+
+    if request.place.is_some() || request.from.is_some() {
+        // The loaded messages do not say enough: what the server finds comes later.
+        return results;
     }
 
     // Fallback: scan locally loaded messages when offline / RPC unavailable.
@@ -3210,6 +3339,7 @@ pub(super) fn search_dialogs(
                             verified: item.verified,
                             premium: item.premium,
                             emoji_status_id: item.emoji_status_id,
+                            from: found_sender(session, msg),
                         });
                     }
                 }
@@ -3540,6 +3670,8 @@ fn media_key(peer_id: PeerId, tab: SharedMediaTab, query: &str) -> InChatCacheKe
         query: query.trim().to_owned(),
         filter: SharedMediaFilter::from_tab(tab),
         selected_tag: None,
+        place: None,
+        from: None,
     }
 }
 

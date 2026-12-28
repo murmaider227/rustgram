@@ -20,6 +20,7 @@ pub mod compose_search;
 pub mod compose_stash;
 pub mod copy_restriction;
 pub mod copy_selection;
+pub mod cover_tag;
 pub mod delete_box;
 mod delete_collapse;
 mod delete_dissolve;
@@ -53,7 +54,9 @@ mod read_gate;
 pub mod read_receipts;
 pub mod reply_preview;
 pub mod rich_compose;
+mod topic_menu;
 pub use tg_app_core::history::sections_model;
+mod paid_reactions;
 pub mod place_list;
 pub mod sections_ui;
 pub mod send_flight;
@@ -130,6 +133,8 @@ mod tests_chat_search;
 #[cfg(test)]
 mod tests_chat_search_snap;
 #[cfg(test)]
+mod tests_cover_tag;
+#[cfg(test)]
 mod tests_dead_ends;
 #[cfg(test)]
 mod tests_draft_options;
@@ -163,6 +168,8 @@ mod tests_old_part;
 mod tests_open_at_bottom;
 #[cfg(test)]
 mod tests_open_at_unread;
+#[cfg(test)]
+mod tests_paid_stars;
 #[cfg(test)]
 mod tests_peer_menu;
 #[cfg(test)]
@@ -359,6 +366,7 @@ use tg_app_core::history::sections_model::ForwardOptions;
 use tg_app_core::stand_in::strings::Strings;
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::{FullMsgId, MessageItem, MsgId, PeerId, PeerKind, PeerSummary};
+use tg_app_core::webview::backend::{MiniAppOrigin, MiniAppSource};
 use tg_app_info::boxes::about_cocoon::{AboutCocoonAction, AboutCocoonBoxState};
 use tg_app_info::boxes::calendar::{CalendarBoxAction, CalendarBoxState};
 use tg_app_info::boxes::compose_ai::{
@@ -515,6 +523,8 @@ pub enum HistoryAction {
         /// in `bot_attach_web_view.cpp`) unless the bot is verified or already trusted; attach
         /// menu, main app and game launches have their own flow.
         confirm_open: bool,
+        /// What was clicked, and in which chat.
+        origin: MiniAppOrigin,
     },
     /// User clicked a `switch_inline` button without `same_peer`: open a peer picker filtered
     /// by `peer_types`, then switch to the chosen chat with `@bot_username query` prefilled.
@@ -548,6 +558,21 @@ pub enum HistoryAction {
         /// Invoice identifier (`tg://invoice?slug=...`, `msg:<peer>:<msg>`, or `receipt:<peer>:<msg>`).
         invoice_id: String,
     },
+    /// Covered media for adults was clicked: ask before it is shown (`ShowSensitiveConfirm`).
+    AskSensitive {
+        /// Chat of the message.
+        peer_id: PeerId,
+        /// The message.
+        msg_id: MsgId,
+    },
+    /// "Delete" in the menu of a topic: ask before it goes with its messages
+    /// (`PeerMenuDeleteTopicWithConfirmation`).
+    AskDeleteTopic {
+        /// The group.
+        peer_id: PeerId,
+        /// The topic.
+        topic_root_id: MsgId,
+    },
     /// User clicked a Paid Media unlock bubble or locked preview.
     UnlockPaidMedia {
         /// Peer owning the paid media message.
@@ -559,6 +584,8 @@ pub enum HistoryAction {
         /// Display title for the unlock box.
         title: String,
     },
+    /// The balance has not enough Stars: show where they are bought.
+    BuyStars,
     /// User clicked the compose Emoji / Stickers / GIFs toggle button.
     ToggleEmojiPanel(PeerId),
     /// User clicked an interactive Story share / mention card (`history_view_story_mention.cpp`).
@@ -653,7 +680,7 @@ pub struct HistoryWidget {
     search_open: bool,
     search_query: String,
     compose_search: compose_search::ComposeSearch,
-    status_toast: Option<(String, f64)>,
+    status_toast: tg_app_core::ui_toast::Notes,
     pending_user_errors: Vec<tg_app_core::user_error::UserFacingError>,
     on_emoji_panel_toggle: Option<EmojiPanelCallback>,
     emoji_panel_open: bool,
@@ -699,6 +726,8 @@ pub struct HistoryWidget {
     saved_sublists: SavedSublistsWidget,
     admin_log: AdminLogSectionWidget,
     subsection_tabs: SubsectionTabsWidget,
+    /// The menu of a topic, while it is open.
+    topic_menu: Option<topic_menu::OpenTopicMenu>,
     self_forwards_tagger: SelfForwardsTaggerState,
     schedule_box: Option<ScheduleBoxState>,
     /// The options of what is above the field.
@@ -717,8 +746,14 @@ pub struct HistoryWidget {
     /// Edits and clipboard pictures of stashed files, by chat.
     stashed_work: HashMap<PeerId, compose_stash::StashedWork>,
     delete_box: Option<DeleteConfirmBoxState>,
+    /// How its checkbox starts (`!rememberedDeleteMessageOnlyForYou`).
+    delete_for_everyone: bool,
+    /// The person said to remember another choice, for the settings.
+    remembered_delete: Option<bool>,
     report_box: Option<ReportMessageBoxState>,
     block_from_replies_box: Option<BlockFromRepliesBoxState>,
+    /// Stars under posts: clicks on their way, the box.
+    paid_stars: paid_reactions::PaidStars,
     rich_editor: Option<tg_app_media::webview::rich_editor::RichEditorWindow>,
     /// Articles on their way to the server.
     submitted_articles: Vec<unsent::SubmittedArticle>,
@@ -839,6 +874,9 @@ pub struct HistoryWidget {
     send_flight: Option<send_flight::SendFlight>,
     /// A search for a chat that is not shown yet ([`Self::search_on_open`]).
     search_when_open: Option<(PeerId, String)>,
+    /// See [`Self::set_searches_in_column`].
+    searches_in_column: bool,
+    column_search: Option<entity_clicks::ColumnSearch>,
     effects_chat_enabled: bool,
     effects_reactions_enabled: bool,
     effects_emoji_enabled: bool,
@@ -956,7 +994,7 @@ impl HistoryWidget {
             search_open: false,
             search_query: String::new(),
             compose_search: compose_search::ComposeSearch::default(),
-            status_toast: None,
+            status_toast: tg_app_core::ui_toast::Notes::default(),
             pending_user_errors: Vec::new(),
             on_emoji_panel_toggle: None,
             emoji_panel_open: false,
@@ -983,6 +1021,7 @@ impl HistoryWidget {
             saved_sublists: SavedSublistsWidget::default(),
             admin_log: AdminLogSectionWidget::default(),
             subsection_tabs: SubsectionTabsWidget::new(),
+            topic_menu: None,
             self_forwards_tagger: SelfForwardsTaggerState::default(),
             schedule_box: None,
             draft_options: None,
@@ -997,8 +1036,11 @@ impl HistoryWidget {
             menu_elsewhere: false,
             stashed_work: HashMap::new(),
             delete_box: None,
+            delete_for_everyone: true,
+            remembered_delete: None,
             report_box: None,
             block_from_replies_box: None,
+            paid_stars: paid_reactions::PaidStars::default(),
             rich_editor: None,
             submitted_articles: Vec::new(),
             sent_or_not: unsent::SentOrNot::default(),
@@ -1076,6 +1118,8 @@ impl HistoryWidget {
             reaction_flight: None,
             send_flight: None,
             search_when_open: None,
+            searches_in_column: false,
+            column_search: None,
             effects_chat_enabled: true,
             effects_reactions_enabled: true,
             effects_emoji_enabled: true,
@@ -1352,7 +1396,9 @@ impl HistoryWidget {
             self.desk.restored(FilePlace::chat(peer_id));
         }
         if let Some(reply_id) = stash.draft.reply_to {
-            let author = stash.reply_author.unwrap_or_else(|| "Message".to_owned());
+            let author = stash
+                .reply_author
+                .unwrap_or_else(tg_lang::tr::lng_group_call_message);
             let preview = stash.reply_preview.unwrap_or_default();
             if let Some(quote) = stash.draft.reply_quote {
                 self.compose
@@ -1412,7 +1458,9 @@ impl HistoryWidget {
             "geolocation-bot",
             repaint,
             move || {
-                let mut modal = crate::bots::boxes::BotModalBox::request_location("Bot");
+                let mut modal = crate::bots::boxes::BotModalBox::request_location(
+                    tg_lang::tr::lng_sr_chat_bot(),
+                );
                 modal.resolve_location_with(provider.as_ref())
             },
         );
@@ -1752,6 +1800,12 @@ impl HistoryWidget {
         self.calendar_box = Some(CalendarBoxState::new(peer_id, peer_title, now_unix));
     }
 
+    /// The chat whose calendar is open.
+    #[must_use]
+    pub fn calendar_chat(&self) -> Option<PeerId> {
+        self.calendar_box.as_ref().map(|calendar| calendar.peer_id)
+    }
+
     /// Opens the Edit-Caption modal (`EditCaptionBox`) for a media message.
     pub fn open_edit_caption_box(&mut self, peer_id: PeerId, msg: &HistoryMessage) {
         self.edit_caption_box = Some(edit_caption::EditCaptionBoxState::from_message(
@@ -1922,10 +1976,10 @@ impl HistoryWidget {
         self.bot_modal.as_ref()
     }
 
-    /// Returns the currently displayed ephemeral toast text inside the chat view, if any.
+    /// The note over the chat that came last, on screen or still to come.
     #[must_use]
     pub fn active_toast(&self) -> Option<&str> {
-        self.status_toast.as_ref().map(|(msg, _)| msg.as_str())
+        self.status_toast.last()
     }
 
     /// Returns the currently displayed peer id (`PeerId::ZERO` when none).
@@ -2338,6 +2392,15 @@ impl HistoryWidget {
         self.compose.insert_text(emoji, now_ms);
     }
 
+    /// The same for a custom emoji. A caption gets the usual emoji it stands for.
+    pub fn insert_custom_emoji_from_panel(&mut self, emoji: &str, document_id: u64, now_ms: u64) {
+        if let Some(attach) = &mut self.attach_box {
+            attach.insert_into_caption(emoji);
+            return;
+        }
+        self.compose.insert_custom_emoji(emoji, document_id, now_ms);
+    }
+
     /// Returns a reference to the inner virtualized list widget.
     #[must_use]
     pub const fn inner(&self) -> &HistoryInnerWidget {
@@ -2731,19 +2794,23 @@ impl HistoryWidget {
         now_secs: f64,
     ) {
         let peer_id = peer_info.summary.id;
-        let summary = self
+        let mut summary = self
             .find_loaded_message(msg_id)
             .map(|m| m.reactions.clone())
             .unwrap_or_default();
+        // The star nobody sent yet is no reaction of anybody.
+        summary.retain(|r| r.count > 0);
         let can_moderate = peer_info.can_delete
             && !msg_id.is_old_part()
             && matches!(peer_info.summary.kind, PeerKind::Group | PeerKind::Channel);
-        let has_paid = summary.iter().any(|r| r.emoji == "⭐" || r.emoji == "★");
+        let has_paid = summary
+            .iter()
+            .any(|r| (r.emoji == "⭐" || r.emoji == "★") && r.count > 0);
         let paid_privacy = if has_paid {
             Some(
                 backend
-                    .as_chat_helpers_backend()
-                    .and_then(|ch| ch.paid_reaction_privacy(false).ok())
+                    .as_paid_reactions()
+                    .and_then(|paid| paid.paid_shown((peer_id, msg_id)))
                     .unwrap_or(tg_app_core::chat_helpers::backend::PaidReactionPrivacy::Default),
             )
         } else {
@@ -3124,6 +3191,15 @@ impl HistoryWidget {
         {
             self.active_section = None;
         }
+        // Somebody deleted the topic that is open (`ChatWidget::setTopic`, `topic->destroyed()`).
+        if let Some(HistorySectionKind::ForumTopicHistory {
+            peer_id: group,
+            topic_root_id,
+        }) = self.active_section
+            && backend.is_topic_deleted(group, topic_root_id)
+        {
+            self.leave_deleted_topic(group, topic_root_id);
+        }
         if let Some(section) = self.active_section {
             let place = Self::section_place(section);
             self.change_place(Self::place_of_section(section), backend);
@@ -3250,11 +3326,18 @@ impl HistoryWidget {
                     HistorySectionAction::Refused { sent_to, error } => {
                         self.show_section_refusal(sent_to, &error, &*backend, now_secs);
                     }
+                    HistorySectionAction::OpenTopicMenu {
+                        peer_id,
+                        topic_root_id,
+                    } => self.open_topic_menu(ui.ctx(), peer_id, topic_root_id),
                     // Done above.
                     HistorySectionAction::CreateTopic { .. }
                     | HistorySectionAction::SaveTopic { .. }
                     | HistorySectionAction::ToggleTopicClosed { .. } => {}
                 }
+            }
+            if let Some(menu) = self.show_topic_menu(ui.ctx(), backend, &colors, now_secs) {
+                action = Some(menu);
             }
             self.paint_status_toast(ui, rect, now_secs);
             return action;
@@ -3301,8 +3384,9 @@ impl HistoryWidget {
                 self.waiting_for_time = None;
                 self.discard_box = None;
                 self.cancel_edit_box = false;
-                // Its days are messages of the chat it was opened in.
-                self.calendar_box = None;
+                // Its days are messages of the chat it was opened in, or of the one it was opened for
+                // from the search in the list of chats.
+                self.calendar_box = self.calendar_box.take().filter(|b| b.peer_id == peer_id);
                 self.close_message_boxes();
             }
             // Only the chat on screen keeps its messages loaded (`History::unloadBlocks`).
@@ -3574,7 +3658,7 @@ impl HistoryWidget {
                     if self.search_open {
                         self.close_chat_search();
                     } else {
-                        self.open_chat_search();
+                        self.start_search("");
                     }
                 }
                 TopBarEvent::PeerMenu(id) => {
@@ -3666,7 +3750,9 @@ impl HistoryWidget {
                 }
                 TopBarEvent::DeleteSelected => {
                     let ids = self.inner.selected_msg_ids();
-                    if !ids.is_empty() {
+                    if self.deleting_moderates(&ids, &peer_info, backend) {
+                        action = self.moderation_of(&ids, &peer_info, backend);
+                    } else if !ids.is_empty() {
                         self.delete_box = Some(self.delete_box_for(
                             ids,
                             &peer_info,
@@ -3983,6 +4069,10 @@ impl HistoryWidget {
                         );
                         self.report_ad(random_id, Vec::new(), backend, now_secs);
                     }
+                    // `FillSponsored`: only Premium hides them.
+                    sponsored::SponsoredBannerAction::HideAds if !self.is_premium => {
+                        self.show_user_error(sponsored::premium_without_ads(), now_secs);
+                    }
                     sponsored::SponsoredBannerAction::HideAds => {
                         if ex.set_sponsored_hidden(true).is_ok() {
                             self.show_toast("Sponsored messages hidden", now_secs);
@@ -4092,6 +4182,10 @@ impl HistoryWidget {
                         HistorySectionAction::OpenSection(next) => self.active_section = Some(next),
                         HistorySectionAction::ViewAsMessages(_) => {}
                         HistorySectionAction::Toast(msg) => self.show_toast(msg, now_secs),
+                        HistorySectionAction::OpenTopicMenu {
+                            peer_id,
+                            topic_root_id,
+                        } => self.open_topic_menu(ui.ctx(), peer_id, topic_root_id),
                         HistorySectionAction::Back
                         | HistorySectionAction::JumpToMessage { .. }
                         | HistorySectionAction::Refused { .. }
@@ -4330,6 +4424,7 @@ impl HistoryWidget {
                             url: None,
                             start_param: None,
                             confirm_open: false,
+                            origin: MiniAppOrigin::default(),
                         });
                     }
                 }
@@ -4341,8 +4436,18 @@ impl HistoryWidget {
         if show_scroll_btn
             && paint_scroll_to_bottom_button(ui, list_rect, self.inner.unread_count(), &colors)
         {
-            self.scroll_down_clicked(backend, peer_info.summary.kind, now_ms);
-            if let Some(last) = self.inner.messages().last() {
+            // `CornerButtons::downClick`: back to the message whose reply was clicked, else to the end.
+            let goes_to_end = ui.input(|i| i.modifiers.command);
+            let back_to = self.inner.reply_return().filter(|_| !goes_to_end);
+            if let Some(from) = back_to {
+                self.inner
+                    .jump_to_message(from, backend, peer_info.summary.kind, now_ms);
+            } else {
+                self.scroll_down_clicked(backend, peer_info.summary.kind, now_ms);
+            }
+            if back_to.is_none()
+                && let Some(last) = self.inner.messages().last()
+            {
                 backend.mark_history_read(peer_id, last.id);
             }
         }
@@ -4778,6 +4883,11 @@ impl HistoryWidget {
             action = Some(modal_act);
         }
 
+        // The menu of a tab, over all messages of the group.
+        if let Some(menu) = self.show_topic_menu(ui.ctx(), backend, &colors, now_secs) {
+            action = Some(menu);
+        }
+
         // 9. Ephemeral floating status toast inside the chat column.
         self.paint_status_toast(ui, list_rect, now_secs);
 
@@ -5114,6 +5224,10 @@ impl HistoryWidget {
                         url: Some(url),
                         start_param: None,
                         confirm_open: false,
+                        origin: MiniAppOrigin::in_chat(
+                            MiniAppSource::Game,
+                            PeerId(request.peer_id.0),
+                        ),
                     })
                 }
             }
@@ -5304,14 +5418,23 @@ impl HistoryWidget {
                 }),
             },
             BotButtonAction::OpenWebView {
-                bot_id, text, url, ..
+                bot_id,
+                text,
+                url,
+                simple,
             } => {
+                let source = if simple {
+                    MiniAppSource::ReplyButton
+                } else {
+                    MiniAppSource::InlineButton
+                };
                 self.show_toast(format!("Opening {text}..."), now_secs);
                 Some(HistoryAction::OpenMiniApp {
                     bot_id: PeerId::from_user(bot_id.0),
                     url: Some(url),
                     start_param: None,
                     confirm_open: true,
+                    origin: MiniAppOrigin::in_chat(source, peer_id).with_text(text),
                 })
             }
             BotButtonAction::CopyText { text } => {
@@ -5436,14 +5559,23 @@ impl HistoryWidget {
                 None
             }
             BotButtonAction::OpenWebView {
-                bot_id, text, url, ..
+                bot_id,
+                text,
+                url,
+                simple,
             } => {
+                let source = if simple {
+                    MiniAppSource::ReplyButton
+                } else {
+                    MiniAppSource::InlineButton
+                };
                 self.show_toast(format!("Opening {text}..."), now_secs);
                 Some(HistoryAction::OpenMiniApp {
                     bot_id: PeerId::from_user(bot_id.0),
                     url: Some(url),
                     start_param: None,
                     confirm_open: true,
+                    origin: MiniAppOrigin::in_chat(source, peer_id).with_text(text),
                 })
             }
             _ => None,
@@ -5601,6 +5733,8 @@ impl HistoryWidget {
                                     url: Some(url),
                                     start_param: None,
                                     confirm_open: true,
+                                    origin: MiniAppOrigin::in_chat(MiniAppSource::Switch, peer_id)
+                                        .with_text(text),
                                 });
                             }
                         }
@@ -5757,6 +5891,7 @@ impl HistoryWidget {
                                     url: None,
                                     start_param: None,
                                     confirm_open: false,
+                                    origin: self.attach_app_origin(peer_id),
                                 });
                             }
                         }
@@ -5839,6 +5974,7 @@ impl HistoryWidget {
                         url: Some(url),
                         start_param: None,
                         confirm_open: false,
+                        origin: MiniAppOrigin::in_chat(MiniAppSource::Game, peer_id),
                     })
                 } else {
                     self.show_toast(format!("Opening external link: {url}"), now_secs);
@@ -5966,6 +6102,7 @@ impl HistoryWidget {
                     url: None,
                     start_param: None,
                     confirm_open: false,
+                    origin: self.attach_app_origin(peer_id),
                 })
             }
         }
@@ -5996,7 +6133,14 @@ impl HistoryWidget {
                     }
                 }
                 InnerEvent::DrawToReply(msg_id) => {
-                    self.start_drawing(peer_id, msg_id, backend, now_secs);
+                    // The editor would show what is covered in the chat.
+                    if self.media_runtime_mut().cover_tag(msg_id)
+                        == Some(inline_media::CoverTag::Sensitive)
+                    {
+                        out_action = Some(HistoryAction::AskSensitive { peer_id, msg_id });
+                    } else {
+                        self.start_drawing(peer_id, msg_id, backend, now_secs);
+                    }
                 }
                 InnerEvent::Edit(msg_id) => {
                     if let Some(target) = self.find_loaded_message(msg_id).cloned() {
@@ -6061,7 +6205,18 @@ impl HistoryWidget {
                         );
                     }
                 }
-                InnerEvent::Delete(msg_ids) => {
+                InnerEvent::Delete(msg_ids)
+                    if self.deleting_moderates(&msg_ids, peer_info, backend) =>
+                {
+                    out_action = self.moderation_of(&msg_ids, peer_info, backend);
+                }
+                InnerEvent::Moderate(msg_ids)
+                    if self.moderation_of(&msg_ids, peer_info, backend).is_some() =>
+                {
+                    out_action = self.moderation_of(&msg_ids, peer_info, backend);
+                }
+                // Nobody is there to report or ban: "Moderate" only deletes.
+                InnerEvent::Delete(msg_ids) | InnerEvent::Moderate(msg_ids) => {
                     self.delete_box = Some(self.delete_box_for(
                         msg_ids,
                         peer_info,
@@ -6075,47 +6230,13 @@ impl HistoryWidget {
                 InnerEvent::StopUpload(upload_id) => {
                     self.delete_box = Some(DeleteConfirmBoxState::for_upload(upload_id));
                 }
-                InnerEvent::Moderate(msg_ids) => {
-                    let mut raw_ids = Vec::with_capacity(msg_ids.len());
-                    let mut participants: Vec<
-                        tg_app_info::boxes::moderate_messages::ModerateParticipant,
-                    > = Vec::new();
-                    for mid in msg_ids {
-                        raw_ids.push(mid.0);
-                        if let Some(msg) = self.find_loaded_message(mid) {
-                            let author_id = msg.from_id;
-                            let author_name = if msg.sender_name.trim().is_empty() {
-                                format!("User {}", author_id.bare())
-                            } else {
-                                msg.sender_name.clone()
-                            };
-                            if let Some(existing) =
-                                participants.iter_mut().find(|p| p.peer_id == author_id)
-                            {
-                                existing.selected_msg_ids.push(mid.0);
-                            } else {
-                                participants.push(
-                                    tg_app_info::boxes::moderate_messages::ModerateParticipant {
-                                        peer_id: author_id,
-                                        name: author_name,
-                                        username: None,
-                                        selected_msg_ids: vec![mid.0],
-                                        total_messages_count: None,
-                                        can_ban: true,
-                                        can_delete_all: true,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    if !raw_ids.is_empty() {
-                        out_action = Some(HistoryAction::OpenModerateMessages {
-                            peer_id,
-                            peer_title: peer_info.summary.title.clone(),
-                            message_ids: raw_ids,
-                            participants,
-                        });
-                    }
+                InnerEvent::ToggleReaction { msg_id, emoji }
+                    if emoji == reaction_buttons::PAID_REACTION_KEY =>
+                {
+                    let post = (peer_id, msg_id);
+                    out_action = self
+                        .send_stars(ctx, post, 1, None, backend, now_secs)
+                        .or(out_action);
                 }
                 InnerEvent::ToggleReaction { msg_id, emoji } => {
                     if let Ok(updated_reactions) = backend.toggle_reaction(peer_id, msg_id, &emoji)
@@ -6371,6 +6492,9 @@ impl HistoryWidget {
                         ));
                     }
                 }
+                InnerEvent::AskSensitive(msg_id) => {
+                    out_action = Some(HistoryAction::AskSensitive { peer_id, msg_id });
+                }
                 InnerEvent::OpenAddPollOption(msg_id) => {
                     if let Some(msg) = self.find_loaded_message(msg_id)
                         && let Some(HistoryMedia::Poll(ref poll)) = msg.media
@@ -6409,35 +6533,8 @@ impl HistoryWidget {
                 InnerEvent::OpenWhoReacted(msg_id) => {
                     self.open_who_reacted(msg_id, peer_info, backend, now_secs);
                 }
-                InnerEvent::TogglePaidReactionPrivacy(msg_id) => {
-                    if let Some(ch) = backend.as_chat_helpers_backend_mut() {
-                        let current = ch.paid_reaction_privacy(false).unwrap_or(
-                            tg_app_core::chat_helpers::backend::PaidReactionPrivacy::Default,
-                        );
-                        let next = match current {
-                            tg_app_core::chat_helpers::backend::PaidReactionPrivacy::Anonymous => {
-                                tg_app_core::chat_helpers::backend::PaidReactionPrivacy::Default
-                            }
-                            _ => tg_app_core::chat_helpers::backend::PaidReactionPrivacy::Anonymous,
-                        };
-                        match ch.toggle_paid_reaction_privacy(peer_id, msg_id, next) {
-                            Ok(_) => {
-                                let label = if matches!(
-                                    next,
-                                    tg_app_core::chat_helpers::backend::PaidReactionPrivacy::Anonymous
-                                ) {
-                                    "Paid reaction set to Anonymous"
-                                } else {
-                                    "Shown in Paid Top Senders"
-                                };
-                                self.show_toast(label, now_secs);
-                            }
-                            Err(err) => self.show_user_error(
-                                tg_app_core::user_error::paid_reaction_privacy(&err),
-                                now_secs,
-                            ),
-                        }
-                    }
+                InnerEvent::OpenPaidReactions(msg_id) => {
+                    self.open_star_box((peer_id, msg_id), backend);
                 }
                 InnerEvent::ReportMessageReaction(msg_id) => {
                     // The report names one person (`Api::ReportReaction`).
@@ -6667,14 +6764,18 @@ impl HistoryWidget {
                         }
                         if let Some(ref html) = w.html {
                             if let Err(err) = host.launch_webview(html) {
-                                self.show_toast(format!("Widget sandbox: {err}"), now_secs);
+                                self.show_toast(
+                                    tg_app_core::user_error::in_plain_words(&format!(
+                                        "The widget could not be opened: {err}"
+                                    )),
+                                    now_secs,
+                                );
                             } else {
-                                self.show_toast(format!("Launched widget: {}", w.title), now_secs);
+                                self.show_toast(format!("{} is open.", w.title), now_secs);
                             }
                         } else {
-                            host.state_machine
-                                .fail("Widget payload could not be unpacked");
-                            self.show_toast("Widget payload could not be unpacked", now_secs);
+                            host.state_machine.fail("The widget could not be opened.");
+                            self.show_toast("The widget could not be opened.", now_secs);
                         }
                         self.active_widget_title = w.title.clone();
                         self.active_widget_query_status = None;
@@ -6819,32 +6920,31 @@ impl HistoryWidget {
                 }
             }
 
-            let w_state = widget_host.state();
+            let _w_state = widget_host.state();
             let over = tg_ui::over::Over::page(ui.ctx(), "tg_sandboxed_widget");
             close_widget |= over.back();
             let w_title = self.active_widget_title.clone();
             let w_status = self.active_widget_query_status.clone();
-            egui::Window::new(format!("Sandboxed Widget — {w_title}"))
+            egui::Window::new(w_title.clone())
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ui.ctx(), |ui| {
-                    ui.label(format!("Runtime state: {w_state:?}"));
-                    ui.label("Sandbox: strict CSP (no network, no storage, isolated origin)");
+                    ui.label("The widget has no access to the network and to your files.");
                     if let Some(reason) = widget_host.state_machine.stop_reason() {
-                        ui.label(format!("Notice: {reason}"));
+                        ui.label(tg_app_core::user_error::in_plain_words(reason));
                     }
                     if let Some(ref status) = w_status {
-                        ui.label(format!("Last query: {status}"));
+                        ui.label(tg_app_core::user_error::in_plain_words(status));
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Send Widget Query").clicked() {
+                        if ui.button(tg_lang::tr::lng_send_button()).clicked() {
                             run_query = true;
                         }
-                        if ui.button("Poll Public Data").clicked() {
+                        if ui.button(tg_lang::tr::lng_menu_update()).clicked() {
                             poll_public = true;
                         }
-                        if ui.button("Close").clicked() {
+                        if ui.button(tg_lang::tr::lng_close()).clicked() {
                             close_widget = true;
                         }
                     });
@@ -6911,6 +7011,11 @@ impl HistoryWidget {
         }
 
         if let Some(ref mut box_state) = self.location_box {
+            if box_state.waits_for_country()
+                && let Some(iso2) = backend.default_location_country_iso2()
+            {
+                box_state.put_country(&iso2);
+            }
             let _ = box_state.poll_static_map_tile();
             if box_state.needs_tile_fetch() {
                 let call = backend.load_static_map_tile_async(
@@ -6982,8 +7087,13 @@ impl HistoryWidget {
             if let DeleteConfirmAction::Confirm {
                 msg_ids,
                 revoke_for_everyone,
+                remember,
             } = ev
             {
+                if let Some(for_everyone) = remember {
+                    self.delete_for_everyone = for_everyone;
+                    self.remembered_delete = Some(for_everyone);
+                }
                 let done = match scheduled {
                     Some(chat) => backend.delete_scheduled_messages(chat, &msg_ids),
                     None => backend.delete_messages(peer_id, &msg_ids, revoke_for_everyone),
@@ -7238,14 +7348,14 @@ impl HistoryWidget {
                             ui.set_max_width(modal_w);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Join Requests")
+                                    egui::RichText::new(tg_lang::tr::lng_manage_peer_requests())
                                         .font(FontId::proportional(16.0))
                                         .color(colors.bold_fg),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.button("Close").clicked() {
+                                        if ui.button(tg_lang::tr::lng_close()).clicked() {
                                             keep_open = false;
                                         }
                                     },
@@ -7341,7 +7451,7 @@ impl HistoryWidget {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.button("Close").clicked() {
+                                        if ui.button(tg_lang::tr::lng_close()).clicked() {
                                             close_modal = true;
                                         }
                                     },
@@ -7573,7 +7683,8 @@ impl HistoryWidget {
                 }
             }
         }
-        out_action
+        self.show_paid_stars(ui, backend, colors, now_secs)
+            .or(out_action)
     }
 
     /// Whether one of `msg_ids` has media with a self-destruct timer, which is never forwarded.
@@ -7679,6 +7790,80 @@ impl HistoryWidget {
         }
     }
 
+    /// `CreateModerateMessagesBox` for `msg_ids`; `None` when one of them is by nobody who can be
+    /// reported or banned.
+    fn moderation_of(
+        &self,
+        msg_ids: &[MsgId],
+        peer_info: &HistoryPeerInfo,
+        backend: &dyn HistoryBackend,
+    ) -> Option<HistoryAction> {
+        let mut raw_ids = Vec::with_capacity(msg_ids.len());
+        let mut participants: Vec<tg_app_info::boxes::moderate_messages::ModerateParticipant> =
+            Vec::new();
+        for &mid in msg_ids {
+            raw_ids.push(mid.0);
+            if let Some(msg) = self.find_loaded_message(mid) {
+                let author_id = msg.from_id;
+                let can_ban = backend.moderated_author(peer_info.summary.id, author_id)?;
+                let author_name = if msg.sender_name.trim().is_empty() {
+                    format!("User {}", author_id.bare())
+                } else {
+                    msg.sender_name.clone()
+                };
+                if let Some(existing) = participants.iter_mut().find(|p| p.peer_id == author_id) {
+                    existing.selected_msg_ids.push(mid.0);
+                } else {
+                    participants.push(tg_app_info::boxes::moderate_messages::ModerateParticipant {
+                        peer_id: author_id,
+                        name: author_name,
+                        username: None,
+                        selected_msg_ids: vec![mid.0],
+                        total_messages_count: None,
+                        can_ban,
+                        can_delete_all: true,
+                    });
+                }
+            }
+        }
+        (!raw_ids.is_empty()).then(|| HistoryAction::OpenModerateMessages {
+            peer_id: peer_info.summary.id,
+            peer_title: peer_info.summary.title.clone(),
+            message_ids: raw_ids,
+            participants,
+        })
+    }
+
+    /// Whether deleting `msg_ids` asks about their authors, too: report, delete all, ban
+    /// (`CanCreateModerateMessagesBox`).
+    fn deleting_moderates(
+        &self,
+        msg_ids: &[MsgId],
+        peer_info: &HistoryPeerInfo,
+        backend: &dyn HistoryBackend,
+    ) -> bool {
+        let group = peer_info.summary.id;
+        let moderated = |&id: &MsgId| {
+            self.find_loaded_message(id).is_some_and(|msg| {
+                inner::can_moderate_message(msg, peer_info)
+                    && backend.moderated_author(group, msg.from_id).is_some()
+            })
+        };
+        // Nobody is banned from a basic group (`HistoryItem::suggestBanReport`).
+        let supergroup = peer_info.summary.id.kind() == PeerKind::Channel;
+        supergroup && !msg_ids.is_empty() && msg_ids.iter().all(moderated)
+    }
+
+    /// Tells how the checkbox of the box about deleting starts (the setting of the program).
+    pub const fn set_delete_for_everyone(&mut self, by_default: bool) {
+        self.delete_for_everyone = by_default;
+    }
+
+    /// The choice the person asked to remember since the last call.
+    pub const fn take_remembered_delete(&mut self) -> Option<bool> {
+        self.remembered_delete.take()
+    }
+
     /// `DeleteMessagesBox` for `msg_ids` of the open chat (TGB-3052).
     fn delete_box_for(
         &self,
@@ -7697,30 +7882,49 @@ impl HistoryWidget {
             summary.is_saved_messages || self.list().is_scheduled(),
             is_bot,
             peer_info.can_delete,
+            backend.delete_partner(summary.id),
         );
         let chat = chat.of_messages(&msg_ids, || {
             let old_group = backend.migrated_from(summary.id)?;
             Some(backend.peer_info(old_group)?.can_delete)
         });
-        DeleteConfirmBoxState::for_messages(msg_ids, &chat, self.list().messages(), now_unix)
+        let limits = backend.revoke_limits();
+        let known: Option<Vec<_>> = msg_ids
+            .iter()
+            .map(|&id| backend.delete_item_of(summary.id, id))
+            .collect();
+        let state = match known {
+            Some(items) => {
+                DeleteConfirmBoxState::new(msg_ids, &chat, Some(&items), now_unix, limits)
+            }
+            None => {
+                let messages = self.list().messages();
+                DeleteConfirmBoxState::for_messages(msg_ids, &chat, messages, now_unix, limits)
+            }
+        };
+        state.starting_for_everyone(self.delete_for_everyone)
     }
 
     fn show_toast(&mut self, message: impl Into<String>, now_secs: f64) {
         let Some(message) = tg_app_core::user_error::visible_toast_text(message.into()) else {
             return;
         };
-        let until = now_secs + tg_app_core::ui_toast::seconds(&message);
-        self.status_toast = Some((message, until));
+        let seconds = tg_app_core::ui_toast::seconds(&message);
+        self.status_toast.show(message, seconds, now_secs);
+    }
+
+    /// [`Self::show_toast`] for a note about a payment: other notes do not push it out.
+    fn show_payment_toast(&mut self, message: impl Into<String>, now_secs: f64) {
+        if let Some(message) = tg_app_core::user_error::visible_toast_text(message.into()) {
+            let seconds = tg_app_core::ui_toast::seconds(&message);
+            self.status_toast.show_payment(message, seconds, now_secs);
+        }
     }
 
     fn paint_status_toast(&mut self, ui: &mut Ui, list_rect: Rect, now_secs: f64) {
-        let Some((ref text, expires_at)) = self.status_toast else {
+        let Some(text) = self.status_toast.at(now_secs) else {
             return;
         };
-        if now_secs >= expires_at {
-            self.status_toast = None;
-            return;
-        }
         // Over an open box too: its notes are about the box.
         let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tg_chat_note"));
         let painter = ui.ctx().layer_painter(layer).with_clip_rect(list_rect);

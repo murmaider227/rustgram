@@ -45,6 +45,7 @@ use crate::history::bubble::{
 };
 use crate::history::copy_restriction;
 use crate::history::copy_selection::{self, SelectionCopy, UponSelected};
+use crate::history::inline_media::CoverTag;
 use crate::history::inline_media::HistoryMediaRuntime;
 use crate::history::media::{
     MediaAssetCache, MediaInteraction, VoicePlaybackState, format_duration, format_file_size,
@@ -53,6 +54,7 @@ use crate::history::message_text_state::{
     MessageTextState, measure_message_text, time_needs_own_line,
 };
 use crate::history::paint_cache::MessagePaintCache;
+use crate::history::reaction_buttons::PAID_REACTION_KEY;
 use crate::history::read_gate::{BackendReadGate, Gated};
 use crate::history::sections_model::{CopiedRichText, ReplyQuote, slice_text_with_entities};
 use crate::history::text_bridge::{
@@ -243,6 +245,8 @@ pub enum InnerEvent {
     OpenTranslateModal(MsgId),
     /// Open `AddPollOptionBox` for an open-answers poll (`messages.addPollAnswer`).
     OpenAddPollOption(MsgId),
+    /// Covered media for adults was clicked.
+    AskSensitive(MsgId),
     /// Open `ViewOnceMediaModal` for a self-destructing / view-once media bubble.
     OpenViewOnceMedia {
         /// Target message id.
@@ -268,8 +272,8 @@ pub enum InnerEvent {
     },
     /// Open the Who-Reacted peer list for `msg_id` (`messages.getMessageReactionsList`).
     OpenWhoReacted(MsgId),
-    /// Toggle paid-reaction leaderboard privacy on `msg_id` (`messages.togglePaidReactionPrivacy`).
-    TogglePaidReactionPrivacy(MsgId),
+    /// The box to send Stars to `msg_id`.
+    OpenPaidReactions(MsgId),
     /// Report a reaction on `msg_id` (`messages.reportReaction`).
     ReportMessageReaction(MsgId),
     /// Remove all reactions of the person who reacted to `msg_id` from this chat
@@ -515,6 +519,9 @@ pub struct HistoryInnerWidget {
     /// A jump to a message that is not loaded: what is shown stays where it is until its page is
     /// here (`HistoryWidget::_delayedShowAtMsgId`).
     pending_jump: Option<(MsgId, PeerKind)>,
+    /// The messages whose reply was clicked, the last one at the end: the button at the bottom goes
+    /// back to it first (`CornerButtons::_replyReturns`).
+    reply_returns: Vec<MsgId>,
     /// The message of the last jump is not there any more; the chat says so.
     jump_missed: bool,
     /// Pending message id to center and highlight once laid out.
@@ -565,6 +572,8 @@ pub struct HistoryInnerWidget {
     expanded_factchecks: HashSet<MsgId>,
     /// Screen-space bubble rects recorded during the most recent paint pass (for layout tests).
     last_painted_bubble_rects: HashMap<MsgId, Rect>,
+    /// The userpics of the last frame, each with a message it stands beside.
+    painted_userpics: Vec<(MsgId, Rect)>,
     /// Where the reaction strip above the menu was clicked, until the flight starts there.
     reaction_picked_at: Option<Pos2>,
     /// The button a reaction flies to: its message and key, and where it was painted.
@@ -680,6 +689,7 @@ impl HistoryInnerWidget {
             pending_open: None,
             jump_when_loaded: None,
             pending_jump: None,
+            reply_returns: Vec::new(),
             jump_missed: false,
             pending_jump_msg: None,
             pending_scroll_to_unread_bar: false,
@@ -713,6 +723,7 @@ impl HistoryInnerWidget {
             inline_kb_state: InlineKeyboardState::new(),
             expanded_factchecks: HashSet::new(),
             last_painted_bubble_rects: HashMap::new(),
+            painted_userpics: Vec::new(),
             reaction_picked_at: None,
             reaction_target: None,
             send_flight_row: None,
@@ -1437,7 +1448,40 @@ impl HistoryInnerWidget {
     #[must_use]
     pub fn show_scroll_down_button(&self) -> bool {
         // Nothing is below, or above, while the first page is not there.
-        !self.first_page_missing() && (self.scrolled_up || !self.list.loaded_at_bottom)
+        !self.first_page_missing()
+            && (self.scrolled_up || !self.list.loaded_at_bottom || self.reply_return().is_some())
+    }
+
+    /// The message to go back to after a click on its reply (`CornerButtons::replyReturn`).
+    #[must_use]
+    pub fn reply_return(&self) -> Option<MsgId> {
+        self.reply_returns.last().copied()
+    }
+
+    /// `HistoryWidget::checkReplyReturns`: a place that is in the upper half of the view or above
+    /// it is not one to go back to any more.
+    fn check_reply_returns(&mut self, view_top: i32, view_bottom: i32) {
+        let is_moving = self.pending_jump.is_some()
+            || self.jump_when_loaded.is_some()
+            || self.pending_jump_msg.is_some()
+            || self.pending_open.is_some()
+            || self.pending_scroll_to_bottom
+            || self.pending_scroll_y.is_some();
+        if is_moving {
+            return;
+        }
+        let at_end = view_bottom >= self.list.total_height();
+        let middle = i32::midpoint(view_top, view_bottom);
+        while let Some(id) = self.reply_return() {
+            let is_passed = match self.index_of(id) {
+                Some(index) => at_end || self.list.visual_item_top(index) < middle,
+                None => self.messages.last().is_some_and(|last| id < last.id),
+            };
+            if !is_passed {
+                break;
+            }
+            self.reply_returns.pop();
+        }
     }
 
     /// Returns `true` when reduced-motion / power-saving animation suppression is active.
@@ -1525,6 +1569,7 @@ impl HistoryInnerWidget {
 
     /// Requests scrolling to the newest message at the bottom.
     pub fn request_scroll_to_bottom(&mut self) {
+        self.reply_returns.clear();
         self.pending_jump = None;
         self.jump_when_loaded = None;
         self.list.scroll_top_state = tg_history::ScrollTopState::default();
@@ -1565,6 +1610,10 @@ impl HistoryInnerWidget {
                 self.load_peer(self.peer_id, msg_id, backend, peer_kind);
             }
             return;
+        }
+        // `CornerButtons::skipReplyReturn`: that place is reached.
+        while self.reply_return() == Some(msg_id) {
+            self.reply_returns.pop();
         }
         self.pending_jump = None;
         let loaded = self.index_of(msg_id).is_some();
@@ -1901,6 +1950,7 @@ impl HistoryInnerWidget {
         peer_kind: PeerKind,
     ) {
         if self.peer_id != peer_id {
+            self.reply_returns.clear();
             self.pending_jump = None;
             self.jump_when_loaded = None;
         }
@@ -2677,6 +2727,7 @@ impl HistoryInnerWidget {
 
     /// Removes deleted messages and recomputes attachment/positions.
     pub fn remove_messages(&mut self, msg_ids: &[MsgId], peer_kind: PeerKind) {
+        self.reply_returns.retain(|id| !msg_ids.contains(id));
         let before_len = self.messages.len();
         self.messages.retain(|m| !msg_ids.contains(&m.id));
         if self.messages.len() == before_len {
@@ -2734,6 +2785,7 @@ impl HistoryInnerWidget {
             })
             .collect();
         if removals.is_empty() {
+            self.reply_returns.retain(|id| !msg_ids.contains(id));
             return;
         }
         if removals.iter().any(|r| r.animated) {
@@ -2754,9 +2806,46 @@ impl HistoryInnerWidget {
             .set_collapse_gaps(self.delete_collapse.render_gaps());
     }
 
+    /// The userpics on screen whose messages are all in `ids`: they go together with them. One
+    /// that stays beside another message of the same person does not.
+    #[must_use]
+    pub fn userpics_leaving_with(&self, ids: &[MsgId]) -> Vec<Rect> {
+        let leaves = |&&(of, _): &&(MsgId, Rect)| {
+            let Some(at) = self.messages.iter().position(|m| m.id == of) else {
+                return false;
+            };
+            // The messages it stands beside: the row of those joined to the one it belongs to.
+            let items = self.list.items();
+            let joined = |index: usize| {
+                let item = items.get(index);
+                item.is_some_and(|item| item.attach_state.attached_to_previous)
+            };
+            let first = (0..=at).rev().find(|&i| !joined(i)).unwrap_or(0);
+            let more = (at + 1..self.messages.len()).take_while(|&i| joined(i));
+            let last = more.last().unwrap_or(at);
+            self.messages[first..=last]
+                .iter()
+                .all(|m| ids.contains(&m.id))
+        };
+        self.painted_userpics
+            .iter()
+            .filter(leaves)
+            .map(|&(_, rect)| rect)
+            .collect()
+    }
+
     /// Corner radii of message `msg_id`'s bubble as laid out (square for media without one).
     #[must_use]
     pub fn bubble_corners(&self, msg_id: MsgId) -> CornerRadius {
+        // A video message is a circle: the wallpaper around it stays.
+        let round = |m: &&HistoryMessage| matches!(m.media, Some(HistoryMedia::RoundVideo(_)));
+        let of = self.messages.iter().find(|m| m.id == msg_id);
+        if let Some(rect) = of
+            .filter(round)
+            .and_then(|_| self.last_painted_bubble_rect(msg_id))
+        {
+            return CornerRadius::same((rect.width() / 2.0).min(255.0) as u8);
+        }
         match self.layout_cache.get(&msg_id).map(|cached| &cached.layout) {
             Some(CachedItemLayout::Message(layout)) if layout.has_bubble => {
                 crate::history::media::bubble_rounding_to_egui(layout.bubble_rounding)
@@ -3272,7 +3361,7 @@ impl HistoryInnerWidget {
 
         let mut painted_this_frame = 0usize;
         let mut open_context_menu_for: Option<(MsgId, Option<MsgId>, Pos2)> = None;
-        let mut jump_to_msg: Option<MsgId> = None;
+        let mut jump_to_msg: Option<(MsgId, MsgId)> = None;
         let search_q = search_filter.trim().to_lowercase();
         let show_selection_checks = self.list.selection.has_selected_items();
         let scheduled = self.is_scheduled();
@@ -3749,6 +3838,8 @@ impl HistoryInnerWidget {
 
                     // Register row-level background hit area BEFORE inner bubble controls so inner
                     // buttons (comments bar, reaction pills, links, media, polls) receive primary clicks.
+                    // The other button on the star opens its box, not the menu.
+                    let mut star_clicked = false;
                     let row_resp = ui.interact(
                         row_rect,
                         Id::unique(("tg_hist_row", msg.id.0)),
@@ -4118,7 +4209,25 @@ impl HistoryInnerWidget {
                                 for ev in paint_events {
                                     match ev {
                                         MessagePaintEvent::JumpToMessage(tid) => {
-                                            jump_to_msg = Some(tid);
+                                            jump_to_msg = Some((msg.id, tid));
+                                        }
+                                        // `HistoryMessageForwarded::create`: the post, else who
+                                        // wrote it; who hides that is not opened.
+                                        MessagePaintEvent::OpenForward => {
+                                            let from = msg.forward.as_ref().and_then(|f| f.from_peer);
+                                            events.push(match (from, msg.extra.forward_post) {
+                                                (Some(peer), Some(post)) => {
+                                                    InnerEvent::OpenLink(format!(
+                                                        "tg://privatepost?channel={}&post={}",
+                                                        peer.bare(),
+                                                        post.0
+                                                    ))
+                                                }
+                                                (Some(peer), None) => InnerEvent::OpenPeer(peer),
+                                                (None, _) => InnerEvent::Copied(
+                                                    tg_lang::tr::lng_forwarded_hidden(),
+                                                ),
+                                            });
                                         }
                                         MessagePaintEvent::OpenReply(link) => {
                                             events.push(match link {
@@ -4153,6 +4262,10 @@ impl HistoryInnerWidget {
                                             events
                                                 .push(InnerEvent::ToggleReaction { msg_id, emoji });
                                         }
+                                        MessagePaintEvent::OpenPaidReactions(msg_id) => {
+                                            star_clicked = true;
+                                            events.push(InnerEvent::OpenPaidReactions(msg_id));
+                                        }
                                         MessagePaintEvent::Media(mev) => match mev {
                                             MediaInteraction::OpenStickerSet(set) => {
                                                 events.push(InnerEvent::OpenStickerSet(set));
@@ -4172,6 +4285,16 @@ impl HistoryInnerWidget {
                                                     events.push(InnerEvent::OpenMedia {
                                                         msg_id: part,
                                                         album_index: None,
+                                                    });
+                                                } else if let Some(paid) =
+                                                    msg.extra.paid.filter(|paid| paid.locked)
+                                                {
+                                                    events.push(InnerEvent::UnlockPaidMedia {
+                                                        msg_id,
+                                                        stars_amount: paid.stars,
+                                                        title: super::cover_tag::cover_tag_text(
+                                                            CoverTag::Price(paid.stars),
+                                                        ),
                                                     });
                                                 } else if let Some(ref lp) = msg.extra.link_preview
                                                     && let Some(stars_amount) =
@@ -4255,6 +4378,9 @@ impl HistoryInnerWidget {
                                             }
                                             MediaInteraction::OpenWidget(msg_id) => {
                                                 events.push(InnerEvent::OpenWidget(msg_id));
+                                            }
+                                            MediaInteraction::AskSensitive(msg_id) => {
+                                                events.push(InnerEvent::AskSensitive(msg_id));
                                             }
                                             MediaInteraction::OpenAddPollOption(msg_id) => {
                                                 events.push(InnerEvent::OpenAddPollOption(msg_id));
@@ -4597,6 +4723,7 @@ impl HistoryInnerWidget {
                         || (ui.rect_contains_pointer(row_rect)
                             && ui.ctx().input(|i| i.pointer.secondary_clicked()));
                     if row_secondary_clicked
+                        && !star_clicked
                         && !msg.is_service()
                         && let Some(pos) = ui.ctx().pointer_interact_pos()
                     {
@@ -4679,6 +4806,7 @@ impl HistoryInnerWidget {
                 if show_sender_in_chat || self.layout_wide {
                     let ui_colors = colors.ui_colors();
                     let userpics = self.list.enumerate_userpics(vis_top, vis_bottom);
+                    self.painted_userpics.clear();
                     for up in userpics {
                         if let Some(msg) = self.messages.get(up.item_index) {
                             let avatar_rect = Rect::from_min_size(
@@ -4688,6 +4816,7 @@ impl HistoryInnerWidget {
                                 ),
                                 Vec2::splat(MSG_PHOTO_SIZE as f32),
                             );
+                            self.painted_userpics.push((msg.id, avatar_rect));
                             if !tg_ui::userpic_images::paint_userpic_image_in_shape(
                                 ui.painter(),
                                 avatar_rect,
@@ -4758,6 +4887,7 @@ impl HistoryInnerWidget {
             loaded_messages: self.messages.len(),
         };
         self.scrolled_up = (total_h - vis_bot) > 120;
+        self.check_reply_returns(vis_top, vis_bot);
 
         // `markingContentsRead`: the window is focused and the user can see the chat (no box,
         // layer or overlay, not minimized, not idle; set by the window each frame).
@@ -4834,7 +4964,9 @@ impl HistoryInnerWidget {
         }
 
         // Handle reply-header jump clicks.
-        if let Some(tid) = jump_to_msg {
+        if let Some((from, tid)) = jump_to_msg {
+            // `HistoryWidget::pushReplyReturn`.
+            self.reply_returns.push(from);
             self.jump_to_message(tid, backend, peer.summary.kind, now_ms);
         }
         events.extend(self.upload_to_stop.take().map(InnerEvent::StopUpload));
@@ -4968,7 +5100,11 @@ impl HistoryInnerWidget {
                 })
                 .collect();
             if let Some(triggered) = self.show_message_menu(ui.ctx(), &items, &strip, &menu_style) {
-                if let Some(emoji) = triggered.strip_prefix(CONTEXT_STRIP_REACTION_PREFIX) {
+                let picked = triggered.strip_prefix(CONTEXT_STRIP_REACTION_PREFIX);
+                if picked == Some(PAID_REACTION_KEY) {
+                    // `HistoryInner::reactionChosen`: Stars are chosen in the box.
+                    events.push(InnerEvent::OpenPaidReactions(target_id));
+                } else if let Some(emoji) = picked {
                     self.reaction_picked_at = ui.ctx().pointer_latest_pos();
                     events.push(InnerEvent::ToggleReaction {
                         msg_id: target_id,
@@ -5010,8 +5146,8 @@ impl HistoryInnerWidget {
                         pos: self.context_menu_pos,
                     }),
                     "who_reacted" => events.push(InnerEvent::OpenWhoReacted(target_id)),
-                    "toggle_paid_reaction_privacy" => {
-                        events.push(InnerEvent::TogglePaidReactionPrivacy(target_id));
+                    "star_reaction" => {
+                        events.push(InnerEvent::OpenPaidReactions(target_id));
                     }
                     "report_msg_reaction" => {
                         events.push(InnerEvent::ReportMessageReaction(target_id));
@@ -7289,7 +7425,7 @@ pub(super) fn only_other_reactor(
 fn has_reactions_of_others(msg: &HistoryMessage) -> bool {
     msg.reactions
         .iter()
-        .filter(|r| r.emoji != crate::history::reaction_buttons::PAID_REACTION_KEY)
+        .filter(|r| r.emoji != PAID_REACTION_KEY)
         .any(|r| r.count > u32::from(r.chosen))
 }
 
@@ -7331,14 +7467,8 @@ pub(super) fn build_context_menu_items(
             .any(|r| r.emoji == "⭐" || r.emoji == "★")
         {
             items.push(
-                MenuItem::action(
-                    "toggle_paid_reaction_privacy",
-                    format!(
-                        "{} (Toggle Anonymous)",
-                        tg_lang::tr::lng_paid_react_show_in_top()
-                    ),
-                )
-                .with_icon(IconKind::Star),
+                MenuItem::action("star_reaction", tg_lang::tr::lng_paid_react_title())
+                    .with_icon(IconKind::Star),
             );
         }
         let by_others = has_reactions_of_others(msg);
@@ -7422,7 +7552,10 @@ pub(super) fn build_context_menu_items(
         ));
     }
     if msg.extra.translated_text.is_some() {
-        items.push(MenuItem::action("translate", "Show Original"));
+        items.push(MenuItem::action(
+            "translate",
+            tg_lang::tr::lng_translate_show_original(),
+        ));
     }
     if is_group_like {
         let copy_link_label = if msg.is_post {
@@ -7434,7 +7567,10 @@ pub(super) fn build_context_menu_items(
     }
 
     if msg.media.is_some() {
-        items.push(MenuItem::action("save_as", "Save As..."));
+        items.push(MenuItem::action(
+            "save_as",
+            tg_lang::tr::lng_context_save_file(),
+        ));
     }
     if matches!(msg.media, Some(HistoryMedia::Photo(_))) && peer.summary.can_send {
         items.push(MenuItem::action("draw_to_reply", "Draw to Reply"));
@@ -7448,7 +7584,10 @@ pub(super) fn build_context_menu_items(
     if matches!(msg.media, Some(HistoryMedia::Voice(_)))
         || matches!(msg.media, Some(HistoryMedia::Document(ref d)) if d.mime_type.starts_with("audio/"))
     {
-        items.push(MenuItem::action("save_ringtone", "Save for Notifications"));
+        items.push(MenuItem::action(
+            "save_ringtone",
+            tg_lang::tr::lng_context_save_custom_sound(),
+        ));
     }
 
     items.push(MenuItem::action(

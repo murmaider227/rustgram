@@ -62,8 +62,8 @@ pub use message::{
     PollAnswer, PollAnswerVoters, PollData, PollMedia, PollRequestRestriction, PollResults,
     RecentReactor, ReplyInfo, ReplyMarkup, RequestPeerQuery, RequestPeerRestriction,
     RequestPeerType, ServiceAction, StarsAmount, StickerMeta, StoryMediaData, TodoCompletionData,
-    TodoItemData, TodoListData, UniqueGiftName, VenueData, VideoStreamData, WebDocumentData,
-    WebPageData, WidgetData,
+    TodoItemData, TodoListData, TopPaidReactor, UniqueGiftName, VenueData, VideoStreamData,
+    WebDocumentData, WebPageData, WidgetData,
 };
 pub use peer::{
     AllowedReactions, AllowedReactionsType, Birthday, BlockStatus, BotCommand, BotInfo, BotStatus,

@@ -244,7 +244,7 @@ impl Strings for EnglishStrings {
     }
 
     fn passcode_wrong(&self) -> &str {
-        "Wrong passcode, please try again."
+        "Wrong passcode"
     }
 
     fn passcode_flood(&self) -> &str {
@@ -344,7 +344,7 @@ impl TgLangStringsSnapshot {
             passcode_enter: tr::lng_passcode_enter(),
             passcode_placeholder: tr::lng_passcode_ph(),
             passcode_submit: tr::lng_passcode_submit(),
-            passcode_wrong: tr::lng_signin_bad_password(),
+            passcode_wrong: tr::lng_passcode_wrong(),
             passcode_flood: tr::lng_flood_error(),
             info_title: tr::lng_settings_section_info(),
             settings_title: tr::lng_menu_settings(),

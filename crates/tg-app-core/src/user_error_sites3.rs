@@ -15,7 +15,7 @@ fn toast(text: String) -> UserFacingError {
 /// `boxes/peers/edit_peer_info_box.cpp` and the boxes opened from it): the error type as a toast,
 /// the limit box when the group could not become a supergroup (`ApiWrap::migrateFail`). Unlike
 /// tdesktop, which resends a request that got no answer, this always says something. A text that
-/// is not a failed request (a check made here) is shown as it is.
+/// is not a failed request (a check made here) loses only its technical words.
 #[must_use]
 pub fn group_setting(raw: &str) -> UserFacingError {
     let failure = ApiFailure::parse("group setting", raw);
@@ -25,7 +25,7 @@ pub fn group_setting(raw: &str) -> UserFacingError {
     toast(if failure.rpc().is_some() || super::got_no_answer(raw) {
         super::refused_text("group setting", raw)
     } else {
-        raw.to_owned()
+        super::in_plain_words(raw)
     })
 }
 
@@ -107,7 +107,7 @@ pub fn payments_link(kind: PaymentsLinkKind, raw: &str) -> UserFacingError {
         PaymentsLinkKind::Passport => {
             let failure = ApiFailure::parse("account.getAuthorizationForm", raw);
             match failure.error_type() {
-                Some(name) => toast(format!("{}\n{name}", tr::lng_passport_form_error())),
+                Some(_) => toast(tr::lng_passport_form_error()),
                 None => UserFacingError::Silent,
             }
         }
@@ -116,7 +116,7 @@ pub fn payments_link(kind: PaymentsLinkKind, raw: &str) -> UserFacingError {
             match failure.error_type() {
                 Some("STARGIFT_ALREADY_BURNED") => toast(tr::lng_gift_burned_message()),
                 Some("STARGIFT_MESSAGE_INVALID") => toast(tr::lng_gift_send_message_restricted()),
-                Some(name) => toast(format!("Error: {name}")),
+                Some(name) => toast(super::server_refusal(name)),
                 None => UserFacingError::Silent,
             }
         }
@@ -234,6 +234,13 @@ pub fn join_channel(raw: &str, is_group: bool) -> UserFacingError {
 #[must_use]
 pub fn chat_action(action: &ChatAction, raw: &str) -> UserFacingError {
     let failure = ApiFailure::parse("chat action", raw);
+    // What became of Stars is told in words of our own (`money.rs`): "not sent" may be wrong.
+    if *action == ChatAction::PaidReaction
+        && failure.error_type().is_none()
+        && !super::got_no_answer(raw)
+    {
+        return toast(raw.to_owned());
+    }
     let what = match action {
         ChatAction::Join(is_group) => return join_channel(raw, *is_group),
         ChatAction::Vote => "Your vote was not counted.".to_owned(),
@@ -347,5 +354,49 @@ pub fn background_failure(failure: &BackgroundFailure) -> UserFacingError {
             error,
         } => super::delete_messages(error, *count, *scheduled),
         BackgroundFailure::Action { action, error } => chat_action(action, error),
+    }
+}
+
+/// How long a gift cannot be sold or given away yet (`ShowResaleGiftLater`, `ShowTransferGiftLater`).
+#[must_use]
+pub fn gift_locked_for(transfer: bool, seconds: i64) -> String {
+    let (days, hours, minutes) = (seconds / 86_400, seconds / 3_600, (seconds / 60).max(1));
+    let duration = if days > 0 {
+        tr::lng_days(days)
+    } else if hours > 0 {
+        tr::lng_hours(hours)
+    } else {
+        tr::lng_minutes(minutes)
+    };
+    let text = if transfer {
+        tr::lng_gift_transfer_early(&duration)
+    } else {
+        tr::lng_gift_resale_early(&duration)
+    };
+    format!("{}\n{text}", tr::lng_gift_resale_transfer_early_title())
+}
+
+/// Why something was not done with a gift of a profile: the names `Ui::ShowGiftErrorToast`,
+/// `TransferGift`, `UpdateGiftSellPrice`, `RequestOurForm` and `EditCollectionBox` know, and
+/// [`super::box_error`] for all others. Never empty.
+#[must_use]
+pub fn gift_refused(raw: &str) -> String {
+    let failure = ApiFailure::parse("gifts", raw);
+    let Some(rpc) = failure.rpc() else {
+        return super::box_error("gifts", raw);
+    };
+    let seconds = i64::from(rpc.value.unwrap_or(0));
+    match rpc.name.as_str() {
+        "STARGIFT_ALREADY_BURNED" => tr::lng_gift_burned_message(),
+        "STARGIFT_MESSAGE_INVALID" => tr::lng_gift_send_message_restricted(),
+        "USER_DISALLOWED_STARGIFTS" => tr::lng_edit_privacy_gifts_restricted(),
+        "COLLECTIONS_TOO_MANY" => format!(
+            "{}\n{}",
+            tr::lng_gift_collection_limit_title(),
+            tr::lng_gift_collection_limit_text()
+        ),
+        name if name.starts_with("STARGIFT_TRANSFER_TOO_EARLY_") => gift_locked_for(true, seconds),
+        name if name.starts_with("STARGIFT_RESELL_TOO_EARLY_") => gift_locked_for(false, seconds),
+        _ => super::box_error("gifts", raw),
     }
 }

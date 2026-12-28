@@ -54,16 +54,16 @@ pub const QR_SCANNER_UNAVAILABLE_TITLE: &str = "QR Scanner Unavailable";
 /// Modal body prompt for opening an external link.
 pub const CONFIRM_EXTERNAL_LINK_BODY: &str = "Do you want to open this external link?";
 /// Modal title when WebView2 Runtime is missing.
-pub const WEBVIEW2_REQUIRED_TITLE: &str = "WebView2 Runtime Required";
+pub const WEBVIEW2_REQUIRED_TITLE: &str = "One more program is needed";
 /// Modal title when embedded WebView cannot initialize.
-pub const WEBVIEW_UNAVAILABLE_TITLE: &str = "WebView Unavailable";
+pub const WEBVIEW_UNAVAILABLE_TITLE: &str = "The page cannot be shown";
 /// Modal title when embedded WebView crashes.
-pub const WEBVIEW_CRASHED_TITLE: &str = "WebView Crashed";
+pub const WEBVIEW_CRASHED_TITLE: &str = "The page stopped";
 /// Modal body when WebView2 Runtime is missing.
-pub const WEBVIEW2_MISSING_BODY: &str = "Microsoft Edge WebView2 Runtime is required to display this page inside Rustgram. Install the Evergreen WebView2 Runtime from Microsoft and try again.";
+pub const WEBVIEW2_MISSING_BODY: &str = "Windows needs Microsoft Edge WebView2 to show this page inside Rustgram. Install it from Microsoft and try again.";
 /// Modal body prefix when WebView2 Runtime is missing with details.
 pub const WEBVIEW2_MISSING_BODY_PREFIX: &str =
-    "Microsoft Edge WebView2 Runtime is required to display this page inside Rustgram.";
+    "Windows needs Microsoft Edge WebView2 to show this page inside Rustgram.";
 /// Button label to download Microsoft Edge WebView2 Runtime.
 pub const DOWNLOAD_WEBVIEW2: &str = "Download WebView2";
 /// Caption above the official Microsoft WebView2 download URL.

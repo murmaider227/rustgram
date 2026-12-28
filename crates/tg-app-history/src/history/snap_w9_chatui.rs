@@ -197,6 +197,7 @@ fn tgb3136_previews() {
         verified: false,
         premium: false,
         emoji_status_id: None,
+        from: None,
     };
     let pinned = PinnedMessageSummary {
         msg_id: MsgId(77),

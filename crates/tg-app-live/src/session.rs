@@ -109,6 +109,7 @@ use tg_app_core::stand_in::types::{
     AuthUser, CodeSentInfo, CodeVerifyOutcome, ConnectionStatus, DialogEntry, FilterId,
     FolderFilter, MessageItem, MsgId, PeerId, PeerSummary,
 };
+use tg_app_core::stories::backend::StoriesPosting;
 
 /// Default timeout for synchronous RPC invocations triggered from UI trait methods.
 pub(crate) const LIVE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -163,6 +164,17 @@ pub(super) struct LiveSessionCache {
     pub(super) public_photo: bool,
     /// What a message to the account can cost, from the config of the server.
     pub(super) message_prices: MessagePrices,
+    /// The whole config of the server (`help.getAppConfig`).
+    pub(super) app_config: std::collections::BTreeMap<String, tg_api::AppConfigValue>,
+    /// The limits of gifts, from the same config.
+    pub(super) gift_limits: tg_app_core::info::peer_gifts::GiftLimits,
+    pub(super) paid_reactions: tg_payments::credits::PaidReactionConfig,
+    /// How many topics of a group may be pinned; `0` while the server has not told.
+    pub(super) topics_pinned_limit: usize,
+    /// Time limits of deleting for everyone (`help.getConfig`).
+    pub(super) revoke_limits: tg_app_core::history::backend::RevokeLimits,
+    /// `need_age_video_verification` of the app config (`AppConfig::ageVerifyNeeded`).
+    pub(super) age_check: bool,
     /// Devices that are being logged out.
     ending_sessions: HashSet<u64>,
     /// How many times the notifications of new contacts and of reactions were changed.
@@ -261,7 +273,13 @@ impl LiveSessionCache {
             cloud_password_loaded: false,
             own_profile_loaded: false,
             public_photo: false,
+            topics_pinned_limit: 0,
             message_prices: MessagePrices::default(),
+            app_config: std::collections::BTreeMap::new(),
+            gift_limits: tg_app_core::info::peer_gifts::GiftLimits::default(),
+            paid_reactions: tg_payments::credits::PaidReactionConfig::default(),
+            revoke_limits: Default::default(),
+            age_check: false,
             ending_sessions: HashSet::new(),
             notify_events_changes: (0, 0),
             cloud_password: CloudPasswordState::default(),
@@ -409,6 +427,8 @@ pub struct LiveSession {
     pub(crate) background_failures: crate::background_deletes::BackgroundFailures,
     /// Votes, reactions, pins and the like the server has not answered.
     pub(crate) chat_actions: crate::chat_actions::ChatActions,
+    /// Stars under posts that are not sent yet.
+    pub(crate) paid_reactions: crate::paid_reactions::PaidReactions,
     /// Lists that are asked for or did not come.
     pub(crate) list_loads: crate::list_loads::ListLoads,
     /// Answers to buttons of bots the views have not taken.
@@ -472,6 +492,7 @@ impl Clone for LiveSession {
             view_reports: self.view_reports.clone(),
             background_failures: self.background_failures.clone(),
             chat_actions: self.chat_actions.clone(),
+            paid_reactions: self.paid_reactions.clone(),
             list_loads: self.list_loads.clone(),
             bot_answers: self.bot_answers.clone(),
             link_answers: self.link_answers.clone(),
@@ -532,6 +553,7 @@ impl LiveSession {
             view_reports: crate::view_reports::ViewReports::default(),
             background_failures: crate::background_deletes::BackgroundFailures::default(),
             chat_actions: crate::chat_actions::ChatActions::default(),
+            paid_reactions: crate::paid_reactions::PaidReactions::default(),
             list_loads: crate::list_loads::ListLoads::default(),
             bot_answers: crate::bot_answers::BotAnswers::default(),
             link_answers: crate::link_answers::LinkAnswers::default(),
@@ -2110,15 +2132,15 @@ impl Backend for LiveSession {
     }
 
     fn send_login_code(&mut self, _phone: &str) -> Result<CodeSentInfo, String> {
-        Err("Live login is driven by IntroWidget over MtprotoRpc.".to_owned())
+        Err("This is not available.".to_owned())
     }
 
     fn verify_login_code(&mut self, _code: &str) -> Result<CodeVerifyOutcome, String> {
-        Err("Live login is driven by IntroWidget over MtprotoRpc.".to_owned())
+        Err("This is not available.".to_owned())
     }
 
     fn verify_cloud_password(&mut self, _password: &str) -> Result<AuthUser, String> {
-        Err("Live login is driven by IntroWidget over MtprotoRpc.".to_owned())
+        Err("This is not available.".to_owned())
     }
 
     fn logout(&mut self) {
@@ -2768,6 +2790,17 @@ impl DialogsBackend for LiveSession {
         self.search_tags_live()
     }
 
+    fn forget_found_in(&self, peer_id: PeerId) {
+        crate::search_and_info::forget_found_in(self, peer_id);
+    }
+
+    fn search_senders(&self, peer_id: PeerId) -> Vec<(PeerId, String)> {
+        crate::chat_helpers::chat_mention_candidates(self, peer_id)
+            .into_iter()
+            .map(|person| (PeerId::from_user(person.user_id), person.display_name))
+            .collect()
+    }
+
     fn saved_messages_peer_id(&self) -> PeerId {
         self.read_session(|s| from_data_peer(s.self_peer_id()))
     }
@@ -3340,6 +3373,9 @@ impl HistoryBackend for LiveSession {
         caps.mute_until = crate::dialogs_actions::dialog_mute_until(self, peer_id);
         caps.muted = caps.mute_until.is_some();
         caps.silent = crate::dialogs_actions::dialog_notify_sound(self, peer_id).none;
+        // `Media::Stories::CanPostStory` asks the config too.
+        let posting = tg_app_core::stories::backend::StoriesBackend::stories_posting(self);
+        caps.can_post_stories &= posting != StoriesPosting::Disabled;
         Some(caps)
     }
 
@@ -3951,7 +3987,50 @@ impl HistoryBackend for LiveSession {
                 outgoing: msg.is_outgoing(),
                 date_unix: msg.date,
                 is_post: msg.is_post(),
+                is_dice: matches!(msg.media(), Some(tg_data::MessageMedia::Dice(_))),
             })
+        })
+    }
+
+    fn moderated_author(&self, group: PeerId, author: PeerId) -> Option<bool> {
+        let (group, author) = (to_data_peer(group), to_data_peer(author));
+        self.read_session(|s| {
+            let channel = s.channel(group.to_channel()?)?;
+            let linked = |id: tg_data::ChannelId| {
+                let of_author = s.channel(id).and_then(|c| c.discussion_link);
+                channel.discussion_link == Some(id) || of_author == group.to_channel()
+            };
+            if author == group || author.to_channel().is_some_and(linked) {
+                return None;
+            }
+            // Administrators are not banned, but by the owner: who made them one is not known.
+            let is_admin = |user: tg_data::UserId| {
+                let known = channel.mg_info.as_ref();
+                known.is_some_and(|mg| mg.creator == Some(user) || mg.admins.contains(&user))
+            };
+            let own = author == s.self_peer_id();
+            let may = channel.am_creator()
+                || (channel.can_ban_members() && !author.to_user().is_some_and(is_admin));
+            Some(!own && may)
+        })
+    }
+
+    fn revoke_limits(&self) -> tg_app_core::history::backend::RevokeLimits {
+        let cache = self.cache.lock();
+        cache.map(|cache| cache.revoke_limits).unwrap_or_default()
+    }
+
+    fn delete_partner(
+        &self,
+        peer_id: PeerId,
+    ) -> Option<tg_app_core::history::backend::DeletePartner> {
+        self.read_session(|s| match s.peer(to_data_peer(peer_id))? {
+            tg_data::Peer::User(user) => Some(tg_app_core::history::backend::DeletePartner {
+                first_name: user.first_name.clone(),
+                is_bot: user.is_bot() && !user.is_support(),
+                is_deleted: user.is_inaccessible(),
+            }),
+            _ => None,
         })
     }
 
@@ -4247,6 +4326,12 @@ impl HistoryBackend for LiveSession {
         Some(self)
     }
 
+    fn as_paid_reactions(
+        &mut self,
+    ) -> Option<&mut dyn tg_app_core::history::paid_reactions::PaidReactionsBackend> {
+        Some(self)
+    }
+
     fn send_poll(
         &mut self,
         peer_id: PeerId,
@@ -4316,6 +4401,28 @@ impl HistoryBackend for LiveSession {
             s.peer_unavailable_reason(to_data_peer(peer_id))
                 .map(str::to_owned)
         })
+    }
+
+    fn sensitive_media(&self) -> tg_app_core::history::backend::SensitiveMedia {
+        let settings = crate::settings_sync::fetch_global_privacy_live(self);
+        let known = self.cache.lock();
+        known.map_or_else(
+            |_| Default::default(),
+            |cache| tg_app_core::history::backend::SensitiveMedia {
+                can_change: cache.global_privacy_loaded && settings.sensitive_can_change,
+                age_check: cache.age_check,
+            },
+        )
+    }
+
+    fn always_show_sensitive(&mut self) -> Result<(), String> {
+        self.set_content_settings(true)
+    }
+
+    fn is_media_sensitive(&self, peer_id: PeerId, msg_id: MsgId) -> bool {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        self.read_session(|s| s.message(id).is_some_and(|msg| s.is_media_sensitive(msg)))
     }
 
     fn expire_ttl_media(&mut self, peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
@@ -4694,6 +4801,37 @@ impl HistoryBackend for LiveSession {
         topic_root_id: MsgId,
     ) -> Result<bool, String> {
         self.toggle_forum_topic_closed_live(peer_id, topic_root_id)
+    }
+
+    fn topic_menu(
+        &self,
+        peer_id: PeerId,
+        topic_root_id: MsgId,
+    ) -> Option<tg_app_core::history::sections_model::TopicMenu> {
+        self.topic_menu_live(peer_id, topic_root_id)
+    }
+
+    fn mute_topic(
+        &mut self,
+        peer_id: PeerId,
+        topic_root_id: MsgId,
+        seconds: i32,
+    ) -> Result<(), String> {
+        let now = now_unix_i32();
+        let until = crate::dialogs_actions::compute_mute_until(now, seconds);
+        self.mute_topic_until(peer_id, topic_root_id, until)
+    }
+
+    fn delete_topic(&mut self, peer_id: PeerId, topic_root_id: MsgId) -> Result<(), String> {
+        self.delete_topic_history(peer_id, topic_root_id).map(drop)
+    }
+
+    fn is_topic_deleted(&self, peer_id: PeerId, topic_root_id: MsgId) -> bool {
+        let root = to_data_msg(topic_root_id);
+        self.read_session(|s| {
+            s.forum(to_data_peer(peer_id))
+                .is_some_and(|forum| forum.deleted_topics.contains(&root))
+        })
     }
 
     fn load_topic_messages(&self, peer_id: PeerId, topic_root_id: MsgId) -> Vec<HistoryMessage> {
@@ -5170,22 +5308,30 @@ impl HistoryBackend for LiveSession {
             .lock()
             .map(|c| c.auto_download.clone())
             .unwrap_or_default();
-        let (msg, photo_autoload) = self.read_session(|s| {
+        let (msg, photo_autoload, sensitive) = self.read_session(|s| {
             let msg = s
                 .message(DataFullMsgId::new(data_peer, data_msg))
                 .cloned()?;
             let allowed = crate::auto_download_gate::photo_autoload_allowed(s, &settings, &msg)
                 && crate::auto_download_gate::round_video_autoplay_allowed(s, &settings, &msg);
-            Some((msg, allowed))
+            let sensitive = s.is_media_sensitive(&msg);
+            Some((msg, allowed, sensitive))
         })?;
-        self.media_cache.inline_media_descriptor_refreshing(
+        let descriptor = self.media_cache.inline_media_descriptor_refreshing(
             &msg,
             photo_autoload,
             Some(self.runtime.session()),
             self.runtime.rpc(),
             self.runtime.tokio_handle(),
             self.bridge.state(),
-        )
+        );
+        if sensitive {
+            // The question about it has to know whether "Always show" can be offered
+            // (`SensitiveContent::preload` in `MakeSensitiveMediaLink`).
+            let _ = HistoryBackend::sensitive_media(self);
+            return LiveMediaCache::cover_sensitive(&msg, descriptor);
+        }
+        descriptor
     }
 
     fn as_layer233_extras(
@@ -5943,6 +6089,9 @@ impl InfoBackend for LiveSession {
         else {
             return tg_app_core::info::backend::SharedMediaThumb::Unavailable;
         };
+        if self.read_session(|s| s.is_media_sensitive(&msg)) {
+            return crate::media_cache::covered_thumb(&msg);
+        }
         self.media_cache.shared_media_thumb_for_message(
             &msg,
             self.runtime.rpc(),
@@ -6534,6 +6683,13 @@ impl InfoBackend for LiveSession {
         unsave: bool,
     ) -> Result<(), String> {
         crate::profile_extras::toggle_peer_gift_saved(self, peer_id, msg_id, saved_id, unsave)
+    }
+
+    fn with_profile_gifts(
+        &mut self,
+        ask: &mut dyn FnMut(&mut dyn tg_app_core::info::peer_gifts::ProfileGifts),
+    ) {
+        ask(self);
     }
 
     fn saved_music_tracks(
@@ -8558,10 +8714,20 @@ impl MediaBackend for LiveSession {
             let parts = crate::old_part::parts_of(s, DataPeerId(peer_id));
             // Self-destructing media is never a neighbour (`MediaPhoto::sharedMediaTypes`): it
             // opens alone and counts as viewed then.
-            parts
+            let messages: Vec<_> = parts
                 .iter()
                 .flat_map(|part| history_messages_ordered(s, *part))
                 .filter(|m| m.ttl_media_seconds().is_none())
+                .collect();
+            // Media for adults is no neighbour of other media: nobody agreed to see it. From one
+            // that was agreed to, the keys go on to the others.
+            let agreed = messages.iter().any(|m| {
+                let items = || message_to_viewer_media_items(s, m);
+                s.is_media_sensitive(m) && items().iter().any(|item| item.id == item_id)
+            });
+            messages
+                .into_iter()
+                .filter(|m| agreed || !s.is_media_sensitive(m))
                 .flat_map(|m| message_to_viewer_media_items(s, m))
                 .collect()
         })

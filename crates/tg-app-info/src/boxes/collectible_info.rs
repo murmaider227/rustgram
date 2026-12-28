@@ -49,7 +49,7 @@ impl CollectibleInfoBoxState {
                 "copy_collectible",
                 self.info.copy_button_label(),
             ))
-            .add_button(BoxButton::default_btn("close", "Close"))
+            .add_button(BoxButton::default_btn("close", tg_lang::tr::lng_close()))
     }
 
     /// Renders the Collectible Info modal body (emblem, clickable headline, owner pill,

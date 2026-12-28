@@ -366,7 +366,7 @@ fn boot_wp32_live_controller() -> (
         .expect("wait_ready timeout")
         .expect("startup ready");
 
-    let mut live = LiveSession::new(Arc::clone(&runtime), 1);
+    let mut live = crate::common::live_session(Arc::clone(&runtime), 1);
     live.refresh_cached_views();
 
     let ctrl = WindowController::with_session(
@@ -561,6 +561,55 @@ fn kittest_edit_bot_info_click_path_and_rpc() {
     );
     assert!(harness.state().box_host().is_empty());
 
+    let ctrl = harness.into_state();
+    shutdown_runtime(ctrl, runtime);
+}
+
+/// A post of the channel a group belongs to: deleting it asks nothing about banning the channel.
+#[test]
+fn deleting_a_post_of_the_linked_channel_does_not_offer_to_ban_it() {
+    let (mut ctrl, _fake, runtime, _tmp) = boot_wp32_live_controller();
+    let id = |bare: u64| tg_data::ChannelId(bare);
+    let (group, linked) = (820_600_u64, 820_601_u64);
+    runtime.tokio_handle().block_on(async {
+        let mut s = runtime.session().write().await;
+        let known = |bare: u64, title| {
+            tl_enums::Chat::Channel(synthetic_admin_supergroup(bare as i64, title))
+        };
+        let chats = [known(group, "Readers"), known(linked, "The News")];
+        tg_api::convert::apply_tl_users_and_chats(&mut s, &[], &chats);
+        let of_group = s.peer_mut(tg_data::PeerId::from_channel(id(group)));
+        if let Some(tg_data::Peer::Channel(channel)) = of_group {
+            channel.discussion_link = Some(id(linked));
+        }
+        s.insert_message(tg_data::Message::new_text(
+            tg_data::PeerId::from_channel(id(group)),
+            tg_data::MsgId(77),
+            Some(tg_data::PeerId::from_channel(id(linked))),
+            now_unix_i32(),
+            tg_data::TextWithEntities::plain("A post of the channel itself"),
+        ));
+    });
+    ctrl.session_backend_as_mut::<LiveSession>()
+        .expect("live session")
+        .refresh_cached_views();
+    ctrl.session_mut().expect("session").show_peer_history(
+        PeerId::from_channel(group),
+        SectionShow::clear_stack(),
+        MsgId::SHOW_AT_END,
+    );
+    let mut harness = make_live_harness(ctrl);
+    step_n(&mut harness, 4);
+    let bubble = harness.get_by_label_contains("A post of the channel itself");
+    bubble.click_secondary();
+    step_n(&mut harness, 3);
+    let delete = tg_lang::tr::lng_context_delete_msg();
+    harness.get_by_label(&delete).click();
+    step_n(&mut harness, 3);
+    let asked = harness.state().box_host().top_kind();
+    assert!(asked.is_none(), "{asked:?}");
+    let sure = tg_lang::tr::lng_selected_delete_sure_this();
+    assert!(harness.query_by_label_contains(&sure).is_some());
     let ctrl = harness.into_state();
     shutdown_runtime(ctrl, runtime);
 }

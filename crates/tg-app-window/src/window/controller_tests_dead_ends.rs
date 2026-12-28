@@ -245,3 +245,83 @@ fn the_answer_to_a_link_does_not_replace_a_chat_opened_meanwhile() {
         assert_eq!(active(&ctrl), second);
     }
 }
+
+#[test]
+fn the_choice_about_deleting_is_remembered_in_every_view() {
+    let mut ctrl = window();
+    assert!(ctrl.deletes_for_everyone());
+    ctrl.remember_delete_choice(false);
+    assert!(!ctrl.deletes_for_everyone());
+    let settings = ctrl.main_widget.settings().expect("signed in");
+    assert!(
+        settings
+            .core_settings
+            .remembered_delete_message_only_for_you
+    );
+    ctrl.sync_delete_choice();
+    // Media deleted in a profile gets the box of the chat, with the choice in it.
+    let chat = crate::mock_session::session_peers::USER_MIRA;
+    ctrl.ask_delete_messages(chat, vec![MsgId(1)]);
+    let (_, state) = ctrl.viewer_delete.as_ref().expect("the box");
+    assert!(!state.revoke_for_everyone);
+}
+
+/// Ctrl+F looks in the open chat, in the list of chats; again it looks everywhere.
+#[test]
+fn the_search_of_a_chat_is_in_the_list_of_chats() {
+    use crate::mock_session::session_peers::{GROUP_CORE, USER_MIRA};
+    use tg_app_settings::settings::shortcuts::ShortcutCommand;
+    let ctx = egui::Context::default();
+    let mut ctrl = window();
+    let frame = |ctrl: &mut WindowController| {
+        let size = egui::Vec2::new(1200.0, 800.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| ctrl.show(ui));
+        out.textures_delta.clear();
+    };
+    let session = ctrl.session.as_mut().expect("signed in");
+    session.show_peer_history(GROUP_CORE, SectionShow::clear_stack(), MsgId::SHOW_AT_END);
+    frame(&mut ctrl);
+    let search = |ctrl: &mut WindowController| {
+        let run = crate::window::shortcuts_wiring::execute_workspace_command;
+        assert!(run(ctrl, ShortcutCommand::Search, &ctx, 0));
+    };
+    search(&mut ctrl);
+    frame(&mut ctrl);
+    assert!(!ctrl.main_widget.history().is_chat_search_open());
+    let dialogs = ctrl.main_widget.dialogs_mut();
+    assert!(dialogs.search_active);
+    assert_eq!(dialogs.search_state.in_peer, Some(GROUP_CORE));
+
+    // The search stays open while another chat is opened, and begins again there.
+    let session = ctrl.session.as_mut().expect("signed in");
+    session.show_peer_history(USER_MIRA, SectionShow::clear_stack(), MsgId::SHOW_AT_END);
+    frame(&mut ctrl);
+    search(&mut ctrl);
+    let dialogs = ctrl.main_widget.dialogs_mut();
+    assert_eq!(dialogs.search_state.in_peer, Some(USER_MIRA));
+    let session = ctrl.session.as_mut().expect("signed in");
+    session.show_peer_history(GROUP_CORE, SectionShow::clear_stack(), MsgId::SHOW_AT_END);
+    frame(&mut ctrl);
+    search(&mut ctrl);
+    let dialogs = ctrl.main_widget.dialogs_mut();
+    assert_eq!(dialogs.search_state.in_peer, Some(GROUP_CORE));
+
+    // From one person.
+    let state = &mut dialogs.search_state;
+    state.set_search_from(Some((USER_MIRA, "Mira".to_owned())));
+    assert_eq!(state.build_request("").from, Some(USER_MIRA));
+    frame(&mut ctrl);
+
+    search(&mut ctrl);
+    let dialogs = ctrl.main_widget.dialogs_mut();
+    assert!(dialogs.search_active && dialogs.search_state.in_peer.is_none());
+    assert_eq!(
+        dialogs.search_state.build_request("").from,
+        None,
+        "the person is of the chat"
+    );
+}

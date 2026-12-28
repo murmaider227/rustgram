@@ -22,6 +22,7 @@ pub mod mock;
 pub mod mute_label;
 pub mod quick_action;
 pub mod search;
+pub mod search_in_chat;
 pub mod search_snippet;
 pub mod strings;
 pub mod suggestions;

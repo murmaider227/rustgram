@@ -6,7 +6,7 @@
 //! `Telegram/SourceFiles/iv/iv_data.cpp`, `Telegram/SourceFiles/iv/iv_rich_page.cpp`,
 //! and `Telegram/SourceFiles/iv/iv_instance.cpp`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -54,8 +54,8 @@ use tg_app_core::history::backend::ListState;
 use tg_app_core::stand_in::theme::ThemeMode;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::webview::backend::{
-    BotInfo, IvPageBundle, PreparedInlineMessageInfo, WebViewBackend, WebViewBackendError,
-    WebViewJob, WebViewLaunchInfo, WebViewRequest,
+    BotInfo, IvPageBundle, MiniAppSource, PreparedInlineMessageInfo, WebViewBackend,
+    WebViewBackendError, WebViewJob, WebViewLaunchInfo, WebViewRequest,
 };
 
 const WEBVIEW_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -100,7 +100,12 @@ struct LiveWebViewState {
     emoji_status_permissions: HashMap<u64, bool>,
     tdata_dir: Option<PathBuf>,
     account_key: Option<String>,
+    /// Queries whose result the bot has sent, the last ones (`Session::webViewResultSent`).
+    results_sent: VecDeque<u64>,
 }
+
+/// So many of [`LiveWebViewState::results_sent`] are kept: a window looks in every frame.
+const MAX_RESULTS_SENT: usize = 32;
 
 impl LiveWebViewState {
     fn new() -> Self {
@@ -112,6 +117,7 @@ impl LiveWebViewState {
             emoji_status_permissions: HashMap::new(),
             tdata_dir: None,
             account_key: None,
+            results_sent: VecDeque::new(),
         }
     }
 
@@ -120,6 +126,34 @@ impl LiveWebViewState {
         self.next_random_id = self.next_random_id.wrapping_add(1);
         ((now << 24) ^ self.next_random_id ^ 0xAEBF_1020_3040) as i64
     }
+}
+
+/// Takes the news that a bot has sent what a Mini App asked for (`updateWebViewResultSent`).
+/// Returns whether there was one.
+pub(crate) fn take_sent_results(
+    session: &Arc<RwLock<Session>>,
+    updates: &tl_enums::Updates,
+) -> bool {
+    let list = match updates {
+        tl_enums::Updates::Updates(u) => &u.updates[..],
+        tl_enums::Updates::Combined(u) => &u.updates[..],
+        tl_enums::Updates::UpdateShort(u) => std::slice::from_ref(&u.update),
+        _ => &[],
+    };
+    let mut taken = false;
+    for update in list {
+        let tl_enums::Update::WebViewResultSent(sent) = update else {
+            continue;
+        };
+        taken = true;
+        if let Ok(mut state) = webview_state_for_session(session).lock() {
+            if state.results_sent.len() >= MAX_RESULTS_SENT {
+                state.results_sent.pop_front();
+            }
+            state.results_sent.push_back(sent.query_id as u64);
+        }
+    }
+    taken
 }
 
 type WebViewStateRegistry = Mutex<Vec<(Weak<RwLock<Session>>, Arc<Mutex<LiveWebViewState>>)>>;
@@ -1044,6 +1078,7 @@ impl LiveSession {
             fullscreen: parsed.fullscreen,
             same_origin: parsed.same_origin,
             local_routes: None,
+            origin: Default::default(),
         }
     }
 
@@ -1173,10 +1208,11 @@ impl LiveSession {
             _ => {
                 let peer = self.wv_input_peer(peer_id)?;
                 let bot = self.wv_input_user(bot_id)?;
-                let reply_to = params.reply_to.map(|mid| {
+                // A topic without an answer names its first message.
+                let reply_to = params.reply_to.or(params.topic_root).map(|mid| {
                     tl_enums::InputReplyTo::Message(tl_types::InputReplyToMessage {
                         reply_to_msg_id: mid.0,
-                        top_msg_id: None,
+                        top_msg_id: params.topic_root.map(|root| root.0),
                         reply_to_peer_id: None,
                         quote_text: None,
                         quote_entities: None,
@@ -1213,6 +1249,65 @@ impl LiveSession {
                 ))
             }
         }
+    }
+
+    /// The page of a button, a menu or a game: each has a request of its own
+    /// (`WebViewInstance::resolve`).
+    fn request_web_view_of_button(
+        &self,
+        request: WebViewRequest,
+    ) -> Result<WebViewLaunchInfo, WebViewBackendError> {
+        let WebViewRequest { bot_id, origin, .. } = request;
+        let url = request.url_override.filter(|url| !url.is_empty());
+        let chat = origin.chat.unwrap_or_else(|| PeerId::from_user(bot_id));
+        let source = match origin.source {
+            // `showGame`: the address came with the answer of the button.
+            MiniAppSource::Game => {
+                let Some(url) = url else {
+                    return Err(WebViewBackendError::new(
+                        "URL_INVALID",
+                        "A game without a page.",
+                    ));
+                };
+                return Ok(WebViewLaunchInfo {
+                    bot: self.bot_info_for_webview(bot_id, true),
+                    url,
+                    query_id: 0,
+                    fullscreen: false,
+                    same_origin: false,
+                    local_routes: None,
+                    origin,
+                });
+            }
+            MiniAppSource::ReplyButton => WebViewSource::Button { simple: true },
+            MiniAppSource::Bot | MiniAppSource::InlineButton => {
+                WebViewSource::Button { simple: false }
+            }
+            MiniAppSource::Switch => WebViewSource::SwitchWebView,
+            MiniAppSource::BotMenu => WebViewSource::BotMenu,
+            MiniAppSource::AttachMenu => WebViewSource::AttachMenu {
+                peer_id: tg_bots::stand_in::PeerId(chat.0),
+            },
+        };
+        // Only the JSON goes to the server.
+        let none = tg_bots::stand_in::Rgba::TRANSPARENT;
+        let theme = tg_bots::mini_app::ThemeParams {
+            json: request.theme_params_json,
+            body_bg: none,
+            title_bg: none,
+            scroll_bg: none,
+            scroll_bg_over: none,
+            scroll_bar_bg: none,
+            scroll_bar_bg_over: none,
+        };
+        let mut params = MiniAppLaunchParams::new(BotUserId(bot_id), source, theme);
+        params.peer_id = Some(tg_bots::stand_in::PeerId(chat.0));
+        params.url = url;
+        params.start_param = request.start_param;
+        params.fullscreen = request.fullscreen;
+        params.reply_to = origin.reply_to.map(tg_bots::stand_in::MsgId);
+        params.topic_root = origin.topic_root.map(tg_bots::stand_in::MsgId);
+        self.request_web_view_full(&params)
     }
 
     /// Invokes `messages.requestSimpleWebView`.
@@ -1730,6 +1825,9 @@ impl WebViewBackend for LiveSession {
         request: WebViewRequest,
     ) -> Result<WebViewLaunchInfo, WebViewBackendError> {
         let bot_id = request.bot_id;
+        if request.origin.source != MiniAppSource::Bot {
+            return self.request_web_view_of_button(request);
+        }
         let peer_id = DataPeerId::from_user(DataUserId(bot_id));
         let peer = self.wv_input_peer(peer_id)?;
         let bot = self.wv_input_user(bot_id)?;
@@ -1773,6 +1871,27 @@ impl WebViewBackend for LiveSession {
 
     fn close_web_view(&mut self, query_id: u64) {
         self.stop_prolong_web_view(query_id);
+    }
+
+    fn is_web_view_result_sent(&self, query_id: u64) -> bool {
+        query_id != 0
+            && webview_state_for_session(self.runtime().session())
+                .lock()
+                .is_ok_and(|state| state.results_sent.contains(&query_id))
+    }
+
+    fn old_wallet_bot(&self) -> String {
+        self.config_text("old_wallet_bot_username")
+            .unwrap_or_else(|| tg_wallet::DEFAULT_OLD_WALLET_BOT_USERNAME.to_owned())
+    }
+
+    fn is_inline_bot(&self, bot_id: u64) -> bool {
+        self.wv_read_session(|session| {
+            session
+                .user(DataUserId(bot_id))
+                .and_then(|user| user.bot_info.as_ref())
+                .is_some_and(|info| !info.inline_placeholder.is_empty())
+        })
     }
 
     fn send_web_app_data(

@@ -2103,7 +2103,9 @@ fn map_transfer_rpc_error(name: &str, is_broadcast: bool) -> OwnershipTransferEr
                 "This group is no longer accessible for ownership transfer.".to_owned()
             })
         }
-        other => OwnershipTransferError::ServerError(other.to_owned()),
+        other => {
+            OwnershipTransferError::ServerError(tg_app_core::user_error::server_refusal(other))
+        }
     }
 }
 

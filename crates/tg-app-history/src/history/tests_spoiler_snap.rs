@@ -26,6 +26,7 @@ pub(crate) struct SnapState {
     peer_info: HistoryPeerInfo,
     list_rect: Rect,
     colors: HistoryColors,
+    pub(crate) events: Vec<crate::history::inner::InnerEvent>,
 }
 
 impl SnapState {
@@ -42,6 +43,7 @@ impl SnapState {
             peer_info,
             list_rect,
             colors,
+            events: Vec::new(),
         }
     }
 
@@ -290,6 +292,7 @@ pub(crate) fn build_with(
         peer_info: peer_info(peer),
         list_rect: Rect::from_min_size(Pos2::ZERO, size),
         colors: HistoryColors::from_palette(&Palette::for_mode(mode)),
+        events: Vec::new(),
     };
     let mut harness = HarnessBuilder::default()
         .with_size(size)
@@ -305,7 +308,7 @@ pub(crate) fn build_with(
             |ui, st: &mut SnapState| {
                 ui.painter()
                     .rect_filled(st.list_rect, 0.0, st.colors.canvas_bg);
-                let _ = st.inner.show(
+                let events = st.inner.show(
                     ui,
                     st.list_rect,
                     &st.peer_info,
@@ -314,6 +317,7 @@ pub(crate) fn build_with(
                     &st.colors,
                     &mut st.store,
                 );
+                st.events.extend(events);
             },
             state,
         );

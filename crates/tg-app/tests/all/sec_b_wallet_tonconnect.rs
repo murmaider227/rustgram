@@ -260,7 +260,8 @@ struct Fixture {
 
 fn setup_fixture(testnet: bool) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
         .expect("tokio rt");
@@ -299,6 +300,9 @@ fn setup_fixture(testnet: bool) -> Fixture {
         dapp_kp.client_id()
     );
     backend.handle_ton_connect_link(&link).expect("handle link");
+    backend
+        .wait_ton_connect_link(std::time::Duration::from_secs(10))
+        .expect("the app says who it is");
     let _card = backend.approve_ton_connect().expect("approve connect");
 
     let sent = bridge.sent_messages();
@@ -588,6 +592,7 @@ fn b8_ton_connect_blocks_telegram_spoofing_host_mismatch_and_invalid_tx_fields()
         bridge,
         dapp_session,
         addr,
+        _rt,
         ..
     } = setup_fixture(false);
 
@@ -605,6 +610,9 @@ fn b8_ton_connect_blocks_telegram_spoofing_host_mismatch_and_invalid_tx_fields()
     backend
         .handle_ton_connect_link(&tg_link)
         .expect("parse link");
+    backend
+        .wait_ton_connect_link(std::time::Duration::from_secs(10))
+        .expect("the app says who it is");
     assert!(
         backend.approve_ton_connect().is_err(),
         "B8: must reject ton_proof for wallet.telegram.org"
@@ -624,6 +632,9 @@ fn b8_ton_connect_blocks_telegram_spoofing_host_mismatch_and_invalid_tx_fields()
     backend
         .handle_ton_connect_link(&mismatch_link)
         .expect("parse mismatch link");
+    backend
+        .wait_ton_connect_link(std::time::Duration::from_secs(10))
+        .expect("the app says who it is");
     assert!(
         backend.approve_ton_connect().is_err(),
         "B8: must reject manifest whose url host does not match manifestUrl host"

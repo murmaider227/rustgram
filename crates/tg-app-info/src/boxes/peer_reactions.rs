@@ -211,7 +211,8 @@ impl EditPeerReactionsBoxState {
     /// Builds the `tg-ui` [`BoxModal`] descriptor.
     #[must_use]
     pub fn to_modal(&self, id: &str) -> BoxModal {
-        let modal = BoxModal::new(id, "Reactions").width(st::box_wide_width.0 as f32);
+        let modal = BoxModal::new(id, tg_lang::tr::lng_manage_peer_reactions())
+            .width(st::box_wide_width.0 as f32);
         if !self.loaded {
             return modal.add_button(BoxButton::default_btn("close", tr::lng_close()));
         }
@@ -306,10 +307,13 @@ impl EditPeerReactionsBoxState {
                     .color(colors.color("windowSubTextFg")),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Clear").clicked() {
+                    if ui.small_button(tg_lang::tr::lng_recent_clear()).clicked() {
                         self.selected_emojis.clear();
                     }
-                    if ui.small_button("Select All").clicked() {
+                    if ui
+                        .small_button(tg_lang::tr::lng_mac_menu_select_all())
+                        .clicked()
+                    {
                         self.selected_emojis = self.available_standard.clone();
                     }
                 });

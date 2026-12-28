@@ -30,6 +30,7 @@ pub mod dialogs {
 pub mod history {
     pub mod backend;
     pub mod file_sending;
+    pub mod paid_reactions;
     pub mod peer_menu;
     pub mod pending_sends;
     pub mod places;
@@ -40,6 +41,7 @@ pub mod info {
     pub mod backend;
     pub mod later;
     pub mod own_profile;
+    pub mod peer_gifts;
     pub mod values;
 }
 pub mod media {

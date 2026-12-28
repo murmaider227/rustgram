@@ -30,7 +30,7 @@ use tg_webview::{
     PopupArgs, PopupButton, PopupButtonType, PopupFloodGuard, SafeAreaInsets,
     SecondaryButtonPosition, ThemeChangedPayload, ViewportParams, WebMessage, WebView,
     WebViewBounds, WebViewCallbacks, WebViewConfig, availability, format_raw_post_event_script,
-    is_allowed_navigation_scheme, resolve_ripple_color, resolve_user_data_dir,
+    is_allowed_navigation_scheme, needs_a_click, resolve_ripple_color, resolve_user_data_dir,
 };
 
 use crate::webview::backend::{
@@ -43,7 +43,7 @@ use crate::webview::bot_dialogs::{
     render_prepared_message_confirm_body,
 };
 use crate::webview::platform_win::{
-    client_size_for_hwnd, find_thread_window_by_title, win32_raw_handle,
+    TakenWindow, client_size_for_hwnd, find_thread_window_by_title, win32_raw_handle,
 };
 use crate::webview::runtime_error::{
     ACTION_CLOSE_ERROR, ACTION_DOWNLOAD_WEBVIEW2, RuntimeErrorKind, push_runtime_error_box,
@@ -123,6 +123,10 @@ pub enum MiniAppBridgeEvent {
     DomFullscreenChanged(bool),
     /// Local Telegram link intercepted during top-level navigation.
     LocalUri(String),
+    /// A link of the page for a new window (`target=_blank`, `window.open`) the person clicked.
+    NewWindow(String),
+    /// The page goes to an address of another program (`setExternalSchemeHandler`).
+    ExternalApp(String),
     /// WebView2 renderer process crashed.
     ProcessFailed,
 }
@@ -136,6 +140,11 @@ pub enum ActiveMiniAppModal {
     ConfirmClose,
     /// External link confirmation when outside the 3-second user interaction window.
     ConfirmExternalLink(OpenLinkParams),
+    /// The same for a link of Telegram that leads to a wallet
+    /// (`LocalUriRequiresUserAction`), and whether the Mini App stays open.
+    ConfirmLocalLink(String, bool),
+    /// The same for an address of another program: always asked (`IsExternalAppUrlAllowed`).
+    ConfirmExternalApp(String),
     /// Confirmation before removing the bot from the attachment/side menu.
     ConfirmRemoveFromMenu,
     /// Confirmation for `web_app_request_write_access`.
@@ -178,6 +187,9 @@ pub struct MiniAppWindow {
     emitted_host_events: Vec<HostEvent>,
     webview: Option<WebView>,
     attached_hwnd: Option<isize>,
+    taken_window: Option<TakenWindow>,
+    /// Tells the windows of several accounts apart.
+    window_number: u64,
     last_bounds: Option<WebViewBounds>,
     last_viewport_height: Option<i32>,
     webview_hidden_for_overlay: bool,
@@ -321,6 +333,8 @@ impl MiniAppWindow {
             emitted_host_events: Vec::new(),
             webview: None,
             attached_hwnd: None,
+            taken_window: None,
+            window_number: 0,
             last_bounds: None,
             last_viewport_height: None,
             webview_hidden_for_overlay: false,
@@ -370,10 +384,16 @@ impl MiniAppWindow {
             fullscreen: false,
             same_origin: true,
             local_routes: None,
+            origin: Default::default(),
         });
         window.waits_for_page = true;
         window.webview_init_attempted = true;
         window
+    }
+
+    /// The window belongs to this host: every account has one of its own.
+    pub(super) const fn set_window_number(&mut self, number: u64) {
+        self.window_number = number;
     }
 
     /// Whether the server has not said yet which page to open.
@@ -872,10 +892,11 @@ impl MiniAppWindow {
                     self.ask_to_close();
                 }
                 // `WebViewInstance::botSendData`: once, and the window closes.
-                MiniAppAction::SendData(_) if self.data_sent => {}
+                MiniAppAction::SendData(_)
+                    if self.data_sent || !self.launch.origin.may_send_data(self.bot.id) => {}
                 MiniAppAction::SendData(data) => {
                     self.data_sent = true;
-                    let button_text = self.controller.state().main_button.text.clone();
+                    let button_text = self.launch.origin.button_text.clone();
                     let bot_id = self.bot.id;
                     let sent = data.clone();
                     let key = self.next_key();
@@ -903,15 +924,24 @@ impl MiniAppWindow {
                     );
                     self.close_immediately();
                 }
+                // `botSwitchInlineQuery`: the window closes, and the chat has the query.
+                MiniAppAction::SwitchInlineQuery { .. } if !backend.is_inline_bot(self.bot.id) => {}
                 MiniAppAction::SwitchInlineQuery { chat_types, query } => {
+                    let chat = chat_types.is_empty().then(|| {
+                        let own = PeerId::from_user(self.bot.id);
+                        self.launch.origin.chat.unwrap_or(own)
+                    });
                     events.push(AppWebViewEvent::SwitchInlineQuery {
                         bot_id: self.bot.id,
                         chat_types,
                         query,
+                        chat,
                     });
+                    self.close_immediately();
                 }
                 MiniAppAction::OpenTgLink { url, .. } => {
-                    events.push(AppWebViewEvent::OpenTelegramLink { uri: url });
+                    let wallet = backend.old_wallet_bot();
+                    events.extend(self.open_local_link(url, true, &wallet, now));
                 }
                 MiniAppAction::OpenExternalLink {
                     params,
@@ -921,8 +951,7 @@ impl MiniAppWindow {
                         continue;
                     }
                     if needs_confirmation {
-                        if self.has_box(|m| matches!(m, ActiveMiniAppModal::ConfirmExternalLink(_)))
-                        {
+                        if self.asks_about_a_link() {
                             continue;
                         }
                         self.enqueue_modal(ActiveMiniAppModal::ConfirmExternalLink(params));
@@ -1330,6 +1359,20 @@ impl MiniAppWindow {
                     Vec::new()
                 }
             }
+            ActiveMiniAppModal::ConfirmLocalLink(uri, keep_open) => {
+                if action_id == "open" {
+                    self.follow_local_link(uri, keep_open)
+                } else {
+                    Vec::new()
+                }
+            }
+            ActiveMiniAppModal::ConfirmExternalApp(url) => {
+                if action_id != "open" {
+                    return Vec::new();
+                }
+                let _ = external.open_app(&url);
+                Vec::new()
+            }
             ActiveMiniAppModal::ConfirmRemoveFromMenu => {
                 if action_id == "remove" {
                     self.ask_from_box(
@@ -1627,6 +1670,42 @@ impl MiniAppWindow {
                 url: params.url.clone(),
             }]
         }
+    }
+
+    /// `botHandleLocalUri`: a link to a wallet needs a click of the person, or their yes.
+    fn open_local_link(
+        &mut self,
+        uri: String,
+        keep_open: bool,
+        wallet: &str,
+        now: Instant,
+    ) -> Vec<AppWebViewEvent> {
+        if !needs_a_click(&uri, wallet) || self.controller.consume_open_link_interaction(now) {
+            return self.follow_local_link(uri, keep_open);
+        }
+        if !self.asks_about_a_link() {
+            self.enqueue_modal(ActiveMiniAppModal::ConfirmLocalLink(uri, keep_open));
+        }
+        Vec::new()
+    }
+
+    fn follow_local_link(&mut self, uri: String, keep_open: bool) -> Vec<AppWebViewEvent> {
+        if !keep_open {
+            self.close_immediately();
+        }
+        vec![AppWebViewEvent::OpenTelegramLink { uri }]
+    }
+
+    /// One question about a link at a time.
+    fn asks_about_a_link(&self) -> bool {
+        self.has_box(|modal| {
+            matches!(
+                modal,
+                ActiveMiniAppModal::ConfirmExternalLink(_)
+                    | ActiveMiniAppModal::ConfirmLocalLink(..)
+                    | ActiveMiniAppModal::ConfirmExternalApp(_)
+            )
+        })
     }
 
     /// `botRequestChat`: the server says what kind of chat the bot asks for.
@@ -2010,6 +2089,10 @@ impl MiniAppWindow {
         if !self.open {
             return events;
         }
+        if backend.is_web_view_result_sent(self.launch.query_id) {
+            self.close_immediately();
+            return events;
+        }
         if !self.poll_pending_location() && self.location_pending.is_some() {
             ctx.request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL);
         }
@@ -2017,7 +2100,7 @@ impl MiniAppWindow {
             ctx.request_repaint_after(PLATFORM_CALL_REPAINT_INTERVAL);
         }
         let title = self.window_title();
-        let viewport_id = ViewportId::from_hash_of(MINI_APP_VIEWPORT_ID_STR);
+        let viewport_id = ViewportId::from_hash_of((MINI_APP_VIEWPORT_ID_STR, self.window_number));
         let builder = ViewportBuilder::default()
             .with_title(title.clone())
             .with_inner_size(Vec2::new(MINI_APP_DEFAULT_WIDTH, MINI_APP_DEFAULT_HEIGHT))
@@ -2561,7 +2644,9 @@ impl MiniAppWindow {
                     ));
                 self.layer_stack.push(ctx, box_modal, &style);
             }
-            ActiveMiniAppModal::ConfirmExternalLink(_) => {
+            ActiveMiniAppModal::ConfirmExternalLink(_)
+            | ActiveMiniAppModal::ConfirmLocalLink(..)
+            | ActiveMiniAppModal::ConfirmExternalApp(_) => {
                 let box_modal = BoxModal::new(BOX_CONFIRM_EXT_LINK, tr::lng_open_this_link())
                     .width(360.0)
                     .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
@@ -2712,7 +2797,22 @@ impl MiniAppWindow {
                     events.extend(self.handle_actions(actions, backend, external, clipboard, now));
                 }
                 MiniAppBridgeEvent::LocalUri(uri) => {
-                    events.push(AppWebViewEvent::OpenTelegramLink { uri });
+                    let wallet = backend.old_wallet_bot();
+                    events.extend(self.open_local_link(uri, false, &wallet, now));
+                }
+                // The view lets only a click through (`IsUserInitiated`), and it opens in the
+                // browser as it is (`setNavigationPolicyHandler`).
+                MiniAppBridgeEvent::NewWindow(url) => {
+                    let _ = external.open_url(&url);
+                    events.push(AppWebViewEvent::OpenExternalUrl { url });
+                }
+                MiniAppBridgeEvent::ExternalApp(url) => {
+                    if !self.launch.bot.is_game
+                        && tg_platform::url_policy::validate_external_app_url(&url).is_ok()
+                        && !self.asks_about_a_link()
+                    {
+                        self.enqueue_modal(ActiveMiniAppModal::ConfirmExternalApp(url));
+                    }
                 }
                 MiniAppBridgeEvent::ProcessFailed => {
                     if let Some(wv) = self.webview.take() {
@@ -2787,6 +2887,7 @@ impl MiniAppWindow {
             return;
         };
         self.attached_hwnd = Some(hwnd);
+        self.taken_window = Some(TakenWindow::new(hwnd));
 
         let Some(raw_handle) = win32_raw_handle(hwnd) else {
             let err = RuntimeErrorKind::InitFailed {
@@ -2808,6 +2909,10 @@ impl MiniAppWindow {
         let tx_fs = self.tx_events.clone();
         let tx_nav = self.tx_events.clone();
         let tx_fail = self.tx_events.clone();
+        let tx_new = self.tx_events.clone();
+        let tx_app = self.tx_events.clone();
+        let ctx_new = ctx.clone();
+        let ctx_app = ctx.clone();
         let ctx_msg = ctx.clone();
         let ctx_done = ctx.clone();
         let ctx_fs = ctx.clone();
@@ -2849,6 +2954,14 @@ impl MiniAppWindow {
                 on_fullscreen_changed: Some(Arc::new(move |fs| {
                     let _ = tx_fs.send(MiniAppBridgeEvent::DomFullscreenChanged(fs));
                     ctx_fs.request_repaint();
+                })),
+                on_external_link: Some(Arc::new(move |url| {
+                    let _ = tx_new.send(MiniAppBridgeEvent::NewWindow(url.to_owned()));
+                    ctx_new.request_repaint();
+                })),
+                on_external_scheme: Some(Arc::new(move |url| {
+                    let _ = tx_app.send(MiniAppBridgeEvent::ExternalApp(url.to_owned()));
+                    ctx_app.request_repaint();
                 })),
                 on_process_failed: Some(Arc::new(move || {
                     let _ = tx_fail.send(MiniAppBridgeEvent::ProcessFailed);
@@ -3087,7 +3200,9 @@ fn render_mini_app_modal_body(
             );
             false
         }
-        ActiveMiniAppModal::ConfirmExternalLink(params) => {
+        ActiveMiniAppModal::ConfirmExternalLink(OpenLinkParams { url, .. })
+        | ActiveMiniAppModal::ConfirmLocalLink(url, _)
+        | ActiveMiniAppModal::ConfirmExternalApp(url) => {
             ui.label(
                 RichText::new(strings::CONFIRM_EXTERNAL_LINK_BODY)
                     .size(14.0)
@@ -3095,7 +3210,7 @@ fn render_mini_app_modal_body(
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new(&params.url)
+                RichText::new(url.as_str())
                     .size(12.5)
                     .color(colors.color("windowActiveTextFg")),
             );

@@ -41,8 +41,12 @@ pub(super) struct Server {
     asked: Arc<Mutex<Asked>>,
     /// Kinds that are never answered.
     silent: Arc<Mutex<Vec<u32>>>,
+    /// Once a request of the first kind came, the second kind is answered so.
+    then: Arc<Mutex<Vec<(u32, u32, Answer)>>>,
     /// Requests wait for their answers while this is set.
     slow: Arc<AtomicBool>,
+    /// By so many seconds its clock is ahead of the one here.
+    ahead: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Server {
@@ -56,10 +60,24 @@ impl Server {
         answers.insert(F::CONSTRUCTOR_ID, answer);
     }
 
+    /// From the first request of the kind `A` on, `B` is answered so.
+    pub(super) fn answers_after<A: Identifiable, B: Identifiable>(
+        &self,
+        answer: &impl Serializable,
+    ) {
+        let then = (A::CONSTRUCTOR_ID, B::CONSTRUCTOR_ID, Ok(answer.to_bytes()));
+        self.then.lock().unwrap().push(then);
+    }
+
     pub(super) fn refuses<F: Identifiable>(&self, code: i32, name: &str) {
         let error = InvocationError::Rpc(RpcError::new(code, name));
         let mut answers = self.answers.lock().unwrap();
         answers.insert(F::CONSTRUCTOR_ID, Err(error));
+    }
+
+    /// Requests of this kind end without an answer.
+    pub(super) fn drops<F: Identifiable>(&self) {
+        self.answers.lock().unwrap().remove(&F::CONSTRUCTOR_ID);
     }
 
     pub(super) fn is_silent_to<F: Identifiable>(&self) {
@@ -68,6 +86,10 @@ impl Server {
 
     pub(super) fn is_slow(&self, slow: bool) {
         self.slow.store(slow, Ordering::Release);
+    }
+
+    pub(super) fn is_ahead_by(&self, seconds: i64) {
+        self.ahead.store(seconds, Ordering::Release);
     }
 
     pub(super) fn times<F: Identifiable>(&self) -> usize {
@@ -88,6 +110,9 @@ impl RpcClient for Server {
         let bytes = req.to_bytes();
         let ctor = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         self.asked.lock().unwrap().push((ctor, bytes));
+        for (_, kind, answer) in self.then.lock().unwrap().extract_if(.., |t| t.0 == ctor) {
+            self.answers.lock().unwrap().insert(kind, answer);
+        }
         if self.silent.lock().unwrap().contains(&ctor) {
             std::future::pending::<()>().await;
         }
@@ -112,9 +137,13 @@ impl RpcClient for Server {
     }
 
     fn set_main_dc_id(&self, _dc_id: DcId) {}
+
+    fn server_time_shift(&self) -> i64 {
+        self.ahead.load(Ordering::Acquire)
+    }
 }
 
-fn add_person(session: &mut Session, id: u64, name: &str) {
+pub(super) fn add_person(session: &mut Session, id: u64, name: &str) {
     let mut user = User::new(DataUserId(id), id == 1);
     user.first_name = name.to_owned();
     user.common.name = name.to_owned();
@@ -157,7 +186,7 @@ pub(super) fn updates() -> tl_enums::Updates {
     })
 }
 
-fn paid() -> tl_enums::payments::PaymentResult {
+pub(super) fn paid() -> tl_enums::payments::PaymentResult {
     tl_enums::payments::PaymentResult::PaymentResult(tl_types::payments::PaymentResult {
         updates: updates(),
     })
@@ -188,14 +217,14 @@ fn invoice(price: i64) -> tl_enums::Invoice {
     })
 }
 
-fn form(price: i64) -> tl_enums::payments::PaymentForm {
+pub(super) fn form(price: i64) -> tl_enums::payments::PaymentForm {
     tl_enums::payments::PaymentForm::StarGift(tl_types::payments::PaymentFormStarGift {
         form_id: 77,
         invoice: invoice(price),
     })
 }
 
-fn post_form(price: i64) -> tl_enums::payments::PaymentForm {
+pub(super) fn post_form(price: i64) -> tl_enums::payments::PaymentForm {
     tl_enums::payments::PaymentForm::Stars(tl_types::payments::PaymentFormStars {
         form_id: 78,
         bot_id: 1,
@@ -208,7 +237,7 @@ fn post_form(price: i64) -> tl_enums::payments::PaymentForm {
 }
 
 /// The transactions: gifts for 50 Stars with these ids.
-fn spent(gifts: &[&str]) -> tl_enums::payments::StarsStatus {
+pub(super) fn spent(gifts: &[&str]) -> tl_enums::payments::StarsStatus {
     let stars =
         |amount| tl_enums::StarsAmount::StarsAmount(tl_types::StarsAmount { amount, nanos: 0 });
     let gift = tl_enums::StarGift::StarGift(gift_tl());
@@ -265,7 +294,7 @@ fn spent(gifts: &[&str]) -> tl_enums::payments::StarsStatus {
     })
 }
 
-fn gift_tl() -> tl_types::StarGift {
+pub(super) fn gift_tl() -> tl_types::StarGift {
     tl_types::StarGift {
         limited: false,
         sold_out: false,
@@ -309,6 +338,7 @@ fn order() -> GiftOrder {
         recipient: "Ann".to_owned(),
         recipient_id: Some(friend()),
         message: "For you".to_owned(),
+        entities: Vec::new(),
         hide_name: false,
         include_upgrade: false,
         price: 50,
@@ -679,7 +709,7 @@ fn a_box_that_waits_its_turn_pays_for_its_own_post() {
 }
 
 /// Changes the first entry of the transactions.
-fn change_entry(
+pub(super) fn change_entry(
     mut status: tl_enums::payments::StarsStatus,
     change: impl FnOnce(&mut tl_types::StarsTransaction),
 ) -> tl_enums::payments::StarsStatus {
@@ -909,7 +939,7 @@ fn an_earlier_gift_that_arrived_is_not_told_as_the_one_with_an_upgrade() {
     assert_eq!(server.times::<SendForm>(), 2);
 }
 
-fn saved_gift(msg_id: i32) -> tl_enums::SavedStarGift {
+pub(super) fn saved_gift(msg_id: i32) -> tl_enums::SavedStarGift {
     tl_enums::SavedStarGift::SavedStarGift(tl_types::SavedStarGift {
         name_hidden: false,
         unsaved: false,
@@ -939,7 +969,7 @@ fn saved_gift(msg_id: i32) -> tl_enums::SavedStarGift {
 
 type Saved = tl_fns::payments::GetSavedStarGifts;
 
-fn my_gifts(server: &Server, gifts: Vec<tl_enums::SavedStarGift>) {
+pub(super) fn my_gifts(server: &Server, gifts: Vec<tl_enums::SavedStarGift>) {
     server.answers::<Spent>(&spent(&[]));
     server.answers::<tl_fns::payments::GetStarsStatus>(&spent(&[]));
     server.answers::<tl_fns::payments::GetStarGifts>(&tl_enums::payments::StarGifts::NotModified);
@@ -1081,4 +1111,275 @@ fn a_payment_without_an_answer_is_known_after_a_restart() {
     let mut live = start();
     live.send_star_gift(&order()).expect("the next one");
     assert_eq!(server.times::<SendForm>(), 2);
+}
+
+type SendOffer = tl_fns::payments::SendStarGiftOffer;
+
+fn offer() -> tg_app_core::payments::marketplace_backend::GiftOffer {
+    tg_app_core::payments::marketplace_backend::GiftOffer {
+        slug: "Cat-1".to_owned(),
+        owner: friend(),
+        price: 50,
+        fee: 0,
+        duration: 86_400,
+    }
+}
+
+/// The transactions with one offer of 50 Stars to the friend.
+fn offered(id: &str) -> tl_enums::payments::StarsStatus {
+    let tl_enums::payments::StarsStatus::StarsStatus(mut status) = spent(&[id, "old"]);
+    let first = status.history.as_mut().and_then(|list| list.first_mut());
+    let tl_enums::StarsTransaction::StarsTransaction(entry) = first.expect("an entry");
+    entry.offer = true;
+    entry.peer = paid_to(FRIEND);
+    tl_enums::payments::StarsStatus::StarsStatus(status)
+}
+
+#[test]
+fn an_offer_without_an_answer_is_looked_for_and_not_made_twice() {
+    let _background = as_background();
+    let server = Server::default();
+    server.answers::<Spent>(&spent(&["old"]));
+    server.answers::<SendOffer>(&updates());
+    let mut live = session(&server);
+    server.is_silent_to::<SendOffer>();
+    let told = live.offer_for_gift(&offer()).expect_err("nobody knows");
+    assert_eq!(told, payment_unknown_text());
+    assert_eq!(live.offer_for_gift(&offer()), Err(payment_unknown_text()));
+    assert_eq!(server.times::<SendOffer>(), 1, "it is only asked about");
+    // It went through after all.
+    server.answers::<SendOffer>(&updates());
+    server.answers::<Spent>(&offered("new"));
+    live.offer_for_gift(&offer()).expect("it was made");
+    assert_eq!(server.times::<SendOffer>(), 1);
+    // The next one is another offer.
+    live.offer_for_gift(&offer()).expect("made");
+    assert_eq!(server.times::<SendOffer>(), 2);
+}
+
+#[test]
+fn an_offer_costs_what_the_box_said_with_the_message_to_the_owner() {
+    let _background = as_background();
+    let server = Server::default();
+    server.answers::<Spent>(&spent(&["old"]));
+    server.answers::<SendOffer>(&updates());
+    let mut live = session(&server);
+    live.write_session(|s| {
+        let mut ann = s.user(DataUserId(FRIEND)).expect("Ann").clone();
+        ann.stars_per_message = 7;
+        s.upsert_user(ann, PeerUpdateFlags::NAME);
+    });
+    let told = live.offer_for_gift(&offer()).expect_err("it costs more");
+    assert!(told.contains("Nothing was paid"), "{told}");
+    assert_eq!(server.times::<SendOffer>(), 0);
+    let mut right = offer();
+    right.fee = 7;
+    live.offer_for_gift(&right).expect("made");
+    let sent = SendOffer::from_bytes(&server.requests::<SendOffer>()[0]).expect("a request");
+    assert_eq!(sent.allow_paid_stars, Some(7));
+    assert_eq!((sent.duration, sent.slug.as_str()), (86_400, "Cat-1"));
+}
+
+type GetUnique = tl_fns::payments::GetUniqueStarGift;
+
+/// The unique gift `slug` of the person `owner`.
+fn unique_tl(slug: &str, owner: u64) -> tl_enums::StarGift {
+    tl_enums::StarGift::Unique(tl_types::StarGiftUnique {
+        onchain_sale: false,
+        fixed_sale: false,
+        my_sale: false,
+        offer_min_amount: None,
+        fee_bps: None,
+        require_premium: false,
+        resale_ton_only: false,
+        theme_available: false,
+        burned: false,
+        crafted: false,
+        id: 71,
+        gift_id: 9,
+        title: "Cat".to_owned(),
+        slug: slug.to_owned(),
+        num: 1,
+        owner_id: Some(tl_enums::Peer::User(tl_types::PeerUser {
+            user_id: owner as i64,
+        })),
+        owner_name: None,
+        owner_address: None,
+        attributes: Vec::new(),
+        availability_issued: 1,
+        availability_total: 100,
+        gift_address: None,
+        resell_amount: None,
+        released_by: None,
+        value_amount: None,
+        value_currency: None,
+        value_usd_amount: None,
+        theme_peer: None,
+        peer_color: None,
+        host_id: None,
+        offer_min_stars: None,
+        craft_chance_permille: None,
+    })
+}
+
+fn owned_by(owner: u64) -> tl_enums::payments::UniqueStarGift {
+    tl_enums::payments::UniqueStarGift::UniqueStarGift(tl_types::payments::UniqueStarGift {
+        gift: unique_tl("Cat-1", owner),
+        chats: Vec::new(),
+        users: Vec::new(),
+    })
+}
+
+#[test]
+fn an_offer_for_another_gift_of_the_same_owner_is_not_the_unknown_one() {
+    let _background = as_background();
+    let server = Server::default();
+    server.answers::<Spent>(&spent(&["old"]));
+    let mut live = session(&server);
+    server.is_silent_to::<SendOffer>();
+    live.offer_for_gift(&offer()).expect_err("nobody knows");
+    std::thread::sleep(Duration::from_millis(320));
+    let tl_enums::payments::StarsStatus::StarsStatus(mut status) = offered("new");
+    let first = status.history.as_mut().and_then(|list| list.first_mut());
+    let tl_enums::StarsTransaction::StarsTransaction(entry) = first.expect("an entry");
+    entry.stargift = Some(unique_tl("Dog-7", FRIEND));
+    server.answers::<Spent>(&tl_enums::payments::StarsStatus::StarsStatus(status));
+    server.answers::<SendOffer>(&updates());
+    let told = live.offer_for_gift(&offer()).expect_err("it was not made");
+    assert!(told.contains("nothing was taken"), "{told}");
+    assert_eq!(server.times::<SendOffer>(), 1);
+    live.offer_for_gift(&offer()).expect("made now");
+    assert_eq!(server.times::<SendOffer>(), 2);
+}
+
+#[test]
+fn a_bid_is_raised_only_from_the_bid_the_button_counted_from() {
+    let _background = as_background();
+    let server = Server::default();
+    let mut live = session(&server);
+    let auction = |own: Option<i64>| {
+        tl_enums::payments::StarGiftAuctionState::StarGiftAuctionState(
+            tl_types::payments::StarGiftAuctionState {
+                gift: tl_enums::StarGift::StarGift(gift_tl()),
+                state: tl_enums::StarGiftAuctionState::NotModified,
+                user_state: tl_enums::StarGiftAuctionUserState::StarGiftAuctionUserState(
+                    tl_types::StarGiftAuctionUserState {
+                        returned: false,
+                        bid_amount: own,
+                        bid_date: own.map(|_| 1),
+                        min_bid_amount: own,
+                        bid_peer: own.map(|_| {
+                            tl_enums::Peer::User(tl_types::PeerUser {
+                                user_id: SHOP as i64,
+                            })
+                        }),
+                        acquired_count: 0,
+                    },
+                ),
+                timeout: 5,
+                users: Vec::new(),
+                chats: Vec::new(),
+            },
+        )
+    };
+    type Auction = tl_fns::payments::GetStarGiftAuctionState;
+    server.answers::<GetForm>(&form(10));
+    server.answers::<SendForm>(&paid());
+    // The bid was given back meanwhile: 1010 would be paid and not 10.
+    server.answers::<Auction>(&auction(None));
+    let mut bid = tg_app_core::payments::marketplace_backend::AuctionBid {
+        gift_id: 9,
+        amount: 1_010,
+        raises: true,
+        own: 1_000,
+        recipient: PeerId::ZERO,
+        hide_name: true,
+        text: String::new(),
+        entities: Vec::new(),
+    };
+    let told = live.place_bid(&bid).expect_err("another price");
+    assert!(told.contains("Nothing was paid"), "{told}");
+    assert_eq!(server.times::<SendForm>(), 0);
+    server.answers::<Auction>(&auction(Some(1_000)));
+    live.place_bid(&bid).expect("raised");
+    let sent = |at: usize| {
+        let sent = SendForm::from_bytes(&server.requests::<SendForm>()[at]).expect("a request");
+        match sent.invoice {
+            tl_enums::InputInvoice::StarGiftAuctionBid(bid) => bid,
+            other => panic!("a bid: {other:?}"),
+        }
+    };
+    assert!(sent(0).update_bid && sent(0).peer.is_none() && !sent(0).hide_name);
+    // Somebody else was chosen: the bid goes to them with the new text.
+    bid.recipient = friend();
+    live.place_bid(&bid).expect("changed");
+    assert!(sent(1).update_bid && sent(1).peer.is_some() && sent(1).hide_name);
+}
+
+#[test]
+fn a_gift_on_sale_goes_to_the_chosen_person_for_the_price_of_the_button() {
+    let _background = as_background();
+    let server = Server::default();
+    server.answers::<GetForm>(&form(900));
+    server.answers::<SendForm>(&paid());
+    let mut live = session(&server);
+    let told = live
+        .buy_unique_gift("Cat-1", friend(), CreditsAmount::stars(800))
+        .expect_err("it costs more now");
+    assert!(told.contains("Nothing was paid"), "{told}");
+    // Nobody could tell later whether the gift of its own owner was paid.
+    server.answers::<GetUnique>(&owned_by(FRIEND));
+    let told = live
+        .buy_unique_gift("Cat-1", friend(), CreditsAmount::stars(900))
+        .expect_err("it is theirs");
+    assert!(told.contains("Nothing was paid"), "{told}");
+    assert_eq!(server.times::<SendForm>(), 0);
+    server.answers::<GetUnique>(&owned_by(SHOP));
+    live.buy_unique_gift("Cat-1", friend(), CreditsAmount::stars(900))
+        .expect("bought");
+    let sent = SendForm::from_bytes(&server.requests::<SendForm>()[0]).expect("a request");
+    let tl_enums::InputInvoice::StarGiftResale(invoice) = sent.invoice else {
+        panic!("a gift on sale");
+    };
+    assert!(matches!(
+        invoice.to_id,
+        tl_enums::InputPeer::User(to) if to.user_id == FRIEND as i64
+    ));
+    let nobody = PeerId::from_user(99);
+    let told = live.buy_unique_gift("Cat-1", nobody, CreditsAmount::stars(900));
+    assert!(told.is_err(), "nobody is guessed");
+    assert_eq!(server.times::<SendForm>(), 1);
+}
+
+#[test]
+fn the_text_of_a_gift_keeps_its_formatting() {
+    use tg_text::{EntityInText, EntityType};
+    let _background = as_background();
+    let server = gift_shop();
+    let mut live = session(&server);
+    let entities = vec![
+        EntityInText::new(EntityType::Bold, 0, 3),
+        EntityInText::with_data(EntityType::CustomEmoji, 4, 2, "777"),
+    ];
+    let order = GiftOrder {
+        message: "For 🎁".to_owned(),
+        entities,
+        ..order()
+    };
+    live.send_star_gift(&order).expect("sent");
+    let sent = SendForm::from_bytes(&server.requests::<SendForm>()[0]).expect("a request");
+    let tl_enums::InputInvoice::StarGift(invoice) = sent.invoice else {
+        panic!("a gift");
+    };
+    let Some(tl_enums::TextWithEntities::TextWithEntities(text)) = invoice.message else {
+        panic!("a text");
+    };
+    assert_eq!(text.text, "For 🎁");
+    assert!(matches!(
+        text.entities[..],
+        [
+            tl_enums::MessageEntity::Bold(_),
+            tl_enums::MessageEntity::CustomEmoji(_)
+        ]
+    ));
 }

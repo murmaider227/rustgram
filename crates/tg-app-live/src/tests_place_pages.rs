@@ -1550,3 +1550,151 @@ fn mark_as_read_in_a_notification_reads_its_topic_only() {
     assert_eq!(unread_topics(&live), 1);
     assert!(wait_until(|| topics_read(&rpc) == [(TOP, 400)]));
 }
+
+/// A topic follows its group until it has settings of its own; what it has goes out for the topic
+/// alone and comes back when the server refuses.
+#[test]
+fn a_topic_is_muted_with_its_group_or_alone() {
+    use tg_app_core::dialogs::backend::DialogsBackend;
+    use tg_app_core::history::backend::HistoryBackend;
+    let (rpc, mut live) = live();
+    let is_change = |ctor| ctor == tl_fns::account::UpdateNotifySettings::CONSTRUCTOR_ID;
+    rpc.set_handler(move |ctor, _| is_change(ctor).then(|| true.to_bytes()));
+    group_with_two_unread_topics(&live);
+    live.topics_from_session(group());
+    let muted = |live: &LiveSession, id: i32| {
+        let topics = live.known_topics(group());
+        let topic = topics.iter().find(|t| t.root_id == MsgId(id));
+        topic.expect("the topic").muted
+    };
+    let menu = |live: &LiveSession, id: i32| {
+        HistoryBackend::topic_menu(live, group(), MsgId(id)).expect("the topic")
+    };
+    assert!(!muted(&live, TOP) && menu(&live, TOP).mute_until.is_none());
+
+    live.mute_dialog_for(group(), i32::MAX).expect("mute");
+    assert!(muted(&live, TOP) && muted(&live, 6));
+    assert_eq!(menu(&live, TOP).mute_until, Some(i32::MAX));
+
+    // One of them sounds in the muted group.
+    live.mute_topic(group(), MsgId(TOP), 0).expect("unmute");
+    assert!(!muted(&live, TOP) && muted(&live, 6));
+    assert!(menu(&live, TOP).mute_until.is_none());
+    let calls = || rpc.calls::<tl_fns::account::UpdateNotifySettings>();
+    assert!(wait_until(|| calls().len() == 2));
+    let tl_enums::InputNotifyPeer::InputNotifyForumTopic(topic) = &calls()[1].peer else {
+        panic!("not about a topic: {:?}", calls()[1].peer);
+    };
+    assert_eq!(topic.top_msg_id, TOP);
+
+    // The refusal comes when the state in between was looked at.
+    let (refuse, looked_at) = std::sync::mpsc::channel::<()>();
+    let looked_at = Mutex::new(looked_at);
+    rpc.set_handler(move |ctor, _| {
+        if is_change(ctor) {
+            let _ = looked_at.lock().expect("one at a time").recv();
+        }
+        None
+    });
+    live.mute_topic(group(), MsgId(TOP), 3600).expect("mute");
+    assert!(muted(&live, TOP));
+    drop(refuse);
+    assert!(wait_until(|| !muted(&live, TOP)), "refused: as before");
+}
+
+/// `CalculateModerateOptions`, `ChannelData::canRestrictParticipant`.
+#[test]
+fn only_those_can_be_banned_whom_the_rights_reach() {
+    let (_rpc, live) = live();
+    group_with_two_unread_topics(&live);
+    let of = |id: i64| PeerId(DataPeerId::from_user(DataUserId(id as u64)).0);
+    let (owner, admin, member) = (of(901), of(902), of(903));
+    let set = |rights, creator| {
+        live.write_session(|s| {
+            let peer = s.peer_mut(DataPeerId(group().0)).expect("the group");
+            let tg_data::Peer::Channel(channel) = peer else {
+                panic!("not a supergroup");
+            };
+            channel.flags.set(tg_data::ChannelFlags::CREATOR, creator);
+            channel.admin_rights = rights;
+            channel.discussion_link = Some(ChannelId(BROADCAST_ID as u64));
+            let known = channel.mg_info.get_or_insert_default();
+            known.creator = Some(DataUserId(901));
+            known.admins.insert(DataUserId(902));
+        });
+    };
+    let who = [group(), channel(), owner, admin, member];
+    let can_ban = || who.map(|author| live.moderated_author(group(), author));
+    let deletes = tg_data::ChatAdminRights::DELETE_MESSAGES;
+    let nobody = None;
+    set(deletes | tg_data::ChatAdminRights::BAN_USERS, false);
+    let (yes, no) = (Some(true), Some(false));
+    assert_eq!(can_ban(), [nobody, nobody, no, no, yes]);
+    set(deletes, false);
+    assert_eq!(can_ban(), [nobody, nobody, no, no, no], "only deletes");
+    set(tg_data::ChatAdminRights::empty(), true);
+    assert_eq!(can_ban(), [nobody, nobody, yes, yes, yes], "the owner");
+}
+
+/// The time limit is for each part the server deletes, not for all of them.
+#[test]
+#[ignore = "takes 12 seconds"]
+fn a_long_topic_is_deleted_to_its_end() {
+    let _background = crate::window_waits::as_background();
+    let (rpc, mut live) = live();
+    group_with_two_unread_topics(&live);
+    let left = std::sync::atomic::AtomicI32::new(2);
+    rpc.set_handler(move |ctor, _| {
+        if ctor != tl_fns::messages::DeleteTopicHistory::CONSTRUCTOR_ID {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let offset = left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        let part = tl_types::messages::AffectedHistory {
+            pts: 1,
+            pts_count: 0,
+            offset: offset.max(0),
+        };
+        Some(tl_enums::messages::AffectedHistory::AffectedHistory(part).to_bytes())
+    });
+    live.delete_topic(group(), MsgId(TOP)).expect("deleted");
+    let parts = rpc.calls::<tl_fns::messages::DeleteTopicHistory>();
+    assert_eq!(parts.len(), 3);
+    assert!(live.is_topic_deleted(group(), MsgId(TOP)));
+}
+
+#[test]
+fn the_menu_of_a_topic_has_the_rights_of_the_person() {
+    use tg_app_core::history::backend::HistoryBackend;
+    let (_rpc, live) = live();
+    group_with_two_unread_topics(&live);
+    let menu = |id: i32| HistoryBackend::topic_menu(&live, group(), MsgId(id)).expect("known");
+    let rights = |id: i32| {
+        let menu = menu(id);
+        [menu.can_edit, menu.can_close, menu.can_pin, menu.can_delete]
+    };
+    let role = |creator: bool| {
+        live.write_session(|s| {
+            let peer = s.peer_mut(DataPeerId(group().0)).expect("the group");
+            let tg_data::Peer::Channel(channel) = peer else {
+                panic!("not a supergroup");
+            };
+            channel.flags.set(tg_data::ChannelFlags::CREATOR, creator);
+        });
+    };
+    role(false);
+    assert_eq!(rights(TOP), [false; 4]);
+    live.write_session(|s| {
+        let forum = s.forum_mut(DataPeerId(group().0)).expect("topics");
+        let topic = forum.topics.get_mut(&to_data_msg(MsgId(TOP)));
+        topic.expect("the topic").my = true;
+    });
+    // One's own: it is not deleted before all of it is known to be one's own.
+    assert_eq!(rights(TOP), [true, true, false, false]);
+    role(true);
+    assert_eq!(rights(TOP), [true; 4]);
+    assert_eq!(rights(6), [true; 4]);
+    assert_eq!(menu(TOP).pinned_limit, 5);
+    let link = menu(TOP).link.expect("a link");
+    assert!(link.ends_with(&format!("/{TOP}")), "{link}");
+}

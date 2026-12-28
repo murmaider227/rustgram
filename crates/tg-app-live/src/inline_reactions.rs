@@ -9,7 +9,7 @@
 //! already lists reactions by popularity.
 
 use tg_app_core::history::backend::{ReactionCounter, RecentReactors};
-use tg_data::{Message, MessageReactionsSummary, PeerId as DataPeerId, ReactionId, Session};
+use tg_data::{Message, MessageReactionsSummary, Peer, PeerId as DataPeerId, ReactionId, Session};
 
 /// `kMaxRecentUserpics`: more reactions than this in total show counts.
 const MAX_RECENT_USERPICS: i64 = 3;
@@ -41,6 +41,37 @@ pub fn reaction_counters(summary: &MessageReactionsSummary) -> Vec<ReactionCount
             chosen: r.is_chosen(),
         })
         .collect()
+}
+
+/// The buttons of `msg` (`InlineListDataFromMessage`, `HistoryItem::reactionsWithLocal`): Stars that
+/// the server does not know of yet count, and where Stars can be sent the star is there before
+/// anybody sent one. As in Telegram Desktop a message without any reaction shows no star.
+#[must_use]
+pub fn shown_reactions(session: &Session, msg: &Message) -> Vec<ReactionCounter> {
+    let summary = msg.reactions.as_ref();
+    let mut shown = summary.map(reaction_counters).unwrap_or_default();
+    let star = reaction_key(&ReactionId::Paid);
+    let local = session.local_stars(msg.full_id());
+    let local = u32::try_from(local).unwrap_or(0);
+    if let Some(paid) = shown.iter_mut().find(|r| r.emoji == star) {
+        paid.count = paid.count.saturating_add(local);
+        paid.chosen |= local > 0;
+        return shown;
+    }
+    let allowed = || match session.peer(msg.peer_id) {
+        Some(Peer::Channel(channel)) => channel.allowed_reactions.paid_enabled,
+        Some(Peer::Chat(chat)) => chat.allowed_reactions.paid_enabled,
+        _ => false,
+    };
+    if local > 0 || (!shown.is_empty() && allowed()) {
+        let paid = ReactionCounter {
+            emoji: star,
+            count: local,
+            chosen: local > 0,
+        };
+        shown.insert(0, paid);
+    }
+    shown
 }
 
 /// The reactors whose userpics replace the counts of a group or channel message's reaction
@@ -100,6 +131,12 @@ pub fn recent_reactors_for(session: &Session, msg: &Message) -> Vec<RecentReacto
         return Vec::new();
     };
     if msg.peer_id.is_user() || summary.reactions_as_tags {
+        return Vec::new();
+    }
+    // A star nobody sent, or one the server does not know of, has no userpic: all show counts.
+    if session.local_stars(msg.full_id()) > 0
+        || shown_reactions(session, msg).len() != summary.results.len()
+    {
         return Vec::new();
     }
     recent_userpics(summary)

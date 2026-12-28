@@ -21,6 +21,7 @@ tg-app-settings = { path = "../tg-app-settings" }
 tg-app-window = { path = "../tg-app-window" }
 tg-core = { path = "../tg-core" }
 tg-data = { path = "../tg-data" }
+tg-emoji = { path = "../tg-emoji" }
 tg-export = { path = "../tg-export" }
 tg-lang = { path = "../tg-lang" }
 tg-platform = { path = "../tg-platform" }
@@ -60,7 +61,6 @@ tg-bots = { path = "../tg-bots" }
 tg-calls = { path = "../tg-calls" }
 tg-chat = { path = "../tg-chat" }
 tg-crypto = { path = "../tg-crypto" }
-tg-emoji = { path = "../tg-emoji" }
 tg-history = { path = "../tg-history" }
 tg-iv = { path = "../tg-iv" }
 tg-lottie = { path = "../tg-lottie" }

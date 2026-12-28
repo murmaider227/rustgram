@@ -10,7 +10,7 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
 use tg_app_core::bots::backend::BotChatSnapshot;
-pub use tg_app_core::history::backend::DeleteItem;
+pub use tg_app_core::history::backend::{DeleteItem, DeletePartner, RevokeLimits};
 use tg_app_core::history::backend::{HistoryBackend, HistoryMessage};
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind};
 
@@ -44,6 +44,8 @@ pub enum DeleteChat {
         first_name: String,
         /// Bots receive every message, so nothing is revoked from them.
         is_bot: bool,
+        /// Nobody is there: nothing to revoke, and no hint about it.
+        is_deleted: bool,
     },
     /// A legacy group (`peer->isChat()`).
     BasicGroup {
@@ -60,8 +62,8 @@ pub enum DeleteChat {
 }
 
 impl DeleteChat {
-    /// Classifies the open chat. `title` stands in for the user's first name: the history peer
-    /// carries only the display name, so its first word is used.
+    /// Classifies the open chat. Without `partner`, `title` stands in for the user's first name:
+    /// the history peer carries only the display name, so its first word is used.
     #[must_use]
     pub fn from_peer(
         peer_id: PeerId,
@@ -70,15 +72,28 @@ impl DeleteChat {
         is_saved_messages: bool,
         is_bot: bool,
         can_delete_messages: bool,
+        partner: Option<DeletePartner>,
     ) -> Self {
         if is_saved_messages {
             return Self::SavedMessages;
         }
         match kind {
-            PeerKind::User => Self::User {
-                first_name: title.split_whitespace().next().unwrap_or(title).to_owned(),
-                is_bot,
-            },
+            PeerKind::User => {
+                let partner = partner.unwrap_or_else(|| DeletePartner {
+                    is_bot,
+                    ..DeletePartner::default()
+                });
+                // `UserData::firstName` is the name of somebody who only has a last name, too.
+                let first_name = match partner.first_name.as_str() {
+                    "" => title.split_whitespace().next().unwrap_or(title),
+                    name => name,
+                };
+                Self::User {
+                    first_name: first_name.to_owned(),
+                    is_bot: partner.is_bot,
+                    is_deleted: partner.is_deleted,
+                }
+            }
             PeerKind::Channel => Self::Channel,
             PeerKind::Group if peer_id.kind() == PeerKind::Group => Self::BasicGroup {
                 can_delete_messages,
@@ -104,28 +119,8 @@ impl DeleteChat {
     }
 }
 
-/// Server revoke limits (`help.getConfig`: `revoke_time_limit`, `revoke_pm_time_limit`,
-/// `revoke_pm_inbox`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RevokeLimits {
-    /// Seconds a group message can still be deleted for everyone.
-    pub time_limit: i32,
-    /// Seconds a private-chat message can still be deleted for everyone.
-    pub private_time_limit: i32,
-    /// Whether incoming private messages can be deleted for both sides.
-    pub private_inbox: bool,
-}
-
-impl Default for RevokeLimits {
-    /// The values Telegram's servers send today (no time limit, inbox revoke allowed).
-    fn default() -> Self {
-        Self {
-            time_limit: i32::MAX,
-            private_time_limit: i32::MAX,
-            private_inbox: true,
-        }
-    }
-}
+/// `kFastRevokeRestriction` (`data/data_media_types.cpp`): a dice stays for a day.
+const DICE_STAYS: i64 = 24 * 60 * 60;
 
 /// Whether the chat is one with a bot: live sessions have a snapshot for every chat.
 #[must_use]
@@ -147,7 +142,8 @@ pub fn can_delete_for_everyone(
         DeleteChat::User { .. } => age >= i64::from(limits.private_time_limit),
         _ => age >= i64::from(limits.time_limit),
     };
-    if too_old || item.is_post {
+    let dice_stays = item.is_dice && matches!(chat, DeleteChat::User { .. }) && age < DICE_STAYS;
+    if too_old || item.is_post || dice_stays {
         return false;
     }
     match chat {
@@ -155,7 +151,10 @@ pub fn can_delete_for_everyone(
         | DeleteChat::Supergroup
         | DeleteChat::Channel
         | DeleteChat::BothParts => false,
-        DeleteChat::User { is_bot: true, .. } => false,
+        DeleteChat::User { is_bot: true, .. }
+        | DeleteChat::User {
+            is_deleted: true, ..
+        } => false,
         DeleteChat::User { .. } => item.outgoing || limits.private_inbox,
         DeleteChat::BasicGroup {
             can_delete_messages,
@@ -250,8 +249,10 @@ pub fn delete_box_texts(
             append(tg_lang::tr::lng_delete_for_me_chat_hint(count));
             None
         }
-        (None, DeleteChat::User { .. }) => {
-            append(tg_lang::tr::lng_delete_for_me_hint(count));
+        (None, DeleteChat::User { is_deleted, .. }) => {
+            if !is_deleted {
+                append(tg_lang::tr::lng_delete_for_me_hint(count));
+            }
             None
         }
         (None, DeleteChat::SavedMessages | DeleteChat::Channel | DeleteChat::BothParts) => None,
@@ -268,6 +269,9 @@ pub enum DeleteConfirmAction {
         msg_ids: Vec<MsgId>,
         /// True to delete for all participants.
         revoke_for_everyone: bool,
+        /// "Remember this choice" was checked: whether the box starts as "for everyone" from now
+        /// on (`setRememberedDeleteMessageOnlyForYou`, the other way round).
+        remember: Option<bool>,
     },
     /// "Yes": the file of this upload is not sent.
     StopUpload(u64),
@@ -282,9 +286,14 @@ pub struct DeleteConfirmBoxState {
     pub msg_ids: Vec<MsgId>,
     /// Question, details and checkbox label.
     pub texts: DeleteBoxTexts,
-    /// Whether the revoke checkbox is checked (checked by default, as `revokeByDefault` is
-    /// until "Remember this choice" stores otherwise).
+    /// Whether the revoke checkbox is checked.
     pub revoke_for_everyone: bool,
+    /// How it starts (`revokeByDefault`): checked until "Remember this choice" stores otherwise.
+    revoke_by_default: bool,
+    /// "Remember this choice", offered while the checkbox is not as it started.
+    remember: bool,
+    /// Nothing is asked, but a bot gets the messages deleted too (`_revokeForBot`).
+    revoke_for_bot: bool,
     /// The box asks about an upload and not about messages.
     upload: Option<u64>,
 }
@@ -301,6 +310,9 @@ impl DeleteConfirmBoxState {
                 checkbox: None,
             },
             revoke_for_everyone: false,
+            revoke_by_default: true,
+            remember: false,
+            revoke_for_bot: false,
             upload: Some(upload_id),
         }
     }
@@ -318,12 +330,29 @@ impl DeleteConfirmBoxState {
         let revoke = revoke_checkbox(chat, items, now_unix, limits);
         let texts = delete_box_texts(chat, msg_ids.len(), revoke.as_ref());
         let revoke_for_everyone = texts.checkbox.is_some();
+        let revoke_for_bot = matches!(chat, DeleteChat::User { is_bot: true, .. });
         Self {
             msg_ids,
             texts,
             revoke_for_everyone,
+            revoke_by_default: true,
+            remember: false,
+            revoke_for_bot,
             upload: None,
         }
+    }
+
+    /// Starts the checkbox as the person left it (`rememberedDeleteMessageOnlyForYou`).
+    #[must_use]
+    pub const fn starting_for_everyone(mut self, by_default: bool) -> Self {
+        self.revoke_by_default = by_default;
+        self.revoke_for_everyone = self.texts.checkbox.is_some() && by_default;
+        self
+    }
+
+    /// Whether "Remember this choice" is there (`_revokeRemember->toggle`).
+    const fn offers_to_remember(&self) -> bool {
+        self.texts.checkbox.is_some() && self.revoke_for_everyone != self.revoke_by_default
     }
 
     /// Opens the box for loaded `messages` (the ones of `msg_ids` that are in memory).
@@ -333,28 +362,23 @@ impl DeleteConfirmBoxState {
         chat: &DeleteChat,
         messages: &[HistoryMessage],
         now_unix: i64,
+        limits: RevokeLimits,
     ) -> Self {
         let items: Vec<DeleteItem> = msg_ids
             .iter()
             .filter_map(|id| messages.iter().find(|m| m.id == *id))
             .map(DeleteItem::from)
             .collect();
-        Self::new(
-            msg_ids,
-            chat,
-            Some(&items),
-            now_unix,
-            RevokeLimits::default(),
-        )
+        Self::new(msg_ids, chat, Some(&items), now_unix, limits)
     }
 
-    /// Opens the box for one message that need not be in the open chat (`Box<DeleteMessagesBox>(item)`
-    /// of the media viewer).
+    /// Opens the box for messages that need not be in the open chat (`Box<DeleteMessagesBox>` of
+    /// the media viewer and of the media in a profile).
     #[must_use]
-    pub fn for_message_of(
+    pub fn for_messages_of(
         backend: &dyn HistoryBackend,
         peer_id: PeerId,
-        msg_id: MsgId,
+        msg_ids: Vec<MsgId>,
         now_unix: i64,
     ) -> Option<Self> {
         let info = backend.peer_info(peer_id)?;
@@ -369,14 +393,22 @@ impl DeleteConfirmBoxState {
             info.summary.is_saved_messages,
             is_bot,
             info.can_delete,
+            backend.delete_partner(peer_id),
         );
-        let item = backend.delete_item_of(peer_id, msg_id);
+        let chat = chat.of_messages(&msg_ids, || {
+            let old_group = backend.migrated_from(peer_id)?;
+            Some(backend.peer_info(old_group)?.can_delete)
+        });
+        let items: Option<Vec<_>> = msg_ids
+            .iter()
+            .map(|&msg_id| backend.delete_item_of(peer_id, msg_id))
+            .collect();
         Some(Self::new(
-            vec![msg_id],
+            msg_ids,
             &chat,
-            item.as_ref().map(std::slice::from_ref),
+            items.as_deref(),
             now_unix,
-            RevokeLimits::default(),
+            backend.revoke_limits(),
         ))
     }
 
@@ -422,7 +454,13 @@ impl DeleteConfirmBoxState {
         }
         DeleteConfirmAction::Confirm {
             msg_ids: self.msg_ids.clone(),
-            revoke_for_everyone: self.texts.checkbox.is_some() && self.revoke_for_everyone,
+            revoke_for_everyone: if self.texts.checkbox.is_some() {
+                self.revoke_for_everyone
+            } else {
+                self.revoke_for_bot
+            },
+            remember: (self.remember && self.offers_to_remember())
+                .then_some(self.revoke_for_everyone),
         }
     }
 
@@ -435,17 +473,26 @@ impl DeleteConfirmBoxState {
             colors.text_fg,
             inner_w,
         );
-        let checkbox_galley = self.texts.checkbox.as_ref().map(|label| {
-            ui.painter().layout(
-                label.clone(),
-                FontId::proportional(BOX_LABEL_FONT),
-                colors.text_fg,
-                inner_w - CHECK_SIZE - CHECK_TEXT_GAP,
-            )
-        });
+        let mut checks = Vec::new();
+        checks.extend(self.texts.checkbox.clone().map(|label| (label, false)));
+        if self.offers_to_remember() {
+            checks.push((tg_lang::tr::lng_remember(), true));
+        }
+        let checks: Vec<_> = checks
+            .into_iter()
+            .map(|(label, remembers)| {
+                let galley = ui.painter().layout(
+                    label.clone(),
+                    FontId::proportional(BOX_LABEL_FONT),
+                    colors.text_fg,
+                    inner_w - CHECK_SIZE - CHECK_TEXT_GAP,
+                );
+                (label, remembers, galley)
+            })
+            .collect();
         let mut content_h = pad_t + text_galley.size().y + pad_b;
-        if let Some(g) = &checkbox_galley {
-            content_h += BOX_MEDIUM_SKIP + g.size().y.max(CHECK_SIZE);
+        for (_, _, galley) in &checks {
+            content_h += BOX_MEDIUM_SKIP + galley.size().y.max(CHECK_SIZE);
         }
         let (btn_t, btn_r, btn_b, btn_between) = BOX_BUTTON_PADDING;
         let full_h = content_h + btn_t + BOX_BUTTON_HEIGHT + btn_b;
@@ -468,27 +515,33 @@ impl DeleteConfirmBoxState {
         ui.interact(text_rect, ui.scope_id().with("text"), Sense::hover())
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
 
-        if let Some(galley) = checkbox_galley {
-            let top = text_pos.y + text_h + BOX_MEDIUM_SKIP;
+        let mut top = text_pos.y + text_h;
+        for (label, remembers, galley) in checks {
+            top += BOX_MEDIUM_SKIP;
             let row = Rect::from_min_size(
                 Pos2::new(rect.left() + pad_l, top),
                 Vec2::new(inner_w, galley.size().y.max(CHECK_SIZE)),
             );
             let resp = ui
-                .interact(row, ui.scope_id().with("revoke"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            let label = self.texts.checkbox.clone().unwrap_or_default();
-            resp.widget_info(|| {
-                egui::WidgetInfo::selected(
-                    egui::Role::CheckBox,
-                    true,
-                    self.revoke_for_everyone,
-                    &label,
+                .interact(
+                    row,
+                    ui.scope_id().with(("revoke", remembers)),
+                    Sense::click(),
                 )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            top = row.bottom();
+            let checked = if remembers {
+                &mut self.remember
+            } else {
+                &mut self.revoke_for_everyone
+            };
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, true, *checked, &label)
             });
             if resp.clicked() {
-                self.revoke_for_everyone = !self.revoke_for_everyone;
+                *checked = !*checked;
             }
+            let checked = *checked;
             let check = Rect::from_min_size(row.min, Vec2::splat(CHECK_SIZE));
             let check_style = tg_ui::style::CheckStyle {
                 bg: colors.bar_bg,
@@ -504,7 +557,7 @@ impl DeleteConfirmBoxState {
                 &painter,
                 check,
                 &check_style,
-                if self.revoke_for_everyone { 1.0 } else { 0.0 },
+                if checked { 1.0 } else { 0.0 },
                 1.0,
             );
             let text_y = row.top() + (CHECK_SIZE - galley.size().y).max(0.0) * 0.5;
@@ -577,6 +630,7 @@ mod tests {
             outgoing,
             date_unix: (NOW - 60) as i32,
             is_post: false,
+            is_dice: false,
         }
     }
 
@@ -584,6 +638,7 @@ mod tests {
         DeleteChat::User {
             first_name: "Avery".to_owned(),
             is_bot: false,
+            is_deleted: false,
         }
     }
 
@@ -679,6 +734,7 @@ mod tests {
         let bot = DeleteChat::User {
             first_name: "Helper".to_owned(),
             is_bot: true,
+            is_deleted: false,
         };
         let t = texts(&bot, &[item(true)], RevokeLimits::default());
         assert_eq!(t.checkbox, None);
@@ -719,7 +775,8 @@ mod tests {
             state.confirm(),
             DeleteConfirmAction::Confirm {
                 msg_ids: ids,
-                revoke_for_everyone: false
+                revoke_for_everyone: false,
+                remember: None,
             }
         );
     }
@@ -733,6 +790,7 @@ mod tests {
             false,
             false,
             true,
+            None,
         );
         assert_eq!(
             basic,
@@ -747,6 +805,7 @@ mod tests {
             false,
             false,
             true,
+            None,
         );
         assert_eq!(mega, DeleteChat::Supergroup);
         let first = DeleteChat::from_peer(
@@ -756,7 +815,95 @@ mod tests {
             false,
             false,
             false,
+            None,
         );
         assert_eq!(first, user());
+    }
+
+    fn confirmed(state: &DeleteConfirmBoxState) -> (bool, Option<bool>) {
+        match state.confirm() {
+            DeleteConfirmAction::Confirm {
+                revoke_for_everyone,
+                remember,
+                ..
+            } => (revoke_for_everyone, remember),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_choice_is_offered_to_be_remembered_only_while_it_is_another() {
+        let limits = RevokeLimits::default();
+        let open = |by_default| {
+            let items = [item(true)];
+            DeleteConfirmBoxState::new(vec![MsgId(1)], &user(), Some(&items), NOW, limits)
+                .starting_for_everyone(by_default)
+        };
+        let mut state = open(true);
+        assert!(!state.offers_to_remember());
+        assert_eq!(confirmed(&state), (true, None));
+        state.revoke_for_everyone = false;
+        assert!(state.offers_to_remember());
+        assert_eq!(confirmed(&state), (false, None), "not asked to remember");
+        state.remember = true;
+        assert_eq!(confirmed(&state), (false, Some(false)));
+        // Back as it was: the hidden checkbox counts for nothing.
+        state.revoke_for_everyone = true;
+        assert_eq!(confirmed(&state), (true, None));
+
+        let state = open(false);
+        assert_eq!(confirmed(&state), (false, None), "as it was left");
+    }
+
+    #[test]
+    fn names_deleted_accounts_bots_and_dice_are_as_in_tdesktop() {
+        let limits = RevokeLimits::default();
+        let with = |partner| {
+            let id = PeerId::from_user(5);
+            let title = "Mary Ann Smith";
+            DeleteChat::from_peer(
+                id,
+                PeerKind::User,
+                title,
+                false,
+                false,
+                false,
+                Some(partner),
+            )
+        };
+        let partner = |first_name: &str| DeletePartner {
+            first_name: first_name.to_owned(),
+            ..DeletePartner::default()
+        };
+        let mary = with(partner("Mary Ann"));
+        let t = texts(&mary, &[item(true)], limits);
+        assert_eq!(t.checkbox.as_deref(), Some("Also delete for Mary Ann"));
+
+        let dice = DeleteItem {
+            is_dice: true,
+            ..item(true)
+        };
+        assert_eq!(texts(&mary, &[dice], limits).checkbox, None);
+        let yesterday = DeleteItem {
+            date_unix: (NOW - DICE_STAYS) as i32,
+            ..dice
+        };
+        assert!(texts(&mary, &[yesterday], limits).checkbox.is_some());
+
+        let gone = with(DeletePartner {
+            is_deleted: true,
+            ..partner("")
+        });
+        let t = texts(&gone, &[item(true)], limits);
+        assert_eq!(t.checkbox, None);
+        assert!(!t.text.contains("just for you"), "{}", t.text);
+
+        let bot = with(DeletePartner {
+            is_bot: true,
+            ..partner("Helper")
+        });
+        let items = [item(true)];
+        let state = DeleteConfirmBoxState::new(vec![MsgId(1)], &bot, Some(&items), NOW, limits);
+        assert_eq!(confirmed(&state), (true, None), "the bot loses them, too");
     }
 }

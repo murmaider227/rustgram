@@ -39,10 +39,12 @@ use tg_app_core::stand_in::settings::{ShellSettings, WindowPosition};
 use tg_app_core::stand_in::strings::{Strings, TgLangStrings};
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{AuthUser, FilterId, MsgId, PeerId};
+use tg_app_core::webview::backend::MiniAppOrigin;
 use tg_app_history::history::HistoryWidget;
 use tg_app_history::history::backend::{HistoryBackend, HistoryMedia};
 use tg_app_history::history::delete_box::{DeleteConfirmAction, DeleteConfirmBoxState};
 use tg_app_history::history::sections_ui::HistorySectionKind;
+use tg_app_history::history::sponsored::ReportSponsoredBoxState;
 use tg_app_info::boxes::about::AboutBoxState;
 use tg_app_info::boxes::add_contact::AddContactBoxState;
 use tg_app_info::boxes::confirm::ConfirmTag;
@@ -109,6 +111,8 @@ pub enum WebViewHostRequest {
         bot_id: i64,
         /// Optional deep-link start parameter.
         start_param: Option<String>,
+        /// Where it was clicked.
+        origin: MiniAppOrigin,
     },
     /// Open an external URL in the user's system browser.
     OpenExternalUrl(String),
@@ -172,6 +176,8 @@ pub struct WindowController {
     )>,
     /// The delete box of a photo or video the media viewer showed, with its chat.
     viewer_delete: Option<(PeerId, DeleteConfirmBoxState)>,
+    /// What is wrong with the ad of a video, over the viewer.
+    pub(super) video_ad_report: Option<ReportSponsoredBoxState>,
     media_fullscreen: crate::window::media_fullscreen::MediaViewerFullscreen,
     pip_window: Option<PipWindow>,
     round_float: RoundVideoFloat,
@@ -187,6 +193,8 @@ pub struct WindowController {
     pending_open_recent_calls: bool,
     pending_start_call: Option<(PeerId, bool)>,
     logout_requested: bool,
+    /// It was asked for on the page of the lock.
+    forgot_passcode: bool,
     /// "Restart" was pressed in a box that needs the app restarted (`Core::Restart`).
     app_restart_requested: bool,
     /// Background accounts whose forced-logout box was closed (`forced_logout.rs`).
@@ -323,6 +331,7 @@ impl WindowController {
             media_overlay: MediaOverlayWidget::new(),
             pending_video_ads: None,
             viewer_delete: None,
+            video_ad_report: None,
             media_fullscreen: crate::window::media_fullscreen::MediaViewerFullscreen::default(),
             pip_window: None,
             round_float: RoundVideoFloat::new(1280, 800),
@@ -335,6 +344,7 @@ impl WindowController {
             pending_open_recent_calls: false,
             pending_start_call: None,
             logout_requested: false,
+            forgot_passcode: false,
             app_restart_requested: false,
             background_logouts: Vec::new(),
             menu_accounts: Vec::new(),
@@ -419,6 +429,12 @@ impl WindowController {
     /// Returns `true` once when the user confirmed logout on a live session.
     pub fn take_logout_requested(&mut self) -> bool {
         std::mem::take(&mut self.logout_requested)
+    }
+
+    /// Whether that logout was confirmed on the lock, once: without the passcode no account can stay
+    /// (`Domain::resetWithForgottenPasscode`).
+    pub fn take_forgot_passcode(&mut self) -> bool {
+        std::mem::take(&mut self.forgot_passcode)
     }
 
     /// Returns `true` once after "Restart" in a restart box (`Core::Restart`): the app saves
@@ -568,8 +584,7 @@ impl WindowController {
                         .show_toast("Story viewer opened from link.");
                 }
                 DeepLinkOverlayRequest::ComposeStory => {
-                    self.layer_stack
-                        .show_toast("Posting stories is available in live mode.");
+                    self.layer_stack.show_toast("Log in to post stories.");
                 }
                 DeepLinkOverlayRequest::JoinCall { .. } => {
                     self.pending_open_recent_calls = true;
@@ -802,6 +817,7 @@ impl WindowController {
                 WebViewHostRequest::OpenMiniApp {
                     bot_id,
                     start_param,
+                    origin,
                 } => {
                     let bot_u64 = bot_id.max(0) as u64;
                     let url_override = self
@@ -813,6 +829,7 @@ impl WindowController {
                         url_override,
                         fullscreen: false,
                         theme_params_json: theme_params_json.clone(),
+                        origin,
                     });
                 }
                 WebViewHostRequest::OpenExternalUrl(url) => {
@@ -1103,6 +1120,7 @@ impl WindowController {
         }
         self.media_overlay.close();
         self.viewer_delete = None;
+        self.video_ad_report = None;
         self.apply_disappearing_events();
         self.main_widget
             .history_mut()
@@ -1828,7 +1846,7 @@ impl WindowController {
                 bot_id,
                 start_param,
             } => {
-                self.open_mini_app_from_link(bot_id, None, start_param);
+                self.open_mini_app_from_link(bot_id, None, start_param, MiniAppOrigin::default());
             }
             DeepLinkOutcome::OpenInstantView { url, fragment } => {
                 self.pending_webview_requests
@@ -1882,7 +1900,7 @@ impl WindowController {
                         InfoBackend::peer_profile(&*self.session_backend, peer_id)
                             .map(|p| (p.title, p.can_edit))
                     })
-                    .unwrap_or_else(|| ("Channel".to_owned(), false));
+                    .unwrap_or_else(|| (tg_lang::tr::lng_sr_chat_channel(), false));
                 self.main_widget
                     .history_mut()
                     .open_monoforum_section(peer_id, title, is_admin);
@@ -2063,6 +2081,21 @@ impl WindowController {
 
     /// Opens a shared media item clicked inside the Info/Profile panel.
     pub fn open_shared_media(&mut self, peer_id: PeerId, item_id: i32, tab: SharedMediaTab) {
+        let msg_id = MsgId(item_id);
+        let is_media = matches!(tab, SharedMediaTab::PhotosVideos | SharedMediaTab::Gifs);
+        if is_media && self.session_backend.is_media_sensitive(peer_id, msg_id) {
+            self.ask_sensitive(peer_id, msg_id, Some(tab));
+            return;
+        }
+        self.open_media_of_profile(peer_id, item_id, tab);
+    }
+
+    pub(super) fn open_media_of_profile(
+        &mut self,
+        peer_id: PeerId,
+        item_id: i32,
+        tab: SharedMediaTab,
+    ) {
         match tab {
             SharedMediaTab::Links => {
                 let items = self
@@ -2123,7 +2156,7 @@ impl WindowController {
 
     /// Opens a Bot Mini App window for `peer_id`.
     pub fn open_bot_mini_app(&mut self, peer_id: PeerId) {
-        self.open_bot_mini_app_with_params(peer_id, None, None);
+        self.open_bot_mini_app_with_params(peer_id, None, None, MiniAppOrigin::default());
     }
 
     /// Opens a Bot Mini App (or embedded HTML5 Game WebView) for `bot_id` with optional
@@ -2133,12 +2166,14 @@ impl WindowController {
         bot_id: PeerId,
         url: Option<String>,
         start_param: Option<String>,
+        origin: MiniAppOrigin,
     ) {
         self.session_backend.set_pending_mini_app_url(bot_id, url);
         self.pending_webview_requests
             .push(WebViewHostRequest::OpenMiniApp {
                 bot_id: bot_id.bare() as i64,
                 start_param,
+                origin,
             });
     }
 
@@ -2150,12 +2185,13 @@ impl WindowController {
         bot_id: PeerId,
         url: Option<String>,
         start_param: Option<String>,
+        origin: MiniAppOrigin,
     ) {
         if self.is_passcode_locked() {
             return;
         }
         if self.is_peer_trusted_open_webview(bot_id) {
-            self.open_bot_mini_app_with_params(bot_id, url, start_param);
+            self.open_bot_mini_app_with_params(bot_id, url, start_param, origin);
             return;
         }
         let bot_name = self.peer_display_name(bot_id);
@@ -2166,6 +2202,7 @@ impl WindowController {
                 bot_name,
                 url,
                 start_param,
+                origin,
             )),
             &self.theme_manager,
         );
@@ -2280,13 +2317,14 @@ impl WindowController {
         url: Option<String>,
         start_param: Option<String>,
         confirm_open: bool,
+        origin: MiniAppOrigin,
     ) {
         let verified =
             InfoBackend::peer_profile(&*self.session_backend, bot_id).is_some_and(|p| p.verified);
         if !confirm_open || verified {
-            self.open_bot_mini_app_with_params(bot_id, url, start_param);
+            self.open_bot_mini_app_with_params(bot_id, url, start_param, origin);
         } else {
-            self.open_mini_app_from_link(bot_id, url, start_param);
+            self.open_mini_app_from_link(bot_id, url, start_param, origin);
         }
     }
 
@@ -2384,6 +2422,13 @@ impl WindowController {
         );
         if let Some(session) = self.session.as_mut() {
             session.show_peer_history(target_peer, SectionShow::clear_stack(), MsgId::SHOW_AT_END);
+        }
+    }
+
+    /// Opens the chat with `peer` at its end.
+    pub fn show_chat(&mut self, peer: PeerId) {
+        if let Some(session) = self.session.as_mut() {
+            session.show_peer_history(peer, SectionShow::clear_stack(), MsgId::SHOW_AT_END);
         }
     }
 
@@ -2501,10 +2546,64 @@ impl WindowController {
                         .show_toast(tg_lang::tr::lng_open_link_unsupported());
                 }
             }
+            AppWebViewEvent::SwitchInlineQuery {
+                bot_id,
+                chat_types,
+                query,
+                chat,
+            } => self.switch_inline_query(bot_id, &chat_types, query, chat, ctx),
             AppWebViewEvent::Toast { message } => self.layer_stack.show_toast(message),
             AppWebViewEvent::QuitApp => tg_app_media::tray::window_close::request_quit(ctx),
             _ => {}
         }
+    }
+
+    /// `WebViewInstance::botSwitchInlineQuery`: the chat the Mini App was opened in gets the query,
+    /// or one the person chooses among `types`.
+    fn switch_inline_query(
+        &mut self,
+        bot_id: u64,
+        types: &[tg_webview::InlineChatType],
+        query: String,
+        chat: Option<PeerId>,
+        ctx: &egui::Context,
+    ) {
+        use tg_bots::markup::PeerTypes;
+        use tg_webview::InlineChatType;
+        let bot = PeerId::from_user(bot_id);
+        let Some(profile) = InfoBackend::peer_profile(&*self.session_backend, bot) else {
+            return;
+        };
+        let known = profile.usernames.into_iter().find(|name| name.is_active);
+        let Some(username) = known.map(|name| name.username) else {
+            return;
+        };
+        if let Some(chat) = chat {
+            self.open_peer_with_inline_query(chat, bot, &username, &query);
+            return;
+        }
+        let mut peer_types = PeerTypes::empty();
+        for kind in types {
+            peer_types |= match kind {
+                InlineChatType::Users => PeerTypes::USER,
+                InlineChatType::Bots => PeerTypes::BOT,
+                InlineChatType::Groups => PeerTypes::GROUP,
+                InlineChatType::Channels => PeerTypes::BROADCAST,
+            };
+        }
+        let state = PeerListBoxState::new(
+            tg_lang::tr::lng_inline_switch_choose(),
+            tg_lang::tr::lng_continue(),
+            PeerSelectionMode::Single,
+            PeerListPurpose::SwitchInline {
+                bot_id: bot,
+                bot_username: username,
+                query,
+                peer_types,
+            },
+        );
+        self.box_host
+            .push(ctx, BoxKind::PeerList(state), &self.theme_manager);
     }
 
     /// Renders the entire window frame and processes shortcuts, overlays, media viewer, and persistence.
@@ -2533,6 +2632,7 @@ impl WindowController {
     /// Renders the entire window frame, optionally embedding an [`AppStoriesHost`]'s collapsible
     /// stories strip at the top of the dialogs column.
     pub fn show_with_stories(&mut self, ui: &mut Ui, stories: Option<&mut AppStoriesHost>) {
+        let _draws = tg_app_core::core_types::drawing_thread::draws();
         let ctx = ui.ctx().clone();
         tg_ui::key_order::install(&ctx);
         let body_rect = ui.max_rect();
@@ -2565,12 +2665,13 @@ impl WindowController {
                         IntroAction::SignedIn(user) => {
                             self.session_backend.sign_in_as(user);
                             self.setup_main();
-                            self.layer_stack
-                                .show_toast("Signed in to local mock session");
+                            self.layer_stack.show_toast("You are in.");
                         }
                         IntroAction::OpenSettings => {
                             self.layer_stack.show_box(ModalBox::ProxySettings);
                         }
+                        // A window without an account has no other one to go back to.
+                        IntroAction::LeaveLogin => {}
                     }
                 }
 
@@ -2633,6 +2734,7 @@ impl WindowController {
                 }
             }
             RootScreen::Main => {
+                let has_passcode = self.has_local_passcode();
                 if (self.session_backend.current_user().is_some()
                     || self.session_backend.is_live_session())
                     && let Some(session) = self.session.as_mut()
@@ -2646,7 +2748,7 @@ impl WindowController {
                     let layer_shown = !self.box_host.is_empty()
                         || self.layer_stack.is_layer_shown()
                         || self.media_overlay.is_open()
-                        || self.viewer_delete.is_some()
+                        || (self.viewer_delete.is_some() || self.video_ad_report.is_some())
                         || self.main_widget.info_shown_as_layer()
                         || matches!(
                             session.main_section(),
@@ -2669,6 +2771,7 @@ impl WindowController {
                     self.main_widget
                         .history_mut()
                         .set_files_blocked(files_blocked);
+                    self.main_widget.dialogs_mut().has_passcode = has_passcode;
                     self.main_widget.switcher_open = self.shell_extras.chat_switch.is_active();
                     let emitted = self.main_widget.show_with_stories(
                         ui,
@@ -2778,7 +2881,6 @@ impl WindowController {
             tg_app_info::boxes::chat_import::try_handle_dropped_import_files(
                 &ctx,
                 &mut self.box_host,
-                &*self.session_backend,
                 &self.theme_manager,
                 active_peer,
             );
@@ -2868,12 +2970,18 @@ impl WindowController {
             }
         }
         self.show_viewer_delete_box(ui, &palette);
+        self.show_video_ad_report(ui, &palette);
         if !locked && self.session_backend.current_user().is_some() {
             self.sync_transfers(&ctx, screen_rect, &palette);
         }
         self.apply_disappearing_events();
-        self.media_overlay
-            .set_protected_elsewhere(self.main_widget.history().is_view_once_open());
+        self.media_overlay.set_protected_elsewhere(
+            self.main_widget.history().is_view_once_open()
+                || self
+                    .pip_window
+                    .as_ref()
+                    .is_some_and(PipWindow::is_protected),
+        );
         self.media_overlay
             .sync_screenshot_protection(self.native_hwnd);
         self.media_fullscreen
@@ -2996,6 +3104,7 @@ impl WindowController {
                 self.show_toast(toast);
             }
             self.sync_separate_windows();
+            self.sync_delete_choice();
             self.take_link_answers();
             self.settle_session_work(&ctx);
             if !self.waiting_pages.is_empty() {
@@ -3004,7 +3113,15 @@ impl WindowController {
             // What the open chat has not shown: it looked before this frame's clicks, or no chat is
             // open (a chat muted or archived in the list).
             for failure in HistoryBackend::take_background_failures(&mut *self.session_backend) {
-                self.show_user_error(tg_app_core::user_error::background_failure(&failure));
+                let error = tg_app_core::user_error::background_failure(&failure);
+                match error {
+                    tg_app_core::user_error::UserFacingError::Toast(text)
+                        if failure.is_payment() =>
+                    {
+                        self.layer_stack.show_payment_toast(text);
+                    }
+                    error => self.show_user_error(error),
+                }
             }
             crate::window::shortcuts_wiring::run_window_shortcuts(self, &ctx);
             if self.main_widget.take_kept_recording()
@@ -3096,7 +3213,7 @@ impl WindowController {
     pub(crate) fn execute_escape_command(&mut self, ctx: &egui::Context) {
         if self.media_overlay.is_open()
             || !self.box_host.is_empty()
-            || self.viewer_delete.is_some()
+            || (self.viewer_delete.is_some() || self.video_ad_report.is_some())
             || self.shell_extras.chat_switch.is_active()
         {
             return;
@@ -3122,7 +3239,7 @@ impl WindowController {
     pub(crate) fn has_blocking_modal_open(&self) -> bool {
         !self.box_host.is_empty()
             || self.layer_stack.is_layer_shown()
-            || self.viewer_delete.is_some()
+            || (self.viewer_delete.is_some() || self.video_ad_report.is_some())
     }
 
     pub(crate) fn handle_chat_switch_tab(
@@ -3200,9 +3317,10 @@ impl WindowController {
                 url,
                 start_param,
                 confirm_open,
+                origin,
             } = act
             {
-                self.open_mini_app_from_chat(bot_id, url, start_param, confirm_open);
+                self.open_mini_app_from_chat(bot_id, url, start_param, confirm_open, origin);
             }
         }
     }
@@ -3236,7 +3354,7 @@ impl WindowController {
                 if self.session_backend.is_live_session() {
                     self.layer_stack.show_toast("Retrying connection...");
                 } else {
-                    self.layer_stack.show_toast("Reconnected (mock)");
+                    self.layer_stack.show_toast("Connected");
                 }
             }
             MainWidgetAction::OpenStickerSetsSettings => {
@@ -3278,6 +3396,13 @@ impl WindowController {
                     self.switch_language(ctx, code);
                 }
             }
+            MainWidgetAction::AskDeleteTopic {
+                peer_id,
+                topic_root_id,
+            } => self.ask_delete_topic(peer_id, topic_root_id),
+            MainWidgetAction::AskSensitive { peer_id, msg_id } => {
+                self.ask_sensitive(peer_id, msg_id, None);
+            }
             MainWidgetAction::PeerUnavailable { reason, was_open } => {
                 if was_open {
                     self.layer_stack.show_toast(reason);
@@ -3305,6 +3430,7 @@ impl WindowController {
             MainWidgetAction::LockNow => {
                 self.setup_passcode_lock();
             }
+            MainWidgetAction::OpenPrivacySettings => self.open_link("tg://settings/privacy"),
             MainWidgetAction::RequestLogout => {
                 self.layer_stack.show_box(ModalBox::ConfirmLogout);
             }
@@ -3359,7 +3485,8 @@ impl WindowController {
                 url,
                 start_param,
                 confirm_open,
-            } => self.open_mini_app_from_chat(bot_id, url, start_param, confirm_open),
+                origin,
+            } => self.open_mini_app_from_chat(bot_id, url, start_param, confirm_open, origin),
             MainWidgetAction::SwitchInlineChooseChat {
                 bot_id,
                 bot_username,
@@ -3369,8 +3496,8 @@ impl WindowController {
                 self.box_host.push(
                     ctx,
                     BoxKind::PeerList(PeerListBoxState::new(
-                        "Choose Chat",
-                        "Select",
+                        tg_lang::tr::lng_gift_transfer_choose(),
+                        tg_lang::tr::lng_context_select_msg(),
                         PeerSelectionMode::Single,
                         PeerListPurpose::SwitchInline {
                             bot_id,
@@ -3512,6 +3639,13 @@ impl WindowController {
                     .push(ctx, BoxKind::Share(share), &self.theme_manager);
             }
             MainWidgetAction::OpenInNewWindow(peer_id) => {
+                if let Some(reason) = self.session_backend.peer_unavailable_reason(peer_id) {
+                    self.layer_stack.show_box(ModalBox::Inform {
+                        title: String::new(),
+                        body: reason,
+                    });
+                    return;
+                }
                 let title = self
                     .all_dialogs()
                     .iter()
@@ -3695,8 +3829,8 @@ impl WindowController {
                     ctx,
                     BoxKind::PeerList(
                         PeerListBoxState::new(
-                            "Add Members",
-                            "Add",
+                            tg_lang::tr::lng_profile_add_participant(),
+                            tg_lang::tr::lng_contact_add(),
                             PeerSelectionMode::Multi,
                             PeerListPurpose::AddMembers { group_id },
                         )
@@ -3788,19 +3922,19 @@ impl WindowController {
                 peer_id,
                 message_ids,
             } => {
-                if let Some(peer) = InfoBackend::peer_profile(&*self.session_backend, peer_id) {
-                    let kind = if message_ids.is_empty() {
-                        // `DeleteAndLeaveHandler` -> `DeleteChatBox`.
+                if !message_ids.is_empty() {
+                    // `ListWidget::deleteItems` opens the box of the chat.
+                    let ids = message_ids.into_iter().map(MsgId).collect();
+                    self.ask_delete_messages(peer_id, ids);
+                } else if let Some(peer) =
+                    InfoBackend::peer_profile(&*self.session_backend, peer_id)
+                {
+                    // `DeleteAndLeaveHandler` -> `DeleteChatBox`.
+                    let kind =
                         BoxKind::DeleteChat(tg_app_info::boxes::delete_chat::delete_chat_box(
                             &*self.session_backend,
                             &peer,
-                        ))
-                    } else {
-                        BoxKind::DeleteMessages(DeleteMessagesBoxState::for_messages(
-                            &peer,
-                            message_ids,
-                        ))
-                    };
+                        ));
                     self.box_host.push(ctx, kind, &self.theme_manager);
                 }
             }
@@ -3855,7 +3989,7 @@ impl WindowController {
                     BoxKind::PeerList(
                         PeerListBoxState::new(
                             "Link Discussion Group",
-                            "Link",
+                            tg_lang::tr::lng_info_link_label(),
                             PeerSelectionMode::Single,
                             PeerListPurpose::LinkDiscussion { channel_id },
                         )
@@ -3914,7 +4048,9 @@ impl WindowController {
                 let peer = self.session_backend.person_profile(pid);
                 let title = peer
                     .as_ref()
-                    .map_or_else(|| "Profile".to_owned(), |p| p.title.clone());
+                    .map_or_else(tg_lang::tr::lng_settings_color_tab_profile, |p| {
+                        p.title.clone()
+                    });
                 let catalog_kind = if peer
                     .as_ref()
                     .is_some_and(|p| p.kind.is_group() || p.kind.is_channel())
@@ -3953,7 +4089,7 @@ impl WindowController {
             }
             InfoWrapEvent::OpenVerifyPeers(bot_id) => {
                 let title = InfoBackend::peer_profile(&*self.session_backend, bot_id)
-                    .map_or_else(|| "Bot".to_owned(), |p| p.title);
+                    .map_or_else(tg_lang::tr::lng_sr_chat_bot, |p| p.title);
                 self.box_host.push(
                     ctx,
                     BoxKind::VerifyPeers(
@@ -4224,7 +4360,16 @@ impl WindowController {
                 self.layer_stack
                     .show_toast(format!("Language switched to '{code}'"));
             }
-            BoxEvent::Confirmed(tag, _) => match tag {
+            BoxEvent::Confirmed(tag, checked) => match tag {
+                ConfirmTag::ViewSensitive {
+                    peer_id,
+                    msg_id,
+                    page,
+                } => self.sensitive_agreed(ctx, (peer_id, msg_id), page, checked),
+                ConfirmTag::DeleteTopic {
+                    peer_id,
+                    topic_root_id,
+                } => self.delete_topic(ctx, peer_id, topic_root_id),
                 ConfirmTag::RetryDownload { item, target } => self.start_transfer(item, target),
                 ConfirmTag::DeleteDownload(id) => {
                     if let Err(err) = self.session_backend.cancel_or_delete_download(id, true) {
@@ -4273,14 +4418,19 @@ impl WindowController {
                     self.switch_language(ctx, code);
                 }
                 ConfirmTag::ApplyGiftCode { slug, days } => {
-                    match self.session_backend.apply_gift_code(&slug) {
-                        Ok(()) => self
-                            .layer_stack
-                            .show_toast(format!("Redeemed {days}-day Telegram Premium gift code!")),
-                        Err(err) => {
-                            self.show_user_error(tg_app_core::user_error::apply_gift_code(&err))
-                        }
-                    }
+                    self.ask_session(
+                        ctx,
+                        format!("gift code {slug}"),
+                        None,
+                        move |session| session.apply_gift_code(&slug),
+                        move |window, _, answer| match answer {
+                            Ok(()) => window.show_toast(format!(
+                                "Redeemed {days}-day Telegram Premium gift code!"
+                            )),
+                            Err(err) => window
+                                .show_user_error(tg_app_core::user_error::apply_gift_code(&err)),
+                        },
+                    );
                 }
                 ConfirmTag::Custom(_)
                 | ConfirmTag::DeclineTerms
@@ -4376,10 +4526,11 @@ impl WindowController {
                 bot_id,
                 url,
                 start_param,
+                origin,
             } => {
                 self.trusted_open_webview.insert(bot_id);
                 self.session_backend.trust_mini_app_bot(bot_id);
-                self.open_bot_mini_app_with_params(bot_id, url, start_param);
+                self.open_bot_mini_app_with_params(bot_id, url, start_param, origin);
             }
             BoxEvent::BotStartConfirmed {
                 bot_id,
@@ -4534,7 +4685,97 @@ impl WindowController {
         }
     }
 
-    /// The box [`OverlayEvent::Delete`] opened (`DeleteMessagesBox`, `deleteAndClear`).
+    /// Whether deleting is for everyone until the person says otherwise.
+    fn deletes_for_everyone(&self) -> bool {
+        let settings = self.main_widget.settings();
+        settings.is_none_or(|s| !s.core_settings.remembered_delete_message_only_for_you)
+    }
+
+    /// `Settings::setRememberedDeleteMessageOnlyForYou`.
+    fn remember_delete_choice(&mut self, for_everyone: bool) {
+        let backend = self.session_backend.create_settings_backend();
+        let settings = self.main_widget.ensure_settings(backend);
+        settings
+            .core_settings
+            .remembered_delete_message_only_for_you = !for_everyone;
+        self.mark_settings_dirty();
+    }
+
+    /// Gives the views the remembered choice, and keeps the one made in them.
+    fn sync_delete_choice(&mut self) {
+        let windows = &mut self.shell_extras.saved_windows;
+        let made = self.main_widget.history_mut().take_remembered_delete();
+        let made = windows
+            .views_mut()
+            .filter_map(HistoryWidget::take_remembered_delete)
+            .last()
+            .or(made);
+        if let Some(for_everyone) = made {
+            self.remember_delete_choice(for_everyone);
+        }
+        let by_default = self.deletes_for_everyone();
+        self.main_widget
+            .history_mut()
+            .set_delete_for_everyone(by_default);
+        for view in self.shell_extras.saved_windows.views_mut() {
+            view.set_delete_for_everyone(by_default);
+        }
+    }
+
+    /// `PeerMenuDeleteTopicWithConfirmation` (`window/window_peer_menu.cpp`).
+    fn ask_delete_topic(&mut self, peer_id: PeerId, topic_root_id: MsgId) {
+        let topics = HistoryBackend::forum_topics(&*self.session_backend, peer_id);
+        let Some(topic) = topics.into_iter().find(|t| t.root_id == topic_root_id) else {
+            return;
+        };
+        let mut question = tg_app_info::boxes::confirm::ConfirmBoxState::new(
+            topic.title,
+            tg_lang::tr::lng_forum_topic_delete_sure(),
+            tg_lang::tr::lng_box_delete(),
+            ConfirmTag::DeleteTopic {
+                peer_id,
+                topic_root_id,
+            },
+        );
+        question.is_attention = true;
+        self.push_box(BoxKind::Confirm(question));
+    }
+
+    fn delete_topic(&mut self, ctx: &egui::Context, peer_id: PeerId, topic_root_id: MsgId) {
+        self.ask_session(
+            ctx,
+            format!("delete topic {}/{}", peer_id.0, topic_root_id.0),
+            Some(peer_id),
+            move |session| HistoryBackend::delete_topic(session, peer_id, topic_root_id),
+            move |window, _, done| match done {
+                Ok(()) => {
+                    let main = window.main_widget.history_mut();
+                    main.leave_deleted_topic(peer_id, topic_root_id);
+                    for view in window.shell_extras.saved_windows.views_mut() {
+                        view.leave_deleted_topic(peer_id, topic_root_id);
+                    }
+                }
+                Err(err) => {
+                    let text = tg_app_core::user_error::toast_error("delete topic", &err);
+                    window.layer_stack.show_toast(text);
+                }
+            },
+        );
+    }
+
+    /// `DeleteMessagesBox` for messages that need not be in the open chat.
+    fn ask_delete_messages(&mut self, peer_id: PeerId, msg_ids: Vec<MsgId>) {
+        let now_unix = HistoryBackend::current_unix_time(&*self.session_backend)
+            .unwrap_or_else(tg_app_info::dialogs::mute_label::unix_now);
+        let by_default = self.deletes_for_everyone();
+        let backend = &*self.session_backend;
+        self.viewer_delete =
+            DeleteConfirmBoxState::for_messages_of(backend, peer_id, msg_ids, now_unix)
+                .map(|state| (peer_id, state.starting_for_everyone(by_default)));
+    }
+
+    /// The box about messages of the viewer or of a profile (`DeleteMessagesBox`,
+    /// `deleteAndClear`).
     fn show_viewer_delete_box(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         let Some((peer_id, state)) = self.viewer_delete.as_mut() else {
             return;
@@ -4548,8 +4789,12 @@ impl WindowController {
         if let DeleteConfirmAction::Confirm {
             msg_ids,
             revoke_for_everyone,
+            remember,
         } = action
         {
+            if let Some(for_everyone) = remember {
+                self.remember_delete_choice(for_everyone);
+            }
             match HistoryBackend::delete_messages(
                 &mut *self.session_backend,
                 peer_id,
@@ -4620,6 +4865,12 @@ impl WindowController {
                     session.show_person(PeerId(peer_id), own, SectionShow::forward());
                 }
             }
+            OverlayEvent::ShowOverview { peer_id, tab } => {
+                self.media_overlay.close();
+                if let Some(session) = self.session.as_mut() {
+                    session.show_media_page(PeerId(peer_id), tab == SharedMediaTab::Files);
+                }
+            }
             OverlayEvent::ShowInChat { peer_id, msg_id } => {
                 self.media_overlay.close();
                 if let Some(session) = self.session.as_mut() {
@@ -4648,16 +4899,7 @@ impl WindowController {
                 );
             }
             OverlayEvent::Delete(item) => {
-                let now_unix = HistoryBackend::current_unix_time(&*self.session_backend)
-                    .unwrap_or_else(tg_app_info::dialogs::mute_label::unix_now);
-                let peer_id = PeerId(item.peer_id);
-                self.viewer_delete = DeleteConfirmBoxState::for_message_of(
-                    &*self.session_backend,
-                    peer_id,
-                    MsgId(item.msg_id),
-                    now_unix,
-                )
-                .map(|state| (peer_id, state));
+                self.ask_delete_messages(PeerId(item.peer_id), vec![MsgId(item.msg_id)]);
             }
             OverlayEvent::SaveAs { item, file_name } => {
                 let folder = self.media_overlay.save_directory().to_path_buf();
@@ -4693,7 +4935,7 @@ impl WindowController {
                         stream.push_comment(tg_app_media::media::VideoStreamComment {
                             id: next_id,
                             sender_peer_id: 0,
-                            sender_name: "You".to_owned(),
+                            sender_name: tg_lang::tr::lng_from_you(),
                             text,
                             paid_stars: 0,
                         });
@@ -4781,8 +5023,7 @@ impl WindowController {
                 self.layer_stack.close_main_menu();
                 let current_count = self.menu_accounts.len().max(1);
                 if !self.session_backend.is_live_session() {
-                    self.layer_stack
-                        .show_toast("Adding multiple accounts is available in live mode.");
+                    self.layer_stack.show_toast("Log in first to add accounts.");
                 } else if current_count >= self.max_accounts {
                     self.layer_stack.show_toast(format!(
                         "{}: up to {} accounts ({} with Telegram Premium).",
@@ -4907,7 +5148,8 @@ impl WindowController {
             }
             MainMenuAction::OpenMenuBot(bot_id) => {
                 self.layer_stack.close_main_menu();
-                self.open_mini_app_from_chat(bot_id, None, None, false);
+                let origin = MiniAppOrigin::default();
+                self.open_mini_app_from_chat(bot_id, None, None, false, origin);
             }
             MainMenuAction::RemoveMenuBot(bot_id) => {
                 crate::window::main_menu::remove_menu_bot(self, bot_id);
@@ -4932,6 +5174,7 @@ impl WindowController {
                 self.app_restart_requested = true;
             }
             LayerAction::ConfirmLogout => {
+                self.forgot_passcode = self.is_passcode_locked();
                 if self.session_backend.is_live_session() {
                     self.layer_stack.hide_all();
                     self.media_overlay.close();
@@ -4991,6 +5234,8 @@ mod session_work;
 mod forced_logout;
 #[path = "profile_files.rs"]
 mod profile_files;
+#[path = "sensitive.rs"]
+mod sensitive;
 #[path = "theme_apply.rs"]
 mod theme_apply;
 #[path = "transfer_bar.rs"]

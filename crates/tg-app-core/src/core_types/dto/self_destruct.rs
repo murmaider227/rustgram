@@ -67,8 +67,8 @@ impl MediaTtlPreset {
     #[must_use]
     pub fn label(self) -> String {
         match self {
-            Self::Off => "Off".to_owned(),
-            Self::ViewOnce => "View Once".to_owned(),
+            Self::Off => tg_lang::tr::lng_settings_ttl_after_off(),
+            Self::ViewOnce => tg_lang::tr::lng_ttl_period_once(),
             Self::Seconds(s) => format!("{s}s"),
         }
     }
@@ -85,7 +85,7 @@ pub const fn is_view_once_ttl(ttl_seconds: Option<i32>) -> bool {
 #[must_use]
 pub fn format_media_ttl_badge(ttl_seconds: i32, viewed: bool) -> String {
     if viewed {
-        "Expired".to_owned()
+        tg_lang::tr::lng_group_invite_link_expired()
     } else if ttl_seconds == VIEW_ONCE_TTL_SECONDS {
         "1 · View Once".to_owned()
     } else if ttl_seconds > 0 {

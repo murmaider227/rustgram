@@ -1054,6 +1054,26 @@ impl LiveSession {
         })
     }
 
+    /// Whether all of a topic is loaded and is, but for its first message, one's own
+    /// (`RepliesList::canDeleteMyTopic`).
+    pub(crate) fn has_own_messages_only(&self, peer_id: PeerId, topic_root_id: MsgId) -> bool {
+        /// `kMaxMessagesToDeleteMyTopic`.
+        const MOST: usize = 10;
+        let topic = ThreadKey::Topic {
+            peer_id,
+            topic_root_id,
+        };
+        let Some(interval) = self.interval_at(topic, MsgId::SHOW_AT_END) else {
+            return false;
+        };
+        let part = self.messages_of(topic, interval, |here| 0..here.len().min(MOST + 2));
+        let mut others = part.messages.iter().filter(|m| m.id != topic_root_id);
+        part.at_top
+            && part.at_bottom
+            && others.clone().count() <= MOST
+            && others.all(|m| m.outgoing)
+    }
+
     fn interval_at(&self, thread: ThreadKey, id: MsgId) -> Option<Interval> {
         let state = sections_state_for(self);
         let guard = state.lock().ok()?;

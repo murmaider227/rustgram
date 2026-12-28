@@ -58,7 +58,9 @@ use super::tests_reply_targets::is_background_request;
 use crate::LiveSession;
 use crate::history_sections::ForumTopicEdit;
 use crate::search_and_info::{GlobalSearchCursor, InChatSearchParams, SharedMediaFilter};
-use tg_app_core::dialogs::backend::{ChatTypeFilter, DialogsBackend, SearchRequest, SearchTab};
+use tg_app_core::dialogs::backend::{
+    ChatTypeFilter, DialogsBackend, SearchPlace, SearchRequest, SearchTab,
+};
 use tg_app_core::history::sections_model::FORUM_GENERAL_TOPIC_ID;
 use tg_app_core::info::backend::SharedMediaTab;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
@@ -1133,6 +1135,8 @@ fn item11_messages_search_sends_saved_reaction_and_applies_topics_and_pts() {
         tab: SearchTab::Chats,
         chat_type_filter: ChatTypeFilter::All,
         in_peer: Some(self_peer),
+        place: None,
+        from: None,
         in_archive: false,
         selected_tag: Some("🔥".to_owned()),
         messages_offset: 0,
@@ -1148,6 +1152,39 @@ fn item11_messages_search_sends_saved_reaction_and_applies_topics_and_pts() {
             emoticon: "🔥".to_owned(),
         })])
     );
+
+    // The same in one saved chat, and in a topic only from one person.
+    let asks = |place, from| {
+        rpc.clear_recorded();
+        let nothing = tl_types::messages::Messages {
+            messages: Vec::new(),
+            topics: Vec::new(),
+            chats: Vec::new(),
+            users: Vec::new(),
+        };
+        rpc.enqueue_ok(
+            tl_fns::messages::Search::CONSTRUCTOR_ID,
+            &tl_enums::messages::Messages::Messages(nothing),
+        );
+        let request = SearchRequest {
+            query: "tea".to_owned(),
+            in_peer: Some(if matches!(place, SearchPlace::Saved(_)) {
+                self_peer
+            } else {
+                forum_peer
+            }),
+            place: Some(place),
+            from,
+            ..SearchRequest::default()
+        };
+        let _ = live.search_dialogs(&request);
+        decode_req::<tl_fns::messages::Search>(&rpc.recorded_calls()[0])
+    };
+    let saved = asks(SearchPlace::Saved(forum_peer), None);
+    assert!(saved.saved_peer_id.is_some() && saved.top_msg_id.is_none());
+    let topic = asks(SearchPlace::Thread(MsgId(404)), Some(self_peer));
+    assert_eq!(topic.top_msg_id, Some(404));
+    assert!(topic.from_id.is_some() && topic.saved_peer_id.is_none());
 
     // 3. `ChannelMessages` response applies `resp.topics` into session forum store and `resp.pts` into UpdatesHandler.
     rpc.clear_recorded();

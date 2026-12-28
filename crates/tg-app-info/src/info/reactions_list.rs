@@ -328,7 +328,7 @@ impl ReactionsListWidget {
             paint_star(ui.painter(), star_rect.center(), 6.5, PAID_STAR_GOLD);
 
             let badge_text = if show_in_top {
-                "Visible".to_owned()
+                tg_lang::tr::lng_community_visibility_visible()
             } else {
                 tr::lng_paid_react_anonymous()
             };
@@ -883,7 +883,7 @@ impl PollVotersWidget {
             if let Some(ref err) = self.stats_error {
                 ui.label(RichText::new(err).size(12.5).color(colors.attention_fg));
                 ui.add_space(6.0);
-                if ui.button("Retry").clicked() {
+                if ui.button(tg_lang::tr::lng_bot_download_retry()).clicked() {
                     self.stats_error = None;
                 }
             } else if let Some(ref mut chart_widget) = self.stats_chart {

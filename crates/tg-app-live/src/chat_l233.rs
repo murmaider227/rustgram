@@ -147,7 +147,11 @@ fn ensure_updates_listener(
                             false
                         }
                     };
-                    if crate::payments::take_pushed_balance(&bridge_state, &updates) || changed {
+                    let sent = crate::webview::take_sent_results(&session_arc, &updates);
+                    if crate::payments::take_pushed_balance(&bridge_state, &updates)
+                        || changed
+                        || sent
+                    {
                         bridge_state.notify_ui();
                     }
                 }
@@ -182,6 +186,7 @@ pub fn apply_updates_for_live_session_at(
         }
     });
     let changed = crate::payments::take_pushed_balance(live.bridge_state(), updates) || changed;
+    let changed = crate::webview::take_sent_results(live.runtime().session(), updates) || changed;
     if changed {
         live.bridge_state().notify_ui();
     }

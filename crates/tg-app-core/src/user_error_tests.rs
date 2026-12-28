@@ -62,10 +62,10 @@ fn check_chat_invite_flood_and_bad_link_boxes() {
 }
 
 #[test]
-fn error_type_toast_shows_bare_name_or_nothing() {
+fn error_type_toast_shows_a_sentence_or_nothing() {
     assert_eq!(
         error_type_toast("t", &rpc(400, "STICKERSET_INVALID")),
-        UserFacingError::Toast("STICKERSET_INVALID".to_owned())
+        UserFacingError::Toast(tr::lng_stickers_not_found())
     );
     assert_eq!(
         error_type_toast("t", "Sticker set preview is unavailable."),
@@ -74,20 +74,20 @@ fn error_type_toast_shows_bare_name_or_nothing() {
 }
 
 #[test]
-fn toast_sink_reduces_unmapped_rpc_text_to_error_type() {
+fn toast_sink_reduces_unmapped_rpc_text_to_a_sentence() {
     let raw = format!(
         "Could not load Telegram Business: {}",
         rpc(400, "PREMIUM_ACCOUNT_REQUIRED")
     );
     assert_eq!(
         visible_toast_text(raw),
-        Some("PREMIUM_ACCOUNT_REQUIRED".to_owned())
+        Some(tr::lng_passkey_cable_error_title())
     );
     let old_debug =
         "Could not join chat: RPC error RpcError { code: 400, name: \"X_Y\", value: None }";
     assert_eq!(
         visible_toast_text(old_debug.to_owned()),
-        Some("X_Y".to_owned())
+        Some(tr::lng_passkey_cable_error_title())
     );
     assert_eq!(visible_toast_text(rpc(406, "CHANNEL_PRIVATE")), None);
     assert_eq!(
@@ -126,7 +126,7 @@ fn window_and_deep_link_sites_follow_tdesktop() {
     );
     assert_eq!(
         apply_gift_code(&rpc(400, "GIFT_SLUG_EXPIRED")),
-        UserFacingError::Toast("GIFT_SLUG_EXPIRED".to_owned())
+        UserFacingError::Toast(server_refusal("GIFT_SLUG_EXPIRED"))
     );
     assert_eq!(
         check_gift_code(&rpc(400, "GIFT_SLUG_INVALID")),
@@ -162,7 +162,7 @@ fn window_and_deep_link_sites_follow_tdesktop() {
     );
     assert_eq!(
         sticker_set_owner_edit(&rpc(400, "STICKERSET_INVALID")),
-        UserFacingError::Toast("STICKERSET_INVALID".to_owned())
+        UserFacingError::Toast(server_refusal("STICKERSET_INVALID"))
     );
 }
 
@@ -226,7 +226,7 @@ fn a_refused_article_never_shows_the_raw_failure() {
     ] {
         assert_eq!(
             map("RPC error 400: RICH_MESSAGE_INVALID"),
-            UserFacingError::Toast("RICH_MESSAGE_INVALID".to_owned())
+            UserFacingError::Toast(server_refusal("RICH_MESSAGE_INVALID"))
         );
         assert_eq!(
             map("the connection was closed"),
@@ -287,6 +287,39 @@ fn a_failure_in_the_background_is_told_in_plain_words() {
     );
 }
 
+/// What the person can do something about is told, also after the last look at a toast.
+#[test]
+fn a_refusal_names_what_the_person_can_change() {
+    let shown = |error| match error {
+        UserFacingError::Toast(text) => visible_toast_text(text).expect("a note"),
+        other => panic!("{other:?}"),
+    };
+    let field = |name: &str| shown(validate_requested_info(&rpc(400, name)));
+    assert!(field("REQ_INFO_EMAIL_INVALID").contains(&tr::lng_payments_info_email()));
+    assert!(field("ADDRESS_POSTCODE_INVALID").contains(&tr::lng_payments_address_postcode()));
+    assert_eq!(
+        shown(send_payment_form(&rpc(400, "PAYMENT_CREDENTIALS_INVALID"))),
+        tr::lng_payments_payment_failed()
+    );
+    assert_eq!(
+        shown(payments_link(
+            PaymentsLinkKind::Passport,
+            &rpc(400, "BOT_INVALID")
+        )),
+        tr::lng_passport_form_error()
+    );
+    let general = tr::lng_passkey_cable_error_title();
+    for name in [
+        "BALANCE_TOO_LOW",
+        "STARGIFT_USAGE_LIMITED",
+        "USER_NOT_MUTUAL_CONTACT",
+        "USER_KICKED",
+        "YOU_BLOCKED_USER",
+    ] {
+        assert_ne!(toast_error("t", &rpc(400, name)), general, "{name}");
+    }
+}
+
 /// The texts of a request without an answer, as the live backend hands them on.
 const NO_ANSWER: [&str; 4] = [
     "request timed out",
@@ -307,7 +340,7 @@ fn the_error_line_of_a_box_has_no_technical_words() {
         tr::lng_flood_error()
     );
     let refused = box_error("create channel", &rpc(400, "CHANNELS_TOO_MUCH"));
-    assert_eq!(refused, "CHANNELS_TOO_MUCH");
+    assert_eq!(refused, tr::lng_passkey_cable_error_title());
     // A check made here.
     assert_eq!(
         box_error("create channel", "Enter a name."),
@@ -318,6 +351,206 @@ fn the_error_line_of_a_box_has_no_technical_words() {
 #[test]
 fn a_box_tells_an_error_a_toast_leaves_out() {
     let ignored = rpc(406, "UPDATE_APP_TO_LOGIN");
-    assert_eq!(box_error("share", &ignored), "UPDATE_APP_TO_LOGIN");
+    assert_eq!(
+        box_error("share", &ignored),
+        tr::lng_passkey_cable_error_title()
+    );
     assert_eq!(visible_toast_text(toast_error("share", &ignored)), None);
+}
+
+#[test]
+fn an_error_loses_its_technical_words_and_keeps_the_others() {
+    let general = tr::lng_passkey_cable_error_title();
+    for (raw, shown) in [
+        (
+            "Could not save the file: No space left on device (os error 28)",
+            "Could not save the file: No space left on device.",
+        ),
+        (
+            "Failed to load photo: messages.getHistory failed: dropped",
+            "Failed to load photo.",
+        ),
+        ("Peer not found in session for messages.readMentions.", ""),
+        ("MTProto wallet session is not attached", ""),
+        ("Server response missing srp_B for SRP check.", ""),
+        ("tg-video open file failed: no stream", ""),
+    ] {
+        let shown = if shown.is_empty() { &general } else { shown };
+        assert_eq!(box_error("t", raw), shown, "{raw}");
+    }
+    // What a person wrote stays as it is.
+    for text in [
+        "@DEEP_LINK_BOT was added to eBay fans",
+        "Sent to iPhone 17",
+        "Saved as IMG_2024_01.jpg",
+        "JSON lovers was archived",
+        "Link copied: https://t.me/PEER_FLOOD",
+        "Background applied for WORK_TEAM, only for you",
+        "WORK_TEAM was archived",
+    ] {
+        assert_eq!(visible_toast_text(text.to_owned()).as_deref(), Some(text));
+    }
+    let peer_flood = server_refusal("PEER_FLOOD");
+    assert!(
+        peer_flood.contains(&tr::lng_cant_more_info()),
+        "{peer_flood}"
+    );
+}
+
+/// The string literals of `source` before its test module, each with the text of the statement
+/// that leads to it.
+fn literals(source: &str) -> Vec<(&str, &str)> {
+    let end = source.find("#[cfg(test)]\nmod ").unwrap_or(source.len());
+    let source = &source[..end];
+    let bytes = source.as_bytes();
+    let mut found = Vec::new();
+    let (mut at, mut statement) = (0, 0);
+    while at < bytes.len() {
+        let rest = &source.as_bytes()[at..];
+        if rest.starts_with(b"//") {
+            at += source[at..].find('\n').unwrap_or(rest.len());
+        } else if rest.starts_with(b"'\"'") || rest.starts_with(b"'\\\"'") {
+            at += 3;
+        } else if rest.starts_with(b"r#\"") {
+            at += source[at..].find("\"#").map_or(rest.len(), |len| len + 2);
+        } else if bytes[at] == b'"' {
+            let mut close = at + 1;
+            while close < bytes.len() && bytes[close] != b'"' {
+                close += if bytes[close] == b'\\' { 2 } else { 1 };
+            }
+            let close = close.min(bytes.len());
+            found.push((&source[statement..at], &source[at + 1..close]));
+            at = close + 1;
+        } else {
+            if matches!(bytes[at], b';' | b'{' | b'}') {
+                statement = at + 1;
+            }
+            at += 1;
+        }
+    }
+    found
+}
+
+/// Words that only programmers know are in no text of the interface. Errors have them, for the log:
+/// they are taken out where they are shown ([`in_plain_words`]).
+#[test]
+fn no_text_of_the_interface_has_the_words_of_a_programmer() {
+    const WORDS: [&str; 22] = [
+        "backend",
+        "tdata",
+        "tdlib",
+        "pbkdf2",
+        "winrt",
+        "ffmpeg",
+        "tokio",
+        "rtmp",
+        "rpc",
+        "srp",
+        "egui",
+        "runtime",
+        "mock",
+        "live mode",
+        "live session",
+        "offline demo",
+        "os authentication",
+        "tg-app",
+        "tg-platform",
+        "tg-export",
+        "tg-lang",
+        "tg-webview",
+    ];
+    /// Not shown to anybody: the log, tests, and errors.
+    const HIDDEN: [&str; 17] = [
+        "warn!",
+        "info!",
+        "debug!",
+        "error!",
+        "trace!",
+        "expect(",
+        "assert",
+        "panic!",
+        "unreachable!",
+        "println!",
+        "writeln!",
+        "Err(",
+        "map_err(",
+        "ok_or_else(",
+        "ignore =",
+        "reason =",
+        "keywords:",
+    ];
+    /// Files that are for tests, for the demo and for the command line.
+    const SKIPPED: [&str; 11] = [
+        "test",
+        "mock",
+        "demo",
+        "fake",
+        "snap",
+        "shots",
+        "screenshot",
+        "evidence",
+        "stand_in",
+        "startup",
+        "video_stream_loop",
+    ];
+    /// The switch of the demo in the stories, a reason for the log, and the form of an error that
+    /// [`ApiFailure::parse`] reads.
+    const KNOWN: [&str; 3] = [
+        "RPC error 400: ",
+        "Mock Telegram Premium",
+        "is not available on this machine",
+    ];
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    let mut folders: Vec<_> = [
+        "tg-app",
+        "tg-app-core",
+        "tg-app-history",
+        "tg-app-info",
+        "tg-app-media",
+        "tg-app-settings",
+        "tg-app-window",
+        "tg-ui",
+    ]
+    .iter()
+    .map(|name| crates.expect("the crates").join(name).join("src"))
+    .collect();
+    let mut read = 0;
+    let mut wrong = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("a folder").flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if SKIPPED.iter().any(|part| name.contains(part)) {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if !name.ends_with(".rs") {
+                continue;
+            }
+            read += 1;
+            let source = std::fs::read_to_string(&path).expect("a source");
+            let source = source.replace("\r\n", "\n");
+            for (before, text) in literals(&source) {
+                let small = text.to_lowercase();
+                let is_shown = text.contains(' ')
+                    && !HIDDEN.iter().any(|part| before.contains(part))
+                    && !KNOWN.iter().any(|part| text.contains(part));
+                let has_word = |word: &str| {
+                    small.match_indices(word).any(|(at, _)| {
+                        let is_letter = |c: char| c.is_alphanumeric() || c == '_';
+                        !small[..at].ends_with(is_letter)
+                            && !small[at + word.len()..].starts_with(is_letter)
+                    })
+                };
+                if is_shown && WORDS.iter().any(|word| has_word(word)) {
+                    wrong.push(format!("{name}: {text}"));
+                }
+            }
+        }
+    }
+    assert!(read > 300, "only {read} files were read");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

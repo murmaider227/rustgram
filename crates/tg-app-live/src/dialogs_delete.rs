@@ -17,9 +17,15 @@ use crate::session::LiveSession;
 /// basic group / supergroup the account created.
 pub(crate) fn can_revoke_full_history(live: &LiveSession, peer_id: PeerId) -> bool {
     let data_peer = to_data_peer(peer_id);
+    let limits = HistoryBackend::revoke_limits(live);
     live.read_session(|s| match s.peer(data_peer) {
+        // `revokePrivateInbox && revokePrivateTimeLimit == 0x7FFFFFFF`.
         Some(Peer::User(u)) => {
-            !u.is_self() && (!u.is_bot() || u.is_support()) && !u.is_inaccessible()
+            limits.private_inbox
+                && limits.private_time_limit == i32::MAX
+                && !u.is_self()
+                && (!u.is_bot() || u.is_support())
+                && !u.is_inaccessible()
         }
         Some(Peer::Chat(chat)) => chat.am_creator(),
         Some(Peer::Channel(ch)) => ch.is_megagroup() && ch.am_creator(),

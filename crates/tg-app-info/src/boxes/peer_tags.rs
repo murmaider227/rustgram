@@ -170,7 +170,10 @@ impl EditTagControl {
             );
             if !self.rank_input.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove Tag").clicked() {
+                    if ui
+                        .small_button(tg_lang::tr::lng_context_remove_tag())
+                        .clicked()
+                    {
                         self.rank_input.clear();
                     }
                 });
@@ -333,7 +336,7 @@ impl EditPeerTagBoxState {
     #[must_use]
     pub fn to_modal(&self, id: &str) -> BoxModal {
         let title = if self.is_self {
-            "Edit My Tag"
+            &tg_lang::tr::lng_tag_info_edit_my_tag()
         } else {
             "Edit Member Tag"
         };

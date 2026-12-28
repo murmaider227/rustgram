@@ -60,7 +60,7 @@ impl LocationView {
         Frame::NONE
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
-                subsection_title(ui, "Address", palette);
+                subsection_title(ui, &tg_lang::tr::lng_passport_address(), palette);
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.location.address)
@@ -79,7 +79,7 @@ impl LocationView {
                 if self.last_point.is_some()
                     && settings_toggle_row(
                         ui,
-                        "Set Location on Map",
+                        &tg_lang::tr::lng_location_set_map(),
                         Some("Click anywhere on the map preview below to reposition the pin."),
                         &mut map_enabled,
                         palette,
@@ -332,7 +332,7 @@ impl ChatIntroView {
             );
         }
         let preview_title = if self.intro.title.trim().is_empty() {
-            "No messages here yet..."
+            &tg_lang::tr::lng_chat_intro_default_title()
         } else {
             self.intro.title.as_str()
         };
@@ -369,7 +369,7 @@ impl ChatIntroView {
             .show(ui, |ui| {
                 // Title input (max 32 chars)
                 ui.horizontal(|ui| {
-                    subsection_title(ui, "Title", palette);
+                    subsection_title(ui, &tg_lang::tr::lng_chat_intro_enter_title(), palette);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let len = self.intro.title.chars().count();
                         ui.label(
@@ -399,7 +399,7 @@ impl ChatIntroView {
 
                 // Description input (max 70 chars)
                 ui.horizontal(|ui| {
-                    subsection_title(ui, "Message", palette);
+                    subsection_title(ui, &tg_lang::tr::lng_chat_intro_enter_message(), palette);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let len = self.intro.description.chars().count();
                         ui.label(
@@ -477,7 +477,7 @@ impl ChatIntroView {
                                 let is_random = self.intro.sticker_id.is_none();
                                 if pill_button(
                                     ui,
-                                    "Random",
+                                    &tg_lang::tr::lng_chat_intro_random_sticker(),
                                     if is_random {
                                         palette.window_bg_active
                                     } else {

@@ -330,6 +330,7 @@ impl DemoShell {
                 WebViewHostRequest::OpenMiniApp {
                     bot_id,
                     start_param,
+                    origin,
                 } => {
                     let bot_u64 = bot_id.max(0) as u64;
                     let url_override = self
@@ -342,6 +343,7 @@ impl DemoShell {
                         url_override,
                         fullscreen: false,
                         theme_params_json: theme_params_json.clone(),
+                        origin,
                     });
                 }
                 WebViewHostRequest::OpenExternalUrl(url) => {
@@ -474,7 +476,8 @@ impl TgforkApp {
                     match launch_res {
                         Ok(()) => tg_app_media::tray::window_close::request_quit(ctx),
                         Err(err) => {
-                            let msg = format!("Could not launch updater: {err}");
+                            tracing::warn!(error = %err, "the updater did not start");
+                            let msg = "The update could not be started.".to_owned();
                             if let Some(live) = self.live_host.as_mut() {
                                 live.show_toast(msg);
                             } else if let Some(demo) = self.demo.as_deref_mut() {
@@ -806,6 +809,7 @@ impl eframe::App for TgforkApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         crate::startup::frame_trace::raw_input_hook(ctx, raw_input);
+        tg_ui::wheel::name_trackpad(raw_input);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

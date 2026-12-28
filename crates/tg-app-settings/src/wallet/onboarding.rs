@@ -223,7 +223,7 @@ pub fn render_onboarding(
                         if ui.button("Copy Phrase").clicked() {
                             ui.ctx().copy_text(state.generated_words.join(" "));
                         }
-                        if ui.button("Back").clicked() {
+                        if ui.button(tg_lang::tr::lng_create_group_back()).clicked() {
                             state.step = OnboardingStep::Welcome;
                         }
                         if ui
@@ -281,7 +281,7 @@ pub fn render_onboarding(
 
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Back").clicked() {
+                        if ui.button(tg_lang::tr::lng_create_group_back()).clicked() {
                             state.step = OnboardingStep::CreateShowPhrase;
                         }
                         if ui
@@ -421,13 +421,13 @@ pub fn render_onboarding(
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Back").clicked() {
+                        if ui.button(tg_lang::tr::lng_create_group_back()).clicked() {
                             state.step = OnboardingStep::Welcome;
                         }
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Import Wallet")
+                                    RichText::new(tg_lang::tr::lng_wallet_import_title())
                                         .strong()
                                         .color(palette.window_fg_active),
                                 )
@@ -486,7 +486,7 @@ pub fn render_onboarding(
                                 .add_sized(
                                     Vec2::new(160.0, 34.0),
                                     egui::Button::new(
-                                        RichText::new("Unlock")
+                                        RichText::new(tg_lang::tr::lng_wallet_connect_request_unlock())
                                             .strong()
                                             .color(palette.window_fg_active),
                                     )

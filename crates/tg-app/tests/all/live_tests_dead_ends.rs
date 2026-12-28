@@ -414,6 +414,14 @@ fn delete_in_the_viewer_asks_and_does_what_was_chosen() {
     let also = tg_lang::tr::lng_delete_for_other_check("Alice");
     harness.get_by_label(&also).click();
     harness.step();
+    // "Remember this choice" comes in below it, and the box takes its new place.
+    harness.step();
+    harness.step();
+    assert!(
+        harness
+            .query_by_label(&tg_lang::tr::lng_remember())
+            .is_some()
+    );
     harness.get_by_label(&tg_lang::tr::lng_box_delete()).click();
     step_until(&mut harness, "nothing was deleted", |_| {
         fake.invoked_count(Delete::CONSTRUCTOR_ID) == 1
@@ -621,7 +629,11 @@ fn a_photo_goes_up_in_the_background_and_a_refusal_is_told() {
     fake.hold(SavePart::CONSTRUCTOR_ID, false);
     step_until(&mut harness, "the refusal is not told", |h| {
         let toast = h.state().controller().layer_stack().toast_text();
-        toast.is_some_and(|text| text.contains("PHOTO_INVALID_DIMENSIONS"))
+        toast.is_some_and(|text| {
+            text.contains(&tg_app_core::user_error::server_refusal(
+                "PHOTO_INVALID_DIMENSIONS",
+            ))
+        })
     });
     assert!(harness.query_by_label(&cancel).is_none());
 }
@@ -724,7 +736,8 @@ fn a_refused_request_is_not_called_a_success() {
     harness.get_by_label(&save).click();
     // The box stays open and tells the error.
     step_until(&mut harness, "no error in the box", |h| {
-        h.query_by_label("PRIVACY_TOO_LONG").is_some()
+        h.query_by_label(&tg_app_core::user_error::server_refusal("PRIVACY_TOO_LONG"))
+            .is_some()
     });
     let settings = harness
         .state_mut()

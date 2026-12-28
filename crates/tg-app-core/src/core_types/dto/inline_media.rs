@@ -56,6 +56,15 @@ pub enum FileLoadState {
     Loaded,
 }
 
+/// The tag in the middle of covered media (`HistoryView::MediaSpoilerTag`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverTag {
+    /// "18+": a click asks first (`MakeSensitiveMediaLink`).
+    Sensitive,
+    /// "Unlock for ⭐ N": a click pays (`MakePaidMediaLink`).
+    Price(i64),
+}
+
 /// Optional rich media descriptor associated with a chat message `MsgId`.
 ///
 /// Allows supplying real video/GIF/round-video/WebM-sticker payloads, spoiler flags, photo
@@ -67,6 +76,8 @@ pub struct InlineMediaDescriptor {
     pub video_data: Option<InlineDocumentData>,
     /// True if this media item is hidden behind a shimmering spoiler veil until clicked.
     pub has_spoiler: bool,
+    /// What is written on the cover of [`Self::has_spoiler`], and what a click on it does.
+    pub cover_tag: Option<CoverTag>,
     /// Optional photo loading / full-resolution blur-up state.
     pub photo_load: Option<PhotoLoadState>,
     /// Optional audio bytes (WAV/Opus/MP3/FLAC/OGG) for voice, music, or round video sound.

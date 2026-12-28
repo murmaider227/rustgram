@@ -120,7 +120,7 @@ impl SuggestedPrice {
     #[must_use]
     pub fn format_label(&self) -> String {
         if self.is_free() {
-            return "Free".to_owned();
+            return tg_lang::tr::lng_suggest_action_price_free();
         }
         match self.currency {
             SuggestedCurrency::Stars => format!("⭐ {} Stars", self.whole),

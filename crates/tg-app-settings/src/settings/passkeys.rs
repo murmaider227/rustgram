@@ -663,7 +663,7 @@ fn render_hybrid_qr_card(
                 state.open(PasskeysModal::None);
                 return;
             }
-            PasskeyHybridQrStatus::Error(err) => {
+            PasskeyHybridQrStatus::Error(_) => {
                 Frame::NONE
                     .fill(colors.color("windowBg"))
                     .stroke(Stroke::new(1.0, colors.color("attentionButtonFg")))
@@ -673,12 +673,9 @@ fn render_hybrid_qr_card(
                         ui.set_width(ui.available_width());
                         ui.add(
                             Label::new(
-                                egui::RichText::new(format!(
-                                    "! {} ({err})",
-                                    tr::lng_passkey_cable_error()
-                                ))
-                                .font(font_id_from_style(st::normal_font))
-                                .color(colors.color("attentionButtonFg")),
+                                egui::RichText::new(tr::lng_passkey_cable_error())
+                                    .font(font_id_from_style(st::normal_font))
+                                    .color(colors.color("attentionButtonFg")),
                             )
                             .wrap(),
                         );

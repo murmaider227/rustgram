@@ -222,7 +222,9 @@ impl BotModalBox {
                 Ok(None)
             }
             Err(err) => {
-                let msg = format!("Location lookup failed: {err}");
+                let msg = tg_app_core::user_error::in_plain_words(&format!(
+                    "Your place could not be found: {err}"
+                ));
                 *resolved_location = None;
                 *status_message = Some(msg.clone());
                 Err(msg)

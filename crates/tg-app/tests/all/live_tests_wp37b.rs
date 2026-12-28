@@ -192,7 +192,7 @@ fn make_live_session() -> (LiveSession, FakeRpcClient, tempfile::TempDir) {
         me.flags.insert(UserFlags::SELF);
         s.upsert_user(me, PeerUpdateFlags::NAME);
     });
-    let live = LiveSession::new(runtime, 372);
+    let live = crate::common::live_session(runtime, 372);
     let tmp = tempfile::tempdir().expect("tempdir");
     live.set_media_cache_dir(tmp.path())
         .expect("set_media_cache_dir");
@@ -596,6 +596,91 @@ fn wp37b_live_workspace_runs_video_stream_decode_loop_and_stops_on_close() {
         active_video_stream_stats(&live).is_none(),
         "closing overlay must stop and drop the active stream decode loop"
     );
+}
+
+/// A click on a live story opens its viewer at once; the name comes when the server answers, and a
+/// viewer that was closed by then stays closed.
+#[test]
+fn a_click_on_a_live_story_does_not_wait_for_the_server() {
+    let (live, fake, tmp) = make_live_session();
+    let is_slow = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let slow = Arc::clone(&is_slow);
+    fake.set_handler(move |_dc, ctor, _bytes| {
+        let is_info = ctor == tl_fns::phone::GetGroupCall::CONSTRUCTOR_ID;
+        let answer = is_info.then(|| make_group_call_response(1, 2, "Harbor Radio", 2, 55));
+        let started = Instant::now();
+        while is_info
+            && slow.load(std::sync::atomic::Ordering::Acquire)
+            && started.elapsed() < Duration::from_secs(20)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        answer.map(|call| Ok(call.to_bytes()))
+    });
+    let mut workspace = LiveActiveWorkspace::new_headless(
+        live.clone(),
+        ShellSettings::default(),
+        tmp.path().join("settings.json"),
+        false,
+    );
+    let ctx = egui::Context::default();
+    let run_frame = |ws: &mut LiveActiveWorkspace| {
+        let size = Vec2::new(1100.0, 760.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _ = ws.show(&ctx, ui);
+        });
+        out.textures_delta.clear();
+    };
+    let click = |ws: &mut LiveActiveWorkspace| {
+        let stream = VideoStreamDescriptor {
+            call_id: 1,
+            access_hash: 2,
+            peer_id: -10_042,
+            title: "Opening...".to_owned(),
+            call_link_slug: String::new(),
+            join_msg_id: 501,
+            rtmp_stream: true,
+            stream_url: None,
+            stream_dc_id: 0,
+            is_live_story: true,
+        };
+        ws.stories_host_mut().viewer_mut().watch_live_story(stream);
+        let started = Instant::now();
+        run_frame(ws);
+        started.elapsed()
+    };
+    let title = |ws: &LiveActiveWorkspace| {
+        let viewer = ws.controller().media_overlay().video_stream()?;
+        Some(viewer.descriptor().title.clone())
+    };
+    run_frame(&mut workspace);
+
+    let took = click(&mut workspace);
+    assert!(
+        took < Duration::from_secs(5),
+        "the window stood for {took:?}"
+    );
+    assert_eq!(title(&workspace).as_deref(), Some("Opening..."));
+    workspace.controller_mut().media_overlay_mut().close();
+    run_frame(&mut workspace);
+    is_slow.store(false, std::sync::atomic::Ordering::Release);
+    for _ in 0..20 {
+        run_frame(&mut workspace);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(title(&workspace), None, "nobody looks at it any more");
+
+    click(&mut workspace);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while title(&workspace).as_deref() != Some("Harbor Radio") && Instant::now() < deadline {
+        run_frame(&mut workspace);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(title(&workspace).as_deref(), Some("Harbor Radio"));
 }
 
 // =============================================================================

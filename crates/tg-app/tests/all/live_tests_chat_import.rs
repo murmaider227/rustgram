@@ -133,7 +133,7 @@ fn build_session_with_synthetic_user() -> (LiveSession, FakeRpcClient, PeerId) {
     )
     .expect("start session runtime");
 
-    let live = LiveSession::new(Arc::new(runtime), 1);
+    let live = crate::common::live_session(Arc::new(runtime), 1);
     let target_user = tl_enums::User::User(tl_types::User {
         self_: false,
         contact: true,

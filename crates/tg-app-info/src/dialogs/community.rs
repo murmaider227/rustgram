@@ -304,9 +304,9 @@ impl CommunityChatsListWidget {
                             };
                             format!("{} {noun}", peer.members_count)
                         } else if peer.is_channel {
-                            "Channel".to_owned()
+                            tg_lang::tr::lng_sr_chat_channel()
                         } else {
-                            "Group".to_owned()
+                            tg_lang::tr::lng_sr_chat_group()
                         }
                     }
                     CommunityChatsKind::Bots => {
@@ -359,7 +359,7 @@ impl CommunityChatsListWidget {
                 if can_manage {
                     let id = ui.make_persistent_id((salt, "remove", peer.peer_id.0));
                     ui.push_id(id, |ui| {
-                        if ui.small_button("Remove").clicked() {
+                        if ui.small_button(tg_lang::tr::lng_box_remove()).clicked() {
                             action = Some(CommunityChatsListAction::RemovePeer(peer.peer_id));
                         }
                     });

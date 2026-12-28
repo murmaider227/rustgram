@@ -29,6 +29,7 @@ use tg_app_core::stand_in::backend::Backend;
 use tg_app_core::stand_in::strings::Strings;
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
+use tg_app_core::webview::backend::MiniAppOrigin;
 use tg_app_history::history::backend::HistoryBackend;
 use tg_app_history::history::compose::ComposeMode;
 use tg_app_history::history::inline_media::default_hardware_audio_enabled;
@@ -40,7 +41,7 @@ use tg_app_info::info::{InfoWrapEvent, InfoWrapWidget};
 use tg_app_info::statistics::{StatisticsScreen, StatisticsScreenHost};
 use tg_app_media::media::style::MEDIA_PLAYER_HEIGHT;
 use tg_app_media::media::{AudioPlayerBar, AudioPlayerBarEvent, MediaBackend};
-use tg_app_media::stories::{AppStoriesHost, StoriesSearchSlot};
+use tg_app_media::stories::{AppStoriesHost, StoriesSearchSlot, StripPage};
 use tg_app_settings::chat_helpers::{ChatHelpersEvent, FieldAutocompleteView, TabbedPanel};
 use tg_app_settings::settings::advanced::AdvancedSubPanel;
 use tg_app_settings::settings::backend::SettingsBackend;
@@ -98,6 +99,8 @@ pub enum MainWidgetAction {
     OpenPasscodeSetup,
     /// Immediately lock the app with passcode.
     LockNow,
+    /// Open "Privacy and Security", where the local passcode is.
+    OpenPrivacySettings,
     /// Open Log Out confirmation modal.
     RequestLogout,
     /// Ask "Restart now?" for a new interface scale (Settings > Default interface scale).
@@ -121,6 +124,20 @@ pub enum MainWidgetAction {
         msg_id: MsgId,
         /// Optional album item index.
         album_index: Option<usize>,
+    },
+    /// Ask before a topic is deleted with its messages.
+    AskDeleteTopic {
+        /// The group.
+        peer_id: PeerId,
+        /// The topic.
+        topic_root_id: MsgId,
+    },
+    /// Covered media for adults was clicked in a chat: ask before it is shown.
+    AskSensitive {
+        /// Chat of the message.
+        peer_id: PeerId,
+        /// The message.
+        msg_id: MsgId,
     },
     /// The server does not let this chat be shown: tell the user why.
     PeerUnavailable {
@@ -151,6 +168,8 @@ pub enum MainWidgetAction {
         start_param: Option<String>,
         /// Show the `confirmOpen` box first unless the bot is verified or trusted.
         confirm_open: bool,
+        /// What was clicked, and in which chat.
+        origin: MiniAppOrigin,
     },
     /// Open the peer picker filtered by `peer_types` for a `switch_inline` button (`api_bot.cpp`).
     SwitchInlineChooseChat {
@@ -543,13 +562,20 @@ impl MainWidget {
             });
     }
 
+    /// Does a search the chat asked the list of chats for (`MainWidget::searchMessages`).
+    pub(crate) fn follow_column_search(&mut self) {
+        if let Some(asked) = self.history.take_column_search() {
+            self.dialogs
+                .search_in(asked.peer_id, asked.place, &asked.query);
+        }
+    }
+
     /// Looks for the saved messages with `tag` in the list of chats (`dialogs_search_tags.cpp`).
     pub fn search_saved_tag(&mut self, session: &mut SessionController, own: PeerId, tag: String) {
         session.show_peer_history(own, SectionShow::forward(), MsgId::SHOW_AT_UNREAD);
         self.history.close_section();
         self.dialogs.cancel_search();
-        self.dialogs.search_active = true;
-        self.dialogs.search_state.in_peer = Some(own);
+        self.dialogs.search_in(own, None, "");
         self.dialogs.search_state.selected_tag = Some(tag);
     }
 
@@ -929,7 +955,7 @@ impl MainWidget {
         ctx: &egui::Context,
         session: &SessionController,
     ) -> bool {
-        if self.dialogs.search_had_focus(ctx) && self.dialogs.cancel_search() {
+        if self.dialogs.search_had_focus(ctx) && self.dialogs.escape_search() {
             return true;
         }
         if !self.is_chat_shown(session) || self.history.is_view_once_open() {
@@ -986,7 +1012,7 @@ impl MainWidget {
             self.dialogs.inner.close_context_menu();
             return true;
         }
-        if self.dialogs.cancel_search() {
+        if self.dialogs.escape_search() {
             return true;
         }
         if self.dialogs.opened_archive {
@@ -1493,6 +1519,7 @@ impl MainWidget {
             // expanded ones right under the search bar (`Dialogs::Widget::updateControlsGeometry`).
             let mut stories = stories;
             let mut strip_shown = false;
+            let mut strip_page = None;
             if let Some(host) = stories.as_deref() {
                 let hidden = host.store().sources(tg_stories::StorySourcesList::Hidden);
                 self.dialogs.inner.hidden_stories =
@@ -1512,12 +1539,23 @@ impl MainWidget {
                 palette,
                 strings,
                 &mut |ui, row| {
+                    let mut stories_left = None;
                     if let Some(host) = stories.as_deref_mut() {
-                        host.strip_mut().show_list_of(row.archive);
+                        let strip = host.strip_mut();
+                        strip.show_list_of(row.archive);
+                        let mut field_rect = row.field_rect;
+                        if let Some(small) = strip.collapsed_rect(field_rect) {
+                            // The lock slides to the end of the field while the stories open.
+                            let room = field_rect.right() - small.left();
+                            stories_left = Some(small.left() + room * strip.expanded_part());
+                        } else {
+                            // "Add story" stands left of the lock.
+                            field_rect.max.x -= row.lock_width;
+                        }
                         host.show_strip(
                             ui,
                             StoriesSearchSlot {
-                                field_rect: row.field_rect,
+                                field_rect,
                                 field_bg: row.field_bg,
                                 column_rect: row.column_rect,
                                 list_scroll_y: row.list_scroll_y,
@@ -1525,12 +1563,17 @@ impl MainWidget {
                             },
                             palette,
                         );
+                        strip_page = strip_page.or(host.take_page_request());
                         strip_shown = true;
                     }
+                    stories_left
                 },
             );
             if !strip_shown && let Some(host) = stories {
                 host.hide_strip();
+            }
+            if let Some(page) = strip_page {
+                self.show_strip_page(page, session, session_backend);
             }
             if let Some(act) = shown_action {
                 self.handle_dialogs_action(act, session, session_backend, now_ms, actions);
@@ -1556,6 +1599,10 @@ impl MainWidget {
     ) {
         match act {
             DialogsPanelAction::OpenMainMenu => actions.push(MainWidgetAction::OpenMainMenu),
+            DialogsPanelAction::LockApp => actions.push(MainWidgetAction::LockNow),
+            DialogsPanelAction::OpenPasscodeSettings => {
+                actions.push(MainWidgetAction::OpenPrivacySettings);
+            }
             DialogsPanelAction::SelectPeer(peer_id) => {
                 // Not `mark_read`: like `HistoryInner::readTill`, only the messages shown on
                 // screen are read, so the unread bar and counter survive until they are seen.
@@ -1583,6 +1630,30 @@ impl MainWidget {
                 self.tabbed_panel.hide_fast();
                 self.autocomplete.dismiss();
                 self.last_jumped_msg = None;
+            }
+            DialogsPanelAction::JumpToDate(peer_id) => {
+                // The search may be left open in another chat: the date is one of that chat.
+                if self.history.active_peer() != peer_id {
+                    let show = SectionShow::clear_stack();
+                    session.show_peer_history(peer_id, show, MsgId::SHOW_AT_UNREAD);
+                }
+                let title = session_backend
+                    .peer_summary(peer_id)
+                    .map_or_else(String::new, |peer| peer.title);
+                let now = HistoryBackend::current_unix_time(session_backend)
+                    .unwrap_or_else(tg_app_info::dialogs::mute_label::unix_now);
+                self.history.open_calendar_box(peer_id, title, now as i32);
+            }
+            // `Controller::showThread`: a found message of the open topic is shown in it.
+            DialogsPanelAction::SelectMessage { peer_id, msg_id }
+                if self
+                    .dialogs
+                    .search_state
+                    .search_place()
+                    .is_some_and(|of| self.history.search_place() == Some((peer_id, of))) =>
+            {
+                self.history
+                    .show_found_in_place(msg_id, session_backend, now_ms);
             }
             DialogsPanelAction::SelectMessage { peer_id, msg_id } => {
                 session.show_peer_history(peer_id, SectionShow::clear_stack(), msg_id);
@@ -1612,6 +1683,7 @@ impl MainWidget {
                     url: None,
                     start_param: None,
                     confirm_open: false,
+                    origin: MiniAppOrigin::default(),
                 });
             }
             DialogsPanelAction::ActivateSuggestion(suggestion) => {
@@ -1942,9 +2014,6 @@ impl MainWidget {
                 SettingsAction::OpenPasscodeSetup => {
                     actions.push(MainWidgetAction::OpenPasscodeSetup);
                 }
-                SettingsAction::LockNow => {
-                    actions.push(MainWidgetAction::LockNow);
-                }
                 SettingsAction::SetConnectionStatus(status) => {
                     session_backend.set_connection_status(status);
                 }
@@ -2070,6 +2139,8 @@ impl MainWidget {
         self.history
             .set_one_column(session.adaptive().is_one_column());
         self.history
+            .set_searches_in_column(!session.adaptive().is_one_column());
+        self.history
             .set_menu_elsewhere(self.switcher_open || self.dialogs.inner.is_context_menu_open());
         if self.prepared_chat != peer_id {
             self.prepared_chat = peer_id;
@@ -2102,6 +2173,8 @@ impl MainWidget {
             session_backend,
         );
         actions.extend(note.map(MainWidgetAction::Toast));
+        let free = !self.history.selects_messages();
+        self.dialogs.keep_search_focus(ui.ctx(), free);
         let mode_before = self.history.chat_compose_mut().mode.clone();
         let emitted = self.history.show_with_backend(
             ui,
@@ -2114,6 +2187,7 @@ impl MainWidget {
             strings,
         );
         self.intercept_message_menu_forward(peer_id, mode_before);
+        self.follow_column_search();
 
         let target_msg = session.active_msg_id();
         if target_msg.is_regular() && self.last_jumped_msg != Some((peer_id, target_msg)) {
@@ -2227,7 +2301,13 @@ impl MainWidget {
             );
             if self.panel_for_files {
                 // `TabbedSelector::Mode::EmojiOnly`.
-                panel_events.retain(|ev| matches!(ev, ChatHelpersEvent::EmojiChosen { .. }));
+                panel_events.retain(|ev| {
+                    matches!(
+                        ev,
+                        ChatHelpersEvent::EmojiChosen { .. }
+                            | ChatHelpersEvent::CustomEmojiChosen { .. }
+                    )
+                });
                 // The box was clicked last, so it would be over the panel.
                 ctx.move_to_top(egui::LayerId::new(
                     egui::Order::Foreground,
@@ -2426,6 +2506,18 @@ impl MainWidget {
                     slug: Some(invoice_id),
                 });
             }
+            HistoryAction::AskDeleteTopic {
+                peer_id,
+                topic_root_id,
+            } => {
+                actions.push(MainWidgetAction::AskDeleteTopic {
+                    peer_id,
+                    topic_root_id,
+                });
+            }
+            HistoryAction::AskSensitive { peer_id, msg_id } => {
+                actions.push(MainWidgetAction::AskSensitive { peer_id, msg_id });
+            }
             HistoryAction::UnlockPaidMedia {
                 peer_id,
                 msg_id,
@@ -2440,17 +2532,25 @@ impl MainWidget {
                     )),
                 });
             }
+            HistoryAction::BuyStars => {
+                actions.push(MainWidgetAction::OpenPayments {
+                    screen: tg_app_info::payments::PaymentsScreen::Stars,
+                    slug: None,
+                });
+            }
             HistoryAction::OpenMiniApp {
                 bot_id,
                 url,
                 start_param,
                 confirm_open,
+                origin,
             } => {
                 actions.push(MainWidgetAction::OpenMiniApp {
                     bot_id,
                     url,
                     start_param,
                     confirm_open,
+                    origin,
                 });
             }
             HistoryAction::SwitchInlineChooseChat {
@@ -2565,6 +2665,39 @@ impl MainWidget {
                     info.set_peer(peer_id);
                     info.open_stories(true);
                 }
+            }
+        }
+    }
+
+    /// Opens what was chosen in the menu of a userpic in the stories strip
+    /// (`Dialogs::Stories::FillSourceMenu`).
+    fn show_strip_page(
+        &mut self,
+        page: StripPage,
+        session: &mut SessionController,
+        session_backend: &dyn AppSession,
+    ) {
+        match page {
+            StripPage::Chat(peer) => session.show_peer_history(
+                PeerId(peer.0),
+                SectionShow::forward(),
+                MsgId::SHOW_AT_UNREAD,
+            ),
+            StripPage::Profile(peer) => {
+                session.show_peer_info(PeerId(peer.0), SectionShow::forward());
+            }
+            StripPage::OwnStories { archive } => {
+                let Some(own) = own_peer(session_backend) else {
+                    return;
+                };
+                session.show_person(own, Some(own), SectionShow::forward());
+                let info = if session.third_section().is_some() {
+                    &mut self.third_info
+                } else {
+                    &mut self.main_info
+                };
+                info.set_peer(own);
+                info.open_stories(archive);
             }
         }
     }
@@ -2856,7 +2989,7 @@ impl MainWidget {
                 ui,
                 Pos2::new(header.right() - 67.0, center_y),
                 st::info_layer_top_bar_menu.icon,
-                "More",
+                &tg_lang::tr::lng_profile_action_short_more(),
                 palette,
             ) {
                 event = Some(SettingsLayerEvent::ToggleMenu);
@@ -3152,7 +3285,14 @@ pub(crate) fn show_info_page(
     match tab {
         InfoTab::Downloads => info.show_downloads_root(peer_id),
         InfoTab::MyProfile => info.show_my_profile_root(peer_id),
-        InfoTab::Overview | InfoTab::Media | InfoTab::Files | InfoTab::Links if is_own() => {
+        InfoTab::Media => info.show_media_root(
+            peer_id,
+            tg_app_core::info::backend::SharedMediaTab::PhotosVideos,
+        ),
+        InfoTab::Files => {
+            info.show_media_root(peer_id, tg_app_core::info::backend::SharedMediaTab::Files)
+        }
+        InfoTab::Overview | InfoTab::Links if is_own() => {
             info.show_saved_messages_root(peer_id);
         }
         _ => info.set_peer(peer_id),

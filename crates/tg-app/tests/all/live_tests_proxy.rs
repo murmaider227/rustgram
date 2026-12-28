@@ -32,7 +32,6 @@ use tg_app::boxes::add_proxy::{AddProxyBoxState, apply_confirmed_proxy, route_pr
 use tg_app::live::proxy::{
     format_proxy_connection_status, map_mtproto_connection_state, proxy_indicator_state,
 };
-use tg_app::live::session::LiveSession;
 use tg_app::settings::advanced::ProxyFormDraft;
 use tg_app::settings::backend::{ProxyCheckStatus, SettingsBackend};
 use tg_app::settings::mock::MockSettingsBackend;
@@ -402,7 +401,7 @@ fn live_session_proxy_backend_checks_real_mtproxy_and_persists_tdata() {
         .expect("start SessionRuntime"),
     );
 
-    let mut live = LiveSession::new(Arc::clone(&runtime), 1);
+    let mut live = crate::common::live_session(Arc::clone(&runtime), 1);
     assert!(live.is_live_proxy_backend());
     live.attach_proxy_tdata_path(tdata_dir.path().to_path_buf())
         .expect("attach fresh tdata");
@@ -484,7 +483,7 @@ fn live_session_proxy_backend_checks_real_mtproxy_and_persists_tdata() {
         )
         .expect("start second SessionRuntime"),
     );
-    let live2 = LiveSession::new(runtime2, 2);
+    let live2 = crate::common::live_session(runtime2, 2);
     let reloaded = live2
         .attach_proxy_tdata_path(tdata_dir.path().to_path_buf())
         .expect("reload persisted proxy settings");
@@ -519,7 +518,7 @@ fn system_proxy_default_mode_is_not_counted_as_proxy_enabled() {
         .expect("start SessionRuntime"),
     );
 
-    let mut live = LiveSession::new(runtime, 99);
+    let mut live = crate::common::live_session(runtime, 99);
     // Default SettingsProxy starts in ProxySettingsMode::System — matches tdesktop `useProxy`
     // (`Core::App().settings().proxy().isEnabled()`), which is false unless a custom proxy is set.
     assert_eq!(

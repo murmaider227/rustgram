@@ -168,12 +168,13 @@ impl BoostsView {
             backend,
             Asks::List,
             more_key(tab),
-            move |backend| backend.load_more_boosts(&from),
+            move |backend| backend.load_more_boosters(&from),
             move |view, next| {
-                let next = match next {
+                let (next, users) = match next {
                     Ok(next) => next,
                     Err(raw) => return Some(user_error::toast_error("boosts", &raw)),
                 };
+                view.bundle.users.extend(users);
                 let slice = view.slice(tab);
                 if slice.token == token {
                     slice.list.extend(next.list);

@@ -48,10 +48,10 @@ impl AddProxyBoxState {
         let validation_error = match tp.status() {
             ProxyStatus::Valid => None,
             ProxyStatus::IncorrectSecret => {
-                Some("Invalid MTProto proxy secret (expected valid hex or base64url).".to_owned())
+                Some("The secret of this proxy is not right.".to_owned())
             }
             ProxyStatus::Unsupported => Some(if proxy.proxy_type == CoreProxyType::Web {
-                "Web proxy links do not support fake-TLS (ee) or unknown secret formats.".to_owned()
+                "The secret of this proxy is of an unknown kind.".to_owned()
             } else {
                 "This proxy link uses a secret format that is not supported by this version."
                     .to_owned()
@@ -142,7 +142,10 @@ impl AddProxyBoxState {
         if self.is_valid() {
             modal = modal
                 .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
-                .add_button(BoxButton::default_btn("connect", "Connect Proxy"));
+                .add_button(BoxButton::default_btn(
+                    "connect",
+                    tg_lang::tr::lng_proxy_box_table_button(),
+                ));
         } else {
             modal = modal.add_button(BoxButton::default_btn("close", tr::lng_close()));
         }

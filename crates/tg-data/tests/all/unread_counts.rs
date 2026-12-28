@@ -333,6 +333,19 @@ fn topics_are_muted_with_their_group_unless_they_have_settings_of_their_own() {
     assert_eq!(all.chats_muted, 0);
 }
 
+/// Somebody deleted a topic: all that comes are its deleted messages, the first of them, too.
+#[test]
+fn a_topic_whose_first_message_is_deleted_is_asked_for() {
+    let mut session = session_with_topics(0, &[1, 2]);
+    let _ = session.take_topic_requests(9);
+    session.delete_messages(group(), &[MsgId(1), MsgId(50)]);
+    assert!(!session.has_topic_requests(), "no topic begins with these");
+    session.delete_messages(group(), &[MsgId(2), MsgId(50)]);
+    assert_eq!(session.take_topic_requests(9), vec![group()]);
+    let asked = session.ensure_forum(group()).take_stale_batch();
+    assert_eq!(asked, vec![MsgId(2)]);
+}
+
 #[test]
 fn a_folder_without_read_chats_follows_the_topics() {
     let mut session = session_with_topics(9, &[0]);

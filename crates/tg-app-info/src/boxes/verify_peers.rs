@@ -185,13 +185,22 @@ impl VerifyPeersBoxState {
                 };
                 BoxModal::new(id, title)
                     .width(st::box_wide_width.0 as f32)
-                    .with_left_button(BoxButton::default_btn("verify_back", "Back"))
+                    .with_left_button(BoxButton::default_btn(
+                        "verify_back",
+                        tg_lang::tr::lng_create_group_back(),
+                    ))
                     .add_button(BoxButton::default_btn("verify_submit", "Verify"))
             }
             VerifyPeersStep::ConfirmRemove { .. } => BoxModal::new(id, "Remove Verification")
                 .width(st::box_wide_width.0 as f32)
-                .with_left_button(BoxButton::default_btn("verify_back", "Back"))
-                .add_button(BoxButton::attention("verify_submit", "Remove")),
+                .with_left_button(BoxButton::default_btn(
+                    "verify_back",
+                    tg_lang::tr::lng_create_group_back(),
+                ))
+                .add_button(BoxButton::attention(
+                    "verify_submit",
+                    tg_lang::tr::lng_box_remove(),
+                )),
         }
     }
 
@@ -300,7 +309,7 @@ impl VerifyPeersBoxState {
                     if status.verified {
                         let verified_fg = colors.color("windowActiveTextFg");
                         let galley = ui.painter().layout_no_wrap(
-                            "Verified".to_owned(),
+                            tg_lang::tr::lng_sr_chat_verified(),
                             FontId::new(11.5, family_semibold()),
                             verified_fg,
                         );

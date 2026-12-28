@@ -561,6 +561,20 @@ pub struct SavedStarGift {
 }
 
 impl SavedStarGift {
+    /// [`Self::copy_key`] for a list on screen. In the profile of somebody else the server tells no
+    /// number of a gift: those of one kind are told apart by who sent them, when and with what.
+    #[must_use]
+    pub fn list_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        if self.manage_id.is_some() || self.info.unique.is_some() {
+            return self.copy_key();
+        }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let text = &self.message;
+        (self.info.id, self.from_id.0, self.date, text).hash(&mut hash);
+        hash.finish()
+    }
+
     /// Names this copy: two gifts of one kind have the same [`StarGift::id`]
     /// (`Data::SavedStarGiftId`).
     #[must_use]

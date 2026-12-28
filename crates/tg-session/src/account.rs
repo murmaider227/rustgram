@@ -416,6 +416,64 @@ pub fn record_pending_cleanup(tdata_dir: &Path, target: &Path) {
     write_pending_queue(tdata_dir, &entries);
 }
 
+/// Whoever deletes what the queue names, or takes a path out of it, holds this: a retry in the
+/// background must not delete what a new login has just begun to write.
+static CLEANUPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn hold_cleanups() -> std::sync::MutexGuard<'static, ()> {
+    CLEANUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tries again to delete the data of Mini Apps that was locked at logout: the programs of the web
+/// view close their files a little after its window. Nobody has to restart for that.
+fn retry_cleanups_soon(tdata_dir: &Path) {
+    let tdata = tdata_dir.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("logout-cleanup".to_owned())
+        .spawn(move || {
+            for seconds in [1, 2, 4, 8, 15, 30, 60] {
+                std::thread::sleep(Duration::from_secs(seconds));
+                if retry_bot_data(&tdata) {
+                    return;
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        warn!(error = %err, "no retry of the logout cleanup before the next start");
+    }
+}
+
+/// Deletes queued folders below `bot_storage` only: an account that is not signed in has none, and
+/// a login takes its own out of the queue. Returns whether none is left.
+fn retry_bot_data(tdata_dir: &Path) -> bool {
+    let _held = hold_cleanups();
+    let entries = read_pending_queue(tdata_dir);
+    let mut kept = Vec::new();
+    let mut busy_ones = 0;
+    for line in &entries {
+        let rel = line.strip_prefix(LIVE_ENTRY_PREFIX).unwrap_or(line);
+        let path = Path::new(rel);
+        if !path.starts_with("bot_storage") || !is_safe_relative_tdata_subpath(path) {
+            kept.push(line.clone());
+            continue;
+        }
+        let Some(busy) = remove_via_tombstone(&tdata_dir.join(path)) else {
+            continue;
+        };
+        busy_ones += 1;
+        kept.push(match busy.strip_prefix(tdata_dir) {
+            Ok(rel) if is_tombstone_entry(rel) => rel.to_string_lossy().replace('\\', "/"),
+            _ => line.clone(),
+        });
+    }
+    if kept != entries {
+        write_pending_queue(tdata_dir, &kept);
+    }
+    busy_ones == 0
+}
+
 fn read_pending_queue(tdata_dir: &Path) -> Vec<String> {
     fs::read_to_string(tdata_dir.join(PENDING_CLEANUP_FILENAME))
         .unwrap_or_default()
@@ -473,6 +531,7 @@ fn drop_live_pending_cleanups(tdata_dir: &Path, slot_paths: &[PathBuf]) {
 /// hold a different account's data. Tombstones left directly in `tdata`, `media_cache`,
 /// `webview_profiles` and `bot_storage` are swept too, in case the queue itself was not written.
 pub fn process_pending_cleanups(tdata_dir: &Path) -> usize {
+    let _held = hold_cleanups();
     let mut cleaned = ["", "media_cache", "webview_profiles", "bot_storage"]
         .iter()
         .map(|sub| sweep_tombstones_in(&tdata_dir.join(sub)))
@@ -1263,7 +1322,27 @@ impl AccountManager {
                 return Err(SessionError::IncorrectPasscode);
             }
         }
+        self.start_loaded_accounts()
+    }
 
+    /// Starts from nothing when nobody knows the local passcode any more
+    /// (`Domain::resetWithForgottenPasscode` before the accounts are open): whatever the passcode
+    /// protected cannot be read without it and goes, and one empty account is there to log in to.
+    pub fn reset_with_forgotten_passcode(&mut self) -> Result<()> {
+        if self.is_unlocked() {
+            return Err(SessionError::Domain(tg_core::DomainError::AlreadyStarted));
+        }
+        // Which accounts there were is behind the passcode too.
+        let slots = tg_storage::domain::PREMIUM_MAX_ACCOUNTS;
+        for index in 0..slots {
+            self.wipe_account_files_for(index, None, index + 1 == slots);
+        }
+        self.wipe_folders_by_user();
+        self.domain.reset_with_forgotten_passcode()?;
+        self.start_loaded_accounts()
+    }
+
+    fn start_loaded_accounts(&mut self) -> Result<()> {
         let slot_defs: Vec<(i32, Environment)> = self
             .domain
             .accounts()
@@ -1502,6 +1581,15 @@ impl AccountManager {
             tdata.join(format!("wallet_{file_part}")),
             tdata.join(&file_part).join("wallet"),
         ]);
+        // The person was here before, and what the Mini Apps kept then could not be deleted.
+        let held = hold_cleanups();
+        let bot_data = tdata
+            .join("bot_storage")
+            .join(format!("user_{}", user_id.0));
+        let queued = format!("{LIVE_ENTRY_PREFIX}bot_storage/user_{}", user_id.0);
+        if read_pending_queue(&tdata).contains(&queued) {
+            leftovers.push(bot_data.clone());
+        }
         for leftover in &leftovers {
             unregister_cache_key(leftover);
             match remove_via_tombstone(leftover) {
@@ -1521,11 +1609,10 @@ impl AccountManager {
             tdata.join("media_cache").join(&current),
             tdata.join(format!("user_{acc_data_name}")),
             tdata.join(format!("temp_{acc_data_name}")),
-            tdata
-                .join("bot_storage")
-                .join(format!("user_{}", user_id.0)),
+            bot_data,
         ]);
         drop_live_pending_cleanups(&tdata, &owned);
+        drop(held);
         if let Some(local_key) = self.domain.storage().local_key() {
             let key = derive_media_cache_key(
                 local_key,
@@ -1924,6 +2011,48 @@ impl AccountManager {
         Ok(Some(result))
     }
 
+    /// [`Self::destroy_pending_keys`] for an app that uses the account meanwhile: the returned work
+    /// tells the servers, and [`Self::keys_destroyed`] forgets the keys afterwards. Until then they
+    /// stay on disk, and the next start tries again. `None` when nothing is left to destroy.
+    #[must_use]
+    pub fn pending_keys_work(
+        &self,
+        index: i32,
+    ) -> Option<impl Future<Output = KeysDestroyResult> + Send + 'static + use<>> {
+        let live = self.live_accounts.get(&index)?;
+        if live.keys_to_destroy.is_empty() {
+            return None;
+        }
+        let destroyer = self.keys_destroyer(
+            &live.client,
+            live.environment,
+            live.client.main_dc_id(),
+            live.keys_to_destroy.clone(),
+        );
+        Some(async move { destroyer.destroy_all().await })
+    }
+
+    /// Forgets the keys that are gone from the servers; those in `result.remaining`, and any that
+    /// came since, are kept.
+    pub fn keys_destroyed(&mut self, index: i32, result: &KeysDestroyResult) -> Result<()> {
+        let live = self
+            .live_accounts
+            .get_mut(&index)
+            .ok_or(SessionError::AccountNotFound(index))?;
+        let id = |dc_id: DcId, key: &AuthKey| (dc_id, key.key_id_u64());
+        let left: Vec<_> = result.remaining.iter().map(|(dc, k)| id(*dc, k)).collect();
+        let tried: Vec<_> = result
+            .outcomes
+            .iter()
+            .map(|(dc_id, key_id, _)| (*dc_id, *key_id))
+            .collect();
+        live.keys_to_destroy.retain(|(dc_id, key)| {
+            let key = id(*dc_id, key);
+            left.contains(&key) || !tried.contains(&key)
+        });
+        self.save_account(index).map(drop)
+    }
+
     /// Logs out account slot `index` (`Main::Account::logOut` + `loggedOut` + `KeysDestroyer`):
     /// 1. Invokes `auth.logOut` on the main DC and all non-CDN guest DCs (bounded by
     ///    `WorkingDirOpenOptions::logout_timeout` so unreachable networks never hang logout).
@@ -2313,8 +2442,11 @@ impl AccountManager {
             targets.push(tdata.join("webview_profiles"));
         }
 
+        let held = hold_cleanups();
+        let mut retry = false;
         for target in targets {
             if let Some(busy) = remove_via_tombstone(&target) {
+                retry |= target.starts_with(tdata.join("bot_storage"));
                 warn!(
                     index,
                     path = %busy.display(),
@@ -2323,10 +2455,31 @@ impl AccountManager {
                 record_pending_cleanup(tdata, &busy);
             }
         }
+        drop(held);
+        if retry {
+            retry_cleanups_soon(tdata);
+        }
         // If the account folder could not be renamed away, at least drop its map so a new
         // account in this slot does not start from the old map, prefs or self user.
         if base_dir.exists() {
             clear_name("map", &base_dir);
+        }
+    }
+
+    /// Removes what is kept by the number of its user, for every user: the storage of bots and the
+    /// story drafts, whose photos and videos are not encrypted. Who they were is not known.
+    fn wipe_folders_by_user(&self) {
+        let tdata = self.domain.storage().tdata_path();
+        let _held = hold_cleanups();
+        for name in ["bot_storage", "story_drafts"] {
+            let Some(busy) = remove_via_tombstone(&tdata.join(name)) else {
+                continue;
+            };
+            warn!(path = %busy.display(), "a folder is in use");
+            // Under its own name a later start would find the data of a new login in it.
+            if busy.strip_prefix(tdata).is_ok_and(is_tombstone_entry) {
+                record_pending_cleanup(tdata, &busy);
+            }
         }
     }
 

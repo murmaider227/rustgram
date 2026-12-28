@@ -9,11 +9,12 @@ use tg_ui::soft_raster::{RenderOptions, render};
 use tg_ui::userpic_images::{UserpicImage, UserpicImageSource, install_userpic_source};
 
 use crate::stories::AppStoriesHost;
-use crate::stories::backend::StoriesBackend;
+use crate::stories::backend::{StoriesBackend, StoriesPosting};
 use crate::stories::layout::{StoriesStripMetrics, collapsed_photo_center};
 use crate::stories::mock::MockStoriesBackend;
 use crate::stories::strip::{
-    StoriesSearchSlot, StoriesStrip, StoriesStripAction, StoriesStripFrame, paint_avatar_circle,
+    StoriesSearchSlot, StoriesStrip, StoriesStripAction, StoriesStripFrame, StripPage,
+    paint_avatar_circle,
 };
 use tg_app_core::stand_in::theme::Palette;
 
@@ -159,6 +160,12 @@ fn run_frame(
         ..RawInput::default()
     };
     let output = ctx.run_ui(input, |ui| {
+        // The search field is below, as in the chat list.
+        ui.new_child(egui::UiBuilder::new().max_rect(field()))
+            .add_sized(
+                field().size(),
+                egui::TextEdit::singleline(&mut String::new()),
+            );
         out = strip.show_in_search_row(
             ui,
             StoriesSearchSlot::for_field(field(), &palette),
@@ -219,6 +226,30 @@ fn add_story_button_sits_at_the_right_end_of_the_search_field_and_opens_the_comp
     );
 }
 
+/// A press that reached the search field opened the search, and the button was gone before the
+/// click ended.
+#[test]
+fn a_press_on_the_add_story_button_does_not_reach_the_search_field() {
+    let backend = MockStoriesBackend::new(NOW);
+    let store = empty_known_store(&backend);
+    let opens_search = |at: Pos2| {
+        let ctx = Context::default();
+        let mut strip = StoriesStrip::new();
+        let press = egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [vec![], vec![egui::Event::PointerMoved(at)], vec![press]] {
+            run_frame(&ctx, &mut strip, &store, &backend, events);
+        }
+        ctx.memory(|memory| memory.focused()).is_some()
+    };
+    assert!(!opens_search(field().right_center() - Vec2::new(17.0, 0.0)));
+    assert!(opens_search(field().center()), "the field takes its own");
+}
+
 #[test]
 fn add_story_button_hides_when_stories_exist_unknown_or_hidden_from_its_menu() {
     let backend = MockStoriesBackend::new(NOW);
@@ -273,6 +304,7 @@ fn failed_upload_ring_fades_in_like_tdesktop() {
     let (store, mut backend) = mock_store();
     let me = backend.self_peer_id();
     backend.set_pending_uploads(vec![tg_stories::StoryUploadStatus {
+        id: 1,
         peer_id: me,
         peer_name: "My Story".to_owned(),
         progress: 0.4,
@@ -545,4 +577,92 @@ fn the_archive_shows_the_hidden_stories_and_the_main_list_the_others() {
     strip.show_list_of(false);
     strip.sync_from_store(&store, &backend);
     assert!(!ids(&strip).contains(&hidden));
+}
+
+/// `Dialogs::Stories::FillSourceMenu`, `Media::Stories::AddStealthModeMenu`.
+#[test]
+fn the_menu_of_a_userpic_offers_only_what_is_allowed() {
+    use crate::stories::mock::mock_peers::{AURORA, HARBOR_RADIO, SELF};
+    let (mut store, mut backend) = mock_store();
+    let strip = StoriesStrip::new();
+    let rows = |strip: &StoriesStrip, store: &StoriesStore, backend: &MockStoriesBackend, peer| {
+        let rows = strip.menu_rows(peer, store, backend);
+        let actions = rows.into_iter().map(|(_, action)| action);
+        actions.collect::<Vec<_>>()
+    };
+    let has_stealth = |rows: &[StoriesStripAction]| {
+        let is_stealth =
+            |action: &StoriesStripAction| matches!(action, StoriesStripAction::OpenStealth { .. });
+        rows.iter().any(is_stealth)
+    };
+    let of_aurora = rows(&strip, &store, &backend, AURORA);
+    assert_eq!(
+        of_aurora,
+        [
+            StoriesStripAction::OpenPage(StripPage::Chat(AURORA)),
+            StoriesStripAction::OpenPage(StripPage::Profile(AURORA)),
+            StoriesStripAction::OpenStealth {
+                peer_id: AURORA,
+                list: StorySourcesList::NotHidden,
+            },
+            StoriesStripAction::ToggleHidden {
+                peer_id: AURORA,
+                hidden: true,
+            },
+        ]
+    );
+    // A live story has no place among those one looks at in secret, a channel neither.
+    assert!(!has_stealth(&rows(&strip, &store, &backend, HARBOR_RADIO)));
+    // Premium is neither there nor sold.
+    backend.set_rules(StoriesPosting::Enabled, false);
+    assert!(!has_stealth(&rows(&strip, &store, &backend, AURORA)));
+    backend.set_rules(StoriesPosting::Enabled, true);
+    let last = store.source(AURORA).expect("stories").max_id();
+    store.apply_read_stories(AURORA, last);
+    assert!(
+        !has_stealth(&rows(&strip, &store, &backend, AURORA)),
+        "all seen"
+    );
+
+    let own = rows(&strip, &store, &backend, SELF);
+    let page = |archive| StoriesStripAction::OpenPage(StripPage::OwnStories { archive });
+    assert_eq!(own, [page(true), page(false)]);
+}
+
+/// `Media::Stories::CanPostStory`: by the key `stories_posting` of the app config.
+#[test]
+fn nothing_offers_a_new_story_where_the_server_does_not_let_one() {
+    let mut backend = MockStoriesBackend::new(NOW);
+    let own = backend.self_peer_id();
+    let known = empty_known_store(&backend);
+    let ctx = Context::default();
+    let mut strip = StoriesStrip::new();
+    // Only a friend has stories: the first place is the own one, without a story.
+    let mut others = StoriesStore::new(own);
+    let mut with_all = MockStoriesBackend::new(NOW);
+    with_all.bootstrap_store(&mut others, NOW);
+    others.apply_deleted(own, 101);
+    others.apply_deleted(own, 102);
+    let first_is_mine = |strip: &mut StoriesStrip, backend: &MockStoriesBackend| {
+        strip.sync_from_store(&others, backend);
+        let content = strip.bar_state().content();
+        assert_eq!(content.total, content.elements.len());
+        content.elements[0].mine
+    };
+    for (posting, may_post) in [
+        (StoriesPosting::Enabled, true),
+        (StoriesPosting::Premium, true),
+        (StoriesPosting::Disabled, false),
+    ] {
+        backend.set_rules(posting, true);
+        let frame = run_frame(&ctx, &mut strip, &known, &backend, Vec::new());
+        assert_eq!(frame.add_story_rect.is_some(), may_post, "{posting:?}");
+        assert_eq!(first_is_mine(&mut strip, &backend), may_post, "{posting:?}");
+    }
+    // A click with Premium only: its page opens, not the box.
+    backend.set_rules(StoriesPosting::Premium, true);
+    backend.set_account_premium(false);
+    let mut host = AppStoriesHost::with_backend(StoriesStore::new(own), Box::new(backend));
+    host.open_composer();
+    assert!(host.composer().is_none() && host.take_open_premium_request());
 }

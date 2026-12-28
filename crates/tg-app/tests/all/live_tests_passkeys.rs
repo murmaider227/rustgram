@@ -171,7 +171,7 @@ fn make_live_session(
         )
         .expect("start session runtime"),
     );
-    let live = LiveSession::new(session_rt, 42);
+    let live = crate::common::live_session(session_rt, 42);
     live.passkeys_handle()
         .set_provider(provider as Arc<dyn WebAuthnProvider>);
     (rt, live)

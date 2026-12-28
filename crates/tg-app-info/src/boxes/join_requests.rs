@@ -164,9 +164,9 @@ impl JoinRequestsBoxState {
     pub fn show_body(&mut self, ui: &mut Ui, backend: &dyn InfoBackend, colors: &dyn Colors) {
         self.load(backend);
         let accept_label = if self.is_group {
-            "Add to Group"
+            &tg_lang::tr::lng_profile_invite_to_group()
         } else {
-            "Add to Channel"
+            &tg_lang::tr::lng_profile_invite_to_channel()
         };
         match self.render_common_list(ui, accept_label, false, colors) {
             Some(ListDecision::One(user, approved)) => self.asked.ask(move |state, backend| {
@@ -222,9 +222,9 @@ impl JoinRequestsBoxState {
 
         let mut action = None;
         let accept_label = if self.is_group {
-            "Add to Group"
+            &tg_lang::tr::lng_profile_invite_to_group()
         } else {
-            "Add to Channel"
+            &tg_lang::tr::lng_profile_invite_to_channel()
         };
 
         let pending_decision = self.render_common_list(ui, accept_label, true, colors);
@@ -462,7 +462,7 @@ fn render_request_card(
     ui.painter().text(
         rej_rect.center(),
         Align2::CENTER_CENTER,
-        "Dismiss",
+        tg_lang::tr::lng_group_requests_dismiss(),
         FontId::new(11.5, family_semibold()),
         colors.color("attentionButtonFg"),
     );

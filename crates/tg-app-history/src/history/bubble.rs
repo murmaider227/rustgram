@@ -64,6 +64,8 @@ pub enum MessagePaintEvent {
         /// Reaction emoji.
         emoji: String,
     },
+    /// Another button on the star under this message: the box to send Stars.
+    OpenPaidReactions(MsgId),
     /// Media interaction (open viewer, save file, voice play/seek, vote poll).
     Media(MediaInteraction),
     /// User started dragging text selection at `(msg_id, char_index)`.
@@ -124,6 +126,8 @@ pub enum MessagePaintEvent {
     ToggleSummary(MsgId),
     /// User clicked the info icon on the expanded AI summary header.
     AboutAiSummary(MsgId),
+    /// "Forwarded from …" was clicked.
+    OpenForward,
     /// User clicked a hidden spoiler in the message text: reveal all of its spoilers.
     RevealSpoilers(MsgId),
     /// User clicked the expand / collapse toggle of a collapsible quote in the message text.
@@ -447,7 +451,7 @@ pub fn paint_unread_bar(
     painter.text(
         bar_rect.center(),
         Align2::CENTER_CENTER,
-        "Unread messages",
+        tg_lang::tr::lng_unread_bar_some(),
         FontId::proportional(12.5),
         colors.unread_bar_fg,
     );
@@ -887,8 +891,15 @@ fn paint_message_element_internal(
         let galley = ui
             .painter()
             .layout_no_wrap(label, FontId::proportional(12.5), fwd_color);
+        let line = Rect::from_min_size(pos, galley.size()).intersect(bubble_rect);
+        let id = Id::unique(("tg_forward_header", peer_id.0, msg.id.0));
+        let header = ui.interact(line, id, Sense::click());
+        let header = header.on_hover_cursor(CursorIcon::PointingHand);
         let clicked = crate::history::name_line::via_rect_in_header(msg, &galley, pos)
             .and_then(|rect| crate::history::name_line::via_clicked(ui, msg, rect));
+        if header.clicked() && clicked.is_none() {
+            events.push(MessagePaintEvent::OpenForward);
+        }
         events.extend(clicked.map(MessagePaintEvent::OpenLink));
         ui.painter().galley(pos, galley, fwd_color);
         header_y += layout.header_heights.forwarded as f32;
@@ -1040,6 +1051,9 @@ fn paint_message_element_internal(
                 voice_state,
             )
         };
+        if let Some(paid) = msg.extra.paid.filter(|paid| !paid.locked) {
+            crate::history::cover_tag::paint_purchased_tag(ui.painter(), media_rect, paid.stars);
+        }
         if let Some(ev) = media_ev {
             events.push(MessagePaintEvent::Media(ev));
         }
@@ -1507,7 +1521,7 @@ fn paint_message_element_internal(
             let react_rect = hist_rect_to_egui(layout.reactions_rect, origin.x, origin.y);
             single_row_chip_rects(ui, msg, react_rect, reaction_userpics)
         };
-        if let Some(ReactionRowAction::Toggle(emoji)) = paint_reactions_row(
+        let clicked = paint_reactions_row(
             ui,
             msg,
             &chips,
@@ -1516,12 +1530,14 @@ fn paint_message_element_internal(
             colors,
             reaction_userpics,
             assets,
-        ) {
-            events.push(MessagePaintEvent::ToggleReaction {
+        );
+        events.extend(clicked.map(|clicked| match clicked {
+            ReactionRowAction::Toggle(emoji) => MessagePaintEvent::ToggleReaction {
                 msg_id: msg.id,
                 emoji,
-            });
-        }
+            },
+            ReactionRowAction::Stars => MessagePaintEvent::OpenPaidReactions(msg.id),
+        }));
     }
 
     // 5b. Inline translation, via-bot/effect badges, and channel comments footer bar.
@@ -1580,7 +1596,7 @@ fn paint_message_element_internal(
                 Sense::click(),
             );
             let comm_text = if count == 0 {
-                "Leave a comment".to_owned()
+                tg_lang::tr::lng_comments_open_none()
             } else if count == 1 {
                 "1 comment".to_owned()
             } else {
@@ -2051,7 +2067,7 @@ fn paint_link_preview_card(
         let btn_label = if lp.site_name == "Payment Receipt" {
             "View Receipt"
         } else {
-            "Pay"
+            &tg_lang::tr::lng_payments_password_submit()
         };
         let btn_rect = Rect::from_min_max(
             Pos2::new(text_x, rect.bottom() - 26.0),
@@ -2101,7 +2117,9 @@ fn paint_link_preview_card(
         let btn_label = if lp.title.is_empty() {
             format!("Unlock for {stars_amount} Stars")
         } else {
-            lp.title.replace(" ⭐", " Stars").replace("⭐", "Stars")
+            lp.title
+                .replace(" ⭐", " Stars")
+                .replace("⭐", &tg_lang::tr::lng_manage_peer_bot_balance_credits())
         };
         let btn_rect = Rect::from_min_max(
             Pos2::new(text_x, rect.bottom() - 26.0),
@@ -2236,6 +2254,8 @@ fn paint_web_page(
 
 enum ReactionRowAction {
     Toggle(String),
+    /// The box to send Stars.
+    Stars,
 }
 
 /// Private-chat reactors shown as userpics inside reaction buttons
@@ -2457,6 +2477,9 @@ fn paint_reactions_row(
 
         if resp.clicked() {
             toggled = Some(ReactionRowAction::Toggle(r.emoji.clone()));
+        } else if paid && resp.secondary_clicked() {
+            // A long press on a touch screen counts as the other button.
+            toggled = Some(ReactionRowAction::Stars);
         }
     }
     toggled

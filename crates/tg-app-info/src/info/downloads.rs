@@ -100,7 +100,7 @@ impl DownloadsSection {
                     if small_pill_button(
                         ui,
                         "dl_delete_all",
-                        "Delete All",
+                        &tg_lang::tr::lng_group_invite_context_delete_all(),
                         colors.color("attentionButtonFg"),
                         colors,
                     ) {

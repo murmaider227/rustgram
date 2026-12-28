@@ -344,7 +344,7 @@ pub trait ComposeAiBackend {
         &mut self,
         _request: ComposeRichAiRequest,
     ) -> Result<ComposeRichAiResult, String> {
-        Err("Rich message AI compose is not supported by this backend.".to_owned())
+        Err("Rich message AI compose is not available.".to_owned())
     }
 
     /// Executes Telegram's Layer-233 `messages.translateRichMessage`.
@@ -352,7 +352,7 @@ pub trait ComposeAiBackend {
         &mut self,
         _request: TranslateRichMessageRequest,
     ) -> Result<TranslateRichMessageResult, String> {
-        Err("Rich message translation is not supported by this backend.".to_owned())
+        Err("Rich message translation is not available.".to_owned())
     }
 
     /// Creates a new custom AI tone (`aicompose.createTone`).

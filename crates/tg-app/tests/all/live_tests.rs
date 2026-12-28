@@ -404,7 +404,7 @@ impl LiveTestHarness {
             .expect("wait_ready timeout")
             .expect("startup ready");
 
-        let live = LiveSession::new(Arc::clone(&runtime), 1);
+        let live = crate::common::live_session(Arc::clone(&runtime), 1);
 
         Self {
             self_uid,
@@ -1310,7 +1310,7 @@ fn live_session_over_mtproto_fake_transport() {
         (client, server_task, runtime)
     });
 
-    let mut live = LiveSession::new(Arc::clone(&runtime), 1);
+    let mut live = crate::common::live_session(Arc::clone(&runtime), 1);
 
     let dialogs = live.dialog_slice(DialogListQuery::Filter(FilterId::ALL), 0, 20);
     assert_eq!(dialogs.entries.len(), 1);
@@ -4470,6 +4470,7 @@ fn live_session_webview_backend_all_rpcs_and_instant_view() {
             url_override: Some("https://miniapp.example.org/open".to_owned()),
             fullscreen: true,
             theme_params_json: "{}".to_owned(), // empty triggers palette JSON generation
+            origin: Default::default(),
         })
         .expect("request_web_view");
     assert_eq!(launch.query_id, 77_700);

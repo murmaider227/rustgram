@@ -299,7 +299,7 @@ impl InfoWrapWidget {
     /// What the server answered since the last call. The window calls it in every frame, also while
     /// no profile is open.
     pub fn settle(&mut self, backend: &dyn InfoBackend) -> Vec<InfoWrapEvent> {
-        let mut events = Vec::new();
+        let mut events = self.gifts.settle(backend);
         for later in std::mem::take(&mut self.work_mut().running) {
             match later.poll(backend) {
                 Progress::Waiting => self.work_mut().running.push(later),

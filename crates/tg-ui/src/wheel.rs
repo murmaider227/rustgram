@@ -26,6 +26,22 @@ pub fn install_wheel_step(ctx: &egui::Context, lines: u32) {
     }
 }
 
+/// Names the trackpad as the source of exact deltas (`Ui::ElasticScroll` bounces for scrolls
+/// with a phase): `egui-winit` says so on macOS only, and egui lets no other scroll go past the
+/// end. A notch of a mouse is a line on every system and stops at the edge.
+pub fn name_trackpad(input: &mut egui::RawInput) {
+    for event in &mut input.events {
+        if let egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: source @ egui::MouseWheelSource::Unknown,
+            ..
+        } = event
+        {
+            *source = egui::MouseWheelSource::Trackpad;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use egui::{
@@ -90,5 +106,48 @@ mod tests {
     fn page_scroll_setting_is_capped() {
         assert_eq!(wheel_line_step(u32::MAX), 2000.0);
         assert_eq!(wheel_line_step(0), 0.0);
+    }
+
+    /// How far the list was past its beginning.
+    fn pulled_past_the_edge(unit: MouseWheelUnit) -> f32 {
+        let ctx = Context::default();
+        install_wheel_step(&ctx, 3);
+        let mut most = 0.0_f32;
+        let mut time = 0.0;
+        for phase in [TouchPhase::Start, TouchPhase::Move, TouchPhase::Move] {
+            time += 0.02;
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                time: Some(time),
+                events: vec![
+                    Event::PointerMoved(Pos2::new(200.0, 150.0)),
+                    Event::MouseWheel {
+                        unit,
+                        delta: Vec2::new(0.0, 30.0),
+                        phase,
+                        source: MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..RawInput::default()
+            };
+            name_trackpad(&mut input);
+            let mut out = ctx.run_ui(input, |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    let out = ScrollArea::vertical()
+                        .id_salt("edge_test")
+                        .show(ui, |ui| ui.allocate_space(Vec2::new(300.0, 10_000.0)));
+                    most = most.max(out.state.overscroll().y.abs());
+                });
+            });
+            out.textures_delta.clear();
+        }
+        most
+    }
+
+    #[test]
+    fn a_trackpad_pulls_past_the_edge_and_a_mouse_does_not() {
+        assert_eq!(pulled_past_the_edge(MouseWheelUnit::Line), 0.0);
+        assert!(pulled_past_the_edge(MouseWheelUnit::Point) > 0.0);
     }
 }

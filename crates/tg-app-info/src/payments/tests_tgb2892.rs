@@ -11,7 +11,7 @@ use tg_app_core::stand_in::theme::Palette;
 use crate::payments::{PaymentsScreen, PaymentsScreenHost};
 
 /// Stand-in sticker for every gift (repo asset), so cards show an animated sticker offline.
-struct CakeStickers;
+pub(super) struct CakeStickers;
 
 impl GiftStickerSource for CakeStickers {
     fn gift_sticker_media(&self, _document_id: u64) -> Option<StickerMedia> {
@@ -19,6 +19,11 @@ impl GiftStickerSource for CakeStickers {
             include_bytes!("../../../tg-app-history/assets/animations/cake.tgs").to_vec(),
         ))
     }
+}
+
+/// Every gift is shown as a cake from now on.
+pub(crate) fn install_cakes() {
+    install_gift_sticker_source(Arc::new(CakeStickers));
 }
 
 fn snap_dir() -> std::path::PathBuf {
@@ -120,40 +125,19 @@ fn capture_tgb2892_profile_gifts() {
             item.saved.info.sticker_document_id = tg_data::DocumentId::from_tl(2_000 + i as i64);
         }
     }
-    let page = crate::info::backend::ProfilePeerGiftsPage {
-        total_count: i32::try_from(received.len()).unwrap_or(0),
-        gifts: received,
-        collections: Vec::new(),
-    };
-    struct State {
-        page: crate::info::backend::ProfilePeerGiftsPage,
-        filter: tg_payments::star_gifts::PeerGiftsFilter,
-        selected: Option<u64>,
-    }
     let colors = tg_ui::theme::DayPalette::new();
     let mut h = Harness::builder()
         .with_size(egui::Vec2::new(392.0, 520.0))
         .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
         .renderer(tg_test_support::serialized_wgpu_renderer())
         .build_ui_state(
-            move |ui, st: &mut State| {
+            move |ui, gifts: &mut Vec<_>| {
                 ui.painter()
                     .rect_filled(ui.max_rect(), 0.0, egui::Color32::WHITE);
-                let _ = crate::info::profile_tabs::PeerGiftsSection::show(
-                    ui,
-                    tg_app_core::stand_in::types::PeerId(1),
-                    true,
-                    &mut st.filter,
-                    &mut st.selected,
-                    &st.page,
-                    &colors,
-                );
+                let owner = tg_app_core::stand_in::types::PeerId(1);
+                let _ = crate::info::peer_gifts::gift_grid(ui, owner, gifts, None, &colors);
             },
-            State {
-                page,
-                filter: tg_payments::star_gifts::PeerGiftsFilter::default(),
-                selected: None,
-            },
+            received,
         );
     for _ in 0..12 {
         h.step();

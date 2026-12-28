@@ -32,8 +32,8 @@ use tg_app_core::dialogs::backend::{
 use tg_app_core::history::backend::{
     AlbumItem, AnsweredMedia, ContactStatusBanner, DocumentAttachment, DraftMessage, ForwardHeader,
     GameAttachment, GiveawayAttachment, GiveawayResultsAttachment, HistoryMedia, HistoryMessage,
-    HistoryPeerInfo, MessageExtra, PhotoAttachment, PollAttachment, PollOption, ReplyHeader,
-    ReplyLink, ServiceAction as UiServiceAction, StickerAttachment, StoryAttachment,
+    HistoryPeerInfo, MessageExtra, PaidMediaPrice, PhotoAttachment, PollAttachment, PollOption,
+    ReplyHeader, ReplyLink, ServiceAction as UiServiceAction, StickerAttachment, StoryAttachment,
     TypingAction as HistoryTypingAction, ViaBotPeer, VideoAttachment, VideoStreamAttachment,
     VoiceAttachment, WidgetAttachment,
 };
@@ -1430,6 +1430,13 @@ pub fn reply_header_for(
                     story: None,
                 },
             );
+            let covered = session.is_media_sensitive(orig);
+            let preview_thumb = preview_thumb.map(|shown| {
+                shown.map(|mut thumb| {
+                    thumb.spoiler |= covered;
+                    thumb
+                })
+            });
             Some(ReplyHeader {
                 reply_to_msg_id: shown_id,
                 author_name,
@@ -1600,11 +1607,7 @@ pub fn message_to_history_message_with_resolvers(
         }
     });
 
-    let reactions = msg
-        .reactions
-        .as_ref()
-        .map(crate::inline_reactions::reaction_counters)
-        .unwrap_or_default();
+    let reactions = crate::inline_reactions::shown_reactions(session, msg);
 
     let is_read = session
         .history(msg.peer_id)
@@ -1704,6 +1707,16 @@ pub fn message_to_history_message_with_resolvers(
         // timer.
         no_forwards: msg.no_forwards() || msg.ttl_media_seconds().is_some(),
         restricted: msg.is_restricted(),
+        forward_post: msg
+            .forward_from
+            .as_ref()
+            .filter(|forward| {
+                let from = forward.from_id.and_then(|id| session.peer(id));
+                from.is_some_and(tg_data::Peer::is_broadcast)
+            })
+            .and_then(|forward| forward.channel_post)
+            .map(from_data_msg),
+        paid: paid_price(msg),
         recent_reactors: crate::inline_reactions::recent_reactors_for(session, msg),
         grouped_id: msg.grouped_id.filter(|&id| id != 0),
     };
@@ -1752,6 +1765,18 @@ pub fn message_to_stand_in_item(session: &Session, msg: &Message) -> MessageItem
         timestamp: format_short_time(msg.date),
         is_read: rich.is_read,
     }
+}
+
+/// What the photos and videos of `msg` cost, and whether they are bought.
+fn paid_price(msg: &Message) -> Option<PaidMediaPrice> {
+    let MessageMedia::PaidMedia(paid) = msg.media()? else {
+        return None;
+    };
+    let locked = matches!(paid.extended_media.first()?, ExtendedMedia::Preview { .. });
+    (paid.stars_amount > 0).then_some(PaidMediaPrice {
+        stars: paid.stars_amount,
+        locked,
+    })
 }
 
 struct MediaConvertCtx<'a> {
@@ -2158,24 +2183,6 @@ fn convert_message_media(
                 "paid_media:{}:{}:{}",
                 ctx.msg.peer_id.0, ctx.msg.id.0, paid.stars_amount
             );
-            let has_locked = paid
-                .extended_media
-                .iter()
-                .any(|m| matches!(m, ExtendedMedia::Preview { .. }));
-            let locked_lp = has_locked.then(|| LinkPreviewData {
-                url: paid_url.clone(),
-                site_name: "Paid Media".to_owned(),
-                title: format!("Unlock for {} ⭐", paid.stars_amount),
-                description: format!("{} paid media item(s)", paid.extended_media.len()),
-                thumb_rgb: Some(avatar_rgb_for_color_index(
-                    (paid.stars_amount.unsigned_abs() % 7) as u8,
-                )),
-                large_media: true,
-                above_text: false,
-                photo: None,
-                button: None,
-                facts: Default::default(),
-            });
             match paid.extended_media.as_slice() {
                 [] => (
                     None,
@@ -2193,10 +2200,7 @@ fn convert_message_media(
                     }),
                     Some(format!("⭐ Paid media ({} Stars)", paid.stars_amount)),
                 ),
-                [ExtendedMedia::Media(inner)] => {
-                    let (m, lp, fb) = convert_message_media(inner, ctx);
-                    (m, lp.or(locked_lp), fb)
-                }
+                [ExtendedMedia::Media(inner)] => convert_message_media(inner, ctx),
                 [
                     ExtendedMedia::Preview {
                         width,
@@ -2229,7 +2233,7 @@ fn convert_message_media(
                             size_bytes: 0,
                         })
                     };
-                    (Some(m), locked_lp, None)
+                    (Some(m), None, None)
                 }
                 many => {
                     let items: Vec<AlbumItem> = many
@@ -2239,7 +2243,7 @@ fn convert_message_media(
                             extended_media_to_album_item(em, msg_id, idx, paid.stars_amount)
                         })
                         .collect();
-                    (Some(HistoryMedia::Album(items)), locked_lp, None)
+                    (Some(HistoryMedia::Album(items)), None, None)
                 }
             }
         }
@@ -2445,11 +2449,7 @@ fn convert_message_media(
         }
         MessageMedia::VideoStream(vs) => {
             let owner = peer_display_title(ctx.session, ctx.msg.peer_id);
-            let title = if vs.rtmp_stream {
-                format!("{owner} · Live RTMP Stream")
-            } else {
-                format!("{owner} · Live Stream")
-            };
+            let title = format!("{owner} · Live Stream");
             (
                 Some(HistoryMedia::VideoStream(VideoStreamAttachment {
                     call_id: vs.call_id.0 as i64,
@@ -2844,7 +2844,8 @@ pub fn peer_to_info_profile(
             (
                 u.is_verified(),
                 u.is_premium() && session.premium_possible(),
-                (!u.phone.is_empty()).then(|| u.phone.clone()),
+                // `Info::Profile::PhoneValue`.
+                (!u.phone.is_empty()).then(|| tg_lang::countries::format_phone(&u.phone)),
                 usernames,
                 bday,
                 None,
@@ -3228,6 +3229,18 @@ pub fn message_to_viewer_media_item_at(
     viewer_media_item(session, msg, shown.first()?, now_ts)
 }
 
+/// `HistoryItem::canDelete` for a message with media.
+fn can_delete_media(session: &Session, msg: &Message) -> bool {
+    match session.peer(msg.peer_id) {
+        Some(tg_data::Peer::Channel(channel)) => {
+            let own = msg.is_outgoing() && (!msg.is_post() || channel.can_post_messages());
+            msg.id.0 != 1 && (channel.can_delete_messages() || own)
+        }
+        Some(_) => true,
+        None => msg.is_outgoing(),
+    }
+}
+
 fn viewer_media_item(
     session: &Session,
     msg: &Message,
@@ -3256,6 +3269,7 @@ fn viewer_media_item(
     );
     let allows_save = allows_forward && !paid;
     let grouped_id = msg.grouped_id.filter(|&id| id != 0).map(|id| id as i64);
+    let allows_delete = can_delete_media(session, msg);
 
     match media {
         MessageMedia::Photo(p) => {
@@ -3280,7 +3294,7 @@ fn viewer_media_item(
                 rotation_degrees: 0,
                 has_alpha: false,
                 allows_forward,
-                allows_delete: msg.is_outgoing(),
+                allows_delete,
                 allows_save,
                 local_path: None,
                 attached_stickers_media: p.has_stickers.then(|| {
@@ -3326,7 +3340,7 @@ fn viewer_media_item(
                 has_alpha: d.mime_type.eq_ignore_ascii_case("image/png")
                     || d.mime_type.eq_ignore_ascii_case("image/webp"),
                 allows_forward,
-                allows_delete: msg.is_outgoing(),
+                allows_delete,
                 allows_save,
                 local_path: None,
                 attached_stickers_media: None,
@@ -3354,7 +3368,7 @@ fn viewer_media_item(
             rotation_degrees: 0,
             has_alpha: false,
             allows_forward,
-            allows_delete: msg.is_outgoing(),
+            allows_delete,
             allows_save: false,
             local_path: None,
             attached_stickers_media: None,

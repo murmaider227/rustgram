@@ -64,7 +64,7 @@ pub struct BotIntroPreviewState {
 
 impl Default for BotIntroPreviewState {
     fn default() -> Self {
-        Self::new("Bot", None)
+        Self::new(tg_lang::tr::lng_sr_chat_bot(), None)
     }
 }
 
@@ -99,7 +99,7 @@ impl BotIntroPreviewState {
         let title_font = FontId::new(13.5, family_semibold());
         let body_font = FontId::new(13.0, family_regular());
         let title_galley = ui.painter().layout_no_wrap(
-            "What can this bot do?".to_owned(),
+            tg_lang::tr::lng_bot_description(),
             title_font,
             colors.color("windowBoldFg"),
         );
@@ -824,7 +824,7 @@ impl MusicAttachBoxState {
     #[must_use]
     pub fn to_modal(&self, id: &str) -> BoxModal {
         let send_label = if self.selected_ids.is_empty() {
-            "Send".to_owned()
+            tg_lang::tr::lng_send_button()
         } else {
             format!("Send ({})", self.selected_ids.len())
         };

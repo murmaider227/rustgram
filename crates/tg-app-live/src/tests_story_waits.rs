@@ -12,7 +12,8 @@ use super::tests_stories_channels_conformance::synthetic_photo_story_item;
 use crate::LiveSession;
 use crate::window_waits::{as_background, while_drawing};
 use tg_app_core::stories::backend::{
-    SendStoryRequest, StoriesBackend, StoryPrivacyInput, StoryUploadMedia,
+    EditStoryRequest, SendStoryRequest, StoriesBackend, StoriesPosting, StoryPrivacyInput,
+    StoryUploadMedia, UPLOAD_CANCELLED,
 };
 
 const SOON: Duration = Duration::from_secs(10);
@@ -404,4 +405,201 @@ fn a_new_reaction_stays_when_the_story_was_read_before_it() {
     assert_eq!(shown(&store), thumb("🔥"));
     server.is_slow(false);
     assert!(live.wait_stories(SOON));
+}
+
+fn me() -> DataPeerId {
+    DataPeerId::from_user(DataUserId(1))
+}
+
+type Post = tl_fns::stories::SendStory;
+type Edit = tl_fns::stories::EditStory;
+
+fn uploads(live: &LiveSession) -> Vec<(u64, bool)> {
+    let uploads = live.pending_uploads();
+    uploads.iter().map(|u| (u.id, u.failed)).collect()
+}
+
+fn new_picture(caption: &str) -> EditStoryRequest {
+    EditStoryRequest {
+        peer_id: me(),
+        story_id: 7,
+        media: Some(new_story().media),
+        media_areas: None,
+        caption: Some(tg_text::TextWithEntities::simple(caption.to_owned())),
+        privacy: None,
+    }
+}
+
+/// "Try Again" (`Api::Stories::retry`): the same story goes out once more, with the same number,
+/// and nothing else does.
+#[test]
+fn a_story_that_failed_is_posted_again() {
+    let _background = as_background();
+    let server = Server::default();
+    let mut live = session(&server);
+    server.answers::<tl_fns::upload::SaveFilePart>(&true);
+    server.refuses::<Post>(500, "RPC_CALL_FAIL");
+    let mut other = new_story();
+    other.caption = tg_text::TextWithEntities::simple("other".to_owned());
+    assert!(live.post_story(901, new_story(), NOW).is_err());
+    assert!(live.post_story(902, other, NOW).is_err());
+    assert_eq!(
+        uploads(&live),
+        [(901, true), (902, true)],
+        "each has a mark"
+    );
+    assert!(live.retry_upload(901, NOW).is_err());
+    assert_eq!(uploads(&live), [(901, true), (902, true)]);
+    server.answers::<Post>(&updates());
+    assert_eq!(live.retry_upload(901, NOW), Ok(()));
+    assert_eq!(uploads(&live), [(902, true)]);
+    let numbers: Vec<i64> = server
+        .requests::<Post>()
+        .iter()
+        .map(|bytes| Post::from_bytes(bytes).expect("decode").random_id)
+        .collect();
+    let [one, two, again, last] = numbers[..] else {
+        panic!("{numbers:?}");
+    };
+    assert!(
+        one != two && one == again && one == last,
+        "maybe posted already"
+    );
+
+    live.remove_upload(902);
+    let gone = live.retry_upload(902, NOW);
+    assert_eq!(gone, Err(UPLOAD_CANCELLED.to_owned()));
+    assert_eq!(server.times::<Post>(), 4);
+}
+
+/// An old edit that comes after a newer one would undo it, and may show the story to more people.
+#[test]
+fn a_newer_edit_ends_the_older_ones_of_the_same_story() {
+    let _background = as_background();
+    let server = Server::default();
+    let mut live = session(&server);
+    server.answers::<tl_fns::upload::SaveFilePart>(&true);
+    server.refuses::<Edit>(400, "MEDIA_INVALID");
+    let other = EditStoryRequest {
+        story_id: 8,
+        ..new_picture("other story")
+    };
+    assert!(live.post_edit(903, new_picture("old"), NOW).is_err());
+    assert!(live.post_edit(904, other, NOW).is_err());
+    server.answers::<Edit>(&updates());
+    let caption_only = EditStoryRequest {
+        media: None,
+        ..new_picture("new")
+    };
+    assert_eq!(live.post_edit(905, caption_only, NOW), Ok(()));
+    assert_eq!(uploads(&live), [(904, true)]);
+    assert!(live.retry_upload(903, NOW).is_err());
+    assert_eq!(server.times::<Edit>(), 3, "the old one is not sent");
+    assert_eq!(live.retry_upload(904, NOW), Ok(()));
+
+    // Also when the older one is still on its way.
+    server.is_slow(true);
+    let mut older = live.clone();
+    let older = std::thread::spawn(move || {
+        let _background = as_background();
+        older.post_edit(906, new_picture("old"), NOW)
+    });
+    while uploads(&live).is_empty() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut newer = live.clone();
+    let newer = std::thread::spawn(move || {
+        let _background = as_background();
+        newer.post_edit(907, new_picture("new"), NOW)
+    });
+    while uploads(&live) != [(907, false)] {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    server.is_slow(false);
+    let older = older.join().expect("no panic");
+    assert_eq!(older, Err(UPLOAD_CANCELLED.to_owned()));
+    assert_eq!(newer.join().expect("no panic"), Ok(()));
+    let last = Edit::from_bytes(server.requests::<Edit>().last().expect("sent"));
+    assert_eq!(last.expect("decode").caption.as_deref(), Some("new"));
+}
+
+/// "Stop uploading" is about one upload.
+#[test]
+fn stopping_an_upload_leaves_the_others() {
+    let _background = as_background();
+    let server = Server::default();
+    let live = session(&server);
+    server.answers::<tl_fns::upload::SaveFilePart>(&true);
+    server.answers::<Post>(&updates());
+    server.is_slow(true);
+    let post = |upload: u64| {
+        let mut live = live.clone();
+        std::thread::spawn(move || {
+            let _background = as_background();
+            let mut story = new_story();
+            story.period = Some(i32::try_from(upload).expect("small"));
+            live.post_story(upload, story, NOW)
+        })
+    };
+    let (one, two) = (post(908), post(909));
+    while uploads(&live).len() < 2 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    live.clone().remove_upload(908);
+    assert_eq!(uploads(&live), [(909, false)]);
+    server.is_slow(false);
+    let one = one.join().expect("no panic");
+    assert_eq!(one, Err(UPLOAD_CANCELLED.to_owned()));
+    assert_eq!(two.join().expect("no panic"), Ok(()));
+    assert_eq!(server.times::<Post>(), 1);
+}
+
+/// A try that ends before anything is sent leaves the story where it can be tried again.
+#[test]
+fn a_try_that_does_not_begin_keeps_the_failed_story() {
+    let _background = as_background();
+    let server = Server::default();
+    let mut live = session(&server);
+    server.answers::<tl_fns::upload::SaveFilePart>(&true);
+    server.refuses::<Post>(400, "STORIES_TOO_MUCH");
+    let mut story = new_story();
+    story.privacy.disallow_peers = vec![friend()];
+    assert!(live.post_story(910, story, NOW).is_err());
+    // The person it is hidden from is not known any more: they would see it.
+    live.write_session(|s| *s = tg_data::Session::new(DataUserId(1)));
+    assert!(live.retry_upload(910, NOW).is_err());
+    assert_eq!(server.times::<Post>(), 1, "nothing was sent");
+    assert_eq!(uploads(&live), [(910, true)]);
+}
+
+/// Stealth Mode ends by the time of the server (`base::unixtime::now`).
+#[test]
+fn stories_go_by_the_clock_of_the_server() {
+    let server = Server::default();
+    let live = session(&server);
+    let here = crate::convert::now_unix_i32();
+    server.is_ahead_by(3_600);
+    assert!((live.server_now() - here - 3_600).abs() < 5);
+}
+
+/// `AppConfig::storiesPostingAvailable`.
+#[test]
+fn stories_are_posted_only_where_the_server_lets_one() {
+    let server = Server::default();
+    let live = session(&server);
+    let me = DataPeerId::from_user(DataUserId(1));
+    let sets = |value: &str| {
+        let value = tg_api::AppConfigValue::String(value.to_owned());
+        let mut cache = live.cache.lock().expect("cache");
+        cache.app_config.insert("stories_posting".to_owned(), value);
+    };
+    assert_eq!(live.stories_posting(), StoriesPosting::Enabled);
+    assert!(live.can_post_stories_as(me) && !live.can_post_stories_as(friend()));
+    assert!(!live.can_post_stories_as(shop()), "not an administrator");
+    sets("premium");
+    assert_eq!(live.stories_posting(), StoriesPosting::Premium);
+    assert!(live.can_post_stories_as(me), "Premium is offered");
+    sets("disabled");
+    assert_eq!(live.stories_posting(), StoriesPosting::Disabled);
+    assert!(!live.can_post_stories_as(me));
 }

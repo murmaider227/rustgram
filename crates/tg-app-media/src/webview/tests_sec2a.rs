@@ -27,6 +27,7 @@ fn launch(bot_id: u64) -> WebViewLaunchInfo {
         same_origin: true,
         fullscreen: false,
         local_routes: None,
+        origin: Default::default(),
     }
 }
 

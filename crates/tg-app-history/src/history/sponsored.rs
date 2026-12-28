@@ -11,6 +11,7 @@ use egui::{Align2, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Sense, Stro
 use crate::history::theme::HistoryColors;
 
 pub use tg_app_core::core_types::dto::sponsored::*;
+use tg_app_core::user_error::UserFacingError;
 
 /// User action emitted by [`paint_sponsored_banner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +175,11 @@ pub fn paint_sponsored_banner(
 
     // Top-right small controls: "What's this?" (compact "?" at narrow), "Report", "Hide/Remove Ads"
     let full_hide_label = if is_premium { "Hide Ads" } else { "Remove Ads" };
-    let visible_hide_label = if compact { "Hide" } else { full_hide_label };
+    let visible_hide_label = if compact {
+        &tg_lang::tr::lng_translate_menu_hide()
+    } else {
+        full_hide_label
+    };
     let hide_rect = hdr.hide_rect;
     let hide_resp = ui.interact(
         hide_rect,
@@ -204,7 +209,13 @@ pub fn paint_sponsored_banner(
             Id::unique(("tg_sponsored_report", &item.random_id)),
             Sense::click(),
         );
-        rep_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Report Ad"));
+        rep_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                tg_lang::tr::lng_sponsored_menu_revenued_report(),
+            )
+        });
         if rep_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
@@ -213,11 +224,14 @@ pub fn paint_sponsored_banner(
         ui.painter().text(
             rep_rect.center(),
             Align2::CENTER_CENTER,
-            "Report",
+            tg_lang::tr::lng_report_button(),
             FontId::proportional(11.0),
             colors.sub_text_fg,
         );
-        if rep_resp.on_hover_text("Report Ad").clicked() {
+        if rep_resp
+            .on_hover_text(tg_lang::tr::lng_sponsored_menu_revenued_report())
+            .clicked()
+        {
             action = Some(SponsoredBannerAction::OpenReport(item.random_id.clone()));
         }
     }
@@ -300,7 +314,7 @@ pub fn paint_sponsored_banner(
         Sense::click(),
     );
     let cta_label = if item.button_text.is_empty() {
-        "View"
+        &tg_lang::tr::lng_community_view()
     } else {
         item.button_text.as_str()
     };
@@ -410,6 +424,14 @@ impl AboutSponsoredBoxState {
     }
 }
 
+/// `ShowPremiumPreviewBox(show, PremiumFeature::NoAds)`.
+#[must_use]
+pub fn premium_without_ads() -> UserFacingError {
+    UserFacingError::PremiumScreen {
+        referral: "no_ads".to_owned(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ReportSponsoredBox (multi-step `messages.reportSponsoredMessage`)
 // ---------------------------------------------------------------------------
@@ -453,7 +475,7 @@ impl ReportSponsoredBoxState {
     pub fn asking(random_id: Vec<u8>) -> Self {
         Self {
             random_id,
-            title: "Report Ad".to_owned(),
+            title: tg_lang::tr::lng_sponsored_menu_revenued_report(),
             options: Vec::new(),
             status_message: None,
             premium_required: false,
@@ -477,7 +499,7 @@ impl ReportSponsoredBoxState {
         match outcome {
             SponsoredReportOutcome::ChooseOption { title, options } => {
                 self.title = if title.is_empty() {
-                    "Report Ad".to_owned()
+                    tg_lang::tr::lng_sponsored_menu_revenued_report()
                 } else {
                     title
                 };
@@ -524,6 +546,8 @@ impl ReportSponsoredBoxState {
         let mut action = None;
         egui::Window::new(self.title.clone())
             .id(Id::unique("tg_report_sponsored_box"))
+            // Over the media viewer too, for the ad of a video.
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -532,7 +556,7 @@ impl ReportSponsoredBoxState {
                 if let Some(ref msg) = self.status_message {
                     ui.label(egui::RichText::new(msg).color(colors.text_fg));
                     ui.add_space(10.0);
-                    if ui.button("Close").clicked() {
+                    if ui.button(tg_lang::tr::lng_close()).clicked() {
                         action = Some(ReportSponsoredBoxAction::Close);
                     }
                     return;
@@ -553,7 +577,7 @@ impl ReportSponsoredBoxState {
                     ui.label(egui::RichText::new(error).color(colors.attention_fg));
                 }
                 ui.add_space(8.0);
-                if ui.button("Cancel").clicked() {
+                if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                     action = Some(ReportSponsoredBoxAction::Close);
                 }
             });

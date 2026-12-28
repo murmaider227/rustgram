@@ -432,7 +432,7 @@ fn window() -> Window {
         },
     )
     .expect("start the session");
-    let live = LiveSession::new(Arc::new(runtime), 1);
+    let live = crate::common::live_session(Arc::new(runtime), 1);
     live.write_session(|s| {
         let people = [(ME, "Taylor Kim"), (300, "Mira Chen"), (301, "Theo Park")];
         for (id, name) in people {

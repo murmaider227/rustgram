@@ -872,7 +872,7 @@ impl std::fmt::Display for CloudPasswordError {
             Self::SuggestSecretReset => f.write_str(
                 "Telegram Passport secret could not be decrypted and must be reset before changing the password.",
             ),
-            Self::Server(err) => write!(f, "Server error: {err}"),
+            Self::Server(err) => f.write_str(&crate::user_error::in_plain_words(err)),
         }
     }
 }
@@ -1235,7 +1235,7 @@ impl AutoDownloadSettings {
             .map(|t| t.label())
             .collect();
         if enabled.is_empty() {
-            "Disabled".to_owned()
+            tg_lang::tr::lng_settings_angle_backend_disabled()
         } else if enabled.len() == AutoDownloadType::ALL.len() {
             "All media types".to_owned()
         } else {
@@ -1251,7 +1251,7 @@ pub fn format_bytes(bytes: i64) -> String {
     const MB: i64 = 1024 * KB;
     const GB: i64 = 1024 * MB;
     if bytes <= 0 {
-        "Off".to_owned()
+        tg_lang::tr::lng_settings_ttl_after_off()
     } else if bytes >= GB {
         let gb = bytes as f64 / GB as f64;
         if (gb - gb.round()).abs() < 0.05 {
@@ -1605,19 +1605,19 @@ impl ChatFolder {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if self.include_contacts {
-            parts.push("Contacts".to_owned());
+            parts.push(tg_lang::tr::lng_menu_contacts());
         }
         if self.include_non_contacts {
-            parts.push("Non-Contacts".to_owned());
+            parts.push(tg_lang::tr::lng_filters_type_non_contacts());
         }
         if self.include_groups {
-            parts.push("Groups".to_owned());
+            parts.push(tg_lang::tr::lng_filters_type_groups());
         }
         if self.include_channels {
-            parts.push("Channels".to_owned());
+            parts.push(tg_lang::tr::lng_filters_type_channels());
         }
         if self.include_bots {
-            parts.push("Bots".to_owned());
+            parts.push(tg_lang::tr::lng_filters_type_bots());
         }
         if !self.included_peers.is_empty() {
             let n = self.included_peers.len();
@@ -1628,7 +1628,7 @@ impl ChatFolder {
             });
         }
         let mut out = if parts.is_empty() {
-            "No chats".to_owned()
+            tg_lang::tr::lng_filters_no_chats()
         } else {
             parts.join(", ")
         };
@@ -2124,11 +2124,11 @@ pub trait SettingsBackend: Send {
     }
     /// Takes that other photo away.
     fn remove_public_photo(&mut self) -> Result<(), String> {
-        Err("The public photo is not supported by this backend.".to_owned())
+        Err("The public photo is not available.".to_owned())
     }
     /// Gives chats that are there already the timer of new ones (`messages.setHistoryTTL`).
     fn set_chats_ttl(&mut self, _peers: &[i64], _seconds: i32) -> Result<(), String> {
-        Err("Timers of chats are not supported by this backend.".to_owned())
+        Err("Timers of chats are not available.".to_owned())
     }
 
     /// Returns all privacy rules keyed by [`PrivacyKey`].
@@ -2167,11 +2167,11 @@ pub trait SettingsBackend: Send {
     /// Confirms (`confirm = true`) or rejects (`confirm = false`) an unreviewed authorization
     /// (`account.changeAuthorizationSettings(confirmed = true)` / `account.resetAuthorization`).
     fn review_authorization(&mut self, _hash: u64, _confirm: bool) -> Result<bool, String> {
-        Err("Authorization review is not supported by this backend.".to_owned())
+        Err("Authorization review is not available.".to_owned())
     }
     /// Sets or clears (`None`) the user's personal channel (`account.updatePersonalChannel`).
     fn update_personal_channel(&mut self, _channel_id: Option<i64>) -> Result<bool, String> {
-        Err("Personal channel updates are not supported by this backend.".to_owned())
+        Err("Personal channel updates are not available.".to_owned())
     }
     /// Returns inactive session auto-termination TTL in days.
     fn session_ttl_days(&self) -> i32;
@@ -2295,7 +2295,7 @@ pub trait SettingsBackend: Send {
         _manager: &mut crate::core_types::emoji_sets::EmojiSetsManager,
         _set_id: i32,
     ) -> Result<usize, String> {
-        Err("Downloading cloud emoji sets is not supported by this backend.".to_owned())
+        Err("Downloading cloud emoji sets is not available.".to_owned())
     }
 
     /// Returns configured chat folders in display order.
@@ -2317,7 +2317,7 @@ pub trait SettingsBackend: Send {
         _title: &str,
         _peers: &[i64],
     ) -> Result<String, String> {
-        Err("Exporting folder invite links is not supported by this backend.".to_owned())
+        Err("Exporting folder invite links is not available.".to_owned())
     }
 
     /// Returns whether colored folder tags on chat rows are enabled (`messages.dialogFilters.tags_enabled`).
@@ -2347,7 +2347,7 @@ pub trait SettingsBackend: Send {
         _title: &str,
         _peers: &[i64],
     ) -> Result<FolderInviteLink, String> {
-        Err("Shareable folder links are not supported by this backend.".to_owned())
+        Err("Shareable folder links are not available.".to_owned())
     }
 
     /// Edits an existing shareable folder invite link (`chatlists.editExportedInvite`).
@@ -2358,12 +2358,12 @@ pub trait SettingsBackend: Send {
         _title: Option<&str>,
         _peers: Option<&[i64]>,
     ) -> Result<FolderInviteLink, String> {
-        Err("Editing folder invite links is not supported by this backend.".to_owned())
+        Err("Editing folder invite links is not available.".to_owned())
     }
 
     /// Deletes a shareable folder invite link (`chatlists.deleteExportedInvite`).
     fn delete_folder_invite_link(&mut self, _filter_id: i32, _slug: &str) -> Result<bool, String> {
-        Err("Deleting folder invite links is not supported by this backend.".to_owned())
+        Err("Deleting folder invite links is not available.".to_owned())
     }
 
     /// Checks for new chats added to a joined shareable folder (`chatlists.getChatlistUpdates`).
@@ -2487,7 +2487,7 @@ pub trait SettingsBackend: Send {
         _mime_type: &str,
         _content: &[u8],
     ) -> Result<SavedRingtone, String> {
-        Err("Uploading custom ringtones is not supported by this backend.".to_owned())
+        Err("Uploading custom ringtones is not available.".to_owned())
     }
 
     /// Returns the account's registered passkeys (`account.getPasskeys`).
@@ -2563,13 +2563,13 @@ pub trait SettingsBackend: Send {
     /// Confirms an unreviewed connected Business bot authorization
     /// (`account.confirmBotConnection`, `api_authorizations.cpp`).
     fn confirm_bot_connection(&mut self, _bot_id: i64) -> Result<bool, String> {
-        Err("Confirming bot connections is not supported by this backend.".to_owned())
+        Err("Confirming bot connections is not available.".to_owned())
     }
 
     /// Fetches the Telegram Support contact ("Ask a Question", `help.getSupport`,
     /// `settings_main.cpp`).
     fn get_support_contact(&self) -> Result<SupportContact, String> {
-        Err("Telegram Support lookup is not supported by this backend.".to_owned())
+        Err("Telegram Support lookup is not available.".to_owned())
     }
 
     /// Bulk-replaces the blocked peers or hidden-stories blocklist (`contacts.setBlocked`,
@@ -2579,7 +2579,7 @@ pub trait SettingsBackend: Send {
         _peer_ids: &[i64],
         _my_stories_from: bool,
     ) -> Result<bool, String> {
-        Err("Bulk-updating blocked peers is not supported by this backend.".to_owned())
+        Err("Bulk-updating blocked peers is not available.".to_owned())
     }
 }
 

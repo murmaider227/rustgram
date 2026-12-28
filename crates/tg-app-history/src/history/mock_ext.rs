@@ -68,6 +68,8 @@ pub struct MockSectionsData {
     pub replies: HashMap<(PeerId, MsgId), Vec<HistoryMessage>>,
     /// Forum topics per forum peer.
     pub forum_topics: HashMap<PeerId, Vec<ForumTopic>>,
+    /// Topics somebody deleted.
+    pub deleted_topics: std::collections::HashSet<(PeerId, MsgId)>,
     /// Messages inside each forum topic keyed by `(forum_peer_id, topic_root_id)`.
     pub topic_messages: HashMap<(PeerId, MsgId), Vec<HistoryMessage>>,
     /// Saved messages sublists per saved peer.
@@ -721,6 +723,7 @@ impl MockSectionsData {
             asked_for_more: std::cell::RefCell::default(),
             findable_topics: HashMap::new(),
             topic_searches: std::cell::RefCell::default(),
+            deleted_topics: Default::default(),
             reactors: HashMap::new(),
             outside: std::collections::HashSet::new(),
             no_previews: std::collections::HashSet::new(),

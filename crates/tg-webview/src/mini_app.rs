@@ -855,3 +855,66 @@ pub fn telegram_link_from_path(path_full: &str) -> Option<String> {
             .any(|c| c == '\\' || c.is_whitespace() || c.is_control());
     valid.then(|| format!("https://t.me{path_full}"))
 }
+
+/// `LocalUriRequiresUserAction`: what leads to a wallet. A page that only runs must not start a
+/// payment there.
+#[must_use]
+pub fn needs_a_click(uri: &str, wallet_bot: &str) -> bool {
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ton://") || lower.starts_with("tonsite://") || lower.starts_with("tc://")
+    {
+        return true;
+    }
+    let (name, query) = if let Some(command) = lower.strip_prefix("tg://") {
+        let end = command.find(['/', '?', '#']).unwrap_or(command.len());
+        let query = command.split_once('?').map_or("", |(_, query)| query);
+        match &command[..end] {
+            "sendgrams" => return true,
+            "resolve" => (None, query),
+            _ => return false,
+        }
+    } else {
+        let Some(path) = ["https://t.me/", "http://t.me/"]
+            .iter()
+            .find_map(|host| lower.strip_prefix(host))
+        else {
+            return false;
+        };
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let path = path.split('#').next().unwrap_or_default();
+        let path = path.trim_end_matches('/');
+        // `t.me/sendgrams?to=…` fills in a transfer.
+        if path == "sendgrams" {
+            return true;
+        }
+        // What follows the name of a bot is the name of its app.
+        let name = path.split('/').next().unwrap_or_default();
+        (Some(name.to_owned()), query)
+    };
+    let query = query.split('#').next().unwrap_or_default();
+    let params: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .filter(|(key, _)| !key.is_empty())
+        .collect();
+    let value = |key: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let others = params.iter().filter(|(key, _)| key != "domain").count();
+    let domain = name
+        .as_deref()
+        .or_else(|| value("domain"))
+        .unwrap_or_default();
+    if others == 0 && !wallet_bot.is_empty() && domain.eq_ignore_ascii_case(wallet_bot) {
+        return true;
+    }
+    // The router takes the last value where a name stands twice: any of them counts here.
+    let has = |key: &str, is_it: &dyn Fn(&str) -> bool| {
+        params.iter().any(|(k, value)| k == key && is_it(value))
+    };
+    (domain == "sendgrams" || has("domain", &|domain| domain == "sendgrams"))
+        && has("startapp", &|start| start.starts_with("tonconnect-"))
+}

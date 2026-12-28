@@ -36,14 +36,12 @@ pub const WITHDRAW_STARS_READ_ONLY: &str = "Withdraw Stars via Fragment";
 /// Withdrawal button label for bot Stars balance.
 pub const WITHDRAW_STARS_FRAGMENT: &str = "Withdraw Stars via Fragment";
 /// Notice when channel TON withdrawal is triggered without a live signed-in session.
-pub const TON_WITHDRAWAL_READ_ONLY_NOTICE: &str =
-    "Sign in to a live Telegram session to request a Fragment TON withdrawal URL.";
+pub const TON_WITHDRAWAL_READ_ONLY_NOTICE: &str = "Log in to withdraw TON via Fragment.";
 /// Notice when channel Stars withdrawal is triggered without a live signed-in session.
-pub const STARS_WITHDRAWAL_READ_ONLY_NOTICE: &str =
-    "Sign in to a live Telegram session to request a Fragment Stars withdrawal URL.";
+pub const STARS_WITHDRAWAL_READ_ONLY_NOTICE: &str = "Log in to withdraw Stars via Fragment.";
 /// Notice when bot Stars withdrawal is triggered without a live signed-in session.
 pub const BOT_WITHDRAWAL_READ_ONLY_NOTICE: &str =
-    "Sign in to a live Telegram session to withdraw bot Stars via Fragment.";
+    "Log in to withdraw the Stars of the bot via Fragment.";
 /// Prefix for the next withdrawal window date line.
 pub const NEXT_WITHDRAWAL_PREFIX: &str = "Next withdrawal window: ";
 /// Read-only status when channel ads are switched off.

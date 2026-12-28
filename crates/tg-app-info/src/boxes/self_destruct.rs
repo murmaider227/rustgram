@@ -90,7 +90,7 @@ pub fn self_destruct_days_label(days: i32) -> String {
 #[must_use]
 pub fn default_history_ttl_label(secs: i32) -> String {
     match secs {
-        0 => "Off".to_owned(),
+        0 => tg_lang::tr::lng_settings_ttl_after_off(),
         86_400 => "After 1 day".to_owned(),
         604_800 => "After 1 week".to_owned(),
         2_678_400 => "After 1 month".to_owned(),
@@ -192,8 +192,11 @@ impl SelfDestructionBoxState {
         };
         BoxModal::new(id, title)
             .width(360.0)
-            .add_button(BoxButton::default_btn("save", "Save"))
-            .add_button(BoxButton::default_btn("cancel", "Cancel"))
+            .add_button(BoxButton::default_btn(
+                "save",
+                tg_lang::tr::lng_settings_save(),
+            ))
+            .add_button(BoxButton::default_btn("cancel", tg_lang::tr::lng_cancel()))
     }
 
     /// Renders the `SelfDestructionBox` modal.
@@ -262,7 +265,7 @@ impl SelfDestructionBoxState {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if paint_accent_button(ui, "Save", colors)
+                    if paint_accent_button(ui, &tg_lang::tr::lng_settings_save(), colors)
                         && let Ok(value) = self.save(backend)
                     {
                         action = Some(SelfDestructionBoxAction::Saved {
@@ -271,7 +274,7 @@ impl SelfDestructionBoxState {
                         });
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         action = Some(SelfDestructionBoxAction::Cancelled);
                     }
                 });

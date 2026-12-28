@@ -467,7 +467,7 @@ pub trait CallsBackend {
         _peer_id: PeerId,
         _revoke: bool,
     ) -> Result<RtmpStreamInfo, String> {
-        Err("RTMP stream keys are only available in live sessions.".to_owned())
+        Err("The key of the stream is not available.".to_owned())
     }
 
     /// Whether camera and screen of a group call are captured, sent and shown.
@@ -532,14 +532,14 @@ pub trait CallsBackend {
     /// Exports a shareable speaker (`can_self_unmute = true`) or listener (`false`) invite link
     /// for the active group call (`phone.exportGroupCallInvite`, `calls_group_settings.cpp:939-974`).
     fn export_group_call_invite(&mut self, _can_self_unmute: bool) -> Result<String, String> {
-        Err("Group call invite export is only available in live sessions.".to_owned())
+        Err("The invite link is not available.".to_owned())
     }
 
     /// Invites up to N users (batched in slices of 10 per `kMaxInvitePerSlice`) to the active
     /// group call (`phone.inviteToGroupCall`, `calls_group_call.cpp:4086-4155`), returning the
     /// successfully invited peer IDs.
     fn invite_to_group_call(&mut self, _user_ids: &[PeerId]) -> Result<Vec<PeerId>, String> {
-        Err("Group call invites are only available in live sessions.".to_owned())
+        Err("Invitations are not available.".to_owned())
     }
 
     /// Saves the user's default `join_as` identity for `group_peer_id` on the server
@@ -555,13 +555,13 @@ pub trait CallsBackend {
     /// Starts a scheduled group call immediately (`phone.startScheduledGroupCall`,
     /// `calls_group_call.cpp:2262-2271`).
     fn start_scheduled_group_call(&mut self) -> Result<(), String> {
-        Err("Starting scheduled group calls is only available in live sessions.".to_owned())
+        Err("The call could not be started.".to_owned())
     }
 
     /// Subscribes or unsubscribes from start notifications for the active scheduled group call
     /// (`phone.toggleGroupCallStartSubscription`, `calls_group_call.cpp:2273-2283`).
     fn toggle_group_call_start_subscription(&mut self, _subscribed: bool) -> Result<(), String> {
-        Err("Scheduled group call subscriptions are only available in live sessions.".to_owned())
+        Err("Reminders are not available.".to_owned())
     }
 
     /// Clears the entire phone call history, optionally revoking for both sides

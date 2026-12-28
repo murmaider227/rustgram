@@ -254,6 +254,29 @@ fn topics_are_loaded_to_their_end_and_no_page_twice() {
     assert_eq!(after, before, "nothing is left to ask for");
 }
 
+/// A group muted for an hour: the hour is over, or the phone lets it sound again.
+#[test]
+fn topics_sound_again_with_their_group() {
+    let (_rpc, live, _) = forum(topics(3));
+    first_page(&live);
+    let peer = crate::convert::to_data_peer(group());
+    let muted = || {
+        let topics = live.forum_topics(group());
+        topics.iter().filter(|topic| topic.muted).count()
+    };
+    let (all, own) = (
+        live.forum_topics(group()),
+        live.forum_topics(group())[0].root_id,
+    );
+    assert_eq!((all.len(), muted()), (3, 0));
+    let own = crate::convert::to_data_msg(own);
+    live.write_session(|s| s.set_topic_muted(peer, own, Some(0), false));
+    live.write_session(|s| s.set_history_muted(peer, true));
+    assert!(wait_until(|| muted() == 2), "one is set to sound");
+    live.write_session(|s| s.set_history_muted(peer, false));
+    assert!(wait_until(|| muted() == 0));
+}
+
 #[test]
 fn a_page_of_topics_that_fails_is_asked_for_again() {
     let (rpc, live, server) = forum(topics(60));

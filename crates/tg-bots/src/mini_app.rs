@@ -420,6 +420,9 @@ pub struct MiniAppLaunchParams {
     pub write_allowed: bool,
     /// Optional reply-to message id.
     pub reply_to: Option<MsgId>,
+    /// The topic it is opened in.
+    #[serde(default)]
+    pub topic_root: Option<MsgId>,
     /// Send silently flag.
     pub silent: bool,
 }
@@ -440,6 +443,7 @@ impl MiniAppLaunchParams {
             compact: false,
             write_allowed: false,
             reply_to: None,
+            topic_root: None,
             silent: false,
         }
     }

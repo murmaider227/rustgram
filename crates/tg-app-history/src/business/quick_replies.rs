@@ -159,7 +159,7 @@ impl QuickRepliesView {
             ui,
             "/R",
             SUCCESS_GREEN,
-            "Quick Replies",
+            &tg_lang::tr::lng_business_subtitle_quick_replies(),
             "Create message presets and type /shortcut in any chat compose field to send them instantly.",
             palette,
         );
@@ -358,11 +358,11 @@ impl QuickRepliesView {
         Frame::NONE
             .inner_margin(Margin::symmetric(16, 6))
             .show(ui, |ui| {
-                subsection_title(ui, "Try Quick Replies via \"/\" in Compose", palette);
+                subsection_title(ui, "Try a quick reply", palette);
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "Type / followed by a shortcut name below to test live slash-autocomplete in chat compose.",
+                        "Type / and the name of a shortcut, as in the field of a chat.",
                     )
                     .size(11.5)
                     .color(palette.window_sub_text_fg),
@@ -471,7 +471,7 @@ impl QuickRepliesView {
                     );
                     let send_clicked = pill_button(
                         ui,
-                        "Send",
+                        &tg_lang::tr::lng_send_button(),
                         palette.window_bg_active,
                         palette.window_fg_active,
                         None,
@@ -544,7 +544,7 @@ impl QuickRepliesView {
                         let is_changing = asks.is_busy(Task::Shortcut(shortcut_id));
                         if asking_pill(
                             ui,
-                            "Delete",
+                            &tg_lang::tr::lng_box_delete(),
                             with_alpha(palette.attention_fg, 0.14),
                             palette.attention_fg,
                             None,
@@ -555,7 +555,7 @@ impl QuickRepliesView {
                         }
                         if pill_button(
                             ui,
-                            "Rename",
+                            &tg_lang::tr::lng_settings_rename_device(),
                             palette.window_bg,
                             palette.window_fg,
                             Some(palette.divider),
@@ -580,7 +580,7 @@ impl QuickRepliesView {
                         tg_ui::widgets::input_field::focus_on_open(ui, &field);
                         if asking_pill(
                             ui,
-                            "Save",
+                            &tg_lang::tr::lng_settings_save(),
                             palette.window_bg_active,
                             palette.window_fg_active,
                             None,
@@ -674,7 +674,7 @@ impl QuickRepliesView {
                                         }
                                         if pill_button(
                                             ui,
-                                            "Cancel",
+                                            &tg_lang::tr::lng_cancel(),
                                             palette.window_bg,
                                             palette.window_sub_text_fg,
                                             Some(palette.divider),
@@ -700,14 +700,14 @@ impl QuickRepliesView {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                let label = egui::RichText::new("Delete")
+                                                let label = egui::RichText::new(tg_lang::tr::lng_box_delete())
                                                     .color(palette.attention_fg);
                                                 let delete = egui::Button::new(label).small();
                                                 let is_free = !asks.is_busy(Task::Message(msg.id));
                                                 if ui.add_enabled(is_free, delete).clicked() {
                                                     delete_message(asks, shortcut_id, msg.id);
                                                 }
-                                                if ui.small_button("Edit").clicked() {
+                                                if ui.small_button(tg_lang::tr::lng_proxy_menu_edit()).clicked() {
                                                     self.editing_message =
                                                         Some((msg.id, msg.text.clone()));
                                                 }

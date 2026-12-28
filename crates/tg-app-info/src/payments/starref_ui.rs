@@ -283,7 +283,7 @@ impl StarRefView {
                                         let lbl = if entry.info.revoked {
                                             "Restore Link"
                                         } else {
-                                            "Revoke Link"
+                                            &tg_lang::tr::lng_star_ref_revoke_title()
                                         };
                                         let bg = if entry.info.revoked {
                                             SUCCESS_SURFACE
@@ -557,9 +557,9 @@ impl StarRefView {
 
                         ui.add_space(10.0);
                         let action_lbl = if is_active {
-                            "Update Affiliate Program"
+                            &tg_lang::tr::lng_star_ref_update()
                         } else {
-                            "Start Affiliate Program"
+                            &tg_lang::tr::lng_star_ref_start()
                         };
                         let colors = (PREMIUM_PURPLE, Color32::WHITE);
                         if asking_button(
@@ -593,7 +593,7 @@ impl StarRefView {
                                 ui,
                                 &self.work,
                                 "end",
-                                "End Affiliate Program",
+                                &tg_lang::tr::lng_star_ref_end(),
                                 (with_alpha(palette.attention_fg, 0.14), palette.attention_fg),
                                 None,
                             )

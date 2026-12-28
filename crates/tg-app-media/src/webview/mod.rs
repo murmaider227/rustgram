@@ -81,6 +81,8 @@ pub struct AppWebViewHost {
     iv_cache_dir: Option<PathBuf>,
     recent_events: Vec<AppWebViewEvent>,
     passcode_locked: bool,
+    /// The number of this host among those of all accounts.
+    number: u64,
 }
 
 /// The windows that open when the server has answered.
@@ -97,6 +99,8 @@ impl HasWork for Opening {
 }
 
 const APP: &str = "app";
+
+static NEXT_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Default for AppWebViewHost {
     fn default() -> Self {
@@ -142,6 +146,7 @@ impl AppWebViewHost {
             iv_cache_dir: None,
             recent_events: Vec::new(),
             passcode_locked: false,
+            number: NEXT_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -358,6 +363,7 @@ impl AppWebViewHost {
         }
         self.close_mini_app();
         let bot_id = request.bot_id;
+        let origin = request.origin.clone();
         // Its window opens at once and waits for the page.
         let bot = self.backend.known_bot(bot_id).unwrap_or_else(|| BotInfo {
             id: bot_id,
@@ -375,7 +381,10 @@ impl AppWebViewHost {
             self.backend.as_mut(),
             Asks::List,
             APP,
-            move |backend| backend.request_web_view(request),
+            move |backend| {
+                let launch = backend.request_web_view(request);
+                launch.map(|launch| WebViewLaunchInfo { origin, ..launch })
+            },
             |opening, launch| {
                 opening.app = Some(launch);
                 None
@@ -393,6 +402,7 @@ impl AppWebViewHost {
             url_override: None,
             fullscreen: false,
             theme_params_json,
+            origin: Default::default(),
         });
     }
 
@@ -456,6 +466,16 @@ impl AppWebViewHost {
         }
     }
 
+    /// Whether a window of this account is open or on its way, or an answer or a file is.
+    #[must_use]
+    pub fn has_windows(&self) -> bool {
+        self.mini_app.is_some()
+            || self.instant_view.is_some()
+            || self.waiting_view.is_some()
+            || !self.left_apps.is_empty()
+            || !self.left_downloads.is_empty()
+    }
+
     /// Drives one frame in `TgforkApp::ui`: checks shortcuts (`Ctrl+Shift+I` for sample Instant
     /// View, `Ctrl+Shift+M` for sample Mini App), syncs theme, and renders both secondary viewports.
     pub fn update_and_render(&mut self, ctx: &egui::Context, theme_mode: ThemeMode) {
@@ -464,14 +484,6 @@ impl AppWebViewHost {
             self.close_mini_app();
             return;
         }
-        self.sync_theme(theme_mode);
-        self.poll_left_downloads(ctx);
-        self.settle_left_apps(ctx);
-        self.show_opened();
-        if let Some((url, webpage_id, fragment)) = self.waiting_view.take() {
-            self.open_instant_view(&url, webpage_id, fragment.as_deref());
-        }
-
         // Developer / preview shortcuts from the main window:
         // Ctrl+Shift+I -> Open sample Instant View window
         // Ctrl+Shift+M -> Open sample Bot Mini App panel
@@ -490,10 +502,27 @@ impl AppWebViewHost {
         if open_ma {
             self.open_sample_mini_app();
         }
+        self.render_windows(ctx, theme_mode);
+    }
+
+    /// Draws the windows that are open. They stay when another account comes to the main window
+    /// (`AttachWebView` belongs to the session).
+    pub fn render_windows(&mut self, ctx: &egui::Context, theme_mode: ThemeMode) {
+        if self.passcode_locked {
+            return;
+        }
+        self.sync_theme(theme_mode);
+        self.poll_left_downloads(ctx);
+        self.settle_left_apps(ctx);
+        self.show_opened();
+        if let Some((url, webpage_id, fragment)) = self.waiting_view.take() {
+            self.open_instant_view(&url, webpage_id, fragment.as_deref());
+        }
 
         let is_night = self.theme_mode.is_night();
 
         if let Some(mut iv) = self.instant_view.take() {
+            iv.set_window_number(self.number);
             let evs = iv.show_viewport(
                 ctx,
                 &self.tg_palette,
@@ -509,6 +538,7 @@ impl AppWebViewHost {
         }
 
         if let Some(mut ma) = self.mini_app.take() {
+            ma.set_window_number(self.number);
             let evs = ma.show_viewport(
                 ctx,
                 &self.tg_palette,
@@ -600,8 +630,8 @@ mod tests {
     use tg_app_core::stand_in::theme::ThemeMode;
 
     use crate::webview::backend::{
-        AppWebViewCallbacks, AppWebViewEvent, ClipboardAccess, ExternalOpener, WebViewBackend,
-        WebViewRequest,
+        AppWebViewCallbacks, AppWebViewEvent, ClipboardAccess, ExternalOpener, MiniAppOrigin,
+        MiniAppSource, WebViewBackend, WebViewLaunchInfo, WebViewRequest,
     };
     use crate::webview::instant_view::{
         IV_ORIGIN, InstantViewWindow, evaluate_iv_navigation_policy,
@@ -682,8 +712,17 @@ mod tests {
                 url_override: None,
                 fullscreen: false,
                 theme_params_json: "{}".to_owned(),
+                origin: Default::default(),
             })
             .expect("request sample mini app");
+        // A button of the reply keyboard opened it: such a page sends data.
+        let launch = WebViewLaunchInfo {
+            origin: MiniAppOrigin {
+                source: MiniAppSource::ReplyButton,
+                ..MiniAppOrigin::default()
+            },
+            ..launch
+        };
         let win = MiniAppWindow::new(launch);
         (win, backend)
     }
@@ -1266,6 +1305,7 @@ mod tests {
                 url_override: None,
                 fullscreen: false,
                 theme_params_json: "{}".to_owned(),
+                origin: Default::default(),
             })
             .expect("launch");
         let mut ma = MiniAppWindow::with_runtime_error(launch, err.clone());

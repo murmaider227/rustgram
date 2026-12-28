@@ -235,7 +235,7 @@ fn push_chart_if_present(
     view_type: ChartViewType,
     palette: &ChartPalette,
 ) {
-    if !graph.chart.is_empty() {
+    if ChartWidgetState::may_show(graph) {
         charts.push(ChartWidgetState::new(
             title,
             graph.clone(),
@@ -392,6 +392,9 @@ impl ChannelStatsView {
             });
 
         for chart in &mut self.charts {
+            if !chart.load_points(ui.ctx(), backend, palette) {
+                continue;
+            }
             render_section_divider(ui, palette);
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(20, 6))
@@ -668,6 +671,9 @@ impl SupergroupStatsView {
             });
 
         for chart in &mut self.charts {
+            if !chart.load_points(ui.ctx(), backend, palette) {
+                continue;
+            }
             render_section_divider(ui, palette);
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(20, 6))
@@ -875,6 +881,9 @@ impl MessageStatsView {
             });
 
         for chart in &mut self.charts {
+            if !chart.load_points(ui.ctx(), backend, palette) {
+                continue;
+            }
             render_section_divider(ui, palette);
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(20, 6))

@@ -867,7 +867,7 @@ impl DraftOptionsBox {
                 ui.ctx().request_repaint_after(later);
                 return;
             }
-            SharedMediaThumb::Unavailable => {}
+            SharedMediaThumb::Covered { .. } | SharedMediaThumb::Unavailable => {}
         }
         self.paint.picture_of = Some(link.to_owned());
     }

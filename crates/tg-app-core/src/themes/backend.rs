@@ -406,7 +406,7 @@ pub trait ThemesBackend: Send + Sync {
     /// Finds a theme by the name in its link (`account.getTheme`). `THEME_FORMAT_INVALID`: it has
     /// no version for the desktop.
     fn get_theme_by_slug(&self, _slug: &str) -> Result<CloudThemeRecord, String> {
-        Err("Theme links are not supported by this backend.".to_owned())
+        Err("Theme links are not available.".to_owned())
     }
 
     /// Lists available per-chat emoji themes (`account.getChatThemes`).
@@ -474,7 +474,7 @@ pub trait ThemesBackend: Send + Sync {
 
     /// Saves (`unsave = false`) or removes (`unsave = true`) a cloud theme (`account.saveTheme`).
     fn save_theme(&self, _theme_id: u64, _access_hash: u64, _unsave: bool) -> Result<(), String> {
-        Err("Saving or removing cloud themes is not supported by this backend.".to_owned())
+        Err("Saving or removing cloud themes is not available.".to_owned())
     }
 
     /// Lists collectible unique Star Gift chat themes (`account.getUniqueGiftChatThemes`).
@@ -501,7 +501,7 @@ pub trait ThemesBackend: Send + Sync {
 
     /// Sets or resets a peer's share-card theme (`messages.setShareTheme`).
     fn set_share_theme(&self, _peer_id: i64, _theme: &ShareThemeChoice) -> Result<(), String> {
-        Err("Updating share themes is not supported by this backend.".to_owned())
+        Err("Updating share themes is not available.".to_owned())
     }
 
     /// Lists peer accent/name colors (`help.getPeerColors`).

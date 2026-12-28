@@ -109,6 +109,9 @@ pub trait DynIntroRpc: Send + Sync {
         req: tl_fns::auth::RecoverPassword,
     ) -> IntroBoxFuture<'_, InvokeResult<tl_enums::auth::Authorization>>;
 
+    /// Calls `users.getUsers` for the account itself.
+    fn users_get_self(&self) -> IntroBoxFuture<'_, InvokeResult<tl_enums::User>>;
+
     /// Calls `account.sendVerifyEmailCode`.
     fn account_send_verify_email_code(
         &self,
@@ -278,6 +281,10 @@ impl<C: RpcClient> DynIntroRpc for C {
         req: tl_fns::auth::RecoverPassword,
     ) -> IntroBoxFuture<'_, InvokeResult<tl_enums::auth::Authorization>> {
         Box::pin(Invoker::auth_recover_password(self, req))
+    }
+
+    fn users_get_self(&self) -> IntroBoxFuture<'_, InvokeResult<tl_enums::User>> {
+        Box::pin(Invoker::users_get_self(self))
     }
 
     fn account_send_verify_email_code(

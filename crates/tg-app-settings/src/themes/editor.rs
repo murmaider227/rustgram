@@ -1089,11 +1089,11 @@ impl ThemeEditorState {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
+                        if ui.button(tg_lang::tr::lng_close()).clicked() {
                             out.close_requested = true;
                         }
                         if ui
-                            .add_enabled(self.can_undo(), egui::Button::new("Undo"))
+                            .add_enabled(self.can_undo(), egui::Button::new(tg_lang::tr::lng_wnd_menu_undo()))
                             .clicked()
                             && self.undo(theme_manager)
                         {
@@ -1101,7 +1101,7 @@ impl ThemeEditorState {
                             out.toast = Some("Undid last palette edit".to_owned());
                         }
                         if ui
-                            .add_enabled(self.is_dirty(), egui::Button::new("Revert"))
+                            .add_enabled(self.is_dirty(), egui::Button::new(tg_lang::tr::lng_theme_revert()))
                             .clicked()
                         {
                             self.revert_all(theme_manager);
@@ -1251,7 +1251,7 @@ impl ThemeEditorState {
                                     if ui.add(save_btn).clicked() {
                                         do_save = true;
                                     }
-                                    if ui.button("Cancel").clicked() {
+                                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                                         do_cancel = true;
                                     }
                                     ui.label(
@@ -1332,7 +1332,7 @@ impl ThemeEditorState {
                                 ui.horizontal(|ui| {
                                     ui.checkbox(
                                         &mut self.cloud_save.tiled_background,
-                                        "Tile background",
+                                        tg_lang::tr::lng_settings_bg_tile(),
                                     );
                                     ui.checkbox(&mut self.cloud_save.export_as_png, "Encode PNG");
                                 });
@@ -1370,7 +1370,7 @@ impl ThemeEditorState {
                                         }
                                     }
                                 }
-                                if ui.button("Close").clicked() {
+                                if ui.button(tg_lang::tr::lng_close()).clicked() {
                                     self.cloud_save.open = false;
                                 }
                             });

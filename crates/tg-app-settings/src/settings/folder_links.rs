@@ -443,7 +443,7 @@ impl FolderLinksBoxState {
                             action = Some(FolderLinksAction::AddChats(chosen));
                         }
                         ui.add_space(6.0);
-                        if ui.button("Dismiss").clicked() {
+                        if ui.button(tg_lang::tr::lng_close()).clicked() {
                             self.pending_update_peers = None;
                             self.selected_update_peers.clear();
                         }
@@ -515,16 +515,22 @@ impl FolderLinksBoxState {
                                 });
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    if ui.small_button("Copy").clicked() {
+                                    if ui.small_button(tg_lang::tr::lng_mac_menu_copy()).clicked() {
                                         copy_url = Some(link.url.clone());
                                     }
-                                    if ui.small_button("Edit").clicked() {
+                                    if ui
+                                        .small_button(tg_lang::tr::lng_proxy_menu_edit())
+                                        .clicked()
+                                    {
                                         edit_link = Some(link.clone());
                                     }
                                     let awaiting = self.confirm_delete_slug.as_deref()
                                         == Some(link.slug.as_str());
-                                    let del_lbl =
-                                        if awaiting { "Confirm Delete" } else { "Delete" };
+                                    let del_lbl = if awaiting {
+                                        "Confirm Delete"
+                                    } else {
+                                        &tg_lang::tr::lng_box_delete()
+                                    };
                                     if ui
                                         .small_button(
                                             egui::RichText::new(del_lbl)
@@ -620,9 +626,9 @@ impl FolderLinksBoxState {
                     let all_selected = !contacts.is_empty()
                         && contacts.iter().all(|c| selected_peers.contains(&c.id));
                     let toggle_lbl = if all_selected {
-                        "Deselect All"
+                        &tg_lang::tr::lng_filters_by_link_deselect()
                     } else {
-                        "Select All"
+                        &tg_lang::tr::lng_mac_menu_select_all()
                     };
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(82.0, 20.0), Sense::click());
                     if resp.hovered() {

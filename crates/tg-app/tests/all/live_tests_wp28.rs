@@ -218,7 +218,7 @@ fn make_live_session() -> (LiveSession, FakeRpcClient, PeerId) {
         s.upsert_user(peer_user, PeerUpdateFlags::empty());
     });
 
-    let live = LiveSession::new(Arc::new(runtime), 1);
+    let live = crate::common::live_session(Arc::new(runtime), 1);
     (live, client, PeerId::from_user(peer_uid.0))
 }
 

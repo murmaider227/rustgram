@@ -188,6 +188,7 @@ impl WebViewBackend for MockWebViewBackend {
             fullscreen: request.fullscreen,
             same_origin: false,
             local_routes,
+            origin: Default::default(),
         })
     }
 

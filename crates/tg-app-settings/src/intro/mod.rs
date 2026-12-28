@@ -36,7 +36,7 @@ mod tests_login_work;
 mod screenshots;
 
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Align, Frame, Layout, Margin, Pos2, RichText, Ui, Vec2};
 use tg_api::error::{ApiError, LoginErrorKind};
@@ -49,6 +49,8 @@ use tg_api::types::ApiCredentials;
 use tg_data::TimeId;
 use tg_lang::{hardcoded, tr};
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
+use tg_ui::tg_style::st;
+use tg_ui::widgets::buttons::IconButton;
 use tokio::sync::broadcast;
 
 use crate::intro::code::{CodeDeliveryKind, CodeStepAction, CodeStepState};
@@ -63,7 +65,8 @@ use crate::intro::qr::{QrStepAction, QrStepState};
 use crate::intro::signup::{SignupStepAction, SignupStepState};
 use crate::intro::start::{StartStepAction, StartStepState};
 use crate::intro::style::{
-    CoverTransition, INTRO_COVER_HEIGHT, INTRO_STEP_WIDTH, TgforkIconCache, paint_intro_cover,
+    CoverTransition, INTRO_COVER_HEIGHT, INTRO_NEXT_TOP, INTRO_STEP_WIDTH, TgforkIconCache,
+    link_button, paint_intro_cover,
 };
 use tg_app_core::core_types::window_types::{SlideAnimation, SlideDirection};
 use tg_app_core::stand_in::backend::Backend;
@@ -160,6 +163,10 @@ impl Invoker for IntroInvokerHandle {
         req: tl_fns::auth::RecoverPassword,
     ) -> InvokeResult<tl_enums::auth::Authorization> {
         self.0.auth_recover_password(req).await
+    }
+
+    async fn users_get_self(&self) -> InvokeResult<tl_enums::User> {
+        self.0.users_get_self().await
     }
 
     async fn account_send_verify_email_code(
@@ -456,6 +463,9 @@ pub enum IntroAction {
     SignedIn(AuthUser),
     /// User clicked the top-right Settings button (opens proxy/connection settings).
     OpenSettings,
+    /// Back from the first page of a second login: to the account that was open before
+    /// (`Data::accountBeforeIntro`).
+    LeaveLogin,
 }
 
 /// Maps `tg_api::LoginErrorKind` to the localized `tg-lang` phrase matching tdesktop `intro/`.
@@ -521,6 +531,10 @@ pub struct IntroWidget {
     cover_transition: Option<CoverTransition>,
     /// Start step view state.
     pub start: StartStepState,
+    /// There are other accounts, see [`Self::begin_second_login`].
+    is_second_login: bool,
+    /// When its QR code was asked for the last time.
+    first_qr_asked: Option<Instant>,
     /// Phone step view state (country picker + phone formatting).
     pub phone: PhoneStepState,
     /// Code step view state (segmented digit input + call timer).
@@ -647,6 +661,8 @@ impl IntroWidget {
             slide_animation: None,
             cover_transition: None,
             start: StartStepState::new(),
+            is_second_login: false,
+            first_qr_asked: None,
             phone: PhoneStepState::new("US"),
             code: CodeStepState::new(),
             password: PasswordStepState::new(),
@@ -1083,6 +1099,36 @@ impl IntroWidget {
         self.login.step_stack_len() > 0 && self.current_step().has_back()
     }
 
+    /// This is a login next to other accounts: it opens with the QR code (`EnterPoint::Qr`), not
+    /// with the welcome page, and its first page leads back to them.
+    pub fn begin_second_login(&mut self) {
+        self.is_second_login = true;
+    }
+
+    /// Whether "Back" leaves the login: there is only the welcome page before this one.
+    fn back_leaves(&self) -> bool {
+        self.is_second_login
+            && !self.work.changes_password()
+            && (self.current_step() == IntroStep::Start
+                || (self.current_step().has_back()
+                    && self.stack_kinds.last() == Some(&IntroStep::Start)))
+    }
+
+    /// Asks for the QR code of a second login: no page comes before it.
+    fn ask_for_first_qr(&mut self, now: Instant, ctx: &egui::Context) {
+        const AGAIN: Duration = Duration::from_secs(5);
+        let is_due = self
+            .first_qr_asked
+            .is_none_or(|at| now.saturating_duration_since(at) >= AGAIN);
+        if self.current_step() == IntroStep::Start && self.work.is_free() {
+            if is_due {
+                self.first_qr_asked = Some(now);
+                self.send(LoginRequest::StartQr, now, ctx);
+            }
+            ctx.request_repaint_after(AGAIN);
+        }
+    }
+
     /// Resets the intro wizard back to the welcome screen (e.g. after logout).
     pub fn reset(&mut self) {
         self.work = login_work::LoginQueue::default();
@@ -1415,6 +1461,10 @@ impl IntroWidget {
             self.send(LoginRequest::QrUpdates(updates), now, ui.ctx());
         }
 
+        if self.is_second_login {
+            self.ask_for_first_qr(now, ui.ctx());
+        }
+
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, palette.window_bg);
 
@@ -1433,16 +1483,19 @@ impl IntroWidget {
 
         // Evaluate cover animation (`Intro::Widget::_coverShownAnimation`)
         let step = self.current_step();
-        let cover_vis = if let Some(cov) = &self.cover_transition {
+        let has_cover = step.has_cover() && !self.is_second_login;
+        let cover_vis = if self.is_second_login {
+            0.0
+        } else if let Some(cov) = &self.cover_transition {
             let v = cov.visibility(now);
             if cov.is_finished(now) {
                 self.cover_transition = None;
-                if step.has_cover() { 1.0 } else { 0.0 }
+                if has_cover { 1.0 } else { 0.0 }
             } else {
                 ui.ctx().request_repaint();
                 v
             }
-        } else if step.has_cover() {
+        } else if has_cover {
             1.0
         } else {
             0.0
@@ -1462,8 +1515,12 @@ impl IntroWidget {
             || self.signup.photo_picker_open
             || self.signup.terms_modal != crate::intro::signup::TermsModalState::Closed
             || self.unconfirmed_auth_denied.is_some();
-        let can_back = self.can_go_back();
+        let leaves = self.back_leaves();
+        let can_back = leaves || self.can_go_back();
         if can_back && !modal_open && tg_ui::over::back_here(ui.ctx()) {
+            if leaves {
+                return Some(IntroAction::LeaveLogin);
+            }
             self.go_back();
             return None;
         }
@@ -1485,24 +1542,7 @@ impl IntroWidget {
                         ui.place(place, egui::Spinner::new().size(18.0).color(color));
                     }
                     ui.horizontal(|ui| {
-                        if can_back {
-                            let back_btn = ui.add(
-                                egui::Button::new(
-                                    RichText::new(format!("\u{2190}  {}", tr::lng_go_back()))
-                                        .size(13.5)
-                                        .color(palette.window_active_text_fg),
-                                )
-                                .frame(false),
-                            );
-                            if back_btn.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if back_btn.clicked() {
-                                self.go_back();
-                            }
-                        }
-
-                        if !step.has_cover() {
+                        if !has_cover {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let settings_btn = ui.add(
                                     egui::Button::new(
@@ -1525,9 +1565,28 @@ impl IntroWidget {
                 });
         });
 
+        if can_back {
+            let style = &st::intro_back_button;
+            let size = Vec2::new(style.width.scaled() as f32, style.height.scaled() as f32);
+            let corner = Pos2::new(rect.left(), rect.top() + controls_top);
+            let place = egui::Rect::from_min_size(corner, size);
+            let back = ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+                IconButton::from_tg_style(style, palette)
+                    .accessible_name(tr::lng_go_back())
+                    .show(ui)
+            });
+            if back.inner.clicked() {
+                if leaves {
+                    emitted = Some(IntroAction::LeaveLogin);
+                } else {
+                    self.go_back();
+                }
+            }
+        }
+
         // Centered step card (`st::introStepWidth = 380px`).
         let card_width = INTRO_STEP_WIDTH.min(rect.width() - 40.0).max(260.0);
-        let top_margin = if step.has_cover() {
+        let top_margin = if has_cover {
             (INTRO_COVER_HEIGHT * cover_vis + 26.0).max(40.0)
         } else if step == IntroStep::Qr {
             ((rect.height() - 420.0) * 0.45).max(54.0)
@@ -1540,7 +1599,7 @@ impl IntroWidget {
             Vec2::new(card_width, (rect.height() - top_margin - 20.0).max(260.0)),
         );
 
-        let inner_width = if step.has_cover() {
+        let inner_width = if has_cover {
             card_width
         } else {
             card_width.min(300.0)
@@ -1579,6 +1638,20 @@ impl IntroWidget {
     fn render_active_step(&mut self, ui: &mut Ui, width: f32, now: Instant, palette: &Palette) {
         let ctx = ui.ctx().clone();
         match self.login.step().clone() {
+            // The QR code of a second login is on its way: the phone number can be typed already.
+            LoginStep::Start { .. } if self.is_second_login => {
+                ui.add_space(INTRO_NEXT_TOP);
+                ui.vertical_centered(|ui| {
+                    if !self.error.is_empty() {
+                        let error = RichText::new(&self.error).color(palette.attention_fg);
+                        ui.label(error);
+                        ui.add_space(12.0);
+                    }
+                    if link_button(ui, &tr::lng_intro_qr_phone(), palette).clicked() {
+                        self.switch_to_phone();
+                    }
+                });
+            }
             LoginStep::Start { .. } => {
                 if let Some(act) = self.start.show(ui, width, palette) {
                     match act {
@@ -1926,7 +1999,7 @@ fn tl_user_to_auth_user(user: &tl_types::User, phone_state: &PhoneStepState) -> 
             .clone()
             .unwrap_or_else(|| "demo_account".to_owned()),
         phone: phone_display,
-        bio: "Local offline Rustgram session.".to_owned(),
+        bio: "An account for a look around.".to_owned(),
         initials,
         avatar_rgb: [0x40, 0xA7, 0xE3],
     }
@@ -2331,6 +2404,43 @@ mod tests {
             .set_reset_behavior(FakeResetBehavior::Immediate);
         rst.reset_account(now).expect("reset transitions to SignUp");
         assert_eq!(rst.current_step(), IntroStep::SignUp);
+    }
+
+    /// The new password is set, but the answer gets lost: "Save" once more asks the server what holds
+    /// instead of calling the used code a wrong one.
+    #[test]
+    fn a_new_password_whose_answer_was_lost_is_not_a_wrong_code() {
+        for new_password in [Some("a new one"), None] {
+            let now = Instant::now();
+            let mut intro = IntroWidget::new();
+            intro.switch_to_phone();
+            intro
+                .submit_phone(&format!("+{TEST_PHONE_2FA}"), now)
+                .expect("send code");
+            intro.submit_code(TEST_CODE_2FA, now).expect("enter 2FA");
+            intro.request_password_recovery(now).expect("the letter");
+            intro
+                .submit_recovery_code(TEST_2FA_RECOVERY_CODE, now)
+                .expect("the code is right");
+            let new = new_password.map(|password| NewCloudPassword {
+                password: password.to_owned(),
+                hint: String::new(),
+            });
+            intro.fake_rpc().expect("offline").lose_next_recovery();
+            assert!(intro.complete_password_recovery(new.clone(), now).is_err());
+            assert_eq!(intro.current_step(), IntroStep::Password);
+            intro
+                .complete_password_recovery(new, now)
+                .expect("the server has it already");
+            assert!(matches!(
+                intro.login_step(),
+                LoginStep::Authorized {
+                    password_recovered: true,
+                    ..
+                }
+            ));
+            assert_eq!(intro.fake_rpc().expect("offline").recoveries().len(), 1);
+        }
     }
 
     /// `SignupWidget` has no Back: the code is used, and the name that was typed would be lost.

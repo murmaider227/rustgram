@@ -38,6 +38,12 @@ pub(super) struct FieldFocus {
 }
 
 impl HistoryWidget {
+    /// Whether something is selected in the messages: Ctrl+C and Delete are for them.
+    #[must_use]
+    pub fn selects_messages(&self) -> bool {
+        self.list().has_selection()
+    }
+
     /// Whether a menu outside of the chat is open: it has the keys.
     pub const fn set_menu_elsewhere(&mut self, open: bool) {
         self.menu_elsewhere = open;

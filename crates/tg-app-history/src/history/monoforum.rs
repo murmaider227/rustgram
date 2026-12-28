@@ -78,10 +78,10 @@ pub fn paint_suggested_post_card(
     );
     y += 18.0;
 
-    let price_str = data
-        .price
-        .as_ref()
-        .map_or_else(|| "Free".to_owned(), SuggestedPrice::format_label);
+    let price_str = data.price.as_ref().map_or_else(
+        tg_lang::tr::lng_suggest_action_price_free,
+        SuggestedPrice::format_label,
+    );
     let time_str = format_suggest_schedule_date(data.schedule_date);
     ui.painter().text(
         Pos2::new(left, y),
@@ -116,7 +116,11 @@ pub fn paint_suggested_post_card(
             Vec2::new(btn_w, btn_h),
         );
 
-        let accept_label = if is_admin { "Approve" } else { "Accept" };
+        let accept_label = if is_admin {
+            "Approve"
+        } else {
+            &tg_lang::tr::lng_suggest_action_accept()
+        };
         let accept_resp = ui.interact(
             accept_rect,
             Id::unique(("tg_suggest_accept", msg_id.0)),
@@ -145,7 +149,13 @@ pub fn paint_suggested_post_card(
             Id::unique(("tg_suggest_decline", msg_id.0)),
             Sense::click(),
         );
-        decline_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Decline"));
+        decline_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                tg_lang::tr::lng_suggest_action_decline(),
+            )
+        });
         if decline_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -154,7 +164,7 @@ pub fn paint_suggested_post_card(
         ui.painter().text(
             decline_rect.center(),
             Align2::CENTER_CENTER,
-            "Decline",
+            tg_lang::tr::lng_suggest_action_decline(),
             FontId::proportional(11.5),
             colors.attention_fg,
         );
@@ -167,7 +177,13 @@ pub fn paint_suggested_post_card(
             Id::unique(("tg_suggest_change", msg_id.0)),
             Sense::click(),
         );
-        edit_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Change"));
+        edit_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                tg_lang::tr::lng_auction_change_button(),
+            )
+        });
         if edit_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -176,7 +192,7 @@ pub fn paint_suggested_post_card(
         ui.painter().text(
             edit_rect.center(),
             Align2::CENTER_CENTER,
-            "Change",
+            tg_lang::tr::lng_auction_change_button(),
             FontId::proportional(11.5),
             colors.text_fg,
         );
@@ -225,10 +241,10 @@ pub fn paint_suggest_options_bar(
         SuggestMode::Change => "Suggest Changes",
         SuggestMode::Publish => "Schedule Publication",
     };
-    let price_text = options
-        .price
-        .as_ref()
-        .map_or_else(|| "Free".to_owned(), SuggestedPrice::format_label);
+    let price_text = options.price.as_ref().map_or_else(
+        tg_lang::tr::lng_suggest_action_price_free,
+        SuggestedPrice::format_label,
+    );
     let date_text = format_suggest_schedule_date(options.schedule_date);
     let subtitle = format!("{price_text}  •  {date_text}");
 
@@ -441,7 +457,7 @@ impl SuggestOptionsBoxState {
                         ui,
                         "tg_suggest_cur_stars",
                         self.currency == SuggestedCurrency::Stars,
-                        "Telegram Stars",
+                        &tg_lang::tr::lng_credits_summary_title(),
                         12.5,
                         colors.text_fg,
                         sel_bg,
@@ -532,7 +548,7 @@ impl SuggestOptionsBoxState {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         action = Some(SuggestOptionsBoxAction::Cancelled);
                     }
                     if ui.button("Save Offer").clicked() {
@@ -621,14 +637,17 @@ impl DeclineSuggestBoxState {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         action = Some(DeclineSuggestBoxAction::Cancelled);
                     }
                     if self.is_busy {
                         let ui_colors = colors.ui_colors();
                         tg_app_info::boxes::waits::show_waiting_button(ui, &ui_colors);
                     } else if ui
-                        .button(egui::RichText::new("Decline").color(colors.attention_fg))
+                        .button(
+                            egui::RichText::new(tg_lang::tr::lng_suggest_action_decline())
+                                .color(colors.attention_fg),
+                        )
                         .clicked()
                     {
                         let trimmed = self.reason.trim();
@@ -776,7 +795,9 @@ impl MonoforumSectionWidget {
         ui.scope_builder(egui::UiBuilder::new().max_rect(top_rect), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.add_space(10.0);
-                if tg_app_core::ui_icons::back_button(ui, "Back").clicked() {
+                if tg_app_core::ui_icons::back_button(ui, &tg_lang::tr::lng_create_group_back())
+                    .clicked()
+                {
                     if self.active_sublist.is_some() {
                         self.active_sublist = None;
                     } else {

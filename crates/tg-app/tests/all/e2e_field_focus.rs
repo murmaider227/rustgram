@@ -49,6 +49,15 @@ fn history(app: &mut App) -> &mut HistoryWidget {
     controller.main_widget_mut().history_mut()
 }
 
+fn dialogs(app: &mut App) -> &mut tg_app_info::dialogs::widget::DialogsPanel {
+    app.state_mut().controller.main_widget_mut().dialogs_mut()
+}
+
+/// The search of the open chat, in the column with the list of chats.
+fn chat_search_open(app: &mut App) -> bool {
+    dialogs(app).searches_in_chat()
+}
+
 fn field(app: &mut App) -> String {
     history(app).compose_mut().text.clone()
 }
@@ -160,6 +169,56 @@ fn a_chat_found_with_the_keys_takes_the_keyboard_from_the_search() {
     step_frames(&mut app, 3);
     assert_eq!(history(&mut app).active_peer(), session_peers::USER_THEO);
     writes(&mut app, "hello");
+}
+
+/// The search of one chat is open while another one is on screen: a date is one of the first.
+#[test]
+fn a_date_of_the_searched_chat_opens_that_chat() {
+    let mut app = app();
+    open(&mut app, session_peers::GROUP_CORE);
+    press_key(&mut app, Modifiers::COMMAND, Key::F);
+    step_frames(&mut app, 4);
+    let session = app.state_mut().controller.session_mut().expect("session");
+    session.show_peer_history(
+        session_peers::USER_THEO,
+        tg_app::window::section::SectionShow::clear_stack(),
+        MsgId::SHOW_AT_UNREAD,
+    );
+    step_frames(&mut app, 4);
+    assert_eq!(history(&mut app).active_peer(), session_peers::USER_THEO);
+    app.get_by_label(&tg_lang::tr::lng_sr_search_date()).click();
+    step_frames(&mut app, 4);
+    assert_eq!(history(&mut app).active_peer(), session_peers::GROUP_CORE);
+    let calendar = history(&mut app).calendar_chat();
+    assert_eq!(calendar, Some(session_peers::GROUP_CORE));
+}
+
+/// Ctrl+F in the open chat, a word, and back out of it.
+#[test]
+fn escape_leaves_the_search_in_a_chat_in_two_steps() {
+    let mut app = app();
+    open(&mut app, session_peers::USER_THEO);
+    writes(&mut app, "draft");
+    press_key(&mut app, Modifiers::COMMAND, Key::F);
+    step_frames(&mut app, 4);
+    type_text(&mut app, "tea");
+    step_frames(&mut app, 3);
+    assert_eq!(search(&mut app), "tea");
+    press_key(&mut app, Modifiers::NONE, Key::Escape);
+    step_frames(&mut app, 3);
+    assert_eq!(search(&mut app), "");
+    assert!(chat_search_open(&mut app), "only the word is gone");
+    // The search keeps the keyboard.
+    type_text(&mut app, "cup");
+    step_frames(&mut app, 3);
+    assert_eq!(search(&mut app), "cup");
+    for _ in 0..2 {
+        press_key(&mut app, Modifiers::NONE, Key::Escape);
+        step_frames(&mut app, 3);
+    }
+    assert!(!chat_search_open(&mut app));
+    assert_eq!(history(&mut app).active_peer(), session_peers::USER_THEO);
+    assert_eq!(field(&mut app), "draft");
 }
 
 #[test]
@@ -301,7 +360,7 @@ fn the_search_in_the_chat_has_the_keyboard_until_it_closes() {
     writes(&mut app, "a");
     press_key(&mut app, Modifiers::COMMAND, Key::F);
     step_frames(&mut app, 3);
-    assert!(history(&mut app).is_chat_search_open());
+    assert!(chat_search_open(&mut app));
     type_text(&mut app, "zz");
     // A click among the messages leaves the search its keyboard.
     let at = beside_messages(&mut app);
@@ -309,9 +368,14 @@ fn the_search_in_the_chat_has_the_keyboard_until_it_closes() {
     step_frames(&mut app, 2);
     type_text(&mut app, "y");
     assert_eq!(field(&mut app), "a");
+    assert_eq!(dialogs(&mut app).search_query, "zzy");
+    // The words go first (`Widget::cancelSearch`).
     press_key(&mut app, Modifiers::NONE, Key::Escape);
     step_frames(&mut app, 2);
-    assert!(!history(&mut app).is_chat_search_open());
+    assert!(chat_search_open(&mut app) && search(&mut app).is_empty());
+    press_key(&mut app, Modifiers::NONE, Key::Escape);
+    step_frames(&mut app, 2);
+    assert!(!chat_search_open(&mut app));
     assert_eq!(history(&mut app).active_peer(), session_peers::USER_THEO);
     writes(&mut app, "b");
 }

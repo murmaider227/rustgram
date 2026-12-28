@@ -370,7 +370,10 @@ impl EmojiUserpicBoxState {
         BoxModal::new(id, "Emoji Avatar Builder")
             .width(st::box_wide_width.0 as f32)
             .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
-            .add_button(BoxButton::default_btn("save_emoji_userpic", "Set Photo"))
+            .add_button(BoxButton::default_btn(
+                "save_emoji_userpic",
+                tg_lang::tr::lng_profile_set_photo_button(),
+            ))
     }
 
     /// Renders the circular avatar preview, gradient stop editor, and emoji picker grid.

@@ -156,7 +156,7 @@ pub fn render_collectibles(
 
     // Header navigation bar.
     ui.horizontal(|ui| {
-        if tg_app_core::ui_icons::back_button(ui, "Back").clicked() {
+        if tg_app_core::ui_icons::back_button(ui, &tg_lang::tr::lng_create_group_back()).clicked() {
             state.clear_transfer_forms();
             outcome = CollectiblesOutcome::Back;
         }
@@ -335,7 +335,7 @@ fn render_nfts_tab(
                             }
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         state.pending_nft_quote = None;
                     }
                 });
@@ -571,7 +571,7 @@ fn render_nfts_tab(
                 ui.text_edit_singleline(&mut state.nft_recipient_input);
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Optional comment")
+                    RichText::new(tg_lang::tr::lng_wallet_send_comment_optional())
                         .size(12.0)
                         .color(palette.window_sub_text_fg),
                 );
@@ -679,7 +679,7 @@ fn render_jettons_tab(
                             }
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         state.pending_jetton_quote = None;
                     }
                 });
@@ -734,7 +734,7 @@ fn render_jettons_tab(
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Send").clicked() {
+                        if ui.small_button(tg_lang::tr::lng_send_button()).clicked() {
                             state.selected_jetton_wallet = Some(token.wallet_address.clone());
                             state.jetton_amount_input.clear();
                             state.error = None;
@@ -793,7 +793,7 @@ fn render_jettons_tab(
                 ui.text_edit_singleline(&mut state.jetton_amount_input);
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Optional comment")
+                    RichText::new(tg_lang::tr::lng_wallet_send_comment_optional())
                         .size(12.0)
                         .color(palette.window_sub_text_fg),
                 );
@@ -870,7 +870,7 @@ fn render_receipt_card(
                     ui.ctx().copy_text(receipt.message_hash_hex.clone());
                     *outcome = CollectiblesOutcome::Toast("Message hash copied".to_owned());
                 }
-                if ui.button("Done").clicked() {
+                if ui.button(tg_lang::tr::lng_box_done()).clicked() {
                     state.clear_transfer_forms();
                 }
             });

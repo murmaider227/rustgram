@@ -526,9 +526,7 @@ impl BackgroundPreviewState {
                         if self.cloud_synced {
                             format!("Background applied for {peer_name} (for both)")
                         } else {
-                            format!(
-                                "Background applied for {peer_name} (sync for both requires MTProto)"
-                            )
+                            format!("Background applied for {peer_name}, only for you")
                         }
                     } else {
                         format!("Background applied for {peer_name}")
@@ -1055,7 +1053,7 @@ impl BackgroundPickerState {
                             }
                             Err(err) => {
                                 out.toast = Some(format!(
-                                    "Could not load background ({err}). Check the file path and try again."
+                                    "The background could not be loaded. Is it a picture? ({err})"
                                 ));
                             }
                         }

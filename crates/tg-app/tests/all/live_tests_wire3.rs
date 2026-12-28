@@ -200,7 +200,7 @@ fn make_live_session(self_phone: Option<&str>) -> (LiveSession, Wire3FakeRpc, Pe
         s.upsert_user(peer_user, PeerUpdateFlags::empty());
     });
 
-    let live = LiveSession::new(Arc::new(runtime), 1);
+    let live = crate::common::live_session(Arc::new(runtime), 1);
     (live, client, PeerId::from_user(peer_uid.0))
 }
 
@@ -478,7 +478,12 @@ fn wire3_location_picker_falls_back_to_help_get_nearest_dc_country_with_no_geo_p
         }),
     );
 
-    // First call invokes `help.getNearestDc` and caches `"JP"`.
+    // The first call asks `help.getNearestDc` in the background, and `"JP"` is kept.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while live.default_location_country_iso2().is_none() {
+        assert!(std::time::Instant::now() < deadline, "no answer came");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     assert_eq!(live.default_location_country_iso2().as_deref(), Some("JP"));
     assert_eq!(
         client

@@ -185,7 +185,7 @@ fn make_live_session() -> (LiveSession, FakeRpcClient, PeerId) {
         );
     });
 
-    let live = LiveSession::new(runtime, 1);
+    let live = crate::common::live_session(runtime, 1);
     (live, fake, PeerId::from_user(friend_uid.0))
 }
 

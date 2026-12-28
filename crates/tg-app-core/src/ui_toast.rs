@@ -2,6 +2,7 @@
 //! they are shown in.
 
 use egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Vec2};
+use tg_ui::toast::NoteQueue;
 
 /// `st::defaultToast`: margins, padding and the widest note.
 pub const MARGIN: f32 = 13.0;
@@ -19,6 +20,53 @@ pub fn max_width(available: f32) -> f32 {
 #[must_use]
 pub fn max_text_width(available: f32) -> f32 {
     (max_width(available) - 2.0 * PADDING_X).max(1.0)
+}
+
+/// Notes of a chat or a window: those of one moment are shown one after the other, each for its own
+/// time ([`NoteQueue`]).
+#[derive(Debug, Clone, Default)]
+pub struct Notes(NoteQueue<Note>);
+
+#[derive(Debug, Clone)]
+struct Note {
+    text: String,
+    seconds: f64,
+}
+
+impl PartialEq for Note {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Notes {
+    /// Shows `text` for `seconds`; `now` is in seconds too.
+    pub fn show(&mut self, text: String, seconds: f64, now: f64) {
+        self.0.show(Note { text, seconds }, now);
+    }
+
+    /// [`Self::show`] for a note about a payment: it is never dropped.
+    pub fn show_payment(&mut self, text: String, seconds: f64, now: f64) {
+        self.0.show_payment(Note { text, seconds }, now);
+    }
+
+    /// What is on screen now.
+    pub fn at(&mut self, now: f64) -> Option<&str> {
+        let note = self.0.at(now, |note| note.seconds)?;
+        Some(&note.text)
+    }
+
+    /// The note that came last, on screen or still to come.
+    #[must_use]
+    pub fn last(&self) -> Option<&str> {
+        self.0.last().map(|note| note.text.as_str())
+    }
+
+    /// How long that one is shown.
+    #[must_use]
+    pub fn last_seconds(&self) -> Option<f64> {
+        self.0.last().map(|note| note.seconds)
+    }
 }
 
 /// How long `text` is shown, in seconds: the time to read it, 2.6 to 8. tdesktop has no rule, its callers

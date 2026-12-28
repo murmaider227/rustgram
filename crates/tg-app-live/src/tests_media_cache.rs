@@ -1110,13 +1110,10 @@ fn convert_all_message_media_variants() {
     );
     let hm = message_to_history_message(&session, &paid_locked);
     assert!(matches!(hm.media, Some(HistoryMedia::Photo(ref p)) if p.file_name.contains("50")));
-    assert_eq!(
-        hm.extra
-            .link_preview
-            .as_ref()
-            .map(|lp| lp.site_name.as_str()),
-        Some("Paid Media")
-    );
+    // The price is on the media itself, as in tdesktop, and not on a card below it.
+    let price = hm.extra.paid.expect("the price");
+    assert!(price.locked && price.stars == 50);
+    assert!(hm.extra.link_preview.is_none());
 
     // PaidMedia (multi-item -> Album)
     let paid_album = mk(

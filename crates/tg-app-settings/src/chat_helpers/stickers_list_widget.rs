@@ -531,6 +531,9 @@ pub struct StickersListWidget {
     active_group: Option<usize>,
     mood_icons: MoodIconCache,
     confirm_remove_set: Option<StickerSetId>,
+    /// Icons moved out of the footer by the wheel, and the set they were moved for.
+    footer_scroll: super::custom_emoji_sets::FooterScroll,
+    footer_shows: Option<StickerSetId>,
     settings_requested: bool,
     /// The lists as read last.
     reads: StickerReads,
@@ -1709,13 +1712,31 @@ impl StickersListWidget {
         }
 
         let searching = !self.effective_query().is_empty();
+        let mut view = footer_rect;
+        view.min.x = settings_slot.right();
+        let wide = footer_slot_rect(footer_rect, icons.len() + 1).left() - view.left();
+        if self.footer_shows != self.active_set_id {
+            self.footer_shows = self.active_set_id;
+            let at = icons
+                .iter()
+                .position(|icon| Some(icon.set_id) == self.active_set_id);
+            if let Some(at) = at {
+                let icon = footer_slot_rect(footer_rect, at + 1).translate(-view.min.to_vec2());
+                self.footer_scroll
+                    .reveal(icon.left(), icon.right(), view.width());
+            }
+        }
+        let moved = self.footer_scroll.follow(ui, view, wide);
+        let footer_rect = footer_rect.translate(Vec2::new(-moved, 0.0));
+        let unclipped = ui.clip_rect();
+        ui.set_clip_rect(unclipped.intersect(view));
         for (idx, icon) in icons.iter().enumerate() {
             let slot_rect = footer_slot_rect(footer_rect, idx + 1);
-            if slot_rect.right() > footer_rect.right() {
-                break;
+            if !slot_rect.intersects(view) {
+                continue;
             }
             let resp = ui.interact(
-                slot_rect,
+                slot_rect.intersect(view),
                 ui.make_persistent_id(("tg_sticker_footer", idx, icon.set_id.0)),
                 Sense::click(),
             );
@@ -1766,6 +1787,7 @@ impl StickersListWidget {
                 self.jump_to_set(icon.set_id);
             }
         }
+        ui.set_clip_rect(unclipped);
     }
 }
 

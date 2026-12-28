@@ -25,7 +25,7 @@ use tokio::sync::broadcast;
 
 use tg_app::dialogs::filters_menu::SIDEBAR_MENU_BUTTON_HEIGHT;
 use tg_app::history::backend::HistoryBackend;
-use tg_app::live::{LiveActiveWorkspace, LiveSession};
+use tg_app::live::LiveActiveWorkspace;
 use tg_app::stand_in::settings::ShellSettings;
 use tg_app::stand_in::types::PeerId;
 use tg_app::window::main_menu::MAIN_MENU_COVER_HEIGHT;
@@ -510,7 +510,7 @@ impl LiveWindowTestState {
             .expect("wait_ready timeout")
             .expect("startup ready");
 
-        let mut live_session = LiveSession::new(Arc::clone(&runtime), 1);
+        let mut live_session = crate::common::live_session(Arc::clone(&runtime), 1);
 
         // Verify LiveSession exposes itself as BotsBackend via HistoryBackend.
         assert!(

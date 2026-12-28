@@ -7,6 +7,7 @@ use tg_app_core::history::backend::SendPlace;
 use tg_app_core::history::pending_sends::SendAction;
 use tg_app_core::history::sections_model::{CreatePollRequest, PollMessageExtras};
 use tg_app_core::info::backend::SavedMusicTrack;
+use tg_app_core::webview::backend::MiniAppSource;
 
 use super::compose::ComposeMode;
 use super::compose_extras::RecordedVoice;
@@ -81,6 +82,20 @@ impl HistoryWidget {
         self.open_place
             .as_ref()
             .map_or(SendPlace::chat(self.active_peer), |open| open.place)
+    }
+
+    /// An app of the attachment menu opens for this chat, its topic and the answer the field is
+    /// about to write (`WebViewContext::action`).
+    pub(super) fn attach_app_origin(&self, chat: PeerId) -> MiniAppOrigin {
+        let topic = match self.field_place().thread {
+            ThreadKey::Topic { topic_root_id, .. } => Some(topic_root_id.0),
+            _ => None,
+        };
+        MiniAppOrigin {
+            topic_root: topic,
+            reply_to: self.compose.reply_target().0.map(|id| id.0),
+            ..MiniAppOrigin::in_chat(MiniAppSource::AttachMenu, chat)
+        }
     }
 
     /// Everything the field says about a message that is not its text (`prepareSendAction`).
@@ -960,6 +975,8 @@ impl HistoryWidget {
                             url: Some(url),
                             start_param: None,
                             confirm_open: true,
+                            origin: MiniAppOrigin::in_chat(MiniAppSource::BotMenu, peer_id)
+                                .with_text(text),
                         });
                     }
                 },

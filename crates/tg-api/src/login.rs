@@ -373,6 +373,22 @@ pub struct LoginStateMachine {
     code_settings: tl_types::CodeSettings,
     last_srp_id_invalid_at: Option<Instant>,
     qr_request_in_flight: bool,
+    /// A new password was sent and no answer came: the server may have it.
+    recovery_unsure: bool,
+}
+
+/// What a login whose answer got lost would have answered: the server knows this program as the
+/// account from then on.
+async fn authorized_already<I: Invoker>(invoker: &I) -> Option<tl_enums::auth::Authorization> {
+    let user = invoker.users_get_self().await.ok()?;
+    let authorization = tl_types::auth::Authorization {
+        setup_password_required: false,
+        otherwise_relogin_days: None,
+        tmp_sessions: None,
+        future_auth_token: None,
+        user,
+    };
+    Some(tl_enums::auth::Authorization::Authorization(authorization))
 }
 
 impl LoginStateMachine {
@@ -389,6 +405,7 @@ impl LoginStateMachine {
             code_settings: code_settings_desktop_default(),
             last_srp_id_invalid_at: None,
             qr_request_in_flight: false,
+            recovery_unsure: false,
         }
     }
 
@@ -402,6 +419,7 @@ impl LoginStateMachine {
             code_settings: code_settings_desktop_default(),
             last_srp_id_invalid_at: None,
             qr_request_in_flight: false,
+            recovery_unsure: false,
         }
     }
 
@@ -1060,10 +1078,30 @@ impl LoginStateMachine {
             new_settings,
         };
 
-        let auth = invoker
-            .auth_recover_password(request)
-            .await
-            .map_err(map_invocation_login_error)?;
+        let mut auth = None;
+        if self.recovery_unsure {
+            auth = authorized_already(invoker).await;
+        }
+        let auth = match auth {
+            Some(auth) => auth,
+            None => match invoker.auth_recover_password(request).await {
+                Ok(auth) => auth,
+                Err(err) => {
+                    // The code is used once: after an answer that got lost it is a wrong one,
+                    // although the password was set.
+                    let refused =
+                        matches!(&err, InvocationError::Rpc(rpc) if rpc.code < 500 && rpc.code > 0);
+                    let done = if refused && self.recovery_unsure {
+                        authorized_already(invoker).await
+                    } else {
+                        None
+                    };
+                    self.recovery_unsure = !refused;
+                    done.ok_or_else(|| map_invocation_login_error(err))?
+                }
+            },
+        };
+        self.recovery_unsure = false;
         self.finish_authorization(invoker, auth, phone, phone_hash, true)
             .await?;
         Ok(&self.step)

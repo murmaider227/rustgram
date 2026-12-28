@@ -25,7 +25,7 @@ use tg_app::live::widgets::{
     widget_storage_flush_live, widget_storage_height_live, widget_storage_prune_expired_live,
     widget_storage_read_live, widget_storage_set_height_live, widget_storage_write_live,
 };
-use tg_app::live::{ErasedRpcClient, LiveRuntimeBridge, LiveSession};
+use tg_app::live::{ErasedRpcClient, LiveRuntimeBridge};
 use tg_app::settings::advanced::{AdvancedState, render_advanced_section};
 use tg_app::settings::backend::{PasskeyHybridQrStatus, SettingsBackend};
 use tg_app::settings::codes::DebugOptions;
@@ -521,7 +521,8 @@ struct ConnectedWalletFixture {
 
 fn setup_connected_live_wallet(emulation: Option<EmulationResult>) -> ConnectedWalletFixture {
     let dir = tempfile::tempdir().expect("tempdir");
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
         .expect("tokio rt");
@@ -562,6 +563,9 @@ fn setup_connected_live_wallet(emulation: Option<EmulationResult>) -> ConnectedW
     backend
         .handle_ton_connect_link(&link)
         .expect("queue connect link");
+    backend
+        .wait_ton_connect_link(std::time::Duration::from_secs(10))
+        .expect("the app says who it is");
     let card = backend.approve_ton_connect().expect("approve connect");
     assert_eq!(card.dapp_client_id, dapp_kp.client_id());
 
@@ -897,7 +901,7 @@ fn widgets_live_disk_storage_and_meter_verdicts_enforce_budget() {
     rpc.wait_for_pinned_request();
     rpc.clear_recorded();
 
-    let live = LiveSession::new(runtime.clone(), 701);
+    let live = crate::common::live_session(runtime.clone(), 701);
     let session_arc = runtime.session();
     let peer_id = PeerId(bot_peer.0);
     let msg_id = MsgId(42);

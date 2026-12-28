@@ -2434,6 +2434,13 @@ impl InfoBackend for MockBackend {
             .toggle_peer_gift_saved(peer_id, msg_id, saved_id, unsave)
     }
 
+    fn with_profile_gifts(
+        &mut self,
+        ask: &mut dyn FnMut(&mut dyn tg_app_core::info::peer_gifts::ProfileGifts),
+    ) {
+        ask(&mut self.profile_extras);
+    }
+
     fn peer_saved_music(
         &self,
         peer_id: PeerId,

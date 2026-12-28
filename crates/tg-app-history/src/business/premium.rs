@@ -79,7 +79,7 @@ impl PremiumSettingsView {
         if let Some(plan) = snapshot.premium_plans.get(self.selected_plan) {
             format!("Telegram Premium • {} / month", plan.price_per_month)
         } else {
-            "Subscribe to Telegram Premium".to_owned()
+            tg_lang::tr::lng_lastseen_premium_button()
         }
     }
 
@@ -111,7 +111,7 @@ impl PremiumSettingsView {
         ui.painter().text(
             Pos2::new(hero_rect.center().x, hero_rect.top() + 84.0),
             Align2::CENTER_CENTER,
-            "Telegram Premium",
+            tg_lang::tr::lng_premium_summary_title(),
             FontId::proportional(20.0),
             Color32::WHITE,
         );
@@ -284,14 +284,14 @@ impl PremiumSettingsView {
                         ui.painter().text(
                             Pos2::new(hdr.right() - 104.0, hdr.center().y),
                             Align2::RIGHT_CENTER,
-                            "Free",
+                            tg_lang::tr::lng_premium_free(),
                             FontId::proportional(11.5),
                             palette.window_sub_text_fg,
                         );
                         ui.painter().text(
                             Pos2::new(hdr.right() - 4.0, hdr.center().y),
                             Align2::RIGHT_CENTER,
-                            "Premium",
+                            tg_lang::tr::lng_premium(),
                             FontId::proportional(11.5),
                             PREMIUM_PURPLE,
                         );
@@ -394,7 +394,7 @@ impl PremiumSettingsView {
                         ui.painter().text(
                             badge.center(),
                             Align2::CENTER_CENTER,
-                            "NEW",
+                            tg_lang::tr::lng_premium_summary_new_badge(),
                             FontId::proportional(9.0),
                             Color32::WHITE,
                         );
@@ -647,7 +647,7 @@ impl PremiumLimitsView {
                         ui.painter().text(
                             Pos2::new(left_rect.left() + 10.0, left_rect.center().y),
                             Align2::LEFT_CENTER,
-                            "Free",
+                            tg_lang::tr::lng_premium_free(),
                             FontId::proportional(12.0),
                             palette.window_sub_text_fg,
                         );
@@ -661,7 +661,7 @@ impl PremiumLimitsView {
                         ui.painter().text(
                             Pos2::new(right_rect.left() + 10.0, right_rect.center().y),
                             Align2::LEFT_CENTER,
-                            "Premium",
+                            tg_lang::tr::lng_premium(),
                             FontId::proportional(12.0),
                             Color32::WHITE,
                         );
@@ -779,7 +779,7 @@ impl PremiumLimitsView {
                                             |ui| {
                                                 if asking_pill(
                                                     ui,
-                                                    "Revoke",
+                                                    &tg_lang::tr::lng_group_invite_context_revoke(),
                                                     with_alpha(palette.attention_fg, 0.14),
                                                     palette.attention_fg,
                                                     None,
@@ -985,8 +985,14 @@ impl EmojiStatusView {
                             save_status(asks, next, done.to_owned());
                         }
                         if let Some(prev) = self.previous_status.clone()
-                            && pill_button(ui, "Undo", SUCCESS_SURFACE, SUCCESS_GREEN, None)
-                                .clicked()
+                            && pill_button(
+                                ui,
+                                &tg_lang::tr::lng_wnd_menu_undo(),
+                                SUCCESS_SURFACE,
+                                SUCCESS_GREEN,
+                                None,
+                            )
+                            .clicked()
                         {
                             snapshot.emoji_status = prev.clone();
                             self.previous_status = None;

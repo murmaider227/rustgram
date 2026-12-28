@@ -158,6 +158,18 @@ pub struct BotEarnBundle {
     pub affiliate_allowed: bool,
 }
 
+/// Which transactions of a Stars history are listed (`Api::CreditsHistory`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StarsHistoryKind {
+    /// All of them.
+    #[default]
+    All,
+    /// What came in.
+    Incoming,
+    /// What went out.
+    Outgoing,
+}
+
 /// What the statistics are about: decides which screens exist for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatsPeerKind {
@@ -219,11 +231,33 @@ pub trait StatsBackend: Send + Sync {
     /// Loads the next paginated slice of boosts or gifts for `token`.
     fn load_more_boosts(&self, token: &BoostsOffsetToken) -> Result<BoostsListSlice, String>;
 
+    /// The same with the names of the people on that page.
+    fn load_more_boosters(
+        &self,
+        token: &BoostsOffsetToken,
+    ) -> Result<(BoostsListSlice, BTreeMap<u64, PeerDisplayInfo>), String> {
+        self.load_more_boosts(token)
+            .map(|slice| (slice, BTreeMap::new()))
+    }
+
     /// Loads channel TON + Stars monetization overview, charts, and transaction history.
     fn channel_earn(&self) -> Result<ChannelEarnBundle, String>;
 
     /// Loads the next paginated slice of channel TON earn history.
     fn load_more_channel_earn_history(&self, token: &str) -> Result<EarnHistorySlice, String>;
+
+    /// Loads the next page of the Stars history of the chosen channel or bot
+    /// (`payments.getStarsTransactions`).
+    fn load_more_stars_history(
+        &self,
+        _kind: StarsHistoryKind,
+        _token: &str,
+    ) -> Result<EarnHistorySlice, String> {
+        Ok(EarnHistorySlice {
+            all_loaded: true,
+            ..EarnHistorySlice::default()
+        })
+    }
 
     /// Loads bot Stars monetization overview, chart, and filtered history slices.
     fn bot_earn(&self) -> Result<BotEarnBundle, String>;
@@ -257,13 +291,13 @@ pub trait StatsBackend: Send + Sync {
         _amount: Option<i64>,
         _password: &str,
     ) -> Result<String, String> {
-        Err("Revenue withdrawals are read-only in demo mode.".to_owned())
+        Err("Withdrawals are not available.".to_owned())
     }
 
     /// Toggles sponsored messages restriction on the target channel
     /// (`channels.restrictSponsoredMessages`, `api_earn.cpp`).
     fn restrict_sponsored_messages(&self, _restricted: bool) -> Result<(), String> {
-        Err("Sponsored messages toggle is not supported by this backend.".to_owned())
+        Err("Sponsored messages toggle is not available.".to_owned())
     }
 }
 

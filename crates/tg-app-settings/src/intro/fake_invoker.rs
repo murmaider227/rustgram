@@ -175,6 +175,10 @@ struct FakeServerInner {
     pending_setup_email: Option<String>,
     /// Hint of the password set by each `auth.recoverPassword`; `None` left the account without.
     recoveries: Vec<Option<String>>,
+    /// The account this program is after `auth.recoverPassword`.
+    recovered: Option<tl_enums::User>,
+    /// The next `auth.recoverPassword` is done, and its answer gets lost.
+    loses_recovery: bool,
     /// Count of `auth.cancelCode` invocations (verified by tests).
     cancel_code_calls: u32,
     /// Whether `auth.finishPasskeyLogin` should require 2FA (`SESSION_PASSWORD_NEEDED`).
@@ -216,6 +220,8 @@ impl FakeServerInner {
             next_password_error: None,
             pending_setup_email: None,
             recoveries: Vec::new(),
+            recovered: None,
+            loses_recovery: false,
             cancel_code_calls: 0,
             passkey_require_2fa: false,
             next_passkey_error: None,
@@ -390,6 +396,13 @@ impl FakeRpcClient {
         }
     }
 
+    /// The next new password is set, but nobody hears of it.
+    pub fn lose_next_recovery(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.loses_recovery = true;
+        }
+    }
+
     /// The hint of the password set by each `auth.recoverPassword`; `None` for no password.
     #[must_use]
     pub fn recoveries(&self) -> Vec<Option<String>> {
@@ -541,6 +554,13 @@ impl FakeRpcClient {
             tl_fns::auth::RecoverPassword::CONSTRUCTOR_ID => {
                 let req = decode_req::<tl_fns::auth::RecoverPassword>(request_bytes)?;
                 self.handle_recover_password(req).map(|r| r.to_bytes())
+            }
+            tl_fns::users::GetUsers::CONSTRUCTOR_ID => {
+                let g = self.inner.lock().map_err(|_| InvocationError::Dropped)?;
+                let user = g.recovered.clone().ok_or_else(|| {
+                    InvocationError::Rpc(RpcError::new(401, "AUTH_KEY_UNREGISTERED"))
+                })?;
+                Ok(vec![user].to_bytes())
             }
             tl_fns::account::SendVerifyEmailCode::CONSTRUCTOR_ID => {
                 let req = decode_req::<tl_fns::account::SendVerifyEmailCode>(request_bytes)?;
@@ -919,7 +939,8 @@ impl FakeRpcClient {
         req: tl_fns::auth::RecoverPassword,
     ) -> Result<tl_enums::auth::Authorization, InvocationError> {
         let mut g = self.inner.lock().map_err(|_| InvocationError::Dropped)?;
-        if req.code.trim() != TEST_2FA_RECOVERY_CODE {
+        // The code counts once.
+        if req.code.trim() != TEST_2FA_RECOVERY_CODE || g.recovered.is_some() {
             return Err(InvocationError::Rpc(RpcError::new(400, "CODE_INVALID")));
         }
         let mut hint = None;
@@ -944,7 +965,14 @@ impl FakeRpcClient {
             hint = new.hint;
         }
         g.recoveries.push(hint);
-        Ok(g.demo_authorization(TEST_PHONE_2FA, "Recovered", Some("Account".to_owned())))
+        let answer = g.demo_authorization(TEST_PHONE_2FA, "Recovered", Some("Account".to_owned()));
+        if let tl_enums::auth::Authorization::Authorization(done) = &answer {
+            g.recovered = Some(done.user.clone());
+        }
+        if std::mem::take(&mut g.loses_recovery) {
+            return Err(InvocationError::Dropped);
+        }
+        Ok(answer)
     }
 
     fn handle_send_verify_email_code(

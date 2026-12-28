@@ -122,13 +122,9 @@ pub enum LayerAction {
     RestartWithScale(i32),
 }
 
-/// Ephemeral toast notification displayed near the bottom center.
-#[derive(Debug, Clone)]
-pub struct Toast {
-    /// Message text.
-    pub text: String,
-    /// Expiration timestamp.
-    pub expires_at: Instant,
+/// How long a note of the window is there: 3 seconds, a long one until it is read.
+fn seconds_of(note: &str) -> f64 {
+    tg_app_core::ui_toast::seconds(note).max(3.0)
 }
 
 /// Manages the main-menu overlay flag, modal box stack, and toasts.
@@ -136,7 +132,9 @@ pub struct Toast {
 pub struct LayerStack {
     main_menu_open: bool,
     boxes: Vec<ModalBox>,
-    toast: Option<Toast>,
+    notes: tg_app_core::ui_toast::Notes,
+    /// The times of the notes count from the first one.
+    first_note: Option<Instant>,
     live_mode: bool,
 }
 
@@ -221,25 +219,36 @@ impl LayerStack {
         )
     }
 
-    /// Shows a transient toast notification for 3 seconds, a long one until it is read.
+    /// Shows a note; several of the same moment come one after the other.
     pub fn show_toast(&mut self, text: impl Into<String>) {
-        let Some(text) = tg_app_core::user_error::visible_toast_text(text.into()) else {
-            return;
-        };
-        let seconds = tg_app_core::ui_toast::seconds(&text).max(3.0);
-        self.toast = Some(Toast {
-            text,
-            expires_at: tg_app_core::clock::now() + Duration::from_secs_f64(seconds),
-        });
+        if let Some(text) = tg_app_core::user_error::visible_toast_text(text.into()) {
+            let now = self.now();
+            let seconds = seconds_of(&text);
+            self.notes.show(text, seconds, now);
+        }
+    }
+
+    /// [`Self::show_toast`] for a note about a payment: other notes do not push it out.
+    pub fn show_payment_toast(&mut self, text: impl Into<String>) {
+        if let Some(text) = tg_app_core::user_error::visible_toast_text(text.into()) {
+            let now = self.now();
+            let seconds = seconds_of(&text);
+            self.notes.show_payment(text, seconds, now);
+        }
+    }
+
+    /// Seconds since the first note.
+    fn now(&mut self) -> f64 {
+        let now = tg_app_core::clock::now();
+        let first = *self.first_note.get_or_insert(now);
+        now.saturating_duration_since(first).as_secs_f64()
     }
 
     /// Shows `text` as is, skipping the raw-error filter: renders of the old behaviour only.
     #[cfg(test)]
     pub(crate) fn show_raw_toast_for_test(&mut self, text: impl Into<String>) {
-        self.toast = Some(Toast {
-            text: text.into(),
-            expires_at: tg_app_core::clock::now() + Duration::from_secs(3),
-        });
+        let now = self.now();
+        self.notes.show(text.into(), 3.0, now);
     }
 
     /// The top-most modal box, if any.
@@ -248,10 +257,10 @@ impl LayerStack {
         self.boxes.last()
     }
 
-    /// Returns the text of the currently active toast notification, if any.
+    /// The note that came last, on screen or still to come.
     #[must_use]
     pub fn toast_text(&self) -> Option<&str> {
-        self.toast.as_ref().map(|t| t.text.as_str())
+        self.notes.last()
     }
 
     /// Renders any active modal box and toast over the main window.
@@ -330,33 +339,24 @@ impl LayerStack {
             }
         }
 
-        // Render active toast if unexpired.
-        let now = tg_app_core::clock::now();
-        if let Some(toast) = &self.toast {
-            if now >= toast.expires_at {
-                self.toast = None;
-            } else {
-                Area::new(Id::unique("tg_toast"))
-                    .order(Order::Tooltip)
-                    .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -28.0))
-                    .interactable(false)
-                    .show(ctx, |ui| {
-                        Frame::NONE
-                            .fill(egui::Color32::from_rgba_unmultiplied(30, 35, 42, 232))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(16, 10))
-                            .show(ui, |ui| {
-                                let window = ctx.content_rect().width();
-                                ui.set_max_width(tg_app_core::ui_toast::max_text_width(window));
-                                ui.label(
-                                    RichText::new(&toast.text)
-                                        .size(13.0)
-                                        .color(egui::Color32::WHITE),
-                                );
-                            });
-                    });
-                ctx.request_repaint_after(Duration::from_millis(120));
-            }
+        let now = self.now();
+        if let Some(note) = self.notes.at(now) {
+            Area::new(Id::unique("tg_toast"))
+                .order(Order::Tooltip)
+                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -28.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(30, 35, 42, 232))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(16, 10))
+                        .show(ui, |ui| {
+                            let window = ctx.content_rect().width();
+                            ui.set_max_width(tg_app_core::ui_toast::max_text_width(window));
+                            ui.label(RichText::new(note).size(13.0).color(egui::Color32::WHITE));
+                        });
+                });
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
 
         action
@@ -431,22 +431,11 @@ fn render_modal_box(
 
     match modal {
         ModalBox::ConfirmLogout => {
+            // `Window::ShowLogoutConfirmation`.
             ui.label(
-                RichText::new(strings.menu_logout())
-                    .size(17.0)
-                    .strong()
-                    .color(palette.window_bold_fg),
-            );
-            ui.add_space(10.0);
-            let logout_prompt = if live_mode {
-                "Are you sure you want to log out of your Telegram account?"
-            } else {
-                "Are you sure you want to log out of the local mock session?"
-            };
-            ui.label(
-                RichText::new(logout_prompt)
+                RichText::new(tg_lang::tr::lng_sure_logout())
                     .size(13.5)
-                    .color(palette.window_sub_text_fg),
+                    .color(palette.window_fg),
             );
             ui.add_space(18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -766,7 +755,7 @@ fn render_modal_box(
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Save")
+                            RichText::new(tg_lang::tr::lng_settings_save())
                                 .strong()
                                 .color(palette.window_active_text_fg),
                         )
@@ -785,8 +774,11 @@ fn render_modal_box(
                     ui.add_space(10.0);
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Disable").color(palette.attention_fg))
-                                .frame(false),
+                            egui::Button::new(
+                                RichText::new(tg_lang::tr::lng_manage_messages_ttl_disable())
+                                    .color(palette.attention_fg),
+                            )
+                            .frame(false),
                         )
                         .clicked()
                     {

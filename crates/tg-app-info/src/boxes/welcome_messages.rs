@@ -239,7 +239,10 @@ impl WelcomeMessagesSectionWidget {
 
         // Top bar
         ui.horizontal(|ui| {
-            if show_back_button && tg_app_core::ui_icons::back_button(ui, "Back").clicked() {
+            if show_back_button
+                && tg_app_core::ui_icons::back_button(ui, &tg_lang::tr::lng_create_group_back())
+                    .clicked()
+            {
                 action = Some(WelcomeMessagesAction::Back);
             }
             ui.label(
@@ -253,7 +256,11 @@ impl WelcomeMessagesSectionWidget {
                     .color(colors.color("windowSubTextFg")),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.messages.is_empty() && ui.small_button("Delete All").clicked() {
+                if !self.messages.is_empty()
+                    && ui
+                        .small_button(tg_lang::tr::lng_welcome_messages_delete_all())
+                        .clicked()
+                {
                     self.ask_change(Some("Deleted all welcome messages"), Self::delete_all);
                 }
             });
@@ -322,11 +329,11 @@ impl WelcomeMessagesSectionWidget {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.small_button("Delete").clicked() {
+                                            if ui.small_button(tg_lang::tr::lng_box_delete()).clicked() {
                                                 let id = item.id;
                                                 self.ask_change(None, move |state, backend| state.delete_one(id, backend));
                                             }
-                                            if ui.small_button("Edit").clicked() {
+                                            if ui.small_button(tg_lang::tr::lng_proxy_menu_edit()).clicked() {
                                                 self.begin_edit(item.id);
                                             }
                                         },
@@ -365,9 +372,9 @@ impl WelcomeMessagesSectionWidget {
                         .hint_text("Write a welcome message..."),
                 );
                 let btn_label = if self.editing_id.is_some() {
-                    "Save"
+                    &tg_lang::tr::lng_settings_save()
                 } else {
-                    "Add"
+                    &tg_lang::tr::lng_contact_add()
                 };
                 if ui.button(btn_label).clicked() {
                     self.ask_change(None, Self::submit_compose);

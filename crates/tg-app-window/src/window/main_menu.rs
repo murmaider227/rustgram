@@ -821,7 +821,9 @@ fn paint_unread_pill(
 
 fn account_row(ui: &mut Ui, width: f32, acc: &MainMenuAccountItem, palette: &Palette) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
-    let accessible_label = if acc.unread_count > 0 {
+    // `MakeAccountButton`: no number beside the account that is on screen, its chats have them.
+    let has_unread = acc.unread_count > 0 && !acc.is_active;
+    let accessible_label = if has_unread {
         format!("{} ({} unread)", acc.name, acc.unread_count)
     } else {
         acc.name.clone()
@@ -866,7 +868,7 @@ fn account_row(ui: &mut Ui, width: f32, acc: &MainMenuAccountItem, palette: &Pal
         name_color,
     );
 
-    if acc.unread_count > 0 {
+    if has_unread {
         paint_unread_pill(
             ui.painter(),
             Pos2::new(rect.right() - 16.0, rect.center().y),

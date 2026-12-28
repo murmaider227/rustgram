@@ -497,11 +497,14 @@ impl ProxyFormDraft {
 
     /// Parses `self.link_input` via [`tg_transport::ProxyData::from_link`] and populates form fields.
     pub fn apply_link(&mut self) -> Result<TransportProxyData, String> {
-        let parsed = TransportProxyData::from_link(&self.link_input)
-            .map_err(|e| format!("Invalid proxy link: {e}"))?;
+        let parsed = TransportProxyData::from_link(&self.link_input).map_err(|e| {
+            tg_app_core::user_error::in_plain_words(&format!(
+                "This is not the link of a proxy: {e}"
+            ))
+        })?;
         let status = parsed.status();
         if status != ProxyStatus::Valid {
-            return Err(format!("Proxy link validation failed: {status:?}"));
+            return Err("This is not the link of a proxy.".to_owned());
         }
         let core = transport_to_core_proxy(&parsed);
         self.proxy_type = core.proxy_type;
@@ -544,9 +547,11 @@ impl ProxyFormDraft {
         match tp.status() {
             ProxyStatus::Valid => Ok(core),
             ProxyStatus::IncorrectSecret => {
-                Err("MTProto secret looks incorrect (check hex/base64url prefix).".to_owned())
+                Err("The secret of this proxy is not right.".to_owned())
             }
-            ProxyStatus::Unsupported => Err("Unsupported proxy secret format.".to_owned()),
+            ProxyStatus::Unsupported => {
+                Err("The secret of this proxy is of an unknown kind.".to_owned())
+            }
             ProxyStatus::Invalid => {
                 Err("Enter a valid server host, port, and credentials/secret.".to_owned())
             }
@@ -1147,7 +1152,9 @@ pub fn render_advanced_section(
                         out.toast = Some("Opened Windows Startup Apps settings.".to_owned());
                     }
                     Err(err) => {
-                        out.toast = Some(format!("Couldn't open Startup Apps settings: {err}"));
+                        out.toast = Some(tg_app_core::user_error::in_plain_words(&format!(
+                            "The settings of Windows could not be opened: {err}"
+                        )));
                     }
                 }
             }
@@ -1191,7 +1198,9 @@ pub fn render_advanced_section(
         let res = apply_send_to_shortcut(global.send_to_menu);
         out.toast = Some(match res {
             Ok(()) => strings::SEND_TO_UPDATED_TOAST.to_owned(),
-            Err(err) => format!("Preference saved (SendTo shortcut: {err})"),
+            Err(err) => tg_app_core::user_error::in_plain_words(&format!(
+                "The entry in \"Send to\" could not be changed: {err}"
+            )),
         });
     }
 
@@ -2209,7 +2218,9 @@ pub(super) fn render_proxy_editor(
     if proxy_dirty {
         state.last_backend_proxy = Some(core.proxy.clone());
         if let Err(err) = backend.apply_proxy_settings(&core.proxy) {
-            out.toast = Some(format!("Failed to apply proxy settings: {err}"));
+            out.toast = Some(tg_app_core::user_error::in_plain_words(&format!(
+                "The proxy could not be used: {err}"
+            )));
         }
     }
 }

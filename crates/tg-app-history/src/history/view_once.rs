@@ -8,7 +8,7 @@
 //!
 //! Internal design differs from tdesktop: the file is downloaded in full, into memory, before
 //! playback starts, so a connection that breaks in the middle cannot use up a message that was
-//! only half heard.
+//! only half heard. Only a file that is too large to be held in memory plays while it comes.
 //!
 //! View-once photos and videos open in the media viewer (`tg_app_media::media::disappearing`).
 
@@ -29,11 +29,13 @@ use crate::history::theme::HistoryColors;
 use crate::history::voice_view::{
     WaveformBarsCache, paint_waveform_bars, waveform_available_width,
 };
-use tg_app_core::core_types::dto::inline_media::VoiceLoadState;
+use tg_app_core::core_types::dto::inline_media::{FileLoadState, VoiceLoadState};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// A started track that reports no playback for this long has failed.
 const START_TIMEOUT_SECS: f64 = 5.0;
+/// The same for one that plays while it comes: its first parts have to be downloaded.
+const STREAM_TIMEOUT_SECS: f64 = 30.0;
 /// Size of the voice message bubble.
 const VOICE_BUBBLE: Vec2 = Vec2::new(320.0, 64.0);
 /// Play / pause circle of the voice message.
@@ -51,7 +53,12 @@ enum Stage {
     /// The file is not there yet; `requested` once its download was started.
     Loading { requested: bool },
     /// Handed to the player at `since`; `active` once the player reported it.
-    Playing { since: f64, active: bool },
+    /// It has failed when nothing came out after `limit` seconds.
+    Playing {
+        since: f64,
+        active: bool,
+        limit: f64,
+    },
 }
 
 /// What the history widget does after a frame of the layer.
@@ -163,7 +170,8 @@ impl ViewOnceLayer {
         let Some(desc) = backend.inline_media_descriptor(self.peer_id, self.msg_id) else {
             return false;
         };
-        if desc.audio_bytes.is_none() && desc.video_data.is_none() {
+        let streams = desc.file_load == Some(FileLoadState::StreamOnly);
+        if desc.audio_bytes.is_none() && desc.video_data.is_none() && !streams {
             let not_loading = desc.voice_load == Some(VoiceLoadState::NotLoaded);
             if requested {
                 return !not_loading;
@@ -173,6 +181,8 @@ impl ViewOnceLayer {
             return true;
         }
         runtime.register_descriptor(self.msg_id, desc);
+        // Opening it was the click on its cover.
+        runtime.reveal_spoiler(self.msg_id, now_secs);
         match &self.content {
             Content::Voice(voice) => runtime.toggle_or_seek_voice(
                 self.peer_id,
@@ -192,6 +202,11 @@ impl ViewOnceLayer {
         self.stage = Stage::Playing {
             since: now_secs,
             active: false,
+            limit: if streams {
+                STREAM_TIMEOUT_SECS
+            } else {
+                START_TIMEOUT_SECS
+            },
         };
         true
     }
@@ -204,7 +219,12 @@ impl ViewOnceLayer {
         frame_failed: bool,
         now_secs: f64,
     ) -> ViewOnceOutcome {
-        let Stage::Playing { since, active } = &mut self.stage else {
+        let Stage::Playing {
+            since,
+            active,
+            limit,
+        } = &mut self.stage
+        else {
             return ViewOnceOutcome::Open;
         };
         // It plays here only, and leaves with this layer.
@@ -231,7 +251,7 @@ impl ViewOnceLayer {
                     state.state,
                     PlaybackState::StoppedAtError | PlaybackState::StoppedAtStart
                 );
-            let never_started = !*active && now_secs - *since > START_TIMEOUT_SECS;
+            let never_started = !*active && now_secs - *since > *limit;
             if frame_failed || (!started && (sound_failed || never_started)) {
                 runtime.forget_view_once(self.msg_id);
                 return ViewOnceOutcome::Failed;

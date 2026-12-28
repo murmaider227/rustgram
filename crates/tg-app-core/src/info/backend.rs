@@ -608,6 +608,12 @@ pub enum SharedMediaThumb {
         /// Optional stripped JPEG thumbnail bytes for immediate low-res preview.
         stripped_thumb: Option<Vec<u8>>,
     },
+    /// Media for adults: only the blurred preview is shown, with "18+" on it, and a click asks
+    /// (`Overview::Layout::Photo::_sensitiveSpoiler`).
+    Covered {
+        /// Optional stripped JPEG thumbnail bytes.
+        stripped_thumb: Option<Vec<u8>>,
+    },
     /// Downloaded thumbnail image bytes (JPEG/PNG/WebP) ready to decode and display.
     Ready {
         /// Encoded image bytes.
@@ -1537,7 +1543,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _req: InviteLinkRequest,
     ) -> Result<InviteLinkInfo, String> {
-        Err("Creating invite links is not supported by this backend.".to_owned())
+        Err("Creating invite links is not available.".to_owned())
     }
 
     /// Edits an existing invite link's label, expiry, usage limit, or approval flag
@@ -1548,7 +1554,7 @@ pub trait InfoBackend: Send {
         _link: &str,
         _req: InviteLinkRequest,
     ) -> Result<InviteLinkInfo, String> {
-        Err("Editing invite links is not supported by this backend.".to_owned())
+        Err("Editing invite links is not available.".to_owned())
     }
 
     /// Revokes an invite link (`messages.editExportedChatInvite` with `revoked = true`).
@@ -1558,18 +1564,18 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _link: &str,
     ) -> Result<(InviteLinkInfo, Option<InviteLinkInfo>), String> {
-        Err("Revoking invite links is not supported by this backend.".to_owned())
+        Err("Revoking invite links is not available.".to_owned())
     }
 
     /// Permanently deletes a revoked invite link (`messages.deleteExportedChatInvite`).
     fn delete_exported_chat_invite(&mut self, _peer_id: PeerId, _link: &str) -> Result<(), String> {
-        Err("Deleting invite links is not supported by this backend.".to_owned())
+        Err("Deleting invite links is not available.".to_owned())
     }
 
     /// Permanently deletes all revoked invite links for `peer_id`
     /// (`messages.deleteRevokedExportedChatInvites`).
     fn delete_revoked_exported_chat_invites(&mut self, _peer_id: PeerId) -> Result<(), String> {
-        Err("Deleting revoked invite links is not supported by this backend.".to_owned())
+        Err("Deleting revoked invite links is not available.".to_owned())
     }
 
     /// Fetches users who joined via `link` or pending join requests (`requested = true`)
@@ -1592,7 +1598,7 @@ pub trait InfoBackend: Send {
         _user_id: PeerId,
         _approved: bool,
     ) -> Result<(), String> {
-        Err("Join request approval is not supported by this backend.".to_owned())
+        Err("Join request approval is not available.".to_owned())
     }
 
     /// Approves or dismisses all pending join requests (`messages.hideAllChatJoinRequests`),
@@ -1603,7 +1609,7 @@ pub trait InfoBackend: Send {
         _link: Option<&str>,
         _approved: bool,
     ) -> Result<usize, String> {
-        Err("Bulk join request actions are not supported by this backend.".to_owned())
+        Err("Bulk join request actions are not available.".to_owned())
     }
 
     /// Returns a compact summary of pending join requests for `peer_id`.
@@ -1627,7 +1633,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _req: UpdatePeerColorRequest,
     ) -> Result<(), String> {
-        Err("Peer color editing is not supported by this backend.".to_owned())
+        Err("Peer color editing is not available.".to_owned())
     }
 
     /// Pre-checks 2FA and session age before transferring group/channel ownership.
@@ -1646,7 +1652,7 @@ pub trait InfoBackend: Send {
         _password: &str,
     ) -> Result<(), OwnershipTransferError> {
         Err(OwnershipTransferError::ServerError(
-            "Ownership transfer is not supported by this backend.".to_owned(),
+            "Ownership transfer is not available.".to_owned(),
         ))
     }
 
@@ -1671,7 +1677,7 @@ pub trait InfoBackend: Send {
 
     /// Toggles pause/resume on an active or paused download.
     fn toggle_download_pause(&mut self, _download_id: u64) -> Result<(), String> {
-        Err("Downloads manager is not supported by this backend.".to_owned())
+        Err("Downloads manager is not available.".to_owned())
     }
 
     /// Whether a running download can be paused; tdesktop only knows "Cancel".
@@ -1685,7 +1691,7 @@ pub trait InfoBackend: Send {
         _download_id: u64,
         _delete_file: bool,
     ) -> Result<(), String> {
-        Err("Downloads manager is not supported by this backend.".to_owned())
+        Err("Downloads manager is not available.".to_owned())
     }
 
     /// Removes all completed entries from the Downloads list and returns the count cleared.
@@ -1823,7 +1829,15 @@ pub trait InfoBackend: Send {
         _saved_id: u64,
         _unsave: bool,
     ) -> Result<(), String> {
-        Err("Star gift visibility updates are not supported by this backend.".to_owned())
+        Err("Star gift visibility updates are not available.".to_owned())
+    }
+
+    /// Runs `ask` with the gifts of profiles; a session without them does not call it
+    /// ([`crate::info::peer_gifts::with_gifts`]).
+    fn with_profile_gifts(
+        &mut self,
+        _ask: &mut dyn FnMut(&mut dyn crate::info::peer_gifts::ProfileGifts),
+    ) {
     }
 
     /// Fetches saved profile music tracks for `peer_id` (`users.getSavedMusic`).
@@ -1843,7 +1857,7 @@ pub trait InfoBackend: Send {
         _track: &SavedMusicTrack,
         _unsave: bool,
     ) -> Result<(), String> {
-        Err("Saved profile music updates are not supported by this backend.".to_owned())
+        Err("Saved profile music updates are not available.".to_owned())
     }
 
     /// Uploads an emoji + gradient avatar (`photos.uploadProfilePhoto` / `channels.editPhoto`
@@ -1853,13 +1867,13 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _req: EmojiUserpicRequest,
     ) -> Result<(), String> {
-        Err("Emoji userpic builder is not supported by this backend.".to_owned())
+        Err("Emoji userpic builder is not available.".to_owned())
     }
 
     /// Sets the photo of your own profile, a bot, group or channel to a JPEG file
     /// (`Api::PeerPhoto::upload`).
     fn set_peer_photo(&mut self, _peer_id: PeerId, _jpeg: Vec<u8>) -> Result<(), String> {
-        Err("Changing the photo is not supported by this backend.".to_owned())
+        Err("Changing the photo is not available.".to_owned())
     }
 
     /// [`Self::peer_available_reactions`] for the box that saves them; an error when they are not
@@ -1884,7 +1898,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _config: PeerReactionsConfig,
     ) -> Result<(), String> {
-        Err("Editing peer reactions is not supported by this backend.".to_owned())
+        Err("Editing peer reactions is not available.".to_owned())
     }
 
     /// Activates or deactivates a collectible username (`channels.toggleUsername` /
@@ -1895,7 +1909,7 @@ pub trait InfoBackend: Send {
         _username: &str,
         _active: bool,
     ) -> Result<(), String> {
-        Err("Toggling collectible usernames is not supported by this backend.".to_owned())
+        Err("Toggling collectible usernames is not available.".to_owned())
     }
 
     /// Reorders active usernames (`channels.reorderUsernames` /
@@ -1905,7 +1919,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _order: &[String],
     ) -> Result<(), String> {
-        Err("Reordering usernames is not supported by this backend.".to_owned())
+        Err("Reordering usernames is not available.".to_owned())
     }
 
     /// Returns the current bot custom verification status for `peer_id` under verifier `bot_id`.
@@ -1926,7 +1940,7 @@ pub trait InfoBackend: Send {
         _enabled: bool,
         _custom_description: Option<&str>,
     ) -> Result<(), String> {
-        Err("Bot custom verification is not supported by this backend.".to_owned())
+        Err("Bot custom verification is not available.".to_owned())
     }
 
     // -------------------------------------------------------------------------
@@ -1962,7 +1976,7 @@ pub trait InfoBackend: Send {
         &mut self,
         _req: crate::core_types::dto::community::CreateCommunityRequest,
     ) -> Result<PeerId, String> {
-        Err("Creating communities is not supported by this backend.".to_owned())
+        Err("Creating communities is not available.".to_owned())
     }
 
     /// Links, changes visibility of, or removes a peer in `community_id`
@@ -1973,7 +1987,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _action: crate::core_types::dto::community::CommunityPeerLinkAction,
     ) -> Result<(), String> {
-        Err("Community peer links are not supported by this backend.".to_owned())
+        Err("Community peer links are not available.".to_owned())
     }
 
     /// Toggles whether `community_id` is collapsed into one row in the dialogs list
@@ -1983,7 +1997,7 @@ pub trait InfoBackend: Send {
         _community_id: PeerId,
         _collapsed: bool,
     ) -> Result<(), String> {
-        Err("Community collapse toggle is not supported by this backend.".to_owned())
+        Err("Community collapse toggle is not available.".to_owned())
     }
 
     /// Fetches pending peer link requests for `community_id`
@@ -2005,7 +2019,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _reject: bool,
     ) -> Result<(), String> {
-        Err("Community link request approval is not supported by this backend.".to_owned())
+        Err("Community link request approval is not available.".to_owned())
     }
 
     /// Approves or rejects all pending peer link requests for `community_id`
@@ -2015,7 +2029,7 @@ pub trait InfoBackend: Send {
         _community_id: PeerId,
         _reject: bool,
     ) -> Result<(), String> {
-        Err("Bulk community link request approval is not supported by this backend.".to_owned())
+        Err("Bulk community link request approval is not available.".to_owned())
     }
 
     /// Bans (`unban = false`) or unbans (`unban = true`) a participant across `community_id`
@@ -2026,7 +2040,7 @@ pub trait InfoBackend: Send {
         _participant_id: PeerId,
         _unban: bool,
     ) -> Result<(), String> {
-        Err("Community bans are not supported by this backend.".to_owned())
+        Err("Community bans are not available.".to_owned())
     }
 
     /// Lists community chats created or joined by `participant_id`
@@ -2046,12 +2060,12 @@ pub trait InfoBackend: Send {
         _title: &str,
         _only_admins_can_add: bool,
     ) -> Result<(), String> {
-        Err("Community settings are not supported by this backend.".to_owned())
+        Err("Community settings are not available.".to_owned())
     }
 
     /// Deletes a community (`channels.deleteChannel`).
     fn delete_community(&mut self, _community_id: PeerId) -> Result<(), String> {
-        Err("Deleting communities is not supported by this backend.".to_owned())
+        Err("Deleting communities is not available.".to_owned())
     }
 
     /// Checks whether a managed bot username is available (`bots.checkUsername`).
@@ -2067,7 +2081,7 @@ pub trait InfoBackend: Send {
         _username: &str,
         _via_deeplink: bool,
     ) -> Result<PeerId, String> {
-        Err("Managed bot creation is not supported by this backend.".to_owned())
+        Err("Managed bot creation is not available.".to_owned())
     }
 
     /// Fetches localized bot info texts (`bots.getBotInfo`).
@@ -2086,7 +2100,7 @@ pub trait InfoBackend: Send {
         _lang_code: &str,
         _change: &crate::core_types::dto::managed_bot::BotInfoChange,
     ) -> Result<(), String> {
-        Err("Editing bot info is not supported by this backend.".to_owned())
+        Err("Editing bot info is not available.".to_owned())
     }
 
     /// Translates bot info fields into `lang_code` (`messages.translateText`).
@@ -2095,7 +2109,7 @@ pub trait InfoBackend: Send {
         _texts: &[String],
         _lang_code: &str,
     ) -> Result<Vec<String>, String> {
-        Err("Bot info translation is not supported by this backend.".to_owned())
+        Err("Bot info translation is not available.".to_owned())
     }
 
     /// Lists admined/managed bots (`bots.getAdminedBots`).
@@ -2108,7 +2122,7 @@ pub trait InfoBackend: Send {
         &mut self,
         _req: crate::core_types::dto::moderate_messages::ModerateMessagesRequest,
     ) -> Result<crate::core_types::dto::moderate_messages::ModerateMessagesResult, String> {
-        Err("Message moderation is not supported by this backend.".to_owned())
+        Err("Message moderation is not available.".to_owned())
     }
 
     /// Fetches welcome message templates for `peer_id` (`ephemeral.getWelcomeMessages`).
@@ -2125,7 +2139,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _text: &str,
     ) -> Result<crate::core_types::dto::welcome_messages::WelcomeMessageItem, String> {
-        Err("Welcome messages are not supported by this backend.".to_owned())
+        Err("Welcome messages are not available.".to_owned())
     }
 
     /// Edits an existing welcome message template (`ephemeral.editMessage` with `welcome = true`).
@@ -2135,17 +2149,17 @@ pub trait InfoBackend: Send {
         _id: i32,
         _text: &str,
     ) -> Result<crate::core_types::dto::welcome_messages::WelcomeMessageItem, String> {
-        Err("Welcome messages are not supported by this backend.".to_owned())
+        Err("Welcome messages are not available.".to_owned())
     }
 
     /// Deletes a single welcome message template (`ephemeral.deleteWelcomeMessage`).
     fn delete_welcome_message(&mut self, _peer_id: PeerId, _id: i32) -> Result<(), String> {
-        Err("Welcome messages are not supported by this backend.".to_owned())
+        Err("Welcome messages are not available.".to_owned())
     }
 
     /// Deletes all welcome message templates for `peer_id` (`ephemeral.deleteAllWelcomeMessages`).
     fn delete_all_welcome_messages(&mut self, _peer_id: PeerId) -> Result<(), String> {
-        Err("Welcome messages are not supported by this backend.".to_owned())
+        Err("Welcome messages are not available.".to_owned())
     }
 
     /// Returns whether aggressive anti-spam (`ChannelFlags::ANTI_SPAM`) is enabled for `peer_id`.
@@ -2155,7 +2169,7 @@ pub trait InfoBackend: Send {
 
     /// Toggles aggressive anti-spam on a supergroup/channel (`channels.toggleAntiSpam`).
     fn toggle_channel_anti_spam(&mut self, _peer_id: PeerId, _enabled: bool) -> Result<(), String> {
-        Err("Channel anti-spam toggle is not supported by this backend.".to_owned())
+        Err("Channel anti-spam toggle is not available.".to_owned())
     }
 
     /// Reports a false-positive anti-spam deletion (`channels.reportAntiSpamFalsePositive`).
@@ -2164,7 +2178,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _msg_id: i32,
     ) -> Result<(), String> {
-        Err("Anti-spam false positive reporting is not supported by this backend.".to_owned())
+        Err("Anti-spam false positive reporting is not available.".to_owned())
     }
 
     /// Resolves Fragment collectible info (`fragment.getCollectibleInfo`) for a collectible
@@ -2174,7 +2188,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _entity: &str,
     ) -> Result<crate::core_types::dto::collectible_info::CollectibleInfoData, String> {
-        Err("Collectible info lookup is not supported by this backend.".to_owned())
+        Err("Collectible info lookup is not available.".to_owned())
     }
 
     // -------------------------------------------------------------------------
@@ -2188,7 +2202,7 @@ pub trait InfoBackend: Send {
         _parent_peer: Option<PeerId>,
         _user_id: PeerId,
     ) -> Result<PaidMessagesRevenue, String> {
-        Err("Paid-message revenue lookup is not supported by this backend.".to_owned())
+        Err("Paid-message revenue lookup is not available.".to_owned())
     }
 
     /// Adds or removes a paid-message fee exception for `user_id` via
@@ -2200,7 +2214,7 @@ pub trait InfoBackend: Send {
         _refund_charged: bool,
         _require_payment: bool,
     ) -> Result<bool, String> {
-        Err("Paid-message fee exception toggle is not supported by this backend.".to_owned())
+        Err("Paid-message fee exception toggle is not available.".to_owned())
     }
 
     /// Fetches contact restrictions (none, Premium required, or Stars fee per message) for
@@ -2209,7 +2223,7 @@ pub trait InfoBackend: Send {
         &self,
         _user_ids: &[PeerId],
     ) -> Result<Vec<UserContactRequirement>, String> {
-        Err("Contact requirement lookup is not supported by this backend.".to_owned())
+        Err("Contact requirement lookup is not available.".to_owned())
     }
     /// Sets the default/main profile tab for the signed-in account (`account.setMainProfileTab`)
     /// or a broadcast channel (`channels.setMainProfileTab`), matching
@@ -2219,7 +2233,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _tab: ProfileMainTab,
     ) -> Result<(), String> {
-        Err("Setting main profile tab is not supported by this backend.".to_owned())
+        Err("Setting main profile tab is not available.".to_owned())
     }
 
     /// Returns the cached main profile tab for `peer_id`, if known.
@@ -2233,7 +2247,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _birthday: Birthday,
     ) -> Result<(), String> {
-        Err("Suggesting birthdays is not supported by this backend.".to_owned())
+        Err("Suggesting birthdays is not available.".to_owned())
     }
 
     /// Reports a peer's profile photo (`account.reportProfilePhoto`, `api_report.cpp`).
@@ -2244,7 +2258,7 @@ pub trait InfoBackend: Send {
         _reason: ReportReason,
         _comment: &str,
     ) -> Result<(), String> {
-        Err("Reporting profile photos is not supported by this backend.".to_owned())
+        Err("Reporting profile photos is not available.".to_owned())
     }
     /// Returns the personal channel linked on `peer_id`'s profile, if any.
     fn personal_channel(&self, _peer_id: PeerId) -> Option<PersonalChannelOption> {
@@ -2259,7 +2273,7 @@ pub trait InfoBackend: Send {
     /// Updates or clears (`None`) the signed-in account's personal channel
     /// (`account.updatePersonalChannel`).
     fn update_personal_channel(&mut self, _channel_id: Option<PeerId>) -> Result<(), String> {
-        Err("Updating personal channel is not supported by this backend.".to_owned())
+        Err("Updating personal channel is not available.".to_owned())
     }
 
     /// Returns public TON / Stars balance summary displayed by `info_profile_balance_pill`, if any.
@@ -2279,7 +2293,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _enabled: bool,
     ) -> Result<bool, String> {
-        Err("Toggling channel Star Gift notifications is not supported by this backend.".to_owned())
+        Err("Toggling channel Star Gift notifications is not available.".to_owned())
     }
 
     // -------------------------------------------------------------------------
@@ -2295,7 +2309,7 @@ pub trait InfoBackend: Send {
     /// Toggles whether new members can view chat history before joining
     /// (`channels.togglePreHistoryHidden`, `edit_peer_info_box.cpp:2817-2847`).
     fn toggle_pre_history_hidden(&mut self, _peer_id: PeerId, _hidden: bool) -> Result<(), String> {
-        Err("Toggling pre-history visibility is not supported by this backend.".to_owned())
+        Err("Toggling pre-history visibility is not available.".to_owned())
     }
 
     /// Fetches groups eligible to be linked as a channel's discussion group
@@ -2312,13 +2326,13 @@ pub trait InfoBackend: Send {
     /// Upgrades a supergroup to a broadcast-style gigagroup
     /// (`channels.convertToGigagroup`, `edit_peer_permissions_box.cpp:1364-1375`).
     fn convert_to_gigagroup(&mut self, _peer_id: PeerId) -> Result<(), String> {
-        Err("Converting to a gigagroup is not supported by this backend.".to_owned())
+        Err("Converting to a gigagroup is not available.".to_owned())
     }
 
     /// Deactivates all collectible usernames on `peer_id`
     /// (`channels.deactivateAllUsernames`, `edit_peer_info_box.cpp:2490-2501`).
     fn deactivate_all_channel_usernames(&mut self, _peer_id: PeerId) -> Result<(), String> {
-        Err("Deactivating all channel usernames is not supported by this backend.".to_owned())
+        Err("Deactivating all channel usernames is not available.".to_owned())
     }
 
     /// The supergroup the basic group `peer_id` became (`PeerData::migrateTo`), if it did. What
@@ -2335,7 +2349,7 @@ pub trait InfoBackend: Send {
         _enabled: bool,
         _tabs: bool,
     ) -> Result<(), String> {
-        Err("Toggling channel forum mode is not supported by this backend.".to_owned())
+        Err("Toggling channel forum mode is not available.".to_owned())
     }
 
     /// Hides or reveals the members list in a supergroup
@@ -2345,7 +2359,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _hidden: bool,
     ) -> Result<(), String> {
-        Err("Toggling hidden participants is not supported by this backend.".to_owned())
+        Err("Toggling hidden participants is not available.".to_owned())
     }
 
     /// Toggles viewing a forum supergroup as a flat message stream
@@ -2355,7 +2369,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _as_messages: bool,
     ) -> Result<(), String> {
-        Err("Toggling forum view-as-messages is not supported by this backend.".to_owned())
+        Err("Toggling forum view-as-messages is not available.".to_owned())
     }
 
     /// Sets how many boosts exempt a member from default group restrictions (`0` disables)
@@ -2365,7 +2379,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _boosts: u32,
     ) -> Result<(), String> {
-        Err("Setting boosts to unblock restrictions is not supported by this backend.".to_owned())
+        Err("Setting boosts to unblock restrictions is not available.".to_owned())
     }
 
     /// Assigns or clears (`ChannelStickerSetRef::Empty`) the group's official sticker pack
@@ -2375,7 +2389,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _set: ChannelStickerSetRef,
     ) -> Result<(), String> {
-        Err("Setting channel sticker set is not supported by this backend.".to_owned())
+        Err("Setting channel sticker set is not available.".to_owned())
     }
 
     /// Assigns or clears (`ChannelStickerSetRef::Empty`) the group's official custom emoji pack
@@ -2385,7 +2399,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _set: ChannelStickerSetRef,
     ) -> Result<(), String> {
-        Err("Setting channel emoji sticker set is not supported by this backend.".to_owned())
+        Err("Setting channel emoji sticker set is not available.".to_owned())
     }
 
     /// Updates Stars-per-message pricing and (for broadcast channels) direct-messages availability
@@ -2396,7 +2410,7 @@ pub trait InfoBackend: Send {
         _broadcast_messages_allowed: bool,
         _stars_per_message: i64,
     ) -> Result<(), String> {
-        Err("Updating paid messages price is not supported by this backend.".to_owned())
+        Err("Updating paid messages price is not available.".to_owned())
     }
 
     /// Enables or disables channel post auto-translation
@@ -2406,13 +2420,13 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _enabled: bool,
     ) -> Result<(), String> {
-        Err("Toggling channel autotranslation is not supported by this backend.".to_owned())
+        Err("Toggling channel autotranslation is not available.".to_owned())
     }
 
     /// Permanently deletes a basic group created by the current account
     /// (`messages.deleteChat`, `data_histories.cpp:875-897`).
     fn delete_basic_chat(&mut self, _peer_id: PeerId) -> Result<(), String> {
-        Err("Deleting basic groups is not supported by this backend.".to_owned())
+        Err("Deleting basic groups is not available.".to_owned())
     }
 
     /// Lists administrators who have created invite links for `peer_id`
@@ -2426,7 +2440,7 @@ pub trait InfoBackend: Send {
     /// Deletes one or more contacts (`contacts.deleteContacts`,
     /// `boxes/contacts_box.cpp`, `boxes/peers/edit_contact_box.cpp`).
     fn delete_contacts(&mut self, _peer_ids: &[PeerId]) -> Result<(), String> {
-        Err("Deleting contacts is not supported by this backend.".to_owned())
+        Err("Deleting contacts is not available.".to_owned())
     }
 
     /// Convenience helper deleting a single contact via [`Self::delete_contacts`].
@@ -2439,13 +2453,13 @@ pub trait InfoBackend: Send {
     fn export_contact_token(
         &self,
     ) -> Result<crate::core_types::dto::contacts_extras::ExportedContactTokenInfo, String> {
-        Err("Exporting contact tokens is not supported by this backend.".to_owned())
+        Err("Exporting contact tokens is not available.".to_owned())
     }
 
     /// Resolves a temporary contact token (`contacts.importContactToken`,
     /// `window/window_session_controller_contact.cpp`).
     fn import_contact_token(&mut self, _token: &str) -> Result<PeerId, String> {
-        Err("Importing contact tokens is not supported by this backend.".to_owned())
+        Err("Importing contact tokens is not available.".to_owned())
     }
 
     /// Exports a paid-message fee-waiver token (`contacts.exportNoPaidMessagesToken`,
@@ -2456,7 +2470,7 @@ pub trait InfoBackend: Send {
         _temporary: bool,
     ) -> Result<crate::core_types::dto::contacts_extras::ExportedNoPaidMessagesTokenInfo, String>
     {
-        Err("Exporting no-paid-messages tokens is not supported by this backend.".to_owned())
+        Err("Exporting no-paid-messages tokens is not available.".to_owned())
     }
 
     /// Redeems a paid-message fee-waiver token for `peer_id`
@@ -2467,7 +2481,7 @@ pub trait InfoBackend: Send {
         _token: &str,
     ) -> Result<crate::core_types::dto::contacts_extras::NoPaidMessagesTokenImportResult, String>
     {
-        Err("Importing no-paid-messages tokens is not supported by this backend.".to_owned())
+        Err("Importing no-paid-messages tokens is not available.".to_owned())
     }
 
     /// Returns the cached private contact note for `peer_id`, if any.
@@ -2482,7 +2496,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _note: tg_text::TextWithEntities,
     ) -> Result<bool, String> {
-        Err("Updating contact notes is not supported by this backend.".to_owned())
+        Err("Updating contact notes is not available.".to_owned())
     }
 
     /// Returns the real server [`ProfilePhotoRef`] (`id`, `access_hash`, `file_reference`)
@@ -2499,7 +2513,7 @@ pub trait InfoBackend: Send {
     /// Deletes one or more of the signed-in account's own profile photos (`photos.deletePhotos`,
     /// `api/api_peer_photo.cpp`).
     fn delete_profile_photos(&mut self, _photos: &[ProfilePhotoRef]) -> Result<Vec<i64>, String> {
-        Err("Deleting profile photos is not supported by this backend.".to_owned())
+        Err("Deleting profile photos is not available.".to_owned())
     }
 
     /// Uploads, suggests, or clears a personal contact profile photo
@@ -2509,7 +2523,7 @@ pub trait InfoBackend: Send {
         _peer_id: PeerId,
         _request: crate::core_types::dto::contacts_extras::ContactProfilePhotoUpload,
     ) -> Result<i64, String> {
-        Err("Uploading contact profile photos is not supported by this backend.".to_owned())
+        Err("Uploading contact profile photos is not available.".to_owned())
     }
 
     /// [`Self::upload_contact_profile_photo`] without waiting for the upload; `done_text` is

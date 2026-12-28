@@ -523,7 +523,7 @@ impl Harness {
             .block_on(async { tokio::time::timeout(TEST_TIMEOUT, runtime.wait_ready()).await })
             .expect("wait_ready timeout")
             .expect("startup ready");
-        let live = LiveSession::new(Arc::clone(&runtime), 42);
+        let live = crate::common::live_session(Arc::clone(&runtime), 42);
 
         Self {
             peer_alpha: PeerId::from_user(uid_alpha as u64),

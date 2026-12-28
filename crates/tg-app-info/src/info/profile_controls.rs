@@ -235,7 +235,7 @@ impl PersonalChannelSection {
                 ui.painter().text(
                     change_rect.center(),
                     Align2::CENTER_CENTER,
-                    "Change",
+                    tg_lang::tr::lng_auction_change_button(),
                     FontId::new(11.0, family_semibold()),
                     colors.color("windowActiveTextFg"),
                 );
@@ -655,19 +655,19 @@ pub fn show_suggest_birthday_card(
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Day");
+                        ui.label(tg_lang::tr::lng_date_input_day());
                         ui.add(
                             TextEdit::singleline(&mut draft.day_input)
                                 .desired_width(42.0)
                                 .hint_text("15"),
                         );
-                        ui.label("Month");
+                        ui.label(tg_lang::tr::lng_date_input_month());
                         ui.add(
                             TextEdit::singleline(&mut draft.month_input)
                                 .desired_width(42.0)
                                 .hint_text("6"),
                         );
-                        ui.label("Year");
+                        ui.label(tg_lang::tr::lng_date_input_year());
                         ui.add(
                             TextEdit::singleline(&mut draft.year_input)
                                 .desired_width(58.0)
@@ -988,7 +988,7 @@ pub fn show_contact_note_card(
                         }
                         if draft.had_existing {
                             let del_btn = egui::Button::new(
-                                egui::RichText::new("Delete Note")
+                                egui::RichText::new(tg_lang::tr::lng_delete_note())
                                     .color(colors.color("attentionButtonFg")),
                             );
                             if ui.add(del_btn).clicked() {

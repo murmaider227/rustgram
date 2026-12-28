@@ -290,9 +290,9 @@ impl StickerSetBoxState {
         let n = self.display_count();
         if self.is_removable() {
             if self.is_emoji {
-                "Remove Emoji".to_owned()
+                tg_lang::tr::lng_custom_emoji_remove_pack_button()
             } else {
-                "Remove Stickers".to_owned()
+                tg_lang::tr::lng_stickers_remove_pack_button()
             }
         } else if self.is_emoji {
             if n > 0 {
@@ -303,7 +303,7 @@ impl StickerSetBoxState {
         } else if n > 0 {
             format!("Add {n} Stickers")
         } else {
-            "Add Stickers".to_owned()
+            tg_lang::tr::lng_context_pack_add()
         }
     }
 
@@ -331,7 +331,10 @@ impl StickerSetBoxState {
         modal = modal.add_button(BoxButton::default_btn("close", tr::lng_close()));
 
         if !self.short_name.is_empty() {
-            modal = modal.with_left_button(BoxButton::default_btn("copy_link", "Copy Link"));
+            modal = modal.with_left_button(BoxButton::default_btn(
+                "copy_link",
+                tg_lang::tr::lng_group_invite_copy(),
+            ));
         }
 
         let primary_label = self.primary_action_label();
@@ -362,7 +365,7 @@ impl StickerSetBoxState {
         // Compact metadata header strip.
         ui.horizontal_wrapped(|ui| {
             let kind_label = if self.is_emoji {
-                "Custom Emoji Pack"
+                &tg_lang::tr::lng_feature_custom_emoji_pack()
             } else {
                 "Sticker Pack"
             };
@@ -430,7 +433,13 @@ impl StickerSetBoxState {
                 if owner_chip_button(ui, &reorder_lbl, self.reorder_mode, false, colors) {
                     self.set_reorder_mode(!self.reorder_mode);
                 }
-                if owner_chip_button(ui, "Delete Pack", self.pending_delete_pack, true, colors) {
+                if owner_chip_button(
+                    ui,
+                    &tg_lang::tr::lng_stickers_context_delete_pack(),
+                    self.pending_delete_pack,
+                    true,
+                    colors,
+                ) {
                     self.pending_delete_pack = !self.pending_delete_pack;
                     if self.pending_delete_pack {
                         self.rename_open = false;
@@ -472,7 +481,7 @@ impl StickerSetBoxState {
                         ui.add(
                             TextEdit::singleline(&mut self.rename_draft)
                                 .desired_width(ui.available_width())
-                                .hint_text("Pack name"),
+                                .hint_text(tg_lang::tr::lng_sticker_pack_name()),
                         );
                         if self.rename_draft.chars().count() > MAX_STICKER_SET_TITLE_LEN {
                             self.rename_draft = self
@@ -952,7 +961,7 @@ fn format_item_tooltip(item: &StickerSetPreviewItem, idx: usize, is_emoji: bool)
     } else if item.is_animated {
         "Animated sticker"
     } else {
-        "Sticker"
+        &tg_lang::tr::lng_in_dlg_sticker()
     };
     let emoji = if item.alt_emoji.trim().is_empty() {
         format!("#{}", idx + 1)

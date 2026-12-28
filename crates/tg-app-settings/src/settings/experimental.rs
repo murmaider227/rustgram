@@ -240,8 +240,8 @@ pub const EXPERIMENTAL_OPTIONS: &[ExperimentalOptionSpec] = &[
     ExperimentalOptionSpec {
         id: "ffmpeg-multi-thread",
         category: "Media",
-        name: "Multi-threaded FFmpeg decoding",
-        description: "Use multi-threaded decoding for high-resolution H.264/HEVC/AV1 streams.",
+        name: "Several threads for video",
+        description: "Large videos play more smoothly on processors with many cores.",
         default_value: true,
         restart_required: true,
         relevant: true,
@@ -307,7 +307,7 @@ pub const EXPERIMENTAL_OPTIONS: &[ExperimentalOptionSpec] = &[
         id: "prefer-ipv6",
         category: "System",
         name: "Prefer IPv6 connections",
-        description: "Attempt IPv6 MTProto endpoints before IPv4 when dual-stack is available.",
+        description: "Try IPv6 before IPv4 where the network has both.",
         default_value: false,
         restart_required: true,
         relevant: true,
@@ -564,7 +564,7 @@ pub fn render_experimental_section(
             InputField::single_line(
                 "settings_experimental_import_code",
                 &mut state.import_code_input,
-                "Paste tdesktop-flags:... code",
+                "Paste a code of settings",
                 InputFieldStyle::default_input(colors),
             )
             .width(avail)

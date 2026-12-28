@@ -344,6 +344,7 @@ fn found_chats_and_messages_have_the_status_and_the_shape_of_their_chat() {
         verified: false,
         premium: false,
         emoji_status_id: status,
+        from: None,
     };
     let peers = [
         peer(

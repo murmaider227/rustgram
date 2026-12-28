@@ -22,6 +22,7 @@ use tg_api::convert::apply_tl_users_and_chats;
 use tg_tl::{enums as tl_enums, functions as tl_fns};
 use tracing::debug;
 
+use crate::chat_helpers::PanelPart;
 use crate::convert::{authorization_from_tl, blocked_ref, now_unix_i32};
 use crate::list_loads::retry_after;
 use crate::session::LiveSession;
@@ -262,6 +263,23 @@ impl LiveSession {
                 self.read_again(&PrivacyKey::ALL.map(SettingsRead::Privacy));
             }
             E::NewAuthorization(_) => self.read_again(&[SettingsRead::ActiveSessions]),
+            // `ApiWrap::updateStickers` after `lastStickersUpdate = 0` (`api/api_updates.cpp`).
+            E::StickerSets { emojis: true, .. }
+            | E::StickerSetsOrder { emojis: true, .. }
+            | E::MoveStickerSetToTop { emojis: true, .. } => {
+                self.panel_changed_elsewhere(PanelPart::EmojiSets);
+            }
+            E::StickerSets { .. }
+            | E::StickerSetsOrder { .. }
+            | E::MoveStickerSetToTop { .. }
+            | E::RecentStickers
+            | E::FavedStickers => self.panel_changed_elsewhere(PanelPart::Stickers),
+            E::NewStickerSet(_) => {
+                self.panel_changed_elsewhere(PanelPart::Stickers);
+                self.panel_changed_elsewhere(PanelPart::EmojiSets);
+            }
+            E::ReadFeaturedStickers => self.panel_changed_elsewhere(PanelPart::Featured),
+            E::SavedGifs => self.panel_changed_elsewhere(PanelPart::Gifs),
             _ => {}
         }
     }

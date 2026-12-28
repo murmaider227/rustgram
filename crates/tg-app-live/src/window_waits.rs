@@ -53,83 +53,14 @@ pub(crate) fn watch_this_thread() {
     drawing_thread::mark(true);
 }
 
-/// Waits without a request in the window, by the function they are in.
-const HARMLESS: &[(&str, &[&str])] = &[
-    (
-        "the data of the session is free in a moment",
-        &["mark_media_read"],
-    ),
-    (
-        "asked of the session itself",
-        &[
-            "init_channel_pts",
-            "seed_updates_pts",
-            "updates_channel_pts",
-            "updates_common_pts",
-        ],
-    ),
-    ("the program closes, with a time limit", &["finish_drafts"]),
-    (
-        "called by the threads that play a file; the tests call them too",
-        &["download_all", "read_range"],
-    ),
-];
-
-/// `messages.sendVote` for `tg_tl::generated::functions::messages::SendVote`.
-///
-/// A wait without a request of its own ([`drawing_thread::watched`]) is named after the function it
-/// was written in.
-fn short_name(request: &str) -> String {
-    let request = &without_types(request);
-    let mut parts = request.rsplit("::").filter(|part| !part.is_empty());
-    let name = parts.next().unwrap_or_default();
-    let mut letters = name.chars();
-    let name: String = letters
-        .next()
-        .map(|first| first.to_ascii_lowercase())
-        .into_iter()
-        .chain(letters)
-        .collect();
-    match parts.next() {
-        Some("functions") | None => name,
-        Some(space) => format!("{space}.{name}"),
-    }
-}
-
-/// `a::Session::load` for `<a::Session>::load<B, C>::{{closure}}`.
-fn without_types(name: &str) -> String {
-    let name = name.trim_end_matches("::{{closure}}");
-    // The type a method belongs to.
-    let (owner, rest) = match name.strip_prefix('<').and_then(|n| n.rsplit_once(">::")) {
-        Some((owner, rest)) if !rest.contains('>') => (owner, format!("::{rest}")),
-        _ => ("", name.to_owned()),
-    };
-    let plain = |name: &str| {
-        let mut depth = 0_i32;
-        let mut plain = String::new();
-        for letter in name.chars() {
-            match letter {
-                '<' => depth += 1,
-                '>' => depth -= 1,
-                _ if depth == 0 => plain.push(letter),
-                _ => {}
-            }
-        }
-        plain
-    };
-    plain(owner.split(" as ").next().unwrap_or_default()) + &plain(&rest)
-}
-
 fn is_open(name: &str) -> bool {
     OPEN.iter().any(|(_, names)| names.contains(&name))
 }
 
 fn refuse(request: &'static str) {
-    let name = short_name(request);
-    let function = name.rsplit('.').next().unwrap_or_default();
-    if HARMLESS.iter().any(|(_, names)| names.contains(&function)) {
+    let Some(name) = drawing_thread::harmful(request) else {
         return;
-    }
+    };
     assert!(
         !STRICT.get() && is_open(&name),
         "the thread that draws the window waits for {name}: send it in the background"
@@ -171,6 +102,7 @@ pub(crate) fn once_loaded<T>(live: &crate::LiveSession, read: impl Fn() -> T) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tg_app_core::core_types::drawing_thread::short_name;
 
     #[test]
     fn a_request_is_named_as_telegram_names_it() {

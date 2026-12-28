@@ -148,3 +148,50 @@ fn sec3_d1_new_login_in_reused_slot_gets_fresh_cache_dir_and_key() {
         Some(key_b.as_bytes().to_vec())
     );
 }
+
+/// What Mini Apps kept for an account is gone after its logout: also when a folder was locked then
+/// and the same person signs in again before the next start.
+#[test]
+fn locked_bot_data_does_not_come_back_with_the_next_login_of_the_same_person() {
+    let tmp = TempDir::new().expect("tempdir");
+    let opts = WorkingDirOpenOptions::new(tmp.path(), test_creds());
+    let mut mgr = AccountManager::open_and_unlock(opts, b"").expect("open");
+    let tdata = tmp.path().join("tdata");
+    mgr.complete_login(0, &user_with_id(777_001))
+        .expect("first login");
+    let bot_data = tdata.join("bot_storage").join("user_777001");
+    fs::create_dir_all(&bot_data).expect("mkdir");
+    fs::write(bot_data.join("cookies"), b"old").expect("seed");
+    record_pending_cleanup(&tdata, &bot_data);
+
+    mgr.complete_login(0, &user_with_id(777_001))
+        .expect("the same person again");
+    assert!(!bot_data.join("cookies").exists(), "the old data is gone");
+
+    fs::create_dir_all(&bot_data).expect("mkdir");
+    fs::write(bot_data.join("cookies"), b"new").expect("seed");
+    process_pending_cleanups(&tdata);
+    assert!(bot_data.join("cookies").is_file(), "the new data stays");
+}
+
+/// While the program runs, only the data of Mini Apps is tried again: nobody else can have begun
+/// to use those folders.
+#[test]
+fn a_retry_while_running_deletes_bot_data_and_nothing_else() {
+    let tmp = TempDir::new().expect("tempdir");
+    let tdata = tmp.path().join("tdata");
+    let bot_data = tdata.join("bot_storage").join("user_5");
+    let other = tdata.join("0011223344556677");
+    for dir in [&bot_data, &other] {
+        fs::create_dir_all(dir).expect("mkdir");
+        fs::write(dir.join("f"), b"old").expect("seed");
+        record_pending_cleanup(&tdata, dir);
+    }
+    assert!(retry_bot_data(&tdata));
+    assert!(!bot_data.exists());
+    assert!(other.join("f").is_file());
+    assert_eq!(
+        read_pending_queue(&tdata),
+        vec!["live:0011223344556677".to_owned()]
+    );
+}

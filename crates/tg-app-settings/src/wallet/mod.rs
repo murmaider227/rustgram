@@ -342,7 +342,7 @@ impl WalletPanel {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if show_close_button && ui.button("Close").clicked() {
+                        if show_close_button && ui.button(tg_lang::tr::lng_close()).clicked() {
                             close_clicked = true;
                         }
                     });
@@ -873,7 +873,7 @@ impl AppWalletHost {
         ui.painter().text(
             Pos2::new(rect.left() + 58.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            "Wallet",
+            tg_lang::tr::lng_url_auth_wallet_label(),
             egui::FontId::proportional(14.0),
             palette.window_fg,
         );
@@ -914,7 +914,7 @@ impl AppWalletHost {
         ui.painter().text(
             Pos2::new(rect.left() + 62.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            "Wallet",
+            tg_lang::tr::lng_url_auth_wallet_label(),
             egui::FontId::proportional(14.0),
             colors.color("windowFg"),
         );

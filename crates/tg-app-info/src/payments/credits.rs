@@ -316,7 +316,7 @@ impl StarsView {
             move |view, paid| match paid {
                 Ok(balance) => {
                     view.paid(balance, number);
-                    Some(format!("Sent {stars} Stars reaction (offline demo)."))
+                    Some(format!("Sent {stars} Stars."))
                 }
                 Err(raw) => toast_error(&raw),
             },
@@ -462,7 +462,7 @@ impl StarsView {
 
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Telegram Stars")
+                        egui::RichText::new(tg_lang::tr::lng_credits_summary_title())
                             .size(18.0)
                             .strong()
                             .color(palette.window_bold_fg),
@@ -709,9 +709,18 @@ impl StarsView {
                     subsection_title(ui, "Transaction History", palette);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         for (tab, label) in [
-                            (StarsHistoryFilter::Outgoing, "Outgoing"),
-                            (StarsHistoryFilter::Incoming, "Incoming"),
-                            (StarsHistoryFilter::All, "All"),
+                            (
+                                StarsHistoryFilter::Outgoing,
+                                &tg_lang::tr::lng_credits_summary_history_tab_out(),
+                            ),
+                            (
+                                StarsHistoryFilter::Incoming,
+                                &tg_lang::tr::lng_credits_summary_history_tab_in(),
+                            ),
+                            (
+                                StarsHistoryFilter::All,
+                                &tg_lang::tr::lng_filters_all_short(),
+                            ),
                         ] {
                             let active = self.filter == tab;
                             let bg = if active {
@@ -903,7 +912,7 @@ impl StarsView {
                                     |ui| {
                                         if pill_button(
                                             ui,
-                                            "Close",
+                                            &tg_lang::tr::lng_close(),
                                             palette.window_bg_over,
                                             palette.window_fg,
                                             Some(palette.divider),
@@ -925,13 +934,38 @@ impl StarsView {
                                     .color(if amt >= 0 { SUCCESS_GREEN } else { STAR_GOLD }),
                             );
                             ui.add_space(6.0);
-                            receipt_kv(ui, "Title", &entry.title, palette);
+                            receipt_kv(
+                                ui,
+                                &tg_lang::tr::lng_article_placeholder_title(),
+                                &entry.title,
+                                palette,
+                            );
                             receipt_kv(ui, "Counterparty", &peer, palette);
-                            receipt_kv(ui, "Date", &format_unix_datetime(entry.date), palette);
-                            receipt_kv(ui, "Transaction ID", &entry.id, palette);
-                            receipt_kv(ui, "Details", &entry.description, palette);
+                            receipt_kv(
+                                ui,
+                                &tg_lang::tr::lng_gift_resale_date(),
+                                &format_unix_datetime(entry.date),
+                                palette,
+                            );
+                            receipt_kv(
+                                ui,
+                                &tg_lang::tr::lng_credits_box_history_entry_id(),
+                                &entry.id,
+                                palette,
+                            );
+                            receipt_kv(
+                                ui,
+                                &tg_lang::tr::lng_article_insert_details(),
+                                &entry.description,
+                                palette,
+                            );
                             if entry.refunded {
-                                receipt_kv(ui, "Status", "Refunded", palette);
+                                receipt_kv(
+                                    ui,
+                                    &tg_lang::tr::lng_gift_unique_status(),
+                                    "Refunded",
+                                    palette,
+                                );
                             }
                         }
                         StarsModal::PaidMediaConfirm => {
@@ -991,7 +1025,7 @@ impl StarsView {
                                 }
                                 if pill_button(
                                     ui,
-                                    "Close",
+                                    &tg_lang::tr::lng_close(),
                                     palette.window_bg_over,
                                     palette.window_fg,
                                     Some(palette.divider),
@@ -1065,7 +1099,7 @@ impl StarsView {
                             let max_stars = ctx.config.max_per_reaction;
                             ui.add(
                                 Slider::new(&mut stars, 1..=max_stars)
-                                    .text("Stars")
+                                    .text(tg_lang::tr::lng_manage_peer_bot_balance_credits())
                                     .logarithmic(true),
                             );
                             stars = ctx.config.clamp_amount(stars);
@@ -1115,7 +1149,7 @@ impl StarsView {
                             ui.add_space(4.0);
                             if pill_button(
                                 ui,
-                                "Cancel",
+                                &tg_lang::tr::lng_cancel(),
                                 palette.window_bg_over,
                                 palette.window_fg,
                                 Some(palette.divider),
@@ -1148,7 +1182,7 @@ impl StarsView {
                             ui.add_space(8.0);
                             if pill_button(
                                 ui,
-                                "Close",
+                                &tg_lang::tr::lng_close(),
                                 palette.window_bg_active,
                                 palette.window_fg_active,
                                 None,
@@ -1177,7 +1211,7 @@ impl StarsView {
                                     |ui| {
                                         if pill_button(
                                             ui,
-                                            "Close",
+                                            &tg_lang::tr::lng_close(),
                                             palette.window_bg_over,
                                             palette.window_fg,
                                             Some(palette.divider),

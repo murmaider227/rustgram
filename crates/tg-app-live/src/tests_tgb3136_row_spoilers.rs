@@ -66,3 +66,27 @@ fn a_search_result_keeps_the_spoiler_on_one_line() {
     assert_eq!(result.text, "first line secret ünïcode last");
     assert_eq!(shown(&result.text, &result.text_spoilers), ["ünïcode"]);
 }
+
+/// In the search of one chat a row is about who wrote (`HistoryItem::displayFrom`); a click still
+/// opens the chat.
+#[test]
+fn a_message_found_in_a_chat_shows_who_wrote_it() {
+    let (mut s, peer) = session_with_spoiler_message("the code is 4711", "4711");
+    let body = TextWithEntities::plain("mine".to_owned());
+    let me = PeerId::from_user(UserId(ME));
+    let mut own = Message::new_text(peer, MsgId(11), Some(me), NOW, body);
+    own.flags |= tg_data::MessageFlags::OUTGOING;
+    s.insert_message(own);
+    let found = |id: i64| {
+        let msg = s.message(tg_data::FullMsgId::new(peer, MsgId(id)));
+        message_to_search_result(&s, msg.expect("stored message")).expect("search result")
+    };
+    let theirs = found(10);
+    assert_eq!(theirs.in_its_chat().peer_title, "Sample Friend");
+    let mine = found(11);
+    assert_eq!(mine.peer_title, "Sample Friend", "a search everywhere");
+    let row = mine.in_its_chat();
+    assert_eq!(row.peer_id.0, me.0);
+    assert_ne!(row.peer_title, "Sample Friend");
+    assert_eq!(mine.peer_id.0, peer.0, "what a click opens");
+}

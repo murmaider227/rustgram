@@ -67,6 +67,39 @@ fn find(text: &str) -> Vec<(Range<usize>, u32)> {
     found
 }
 
+/// The times of `text` up to `last_second` that are in no other entity but a spoiler or a quote:
+/// their bytes, their UTF-16 units and the seconds they mean. `linked`: with those that are links
+/// already.
+fn free_times(
+    text: &TextWithEntities,
+    last_second: u32,
+    linked: bool,
+) -> Vec<(Range<usize>, Range<i32>, u32)> {
+    let mut free = Vec::new();
+    // UTF-16 length of the text up to `counted` bytes.
+    let (mut counted, mut utf16) = (0, 0);
+    for (bytes, seconds) in find(&text.text) {
+        if seconds > last_second {
+            continue;
+        }
+        utf16 += text.text[counted..bytes.start].encode_utf16().count();
+        counted = bytes.start;
+        let (from, till) = (utf16 as i32, (utf16 + bytes.len()) as i32);
+        let taken = text.entities.iter().any(|e| {
+            let may_have = match e.entity_type() {
+                EntityType::Spoiler | EntityType::Blockquote => true,
+                EntityType::MediaTimestamp => linked,
+                _ => false,
+            };
+            !may_have && e.offset() < till && e.offset() + e.length() > from
+        });
+        if !taken {
+            free.push((bytes, from..till, seconds));
+        }
+    }
+    free
+}
+
 /// `text` with every time up to `last_second` made a [`EntityType::MediaTimestamp`] whose data is
 /// `link(seconds)`; `None` when there is none. A time inside another entity stays what it is,
 /// except in a spoiler or a quote.
@@ -79,32 +112,13 @@ pub fn add_timestamp_links(
     if !text.text.contains(':') {
         return None;
     }
-    let mut added = Vec::new();
-    // UTF-16 length of the text up to `counted` bytes.
-    let (mut counted, mut utf16) = (0, 0);
-    for (bytes, seconds) in find(&text.text) {
-        if seconds > last_second {
-            continue;
-        }
-        utf16 += text.text[counted..bytes.start].encode_utf16().count();
-        counted = bytes.start;
-        let (from, till) = (utf16 as i32, (utf16 + bytes.len()) as i32);
-        let taken = text.entities.iter().any(|e| {
-            !matches!(
-                e.entity_type(),
-                EntityType::Spoiler | EntityType::Blockquote
-            ) && e.offset() < till
-                && e.offset() + e.length() > from
-        });
-        if !taken {
-            added.push(EntityInText::with_data(
-                EntityType::MediaTimestamp,
-                from,
-                till - from,
-                link(seconds),
-            ));
-        }
-    }
+    let added: Vec<_> = free_times(text, last_second, false)
+        .into_iter()
+        .map(|(_, units, seconds)| {
+            let long = units.end - units.start;
+            EntityInText::with_data(EntityType::MediaTimestamp, units.start, long, link(seconds))
+        })
+        .collect();
     if added.is_empty() {
         return None;
     }
@@ -112,6 +126,28 @@ pub fn add_timestamp_links(
     result.entities.extend(added);
     result.entities.sort_by_key(EntityInText::offset);
     Some(result)
+}
+
+/// The times in the caption of a video of `last_second` seconds that are marked on its playback
+/// line, each with its name: the rest of the line when the line begins with the time. They are the
+/// ones that can be clicked (`OverlayWidget::refreshTimestampDividers`).
+#[must_use]
+pub fn chapters(text: &TextWithEntities, last_second: i64) -> Vec<(u32, String)> {
+    let Ok(last) = u32::try_from(last_second) else {
+        return Vec::new();
+    };
+    let whole = &text.text;
+    let name = |bytes: &Range<usize>| {
+        if !(bytes.start == 0 || whole[..bytes.start].ends_with('\n')) {
+            return String::new();
+        }
+        let rest = whole[bytes.end..].lines().next().unwrap_or_default().trim();
+        rest.strip_prefix('-').unwrap_or(rest).trim().to_owned()
+    };
+    free_times(text, last, true)
+        .into_iter()
+        .map(|(bytes, _, second)| (second, name(&bytes)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -185,5 +221,34 @@ mod tests {
             .map(|e| (e.offset(), e.data().to_owned()))
             .collect();
         assert_eq!(added, [(5, "154".to_owned())]);
+    }
+
+    #[test]
+    fn the_times_of_a_caption_are_chapters() {
+        let text = "0:00 Start\n1:05 - The \u{1f431} sleeps\nsee 2:00 too\n9:59 after the end";
+        let found = chapters(&TextWithEntities::simple(text), 180);
+        let own = |second, name: &str| (second, name.to_owned());
+        let expected = [
+            own(0, "Start"),
+            own(65, "The \u{1f431} sleeps"),
+            own(120, ""),
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_time_in_a_link_or_in_code_is_no_chapter() {
+        let source = "0:05 Start\nsee 1:00 and 1:30";
+        let mut text = TextWithEntities::simple(source);
+        let link = |at: &str| source.find(at).expect("there") as i32;
+        text.entities = vec![
+            EntityInText::with_data(EntityType::CustomUrl, link("1:00"), 4, "https://x.org/"),
+            EntityInText::with_data(EntityType::Code, link("1:30"), 4, ""),
+        ];
+        let own = [(5, "Start".to_owned())];
+        assert_eq!(chapters(&text, 180), own);
+        let linked = add_timestamp_links(&text, 180, |s| s.to_string()).expect("links");
+        assert_eq!(chapters(&linked, 180), own, "the ones that can be clicked");
+        assert!(add_timestamp_links(&linked, 180, |s| s.to_string()).is_none());
     }
 }

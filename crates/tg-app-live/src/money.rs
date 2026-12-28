@@ -27,7 +27,9 @@ use tg_payments::form::{PaymentForm, PaymentResultOutcome};
 use tg_payments::star_gift_auctions::{
     auction_state_from_tl, build_get_star_gift_auction_state_by_id,
 };
-use tg_payments::star_gifts::{build_get_unique_star_gift, unique_star_gift_from_tl};
+use tg_payments::star_gifts::{
+    build_get_saved_star_gift, build_get_unique_star_gift, unique_star_gift_from_tl,
+};
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tracing::{debug, warn};
 
@@ -42,7 +44,7 @@ use crate::session::LiveSession;
 /// Telegram Desktop has no limit: the bank or the bot of the shop answers late.
 const PAY_WITHIN: Duration = Duration::from_secs(120);
 /// A request that only asks.
-const ASK_WITHIN: Duration = Duration::from_secs(10);
+pub(crate) const ASK_WITHIN: Duration = Duration::from_secs(10);
 /// "Nothing was paid" counts only this long after the payment was given up: until then it may
 /// still be on its way through the server.
 const SETTLED_AFTER: Duration = Duration::from_secs(30);
@@ -63,12 +65,34 @@ pub(crate) enum Trace {
     Gift { gift_id: u64, to: i64, spent: Spent },
     /// The gift belongs to somebody else than before.
     Resale { slug: String, to: i64 },
+    /// A new entry in the transactions: the offer to the owner of a unique gift.
+    Offer {
+        slug: String,
+        owner: i64,
+        spent: Spent,
+    },
     /// The own bid, or a gift more than before: a bid that has won is gone.
     Bid {
         gift_id: u64,
         bid: i64,
         got: Option<i32>,
     },
+    /// The post counts so many Stars of this account.
+    Reaction { peer: i64, msg: i32, stars: i32 },
+    /// The gift is unique now. One that is gone was upgraded when an upgrade was paid since.
+    Upgrade {
+        gift: KeptGift,
+        spent: Option<Spent>,
+    },
+}
+
+/// A saved gift as the file of the payments keeps it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum KeptGift {
+    /// An own one, by its message.
+    Own(i32),
+    /// One of a channel, with its number there.
+    Channel(i64, i64),
 }
 
 /// Stars that were to be paid, and the ids of the last transactions from before.
@@ -210,9 +234,9 @@ enum Became {
 
 /// How a payment ended well.
 #[derive(Debug)]
-pub(crate) enum Paid {
+pub(crate) enum Paid<T = PaymentResultOutcome> {
     /// The answer, not applied yet.
-    Now(PaymentResultOutcome),
+    Now(T),
     /// An earlier try was paid after all: nothing was sent.
     Before,
 }
@@ -235,7 +259,7 @@ fn settled_after(live: &LiveSession) -> Duration {
     SETTLED_AFTER
 }
 
-fn ask<R>(live: &LiveSession, request: R, limit: Duration) -> Result<R::Return, String>
+pub(crate) fn ask<R>(live: &LiveSession, request: R, limit: Duration) -> Result<R::Return, String>
 where
     R: tg_tl::RemoteCall + Send + Sync + 'static,
     R::Return: Send + 'static,
@@ -272,8 +296,23 @@ pub(crate) fn pay_once(
     prepare: impl FnOnce() -> Result<Trace, String>,
     send: impl FnOnce(Duration) -> Result<tl_enums::payments::PaymentResult, String>,
 ) -> Result<Paid, String> {
+    let paid = pay_order_once(live, what, &format!("{invoice:?}"), prepare, send)?;
+    Ok(match paid {
+        Paid::Now(answer) => Paid::Now(PaymentForm::apply_payment_result_tl(answer)),
+        Paid::Before => Paid::Before,
+    })
+}
+
+/// [`pay_once`] for something without an invoice; `order` has the details that can change.
+pub(crate) fn pay_order_once<T>(
+    live: &LiveSession,
+    what: &str,
+    order: &str,
+    prepare: impl FnOnce() -> Result<Trace, String>,
+    send: impl FnOnce(Duration) -> Result<T, String>,
+) -> Result<Paid<T>, String> {
     let what = number_of(what);
-    let order = number_of(&format!("{invoice:?}"));
+    let order = number_of(order);
     if !with_money(live, |money| money.paying.insert(what)) {
         return Err("This payment is on its way already.".to_owned());
     }
@@ -322,7 +361,7 @@ pub(crate) fn pay_once(
     match send(pay_within(live)) {
         Ok(answer) => {
             forget(live, what);
-            Ok(Paid::Now(PaymentForm::apply_payment_result_tl(answer)))
+            Ok(Paid::Now(answer))
         }
         Err(error) if is_refusal(&error) => {
             forget(live, what);
@@ -360,21 +399,25 @@ pub(crate) fn pay_from_balance(
     shown: Shown,
     trace: impl FnOnce() -> Result<Trace, String>,
 ) -> Result<(), String> {
+    pay_for_answer(live, what, invoice, shown, trace).map(drop)
+}
+
+/// [`pay_from_balance`] for one who needs what the server answered; `None` when an earlier try was
+/// paid after all.
+pub(crate) fn pay_for_answer(
+    live: &LiveSession,
+    what: &str,
+    invoice: tl_enums::InputInvoice,
+    shown: Shown,
+    trace: impl FnOnce() -> Result<Trace, String>,
+) -> Result<Option<tl_enums::Updates>, String> {
     let form_id = std::cell::Cell::new(0);
     let paid = pay_once(
         live,
         what,
         &invoice,
         || {
-            let form = PaymentForm::build_get_payment_form_request(invoice.clone(), None);
-            let form = ask(live, form, ASK_WITHIN)?;
-            let (id, asked) = match form {
-                tl_enums::payments::PaymentForm::StarGift(f) => (f.form_id, f.invoice),
-                tl_enums::payments::PaymentForm::Stars(f) => (f.form_id, f.invoice),
-                tl_enums::payments::PaymentForm::PaymentForm(_) => {
-                    return Err("This can't be paid with Stars.".to_owned());
-                }
-            };
+            let (id, asked) = form_of(live, invoice.clone())?;
             check_price(&asked, shown)?;
             form_id.set(id);
             trace()
@@ -387,24 +430,89 @@ pub(crate) fn pay_from_balance(
             ask(live, request, limit)
         },
     )?;
+    take_paid(live, paid)
+}
+
+/// Does with `send` what costs nothing now but would be `invoice` for a price: it happens once, and
+/// not after a payment for the same thing that has no answer.
+pub(crate) fn take_for_free<R>(
+    live: &LiveSession,
+    what: &str,
+    invoice: &tl_enums::InputInvoice,
+    trace: Trace,
+    send: R,
+) -> Result<Option<tl_enums::Updates>, String>
+where
+    R: tg_tl::RemoteCall<Return = tl_enums::Updates> + Send + Sync + 'static,
+{
+    let send = |limit| {
+        let updates = ask(live, send, limit)?;
+        Ok(tl_enums::payments::PaymentResult::PaymentResult(
+            tl_types::payments::PaymentResult { updates },
+        ))
+    };
+    let paid = pay_once(live, what, invoice, || Ok(trace), send)?;
+    take_paid(live, paid)
+}
+
+fn take_paid(live: &LiveSession, paid: Paid) -> Result<Option<tl_enums::Updates>, String> {
     match paid {
         Paid::Now(PaymentResultOutcome::Finished(updates)) => {
             let _ = live.apply_updates_to_session(&updates);
-            Ok(())
+            Ok(Some(*updates))
         }
         Paid::Now(PaymentResultOutcome::VerificationNeeded { .. }) => {
             Err("The payment needs a verification that is not supported.".to_owned())
         }
-        Paid::Before => Ok(()),
+        Paid::Before => Ok(None),
     }
 }
 
-fn check_price(invoice: &tl_enums::Invoice, shown: Shown) -> Result<(), String> {
+/// The form for something that is paid with Stars or TON.
+fn form_of(
+    live: &LiveSession,
+    invoice: tl_enums::InputInvoice,
+) -> Result<(i64, tl_enums::Invoice), String> {
+    let form = PaymentForm::build_get_payment_form_request(invoice, None);
+    match ask(live, form, ASK_WITHIN)? {
+        tl_enums::payments::PaymentForm::StarGift(f) => Ok((f.form_id, f.invoice)),
+        tl_enums::payments::PaymentForm::Stars(f) => Ok((f.form_id, f.invoice)),
+        tl_enums::payments::PaymentForm::PaymentForm(_) => {
+            Err("This can't be paid with Stars.".to_owned())
+        }
+    }
+}
+
+/// So many Stars the form of `invoice` asks for, to be shown before the click; `None` when nothing
+/// is to be paid (`RequestOurForm`).
+pub(crate) fn stars_asked(
+    live: &LiveSession,
+    invoice: tl_enums::InputInvoice,
+) -> Result<Option<i64>, String> {
+    let asked = match form_of(live, invoice) {
+        Ok((_, asked)) => asked,
+        Err(error) if error.contains("NO_PAYMENT_NEEDED") => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let price = price_of(&asked);
+    let tl_enums::Invoice::Invoice(asked) = asked;
+    if asked.currency != "XTR" || price <= 0 {
+        return Err("This can't be paid with Stars.".to_owned());
+    }
+    Ok(Some(price))
+}
+
+fn price_of(invoice: &tl_enums::Invoice) -> i64 {
     let tl_enums::Invoice::Invoice(invoice) = invoice;
     let parts = invoice.prices.iter();
-    let price: i64 = parts
+    parts
         .map(|tl_enums::LabeledPrice::LabeledPrice(part)| part.amount)
-        .sum();
+        .sum()
+}
+
+fn check_price(invoice: &tl_enums::Invoice, shown: Shown) -> Result<(), String> {
+    let price = price_of(invoice);
+    let tl_enums::Invoice::Invoice(invoice) = invoice;
     let in_ton = invoice.currency == "TON";
     let in_stars = invoice.currency == "XTR";
     let same = match shown {
@@ -444,6 +552,20 @@ pub(crate) fn won_gifts(live: &LiveSession, gift_id: u64) -> Option<i32> {
     let request = build_get_star_gift_auction_state_by_id(gift_id, 0);
     let answer = ask(live, request, ASK_WITHIN).ok()?;
     Some(auction_state_from_tl(&answer).my.got_count)
+}
+
+/// The own bid now, and how many gifts of the auction were won.
+pub(crate) fn own_bid(live: &LiveSession, gift_id: u64) -> Result<(i64, i32), String> {
+    let request = build_get_star_gift_auction_state_by_id(gift_id, 0);
+    let my = auction_state_from_tl(&ask(live, request, ASK_WITHIN)?).my;
+    Ok((my.bid, my.got_count))
+}
+
+/// Who owns a unique gift now.
+pub(crate) fn owner_of(live: &LiveSession, slug: &str) -> Result<Option<i64>, String> {
+    let answer = ask(live, build_get_unique_star_gift(slug), ASK_WITHIN)?;
+    let gift = unique_star_gift_from_tl(&answer).unique;
+    Ok(gift.map(|gift| gift.owner_id.0))
 }
 
 /// A page of what was spent, the newest first, and where the next one starts.
@@ -513,12 +635,13 @@ fn became(live: &LiveSession, trace: &Trace) -> Became {
                 entry.peer_type == CreditsHistoryPeerType::Peer && entry.peer_id.0 != *to;
             entry.stargift && !is_other && entry.gift_id == *gift_id
         }),
-        Trace::Resale { slug, to } => {
-            ask(live, build_get_unique_star_gift(slug), ASK_WITHIN).map(|answer| {
-                let gift = unique_star_gift_from_tl(&answer);
-                gift.unique.is_some_and(|gift| gift.owner_id.0 == *to)
-            })
-        }
+        Trace::Offer { slug, owner, spent } => spent.is_paid(live, |entry| {
+            let gift = entry.unique_gift.as_ref();
+            let is_other =
+                entry.peer_type == CreditsHistoryPeerType::Peer && entry.peer_id.0 != *owner;
+            entry.gift_offer && !is_other && gift.is_none_or(|gift| gift.slug == *slug)
+        }),
+        Trace::Resale { slug, to } => owner_of(live, slug).map(|owner| owner == Some(*to)),
         Trace::Bid { gift_id, bid, got } => {
             let request = build_get_star_gift_auction_state_by_id(*gift_id, 0);
             ask(live, request, ASK_WITHIN).and_then(|answer| {
@@ -530,6 +653,12 @@ fn became(live: &LiveSession, trace: &Trace) -> Became {
                 }
             })
         }
+        Trace::Upgrade { gift, spent } => is_upgraded(live, *gift, spent.as_ref()),
+        Trace::Reaction { peer, msg, stars } => own_stars_on(live, PeerId(*peer), MsgId(*msg))
+            .and_then(|now| {
+                let now = now.ok_or_else(|| "the own Stars are not told".to_owned())?;
+                Ok(now >= *stars)
+            }),
     };
     match answer {
         Ok(true) => Became::Paid,
@@ -542,7 +671,95 @@ fn became(live: &LiveSession, trace: &Trace) -> Became {
     }
 }
 
-fn message_is_paid(live: &LiveSession, peer: PeerId, msg: MsgId) -> Result<bool, String> {
+fn is_upgraded(live: &LiveSession, gift: KeptGift, spent: Option<&Spent>) -> Result<bool, String> {
+    let input = match gift {
+        KeptGift::Own(msg_id) => {
+            tl_enums::InputSavedStarGift::User(tl_types::InputSavedStarGiftUser { msg_id })
+        }
+        KeptGift::Channel(peer, saved_id) => {
+            let peer = to_data_peer(PeerId(peer));
+            let peer = live.read_session(|s| input_peer_for(s, peer));
+            tl_enums::InputSavedStarGift::Chat(tl_types::InputSavedStarGiftChat { peer, saved_id })
+        }
+    };
+    let found = match ask(live, build_get_saved_star_gift(vec![input]), ASK_WITHIN) {
+        Ok(tl_enums::payments::SavedStarGifts::SavedStarGifts(found)) => found.gifts,
+        // It has another number now, or is gone.
+        Err(error) if is_refusal(&error) && !error.contains("FLOOD") => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    if let Some(tl_enums::SavedStarGift::SavedStarGift(gift)) = found.first() {
+        return Ok(matches!(gift.gift, tl_enums::StarGift::Unique(_)));
+    }
+    if let KeptGift::Own(msg_id) = gift
+        && let Some(upgraded) = message_tells_upgrade(live, msg_id)?
+    {
+        return Ok(upgraded);
+    }
+    let spent = spent.ok_or_else(|| "the gift is gone".to_owned())?;
+    spent.is_paid(live, |entry| entry.gift_upgraded)
+}
+
+/// What the message a gift came with says about its upgrade.
+fn message_tells_upgrade(live: &LiveSession, msg_id: i32) -> Result<Option<bool>, String> {
+    let id = vec![tl_enums::InputMessage::ID(tl_types::InputMessageID {
+        id: msg_id,
+    })];
+    let answer = ask(live, tl_fns::messages::GetMessages { id }, ASK_WITHIN)?;
+    let messages = match answer {
+        tl_enums::messages::Messages::Messages(m) => m.messages,
+        tl_enums::messages::Messages::Slice(m) => m.messages,
+        _ => return Ok(None),
+    };
+    Ok(messages.into_iter().find_map(|message| match message {
+        tl_enums::Message::Service(message) if message.id == msg_id => match message.action {
+            tl_enums::MessageAction::StarGift(gift) => Some(gift.upgraded),
+            _ => None,
+        },
+        _ => None,
+    }))
+}
+
+/// How many Stars of this account are on a post, as the server counts them now; `None` when it
+/// does not say which are of this account, or whether the post exists.
+pub(crate) fn own_stars_on(
+    live: &LiveSession,
+    peer: PeerId,
+    msg: MsgId,
+) -> Result<Option<i32>, String> {
+    let input = live.read_session(|s| input_peer_for(s, to_data_peer(peer)));
+    let request = tl_fns::messages::GetMessagesReactions {
+        peer: input,
+        id: vec![msg.0],
+    };
+    let updates = match ask(live, request, ASK_WITHIN)? {
+        tl_enums::Updates::Updates(u) => u.updates,
+        tl_enums::Updates::Combined(u) => u.updates,
+        tl_enums::Updates::UpdateShort(u) => vec![u.update],
+        _ => Vec::new(),
+    };
+    let reactions = updates.iter().find_map(|update| match update {
+        tl_enums::Update::MessageReactions(u) if u.msg_id == msg.0 => Some(&u.reactions),
+        _ => None,
+    });
+    let own = |reactions: &tl_enums::MessageReactions| {
+        let known = tg_api::convert::reactions_from_tl(reactions);
+        (!known.min).then(|| known.my_stars())
+    };
+    if let Some(reactions) = reactions {
+        return Ok(own(reactions));
+    }
+    // A post without reactions is not in the answer, and one that is gone neither.
+    let message = ask_message(live, peer, msg)?;
+    Ok(message.and_then(|m| m.reactions.as_ref().map_or(Some(0), own)))
+}
+
+/// The message as the server has it now; `None`: it has none.
+fn ask_message(
+    live: &LiveSession,
+    peer: PeerId,
+    msg: MsgId,
+) -> Result<Option<tl_types::Message>, String> {
     let peer = to_data_peer(peer);
     let id = vec![tl_enums::InputMessage::ID(tl_types::InputMessageID {
         id: msg.0,
@@ -568,11 +785,14 @@ fn message_is_paid(live: &LiveSession, peer: PeerId, msg: MsgId) -> Result<bool,
         tl_enums::messages::Messages::NotModified(_) => return Err("not modified".to_owned()),
     };
     live.write_session(|s| apply_tl_users_and_chats(s, &users, &chats));
-    let media = messages.into_iter().find_map(|message| match message {
-        tl_enums::Message::Message(message) if message.id == msg.0 => message.media,
+    Ok(messages.into_iter().find_map(|message| match message {
+        tl_enums::Message::Message(message) if message.id == msg.0 => Some(message),
         _ => None,
-    });
-    match media {
+    }))
+}
+
+fn message_is_paid(live: &LiveSession, peer: PeerId, msg: MsgId) -> Result<bool, String> {
+    match ask_message(live, peer, msg)?.and_then(|message| message.media) {
         Some(tl_enums::MessageMedia::Invoice(invoice)) => Ok(invoice.receipt_msg_id.is_some()),
         Some(tl_enums::MessageMedia::PaidMedia(paid)) => {
             let opened = |part: &tl_enums::MessageExtendedMedia| {

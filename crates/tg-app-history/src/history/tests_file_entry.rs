@@ -1334,7 +1334,7 @@ fn a_long_note_stays_longer() {
     let shown_for = |text: &str| {
         let mut widget = HistoryWidget::new();
         widget.show_toast(text, 100.0);
-        widget.status_toast.expect("a note").1 - 100.0
+        widget.status_toast.last_seconds().expect("a note")
     };
     assert!((shown_for("Files sent") - 2.6).abs() < 1e-9, "as before");
     let sentence = "Photos can't be sent here. ".repeat(3);

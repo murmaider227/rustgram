@@ -283,7 +283,11 @@ pub fn settings_value_row(
     );
 
     // Right value + chevron
-    let display_val = if value.is_empty() { "Add" } else { value };
+    let display_val = if value.is_empty() {
+        &tg_lang::tr::lng_contact_add()
+    } else {
+        value
+    };
     let val_col = if value.is_empty() {
         palette.window_active_text_fg
     } else {

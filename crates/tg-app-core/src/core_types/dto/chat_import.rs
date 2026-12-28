@@ -159,12 +159,3 @@ pub enum ChatImportStep {
     /// Import completed successfully.
     Completed,
 }
-
-/// Outcome emitted by [`ChatImportBoxState`] when an import completes or requests a file picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChatImportBoxAction {
-    /// Import succeeded for `peer_id`.
-    Completed(ChatImportSummary),
-    /// Refresh modal footer buttons after step change.
-    RefreshModal,
-}

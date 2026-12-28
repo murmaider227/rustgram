@@ -248,6 +248,7 @@ fn parity_search(rows: &[DialogItem]) -> SearchResults {
             verified: false,
             premium: false,
             emoji_status_id: None,
+            from: None,
         }
     };
     SearchResults {

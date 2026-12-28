@@ -93,9 +93,9 @@ impl DictionaryState {
                     "Downloading...".to_owned()
                 }
             }
-            Self::Ready => "Downloaded".to_owned(),
+            Self::Ready => tg_lang::tr::lng_emoji_set_ready(),
             Self::Active => "Enabled".to_owned(),
-            Self::Failed(err) => format!("Failed: {err}"),
+            Self::Failed(err) => crate::user_error::in_plain_words(&format!("Failed: {err}")),
         }
     }
 }
@@ -243,7 +243,7 @@ pub fn lang_id_from_bcp47(tag: &str) -> i32 {
 /// ```
 pub fn parse_dictionaries_manifest(bytes: &[u8]) -> Result<Vec<DictionaryEntry>, String> {
     let val: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|e| format!("Dictionary manifest JSON parse failed: {e}"))?;
+        .map_err(|e| format!("The list of dictionaries could not be read: {e}"))?;
     let arr = val
         .get("dictionaries")
         .and_then(|v| v.as_array())

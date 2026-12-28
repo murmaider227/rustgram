@@ -223,7 +223,7 @@ impl PhoneActionBoxState {
     /// Builds the `tg-ui` [`BoxModal`] descriptor.
     #[must_use]
     pub fn to_modal(&self, id: &str) -> BoxModal {
-        BoxModal::new(id, "Phone Number")
+        BoxModal::new(id, tg_lang::tr::lng_contact_phone())
             .width(st::box_width.0 as f32 + 24.0)
             .add_button(BoxButton::default_btn("cancel", tr::lng_close()))
             .add_button(BoxButton::default_btn("copy_phone", "Copy Phone"))
@@ -240,7 +240,7 @@ impl PhoneActionBoxState {
         );
         ui.add_space(8.0);
 
-        if ui.button("Copy Phone Number").clicked() {
+        if ui.button(tg_lang::tr::lng_profile_copy_phone()).clicked() {
             ui.ctx().copy_text(self.phone.clone());
             action = Some(PhoneActionBodyAction::CopyPhone(self.phone.clone()));
         }
@@ -353,7 +353,10 @@ impl BankCardActionBoxState {
         BoxModal::new(id, "Bank Card")
             .width(st::box_width.0 as f32 + 24.0)
             .add_button(BoxButton::default_btn("cancel", tr::lng_close()))
-            .add_button(BoxButton::default_btn("copy_card", "Copy Card Number"))
+            .add_button(BoxButton::default_btn(
+                "copy_card",
+                tg_lang::tr::lng_context_bank_card_copy(),
+            ))
     }
 
     /// Renders the bank-card action sheet body.
@@ -376,7 +379,10 @@ impl BankCardActionBoxState {
         }
 
         ui.add_space(8.0);
-        if ui.button("Copy Card Number").clicked() {
+        if ui
+            .button(tg_lang::tr::lng_context_bank_card_copy())
+            .clicked()
+        {
             ui.ctx().copy_text(self.number.clone());
             action = Some(BankCardBodyAction::CopyNumber(self.number.clone()));
         }

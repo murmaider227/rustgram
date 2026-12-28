@@ -845,6 +845,8 @@ fn dialogs_search_uses_search_global_and_contacts_search_with_tab_flags() {
         tab: SearchTab::Channels,
         chat_type_filter: ChatTypeFilter::Channels,
         in_peer: None,
+        place: None,
+        from: None,
         in_archive: false,
         selected_tag: None,
         messages_offset: 0,

@@ -55,6 +55,7 @@ pub(crate) enum Thing {
     /// Tasks of a checklist.
     Tasks(DataFullMsgId, Vec<i32>),
     Muted(DataPeerId),
+    TopicMuted(DataPeerId, MsgId),
     Sound(DataPeerId),
     Archived(DataPeerId),
     ChatPinned(DataPeerId),

@@ -40,7 +40,6 @@ use tokio::sync::broadcast;
 use tg_app::dialogs::suggestions::{PromoSuggestion, PromoSuggestionKind, SuggestionPriority};
 use tg_app::info::InfoSection;
 use tg_app::intro::{IntroAction, IntroWidget};
-use tg_app::live::LiveSession;
 use tg_app::live::bridge::RuntimeBridgedRpc;
 use tg_app::live::host::LiveActiveWorkspace;
 use tg_app::live::multi_account::MultiAccountWorkspaceHost;
@@ -331,7 +330,7 @@ fn wp31_live_promo_suggestions_fetch_activate_and_dismiss_via_fake_rpc() {
     rpc.enqueue_ok(tl_fns::help::DismissSuggestion::CONSTRUCTOR_ID, &true);
 
     let (rt, runtime) = build_live_runtime(rpc.clone(), 501);
-    let live = LiveSession::new(Arc::clone(&runtime), 501);
+    let live = crate::common::live_session(Arc::clone(&runtime), 501);
     let tmp = TempDir::new().expect("tempdir");
     let workspace = LiveActiveWorkspace::new_headless(
         live,
@@ -602,7 +601,7 @@ fn wp31_music_listen_tracker_reports_on_track_end_and_60s_pause_via_fake_rpc() {
         s.insert_message(msg2);
     });
 
-    let live = LiveSession::new(Arc::clone(&runtime), 502);
+    let live = crate::common::live_session(Arc::clone(&runtime), 502);
     let mut main_widget = tg_app::window::main_widget::MainWidget::with_hardware_audio(false);
 
     let track1 = AudioMsgId::new(

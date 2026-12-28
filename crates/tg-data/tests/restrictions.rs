@@ -133,3 +133,50 @@ fn a_restricted_channel_gives_its_reason() {
     s.set_ignored_restriction_reasons(vec!["terms".to_owned()]);
     assert_eq!(s.peer_unavailable_reason(peer()), None);
 }
+
+#[test]
+fn the_messages_of_a_restricted_chat_say_why_wherever_they_are_listed() {
+    let mut s = session(vec![photo(5, vec![])]);
+    assert_eq!(text(&s, 5), "secret caption");
+    let channel = |reasons| {
+        let mut channel = Channel::new(ChannelId(300));
+        channel.common.set_unavailable_reasons(reasons);
+        channel
+    };
+    s.upsert_channel(
+        channel(vec![reason("terms", "Not here.")]),
+        PeerUpdateFlags::NAME,
+    );
+    assert_eq!(text(&s, 5), "Not here.");
+    assert!(
+        s.message(id(5))
+            .expect("loaded")
+            .media()
+            .is_some_and(|m| { matches!(m, tg_data::MessageMedia::Empty) })
+    );
+    // One that comes later, too.
+    s.insert_message(photo(6, vec![]));
+    assert_eq!(text(&s, 6), "Not here.");
+    // The store allows it again.
+    s.upsert_channel(channel(vec![]), PeerUpdateFlags::NAME);
+    assert_eq!(text(&s, 5), "secret caption");
+    assert_eq!(text(&s, 6), "secret caption");
+}
+
+#[test]
+fn media_for_adults_is_asked_about_until_the_account_wants_to_see_it() {
+    let mut s = session(vec![
+        photo(5, vec![reason("sensitive", "")]),
+        photo(6, vec![]),
+    ]);
+    let asks = |s: &Session, n| s.is_media_sensitive(s.message(id(n)).expect("loaded"));
+    assert!(asks(&s, 5) && !asks(&s, 6));
+    // The mark of the channel is on all of its media.
+    let mut channel = Channel::new(ChannelId(300));
+    let marks = vec![reason("sensitive", "")];
+    channel.common.set_unavailable_reasons(marks);
+    s.upsert_channel(channel, PeerUpdateFlags::NAME);
+    assert!(asks(&s, 6));
+    s.set_ignored_restriction_reasons(vec!["sensitive".to_owned()]);
+    assert!(!asks(&s, 5) && !asks(&s, 6));
+}

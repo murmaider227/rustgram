@@ -128,7 +128,7 @@ pub fn render_onramp(
         .unwrap_or_default();
 
     ui.horizontal(|ui| {
-        if tg_app_core::ui_icons::back_button(ui, "Back").clicked() {
+        if tg_app_core::ui_icons::back_button(ui, &tg_lang::tr::lng_create_group_back()).clicked() {
             outcome = OnrampOutcome::Back;
         }
         ui.label(
@@ -348,7 +348,7 @@ pub fn render_onramp(
                                 outcome =
                                     OnrampOutcome::Toast("Onramp handoff URL copied".to_owned());
                             }
-                            if ui.button("Open in Browser").clicked() {
+                            if ui.button(tg_lang::tr::lng_iv_open_in_browser()).clicked() {
                                 outcome = OnrampOutcome::OpenExternalUrl(session.handoff_url);
                             }
                         });

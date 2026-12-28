@@ -381,8 +381,14 @@ pub fn paint_active_format_strip(
         (FormatAction::StrikeOut, "S"),
         (FormatAction::Monospace, "</>"),
         (FormatAction::Spoiler, "•••"),
-        (FormatAction::CreateLink, "Link"),
-        (FormatAction::ClearFormatting, "Clear"),
+        (
+            FormatAction::CreateLink,
+            &tg_lang::tr::lng_info_link_label(),
+        ),
+        (
+            FormatAction::ClearFormatting,
+            &tg_lang::tr::lng_recent_clear(),
+        ),
     ];
 
     let mut x = rect.left() + 10.0;
@@ -715,7 +721,7 @@ impl QuickReplyAutocompleteState {
                     ui.set_max_width(popup_w - 12.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Quick Replies")
+                            egui::RichText::new(tg_lang::tr::lng_replies_title())
                                 .size(11.0)
                                 .strong()
                                 .color(colors.accent),

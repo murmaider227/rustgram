@@ -52,7 +52,7 @@ fn peer_flood_and_banned_link_learn_more_to_spambot() {
 }
 
 #[test]
-fn premium_required_opens_the_premium_screen_and_balance_too_low_is_the_type() {
+fn premium_required_opens_the_premium_screen_and_balance_too_low_is_a_sentence() {
     assert_eq!(
         send_message(&rpc(400, "PREMIUM_ACCOUNT_REQUIRED"), SendTarget::User),
         UserFacingError::PremiumScreen {
@@ -62,7 +62,7 @@ fn premium_required_opens_the_premium_screen_and_balance_too_low_is_the_type() {
     // No dice stake in Rustgram: `show->showToast(error)` (`apiwrap.cpp:651-653`).
     assert_eq!(
         send_message(&rpc(400, "BALANCE_TOO_LOW"), SendTarget::User),
-        UserFacingError::Toast("BALANCE_TOO_LOW".to_owned())
+        UserFacingError::Toast(server_refusal("BALANCE_TOO_LOW"))
     );
     assert!(
         UserFacingError::PremiumScreen {

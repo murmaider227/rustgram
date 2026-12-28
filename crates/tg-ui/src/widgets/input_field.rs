@@ -76,6 +76,16 @@ pub fn forget_undo(ctx: &egui::Context, edit: Id) {
     }
 }
 
+/// Selects all that is typed in the field `edit` (`MaskedInputField::selectAll`): what is typed
+/// next replaces it.
+pub fn select_all(ctx: &egui::Context, edit: Id, text: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut state = egui::TextEdit::load_state(ctx, edit).unwrap_or_default();
+    let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+    state.cursor.set_char_range(Some(all));
+    egui::TextEdit::store_state(ctx, edit, state);
+}
+
 /// Whether Enter was pressed in `field` (`MaskedInputField::submitted`). The field keeps the
 /// keyboard: what was typed may be wrong.
 pub fn submitted(ui: &Ui, field: &Response) -> bool {
@@ -317,6 +327,10 @@ impl<'a> InputField<'a> {
                     .text_color(text_fg)
                     .password(self.password)
                     .desired_width(text_rect.width());
+                if self.password {
+                    // `PasswordInput` is a `QLineEdit`: its line is in the middle of the margins.
+                    te = te.align(Align2::LEFT_CENTER);
+                }
                 if let Some(limit) = self.max_length {
                     te = te.char_limit(limit);
                 }

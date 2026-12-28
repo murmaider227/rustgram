@@ -153,6 +153,43 @@ fn until(harness: &mut Harness<'_, Chat>, what: &str, done: impl Fn(&Harness<'_,
     }
 }
 
+/// Media for adults that is covered in the chat is not shown in the editor without the question.
+#[test]
+fn a_covered_photo_is_not_opened_for_drawing() {
+    use crate::history::inline_media::{CoverTag, InlineMediaDescriptor};
+    let mut harness = chat(None);
+    let ctx = harness.ctx.clone();
+    let chat = harness.state_mut();
+    let slice = chat
+        .backend
+        .load_slice_around(chat.peer, MsgId::SHOW_AT_END, 5, 0);
+    let message = slice.messages.last().expect("a message").id;
+    let info = chat.backend.peer_info(chat.peer).expect("info");
+    let covered = InlineMediaDescriptor {
+        has_spoiler: true,
+        cover_tag: Some(CoverTag::Sensitive),
+        ..InlineMediaDescriptor::default()
+    };
+    let runtime = chat.widget.media_runtime_mut();
+    runtime.register_descriptor(message, covered);
+    let action = chat.widget.handle_inner_events(
+        &ctx,
+        vec![InnerEvent::DrawToReply(message)],
+        chat.peer,
+        &info,
+        None,
+        &mut chat.backend,
+        0.0,
+        0,
+    );
+    let asks = crate::history::HistoryAction::AskSensitive {
+        peer_id: chat.peer,
+        msg_id: message,
+    };
+    assert_eq!(action, Some(asks));
+    assert!(chat.widget.drawing.is_none());
+}
+
 #[test]
 fn a_drawing_on_a_photo_is_sent_as_a_reply_to_it() {
     let mut png = std::io::Cursor::new(Vec::new());

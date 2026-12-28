@@ -244,7 +244,7 @@ impl ChatPreviewManager {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("Close").clicked() {
+                                    if ui.small_button(tg_lang::tr::lng_close()).clicked() {
                                         action = Some(ChatPreviewAction::Closed);
                                     }
                                 },
@@ -266,9 +266,16 @@ impl ChatPreviewManager {
                             palette,
                             wide: false,
                         };
+                        let blocked = backend.peer_unavailable_reason(data.peer_id);
                         ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
                             ui.set_clip_rect(list_rect);
-                            if list.show(ui, list_rect, &look, backend) {
+                            if let Some(reason) = blocked {
+                                let font = font_id_from_style(st::normal_font);
+                                let text = egui::RichText::new(reason)
+                                    .font(font)
+                                    .color(palette.window_sub_text_fg);
+                                ui.centered_and_justified(|ui| ui.label(text));
+                            } else if list.show(ui, list_rect, &look, backend) {
                                 action = Some(ChatPreviewAction::OpenChat(data.peer_id));
                             }
                         });
@@ -277,7 +284,7 @@ impl ChatPreviewManager {
 
                         // Quick action bar.
                         ui.horizontal(|ui| {
-                            if ui.button("Open Chat").clicked() {
+                            if ui.button(tg_lang::tr::lng_saved_open_chat()).clicked() {
                                 action = Some(ChatPreviewAction::OpenChat(data.peer_id));
                             }
                             if ui.button("New Window").clicked() {
@@ -286,7 +293,11 @@ impl ChatPreviewManager {
                             if data.unread_count > 0 && ui.button("Mark Read").clicked() {
                                 action = Some(ChatPreviewAction::MarkRead(data.peer_id));
                             }
-                            let mute_lbl = if data.muted { "Unmute" } else { "Mute" };
+                            let mute_lbl = if data.muted {
+                                &tg_lang::tr::lng_channel_unmute()
+                            } else {
+                                &tg_lang::tr::lng_channel_mute()
+                            };
                             if ui.button(mute_lbl).clicked() {
                                 action = Some(ChatPreviewAction::ToggleMute(data.peer_id));
                             }
@@ -701,6 +712,21 @@ pub struct SavedWindowsManager {
 }
 
 impl SavedWindowsManager {
+    /// The views of all windows.
+    pub(super) fn views_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut tg_app_history::history::HistoryWidget> {
+        self.lists.views_mut()
+    }
+
+    /// The view of the window of `peer_id`, when there is one.
+    pub(super) fn view_of(
+        &mut self,
+        peer_id: PeerId,
+    ) -> Option<&mut tg_app_history::history::HistoryWidget> {
+        self.lists.view_of(peer_id)
+    }
+
     /// Creates an empty [`SavedWindowsManager`].
     #[must_use]
     pub fn new() -> Self {
@@ -821,6 +847,12 @@ impl SavedWindowsManager {
         wide: bool,
         backend: &mut dyn HistoryBackend,
     ) -> Vec<SeparateWindowAction> {
+        // `SeparateId`: a chat that cannot be shown has no window, also not a remembered one.
+        self.open.retain(|win| {
+            backend
+                .peer_unavailable_reason(PeerId(win.peer_id))
+                .is_none()
+        });
         self.lists.keep_only(&self.open, backend);
         let mut actions = Vec::new();
         let mut closed_peers = Vec::new();
@@ -868,7 +900,9 @@ impl SavedWindowsManager {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("Close").clicked() && lists.may_close(win) {
+                                    if ui.small_button(tg_lang::tr::lng_close()).clicked()
+                                        && lists.may_close(win)
+                                    {
                                         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                                         closed_peers.push(peer_id);
                                     }
@@ -1010,9 +1044,16 @@ impl FramelessTitleBarState {
         }
 
         let buttons = [
-            ("Minimize", 0usize),
-            (if maximized { "Restore" } else { "Maximize" }, 1usize),
-            ("Close", 2usize),
+            (&tg_lang::tr::lng_minimize_window(), 0usize),
+            (
+                if maximized {
+                    &tg_lang::tr::lng_restore_window()
+                } else {
+                    &tg_lang::tr::lng_maximize_window()
+                },
+                1usize,
+            ),
+            (&tg_lang::tr::lng_close(), 2usize),
         ];
         for (aria_label, idx) in buttons {
             let btn_rect = Rect::from_min_size(

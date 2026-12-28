@@ -25,7 +25,7 @@ use tg_stories::{
 use crate::stories::backend::{
     DEFAULT_STORY_PERIOD_SECS, EditStoryRequest, PeerProfile, ReportedStoryRecord,
     SendStoryRequest, SentStoryReply, ShareTarget, SharedStoryRecord, StoriesBackend,
-    StoryMediaAsset, StoryUploadMedia,
+    StoriesPosting, StoryMediaAsset, StoryUploadMedia,
 };
 
 /// Well-known fictional peer IDs used in [`MockStoriesBackend`].
@@ -91,6 +91,8 @@ pub struct MockStoriesBackend {
     close_friends: Vec<PeerId>,
     stealth_mode: StealthMode,
     pending_uploads: Vec<StoryUploadStatus>,
+    posting: StoriesPosting,
+    premium_possible: bool,
     next_story_id: StoryId,
     /// Log of stories published via [`StoriesBackend::send_story`].
     pub sent_stories: Vec<SendStoryRequest>,
@@ -127,6 +129,8 @@ impl MockStoriesBackend {
             close_friends: vec![mock_peers::AURORA, mock_peers::CEDAR],
             stealth_mode: StealthMode::default(),
             pending_uploads: Vec::new(),
+            posting: StoriesPosting::default(),
+            premium_possible: true,
             next_story_id: 103,
             sent_stories: Vec::new(),
             edited_stories: Vec::new(),
@@ -151,6 +155,12 @@ impl MockStoriesBackend {
     pub fn set_video_bytes(&mut self, story_id: FullStoryId, bytes: Vec<u8>) {
         self.media_cache
             .insert(story_id, StoryMediaAsset::VideoBytes(bytes));
+    }
+
+    /// Sets who may post stories and whether Premium can be bought.
+    pub fn set_rules(&mut self, posting: StoriesPosting, premium_possible: bool) {
+        self.posting = posting;
+        self.premium_possible = premium_possible;
     }
 
     /// Configures a mock outgoing story upload entry for strip upload-ring testing.
@@ -1116,6 +1126,14 @@ impl MockStoriesBackend {
 }
 
 impl StoriesBackend for MockStoriesBackend {
+    fn is_premium_possible(&self) -> bool {
+        self.premium_possible
+    }
+
+    fn stories_posting(&self) -> StoriesPosting {
+        self.posting
+    }
+
     fn self_peer_id(&self) -> PeerId {
         self.self_peer_id
     }
@@ -1745,6 +1763,15 @@ impl StoriesBackend for MockStoriesBackend {
     fn dismiss_failed_uploads(&mut self, peer_id: PeerId) {
         self.pending_uploads
             .retain(|u| !(u.peer_id == peer_id && u.failed));
+    }
+
+    fn retry_upload(&mut self, upload: u64, _: TimeId) -> Result<(), String> {
+        self.remove_upload(upload);
+        Ok(())
+    }
+
+    fn remove_upload(&mut self, upload: u64) {
+        self.pending_uploads.retain(|u| u.id != upload);
     }
 
     fn close_friends(&self) -> Vec<PeerId> {

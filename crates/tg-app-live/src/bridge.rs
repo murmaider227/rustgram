@@ -460,6 +460,9 @@ pub struct LiveBridgeState {
     /// Beginnings of the names under which views keep what is out of date now
     /// ([`crate::LiveSession::read_shown`]).
     old_shown: Mutex<Vec<String>>,
+    /// Something the app config depends on was changed here: it is read again now
+    /// (`SensitiveContent::_appConfigReloadTimer`).
+    pub(crate) app_config_asked: Arc<tokio::sync::Notify>,
 }
 
 impl Default for LiveBridgeState {
@@ -492,6 +495,7 @@ impl LiveBridgeState {
             versions: ViewVersions::default(),
             story_updates_overflowed: AtomicBool::new(false),
             old_shown: Mutex::new(Vec::new()),
+            app_config_asked: Arc::default(),
         }
     }
 
@@ -1003,7 +1007,15 @@ async fn tell_places(
     state: &Arc<LiveBridgeState>,
     event: &ChangeEvent,
 ) {
-    use crate::history_sections::{message_added, message_deleted, message_edited, topic_changed};
+    use crate::history_sections::{
+        group_muted, message_added, message_deleted, message_edited, topic_changed,
+    };
+    if let &ChangeEvent::PeerUpdated { peer_id, flags } = event
+        && flags.contains(PeerUpdateFlags::NOTIFICATIONS)
+    {
+        group_muted(session, peer_id).await;
+        return;
+    }
     if let &ChangeEvent::TopicUpdated {
         peer_id, root_id, ..
     } = event

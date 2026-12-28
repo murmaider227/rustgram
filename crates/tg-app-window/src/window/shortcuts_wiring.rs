@@ -314,17 +314,21 @@ pub fn execute_workspace_command(
             let viewing_chat = controller
                 .session()
                 .is_some_and(|s| s.main_section().is_none() && !s.active_peer().is_zero());
-            if viewing_chat
-                && !controller
-                    .main_widget_mut()
-                    .history_mut()
-                    .is_chat_search_open()
-            {
-                controller
-                    .main_widget_mut()
-                    .history_mut()
-                    .open_chat_search();
+            let one_column = controller
+                .session()
+                .is_some_and(|s| s.adaptive().is_one_column());
+            let main = controller.main_widget_mut();
+            // Again: every chat (`Widget::searchMessages`, the next tab). A search that was left open
+            // in another chat is not about this one.
+            let open = main.history().active_peer();
+            let searches = main.history().is_chat_search_open()
+                || main.dialogs_mut().searched_chat() == Some(open);
+            if viewing_chat && !searches {
+                main.history_mut().set_searches_in_column(!one_column);
+                main.history_mut().start_search("");
+                main.follow_column_search();
             } else {
+                main.dialogs_mut().search_everywhere();
                 controller.dispatch_dialogs_shortcut_action(
                     DialogsShortcut::FocusSearch,
                     ctx,
@@ -986,7 +990,7 @@ impl IntroProxyModal {
 
                             let mut ipv6 = self.settings.try_ipv6();
                             if ui
-                                .checkbox(&mut ipv6, "Try connecting through IPv6")
+                                .checkbox(&mut ipv6, tg_lang::tr::lng_connection_try_ipv6())
                                 .changed()
                             {
                                 self.settings.set_try_ipv6(ipv6);
@@ -1020,7 +1024,8 @@ impl IntroProxyModal {
                                                     "intro://settings",
                                                 ));
                                         }
-                                        if ui.small_button("Remove").clicked() {
+                                        if ui.small_button(tg_lang::tr::lng_box_remove()).clicked()
+                                        {
                                             self.settings.remove_from_list(&proxy);
                                         }
                                     });
@@ -1145,7 +1150,10 @@ impl IntroProxyModal {
                 ui.scope_builder(UiBuilder::new().max_rect(footer_rect), |ui| {
                     ui.set_clip_rect(footer_rect);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Connect Proxy").clicked() {
+                        if ui
+                            .button(tg_lang::tr::lng_proxy_box_table_button())
+                            .clicked()
+                        {
                             match self.prepare_form_proxy() {
                                 Ok(valid) => {
                                     action = Some(self.confirm_proxy(valid.proxy));
@@ -1179,7 +1187,7 @@ impl IntroProxyModal {
                             action = Some(IntroProxyAction::Apply(self.settings.clone()));
                         }
                         ui.add_space(8.0);
-                        if ui.button("Close").clicked() {
+                        if ui.button(tg_lang::tr::lng_close()).clicked() {
                             self.open = false;
                             action = Some(IntroProxyAction::Closed);
                         }

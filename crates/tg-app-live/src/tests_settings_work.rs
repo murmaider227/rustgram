@@ -185,7 +185,8 @@ fn nothing_a_page_saves_holds_up_the_window() {
         rpc.answer();
         let raw = done(&later, &live).expect_err(name);
         let shown = user_error::box_error("settings", &raw);
-        assert_eq!(shown, "FROZEN_METHOD_INVALID", "{name}: {raw}");
+        let wanted = user_error::server_refusal("FROZEN_METHOD_INVALID");
+        assert_eq!(shown, wanted, "{name}: {raw}");
     }
 }
 

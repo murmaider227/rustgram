@@ -7,6 +7,10 @@
 //! message's painted bubble ([`super::inner::HistoryInnerWidget::last_painted_bubble_rect`]) is
 //! cut out of it. Then the messages leave the list. The delay is one or two frames; a backend
 //! that never delivers the screenshot gets the removal without dust after a few frames.
+//!
+//! The userpic beside the messages turns to dust with them when none of them stays; tdesktop
+//! lets it vanish. A sticker still takes the square of wallpaper behind it along: the frame does
+//! not say which pixels are its own.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -128,7 +132,7 @@ impl HistoryWidget {
             return;
         }
         if let Some(shot) = shot {
-            let parts: Vec<(Rect, CornerRadius)> = pending
+            let mut parts: Vec<(Rect, CornerRadius)> = pending
                 .ids
                 .iter()
                 .filter(|id| {
@@ -143,6 +147,12 @@ impl HistoryWidget {
                     visible_part(rect, corners, list_rect)
                 })
                 .collect();
+            let round = CornerRadius::same((tg_history::consts::MSG_PHOTO_SIZE / 2) as u8);
+            let userpics = self.list().userpics_leaving_with(&pending.ids);
+            let userpics = userpics
+                .into_iter()
+                .filter_map(|rect| visible_part(rect, round, list_rect));
+            parts.extend(userpics);
             let budget = particle_budget(parts.len());
             let pixels_per_point = ctx.pixels_per_point();
             for (rect, corners) in parts {

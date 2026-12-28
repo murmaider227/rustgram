@@ -1250,3 +1250,86 @@ fn countries_cloud_update_digit_patterns_and_cache_roundtrip() {
         }
     );
 }
+
+/// What is unlocked, takes room on the disk and stands in a menu of the system is this program.
+#[test]
+fn the_program_names_itself_wherever_it_is_meant() {
+    let keys = [
+        "lng_settings_add_sendto",
+        "lng_settings_use_winhello_about",
+        "lng_settings_use_systempwd_about",
+        "lng_local_storage_device_telegram",
+        "lng_local_storage_device_usage",
+        "lng_passcode_winhello_unlock",
+        "lng_passcode_unlock_about",
+        "lng_theme_editor_need_unlock",
+    ];
+    let texts = Instance::new();
+    for key in keys {
+        let text = texts.get_value(get_key_index(key).expect("key"));
+        assert!(
+            text.contains("Rustgram") && !text.contains("Telegram"),
+            "{text}"
+        );
+    }
+}
+
+/// The backup of a wallet key is with the service.
+#[test]
+fn the_backup_of_the_wallet_is_one_of_telegram() {
+    let texts = [
+        tr::lng_wallet_protection_hardware_unavailable("Windows Hello"),
+        tr::lng_wallet_protection_hardware_absent("Windows Hello"),
+    ];
+    for text in texts {
+        assert!(text.contains("Telegram's encrypted backup"), "{text}");
+    }
+}
+
+/// The program says its own name in every language; the service keeps the name of Telegram.
+#[test]
+fn a_downloaded_language_calls_the_program_rustgram() {
+    let mut inst = Instance::new();
+    let pack = [
+        ("lng_quit_from_tray", "Telegram Desktop beenden"),
+        (
+            "lng_open_from_tray",
+            "\u{62a}\u{644}\u{6af}\u{631}\u{627}\u{645}",
+        ),
+        (
+            "lng_intro_about",
+            "Die offizielle Telegram-App.\nSchnell und sicher.",
+        ),
+        ("lng_sessions_about_apps", "Die offizielle Telegram-App"),
+    ];
+    let strings: Vec<_> = pack
+        .iter()
+        .map(|(key, value)| LangPackString::Normal {
+            key: (*key).to_owned(),
+            value: (*value).to_owned(),
+        })
+        .collect();
+    inst.switch_to_id(&Language {
+        id: "de".to_owned(),
+        ..Language::default()
+    });
+    let pack = LangPackDifference {
+        lang_code: "de".to_owned(),
+        from_version: 0,
+        version: 1,
+        strings,
+    };
+    inst.apply_difference(Pack::Current, &pack)
+        .expect("applied");
+    let shown = |key| inst.get_value(get_key_index(key).expect("key")).to_owned();
+    assert_eq!(shown("lng_quit_from_tray"), "Rustgram beenden");
+    assert_eq!(shown("lng_open_from_tray"), "Rustgram");
+    assert_eq!(
+        shown("lng_intro_about"),
+        "Rustgram Desktop\nSchnell und sicher."
+    );
+    assert_eq!(
+        shown("lng_sessions_about_apps"),
+        "Die offizielle Telegram-App"
+    );
+}

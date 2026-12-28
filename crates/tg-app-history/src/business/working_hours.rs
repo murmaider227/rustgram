@@ -94,9 +94,9 @@ impl WorkingHoursView {
     pub fn day_status_label(&self, day_index: i32) -> (String, bool) {
         let extracted = extract_day_intervals(&self.hours.intervals, day_index);
         if !extracted.is_non_empty() {
-            ("Closed".to_owned(), false)
+            (tg_lang::tr::lng_hours_closed(), false)
         } else if is_full_open(&extracted) {
-            ("Open 24 hours".to_owned(), true)
+            (tg_lang::tr::lng_hours_open_full(), true)
         } else {
             (join_intervals(&extracted), true)
         }
@@ -196,7 +196,7 @@ impl WorkingHoursView {
             ui,
             "HR",
             BUSINESS_GOLD,
-            "Opening Hours",
+            &tg_lang::tr::lng_business_subtitle_opening_hours(),
             "Let customers see when your business is open in their local time zone.",
             palette,
         );
@@ -411,7 +411,7 @@ impl WorkingHoursView {
         Frame::NONE
             .inner_margin(Margin::symmetric(16, 4))
             .show(ui, |ui| {
-                subsection_title(ui, "Time Zone", palette);
+                subsection_title(ui, &tg_lang::tr::lng_hours_time_zone(), palette);
                 ui.add_space(6.0);
                 let tz_label = self.selected_timezone_label();
                 let width = ui.available_width().max(200.0);
@@ -424,7 +424,7 @@ impl WorkingHoursView {
                 ui.painter().text(
                     Pos2::new(rect.left() + 6.0, rect.center().y),
                     Align2::LEFT_CENTER,
-                    "Time Zone",
+                    tg_lang::tr::lng_hours_time_zone(),
                     FontId::proportional(13.5),
                     palette.window_fg,
                 );
@@ -624,7 +624,7 @@ impl WorkingHoursView {
                                     |ui| {
                                         if ui
                                             .button(
-                                                egui::RichText::new("Remove")
+                                                egui::RichText::new(tg_lang::tr::lng_box_remove())
                                                     .size(11.0)
                                                     .color(palette.attention_fg),
                                             )
@@ -678,7 +678,7 @@ impl WorkingHoursView {
                         }
                         if pill_button(
                             ui,
-                            "Cancel",
+                            &tg_lang::tr::lng_cancel(),
                             palette.window_bg,
                             palette.window_sub_text_fg,
                             Some(palette.divider),

@@ -195,11 +195,11 @@ impl AttachedStickersBoxState {
             let row_h = 56.0;
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
             let kind_tag = if set.is_masks {
-                "Masks"
+                &tg_lang::tr::lng_switch_masks()
             } else if set.is_emoji {
-                "Emoji"
+                &tg_lang::tr::lng_switch_emoji()
             } else {
-                "Stickers"
+                &tg_lang::tr::lng_switch_stickers()
             };
             let acc_label = format!("{} ({}, {} items)", set.title, kind_tag, set.count.max(0));
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &acc_label));
@@ -226,7 +226,7 @@ impl AttachedStickersBoxState {
             ui.painter().text(
                 badge_rect.center(),
                 Align2::CENTER_CENTER,
-                "View",
+                tg_lang::tr::lng_community_view(),
                 FontId::new(11.5, family_semibold()),
                 active_fg,
             );

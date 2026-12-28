@@ -913,6 +913,7 @@ fn register_event_handlers(
     {
         let on_policy = config.callbacks.on_navigation_policy.clone();
         let on_start = config.callbacks.on_navigation_start.clone();
+        let on_scheme = config.callbacks.on_external_scheme.clone();
         let on_history = config.callbacks.on_history_changed.clone();
         let scheme = custom_scheme.clone();
         let restricted = restricted_origin.clone();
@@ -941,6 +942,12 @@ fn register_event_handlers(
                     || uri.starts_with("data:")
                     || is_allowed_navigation_scheme(&uri, scheme.as_deref())
             };
+            if !allowed
+                && restricted.is_none()
+                && let Some(cb) = &on_scheme
+            {
+                cb(&uri);
+            }
             if allowed && let Some(cb) = &on_policy {
                 allowed = cb(&uri, false);
             }
@@ -1036,6 +1043,7 @@ fn register_event_handlers(
     {
         let on_policy = config.callbacks.on_navigation_policy.clone();
         let on_external = config.callbacks.on_external_link.clone();
+        let on_scheme = config.callbacks.on_external_scheme.clone();
         let restricted = restricted_origin.is_some();
         let scheme = custom_scheme.clone();
         let handler = NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
@@ -1067,6 +1075,8 @@ fn register_event_handlers(
                 if allowed && let Some(open) = &on_external {
                     open(&uri);
                 }
+            } else if user_initiated && let Some(open) = &on_scheme {
+                open(&uri);
             }
             Ok(())
         }));

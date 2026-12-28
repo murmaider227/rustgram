@@ -401,7 +401,7 @@ pub fn paint_top_bar_with_menu(
             st::history_top_bar_back.icon,
             icon_rect,
             false,
-            "Back",
+            &tg_lang::tr::lng_create_group_back(),
             colors,
         )
         .clicked()
@@ -667,7 +667,7 @@ pub fn paint_selection_top_bar(
         ui,
         "tg_sel_copy",
         copy_rect,
-        "Copy",
+        &tg_lang::tr::lng_mac_menu_copy(),
         colors.bar_bg_over,
         colors.active_text_fg,
     ) {
@@ -701,7 +701,7 @@ pub fn paint_selection_top_bar(
         ui,
         "tg_sel_cancel",
         cancel_rect,
-        "Cancel",
+        &tg_lang::tr::lng_cancel(),
         Color32::TRANSPARENT,
         colors.active_text_fg,
     ) {
@@ -1077,17 +1077,17 @@ pub fn paint_contact_status_bar_with_confirm(
             let block_a11y = tg_lang::tr::lng_new_contact_block();
             let spam_a11y = tg_lang::tr::lng_report_spam();
             let add_display = if layout.compact {
-                "Add".to_owned()
+                tg_lang::tr::lng_contact_add()
             } else {
                 add_a11y.clone()
             };
             let block_display = if layout.compact {
-                "Block".to_owned()
+                tg_lang::tr::lng_blocked_list_confirm_ok()
             } else {
                 block_a11y.clone()
             };
             let spam_display = if layout.compact {
-                "Report".to_owned()
+                tg_lang::tr::lng_report_button()
             } else {
                 spam_a11y.clone()
             };
@@ -1203,7 +1203,10 @@ pub fn paint_contact_status_bar_with_confirm(
         IconKind::Close,
         colors.sub_text_fg,
     );
-    if dismiss_resp.on_hover_text("Dismiss").clicked() {
+    if dismiss_resp
+        .on_hover_text(tg_lang::tr::lng_close())
+        .clicked()
+    {
         event = Some(ContactStatusEvent::Dismiss);
     }
 
@@ -1460,7 +1463,7 @@ pub fn paint_business_bot_bar(
             ui,
             "tg_hist_bizbot_manage",
             manage_rect,
-            "Manage",
+            &tg_lang::tr::lng_profile_action_short_manage(),
             colors.bar_bg_over,
             colors.active_text_fg,
         ) {
@@ -1472,14 +1475,14 @@ pub fn paint_business_bot_bar(
     if state.can_reply {
         let (lbl, bg, fg, ev) = if state.paused {
             (
-                "Resume",
+                &tg_lang::tr::lng_mac_menu_player_resume(),
                 colors.accent,
                 Color32::WHITE,
                 BusinessBotBarEvent::Resume,
             )
         } else {
             (
-                "Pause",
+                &tg_lang::tr::lng_mac_menu_player_pause(),
                 colors.bar_bg_over,
                 colors.active_text_fg,
                 BusinessBotBarEvent::Pause,

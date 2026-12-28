@@ -77,7 +77,8 @@ pub use interface::{
 };
 pub use mini_app::{
     CLIPBOARD_READ_TIMEOUT, MiniAppAction, MiniAppButtonState, MiniAppController,
-    MiniAppPanelConfig, MiniAppPanelState, OPEN_LINK_TIMEOUT, telegram_link_from_path,
+    MiniAppPanelConfig, MiniAppPanelState, OPEN_LINK_TIMEOUT, needs_a_click,
+    telegram_link_from_path,
 };
 
 /// Queries whether the WebView2 runtime is installed and reports supported capabilities.

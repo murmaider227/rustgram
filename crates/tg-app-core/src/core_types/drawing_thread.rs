@@ -60,3 +60,108 @@ pub async fn watched<F: Future>(work: F) -> F::Output {
     })
     .await
 }
+
+/// Waits without a request in the window, by the function they are in.
+const HARMLESS: &[(&str, &[&str])] = &[
+    (
+        "the data of the session is free in a moment",
+        &["mark_media_read"],
+    ),
+    (
+        "asked of the session itself",
+        &[
+            "init_channel_pts",
+            "seed_updates_pts",
+            "updates_channel_pts",
+            "updates_common_pts",
+        ],
+    ),
+    ("the program closes, with a time limit", &["finish_drafts"]),
+    (
+        "called by the threads that play a file; the tests call them too",
+        &["download_all", "read_range"],
+    ),
+];
+
+/// `messages.sendVote` for `tg_tl::generated::functions::messages::SendVote`.
+///
+/// A wait without a request of its own ([`watched`]) is named after the function it
+/// was written in.
+#[must_use]
+pub fn short_name(request: &str) -> String {
+    let request = &without_types(request);
+    let mut parts = request.rsplit("::").filter(|part| !part.is_empty());
+    let name = parts.next().unwrap_or_default();
+    let mut letters = name.chars();
+    let name: String = letters
+        .next()
+        .map(|first| first.to_ascii_lowercase())
+        .into_iter()
+        .chain(letters)
+        .collect();
+    match parts.next() {
+        Some("functions") | None => name,
+        Some(space) => format!("{space}.{name}"),
+    }
+}
+
+/// `a::Session::load` for `<a::Session>::load<B, C>::{{closure}}`.
+fn without_types(name: &str) -> String {
+    let name = name.trim_end_matches("::{{closure}}");
+    // The type a method belongs to.
+    let (owner, rest) = match name.strip_prefix('<').and_then(|n| n.rsplit_once(">::")) {
+        Some((owner, rest)) if !rest.contains('>') => (owner, format!("::{rest}")),
+        _ => ("", name.to_owned()),
+    };
+    let plain = |name: &str| {
+        let mut depth = 0_i32;
+        let mut plain = String::new();
+        for letter in name.chars() {
+            match letter {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                _ if depth == 0 => plain.push(letter),
+                _ => {}
+            }
+        }
+        plain
+    };
+    plain(owner.split(" as ").next().unwrap_or_default()) + &plain(&rest)
+}
+
+/// The name of `request`, unless it is one of the waits that end in a moment.
+#[must_use]
+pub fn harmful(request: &str) -> Option<String> {
+    let name = short_name(request);
+    let function = name.rsplit('.').next().unwrap_or_default();
+    let is_harmless = HARMLESS.iter().any(|(_, names)| names.contains(&function));
+    (!is_harmless).then_some(name)
+}
+
+/// The mark of [`draws`], taken away when the frame is drawn.
+#[derive(Debug)]
+pub struct Drawing(bool);
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        mark(self.0);
+    }
+}
+
+/// This thread draws the window until the value is dropped.
+#[must_use]
+pub fn draws() -> Drawing {
+    Drawing(mark(true))
+}
+
+/// From now on a test fails when a frame waits for a request.
+pub fn refuse_waits() {
+    watch(|request| {
+        let name = harmful(request);
+        assert!(
+            name.is_none(),
+            "the thread that draws the window waits for {}: send it in the background",
+            name.unwrap_or_default()
+        );
+    });
+}

@@ -38,7 +38,7 @@ use crate::webview::backend::{
     AppWebViewEvent, ClipboardAccess, ExternalOpener, WebViewBackend, ask_web,
 };
 use crate::webview::platform_win::{
-    client_size_for_hwnd, find_thread_window_by_title, win32_raw_handle,
+    TakenWindow, client_size_for_hwnd, find_thread_window_by_title, win32_raw_handle,
 };
 use crate::webview::runtime_error::{
     ACTION_CLOSE_ERROR, ACTION_DOWNLOAD_WEBVIEW2, ACTION_OPEN_IN_BROWSER, RUNTIME_ERROR_BOX_ID,
@@ -337,6 +337,9 @@ pub struct InstantViewWindow {
     current_url_shared: Arc<Mutex<String>>,
     webview: Option<WebView>,
     attached_hwnd: Option<isize>,
+    taken_window: Option<TakenWindow>,
+    /// Tells the windows of several accounts apart.
+    window_number: u64,
     last_bounds: Option<WebViewBounds>,
     webview_hidden_for_overlay: bool,
     webview_init_attempted: bool,
@@ -421,6 +424,8 @@ impl InstantViewWindow {
             current_url_shared,
             webview: None,
             attached_hwnd: None,
+            taken_window: None,
+            window_number: 0,
             last_bounds: None,
             webview_hidden_for_overlay: false,
             webview_init_attempted: false,
@@ -636,6 +641,11 @@ impl InstantViewWindow {
     #[must_use]
     pub const fn runtime_error(&self) -> Option<&RuntimeErrorKind> {
         self.runtime_error.as_ref()
+    }
+
+    /// The window belongs to this host: every account has one of its own.
+    pub(super) const fn set_window_number(&mut self, number: u64) {
+        self.window_number = number;
     }
 
     /// Returns the attached native Win32 `HWND`, if any.
@@ -1170,7 +1180,7 @@ impl InstantViewWindow {
         events.extend(self.open_waiting_page(backend, external));
         events.extend(self.drain_bridge_events(backend, external, clipboard));
         let title = self.window_title();
-        let viewport_id = ViewportId::from_hash_of(IV_VIEWPORT_ID_STR);
+        let viewport_id = ViewportId::from_hash_of((IV_VIEWPORT_ID_STR, self.window_number));
         let builder = ViewportBuilder::default()
             .with_title(title.clone())
             .with_inner_size(Vec2::new(IV_DEFAULT_WIDTH, IV_DEFAULT_HEIGHT))
@@ -2003,6 +2013,7 @@ impl InstantViewWindow {
             return;
         };
         self.attached_hwnd = Some(hwnd);
+        self.taken_window = Some(TakenWindow::new(hwnd));
 
         let Some(raw_handle) = win32_raw_handle(hwnd) else {
             self.runtime_error = Some(RuntimeErrorKind::InitFailed {

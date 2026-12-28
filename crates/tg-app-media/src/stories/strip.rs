@@ -22,14 +22,13 @@ static NEXT_STRIP_ID: AtomicU64 = AtomicU64::new(1);
 
 use egui::epaint::PathStroke;
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke,
-    Ui, Vec2,
+    Align2, Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
 };
 use tg_data::PeerId;
 use tg_stories::{
     DialogBarMode, DialogStoriesBarState, DialogStoriesContent, DialogStoryElement,
-    RingSegmentKind, StoriesStore, StorySourcesList, TooltipSummary, build_dialog_stories_content,
-    compute_ring_segments,
+    RingSegmentKind, StoriesStore, StorySourcesList, StoryUploadStatus, TooltipSummary,
+    build_dialog_stories_content, compute_ring_segments,
 };
 
 use crate::stories::backend::{PeerProfile, StoriesBackend};
@@ -38,6 +37,10 @@ use crate::stories::layout::{
     ring_segment_arc_angles,
 };
 use tg_app_core::stand_in::theme::Palette;
+use tg_lang::tr;
+use tg_ui::stand_in::{PopupMenuStyle, ToggleStyle};
+use tg_ui::tg_style::st;
+use tg_ui::widgets::menu::{MenuItem, PopupMenuState};
 
 /// `kFailFadeDuration`: a failed upload's red ring fades in over 350 ms.
 const FAIL_FADE_SECS: f64 = 0.35;
@@ -83,13 +86,37 @@ pub enum StoriesStripAction {
     ExpandedChanged(bool),
     /// Open the story composer (`SendStoryBox`): the "+" badge on the own userpic.
     AddStory,
-    /// Dismiss a failed outgoing story upload indicator for `peer_id`.
-    DismissFailedUpload(PeerId),
+    /// Post a story as a channel ("Post Story" in its menu).
+    PostAs(PeerId),
+    /// Post this failed upload again.
+    RetryUpload(u64),
+    /// Stop this upload, after a question.
+    StopUpload(u64),
+    /// Open the box with the drafts.
+    OpenDrafts,
+    /// Go to a page of the main window.
+    OpenPage(StripPage),
+    /// Take the mark of this failed upload away.
+    DismissFailedUpload(u64),
     /// The first-run click tooltip was dismissed (`setStoriesClickTooltipHidden(true)`).
     SetClickTooltipHidden(bool),
     /// Hide or return the "Add Story" button of the search field
     /// (`Stories::SetAddStoryButtonHidden`, the `dialogs-add-story-hidden` pref).
     SetAddStoryButtonHidden(bool),
+}
+
+/// A page the menu of the strip leads to (`FillSourceMenu`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StripPage {
+    /// The chat of a person, a group or a channel.
+    Chat(PeerId),
+    /// Their profile.
+    Profile(PeerId),
+    /// The own stories: those on the profile, or the archive.
+    OwnStories {
+        /// The archive.
+        archive: bool,
+    },
 }
 
 /// Where the strip lives in the chat-list column (`Dialogs::Widget::updateControlsGeometry`).
@@ -144,7 +171,8 @@ pub struct StoriesStrip {
     anim_progress: f64,
     last_frame_time: Option<f64>,
     context_menu_peer: Option<PeerId>,
-    context_menu_pos: Pos2,
+    context_menu: PopupMenuState,
+    drafts_count: usize,
     upload_spin_phase: f32,
     expand_scroll_top: f32,
     add_story_button_hidden: bool,
@@ -181,7 +209,8 @@ impl StoriesStrip {
             anim_progress: 0.0,
             last_frame_time: None,
             context_menu_peer: None,
-            context_menu_pos: Pos2::ZERO,
+            context_menu: PopupMenuState::new(),
+            drafts_count: 0,
             upload_spin_phase: 0.0,
             expand_scroll_top: 0.0,
             add_story_button_hidden: false,
@@ -209,6 +238,17 @@ impl StoriesStrip {
     pub fn set_active_list(&mut self, list: StorySourcesList) {
         self.active_list = list;
         self.context_menu_peer = None;
+    }
+
+    /// Whether the menu of somebody's userpic is open.
+    #[must_use]
+    pub const fn is_menu_open(&self) -> bool {
+        self.context_menu_peer.is_some()
+    }
+
+    /// How many story drafts there are: the own menu leads to them.
+    pub const fn set_drafts_count(&mut self, count: usize) {
+        self.drafts_count = count;
     }
 
     /// Shows the hidden stories while the archive is open and the others in the main list;
@@ -312,7 +352,7 @@ impl StoriesStrip {
         );
         if self.active_list == StorySourcesList::NotHidden {
             let own = store.self_peer_id();
-            let can_post = backend.peer_profile(own).is_self;
+            let can_post = backend.can_post_stories_as(own);
             content.place_my_story_first(own, can_post, tg_lang::tr::lng_stories_my_name());
         }
         self.bar_state.set_content(content);
@@ -324,6 +364,12 @@ impl StoriesStrip {
     pub fn collapsed_rect(&self, field_rect: Rect) -> Option<Rect> {
         let count = self.bar_state.small_visible_indices().len();
         (count > 0).then(|| collapsed_strip_geometry(&self.metrics, field_rect, count))
+    }
+
+    /// How far the strip is expanded: `0` in the search field, `1` under it.
+    #[must_use]
+    pub fn expanded_part(&self) -> f32 {
+        self.anim_progress.clamp(0.0, 1.0) as f32
     }
 
     /// Height of the expanded band for the current animation progress
@@ -565,7 +611,14 @@ impl StoriesStrip {
         }
 
         if let Some(menu_peer) = self.context_menu_peer {
-            self.show_context_menu(ui.ctx(), menu_peer, backend, palette, &mut frame.actions);
+            self.show_context_menu(
+                ui.ctx(),
+                menu_peer,
+                store,
+                backend,
+                palette,
+                &mut frame.actions,
+            );
         }
         frame
     }
@@ -683,7 +736,7 @@ impl StoriesStrip {
     fn add_story_button_visible(&self, store: &StoriesStore, backend: &dyn StoriesBackend) -> bool {
         !self.add_story_button_hidden
             && store.sources_known(StorySourcesList::NotHidden)
-            && backend.peer_profile(backend.self_peer_id()).is_self
+            && backend.can_post_stories_as(backend.self_peer_id())
     }
 
     /// The `st::dialogsAddStory` icon button at the right end of the search field
@@ -707,7 +760,9 @@ impl StoriesStrip {
             .interact(
                 rect,
                 ui.make_persistent_id(("stories_add_story", self.instance_id)),
-                Sense::click(),
+                // Drags too: the search field below takes the focus on a press, and the button
+                // is gone before the click ends.
+                Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
@@ -954,7 +1009,7 @@ impl StoriesStrip {
                     FontId::proportional(8.0),
                     Color32::WHITE,
                 );
-            } else if elem.mine && !elem.uploading {
+            } else if elem.mine && !elem.uploading && backend.can_post_stories_as(peer_id) {
                 // `List::paintAddBadge`: a click on it posts a new story (`addStoryClicks`).
                 let badge_c = Pos2::new(center.x + photo_r * 0.68, center.y + photo_r * 0.68);
                 painter.circle_filled(badge_c, 9.0, palette.window_bg);
@@ -1006,110 +1061,187 @@ impl StoriesStrip {
                     list: self.active_list,
                 });
             } else if item_resp.secondary_clicked() {
-                self.context_menu_peer = Some(peer_id);
-                self.context_menu_pos = item_resp
+                let at = item_resp
                     .interact_pointer_pos()
                     .unwrap_or_else(|| cell_rect.center_bottom());
+                let colors = crate::media::style::MediaColors::from_palette(palette);
+                let style = PopupMenuStyle::default_popup(&colors);
+                self.context_menu_peer = Some(peer_id);
+                self.context_menu.open_at(ui.ctx(), at, &style);
             }
         }
+    }
+
+    /// The rows of the menu of `peer_id` (`Dialogs::Stories::FillSourceMenu`).
+    pub(crate) fn menu_rows(
+        &self,
+        peer_id: PeerId,
+        store: &StoriesStore,
+        backend: &dyn StoriesBackend,
+    ) -> Vec<(MenuItem, StoriesStripAction)> {
+        let mut rows = Vec::new();
+        let mut add = |label: String, icon: tg_ui::tg_style::Icon, action| {
+            let id = rows.len().to_string();
+            rows.push((MenuItem::action(id, label).with_style_icon(icon), action));
+        };
+        let profile = backend.peer_profile(peer_id);
+        let uploads = backend.pending_uploads();
+        let of_peer = |failed| {
+            let is_one = move |u: &&StoryUploadStatus| u.peer_id == peer_id && u.failed == failed;
+            uploads.iter().filter(is_one).map(|upload| upload.id)
+        };
+        // The one that was begun last.
+        if let Some(id) = of_peer(false).next_back() {
+            let label = tr::lng_story_sure_stop_title();
+            add(
+                label,
+                st::menu_icon_cancel,
+                StoriesStripAction::StopUpload(id),
+            );
+        }
+        for id in of_peer(true) {
+            let retry = StoriesStripAction::RetryUpload(id);
+            add(tr::lng_story_upload_retry(), st::menu_icon_restore, retry);
+            let remove = StoriesStripAction::DismissFailedUpload(id);
+            add(tr::lng_story_upload_cancel(), st::menu_icon_delete, remove);
+        }
+        if profile.is_self {
+            if self.drafts_count > 0 {
+                let label = tr::lng_story_drafts_button();
+                add(label, st::menu_icon_edit, StoriesStripAction::OpenDrafts);
+            }
+            let page = |archive| StoriesStripAction::OpenPage(StripPage::OwnStories { archive });
+            add(
+                tr::lng_stories_archive_button(),
+                st::menu_icon_stories_archive_section,
+                page(true),
+            );
+            add(
+                tr::lng_stories_my_title(),
+                st::menu_icon_stories_saved_section,
+                page(false),
+            );
+            if self.add_story_button_hidden {
+                add(
+                    tr::lng_profile_action_return_story_button(),
+                    st::menu_icon_story_post,
+                    StoriesStripAction::SetAddStoryButtonHidden(false),
+                );
+            }
+            return rows;
+        }
+        if backend.can_post_stories_as(peer_id) {
+            let action = StoriesStripAction::PostAs(peer_id);
+            add(
+                tr::lng_story_post_button(),
+                st::menu_icon_story_post,
+                action,
+            );
+        }
+        let is_channel = profile.is_broadcast || profile.is_megagroup;
+        let (chat, info) = if profile.is_megagroup {
+            (tr::lng_context_open_group(), tr::lng_context_view_group())
+        } else if is_channel {
+            (
+                tr::lng_context_open_channel(),
+                tr::lng_context_view_channel(),
+            )
+        } else {
+            (
+                tr::lng_profile_send_message(),
+                tr::lng_context_view_profile(),
+            )
+        };
+        let (chat_icon, info_icon) = if is_channel {
+            (st::menu_icon_channel, st::menu_icon_info)
+        } else {
+            (st::menu_icon_chat_bubble, st::menu_icon_profile)
+        };
+        let page = StoriesStripAction::OpenPage;
+        add(chat, chat_icon, page(StripPage::Chat(peer_id)));
+        add(info, info_icon, page(StripPage::Profile(peer_id)));
+
+        // `Media::Stories::AddStealthModeMenu`: only stories of people that were not seen yet.
+        let source = store.source(peer_id).map(tg_stories::StoriesSource::info);
+        let is_unseen = source.is_some_and(|info| info.unread_count > 0 && !info.has_video_stream);
+        if is_unseen && !is_channel && backend.is_premium_possible() {
+            let is_free =
+                backend.account_premium() || store.stealth_mode().is_active(backend.server_now());
+            let icon = if is_free {
+                st::menu_icon_stealth
+            } else {
+                st::menu_icon_stealth_locked
+            };
+            let list = self.active_list;
+            let action = StoriesStripAction::OpenStealth { peer_id, list };
+            add(tr::lng_stories_view_anonymously(), icon, action);
+        }
+        let is_in = |list| store.sources(list).iter().any(|s| s.id == peer_id);
+        let toggle = |hidden| StoriesStripAction::ToggleHidden { peer_id, hidden };
+        if is_in(StorySourcesList::NotHidden) {
+            let label = tr::lng_stories_archive();
+            add(label, st::menu_icon_archive, toggle(true));
+        }
+        if is_in(StorySourcesList::Hidden) {
+            let label = tr::lng_stories_unarchive();
+            add(label, st::menu_icon_unarchive, toggle(false));
+        }
+        rows
     }
 
     fn show_context_menu(
         &mut self,
         ctx: &egui::Context,
         peer_id: PeerId,
+        store: &StoriesStore,
         backend: &dyn StoriesBackend,
         palette: &Palette,
         actions: &mut Vec<StoriesStripAction>,
     ) {
-        let over = tg_ui::over::Over::menu(ctx, "stories_strip_context_menu");
-        let profile = backend.peer_profile(peer_id);
-        let mut close_menu = false;
-
-        let area_resp = egui::Area::new(Id::unique("stories_strip_context_menu"))
-            .order(egui::Order::Tooltip)
-            .fixed_pos(self.context_menu_pos)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style())
-                    .fill(palette.window_bg)
-                    .stroke(Stroke::new(1.0, palette.divider))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(6, 6))
-                    .show(ui, |ui| {
-                        ui.set_min_width(190.0);
-                        ui.label(
-                            RichText::new(&profile.name)
-                                .size(12.0)
-                                .strong()
-                                .color(palette.window_sub_text_fg),
-                        );
-                        ui.separator();
-
-                        // `FillSourceMenu`: a failed upload of this peer can be removed.
-                        let failed =
-                            self.bar_state.content().elements.iter().any(|e| {
-                                e.id == peer_id.0 as u64 && e.uploading && e.upload_failed
-                            });
-                        if failed && ui.button(tg_lang::tr::lng_story_upload_cancel()).clicked() {
-                            actions.push(StoriesStripAction::DismissFailedUpload(peer_id));
-                            close_menu = true;
-                        }
-                        if ui.button("Open story").clicked() {
-                            actions.push(StoriesStripAction::OpenStory {
-                                peer_id,
-                                list: self.active_list,
-                            });
-                            close_menu = true;
-                        }
-                        if profile.is_self && ui.button("Add new story...").clicked() {
-                            actions.push(StoriesStripAction::AddStory);
-                            close_menu = true;
-                        }
-                        if profile.is_self
-                            && self.add_story_button_hidden
-                            && ui
-                                .button(tg_lang::tr::lng_profile_action_return_story_button())
-                                .clicked()
-                        {
-                            self.add_story_button_hidden = false;
-                            actions.push(StoriesStripAction::SetAddStoryButtonHidden(false));
-                            close_menu = true;
-                        }
-                        if !profile.is_self && ui.button("View anonymously (Stealth)").clicked() {
-                            actions.push(StoriesStripAction::OpenStealth {
-                                peer_id,
-                                list: self.active_list,
-                            });
-                            close_menu = true;
-                        }
-                        if !profile.is_self {
-                            let (label, hide_target) = match self.active_list {
-                                StorySourcesList::NotHidden => ("Hide stories (Archive)", true),
-                                StorySourcesList::Hidden => ("Show in main stories", false),
-                            };
-                            if ui.button(label).clicked() {
-                                actions.push(StoriesStripAction::ToggleHidden {
-                                    peer_id,
-                                    hidden: hide_target,
-                                });
-                                close_menu = true;
-                            }
-                        }
-                    });
-            });
-
-        let outside_click = ctx.input(|i| i.pointer.any_pressed())
-            && !area_resp
-                .response
-                .rect
-                .contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO)));
-        if over.back() || outside_click {
-            close_menu = true;
+        let rows = self.menu_rows(peer_id, store, backend);
+        let (items, chosen): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let colors = crate::media::style::MediaColors::from_palette(palette);
+        let clicked = self.context_menu.show(
+            ctx,
+            Id::unique("stories_strip_context_menu"),
+            &items,
+            &PopupMenuStyle::default_popup(&colors),
+            &ToggleStyle::default_toggle(&colors),
+        );
+        let row = clicked.and_then(|id| id.parse::<usize>().ok());
+        if let Some(action) = row.and_then(|row| chosen.into_iter().nth(row)) {
+            if action == StoriesStripAction::SetAddStoryButtonHidden(false) {
+                self.add_story_button_hidden = false;
+            }
+            actions.push(action);
         }
-        if close_menu {
+        if !self.context_menu.is_open() {
             self.context_menu_peer = None;
         }
     }
+}
+
+/// "Are you sure you want to stop uploading the story?"
+/// (`Api::Stories::stopPostingWithConfirmation`). Returns the answer once there is one.
+pub(super) fn show_stop_question(ctx: &egui::Context) -> Option<bool> {
+    let over = tg_ui::over::Over::page(ctx, "stories_stop_question");
+    let mut answer = over.back().then_some(false);
+    egui::Modal::new(Id::unique("stories_stop_question")).show(ctx, |ui| {
+        ui.set_max_width(320.0);
+        ui.strong(tr::lng_story_sure_stop_title());
+        ui.add_space(6.0);
+        ui.label(tr::lng_story_sure_stop());
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(tr::lng_story_stop_button()).clicked() {
+                answer = Some(true);
+            }
+            if ui.button(tr::lng_cancel()).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
 }
 
 /// `List::computeTooltipText`: "Click here to view updates from **A**, **B** and **C**." with the

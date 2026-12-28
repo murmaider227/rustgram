@@ -146,10 +146,7 @@ impl PaymentVerificationHost for TgWebViewVerificationHost {
         }
         self.close();
         if !tg_webview::is_supported() {
-            return Err(
-                "Embedded WebView2 runtime is unavailable on this system for 3-D Secure verification."
-                    .to_owned(),
-            );
+            return Err("The page of the bank cannot be shown on this computer.".to_owned());
         }
 
         let events_nav = Arc::clone(&self.events);

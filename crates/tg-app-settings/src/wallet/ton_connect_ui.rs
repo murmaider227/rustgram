@@ -147,6 +147,16 @@ pub fn render_ton_connect(
         .map(|a| a.to_raw())
         .unwrap_or_default();
 
+    if let Some(err) = backend.settle_ton_connect_link() {
+        state.error = Some(tg_app_core::user_error::box_error("ton connect link", &err));
+    }
+    let is_loading = backend.is_ton_connect_link_loading();
+    if is_loading {
+        ui.ctx().request_repaint_after(
+            tg_app_core::core_types::platform_call::PLATFORM_CALL_REPAINT_INTERVAL,
+        );
+    }
+
     ScrollArea::vertical()
         .id_salt("tg_wallet_ton_connect_scroll")
         .auto_shrink([false, false])
@@ -159,12 +169,19 @@ pub fn render_ton_connect(
                         .color(palette.window_bold_fg),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Back").clicked() {
+                    if ui.button(tg_lang::tr::lng_create_group_back()).clicked() {
                         outcome = TonConnectOutcome::Back;
                     }
                 });
             });
             ui.add_space(8.0);
+
+            if is_loading {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Spinner::new().color(palette.window_active_text_fg));
+                });
+                ui.add_space(8.0);
+            }
 
             // 1. Pending Connect Approval Box (`wallet_ton_connect_box.cpp`).
             if let Some(pending) = backend.pending_connect() {
@@ -208,7 +225,7 @@ pub fn render_ton_connect(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Connect")
+                                        RichText::new(tg_lang::tr::lng_wallet_connect_button())
                                             .strong()
                                             .color(palette.window_fg_active),
                                     )
@@ -299,7 +316,10 @@ pub fn render_ton_connect(
                         .desired_width((ui.available_width() - 88.0).max(140.0))
                         .hint_text("tc://?v=2&id=...&r=..."),
                 );
-                if ui.button("Connect").clicked() {
+                if ui
+                    .button(tg_lang::tr::lng_wallet_connect_button())
+                    .clicked()
+                {
                     match backend.handle_ton_connect_link(&state.link_input) {
                         Ok(()) => {
                             state.link_input.clear();
@@ -328,7 +348,7 @@ pub fn render_ton_connect(
             // 5. Connected dApps list with Disconnect buttons.
             ui.add_space(14.0);
             ui.label(
-                RichText::new("Connected Apps")
+                RichText::new(tg_lang::tr::lng_wallet_apps_title())
                     .size(14.5)
                     .strong()
                     .color(palette.window_bold_fg),
@@ -370,8 +390,10 @@ pub fn render_ton_connect(
                                     |ui| {
                                         if ui
                                             .button(
-                                                RichText::new("Disconnect")
-                                                    .color(palette.attention_fg),
+                                                RichText::new(
+                                                    tg_lang::tr::lng_settings_disconnect(),
+                                                )
+                                                .color(palette.attention_fg),
                                             )
                                             .clicked()
                                         {
@@ -567,7 +589,10 @@ fn render_pending_tx_box(
                     }
                 }
                 if ui
-                    .add(egui::Button::new("Decline").min_size(Vec2::new(84.0, 32.0)))
+                    .add(
+                        egui::Button::new(tg_lang::tr::lng_wallet_connect_request_decline())
+                            .min_size(Vec2::new(84.0, 32.0)),
+                    )
                     .clicked()
                 {
                     backend.decline_ton_connect_tx();

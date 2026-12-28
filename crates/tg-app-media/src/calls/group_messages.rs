@@ -333,7 +333,7 @@ impl GroupMessagesPanelState {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("Cancel").clicked() {
+                                    if ui.small_button(tg_lang::tr::lng_cancel()).clicked() {
                                         action = Some(GroupMessagesAction::CancelPaidStars);
                                     }
                                     if ui.small_button("Send Stars").clicked() {
@@ -466,7 +466,7 @@ impl GroupMessagesPanelState {
                     .hint_text(hint),
             );
             let enter_pressed = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let send_btn = ui.button("Send").clicked();
+            let send_btn = ui.button(tg_lang::tr::lng_send_button()).clicked();
             if (enter_pressed || send_btn) && !self.draft_text.trim().is_empty() {
                 let text = self.draft_text.trim().to_owned();
                 self.draft_text.clear();
@@ -537,14 +537,14 @@ fn render_message_row(
                 }
                 if msg.pinned {
                     ui.label(
-                        RichText::new("PIN")
+                        RichText::new(tg_lang::tr::lng_sr_chat_pinned())
                             .size(9.5)
                             .color(palette.group_members_fg),
                     );
                 }
                 if msg.failed {
                     ui.label(
-                        RichText::new("Failed")
+                        RichText::new(tg_lang::tr::lng_attach_failed())
                             .size(10.0)
                             .color(palette.group_member_muted_icon),
                     );

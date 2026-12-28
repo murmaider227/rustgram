@@ -165,11 +165,17 @@ pub fn render_export_panel(
                             ui.add_space(24.0);
                             let btn_st = RoundButtonStyle::default_box(colors);
                             ui.horizontal(|ui| {
-                                if RoundButton::new("Retry", btn_st).show(ui).clicked() {
+                                if RoundButton::new(&tg_lang::tr::lng_bot_download_retry(), btn_st)
+                                    .show(ui)
+                                    .clicked()
+                                {
                                     manager.retry_from_error();
                                 }
                                 ui.add_space(8.0);
-                                if RoundButton::new("Close", btn_st).show(ui).clicked() {
+                                if RoundButton::new(&tg_lang::tr::lng_close(), btn_st)
+                                    .show(ui)
+                                    .clicked()
+                                {
                                     manager.stop();
                                 }
                             });
@@ -262,12 +268,18 @@ pub fn render_export_modal(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let stop_st = RoundButtonStyle::attention_box(colors);
-                                    if RoundButton::new("Stop", stop_st).show(ui).clicked() {
+                                    if RoundButton::new(&tg_lang::tr::lng_stop_button(), stop_st)
+                                        .show(ui)
+                                        .clicked()
+                                    {
                                         confirm_stop = true;
                                     }
                                     ui.add_space(8.0);
                                     let cancel_st = RoundButtonStyle::default_box(colors);
-                                    if RoundButton::new("Cancel", cancel_st).show(ui).clicked() {
+                                    if RoundButton::new(&tg_lang::tr::lng_cancel(), cancel_st)
+                                        .show(ui)
+                                        .clicked()
+                                    {
                                         close_confirm_cancel = true;
                                     }
                                 },
@@ -330,7 +342,7 @@ pub fn render_export_modal(
                         }
                         ExportModal::SuggestStart { .. } => {
                             ui.label(
-                                egui::RichText::new("Data export ready")
+                                egui::RichText::new(tg_lang::tr::lng_export_suggest_title())
                                     .size(16.0)
                                     .strong()
                                     .color(palette.window_bold_fg),
@@ -338,11 +350,9 @@ pub fn render_export_modal(
                             ui.add_space(10.0);
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(
-                                        "You can now download the data you requested. Start exporting data?",
-                                    )
-                                    .size(13.5)
-                                    .color(palette.window_fg),
+                                    egui::RichText::new(tg_lang::tr::lng_export_suggest_text())
+                                        .size(13.5)
+                                        .color(palette.window_fg),
                                 )
                                 .wrap(),
                             );
@@ -355,7 +365,13 @@ pub fn render_export_modal(
                                         suggest_accept = true;
                                     }
                                     ui.add_space(8.0);
-                                    if RoundButton::new("Not now", ok_st).show(ui).clicked() {
+                                    if RoundButton::new(
+                                        &tg_lang::tr::lng_export_suggest_cancel(),
+                                        ok_st,
+                                    )
+                                    .show(ui)
+                                    .clicked()
+                                    {
                                         suggest_dismiss = true;
                                     }
                                 },
@@ -1101,7 +1117,8 @@ mod tests {
         assert_eq!(info.hours, 24);
         assert_eq!(info.hours_text, "24 hours");
         assert_eq!(info.available_at, 1_750_086_400);
-        assert!(info.message.contains("24 hours"));
+        let told = tg_lang::tr::lng_export_delay(&info.hours_text, &info.available_date_text);
+        assert_eq!(info.message, told);
 
         let short = parse_takeout_init_delay("TAKEOUT_INIT_DELAY_1200", 1_750_000_000)
             .expect("parse short delay");

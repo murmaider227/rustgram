@@ -26,6 +26,7 @@ mod tests_saved_drafts;
 mod tests_w7_strip;
 pub mod viewer;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,8 +37,8 @@ pub use areas::{format_url_badge, paint_story_areas, reaction_display_text};
 pub use backend::{
     DEFAULT_STORY_PERIOD_SECS, EditStoryRequest, PeerProfile, ReportedStoryRecord,
     STORY_PERIOD_OPTIONS, SendStoryRequest, SentStoryReply, ShareTarget, SharedStoryRecord,
-    StoriesBackend, StoryDraft, StoryMediaAreasInput, StoryMediaAsset, StoryPrivacyInput,
-    StoryUploadMedia,
+    StoriesBackend, StoriesPosting, StoryDraft, StoryMediaAreasInput, StoryMediaAsset,
+    StoryPrivacyInput, StoryUploadMedia, UPLOAD_CANCELLED,
 };
 pub use boxes::{StoryModalBox, StoryModalOutcome, ViewsFilter, filter_story_views};
 pub use compose::{
@@ -59,17 +60,19 @@ pub use media_loader::{
 };
 pub use mock::{GradientPreset, MockStoriesBackend, generate_gradient_story_png, mock_peers};
 pub use strip::{
-    StoriesSearchSlot, StoriesStrip, StoriesStripAction, StoriesStripFrame, format_tooltip_summary,
-    paint_avatar_circle,
+    StoriesSearchSlot, StoriesStrip, StoriesStripAction, StoriesStripFrame, StripPage,
+    format_tooltip_summary, paint_avatar_circle,
 };
 pub use viewer::{
     HOLD_TO_PAUSE_THRESHOLD_MS, QUICK_REACTIONS, StoryViewerOverlay, format_reply_placeholder,
 };
 
+use compose::UnsentEdit;
 use saved_drafts::DraftsFolder;
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::user_error;
 use tg_app_core::view_work::{Asks, HasWork, ViewWork};
+use tg_lang::tr;
 
 /// How long a story link waits for the server.
 const LINK_WAITS: std::time::Duration = std::time::Duration::from_secs(15);
@@ -109,6 +112,15 @@ pub struct AppStoriesHost {
     /// Counts the composers that were opened: an answer belongs to the one that asked.
     composer_number: u64,
     waiting_link: Option<WaitingLink>,
+    /// Changes of stories that were not saved, until the story is edited again.
+    unsent_edits: HashMap<FullStoryId, UnsentEdit>,
+    /// What the uploads that are on their way or failed are for, by their numbers.
+    uploads: HashMap<u64, UploadOf>,
+    /// The upload the question is about.
+    stop_question: Option<u64>,
+    /// Posting needs Telegram Premium: its page is asked for.
+    wants_premium: bool,
+    page: Option<StripPage>,
 }
 
 impl HasWork for AppStoriesHost {
@@ -117,11 +129,16 @@ impl HasWork for AppStoriesHost {
     }
 }
 
-/// What is being posted or changed in a composer.
-enum Posting {
-    /// A new story; what was typed goes to the drafts when it fails without its box.
-    New(Box<StoryDraft>),
-    Edit,
+/// What an upload is for.
+enum UploadOf {
+    /// A new story, and the draft with the same in it: it goes when the story is posted.
+    Story { draft: Option<u64> },
+    /// Changes of a story, and what was sent.
+    Edit(FullStoryId, Option<Box<StoryDraft>>),
+}
+
+fn upload_key(upload: u64) -> String {
+    format!("upload {upload}")
 }
 
 impl Default for AppStoriesHost {
@@ -157,6 +174,11 @@ impl AppStoriesHost {
             work: ViewWork::default(),
             composer_number: 0,
             waiting_link: None,
+            unsent_edits: HashMap::new(),
+            uploads: HashMap::new(),
+            stop_question: None,
+            wants_premium: false,
+            page: None,
         }
     }
 
@@ -182,6 +204,11 @@ impl AppStoriesHost {
             work: ViewWork::default(),
             composer_number: 0,
             waiting_link: None,
+            unsent_edits: HashMap::new(),
+            uploads: HashMap::new(),
+            stop_question: None,
+            wants_premium: false,
+            page: None,
         }
     }
 
@@ -272,7 +299,7 @@ impl AppStoriesHost {
     }
 
     fn remove_expired_drafts(&mut self, folder: Option<&DraftsFolder>) {
-        let gone = saved_drafts::take_expired(&mut self.drafts, current_unix_secs());
+        let gone = saved_drafts::take_expired(&mut self.drafts, self.backend.server_now());
         if let Some(folder) = folder
             && !gone.is_empty()
         {
@@ -357,6 +384,8 @@ impl AppStoriesHost {
     pub fn clear_drafts(&mut self) {
         self.load_drafts();
         self.drafts.clear();
+        self.unsent_edits.clear();
+        self.uploads.clear();
         if let Some(folder) = self.drafts_folder() {
             folder.remove();
         }
@@ -367,22 +396,72 @@ impl AppStoriesHost {
         let Some(mut draft) = self.drafts.iter().find(|d| d.id == id).cloned() else {
             return;
         };
+        let upload = self.upload_of(id);
+        if upload.is_some_and(|upload| self.work.is_running(&upload_key(upload))) {
+            // It is being posted: it would go out twice.
+            return;
+        }
         if let Some(folder) = self.drafts_folder() {
             match folder.media(&draft) {
                 Ok(media) => draft.media = media,
                 Err(err) => {
                     tracing::warn!(%err, "the media of a story draft is gone");
-                    self.show_toast("The draft media could not be loaded.", now_ms);
+                    self.show_toast(tr::lng_story_draft_lost(), now_ms);
                     return;
                 }
             }
         }
         self.backend.forget_stories_blocklist();
         let close_friends = self.backend.close_friends();
-        self.show_composer(SendStoryBox::from_draft(&draft, &close_friends));
+        let mut composer = SendStoryBox::from_draft(&draft, &close_friends);
+        if upload.is_some() {
+            composer.upload = upload;
+            composer.sent = Some(Box::new(composer.to_draft(0, 0)));
+        }
+        self.show_composer(composer);
     }
 
-    fn show_composer(&mut self, composer: SendStoryBox) {
+    /// The upload that posts the draft `id`.
+    fn upload_of(&self, id: u64) -> Option<u64> {
+        let of_draft =
+            |of: &UploadOf| matches!(of, UploadOf::Story { draft } if *draft == Some(id));
+        let mut uploads = self.uploads.iter();
+        uploads
+            .find(|(_, of)| of_draft(of))
+            .map(|(upload, _)| *upload)
+    }
+
+    /// The drafts that are not being posted right now.
+    fn free_drafts(&self) -> std::borrow::Cow<'_, [StoryDraft]> {
+        let is_posted = |draft: &StoryDraft| {
+            let upload = self.upload_of(draft.id);
+            upload.is_some_and(|upload| self.work.is_running(&upload_key(upload)))
+        };
+        if self.drafts.iter().any(is_posted) {
+            self.drafts
+                .iter()
+                .filter(|d| !is_posted(d))
+                .cloned()
+                .collect()
+        } else {
+            self.drafts.as_slice().into()
+        }
+    }
+
+    /// The number for the next try of `composer`: that of the last one, whose mark goes with it.
+    fn begin_upload(&mut self, composer: &mut SendStoryBox) -> u64 {
+        let before = composer.upload;
+        let before = before.filter(|upload| !self.work.is_running(&upload_key(*upload)));
+        let upload = before.unwrap_or_else(backend::next_upload_id);
+        composer.upload = Some(upload);
+        composer.sent = Some(Box::new(composer.to_draft(0, 0)));
+        composer.is_busy = true;
+        upload
+    }
+
+    fn show_composer(&mut self, mut composer: SendStoryBox) {
+        self.close_composer();
+        composer.has_audience = composer.peer_id == self.backend.self_peer_id();
         self.composer_number += 1;
         self.composer = Some(composer);
     }
@@ -412,43 +491,152 @@ impl AppStoriesHost {
         self.composer.as_mut().filter(|_| is_open)
     }
 
-    /// The server answered a composer.
+    /// The server answered the composer `number`. `draft`: what was typed, when it is a new story.
     fn posted(
         &mut self,
         number: u64,
-        posting: Posting,
+        upload: u64,
+        draft: Option<Box<StoryDraft>>,
         answer: Result<(), String>,
     ) -> Option<String> {
         let Err(raw) = answer else {
             if self.asking_composer(number).is_some() {
                 self.composer = None;
             }
-            return Some(match posting {
-                Posting::New(draft) => {
-                    if draft.id != 0 {
-                        let _ = self.delete_draft(draft.id);
-                    }
-                    "Story posted!".to_owned()
-                }
-                Posting::Edit => "Story updated!".to_owned(),
-            });
+            return Some(self.upload_done(upload));
         };
+        if raw.contains(UPLOAD_CANCELLED) {
+            // The person stopped it, or saved the story once more meanwhile.
+            self.uploads.remove(&upload);
+            if let Some(composer) = self.asking_composer(number) {
+                composer.is_busy = false;
+            }
+            return None;
+        }
         let error = user_error::box_error("stories", &raw);
         if let Some(composer) = self.asking_composer(number) {
             composer.is_busy = false;
             composer.error_message = Some(error); // local error: mapped above
             return None;
         }
-        Some(match posting {
-            Posting::New(draft) => {
-                if self.save_draft(*draft).is_some() {
-                    format!("The story was not posted, it is in your drafts: {error}")
-                } else {
-                    format!("The story was not posted: {error}")
-                }
+        let failed = upload_failed(&error);
+        if let Some(mut draft) = draft {
+            if self.upload_of(draft.id) != Some(upload) {
+                // The draft was changed since, or there is none.
+                draft.id = 0;
             }
-            Posting::Edit => format!("The story was not changed: {error}"),
-        })
+            if let Some(id) = self.save_draft(*draft) {
+                let of = UploadOf::Story { draft: Some(id) };
+                self.uploads.insert(upload, of);
+                return Some(format!("{failed} {}.", tr::lng_story_draft_saved()));
+            }
+        }
+        Some(failed)
+    }
+
+    /// The upload is posted: what was kept for another try goes. Returns what to tell.
+    fn upload_done(&mut self, upload: u64) -> String {
+        match self.uploads.remove(&upload) {
+            Some(UploadOf::Edit(story, sent)) => {
+                // Something typed since is not saved yet.
+                let kept = self.unsent_edits.get(&story);
+                if kept.is_some_and(|kept| kept.upload == Some(upload)) {
+                    self.unsent_edits.remove(&story);
+                }
+                // The story was opened again meanwhile, with the changes as if they were not saved.
+                if let Some(composer) = &mut self.composer
+                    && composer.editing_story_id == Some(story)
+                    && composer.upload == Some(upload)
+                    && let Some(sent) = sent
+                {
+                    composer.edit_was_taken(&sent);
+                }
+                tr::lng_story_edited()
+            }
+            Some(UploadOf::Story { draft }) => {
+                if let Some(draft) = draft {
+                    let _ = self.delete_draft(draft);
+                }
+                tr::lng_story_posted()
+            }
+            None => tr::lng_story_posted(),
+        }
+    }
+
+    /// Posts a failed upload again (`Api::Stories::retry`).
+    fn retry_upload(&mut self, upload: u64, now_secs: TimeId) {
+        self.ask(
+            &upload_key(upload),
+            move |backend| backend.retry_upload(upload, now_secs),
+            move |host, answer| match answer {
+                Ok(()) => Some(host.upload_done(upload)),
+                Err(raw) if raw.contains(UPLOAD_CANCELLED) => {
+                    host.uploads.remove(&upload);
+                    None
+                }
+                Err(raw) => Some(upload_failed(&user_error::box_error("stories", &raw))),
+            },
+        );
+    }
+
+    /// Stops an upload or takes the mark of a failed one away; its draft stays.
+    fn remove_upload(&mut self, upload: u64) {
+        self.backend.remove_upload(upload);
+        self.uploads.remove(&upload);
+    }
+
+    /// The person saved the draft `id` from `composer`. An upload with something else in it does
+    /// not take the draft away.
+    fn draft_is_saved(&mut self, id: u64, composer: &SendStoryBox) {
+        for of in self.uploads.values_mut() {
+            if let UploadOf::Story { draft } = of
+                && *draft == Some(id)
+            {
+                *draft = None;
+            }
+        }
+        let is_sent = composer.sent.as_deref() == Some(&composer.to_draft(0, 0));
+        if let Some(upload) = composer.upload.filter(|_| is_sent)
+            && let Some(UploadOf::Story { draft }) = self.uploads.get_mut(&upload)
+        {
+            *draft = Some(id);
+        }
+    }
+
+    /// Closes the composer. What was changed in a story and not saved is there when the story is
+    /// edited again.
+    fn close_composer(&mut self) {
+        if let Some(composer) = self.composer.take() {
+            self.keep_edit(&composer);
+            self.keep_new_story(&composer);
+        }
+    }
+
+    /// Nobody was asked whether a new story can go: it is a draft then.
+    fn keep_new_story(&mut self, composer: &SendStoryBox) {
+        let was_shown = composer.was_shown();
+        if composer.editing_story_id.is_some()
+            || composer.is_busy
+            || !was_shown
+            || !composer.is_changed()
+        {
+            return;
+        }
+        let draft = composer.to_draft(composer.draft_id.unwrap_or(0), self.backend.server_now());
+        if let Some(id) = self.save_draft(draft) {
+            self.draft_is_saved(id, composer);
+        }
+    }
+
+    fn keep_edit(&mut self, composer: &SendStoryBox) {
+        let Some(story) = composer.editing_story_id else {
+            return;
+        };
+        if let Some(edit) = composer.unsent_edit() {
+            self.unsent_edits.insert(story, edit);
+        } else {
+            self.unsent_edits.remove(&story);
+        }
     }
 
     /// Saves a list of the account in the background; the list stays open until the answer.
@@ -516,7 +704,7 @@ impl AppStoriesHost {
     pub fn take_answers(&mut self) {
         let now_ms = self.elapsed_ms();
         if self.backend.answers_later() {
-            let now_secs = current_unix_secs();
+            let now_secs = self.backend.server_now();
             self.backend
                 .execute_actions(&mut self.store, Vec::new(), now_secs);
         }
@@ -544,12 +732,30 @@ impl AppStoriesHost {
 
     /// Opens the story composer ([`SendStoryBox`]) for the signed-in account.
     pub fn open_composer(&mut self) {
+        let own = self.backend.self_peer_id();
+        self.open_composer_as(own);
+    }
+
+    /// Opens the composer for a story of `peer` where the server lets the account post one
+    /// (`Api::Stories::checkCanSend`, `ShowCanSendStoryError`).
+    fn open_composer_as(&mut self, peer: PeerId) {
+        let is_own = peer == self.backend.self_peer_id();
+        match self.backend.stories_posting() {
+            StoriesPosting::Disabled => {
+                self.show_toast(tr::lng_story_upload_failed(), self.elapsed_ms());
+                return;
+            }
+            StoriesPosting::Premium if is_own && !self.backend.account_premium() => {
+                self.wants_premium = true;
+                return;
+            }
+            StoriesPosting::Premium | StoriesPosting::Enabled => {}
+        }
         self.load_drafts();
         self.backend.forget_stories_blocklist();
-        let self_peer = self.backend.self_peer_id();
         let close_friends = self.backend.close_friends();
         self.drafts_box = None;
-        self.show_composer(SendStoryBox::new(self_peer, &close_friends));
+        self.show_composer(SendStoryBox::new(peer, &close_friends));
     }
 
     /// Opens the story composer in edit mode for an existing story in the store.
@@ -561,8 +767,13 @@ impl AppStoriesHost {
         self.backend.forget_stories_blocklist();
         let close_friends = self.backend.close_friends();
         self.viewer.close(&mut self.store, &mut self.media_cache);
+        self.close_composer();
         self.drafts_box = None;
-        self.show_composer(SendStoryBox::for_edit(&story, &close_friends));
+        let mut composer = SendStoryBox::for_edit(&story, &close_friends);
+        if let Some(edit) = self.unsent_edits.remove(&story_id) {
+            composer.resume_edit(&edit, &close_friends);
+        }
+        self.show_composer(composer);
         true
     }
 
@@ -573,8 +784,9 @@ impl AppStoriesHost {
         if self.viewer.is_open() {
             self.viewer.close(&mut self.store, &mut self.media_cache);
         }
-        self.composer = None;
+        self.close_composer();
         self.drafts_box = None;
+        self.stop_question = None;
     }
 
     /// Returns `true` when the viewer, composer or drafts box is showing.
@@ -586,7 +798,7 @@ impl AppStoriesHost {
     /// Opens the [`StoryDraftsBox`] modal.
     pub fn open_drafts(&mut self, choosing_media: bool) {
         self.load_drafts();
-        self.composer = None;
+        self.close_composer();
         self.drafts_box = Some(StoryDraftsBox::new(choosing_media));
     }
 
@@ -621,7 +833,7 @@ impl AppStoriesHost {
         };
         let pending = self.store.take_actions();
         if !pending.is_empty() {
-            let now_secs = current_unix_secs();
+            let now_secs = self.backend.server_now();
             self.backend
                 .execute_actions(&mut self.store, pending, now_secs);
         }
@@ -638,7 +850,7 @@ impl AppStoriesHost {
     }
 
     fn open_known_story(&mut self, peer_id: PeerId, story_id: Option<i32>) -> bool {
-        let now_secs = current_unix_secs();
+        let now_secs = self.backend.server_now();
         let now_ms = self.elapsed_ms();
         let opened = match story_id {
             Some(sid) if sid > 0 => {
@@ -674,7 +886,7 @@ impl AppStoriesHost {
             ),
         };
         if opened {
-            self.composer = None;
+            self.close_composer();
             self.drafts_box = None;
         }
         opened
@@ -711,7 +923,7 @@ impl AppStoriesHost {
         else {
             return false;
         };
-        let now_secs = current_unix_secs();
+        let now_secs = self.backend.server_now();
         let now_ms = self.elapsed_ms();
         self.viewer.open_peer(
             &mut self.store,
@@ -726,7 +938,7 @@ impl AppStoriesHost {
     /// Opens a specific `(peer_id, story_id)` in [`StoryViewerOverlay`], falling back to the
     /// peer's first story if `story_id` is `None` or not yet cached locally.
     pub fn open_story_by_id(&mut self, peer_id: tg_data::PeerId, story_id: Option<i32>) -> bool {
-        let now_secs = current_unix_secs();
+        let now_secs = self.backend.server_now();
         let now_ms = self.elapsed_ms();
         if let Some(sid) = story_id
             && self.viewer.open_story(
@@ -754,11 +966,15 @@ impl AppStoriesHost {
     /// over the right end of the search field, and while expanded the full strip in a band at the
     /// cursor of `ui`, right under the search bar. Dispatches all emitted [`StoriesStripAction`]s.
     pub fn show_strip(&mut self, ui: &mut egui::Ui, slot: StoriesSearchSlot, palette: &Palette) {
+        if self.strip.is_menu_open() && !self.drafts_loaded {
+            self.load_drafts();
+        }
+        self.strip.set_drafts_count(self.drafts.len());
         let frame =
             self.strip
                 .show_in_search_row(ui, slot, &self.store, self.backend.as_ref(), palette);
         self.last_strip_rect = frame.band_rect.or(frame.collapsed_rect);
-        let now_secs = current_unix_secs();
+        let now_secs = self.backend.server_now();
         let now_ms = self.elapsed_ms();
         self.handle_strip_actions(frame.actions, now_secs, now_ms);
     }
@@ -798,7 +1014,12 @@ impl AppStoriesHost {
 
     /// Consumes a pending request from the story viewer to open the Telegram Premium screen.
     pub const fn take_open_premium_request(&mut self) -> bool {
-        self.viewer.take_premium_request()
+        self.viewer.take_premium_request() | std::mem::replace(&mut self.wants_premium, false)
+    }
+
+    /// Consumes a page chosen in the menu of the strip.
+    pub const fn take_page_request(&mut self) -> Option<StripPage> {
+        self.page.take()
     }
 
     /// Consumes a link, place or channel post clicked in the story viewer.
@@ -816,7 +1037,7 @@ impl AppStoriesHost {
     /// Also binds `Ctrl+Shift+S` to open the featured interactive story viewer for quick manual testing.
     pub fn update_and_render(&mut self, ctx: &egui::Context, palette: &Palette) {
         let _ = palette;
-        let now_secs = current_unix_secs();
+        let now_secs = self.backend.server_now();
         let now_ms = self.elapsed_ms();
 
         self.take_answers();
@@ -871,15 +1092,28 @@ impl AppStoriesHost {
             let keep_open = self.handle_composer_outcome(outcome, &mut composer, now_secs, now_ms);
             if keep_open {
                 self.composer = Some(composer);
+            } else if self.composer.is_none() {
+                self.keep_edit(&composer);
             }
         }
 
         if let Some(mut drafts_box) = self.drafts_box.take() {
+            let drafts = self.free_drafts();
             let outcome =
-                drafts_box.show_modal(ctx, viewport, &self.drafts, self.backend.as_ref(), now_secs);
-            let keep_open = self.handle_drafts_outcome(outcome, now_ms);
+                drafts_box.show_modal(ctx, viewport, &drafts, self.backend.as_ref(), now_secs);
+            let keep_open = self.handle_drafts_outcome(outcome, drafts_box.peer_id, now_ms);
             if keep_open {
                 self.drafts_box = Some(drafts_box);
+            }
+        }
+
+        if let Some(upload) = self.stop_question {
+            // `Api::Stories::stopPostingWithConfirmation`.
+            if let Some(stops) = strip::show_stop_question(ctx) {
+                self.stop_question = None;
+                if stops {
+                    self.remove_upload(upload);
+                }
             }
         }
 
@@ -919,17 +1153,33 @@ impl AppStoriesHost {
         match outcome {
             SendStoryOutcome::None => true,
             SendStoryOutcome::Close => false,
+            SendStoryOutcome::DiscardEdit => {
+                let Some(story) = composer.editing_story_id else {
+                    return true;
+                };
+                self.unsent_edits.remove(&story);
+                if let Some(upload) = composer.upload {
+                    self.remove_upload(upload);
+                }
+                if let Ok(story) = self.store.lookup(story) {
+                    let close_friends = self.backend.close_friends();
+                    *composer = SendStoryBox::for_edit(story, &close_friends);
+                }
+                true
+            }
             SendStoryOutcome::OpenDrafts => {
-                self.drafts_box = Some(StoryDraftsBox::new(true));
+                self.keep_new_story(composer);
+                self.drafts_box = Some(StoryDraftsBox::for_peer(composer.peer_id));
                 false
             }
             SendStoryOutcome::SaveDraft(draft) => {
                 let saved = self.save_draft(draft);
                 if let Some(id) = saved {
                     composer.draft_id = Some(id);
-                    self.show_toast("Story draft saved", now_ms);
+                    self.draft_is_saved(id, composer);
+                    self.show_toast(tr::lng_story_draft_saved(), now_ms);
                 } else {
-                    composer.error_message = Some("Could not save the draft.".to_owned());
+                    composer.error_message = Some(tr::lng_story_draft_failed());
                 }
                 saved.is_none()
             }
@@ -955,22 +1205,29 @@ impl AppStoriesHost {
             }
             SendStoryOutcome::SubmitSend(req) if self.backend.answers_later() => {
                 let number = self.composer_number;
-                let draft = composer.to_draft(composer.draft_id.unwrap_or(0), now_secs);
-                composer.is_busy = true;
+                let draft = Box::new(composer.to_draft(composer.draft_id.unwrap_or(0), now_secs));
+                let upload = self.begin_upload(composer);
+                let of = UploadOf::Story {
+                    draft: composer.draft_id,
+                };
+                self.uploads.insert(upload, of);
                 self.ask(
-                    &format!("story {number}"),
-                    move |backend| backend.send_story(None, req, now_secs).map(drop),
-                    move |host, answer| host.posted(number, Posting::New(Box::new(draft)), answer),
+                    &upload_key(upload),
+                    move |backend| backend.post_story(upload, req, now_secs),
+                    move |host, answer| host.posted(number, upload, Some(draft), answer),
                 );
                 true
             }
             SendStoryOutcome::SubmitEdit(req) if self.backend.answers_later() => {
                 let number = self.composer_number;
-                composer.is_busy = true;
+                let story = FullStoryId::new(req.peer_id, req.story_id);
+                let upload = self.begin_upload(composer);
+                self.uploads
+                    .insert(upload, UploadOf::Edit(story, composer.sent.clone()));
                 self.ask(
-                    &format!("story {number}"),
-                    move |backend| backend.edit_story(None, req, now_secs),
-                    move |host, answer| host.posted(number, Posting::Edit, answer),
+                    &upload_key(upload),
+                    move |backend| backend.post_edit(upload, req, now_secs),
+                    move |host, answer| host.posted(number, upload, None, answer),
                 );
                 true
             }
@@ -1015,7 +1272,7 @@ impl AppStoriesHost {
                         if let Some(did) = draft_to_clear {
                             let _ = self.delete_draft(did);
                         }
-                        self.show_toast("Story posted!", now_ms);
+                        self.show_toast(tr::lng_story_posted(), now_ms);
                         false
                     }
                     Err(err) => {
@@ -1031,7 +1288,8 @@ impl AppStoriesHost {
                     .edit_story(Some(&mut self.store), req, now_secs)
                 {
                     Ok(()) => {
-                        self.show_toast("Story updated!", now_ms);
+                        composer.edit_is_saved();
+                        self.show_toast(tr::lng_story_edited(), now_ms);
                         false
                     }
                     Err(err) => {
@@ -1044,12 +1302,18 @@ impl AppStoriesHost {
         }
     }
 
-    fn handle_drafts_outcome(&mut self, outcome: StoryDraftsOutcome, now_ms: i64) -> bool {
+    fn handle_drafts_outcome(
+        &mut self,
+        outcome: StoryDraftsOutcome,
+        peer: Option<PeerId>,
+        now_ms: i64,
+    ) -> bool {
         match outcome {
             StoryDraftsOutcome::None => true,
             StoryDraftsOutcome::Close => false,
             StoryDraftsOutcome::CreateNew => {
-                self.open_composer();
+                let own = self.backend.self_peer_id();
+                self.open_composer_as(peer.unwrap_or(own));
                 false
             }
             StoryDraftsOutcome::ResumeDraft(id) => {
@@ -1116,9 +1380,14 @@ impl AppStoriesHost {
                 StoriesStripAction::AddStory => {
                     self.open_composer();
                 }
-                StoriesStripAction::DismissFailedUpload(peer_id) => {
-                    self.backend.dismiss_failed_uploads(peer_id);
+                StoriesStripAction::PostAs(peer_id) => {
+                    self.open_composer_as(peer_id);
                 }
+                StoriesStripAction::DismissFailedUpload(upload) => self.remove_upload(upload),
+                StoriesStripAction::RetryUpload(upload) => self.retry_upload(upload, now_secs),
+                StoriesStripAction::StopUpload(upload) => self.stop_question = Some(upload),
+                StoriesStripAction::OpenDrafts => self.open_drafts(false),
+                StoriesStripAction::OpenPage(page) => self.page = Some(page),
                 StoriesStripAction::ExpandedChanged(_)
                 | StoriesStripAction::SetAddStoryButtonHidden(_)
                 | StoriesStripAction::SetClickTooltipHidden(_) => {}
@@ -1129,6 +1398,11 @@ impl AppStoriesHost {
     fn elapsed_ms(&self) -> i64 {
         self.started_at.elapsed().as_millis().min(i64::MAX as u128) as i64
     }
+}
+
+/// `SetupStoryPostToasts`. `text` was made for the person already (`user_error::box_error`).
+fn upload_failed(text: &str) -> String {
+    format!("{} {text}", tr::lng_story_upload_failed())
 }
 
 fn current_unix_secs() -> TimeId {

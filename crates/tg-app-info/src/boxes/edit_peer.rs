@@ -780,7 +780,13 @@ impl EditPeerInfoBoxState {
                     sub_action = Some(EditPeerSubAction::OpenEmojiUserpic);
                 }
 
-                if nav_setting_row(ui, st::menu_icon_star, "Reactions", "", colors) {
+                if nav_setting_row(
+                    ui,
+                    st::menu_icon_star,
+                    &tg_lang::tr::lng_manage_peer_reactions(),
+                    "",
+                    colors,
+                ) {
                     sub_action = Some(EditPeerSubAction::OpenReactions);
                 }
 
@@ -822,7 +828,7 @@ impl EditPeerInfoBoxState {
                     let label = if locked {
                         format!("Aggressive Anti-Spam ({ANTISPAM_MIN_MEMBERS}+)")
                     } else {
-                        "Aggressive Anti-Spam".to_owned()
+                        tg_lang::tr::lng_manage_peer_antispam()
                     };
                     if Toggle::new(&mut next_antispam, ToggleStyle::default_toggle(colors))
                         .with_label(&label, colors.color("windowFg"))
@@ -850,7 +856,7 @@ impl EditPeerInfoBoxState {
                     let welcome_badge = if welcome_count > 0 {
                         welcome_count.to_string()
                     } else {
-                        "Off".to_owned()
+                        tg_lang::tr::lng_settings_ttl_after_off()
                     };
                     if nav_setting_row(
                         ui,
@@ -869,8 +875,14 @@ impl EditPeerInfoBoxState {
                     let comm_badge = backend
                         .community_for_peer(p.id)
                         .map(|c| c.title)
-                        .unwrap_or_else(|| "None".to_owned());
-                    if nav_setting_row(ui, st::menu_icon_groups, "Community", &comm_badge, colors) {
+                        .unwrap_or_else(tg_lang::tr::lng_settings_sticker_suggestions_none);
+                    if nav_setting_row(
+                        ui,
+                        st::menu_icon_groups,
+                        &tg_lang::tr::lng_community_title(),
+                        &comm_badge,
+                        colors,
+                    ) {
                         sub_action = Some(EditPeerSubAction::OpenCommunity);
                     }
                 }
@@ -986,7 +998,7 @@ impl EditPeerInfoBoxState {
                                 .color(colors.color("windowFg")),
                         );
                         let badge = if self.mgmt.boosts_unrestrict == 0 {
-                            "Off".to_owned()
+                            tg_lang::tr::lng_settings_ttl_after_off()
                         } else {
                             format!("{} boost(s)", self.mgmt.boosts_unrestrict)
                         };

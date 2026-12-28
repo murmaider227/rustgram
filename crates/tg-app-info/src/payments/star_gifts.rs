@@ -18,10 +18,13 @@ use tg_payments::star_gifts::{
 
 use crate::payments::asking::{asking_button, asking_pill, paint_turning, show_turning};
 use crate::payments::backend::{
-    CatalogGiftItem, GiftOrder, PaymentsBackend, ReceivedGiftItem, StarGiftsBundle, ask_payments,
+    CatalogGiftItem, GiftBoxFacts, GiftOrder, PaymentsBackend, ReceivedGiftItem, StarGiftsBundle,
+    ask_payments,
 };
 use crate::payments::credits::format_stars_count;
 use crate::payments::gift_box::{GiftBoxState, show_gift_box};
+use crate::payments::gift_flow::{GiftFlow, GiftFor};
+use crate::payments::gift_resale::UniquePage;
 use crate::payments::marketplace_backend::{
     PeerGiftsPage, StarGiftsMarketplaceBackend, UniqueGiftDetailBundle,
 };
@@ -175,6 +178,8 @@ pub struct StarGiftsView {
     pub craft_view: CraftForgeView,
     /// Why the gift link that was opened leads nowhere.
     pub(super) failed_link: Option<String>,
+    /// The boxes over the gifts.
+    pub flow: GiftFlow,
     has_catalog: bool,
     /// What the server was asked for.
     work: ViewWork<Self>,
@@ -191,6 +196,15 @@ type Click = Box<dyn FnOnce(&mut StarGiftsView, &mut dyn PaymentsBackend) -> Opt
 
 /// The gifts of a profile and whether new ones are told.
 type GiftsPage = Result<(PeerGiftsPage, bool), String>;
+
+fn gift_for(peer: i64, name: &str, is_self: bool, facts: GiftBoxFacts) -> GiftFor {
+    GiftFor {
+        peer: PeerId(peer),
+        name: name.to_owned(),
+        is_self,
+        facts,
+    }
+}
 
 const NO_GIFTS: &str = "Star Gifts are not available here.";
 
@@ -211,6 +225,7 @@ impl HasWork for StarGiftsView {
     fn settle(&mut self) -> Vec<String> {
         let ends = self.work.take_ends();
         let mut notes: Vec<String> = ends.into_iter().filter_map(|end| end(self)).collect();
+        notes.extend(self.flow.settle());
         notes.extend(self.resale_view.settle());
         notes.extend(self.auctions_view.settle());
         notes.extend(self.craft_view.settle());
@@ -222,6 +237,7 @@ impl StarGiftsView {
     /// Creates a [`StarGiftsView`] from a [`StarGiftsBundle`].
     #[must_use]
     pub fn new(bundle: StarGiftsBundle) -> Self {
+        let default_recipient = bundle.default_recipient.clone();
         Self {
             balance: bundle.balance,
             default_recipient: bundle.default_recipient,
@@ -246,6 +262,12 @@ impl StarGiftsView {
             auctions_view: AuctionsView::default(),
             craft_view: CraftForgeView::default(),
             failed_link: None,
+            flow: GiftFlow::for_recipient(gift_for(
+                bundle.recipient_peer_id,
+                &default_recipient,
+                bundle.recipient_is_self,
+                bundle.facts,
+            )),
             has_catalog: true,
             work: ViewWork::default(),
             box_number: 0,
@@ -258,6 +280,7 @@ impl StarGiftsView {
     #[must_use]
     pub fn is_settled(&self) -> bool {
         self.work.is_idle()
+            && self.flow.is_settled()
             && self.resale_view.is_settled()
             && self.auctions_view.is_settled()
             && self.craft_view.is_settled()
@@ -277,6 +300,12 @@ impl StarGiftsView {
     /// Takes the catalog over; the box that is open stays.
     pub(super) fn show_catalog(&mut self, bundle: StarGiftsBundle) {
         self.balance = bundle.balance;
+        self.flow.to = gift_for(
+            bundle.recipient_peer_id,
+            &bundle.default_recipient,
+            bundle.recipient_is_self,
+            bundle.facts,
+        );
         self.default_recipient = bundle.default_recipient;
         self.recipient_peer_id = bundle.recipient_peer_id;
         self.recipient_is_self = bundle.recipient_is_self;
@@ -289,6 +318,11 @@ impl StarGiftsView {
 
     /// Closes the box over the page; `false` when there is none.
     pub(super) fn go_back(&mut self) -> bool {
+        // The last box of a link has nothing below it: the panel closes.
+        if self.modal.is_none() && (self.has_catalog || !self.flow.is_last()) && self.flow.go_back()
+        {
+            return true;
+        }
         let open = self.modal.is_some();
         if open {
             self.show_box(None);
@@ -657,6 +691,17 @@ impl StarGiftsView {
         palette: &Palette,
         now_unix: i64,
     ) -> (Option<String>, bool) {
+        // A gift of a link is the first of the boxes over the gifts.
+        if let Some(StarGiftModal::UniqueSlugDetail(detail)) = &self.modal {
+            let page = UniquePage::of_link(detail.clone());
+            self.modal = None;
+            self.flow.open_unique(page);
+        }
+        if self.flow.is_open() {
+            let note = self.flow.show(ui, backend, palette, now_unix);
+            let is_over = !self.flow.is_open() && !self.has_catalog;
+            return (note, is_over);
+        }
         if self.modal.is_some() {
             let rect = ui.max_rect();
             ui.painter()
@@ -684,19 +729,20 @@ impl StarGiftsView {
             ui,
             &mut self.gift_box,
             &self.catalog,
-            &self.default_recipient,
-            self.recipient_peer_id.unsigned_abs(),
-            self.recipient_is_self,
+            &self.flow.to,
             now_unix,
             palette,
         );
+        let mut note = None;
         if let Some(entry) = outcome.clicked
-            && !entry.resale
             && let Some(item) = self.catalog.get(entry.catalog_index).cloned()
         {
-            self.open_send_gift(item);
+            note = self.flow.open_gift(item, entry.resale, now_unix, backend);
         }
-        (None, outcome.back)
+        if let Some(at) = outcome.clicked_mine {
+            note = self.flow.open_own_gift(at, now_unix);
+        }
+        (note, outcome.back)
     }
 
     fn show_peer_gifts_controls(
@@ -1310,6 +1356,7 @@ impl StarGiftsView {
                                     recipient_id: is_default
                                         .then_some(PeerId(self.recipient_peer_id)),
                                     message: message.clone(),
+                                    entities: Vec::new(),
                                     hide_name,
                                     include_upgrade,
                                     price: total_cost,

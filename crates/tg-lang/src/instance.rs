@@ -1221,7 +1221,7 @@ impl Instance {
         if let Some((idx, parsed)) = parse_key_value(key, value) {
             let i = usize::from(idx);
             self.non_default_set[i] = true;
-            self.values[i] = parsed;
+            self.values[i] = with_own_name(idx, parsed);
             if idx == key_ids::lng_send_action_choose_sticker
                 || idx == key_ids::lng_user_action_choose_sticker
             {
@@ -1237,7 +1237,7 @@ impl Instance {
             let i = usize::from(idx);
             base.non_default_set[i] = true;
             if !self.non_default_set[i] {
-                self.values[i] = parsed;
+                self.values[i] = with_own_name(idx, parsed);
                 if idx == key_ids::lng_send_action_choose_sticker
                     || idx == key_ids::lng_user_action_choose_sticker
                 {
@@ -1259,6 +1259,7 @@ impl Instance {
                 .and_then(|raw| parse_key_value(key, raw))
                 .map(|(_, parsed)| parsed)
                 .filter(|parsed| !parsed.is_empty())
+                .map(|parsed| with_own_name(idx, parsed))
                 .unwrap_or_else(|| get_original_value(idx).to_string());
             self.values[i] = fallback;
             if idx == key_ids::lng_send_action_choose_sticker
@@ -1363,6 +1364,45 @@ where
             }
         }
     }
+}
+
+/// The name of Telegram as the language packs write it: longer forms first.
+const TELEGRAM_NAMES: [&str; 13] = [
+    "Telegram Desktop",
+    "Telegram",
+    "\u{62a}\u{644}\u{6af}\u{631}\u{627}\u{645}",
+    "\u{62a}\u{64a}\u{644}\u{64a}\u{62c}\u{631}\u{627}\u{645}",
+    "\u{62a}\u{64a}\u{644}\u{64a}\u{63a}\u{631}\u{627}\u{645}",
+    "\u{62a}\u{6cc}\u{644}\u{6cc}\u{6af}\u{631}\u{627}\u{645}",
+    "\u{5d8}\u{5dc}\u{5d2}\u{5e8}\u{5dd}",
+    "\u{91f}\u{947}\u{932}\u{940}\u{917}\u{94d}\u{930}\u{93e}\u{92e}",
+    "\u{91f}\u{947}\u{932}\u{947}\u{917}\u{94d}\u{930}\u{93e}\u{92e}",
+    "\u{d154}\u{b808}\u{adf8}\u{b7a8}",
+    "\u{422}\u{435}\u{43b}\u{435}\u{433}\u{440}\u{430}\u{43c}",
+    "\u{e40}\u{e17}\u{e40}\u{e25}\u{e41}\u{e01}\u{e23}\u{e21}",
+    "\u{10e2}\u{10d4}\u{10da}\u{10d4}\u{10d2}\u{10e0}\u{10d0}\u{10db}",
+];
+
+/// A text of a downloaded language where the program speaks of itself, with its own name. Which
+/// texts these are is said by the built-in English ones: they have the name in it. Everything
+/// about the service keeps the name of Telegram.
+fn with_own_name(idx: u16, text: String) -> String {
+    let original = get_original_value(idx);
+    if idx == key_ids::lng_intro_about {
+        // "Welcome to the official Telegram Desktop app": this is not the official one, and the
+        // word for it cannot be found in every language. The second line says what it is.
+        return match text.split_once('\n') {
+            Some((_, rest)) => format!("Rustgram Desktop\n{rest}"),
+            None if TELEGRAM_NAMES.iter().any(|name| text.contains(name)) => original.to_owned(),
+            None => text,
+        };
+    }
+    if !original.contains("Rustgram") || original.contains("Telegram") {
+        return text;
+    }
+    TELEGRAM_NAMES
+        .iter()
+        .fold(text, |text, name| text.replace(name, "Rustgram"))
 }
 
 /// Validate and convert `{tag}` placeholders inside a cloud/custom value into encoded command markers.

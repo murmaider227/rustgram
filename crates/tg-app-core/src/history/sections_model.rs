@@ -279,7 +279,7 @@ pub fn extract_non_emoji_letter(title: &str) -> Option<String> {
 }
 
 /// Forum topic metadata (`Data::ForumTopic`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForumTopic {
     /// Root message id identifying this topic (`MsgId(1)` for General).
     pub root_id: MsgId,
@@ -323,6 +323,30 @@ impl ForumTopic {
             rgb_from_hex(self.icon_color)
         }
     }
+}
+
+/// What the menu of a topic offers (`Filler::fillChatsListActions` in
+/// `window/window_peer_menu.cpp`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TopicMenu {
+    /// Its title and icon may be changed (`ForumTopic::canEdit`).
+    pub can_edit: bool,
+    /// It may be closed and opened again (`ForumTopic::canToggleClosed`).
+    pub can_close: bool,
+    /// It may be pinned (`ForumTopic::canTogglePinned`).
+    pub can_pin: bool,
+    /// It may be deleted (`ForumTopic::canDelete`).
+    pub can_delete: bool,
+    /// How many topics may be pinned (`topics_pinned_limit`).
+    pub pinned_limit: usize,
+    /// The link to it; a bot's topics have none.
+    pub link: Option<String>,
+    /// The link opens for everyone.
+    pub is_public: bool,
+    /// Until when it is muted by its own settings or those of its group.
+    pub mute_until: Option<i32>,
+    /// Its last message.
+    pub last_message: MsgId,
 }
 
 // ---------------------------------------------------------------------------
@@ -786,7 +810,7 @@ pub fn validate_schedule_target(target: ScheduleTarget, now_unix: i32) -> Result
 #[must_use]
 pub fn format_schedule_badge(schedule_date: i32) -> String {
     if schedule_date == SCHEDULED_UNTIL_ONLINE_TIMESTAMP {
-        "Send when online".to_owned()
+        tg_lang::tr::lng_scheduled_send_until_online()
     } else {
         let dt = ScheduleDateTime::from_unix_local(i64::from(schedule_date));
         tg_lang::tr::lng_scheduled_date(&dt.format_display())

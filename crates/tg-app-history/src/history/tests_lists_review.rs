@@ -294,3 +294,200 @@ fn joining_does_not_throw_the_reader_to_the_end() {
     );
     assert_eq!(at(&harness), before);
 }
+
+fn topic_list_menu(shown: Vec<ForumTopic>, row: &str) -> Harness<'static, Stage> {
+    let mut harness = topics_page(shown, None);
+    harness.get_by_label_contains(row).click_secondary();
+    settle(&mut harness);
+    harness
+}
+
+fn choose(harness: &mut Harness<'static, Stage>, row: &str) {
+    harness.get_by_label(row).click();
+    settle(harness);
+}
+
+fn shown_topic(harness: &Harness<'static, Stage>, id: i32) -> ForumTopic {
+    let topics = harness.state().store.forum_topics(chat());
+    let topic = topics.into_iter().find(|t| t.root_id == MsgId(id));
+    topic.expect("the topic")
+}
+
+/// A right click opens the menu; nothing happens to the topic before something is chosen in it.
+#[test]
+fn a_right_click_on_a_topic_opens_its_menu() {
+    use tg_lang::tr;
+    let mut harness = topic_list_menu(many_topics(3), "Topic 3");
+    let before = shown_topic(&harness, 3);
+    assert!(!before.is_closed && !before.is_pinned);
+    choose(&mut harness, &tr::lng_forum_topic_close());
+    assert!(shown_topic(&harness, 3).is_closed);
+    assert!(!says(&harness, &tr::lng_forum_topic_reopen()), "closed");
+
+    harness.get_by_label_contains("Topic 3").click_secondary();
+    settle(&mut harness);
+    choose(&mut harness, &tr::lng_context_pin_to_top());
+    assert!(shown_topic(&harness, 3).is_pinned);
+
+    // Escape closes the menu alone.
+    harness.get_by_label_contains("Topic 2").click_secondary();
+    settle(&mut harness);
+    assert!(says(&harness, &tr::lng_forum_topic_reopen()) || says(&harness, "Close Topic"));
+    harness.key_press(egui::Key::Escape);
+    settle(&mut harness);
+    assert!(!says(&harness, &tr::lng_forum_topic_close()));
+    assert!(says(&harness, "Topic 2"), "the list stays");
+}
+
+/// The tabs are over all messages of the group, too: their menu opens there.
+#[test]
+fn the_menu_of_a_tab_opens_over_all_messages() {
+    use tg_lang::tr;
+    let mut store = store_with(Place::Topic, contents());
+    store.ext.forum_topics.insert(chat(), many_topics(3));
+    let mut harness = open_with(Place::Topic, store, SIZE, false, false);
+    harness.state_mut().widget.close_section();
+    settle(&mut harness);
+    let tab = harness.get_by_role_and_label(egui::accesskit::Role::Tab, "Topic 3");
+    tab.click_secondary();
+    settle(&mut harness);
+    choose(&mut harness, &tr::lng_forum_topic_close());
+    assert!(shown_topic(&harness, 3).is_closed);
+}
+
+/// Somebody else deletes the topic that is open: its page goes back to the list.
+#[test]
+fn a_topic_that_is_deleted_elsewhere_does_not_stay_open() {
+    let mut harness = topics_page(many_topics(3), None);
+    let page = |id: i32| HistorySectionKind::ForumTopicHistory {
+        peer_id: chat(),
+        topic_root_id: MsgId(id),
+    };
+    harness.state_mut().widget.open_section(page(3));
+    settle(&mut harness);
+    let ext = &mut harness.state_mut().store.ext;
+    ext.deleted_topics.insert((chat(), MsgId(4)));
+    settle(&mut harness);
+    let shown = |harness: &Harness<'static, Stage>| harness.state().widget.active_section();
+    assert_eq!(shown(&harness), Some(page(3)), "another one was deleted");
+    let ext = &mut harness.state_mut().store.ext;
+    ext.deleted_topics.insert((chat(), MsgId(3)));
+    settle(&mut harness);
+    let list = HistorySectionKind::ForumTopics { peer_id: chat() };
+    assert_eq!(shown(&harness), Some(list));
+}
+
+/// `lng_forum_pin_limit`: the sixth is not pinned.
+#[test]
+fn no_more_topics_are_pinned_than_the_server_allows() {
+    let mut topics = many_topics(7);
+    for topic in &mut topics[..5] {
+        topic.is_pinned = true;
+    }
+    let free = topics[6].root_id.0;
+    let mut harness = topic_list_menu(topics, &format!("Topic {free}"));
+    choose(&mut harness, &tg_lang::tr::lng_context_pin_to_top());
+    assert!(!shown_topic(&harness, free).is_pinned);
+}
+
+/// Another device pins a topic while a tab is held: the tab that is held is the one that moves.
+#[test]
+fn a_tab_that_is_dragged_stays_the_same_when_the_list_changes() {
+    let mut topics = many_topics(5);
+    for topic in &mut topics[..3] {
+        topic.is_pinned = true;
+    }
+    let ids: Vec<_> = topics.iter().map(|t| t.root_id).collect();
+    let held = topics[1].clone();
+    let last = topics[2].title.clone();
+    let mut harness = topics_page(topics, None);
+    let page = HistorySectionKind::ForumTopicHistory {
+        peer_id: chat(),
+        topic_root_id: held.root_id,
+    };
+    harness.state_mut().widget.open_section(page);
+    settle(&mut harness);
+    let tab = |harness: &Harness<'static, Stage>, title: &str| {
+        let tab = harness.get_by_role_and_label(egui::accesskit::Role::Tab, title);
+        tab.rect().center()
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let from = tab(&harness, &held.title);
+    let near = from + Vec2::new(12.0, 0.0);
+    for event in [
+        egui::Event::PointerMoved(from),
+        button(from, true),
+        egui::Event::PointerMoved(near),
+    ] {
+        harness.event(event);
+        harness.step();
+    }
+    // The fourth topic is pinned elsewhere, and comes first.
+    let shown = harness.state_mut().store.ext.forum_topics.get_mut(&chat());
+    let shown = shown.expect("topics");
+    let mut pinned = shown.remove(3);
+    pinned.is_pinned = true;
+    shown.insert(0, pinned);
+    harness.step();
+    let to = tab(&harness, &last);
+    for event in [egui::Event::PointerMoved(to), button(to, false)] {
+        harness.event(event);
+        harness.step();
+    }
+    settle(&mut harness);
+    let order: Vec<_> = harness.state().store.forum_topics(chat())[..4]
+        .iter()
+        .map(|t| t.root_id)
+        .collect();
+    assert_eq!(order, [ids[3], ids[0], ids[2], ids[1]]);
+}
+
+/// A pinned tab is dragged to the place of another pinned one (`SubsectionSliderReorder`).
+#[test]
+fn pinned_tabs_change_places_when_dragged() {
+    let mut topics = many_topics(4);
+    for topic in &mut topics[..2] {
+        topic.is_pinned = true;
+    }
+    let (first, second) = (topics[0].clone(), topics[1].clone());
+    let mut harness = topics_page(topics, None);
+    let page = HistorySectionKind::ForumTopicHistory {
+        peer_id: chat(),
+        topic_root_id: first.root_id,
+    };
+    harness.state_mut().widget.open_section(page);
+    settle(&mut harness);
+    let tab = |harness: &Harness<'static, Stage>, title: &str| {
+        let tab = harness.get_by_role_and_label(egui::accesskit::Role::Tab, title);
+        tab.rect().center()
+    };
+    let (from, to) = (tab(&harness, &first.title), tab(&harness, &second.title));
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for event in [
+        egui::Event::PointerMoved(from),
+        button(from, true),
+        egui::Event::PointerMoved(from.lerp(to, 0.5)),
+        egui::Event::PointerMoved(to),
+        button(to, false),
+    ] {
+        harness.event(event);
+        harness.step();
+    }
+    settle(&mut harness);
+    let ids: Vec<_> = harness.state().store.forum_topics(chat())[..2]
+        .iter()
+        .map(|t| t.root_id)
+        .collect();
+    assert_eq!(ids, [second.root_id, first.root_id]);
+    assert_eq!(harness.state().widget.active_section(), Some(page));
+}

@@ -490,7 +490,7 @@ impl ThemesStudio {
     /// away from the thread that draws. Lists only some accounts have do not count as failures.
     pub fn refresh_cloud_catalogs(&mut self) -> Result<(), String> {
         let Some(backend) = self.backend.clone() else {
-            return Err("No live ThemesBackend attached.".to_owned());
+            return Err("Log in to use cloud themes.".to_owned());
         };
         let mut errors = Vec::new();
         for part in work::Part::ALL {
@@ -528,7 +528,7 @@ impl ThemesStudio {
         unsave: bool,
     ) -> Result<(), String> {
         let Some(backend) = self.backend.clone() else {
-            return Err("No live ThemesBackend attached.".to_owned());
+            return Err("Log in to use cloud themes.".to_owned());
         };
         backend.save_theme(theme_id, access_hash, unsave)?;
         self.keep_theme(theme_id, unsave);
@@ -539,7 +539,7 @@ impl ThemesStudio {
     /// `account.createTheme` or `account.updateTheme`).
     pub fn save_current_cloud_theme(&mut self) -> Result<CloudThemeRecord, String> {
         let Some(backend) = self.backend.clone() else {
-            return Err("No live ThemesBackend attached.".to_owned());
+            return Err("Log in to use cloud themes.".to_owned());
         };
         let saved = self.editor.submit_cloud_save(
             &self.theme_manager,
@@ -554,7 +554,7 @@ impl ThemesStudio {
     /// when a document is attached, and applies it to `ThemeManager` & `ChatBackground`.
     pub fn install_cloud_theme(&mut self, record: &CloudThemeRecord) -> Result<(), String> {
         let Some(backend) = self.backend.clone() else {
-            return Err("No live ThemesBackend attached.".to_owned());
+            return Err("Log in to use cloud themes.".to_owned());
         };
         let is_dark = self.theme_manager.is_dark();
         let loaded = link::load_cloud_theme(backend.as_ref(), record, is_dark)
@@ -600,7 +600,7 @@ impl ThemesStudio {
     /// (`account.saveWallPaper`).
     pub fn save_preview_wallpaper_live(&mut self, unsave: bool) -> Result<(), String> {
         let Some(backend) = self.backend.clone() else {
-            return Err("No live ThemesBackend attached.".to_owned());
+            return Err("Log in to use cloud themes.".to_owned());
         };
         let record = self.bg_picker.preview.to_cloud_record();
         backend.save_wallpaper(&record, unsave)
@@ -621,7 +621,7 @@ impl ThemesStudio {
         lookups: &[WallPaperLookup],
     ) -> Result<Vec<CloudWallPaperRecord>, String> {
         let Some(backend) = self.backend.clone() else {
-            return Err("No live ThemesBackend attached.".to_owned());
+            return Err("Log in to use cloud themes.".to_owned());
         };
         let list = backend.get_multi_wallpapers(lookups)?;
         self.bg_picker.merge_cloud_wallpapers(&list);
@@ -825,7 +825,7 @@ impl ThemesStudio {
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         let header_title = if narrow {
-                            "Themes"
+                            &tg_lang::tr::lng_settings_themes()
                         } else {
                             "Appearance & Theme Studio"
                         };
@@ -836,7 +836,7 @@ impl ThemesStudio {
                                 .color(bold_fg),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if show_close && ui.button("Close").clicked() {
+                            if show_close && ui.button(tg_lang::tr::lng_close()).clicked() {
                                 closed = true;
                             }
                             let refresh =
@@ -1387,14 +1387,22 @@ impl ThemesStudio {
                             install_candidate = Some(rec.clone());
                         }
                         if self.backend.is_some() {
-                            let save_label = if is_saved { "Remove" } else { "Save" };
+                            let save_label = if is_saved {
+                                &tg_lang::tr::lng_box_remove()
+                            } else {
+                                &tg_lang::tr::lng_settings_save()
+                            };
                             let is_free = !self.work.is_busy(work::Task::KeepTheme(id));
                             let save = egui::Button::new(save_label).small();
                             if ui.add_enabled(is_free, save).clicked() {
                                 toggle_save_candidate = Some((rec.clone(), is_saved));
                             }
                         }
-                        if rec.is_creator && ui.small_button("Edit").clicked() {
+                        if rec.is_creator
+                            && ui
+                                .small_button(tg_lang::tr::lng_proxy_menu_edit())
+                                .clicked()
+                        {
                             edit_candidate = Some(rec.clone());
                         }
                     });

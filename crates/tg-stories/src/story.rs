@@ -129,6 +129,17 @@ impl StoryMedia {
         matches!(self, Self::Unsupported)
     }
 
+    /// The number of the photo or video, and whether it is a video. After an edit with another
+    /// picture it is another one.
+    #[must_use]
+    pub const fn file_id(&self) -> Option<(bool, u64)> {
+        match self {
+            Self::Photo(photo) => Some((false, photo.id.0)),
+            Self::Video { document, .. } => Some((true, document.id.0)),
+            Self::Unsupported | Self::VideoStream(_) => None,
+        }
+    }
+
     /// Returns the photo payload if this is a photo story.
     #[inline]
     pub fn as_photo(&self) -> Option<&PhotoData> {

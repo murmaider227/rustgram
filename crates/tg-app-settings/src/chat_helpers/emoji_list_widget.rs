@@ -10,8 +10,11 @@ use egui::{
     Align2, Area, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Order, Pos2, Rect,
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
 };
+use tg_app_core::chat_helpers::backend::CustomEmojiTile;
 use tg_chat::emoji::SkinTone;
 use tg_emoji::{EmojiAtlas, EmojiTextureCache};
+
+use super::custom_emoji_sets::{CustomEmojiSets, FooterScroll, Grid, paint_custom};
 use tg_lang::tr;
 use tg_text::emoji::{self, EmojiRef, Section};
 use tg_ui::fonts::font_id_from_style;
@@ -33,6 +36,9 @@ pub const EMOJI_HEADER_HEIGHT: f32 = st::default_emoji_pan.header.0 as f32;
 pub const EMOJI_FOOTER_HEIGHT: f32 = st::default_emoji_pan.footer.0 as f32;
 /// Long-press duration before opening the skin-tone popup (`kColorPickerDelay = 500ms`).
 pub const SKIN_TONE_LONG_PRESS_SECS: f64 = 0.45;
+
+/// `st::stickerIconWidth` less its margins: the picture of a set in the footer.
+const FOOTER_SET_ICON: f32 = 24.0;
 
 /// Ordered picker sections matching `Ui::Emoji::Section`.
 pub const EMOJI_SECTIONS: [Section; 8] = [
@@ -121,12 +127,18 @@ pub struct SkinTonePopup {
 pub enum EmojiListEvent {
     /// User chose an emoji to insert into the compose field.
     Chosen(String),
+    /// A custom emoji was chosen.
+    CustomChosen(CustomEmojiTile),
 }
 
 /// Stateful emoji picker tab with keyword search, recent section, 7 Unicode categories,
 /// skin-tone long-press popup, keyboard grid navigation, and bottom category footer.
 #[derive(Debug)]
 pub struct EmojiListWidget {
+    custom: CustomEmojiSets,
+    footer_scroll: FooterScroll,
+    /// The footer has to show the icon of the set on screen.
+    reveal_active_icon: bool,
     search_query: String,
     active_section: Section,
     scroll_to_section: Option<Section>,
@@ -188,6 +200,9 @@ impl EmojiListWidget {
     pub fn new() -> Self {
         let section_cache = unicode_sections();
         Self {
+            custom: CustomEmojiSets::default(),
+            footer_scroll: FooterScroll::default(),
+            reveal_active_icon: false,
             search_query: String::new(),
             active_section: Section::Recent,
             scroll_to_section: None,
@@ -330,6 +345,7 @@ impl EmojiListWidget {
         self.active_group = None;
         self.active_section = section;
         self.scroll_to_section = Some(section);
+        self.custom.active = None;
         self.color_picker = None;
     }
 
@@ -538,6 +554,7 @@ impl EmojiListWidget {
         let full_rect = ui.available_rect_before_wrap();
         let now = ui.input(|i| i.time);
         self.refresh_mood_groups(backend, now);
+        self.custom.refresh(backend);
         if !self.mood_groups_from_server {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(MOOD_GROUPS_RETRY_SECS));
@@ -604,6 +621,20 @@ impl EmojiListWidget {
                                     }
                                 } else if !self.search_query.trim().is_empty() {
                                     let refs = self.read_emoji(ui, backend);
+                                    let texts: Vec<String> =
+                                        refs.iter().map(|e| e.text().into_owned()).collect();
+                                    let custom = self.custom.matching(&texts);
+                                    let grid = Self::custom_grid(ui.available_width());
+                                    let picked = CustomEmojiSets::show_grid(
+                                        ui,
+                                        0,
+                                        &custom,
+                                        grid,
+                                        backend,
+                                        emoji_cache,
+                                        palette,
+                                    );
+                                    event = picked.or(event.take());
                                     if refs.is_empty() {
                                         ui.add_space(36.0);
                                         ui.vertical_centered(|ui| {
@@ -689,6 +720,15 @@ impl EmojiListWidget {
                                             event = Some(ev);
                                         }
                                     }
+                                    let top = scroll_avail.top();
+                                    let picked = self.show_custom_sets(
+                                        ui,
+                                        top,
+                                        backend,
+                                        emoji_cache,
+                                        palette,
+                                    );
+                                    event = picked.or(event.take());
                                 }
                             });
                     });
@@ -696,7 +736,7 @@ impl EmojiListWidget {
         });
 
         // 3. Bottom category footer (`36px`).
-        self.paint_footer(ui, footer_rect, palette);
+        self.paint_footer(ui, footer_rect, &*backend, palette);
 
         // 4. Long-press check for skin-tone popup.
         if let Some((er, rect, pressed_at)) = self.press_hold {
@@ -722,6 +762,49 @@ impl EmojiListWidget {
             event = Some(ev);
         }
 
+        event
+    }
+
+    fn custom_grid(width: f32) -> Grid {
+        let (columns, cell, left) = Self::grid_geometry(width.max(EMOJI_CELL_SIZE));
+        Grid {
+            columns,
+            cell,
+            left,
+            draw: EMOJI_DRAW_SIZE,
+        }
+    }
+
+    /// The sets of custom emoji under the usual ones (`refreshCustom`).
+    fn show_custom_sets(
+        &mut self,
+        ui: &mut Ui,
+        top: f32,
+        backend: &dyn ChatHelpersBackend,
+        emoji_cache: &mut EmojiTextureCache,
+        palette: &Palette,
+    ) -> Option<EmojiListEvent> {
+        let grid = Self::custom_grid(ui.available_width());
+        let mut event = None;
+        let mut active = None;
+        for set in self.custom.sets().iter() {
+            let title = CustomEmojiSets::show_title(ui, set, palette);
+            if self.custom.scroll_to == Some(set.id) {
+                ui.scroll_to_rect(title, Some(egui::Align::TOP));
+                self.custom.scroll_to = None;
+            }
+            if title.top() <= top + 1.0 {
+                active = Some(set.id);
+            }
+            let tiles = &set.emoji;
+            let picked =
+                CustomEmojiSets::show_grid(ui, set.id, tiles, grid, backend, emoji_cache, palette);
+            event = event.or(picked);
+        }
+        if active != self.custom.active && self.custom.scroll_to.is_none() {
+            self.custom.active = active;
+            self.reveal_active_icon = true;
+        }
         event
     }
 
@@ -933,7 +1016,13 @@ impl EmojiListWidget {
         chosen
     }
 
-    fn paint_footer(&mut self, ui: &mut Ui, footer_rect: Rect, palette: &Palette) {
+    fn paint_footer(
+        &mut self,
+        ui: &mut Ui,
+        footer_rect: Rect,
+        backend: &dyn ChatHelpersBackend,
+        palette: &Palette,
+    ) {
         // `StickersListFooter` in emoji mode: Recent, then the Unicode categories as one
         // group icon that expands into all seven category icons while one of them is active.
         paint_footer_background(ui, footer_rect, palette);
@@ -956,7 +1045,8 @@ impl EmojiListWidget {
             self.settings_requested = true;
         }
         let searching = !self.search_query.is_empty() || self.active_group.is_some();
-        let expanded = !searching && self.active_section != Section::Recent;
+        let on_set = self.custom.active.filter(|_| !searching);
+        let expanded = !searching && on_set.is_none() && self.active_section != Section::Recent;
         let categories = &EMOJI_SECTIONS[1..];
 
         let mut slots: Vec<(Section, Icon, Icon)> =
@@ -970,8 +1060,28 @@ impl EmojiListWidget {
             slots.push((Section::People, icons.people, icons.people_active));
         }
 
+        let sets = self.custom.sets();
+        let before = slots.len() + 1;
+        let place = |index: usize| footer_slot_rect(footer_rect, index);
+        let on_set = on_set.and_then(|id| sets.iter().position(|set| set.id == id));
+        // The settings button stays, the icons after it move under the wheel.
+        let mut view = footer_rect;
+        view.min.x = settings_rect.right();
+        let wide = place(before + sets.len()).left() - view.left();
+        if std::mem::take(&mut self.reveal_active_icon) {
+            let icon = place(on_set.map_or(1, |set| before + set)).translate(-view.min.to_vec2());
+            self.footer_scroll
+                .reveal(icon.left(), icon.right(), view.width());
+        }
+        let moved = self.footer_scroll.follow(ui, view, wide);
+        let footer_rect = footer_rect.translate(Vec2::new(-moved, 0.0));
+        let unclipped = ui.clip_rect();
+        ui.set_clip_rect(unclipped.intersect(view));
+
         if !searching {
-            if expanded {
+            if let Some(set) = on_set {
+                paint_footer_selection(ui, footer_rect, before + set, before + set);
+            } else if expanded {
                 paint_footer_selection(ui, footer_rect, 2, categories.len() + 1);
             } else {
                 paint_footer_selection(ui, footer_rect, 1, 1);
@@ -997,6 +1107,37 @@ impl EmojiListWidget {
                 self.jump_to_section(sec);
             }
         }
+        let time = ui.input(|i| i.time);
+        let mut missing = Vec::new();
+        for (index, set) in sets.iter().enumerate() {
+            let slot = footer_slot_rect(footer_rect, before + index);
+            if !slot.intersects(view) {
+                continue;
+            }
+            let id = ui.make_persistent_id(("tg_custom_emoji_footer", set.id));
+            let resp = ui.interact(slot.intersect(view), id, Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, set.title.as_str())
+            });
+            let picture = Rect::from_center_size(slot.center(), Vec2::splat(FOOTER_SET_ICON));
+            if let Some(icon) = set.icon
+                && !paint_custom(ui, icon, picture, time, palette)
+            {
+                missing.push(icon);
+                let color = palette.window_sub_text_fg.gamma_multiply(0.35);
+                ui.painter().circle_filled(slot.center(), 9.0, color);
+            }
+            if resp.on_hover_text(&set.title).clicked() {
+                self.search_query.clear();
+                self.active_group = None;
+                self.custom.scroll_to = Some(set.id);
+                self.custom.active = Some(set.id);
+            }
+        }
+        if !missing.is_empty() {
+            backend.want_custom_emoji(&missing);
+        }
+        ui.set_clip_rect(unclipped);
     }
 
     fn paint_skin_tone_popup(

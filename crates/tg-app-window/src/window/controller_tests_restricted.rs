@@ -225,3 +225,59 @@ fn a_view_once_gif_is_covered_in_the_chat() {
     let text = painted(&mut ctrl, &ctx, Vec::new());
     assert!(cover.is_some(), "no cover; painted:\n{text}");
 }
+
+#[test]
+fn a_restricted_chat_has_no_window_of_its_own() {
+    let ctx = egui::Context::default();
+    let session = MockSession::new(true);
+    let unavailable = session.unavailable_peers();
+    let mut ctrl = controller(session);
+    frame(&mut ctrl, &ctx);
+    let own = |peer| MainWidgetAction::OpenInNewWindow(peer);
+    ctrl.handle_main_widget_action(own(session_peers::USER_MIRA), &ctx);
+    assert_eq!(ctrl.shell_extras.saved_windows.open_windows().len(), 1);
+
+    let reasons = |peer| {
+        unavailable
+            .lock()
+            .expect("reasons")
+            .insert(peer, REASON.to_owned())
+    };
+    reasons(session_peers::GROUP_CORE);
+    ctrl.handle_main_widget_action(own(session_peers::GROUP_CORE), &ctx);
+    assert_eq!(ctrl.shell_extras.saved_windows.open_windows().len(), 1);
+    assert!(ctrl.layer_stack.is_layer_shown(), "the reason is in a box");
+
+    // A window that is open closes.
+    reasons(session_peers::USER_MIRA);
+    frame(&mut ctrl, &ctx);
+    assert!(ctrl.shell_extras.saved_windows.open_windows().is_empty());
+}
+
+#[test]
+fn media_for_adults_is_shown_after_the_question() {
+    let ctx = egui::Context::default();
+    let mut ctrl = controller(MockSession::new(true));
+    open(&mut ctrl, session_peers::GROUP_CORE);
+    frame(&mut ctrl, &ctx);
+    let id = MsgId(7_001);
+    let runtime = ctrl.main_widget.history_mut().media_runtime_mut();
+    runtime.set_spoiler(id, true);
+    let ask = MainWidgetAction::AskSensitive {
+        peer_id: session_peers::GROUP_CORE,
+        msg_id: id,
+    };
+    ctrl.handle_main_widget_action(ask, &ctx);
+    assert!(!ctrl.box_host.is_empty(), "the question");
+    let hidden = |ctrl: &mut WindowController| {
+        let runtime = ctrl.main_widget.history_mut().media_runtime_mut();
+        runtime.is_spoiler_hidden(id)
+    };
+    assert!(hidden(&mut ctrl));
+    let of = (session_peers::GROUP_CORE, id);
+    // The answer to a question about another chat uncovers nothing here.
+    ctrl.sensitive_agreed(&ctx, (session_peers::USER_MIRA, id), None, false);
+    assert!(hidden(&mut ctrl));
+    ctrl.sensitive_agreed(&ctx, of, None, false);
+    assert!(!hidden(&mut ctrl));
+}

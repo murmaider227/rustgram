@@ -7,7 +7,8 @@
 //!
 //! Internal design differs from tdesktop: there the web file becomes a `PhotoData` with its own
 //! loader object. Here one small table per session, keyed by URL, holds the bytes or the
-//! running request; a lookup never blocks and a failed request is asked again after a pause.
+//! running request; a lookup never blocks and a failed request is asked again after a pause that
+//! gets longer with every failure.
 //! Only `webDocument` (with an access hash) is fetched; `webDocumentNoProxy`, which tdesktop
 //! loads straight from its URL, is not.
 
@@ -22,6 +23,7 @@ use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tracing::debug;
 
 use crate::bridge::LiveBridgeState;
+use crate::list_loads::retry_after;
 use crate::session::LiveSession;
 
 /// Chunk size of one `upload.getWebFile` call.
@@ -30,13 +32,13 @@ const CHUNK_LIMIT: i32 = 128 * 1024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Images kept per session before the table starts over.
 const MAX_ENTRIES: usize = 128;
-/// Pause before a failed image is asked for again.
-const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 enum Entry {
-    Loading,
+    /// On its way, after so many failures.
+    Loading(u32),
     Ready(Arc<[u8]>),
-    Failed(Instant),
+    /// It did not come, so many times in a row.
+    Failed(Instant, u32),
 }
 
 struct Table {
@@ -110,6 +112,21 @@ pub async fn fetch_web_document<C: RpcClient>(
     Ok(out)
 }
 
+/// Draws the window now, and once more when what failed is to be asked for again: the view that
+/// shows it asks.
+pub(crate) async fn notify_now_and_after(bridge: &Weak<LiveBridgeState>, pause: Option<Duration>) {
+    let notify = || {
+        if let Some(bridge) = bridge.upgrade() {
+            bridge.notify_ui();
+        }
+    };
+    notify();
+    if let Some(pause) = pause {
+        tokio::time::sleep(pause).await;
+        notify();
+    }
+}
+
 /// The bytes of `web`, or `Loading` while they are fetched in the background (the UI is
 /// notified when they arrive).
 pub fn fetch(live: &LiveSession, web: &WebDocumentData) -> SharedMediaThumb {
@@ -125,40 +142,48 @@ pub fn fetch(live: &LiveSession, web: &WebDocumentData) -> SharedMediaThumb {
                     bytes: bytes.to_vec(),
                 };
             }
-            Some(Entry::Loading) => {
+            Some(Entry::Loading(_)) => {
                 return SharedMediaThumb::Loading {
                     stripped_thumb: None,
                 };
             }
-            Some(Entry::Failed(at)) if at.elapsed() < RETRY_AFTER => {
+            Some(Entry::Failed(at, times)) if at.elapsed() < retry_after(*times) => {
                 return SharedMediaThumb::Unavailable;
             }
-            Some(Entry::Failed(_)) | None => {}
+            Some(Entry::Failed(..)) | None => {}
         }
         if guard.len() >= MAX_ENTRIES {
-            guard.retain(|_, entry| matches!(entry, Entry::Loading));
+            guard.retain(|_, entry| matches!(entry, Entry::Loading(_)));
         }
-        guard.insert(web.url.clone(), Entry::Loading);
+        let failed = match guard.get(&web.url) {
+            Some(Entry::Failed(_, times)) => *times,
+            _ => 0,
+        };
+        guard.insert(web.url.clone(), Entry::Loading(failed));
     }
     let rpc = live.runtime().rpc().clone();
     let bridge = Arc::downgrade(live.bridge_state());
     let web = web.clone();
     live.runtime().tokio_handle().spawn(async move {
         let result = fetch_web_document(&rpc, &web).await;
-        let entry = match result {
-            Ok(bytes) => Entry::Ready(bytes.into()),
-            Err(error) => {
-                debug!(%error, "web image download failed");
-                Entry::Failed(Instant::now())
-            }
-        };
-        entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(web.url, entry);
-        if let Some(bridge) = bridge.upgrade() {
-            bridge.notify_ui();
+        let mut pause = None;
+        {
+            let mut entries = entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = match (result, entries.get(&web.url)) {
+                (Ok(bytes), _) => Entry::Ready(bytes.into()),
+                (Err(error), before) => {
+                    debug!(%error, "web image download failed");
+                    let failed = match before {
+                        Some(Entry::Loading(times)) => times + 1,
+                        _ => 1,
+                    };
+                    pause = Some(retry_after(failed));
+                    Entry::Failed(Instant::now(), failed)
+                }
+            };
+            entries.insert(web.url, entry);
         }
+        notify_now_and_after(&bridge, pause).await;
     });
     SharedMediaThumb::Loading {
         stripped_thumb: None,

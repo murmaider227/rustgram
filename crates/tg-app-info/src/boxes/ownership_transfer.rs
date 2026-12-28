@@ -161,7 +161,10 @@ impl OwnershipTransferBoxState {
             OwnershipTransferStep::EnterPassword => BoxModal::new(id, "Enter Your Password")
                 .width(st::box_width.0 as f32 + 40.0)
                 .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
-                .add_button(BoxButton::attention("transfer_submit", "Submit")),
+                .add_button(BoxButton::attention(
+                    "transfer_submit",
+                    tg_lang::tr::lng_intro_submit(),
+                )),
             OwnershipTransferStep::Completed => BoxModal::new(id, "Ownership Transferred")
                 .width(st::box_width.0 as f32 + 40.0)
                 .add_button(BoxButton::default_btn("close", tr::lng_close())),

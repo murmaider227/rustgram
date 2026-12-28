@@ -121,6 +121,21 @@ pub(super) fn panel_event(
             history.insert_emoji_from_panel(&emoji, (now_secs.max(0.0) * 1000.0) as u64);
             false
         }
+        ChatHelpersEvent::CustomEmojiChosen {
+            document_id,
+            emoji,
+            is_locked,
+        } => {
+            // `ShowPremiumPreviewBox(PremiumFeature::AnimatedEmoji)` where Premium is sold.
+            let chat = history.field_place().thread.peer_id();
+            let own = backend.peer_info(chat);
+            if is_locked && !own.is_some_and(|info| info.summary.is_saved_messages) {
+                return Some(tg_lang::tr::lng_animated_emoji_text().replace("**", ""));
+            }
+            let now_ms = (now_secs.max(0.0) * 1000.0) as u64;
+            history.insert_custom_emoji_from_panel(&emoji, document_id, now_ms);
+            false
+        }
         ChatHelpersEvent::StickerChosen { document_id, .. } => {
             history.send_sticker(document_id, backend, now_secs)
         }
@@ -270,7 +285,13 @@ impl FieldHelpers {
             self.settings_asked = true;
         }
         if self.for_files {
-            events.retain(|ev| matches!(ev, ChatHelpersEvent::EmojiChosen { .. }));
+            events.retain(|ev| {
+                matches!(
+                    ev,
+                    ChatHelpersEvent::EmojiChosen { .. }
+                        | ChatHelpersEvent::CustomEmojiChosen { .. }
+                )
+            });
             ctx.move_to_top(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::unique("tg_tabbed_panel_area"),

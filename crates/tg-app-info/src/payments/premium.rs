@@ -109,7 +109,7 @@ impl PremiumView {
     pub fn subscribe_button_label(&self) -> String {
         match self.selected_option() {
             Some(opt) => tr::lng_premium_subscribe_button(&opt.cost_per_month),
-            None => "Subscribe to Telegram Premium".to_owned(),
+            None => tg_lang::tr::lng_lastseen_premium_button(),
         }
     }
 
@@ -150,7 +150,7 @@ impl PremiumView {
         ui.painter().text(
             Pos2::new(hero_rect.center().x, hero_rect.top() + 84.0),
             Align2::CENTER_CENTER,
-            "Telegram Premium",
+            tg_lang::tr::lng_premium_summary_title(),
             FontId::proportional(20.0),
             Color32::WHITE,
         );
@@ -200,8 +200,7 @@ impl PremiumView {
                     } else {
                         palette.divider
                     };
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::same(10), bg);
+                    ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
                     ui.painter().rect_stroke(
                         rect,
                         CornerRadius::same(10),
@@ -214,7 +213,14 @@ impl PremiumView {
                     ui.painter().circle_stroke(
                         dot_center,
                         8.0,
-                        Stroke::new(1.5, if selected { PREMIUM_PURPLE } else { palette.window_sub_text_fg }),
+                        Stroke::new(
+                            1.5,
+                            if selected {
+                                PREMIUM_PURPLE
+                            } else {
+                                palette.window_sub_text_fg
+                            },
+                        ),
                     );
                     if selected {
                         ui.painter().circle_filled(dot_center, 4.5, PREMIUM_PURPLE);
@@ -226,7 +232,7 @@ impl PremiumView {
                         1 => "Monthly",
                         m => {
                             let _ = m;
-                            "Subscription"
+                            &tg_lang::tr::lng_credits_subscription_row_to()
                         }
                     };
                     ui.painter().text(
@@ -292,7 +298,7 @@ impl PremiumView {
                             form_id: 0,
                             title: format!("Telegram Premium ({} months)", opt.months),
                             description: format!(
-                                "{} total ({}/month). Connect a live session to request a payment form.",
+                                "{} total ({}/month). Log in to subscribe.",
                                 opt.total, opt.cost_per_month
                             ),
                             total_label: opt.total.clone(),
@@ -325,7 +331,7 @@ impl PremiumView {
                             ui.add_space(6.0);
                             if pill_button(
                                 ui,
-                                "Dismiss",
+                                &tg_lang::tr::lng_close(),
                                 palette.window_bg,
                                 palette.attention_fg,
                                 Some(palette.attention_fg),
@@ -343,7 +349,10 @@ impl PremiumView {
                     ui.add_space(8.0 + (1.0 - reveal) * 6.0);
                     Frame::NONE
                         .fill(with_alpha(PREMIUM_PURPLE, 0.08))
-                        .stroke(Stroke::new(1.2, with_alpha(PREMIUM_PURPLE, reveal.max(0.3))))
+                        .stroke(Stroke::new(
+                            1.2,
+                            with_alpha(PREMIUM_PURPLE, reveal.max(0.3)),
+                        ))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
@@ -491,7 +500,7 @@ impl PremiumView {
                         ui.painter().text(
                             new_rect.center(),
                             Align2::CENTER_CENTER,
-                            "NEW",
+                            tg_lang::tr::lng_premium_summary_new_badge(),
                             FontId::proportional(9.0),
                             Color32::WHITE,
                         );
@@ -918,14 +927,14 @@ impl BoostsGiveawaysView {
                                                 toast = self.boost(&mut **backend, slot_id);
                                             } else {
                                                 self.boost_error = Some(
-                                                    "Payments backend is unavailable to apply boost."
+                                                    "The boost could not be applied."
                                                         .to_owned(),
                                                 );
                                             }
                                         }
                                         if pill_button(
                                             ui,
-                                            "Cancel",
+                                            &tg_lang::tr::lng_cancel(),
                                             palette.window_bg,
                                             palette.window_fg,
                                             Some(palette.divider),

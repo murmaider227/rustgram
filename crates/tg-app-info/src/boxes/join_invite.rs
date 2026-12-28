@@ -47,11 +47,11 @@ impl JoinInviteBoxState {
             "Group Invite"
         };
         let confirm_label = if self.request_needed {
-            "Request to Join"
+            &tg_lang::tr::lng_group_request_to_join()
         } else if self.is_broadcast {
-            "Join Channel"
+            &tg_lang::tr::lng_profile_join_channel()
         } else {
-            "Join Group"
+            &tg_lang::tr::lng_profile_join_group()
         };
         BoxModal::new(id, heading)
             .width(st::box_width.0 as f32 + 24.0)

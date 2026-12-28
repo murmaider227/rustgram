@@ -57,8 +57,8 @@ pub use tg_app_core::stories::backend::{
     StoryPrivacyInput, StoryUploadMedia,
 };
 use tg_app_core::stories::backend::{
-    PeerProfile as StoryPeerProfile, ShareTarget, StoriesBackend, StoriesJob, StoryMediaAsset,
-    StoryVideoStream,
+    PeerProfile as StoryPeerProfile, ShareTarget, StoriesBackend, StoriesJob, StoriesPosting,
+    StoryMediaAsset, StoryVideoStream, UPLOAD_CANCELLED, next_upload_id,
 };
 
 /// Default timeout for synchronous stories RPCs triggered from UI trait methods.
@@ -77,7 +77,8 @@ const STORY_MEDIA_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// Where the media of one story is: being loaded in the background, ready, or failed.
 enum StoryMediaLoad {
-    Loading,
+    /// The number tells the load of an edited story from the one before the edit.
+    Loading(u64),
     Ready(StoryMediaAsset),
     Failed(Instant),
 }
@@ -88,10 +89,42 @@ enum StoryMediaJob {
     Video(Box<TelegramRangeLoader<tg_app_core::core_types::erased_rpc::ErasedRpcClient>>),
 }
 
+/// What an upload was for: a failed one is tried again with it (`Api::Stories::retry`).
+#[derive(Clone)]
+enum StoryPost {
+    New(Arc<SendStoryRequest>),
+    Edit(Arc<EditStoryRequest>),
+}
+
+/// One try of an upload.
+struct Try {
+    upload: u64,
+    /// "Try Again": it does nothing when the upload was taken away meanwhile.
+    is_again: bool,
+    cancel: CancelToken,
+}
+
+impl Try {
+    fn first(cancel: CancelToken) -> Self {
+        Self {
+            upload: next_upload_id(),
+            is_again: false,
+            cancel,
+        }
+    }
+
+    fn of(upload: u64) -> Self {
+        Self {
+            upload,
+            ..Self::first(CancelToken::new())
+        }
+    }
+}
+
 struct PendingStoryUpload {
-    id: u64,
     status: StoryUploadStatus,
     cancel: CancelToken,
+    post: StoryPost,
 }
 
 /// `kBlocklistPerPage`.
@@ -171,11 +204,11 @@ struct LiveStoriesState {
     /// What was refused, for the person.
     notes: Vec<String>,
     /// Stories the server did not answer for, and their numbers: they may be posted already.
-    unanswered: Vec<(SendStoryRequest, i64)>,
+    unanswered: Vec<(Arc<SendStoryRequest>, i64)>,
     /// The same for replies to stories and shared stories.
     unanswered_messages: HashMap<StoryMessage, i64>,
     next_random_id: u64,
-    next_upload_id: u64,
+    next_media_load: u64,
 }
 
 impl LiveStoriesState {
@@ -201,7 +234,7 @@ impl LiveStoriesState {
             unanswered: Vec::new(),
             unanswered_messages: HashMap::new(),
             next_random_id: 1,
-            next_upload_id: 1,
+            next_media_load: 1,
         }
     }
 
@@ -211,10 +244,28 @@ impl LiveStoriesState {
         ((now << 24) ^ self.next_random_id ^ 0x5707_1E50_ABCD) as i64
     }
 
-    fn next_upload_id(&mut self) -> u64 {
-        let id = self.next_upload_id;
-        self.next_upload_id = self.next_upload_id.wrapping_add(1);
-        id
+    /// Puts an upload in the list, in the place of its earlier try.
+    fn begin_upload(&mut self, upload: PendingStoryUpload) {
+        let id = upload.status.id;
+        match self.pending_uploads.iter_mut().find(|u| u.status.id == id) {
+            Some(before) => *before = upload,
+            None => self.pending_uploads.push(upload),
+        }
+    }
+
+    /// Whether the upload is there: the person may have taken it away since the click.
+    fn has_upload(&self, id: u64) -> bool {
+        self.pending_uploads.iter().any(|u| u.status.id == id)
+    }
+
+    /// Marks an upload as failed; `false` when it was taken away.
+    fn upload_failed(&mut self, id: u64) -> bool {
+        let upload = self.pending_uploads.iter_mut().find(|u| u.status.id == id);
+        upload.is_some_and(|upload| {
+            upload.status.failed = true;
+            upload.status.progress = 0.0;
+            true
+        })
     }
 }
 
@@ -390,9 +441,12 @@ impl LiveSession {
     pub fn register_story_media(&self, story: &Story) {
         let state = stories_state_for(self);
         if let Ok(mut guard) = state.lock() {
-            guard
-                .story_media
-                .insert(story.full_id(), story.media.clone());
+            let id = story.full_id();
+            let before = guard.story_media.insert(id, story.media.clone());
+            // Another picture after an edit: what was loaded is the old one.
+            if before.is_some_and(|before| before.file_id() != story.media.file_id()) {
+                guard.media_loads.remove(&id);
+            }
         }
     }
 
@@ -469,6 +523,16 @@ impl LiveSession {
         now_secs: TimeId,
         cancel: CancelToken,
     ) -> Result<StoryId, String> {
+        self.post_new(Try::first(cancel), store, request, now_secs)
+    }
+
+    fn post_new(
+        &mut self,
+        attempt: Try,
+        store: Option<&mut StoriesStore>,
+        request: SendStoryRequest,
+        now_secs: TimeId,
+    ) -> Result<StoryId, String> {
         let input_peer = self
             .resolve_story_input_peer(request.peer_id)
             .ok_or_else(|| format!("Unknown story peer {}", request.peer_id.raw()))?;
@@ -482,38 +546,41 @@ impl LiveSession {
             (entities, rules, areas)
         });
 
+        let sent = Arc::new(request.clone());
         let state = stories_state_for(self);
-        let (upload_id, random_id) = {
+        let Try {
+            upload: upload_id,
+            is_again,
+            cancel,
+        } = attempt;
+        let random_id = {
             let mut guard = state
                 .lock()
                 .map_err(|_| "live stories state lock poisoned".to_owned())?;
-            let uid = guard.next_upload_id();
+            if is_again && !guard.has_upload(upload_id) {
+                return Err(UPLOAD_CANCELLED.to_owned());
+            }
             // A story that got no answer may be posted already: with the same number the server
             // does not post it twice.
             let mut unanswered = guard.unanswered.iter();
-            let before = unanswered.position(|(before, _)| *before == request);
+            let before = unanswered.position(|(before, _)| *before == sent);
             let before = before.map(|at| guard.unanswered.remove(at).1);
             let rid = before.unwrap_or_else(|| guard.next_random_id());
-            // The mark of an earlier try goes.
-            let peer = request.peer_id;
-            guard
-                .pending_uploads
-                .retain(|u| u.status.peer_id != peer || !u.status.failed);
-            guard.pending_uploads.push(PendingStoryUpload {
-                id: uid,
+            guard.begin_upload(PendingStoryUpload {
                 status: StoryUploadStatus {
+                    id: upload_id,
                     peer_id: request.peer_id,
                     peer_name,
                     progress: 0.0,
                     failed: false,
                 },
                 cancel: cancel.clone(),
+                post: StoryPost::New(Arc::clone(&sent)),
             });
-            (uid, rid)
+            rid
         };
         self.bridge_state().notify_ui();
 
-        let sent = request.clone();
         let total_bytes = request.media.total_bytes().max(1);
         let base_cfg = self.upload_config();
         let rpc = self.runtime().rpc().clone();
@@ -534,8 +601,10 @@ impl LiveSession {
                     uploaded_so_far = uploaded_so_far.saturating_add(delta).min(total_bytes);
                     let frac = (uploaded_so_far as f64 / total_bytes as f64).clamp(0.0, 1.0);
                     if let Ok(mut guard) = state_for_progress.lock()
-                        && let Some(entry) =
-                            guard.pending_uploads.iter_mut().find(|u| u.id == upload_id)
+                        && let Some(entry) = guard
+                            .pending_uploads
+                            .iter_mut()
+                            .find(|u| u.status.id == upload_id)
                     {
                         entry.status.progress = frac;
                     }
@@ -680,8 +749,10 @@ impl LiveSession {
                 };
 
                 if let Ok(mut guard) = state_for_progress.lock()
-                    && let Some(entry) =
-                        guard.pending_uploads.iter_mut().find(|u| u.id == upload_id)
+                    && let Some(entry) = guard
+                        .pending_uploads
+                        .iter_mut()
+                        .find(|u| u.status.id == upload_id)
                 {
                     entry.status.progress = 1.0;
                 }
@@ -711,7 +782,7 @@ impl LiveSession {
         match send_res {
             Ok(updates) => {
                 if let Ok(mut guard) = state.lock() {
-                    guard.pending_uploads.retain(|u| u.id != upload_id);
+                    guard.pending_uploads.retain(|u| u.status.id != upload_id);
                 }
                 let story_id = story_id_from_updates(&updates);
                 if let Some(store) = store {
@@ -737,7 +808,7 @@ impl LiveSession {
             // The first try was posted after all; its story comes with the updates.
             Err(err) if err.contains("RANDOM_ID_DUPLICATE") => {
                 if let Ok(mut guard) = state.lock() {
-                    guard.pending_uploads.retain(|u| u.id != upload_id);
+                    guard.pending_uploads.retain(|u| u.status.id != upload_id);
                 }
                 self.bridge_state().notify_ui();
                 Ok(0)
@@ -752,15 +823,13 @@ impl LiveSession {
                         guard.unanswered.remove(0);
                     }
                 }
-                if let Ok(mut guard) = state.lock()
-                    && let Some(entry) =
-                        guard.pending_uploads.iter_mut().find(|u| u.id == upload_id)
-                {
-                    entry.status.failed = true;
-                    entry.status.progress = 0.0;
-                }
+                let is_there = lock_stories_state(&state).upload_failed(upload_id);
                 self.bridge_state().notify_ui();
-                Err(err)
+                Err(if is_there {
+                    err
+                } else {
+                    UPLOAD_CANCELLED.to_owned()
+                })
             }
         }
     }
@@ -782,6 +851,46 @@ impl LiveSession {
             self.bridge_state().notify_ui();
         }
         count
+    }
+
+    /// Stops the upload and takes its mark away (`Api::Stories::remove`).
+    fn remove_story_upload(&self, id: u64) {
+        if let Ok(mut guard) = stories_state_for(self).lock() {
+            guard.pending_uploads.retain(|upload| {
+                let goes = upload.status.id == id;
+                if goes {
+                    upload.cancel.cancel();
+                }
+                !goes
+            });
+        }
+        self.bridge_state().notify_ui();
+    }
+
+    /// Posts what failed again (`Api::Stories::retry`). The upload keeps its place in the list, also
+    /// when this try ends before anything is sent.
+    fn retry_story_upload(&mut self, id: u64, now_secs: TimeId) -> Result<(), String> {
+        let post = {
+            let state = stories_state_for(self);
+            let guard = lock_stories_state(&state);
+            let mut uploads = guard.pending_uploads.iter();
+            let failed = uploads.find(|u| u.status.id == id && u.status.failed);
+            failed.map(|upload| upload.post.clone())
+        };
+        let again = Try {
+            upload: id,
+            is_again: true,
+            cancel: CancelToken::new(),
+        };
+        match post {
+            Some(StoryPost::New(story)) => self
+                .post_new(again, None, (*story).clone(), now_secs)
+                .map(drop),
+            Some(StoryPost::Edit(edit)) => {
+                self.post_changes(again, None, (*edit).clone(), now_secs)
+            }
+            None => Err(UPLOAD_CANCELLED.to_owned()),
+        }
     }
 
     /// Removes failed story upload indicators for `peer_id` from [`StoriesBackend::pending_uploads`].
@@ -814,6 +923,16 @@ impl LiveSession {
         now_secs: TimeId,
         cancel: CancelToken,
     ) -> Result<(), String> {
+        self.post_changes(Try::first(cancel), store, request, now_secs)
+    }
+
+    fn post_changes(
+        &mut self,
+        attempt: Try,
+        store: Option<&mut StoriesStore>,
+        request: EditStoryRequest,
+        now_secs: TimeId,
+    ) -> Result<(), String> {
         let input_peer = self
             .resolve_story_input_peer(request.peer_id)
             .ok_or_else(|| format!("Unknown story peer {}", request.peer_id.raw()))?;
@@ -843,26 +962,46 @@ impl LiveSession {
         };
 
         let state = stories_state_for(self);
-        let upload_id = if request.media.is_some() {
-            let mut guard = state
-                .lock()
-                .map_err(|_| "live stories state lock poisoned".to_owned())?;
-            let uid = guard.next_upload_id();
-            guard.pending_uploads.push(PendingStoryUpload {
-                id: uid,
-                status: StoryUploadStatus {
-                    peer_id: request.peer_id,
-                    peer_name,
-                    progress: 0.0,
-                    failed: false,
-                },
-                cancel: cancel.clone(),
+        let Try {
+            upload,
+            is_again,
+            cancel,
+        } = attempt;
+        let story = (request.peer_id, request.story_id);
+        {
+            let mut guard = lock_stories_state(&state);
+            if is_again && !guard.has_upload(upload) {
+                return Err(UPLOAD_CANCELLED.to_owned());
+            }
+            // An older edit must not come after this one: it may show the story to more people.
+            guard.pending_uploads.retain(|before| {
+                let StoryPost::Edit(edit) = &before.post else {
+                    return true;
+                };
+                let goes = before.status.id != upload && (edit.peer_id, edit.story_id) == story;
+                if goes {
+                    before.cancel.cancel();
+                }
+                !goes
             });
-            self.bridge_state().notify_ui();
-            Some(uid)
-        } else {
-            None
-        };
+            if request.media.is_some() {
+                guard.begin_upload(PendingStoryUpload {
+                    status: StoryUploadStatus {
+                        id: upload,
+                        peer_id: request.peer_id,
+                        peer_name,
+                        progress: 0.0,
+                        failed: false,
+                    },
+                    cancel: cancel.clone(),
+                    post: StoryPost::Edit(Arc::new(request.clone())),
+                });
+            } else {
+                guard.pending_uploads.retain(|u| u.status.id != upload);
+            }
+        }
+        self.bridge_state().notify_ui();
+        let upload_id = request.media.is_some().then_some(upload);
 
         let edit_res: Result<tl_enums::Updates, String> = if let Some(media_payload) = request.media
         {
@@ -880,7 +1019,10 @@ impl LiveSession {
                     uploaded_so_far = uploaded_so_far.saturating_add(delta).min(total_bytes);
                     let frac = (uploaded_so_far as f64 / total_bytes as f64).clamp(0.0, 1.0);
                     if let Ok(mut guard) = state_for_progress.lock()
-                        && let Some(entry) = guard.pending_uploads.iter_mut().find(|u| u.id == uid)
+                        && let Some(entry) = guard
+                            .pending_uploads
+                            .iter_mut()
+                            .find(|u| u.status.id == uid)
                     {
                         entry.status.progress = frac;
                     }
@@ -1025,7 +1167,10 @@ impl LiveSession {
                 };
 
                 if let Ok(mut guard) = state_for_progress.lock()
-                    && let Some(entry) = guard.pending_uploads.iter_mut().find(|u| u.id == uid)
+                    && let Some(entry) = guard
+                        .pending_uploads
+                        .iter_mut()
+                        .find(|u| u.status.id == uid)
                 {
                     entry.status.progress = 1.0;
                 }
@@ -1063,7 +1208,7 @@ impl LiveSession {
                 if let Some(uid) = upload_id
                     && let Ok(mut guard) = state.lock()
                 {
-                    guard.pending_uploads.retain(|u| u.id != uid);
+                    guard.pending_uploads.retain(|u| u.status.id != uid);
                 }
                 if let Some(store) = store {
                     self.apply_tl_updates_to_store(store, &updates, now_secs);
@@ -1086,15 +1231,14 @@ impl LiveSession {
                 Ok(())
             }
             Err(err) => {
-                if let Some(uid) = upload_id
-                    && let Ok(mut guard) = state.lock()
-                    && let Some(entry) = guard.pending_uploads.iter_mut().find(|u| u.id == uid)
-                {
-                    entry.status.failed = true;
-                    entry.status.progress = 0.0;
-                }
+                let is_there =
+                    upload_id.is_none_or(|id| lock_stories_state(&state).upload_failed(id));
                 self.bridge_state().notify_ui();
-                Err(err)
+                Err(if is_there {
+                    err
+                } else {
+                    UPLOAD_CANCELLED.to_owned()
+                })
             }
         }
     }
@@ -1562,6 +1706,27 @@ impl StoriesBackend for LiveSession {
 
     fn supports_mock_premium_toggle(&self) -> bool {
         false
+    }
+
+    fn server_now(&self) -> TimeId {
+        TimeId::try_from(self.server_unix_now()).unwrap_or(TimeId::MAX)
+    }
+
+    fn is_premium_possible(&self) -> bool {
+        self.read_session_stories(Session::premium_possible)
+    }
+
+    fn stories_posting(&self) -> StoriesPosting {
+        StoriesPosting::from_config(self.config_text("stories_posting").as_deref())
+    }
+
+    fn can_post_stories_as(&self, peer_id: DataPeerId) -> bool {
+        self.stories_posting() != StoriesPosting::Disabled
+            && self.read_session_stories(|s| match s.peer(peer_id) {
+                Some(Peer::User(user)) => user.is_self(),
+                Some(Peer::Channel(channel)) => channel.can_post_stories(),
+                Some(Peer::Chat(_)) | None => false,
+            })
     }
 
     fn peer_profile(&self, peer_id: DataPeerId) -> StoryPeerProfile {
@@ -2470,6 +2635,33 @@ store.fail_views_request();
         self.dismiss_failed_story_uploads(peer_id);
     }
 
+    fn post_story(
+        &mut self,
+        upload: u64,
+        request: SendStoryRequest,
+        now_secs: TimeId,
+    ) -> Result<(), String> {
+        self.post_new(Try::of(upload), None, request, now_secs)
+            .map(drop)
+    }
+
+    fn post_edit(
+        &mut self,
+        upload: u64,
+        request: EditStoryRequest,
+        now_secs: TimeId,
+    ) -> Result<(), String> {
+        self.post_changes(Try::of(upload), None, request, now_secs)
+    }
+
+    fn retry_upload(&mut self, upload: u64, now_secs: TimeId) -> Result<(), String> {
+        self.retry_story_upload(upload, now_secs)
+    }
+
+    fn remove_upload(&mut self, upload: u64) {
+        self.remove_story_upload(upload);
+    }
+
     fn close_friends(&self) -> Vec<DataPeerId> {
         let mut set: HashSet<DataPeerId> = stories_state_for(self)
             .lock()
@@ -2820,11 +3012,11 @@ impl LiveSession {
     /// done.
     fn request_story_media(&self, story_id: FullStoryId, preload: bool) -> Option<StoryMediaAsset> {
         let state = stories_state_for(self);
-        let job = {
+        let (job, number) = {
             let mut guard = lock_stories_state(&state);
             match guard.media_loads.get(&story_id) {
                 Some(StoryMediaLoad::Ready(asset)) => return Some(asset.clone()),
-                Some(StoryMediaLoad::Loading) => return None,
+                Some(StoryMediaLoad::Loading(_)) => return None,
                 Some(StoryMediaLoad::Failed(at)) if at.elapsed() < STORY_MEDIA_RETRY_AFTER => {
                     return None;
                 }
@@ -2837,10 +3029,14 @@ impl LiveSession {
                 )),
                 StoryMedia::VideoStream(_) | StoryMedia::Unsupported => return None,
             };
-            guard.media_loads.insert(story_id, StoryMediaLoad::Loading);
-            job
+            let number = guard.next_media_load;
+            guard.next_media_load += 1;
+            guard
+                .media_loads
+                .insert(story_id, StoryMediaLoad::Loading(number));
+            (job, number)
         };
-        self.spawn_story_media_load(story_id, job, preload, state);
+        self.spawn_story_media_load(story_id, job, number, preload, state);
         None
     }
 
@@ -2910,6 +3106,7 @@ impl LiveSession {
         &self,
         story_id: FullStoryId,
         job: StoryMediaJob,
+        number: u64,
         preload: bool,
         state: Arc<Mutex<LiveStoriesState>>,
     ) {
@@ -2945,7 +3142,14 @@ impl LiveSession {
                     Some(asset) => StoryMediaLoad::Ready(asset),
                     None => StoryMediaLoad::Failed(Instant::now()),
                 };
-                guard.media_loads.insert(story_id, entry);
+                // The story was edited meanwhile: this is the picture it had before.
+                let counts = matches!(
+                    guard.media_loads.get(&story_id),
+                    Some(StoryMediaLoad::Loading(now)) if *now == number
+                );
+                if counts {
+                    guard.media_loads.insert(story_id, entry);
+                }
                 preload || guard.preloads_waiting.contains(&story_id)
             };
             bridge.request_repaint();

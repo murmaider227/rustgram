@@ -383,7 +383,7 @@ fn build_live_session(rpc: WalletFakeRpc, handle: tokio::runtime::Handle) -> Liv
         )
         .expect("start fake runtime"),
     );
-    LiveSession::new(runtime, 5001)
+    crate::common::live_session(runtime, 5001)
 }
 
 fn json_kv(key: &str, value: tl_enums::JSONValue) -> tl_enums::JSONObjectValue {
@@ -569,6 +569,9 @@ async fn live_wallet_ton_connect_full_flow_and_vault_persistence_against_local_f
     backend
         .handle_ton_connect_link(&tc_link)
         .expect("handle tc link");
+    backend
+        .wait_ton_connect_link(std::time::Duration::from_secs(10))
+        .expect("the app says who it is");
     let pending_conn = backend.pending_connect().expect("pending connect");
     assert_eq!(pending_conn.manifest.name, "Local Test dApp");
     assert!(pending_conn.requests_proof);
@@ -975,6 +978,20 @@ fn deep_links_route_tc_sendgrams_and_ton_transfer_to_app_wallet_host() {
         assert_eq!(panel.active_screen(), WalletScreen::TonConnect);
     })
     .expect("panel");
+    // The app says who it is in the background; the box is there once it did.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let is_loading = || {
+        // The window of the wallet, which is not drawn here, asks this in every frame.
+        AppWalletHost::with_active_backend_mut(&ctx, |b| {
+            assert_eq!(b.settle_ton_connect_link(), None);
+            b.is_ton_connect_link_loading()
+        })
+        .expect("backend")
+    };
+    while is_loading() {
+        assert!(std::time::Instant::now() < deadline, "no manifest");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     AppWalletHost::with_active_backend_mut(&ctx, |b| {
         let pending = b.pending_connect().expect("pending connect from tc://");
         assert_eq!(pending.manifest.name, "Connect Example");

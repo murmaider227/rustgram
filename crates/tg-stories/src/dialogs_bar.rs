@@ -46,6 +46,8 @@ pub const MAX_TOOLTIP_NAMES: usize = 3;
 /// Active outgoing story upload status merged into the dialogs stories strip.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoryUploadStatus {
+    /// Unique number of the upload (`Api::StoryUpload::id`).
+    pub id: u64,
     /// Target peer ID (self or channel).
     pub peer_id: PeerId,
     /// Display short name for the peer.
@@ -204,6 +206,7 @@ impl DialogStoriesContent {
         if let Some(at) = self.elements.iter().position(|e| e.mine) {
             self.elements[..=at].rotate_right(1);
         } else if can_post {
+            self.total += 1;
             self.elements.insert(
                 0,
                 DialogStoryElement {

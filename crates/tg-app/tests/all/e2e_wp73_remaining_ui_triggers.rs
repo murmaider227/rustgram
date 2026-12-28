@@ -981,7 +981,7 @@ fn boot_live_wp73(
         .expect("wait_ready timeout")
         .expect("startup ready");
 
-    let live = LiveSession::new(Arc::clone(&runtime), 1);
+    let live = crate::common::live_session(Arc::clone(&runtime), 1);
     (live, fake, runtime)
 }
 

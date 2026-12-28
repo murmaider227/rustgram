@@ -439,6 +439,14 @@ impl LiveSession {
                     .entry(peer_id)
                     .or_insert(tr_disabled);
             });
+            // `ChannelData::setAllowedReactions`: known before the first click on the star.
+            let takes_stars = read_session(self, |s| {
+                matches!(s.peer(to_data_peer(peer_id)),
+                    Some(Peer::Channel(ch)) if ch.allowed_reactions.paid_enabled)
+            });
+            if takes_stars {
+                self.ask_paid_reaction_privacy();
+            }
             self.bridge_state().notify_ui();
         }
     }
@@ -1347,11 +1355,14 @@ impl LiveSession {
             }
         };
 
+        // `Data::LookupPossibleReactions`: the star is the first.
+        let star = || crate::inline_reactions::reaction_key(&ReactionId::Paid);
+        let paid = peer_allowed.as_ref().is_some_and(|a| a.paid_enabled);
         if let Some(ref allowed) = peer_allowed
             && allowed.kind == tg_data::AllowedReactionsType::Some
             && allowed.some.is_empty()
         {
-            return Vec::new();
+            return paid.then(star).into_iter().collect();
         }
 
         let mut ordered = Vec::new();
@@ -1395,7 +1406,10 @@ impl LiveSession {
             ordered.insert(0, item);
         }
         self.load_shown_reactions(&ordered);
-
+        if paid {
+            ordered.retain(|key| *key != star());
+            ordered.insert(0, star());
+        }
         ordered
     }
 

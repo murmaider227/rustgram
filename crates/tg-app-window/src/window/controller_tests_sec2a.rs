@@ -80,7 +80,7 @@ fn l1_activation_while_locked_opens_nothing_and_replays_after_unlock() {
 
     // Mini App / external link requests from any other path are dropped while locked too.
     ctrl.open_link("https://example.com/");
-    ctrl.open_mini_app_from_link(session_peers::BOT_CATALOG, None, None);
+    ctrl.open_mini_app_from_link(session_peers::BOT_CATALOG, None, None, Default::default());
     run_frame(&mut ctrl, &ctx);
     assert!(ctrl.box_host().is_empty());
     assert!(ctrl.take_webview_requests().is_empty());
@@ -214,6 +214,7 @@ fn l5_first_mini_app_link_asks_then_trusts_the_bot() {
             bot_id: state.bot_id,
             url: state.url,
             start_param: state.start_param,
+            origin: state.origin,
         },
         &ctx,
     );
@@ -223,6 +224,7 @@ fn l5_first_mini_app_link_asks_then_trusts_the_bot() {
         vec![WebViewHostRequest::OpenMiniApp {
             bot_id: session_peers::BOT_CATALOG.bare() as i64,
             start_param: Some("promo".to_owned()),
+            origin: Default::default(),
         }]
     );
 

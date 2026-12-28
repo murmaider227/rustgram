@@ -55,6 +55,16 @@ pub(super) struct WindowLists {
 }
 
 impl WindowLists {
+    /// The views of all windows.
+    pub(super) fn views_mut(&mut self) -> impl Iterator<Item = &mut HistoryWidget> {
+        self.views.values_mut().map(|view| &mut **view)
+    }
+
+    /// The view of the window of `peer_id`, when there is one.
+    pub(super) fn view_of(&mut self, peer_id: PeerId) -> Option<&mut HistoryWidget> {
+        self.views.get_mut(&peer_id.0).map(|view| &mut **view)
+    }
+
     /// The view of `window`, made on first use.
     pub(super) fn of(&mut self, window: &SavedChatWindow) -> &mut HistoryWidget {
         self.views.entry(window.peer_id).or_insert_with(|| {

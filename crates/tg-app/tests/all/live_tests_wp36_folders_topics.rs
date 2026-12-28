@@ -267,7 +267,7 @@ impl Wp36Harness {
             s.upsert_channel(grp, PeerUpdateFlags::NAME);
         });
 
-        let live = LiveSession::new(runtime, 36);
+        let live = crate::common::live_session(runtime, 36);
         Self {
             fake,
             live,

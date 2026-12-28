@@ -459,7 +459,7 @@ impl LiveThemesHarness {
             .expect("wait_ready timeout")
             .expect("startup ready");
 
-        let live = LiveSession::new(Arc::clone(&runtime), 62);
+        let live = crate::common::live_session(Arc::clone(&runtime), 62);
         Self {
             peer: PeerId::from_user(PEER_UID as u64),
             fake,

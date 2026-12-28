@@ -202,7 +202,7 @@ fn make_live_session() -> (LiveSession, FakeRpcClient, PeerId) {
         s.upsert_user(peer_user, PeerUpdateFlags::empty());
     });
 
-    let live = LiveSession::new(Arc::new(runtime), 1);
+    let live = crate::common::live_session(Arc::new(runtime), 1);
     (live, client, PeerId::from_user(peer_uid.0))
 }
 
@@ -442,6 +442,7 @@ fn wp35_mini_app_check_and_request_location_events() {
         same_origin: true,
         fullscreen: false,
         local_routes: None,
+        origin: Default::default(),
     };
     let mut window = MiniAppWindow::new(launch);
     let fake_geo = Arc::new(FakeGeoLocationProvider::with_location(GeoLocation {
@@ -578,6 +579,7 @@ fn wp35_mini_app_location_denied_never_reads_device_location() {
         same_origin: true,
         fullscreen: false,
         local_routes: None,
+        origin: Default::default(),
     };
     let mut window = MiniAppWindow::new(launch);
     let fake_geo = Arc::new(FakeGeoLocationProvider::with_location(GeoLocation::exact(
@@ -687,8 +689,15 @@ fn wp35_windows_hello_local_passcode_and_lock_screen() {
         },
         lock,
     );
-    harness.run();
-    harness.get_by_label("Unlock with Windows Hello").click();
+    let hello = tg_lang::tr::lng_settings_use_winhello();
+    for _ in 0..1000 {
+        harness.run();
+        if harness.query_by_label(&hello).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    harness.get_by_label(&hello).click();
     let lock_action_wait = Arc::clone(&lock_action);
     run_until(&mut harness, "the lock screen Hello prompt", move |_| {
         lock_action_wait.lock().expect("lock").is_some()

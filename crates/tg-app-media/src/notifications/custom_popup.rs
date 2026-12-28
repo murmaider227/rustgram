@@ -735,7 +735,7 @@ impl CustomPopupManager {
                                                     egui::WidgetInfo::labeled(
                                                         egui::Role::Button,
                                                         true,
-                                                        "Close",
+                                                        tg_lang::tr::lng_close(),
                                                     )
                                                 });
                                                 if close_resp.hovered() {

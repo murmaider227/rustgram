@@ -29,6 +29,22 @@ pub enum ConfirmTag {
     },
     /// Confirmed deleting a finished download of the list, with its file.
     DeleteDownload(u64),
+    /// Confirmed looking at media for adults (`ShowSensitiveConfirm`).
+    ViewSensitive {
+        /// Chat of the message.
+        peer_id: tg_app_core::stand_in::types::PeerId,
+        /// The message.
+        msg_id: tg_app_core::stand_in::types::MsgId,
+        /// The page of the profile it was clicked on: it opens then. In a chat it is uncovered.
+        page: Option<tg_app_core::info::backend::SharedMediaTab>,
+    },
+    /// Confirmed deleting a topic with its messages.
+    DeleteTopic {
+        /// The group.
+        peer_id: tg_app_core::stand_in::types::PeerId,
+        /// The topic.
+        topic_root_id: tg_app_core::stand_in::types::MsgId,
+    },
     /// Confirmed declining Terms of Service.
     DeclineTerms,
     /// Confirmed leaving or deleting a peer.

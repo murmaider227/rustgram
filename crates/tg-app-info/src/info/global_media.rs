@@ -384,7 +384,7 @@ fn render_list_row(
         MediaItem::Link {
             title, domain, url, ..
         } => (
-            "URL".to_owned(),
+            tg_lang::tr::lng_formatting_link_url(),
             if title.is_empty() {
                 url.clone()
             } else {
@@ -426,7 +426,7 @@ fn render_list_row(
         MediaItem::Photo { caption, .. } => (
             "IMG".to_owned(),
             if caption.is_empty() {
-                "Photo".to_owned()
+                tg_lang::tr::lng_attach_photo()
             } else {
                 caption.clone()
             },
@@ -439,7 +439,7 @@ fn render_list_row(
         } => (
             "VID".to_owned(),
             if caption.is_empty() {
-                "Video".to_owned()
+                tg_lang::tr::lng_media_video()
             } else {
                 caption.clone()
             },

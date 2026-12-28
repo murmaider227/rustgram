@@ -72,6 +72,7 @@ use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::money::{Money, Paid, Shown, Trace, before_paying, pay_from_balance, pay_once};
 use crate::preview_text::peer_real_name;
 use crate::session::LiveSession;
+use tg_app_core::info::backend::SharedMediaThumb;
 use tg_app_core::payments::backend::{
     BoostsGiveawayBundle, CatalogGiftItem, CheckoutBundle, CreditsOverviewBundle, GiftOrder,
     GiveawayInfoItem, PaidMediaPreview, PaidReactionContext, PassportBackend, PassportJob,
@@ -169,6 +170,8 @@ pub(crate) struct PaymentTargets {
 struct PaymentsLiveState {
     /// The invoices that are open, the last loaded one at the end.
     checkouts: Vec<ActiveCheckoutState>,
+    /// The pictures of the invoices and receipts that were loaded, by invoice.
+    invoice_photos: Vec<(String, tg_data::WebDocumentData)>,
     /// Cached temporary 2FA password `(bytes, valid_until)` (`main/main_session.cpp`).
     tmp_password: Option<(Vec<u8>, i32)>,
     http_client: Option<Arc<dyn HttpClient + Send + Sync>>,
@@ -181,11 +184,15 @@ struct PaymentsLiveState {
     last_passport_form: u64,
     /// Cached `help.getPassportConfig` country-to-language map (`passport_form_controller.cpp`).
     passport_config: PassportConfig,
+    /// What the server told last. [`Self::shown_stars`] is what a person sees.
     cached_stars_balance: Option<i64>,
-    /// Stars of payments without an answer: they are off the shown balance already.
+    /// Stars that are to be paid or have no answer (`Data::Credits::_locked`): they are off the
+    /// shown balance already.
     stars_on_their_way: i64,
+    /// See [`PushedBalances`].
+    pushed_balances: u64,
     cached_ton_nanos: Option<i64>,
-    random_seq: u64,
+    last_random_id: i64,
     /// Payments on their way or without an answer.
     money: Money,
 }
@@ -239,10 +246,33 @@ impl PaymentsLiveState {
         self.checkouts.push(state);
     }
 
-    fn next_random_id(&mut self) -> i64 {
-        let now = now_unix_i32() as u64;
-        self.random_seq = self.random_seq.wrapping_add(1);
-        ((now << 24) ^ self.random_seq ^ 0x5041_5953_9911) as i64
+    fn keep_invoice_photo(&mut self, invoice_id: &str, photo: Option<&tl_enums::WebDocument>) {
+        self.invoice_photos.retain(|(id, _)| id != invoice_id);
+        if self.invoice_photos.len() >= MAX_CHECKOUTS {
+            self.invoice_photos.remove(0);
+        }
+        if let Some(photo) = photo {
+            let photo = tg_api::convert::web_document_from_tl(photo);
+            self.invoice_photos.push((invoice_id.to_owned(), photo));
+        }
+    }
+
+    /// The balance without the Stars that are on their way (`Credits::balance`).
+    fn shown_stars(&self) -> Option<i64> {
+        let known = self.cached_stars_balance?;
+        Some((known - self.stars_on_their_way).max(0))
+    }
+
+    /// `base::unixtime::mtproto_msg_id`: the time of the server, and no number twice. The server
+    /// refuses a number that is not from now (`RANDOM_ID_EXPIRED`).
+    fn next_random_id(&mut self, server_now: i64) -> i64 {
+        let part = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| i64::from(now.subsec_nanos()));
+        // Nanoseconds as a part of 2^32, a multiple of 4 as every number of a client.
+        let time = (server_now << 32) | (((part << 32) / 1_000_000_000) & !3);
+        self.last_random_id = time.max(self.last_random_id + 4);
+        self.last_random_id
     }
 }
 
@@ -300,12 +330,58 @@ fn credits_amount_to_nanos(amount: CreditsAmount) -> i64 {
 /// Records the signed-in account's latest Telegram Stars balance into the shared payments cache.
 pub(crate) fn record_self_stars_balance(live: &LiveSession, amount: CreditsAmount) {
     with_payments_state(live, |st| {
-        st.cached_stars_balance = Some((amount.whole() - st.stars_on_their_way).max(0));
+        st.cached_stars_balance = Some(amount.whole());
     });
 }
 
+/// The balance a person sees, once the server told it.
+pub(crate) fn shown_stars(live: &LiveSession) -> Option<i64> {
+    with_payments_state(live, |st| st.shown_stars())
+}
+
+/// `Data::Credits::lock`: Stars that are to be paid go off the shown balance; a negative number
+/// puts them back (`unlock`).
+pub(crate) fn lock_stars(live: &LiveSession, stars: i64) {
+    with_payments_state(live, |st| st.stars_on_their_way += stars);
+}
+
+/// How many balances the server has sent by itself, to look at before a payment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PushedBalances(u64);
+
+pub(crate) fn pushed_balances(live: &LiveSession) -> PushedBalances {
+    with_payments_state(live, |st| PushedBalances(st.pushed_balances))
+}
+
+/// `Data::Credits::withdrawLocked`: Stars of [`lock_stars`] are gone. A balance that was pushed
+/// since `before` counts without them already.
+pub(crate) fn stars_are_paid(live: &LiveSession, stars: i64, before: PushedBalances) {
+    with_payments_state(live, |st| {
+        st.stars_on_their_way -= stars;
+        if st.pushed_balances == before.0 {
+            st.cached_stars_balance = st.cached_stars_balance.map(|known| known - stars);
+        }
+    });
+}
+
+/// The number that makes one payment of all tries to send it.
+pub(crate) fn next_random_id(live: &LiveSession) -> i64 {
+    let now = live.server_unix_now();
+    with_payments_state(live, |st| st.next_random_id(now))
+}
+
+/// Asks how many Stars the account has now, for a thread that may wait.
+pub(crate) fn load_own_stars(live: &LiveSession) -> Result<(), String> {
+    let status = build_get_stars_status(tl_enums::InputPeer::Self_, false);
+    let status = invoke_rpc(live, status)?;
+    let own = read_session(live, Session::self_peer_id);
+    let balance = stars_status_from_tl(&status, own, now_unix_i32()).balance;
+    record_self_stars_balance(live, balance);
+    Ok(())
+}
+
 /// Asks how many Stars the account has now.
-async fn ask_own_stars(live: LiveSession) {
+pub(crate) async fn ask_own_stars(live: LiveSession) {
     let status = build_get_stars_status(tl_enums::InputPeer::Self_, false);
     let asked = live.runtime().rpc().invoke(&status);
     match with_rpc_timeout(crate::session::LIVE_RPC_TIMEOUT, asked).await {
@@ -341,7 +417,8 @@ pub(crate) fn take_pushed_balance(
             if balance.is_ton() {
                 st.cached_ton_nanos = Some(credits_amount_to_nanos(balance));
             } else {
-                st.cached_stars_balance = Some((balance.whole() - st.stars_on_their_way).max(0));
+                st.cached_stars_balance = Some(balance.whole());
+                st.pushed_balances += 1;
             }
         });
     }
@@ -370,7 +447,7 @@ pub(crate) fn cached_self_profile_balance(
         }
         Some(tg_app_core::info::backend::ProfileBalanceInfo {
             ton_nanos: st.cached_ton_nanos.unwrap_or(0),
-            stars_balance: st.cached_stars_balance.unwrap_or(0),
+            stars_balance: st.shown_stars().unwrap_or(0),
         })
     })
 }
@@ -752,6 +829,16 @@ impl LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Result<PaymentForm, String> {
+        let shown_as = format!("receipt:{}:{}", peer_id.0, msg_id.0);
+        self.load_receipt_of((peer_id, msg_id), &shown_as)
+    }
+
+    /// The receipt of a message for the page of the invoice `shown_as`.
+    fn load_receipt_of(
+        &self,
+        (peer_id, msg_id): (PeerId, MsgId),
+        shown_as: &str,
+    ) -> Result<PaymentForm, String> {
         let (peer_id, msg_id) = self.home(peer_id, msg_id);
         let input_peer = read_session(self, |s| input_peer_for(s, to_data_peer(peer_id)));
         if matches!(input_peer, tl_enums::InputPeer::Empty) {
@@ -759,6 +846,11 @@ impl LiveSession {
         }
         let req = PaymentForm::build_get_payment_receipt_request(input_peer, to_data_msg(msg_id));
         let receipt = invoke_rpc(self, req)?;
+        let photo = match &receipt {
+            tl_enums::payments::PaymentReceipt::PaymentReceipt(receipt) => receipt.photo.as_ref(),
+            tl_enums::payments::PaymentReceipt::Stars(receipt) => receipt.photo.as_ref(),
+        };
+        with_payments_state(self, |st| st.keep_invoice_photo(shown_as, photo));
         let (default_phone, default_country) = read_session(self, |s| {
             let phone = s
                 .peer(s.self_peer_id())
@@ -1013,7 +1105,8 @@ impl PaymentsBackend for LiveSession {
                 .next()
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| format!("Invalid receipt message ID in '{invoice_id}'"))?;
-            let form = self.load_payment_receipt(PeerId(peer_raw), MsgId(msg_raw))?;
+            let receipt = (PeerId(peer_raw), MsgId(msg_raw));
+            let form = self.load_receipt_of(receipt, invoice_id)?;
             let badge = if form.invoice.is_test {
                 "TEST".to_owned()
             } else {
@@ -1031,6 +1124,12 @@ impl PaymentsBackend for LiveSession {
         let input_invoice = parse_input_invoice(self, invoice_id)?;
         let req = PaymentForm::build_get_payment_form_request(input_invoice.clone(), None);
         let tl_form = invoke_rpc(self, req)?;
+        let photo = match &tl_form {
+            tl_enums::payments::PaymentForm::PaymentForm(form) => form.photo.as_ref(),
+            tl_enums::payments::PaymentForm::Stars(form) => form.photo.as_ref(),
+            tl_enums::payments::PaymentForm::StarGift(_) => None,
+        };
+        with_payments_state(self, |st| st.keep_invoice_photo(invoice_id, photo));
 
         let (default_phone, default_country) = read_session(self, |s| {
             let phone = s
@@ -1086,6 +1185,15 @@ impl PaymentsBackend for LiveSession {
             requires_3ds_demo: false,
             verification_url: url,
         })
+    }
+
+    fn invoice_photo(&self, invoice_id: &str) -> Option<SharedMediaThumb> {
+        let photo = with_payments_state(self, |st| {
+            let mut photos = st.invoice_photos.iter();
+            let found = photos.find(|(id, _)| id == invoice_id);
+            found.map(|(_, photo)| photo.clone())
+        })?;
+        Some(crate::web_thumb::fetch(self, &photo))
     }
 
     fn validate_requested_info(
@@ -1568,7 +1676,7 @@ impl PaymentsBackend for LiveSession {
             .filter(|(_, peer)| !matches!(peer, tl_enums::InputPeer::Empty))
             // Every channel has a post with this id: the Stars go to no guessed one.
             .ok_or_else(|| "The channel of the post is not known.".to_owned())?;
-        let random_id = with_payments_state(self, PaymentsLiveState::next_random_id);
+        let random_id = next_random_id(self);
         let privacy = if anonymous {
             Some(tl_enums::PaidReactionPrivacy::Anonymous)
         } else {
@@ -1583,11 +1691,8 @@ impl PaymentsBackend for LiveSession {
         };
         // The price goes off the shown balance at once; the server's number follows.
         let spend = |live: &Self, stars: i64| {
-            with_payments_state(live, |st| {
-                st.stars_on_their_way += stars;
-                st.cached_stars_balance = st.cached_stars_balance.map(|b| (b - stars).max(0));
-                st.cached_stars_balance.unwrap_or(0)
-            })
+            lock_stars(live, stars);
+            shown_stars(live).unwrap_or(0)
         };
         let left = spend(self, i64::from(stars));
         let id = tg_data::FullMsgId::new(to_data_peer(channel), tg_data::MsgId(post_id.into()));
@@ -1598,8 +1703,9 @@ impl PaymentsBackend for LiveSession {
                 spend(live, -i64::from(stars));
             },
             move |live| async move {
+                let before = pushed_balances(&live);
                 let answer = crate::chat_actions::ask_updates(live.clone(), request).await?;
-                with_payments_state(&live, |st| st.stars_on_their_way -= i64::from(stars));
+                stars_are_paid(&live, i64::from(stars), before);
                 // The Stars are sent. A slow or missing balance must not make this look like a
                 // failure, or the person pays again.
                 let handle = live.runtime().tokio_handle().clone();
@@ -1724,7 +1830,9 @@ impl PaymentsBackend for LiveSession {
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| peer_display_title(s, recipient_pid))
         });
+        let facts = crate::gift_facts::gift_box_facts(self, recipient_pid);
         Ok(StarGiftsBundle {
+            facts,
             balance,
             default_recipient,
             recipient_peer_id: recipient_pid.0,
@@ -1732,6 +1840,49 @@ impl PaymentsBackend for LiveSession {
             catalog,
             received,
         })
+    }
+
+    fn own_gift_cost(
+        &mut self,
+        gift: &tg_payments::star_gifts::SavedStarGift,
+        to: PeerId,
+    ) -> Result<tg_app_core::info::peer_gifts::GiftCost, String> {
+        tg_app_core::info::peer_gifts::ProfileGifts::transfer_cost(self, gift, to)
+    }
+
+    fn give_own_gift(
+        &mut self,
+        gift: &tg_payments::star_gifts::SavedStarGift,
+        to: PeerId,
+        cost: tg_app_core::info::peer_gifts::GiftCost,
+    ) -> Result<(), String> {
+        tg_app_core::info::peer_gifts::ProfileGifts::transfer_gift(self, gift, to, cost)
+    }
+
+    fn gift_recipients_opened(&mut self) {
+        crate::search_and_info::request_contacts(self);
+    }
+
+    fn own_peer(&self) -> PeerId {
+        crate::convert::from_data_peer(read_session(self, Session::self_peer_id))
+    }
+
+    fn load_gift_facts(
+        &self,
+        peer: PeerId,
+    ) -> Result<(String, bool, tg_app_core::payments::backend::GiftBoxFacts), String> {
+        let id = to_data_peer(peer);
+        let facts = crate::gift_facts::gift_box_facts(self, id);
+        let (name, own) = read_session(self, |s| {
+            let name = s.peer(id).map(|peer| peer.name().to_owned());
+            (name, s.self_peer_id())
+        });
+        let name = name.ok_or_else(|| "The recipient of the gift is not known.".to_owned())?;
+        Ok((name, id == own, facts))
+    }
+
+    fn gift_recipients(&self) -> Vec<tg_app_core::payments::backend::GiftRecipient> {
+        crate::gift_facts::gift_recipients(self)
     }
 
     fn send_star_gift(&mut self, order: &GiftOrder) -> Result<String, String> {
@@ -1746,13 +1897,7 @@ impl PaymentsBackend for LiveSession {
         let own = read_session(self, Session::self_peer_id);
         let to = tg_api::convert::peer_id_from_input_peer(&recipient_peer, own.to_user());
         let gift_id = order.gift_id;
-        let message = order.message.trim();
-        let msg_tl = (!message.is_empty()).then(|| {
-            tl_enums::TextWithEntities::TextWithEntities(tl_types::TextWithEntities {
-                text: message.to_owned(),
-                entities: Vec::new(),
-            })
-        });
+        let msg_tl = crate::gift_facts::text_of_gift(self, &order.message, &order.entities);
         let what = format!("gift:{gift_id}:{recipient_peer:?}");
         let target = InvoiceTarget::StarGift {
             recipient: recipient_peer,
@@ -2455,7 +2600,7 @@ impl PassportBackend for LiveSession {
         raw_bytes: &[u8],
     ) -> Result<PassportFile, String> {
         let form = passport_form(self).ok();
-        let file_id = with_payments_state(self, PaymentsLiveState::next_random_id);
+        let file_id = next_random_id(self);
         let secret = form.as_ref().and_then(|(_, form)| form.secret().copied());
         let master_secret = secret.ok_or_else(|| {
             "Unlock Telegram Passport with your cloud password before uploading scans.".to_owned()

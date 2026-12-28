@@ -304,7 +304,7 @@ impl StickerCreatorBoxState {
         BoxModal::new(id, "Sticker Creator")
             .width(430.0)
             .add_button(BoxButton::default_btn("create", "Save Sticker"))
-            .add_button(BoxButton::default_btn("cancel", "Cancel"))
+            .add_button(BoxButton::default_btn("cancel", tg_lang::tr::lng_cancel()))
     }
 
     /// Renders the `StickerCreatorBox` modal.
@@ -328,7 +328,7 @@ impl StickerCreatorBoxState {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if tg_app_core::ui_icons::small_icon_button(
                         ui,
-                        "Close",
+                        &tg_lang::tr::lng_close(),
                         true,
                         tg_app_core::ui_icons::paint_close_cross,
                     )
@@ -501,7 +501,10 @@ impl StickerCreatorBoxState {
                                 .desired_width(250.0)
                                 .hint_text("Short link name (e.g. my_custom_pack)"),
                         );
-                        if ui.small_button("Suggest").clicked() {
+                        if ui
+                            .small_button(tg_lang::tr::lng_profile_suggest_button())
+                            .clicked()
+                        {
                             self.name_question = Some(CreatorQuestion::Suggest);
                         }
                         if ui.small_button("Check").clicked() {
@@ -561,7 +564,7 @@ impl StickerCreatorBoxState {
                         self.wants_save = true;
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         action = Some(StickerCreatorAction::Cancelled);
                     }
                 });

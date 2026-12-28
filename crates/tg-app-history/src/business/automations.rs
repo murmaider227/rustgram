@@ -86,7 +86,7 @@ impl GreetingView {
             ui,
             "HI",
             BUSINESS_BLUE,
-            "Greeting Messages",
+            &tg_lang::tr::lng_business_subtitle_greeting_messages(),
             "Automatically send a welcome message to customers who message you for the first time or after a period of inactivity.",
             palette,
         );
@@ -96,7 +96,7 @@ impl GreetingView {
             .show(ui, |ui| {
                 if settings_toggle_row(
                     ui,
-                    "Send Greeting Message",
+                    &tg_lang::tr::lng_greeting_enable(),
                     Some("Automatically greet new private chats."),
                     &mut self.enabled,
                     palette,
@@ -123,7 +123,7 @@ impl GreetingView {
                 let count_label = if hello_msg_count > 0 {
                     format!("{hello_msg_count} message(s)")
                 } else {
-                    "Empty".to_owned()
+                    tg_lang::tr::lng_admin_log_empty_text()
                 };
                 let w = ui.available_width().max(200.0);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click());
@@ -166,7 +166,7 @@ impl GreetingView {
             .show(ui, |ui| {
                 if render_recipients_selector(
                     ui,
-                    "Recipients",
+                    &tg_lang::tr::lng_away_recipients(),
                     &mut self.settings.recipients,
                     BusinessRecipientsType::Messages,
                     available_users,
@@ -350,7 +350,7 @@ impl AwayMessageView {
             ui,
             "ZZ",
             PREMIUM_INDIGO,
-            "Away Messages",
+            &tg_lang::tr::lng_business_subtitle_away_messages(),
             "Automatically reply to customers when you are away, outside opening hours, or offline.",
             palette,
         );
@@ -360,7 +360,7 @@ impl AwayMessageView {
             .show(ui, |ui| {
                 if settings_toggle_row(
                     ui,
-                    "Send Away Message",
+                    &tg_lang::tr::lng_away_enable(),
                     Some("Automatically reply during your away schedule."),
                     &mut self.enabled,
                     palette,
@@ -387,7 +387,7 @@ impl AwayMessageView {
                 let count_label = if away_msg_count > 0 {
                     format!("{away_msg_count} message(s)")
                 } else {
-                    "Empty".to_owned()
+                    tg_lang::tr::lng_admin_log_empty_text()
                 };
                 let w = ui.available_width().max(200.0);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click());
@@ -428,7 +428,7 @@ impl AwayMessageView {
         Frame::NONE
             .inner_margin(Margin::symmetric(16, 4))
             .show(ui, |ui| {
-                subsection_title(ui, "Schedule", palette);
+                subsection_title(ui, &tg_lang::tr::lng_away_schedule(), palette);
                 ui.add_space(4.0);
                 if radio_row(
                     ui,
@@ -440,7 +440,7 @@ impl AwayMessageView {
                 }
                 if radio_row(
                     ui,
-                    "Outside of Business Hours",
+                    &tg_lang::tr::lng_away_schedule_outside(),
                     self.schedule.schedule_type == AwayScheduleType::OutsideWorkingHours,
                     palette,
                 ) {
@@ -448,7 +448,7 @@ impl AwayMessageView {
                 }
                 if radio_row(
                     ui,
-                    "Custom Schedule",
+                    &tg_lang::tr::lng_away_schedule_custom(),
                     self.schedule.schedule_type == AwayScheduleType::Custom,
                     palette,
                 ) {
@@ -548,7 +548,7 @@ impl AwayMessageView {
             .show(ui, |ui| {
                 render_recipients_selector(
                     ui,
-                    "Recipients",
+                    &tg_lang::tr::lng_away_recipients(),
                     &mut self.settings.recipients,
                     BusinessRecipientsType::Messages,
                     available_users,
@@ -692,7 +692,7 @@ impl ChatbotsView {
             ui,
             "BOT",
             Color32::from_rgb(0x0E, 0xA5, 0xE9),
-            "Chatbots",
+            &tg_lang::tr::lng_business_subtitle_chatbots(),
             "Connect third-party Telegram bots to read and process messages in selected chats on your behalf.",
             palette,
         );
@@ -737,7 +737,7 @@ impl ChatbotsView {
                                     |ui| {
                                         if asking_pill(
                                             ui,
-                                            "Disconnect",
+                                            &tg_lang::tr::lng_settings_disconnect(),
                                             with_alpha(palette.attention_fg, 0.14),
                                             palette.attention_fg,
                                             None,
@@ -837,7 +837,7 @@ impl ChatbotsView {
                                                 |ui| {
                                                     if asking_pill(
                                                         ui,
-                                                        "Add",
+                                                        &tg_lang::tr::lng_contact_add(),
                                                         palette.window_bg_active,
                                                         Color32::WHITE,
                                                         None,
@@ -1051,9 +1051,9 @@ impl ChatLinksView {
 
         business_section_intro(
             ui,
-            "URL",
+            &tg_lang::tr::lng_formatting_link_url(),
             BUSINESS_TEAL,
-            "Links to Chat",
+            &tg_lang::tr::lng_business_subtitle_chat_links(),
             "Create special links to your chat with prefilled text and track how many customers open each link.",
             palette,
         );
@@ -1151,7 +1151,7 @@ impl ChatLinksView {
                                 }
                                 if pill_button(
                                     ui,
-                                    "Cancel",
+                                    &tg_lang::tr::lng_cancel(),
                                     palette.window_bg,
                                     palette.window_sub_text_fg,
                                     Some(palette.divider),
@@ -1230,7 +1230,7 @@ impl ChatLinksView {
                                 ui.painter().text(
                                     icon.center(),
                                     Align2::CENTER_CENTER,
-                                    "URL",
+                                    tg_lang::tr::lng_formatting_link_url(),
                                     FontId::proportional(10.0),
                                     BUSINESS_TEAL,
                                 );
@@ -1270,7 +1270,7 @@ impl ChatLinksView {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                 if pill_button(
                                     ui,
-                                    "Copy",
+                                    &tg_lang::tr::lng_mac_menu_copy(),
                                     with_alpha(palette.window_bg_active, 0.14),
                                     palette.window_active_text_fg,
                                     None,
@@ -1293,7 +1293,7 @@ impl ChatLinksView {
                                 }
                                 if pill_button(
                                     ui,
-                                    "Edit",
+                                    &tg_lang::tr::lng_proxy_menu_edit(),
                                     palette.window_bg_over,
                                     palette.window_fg,
                                     Some(palette.divider),
@@ -1308,7 +1308,7 @@ impl ChatLinksView {
                                 }
                                 if asking_pill(
                                     ui,
-                                    "Delete",
+                                    &tg_lang::tr::lng_box_delete(),
                                     with_alpha(palette.attention_fg, 0.14),
                                     palette.attention_fg,
                                     None,
@@ -1364,7 +1364,7 @@ pub(super) fn save_link(asks: &mut BusinessWork, draft: ChatLinkDraft) {
                     if view.draft.as_ref() == Some(&draft) {
                         view.draft = None;
                     }
-                    Note::done("Chat link saved.")
+                    Note::done(tg_lang::tr::lng_chat_link_saved())
                 }
                 Err(raw) => {
                     let site = "account.editBusinessChatLink";

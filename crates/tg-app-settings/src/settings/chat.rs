@@ -954,7 +954,10 @@ fn open_background_gallery_box(
 fn choose_background_file(ctx: &egui::Context, out: &mut ChatSettingsOutput) {
     let Some(path) = rfd::FileDialog::new()
         .set_title(tr::lng_settings_bg_from_file())
-        .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
+        .add_filter(
+            tg_lang::tr::lng_local_storage_image_title(),
+            &["jpg", "jpeg", "png", "webp"],
+        )
         .pick_file()
     else {
         return;

@@ -34,6 +34,34 @@ pub fn validate_windows_settings_uri(raw: &str) -> Result<String, UrlPolicyError
     }
 }
 
+/// The few addresses of other programs a page may ask for (`File::IsExternalAppUrlAllowed`). The
+/// person is asked first; [`validate_external_url`] still rejects them.
+pub fn validate_external_app_url(raw: &str) -> Result<String, UrlPolicyError> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(UrlPolicyError::ControlCharacters);
+    }
+    let all = |text: &str, ok: fn(u8) -> bool| !text.is_empty() && text.bytes().all(ok);
+    let allowed = if let Some(subscription) = raw.strip_prefix("happ://add/") {
+        // The address of a subscription is one on the web.
+        subscription.starts_with("https://")
+            && validate_external_url(subscription).is_ok_and(|clean| clean == subscription)
+    } else if let Some(track) = raw.strip_prefix("spotify:track:") {
+        all(track, |b| b.is_ascii_alphanumeric())
+    } else if let Some(game) = raw.strip_prefix("steam://run/") {
+        all(game, |b| b.is_ascii_digit())
+    } else {
+        false
+    };
+    if allowed {
+        Ok(raw.to_owned())
+    } else {
+        let scheme = raw.split(':').next().unwrap_or_default();
+        Err(UrlPolicyError::DisallowedScheme(
+            scheme.to_ascii_lowercase(),
+        ))
+    }
+}
+
 /// Telegram-owned domains that do not trigger the hidden-link confirmation dialog when opened
 /// over `http`/`https` (`DefaultWhitelistedDomains` in `core/click_handler_types.cpp:134-146`,
 /// excluding short-link redirectors `t.me`/`telegram.me`/`telegram.dog` which still require
@@ -427,6 +455,32 @@ pub fn find_suspicious_host_ranges(url: &str) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_reaches_three_other_programs_only() {
+        for url in [
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+            "steam://run/440",
+            "happ://add/https://sub.example/key",
+        ] {
+            assert_eq!(validate_external_app_url(url).as_deref(), Ok(url));
+            assert!(validate_external_url(url).is_err(), "asked first: {url}");
+        }
+        for url in [
+            "spotify:track:",
+            "spotify:track:a b",
+            "steam://run/440//-exec",
+            "steam://install/440",
+            "happ://add/http://sub.example/",
+            "happ://add/https://",
+            "happ://add/file:///c:/x",
+            "file:///c:/windows/system32/calc.exe",
+            "ms-msdt:/id",
+            "https://example.org/",
+        ] {
+            assert!(validate_external_app_url(url).is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn sec2a_l7_shell_metacharacters_are_encoded_and_userinfo_rejected() {

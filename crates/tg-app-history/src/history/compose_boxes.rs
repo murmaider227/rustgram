@@ -439,7 +439,7 @@ impl ScheduleBoxState {
             if state.can_send_when_online {
                 ui.add_space(10.0);
                 let online_label = if state.recipient_name.is_empty() {
-                    "Send when online".to_owned()
+                    tg_lang::tr::lng_scheduled_send_until_online()
                 } else {
                     format!("Send when {} is online", state.recipient_name)
                 };
@@ -494,7 +494,7 @@ impl ScheduleBoxState {
                         });
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         *action = Some(ScheduleBoxAction::Cancelled);
                     }
                 });
@@ -683,7 +683,7 @@ impl AddPollOptionBoxState {
             let field = ui.add(
                 TextEdit::singleline(&mut self.text)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Option text..."),
+                    .hint_text(tg_lang::tr::lng_polls_add_option_placeholder()),
             );
             tg_ui::widgets::input_field::focus_on_open(ui, &field);
             ui.add_space(6.0);
@@ -815,7 +815,7 @@ impl AddPollOptionBoxState {
                         });
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         action = Some(AddPollOptionAction::Cancelled);
                     }
                 });
@@ -1074,7 +1074,7 @@ impl CreatePollBoxState {
             let q_rem = POLL_QUESTION_LIMIT as isize - q_len as isize;
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Question")
+                    egui::RichText::new(tg_lang::tr::lng_polls_create_question())
                         .strong()
                         .size(12.5)
                         .color(colors.active_text_fg),
@@ -1105,7 +1105,7 @@ impl CreatePollBoxState {
             let remaining_slots = state.max_options.saturating_sub(state.options.len());
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Poll options")
+                    egui::RichText::new(tg_lang::tr::lng_polls_create_options())
                         .strong()
                         .size(12.5)
                         .color(colors.active_text_fg),
@@ -1293,7 +1293,7 @@ impl CreatePollBoxState {
 
             // Settings toggles
             ui.label(
-                egui::RichText::new("Settings")
+                egui::RichText::new(tg_lang::tr::lng_menu_settings())
                     .strong()
                     .size(12.5)
                     .color(colors.active_text_fg),
@@ -1316,10 +1316,16 @@ impl CreatePollBoxState {
                 state.set_quiz_mode(quiz);
             }
             if !state.is_quiz {
-                ui.checkbox(&mut state.open_answers, "Allow Adding Options");
+                ui.checkbox(
+                    &mut state.open_answers,
+                    tg_lang::tr::lng_polls_create_allow_adding_options(),
+                );
             }
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut state.shuffle_answers, "Shuffle Options");
+                ui.checkbox(
+                    &mut state.shuffle_answers,
+                    tg_lang::tr::lng_polls_create_shuffle_options(),
+                );
                 ui.checkbox(&mut state.revoting_disabled, "Disable Revoting");
                 ui.checkbox(
                     &mut state.hide_results_until_close,
@@ -1378,7 +1384,7 @@ impl CreatePollBoxState {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if paint_primary_button(ui, "Create", colors)
+                    if paint_primary_button(ui, &tg_lang::tr::lng_create_group_create(), colors)
                         && let Ok((req, extras)) = state.build_request_with_extras()
                     {
                         let has_extras = extras.open_answers
@@ -1393,7 +1399,7 @@ impl CreatePollBoxState {
                         });
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         *action = Some(CreatePollBoxAction::Cancelled);
                     }
                 });
@@ -1465,6 +1471,8 @@ pub struct LocationPickerBoxState {
     /// Country ISO 3166-1 alpha-2 code used for the initial map centre, when resolved from the
     /// account's phone country or `help.getNearestDc` (without prompting OS geolocation).
     default_country_iso2: Option<String>,
+    /// The person chose a place: the map does not move to the country any more.
+    was_placed: bool,
     /// Human-readable feedback shown after clicking `"My Location"`.
     pub location_status: Option<String>,
     /// Quantized key of the most recently requested static map tile.
@@ -1523,6 +1531,7 @@ impl LocationPickerBoxState {
             venues,
             geo_provider: None,
             default_country_iso2: None,
+            was_placed: false,
             location_status: None,
             tile_requested_key: None,
             tile_pending: None,
@@ -1551,15 +1560,33 @@ impl LocationPickerBoxState {
     /// boxes (`Raw::CountryBounds`), with no OS location prompt.
     #[must_use]
     pub fn with_initial_country(mut self, iso2: Option<&str>) -> Self {
-        if let Some(code) = iso2
-            && let Some((lat, lon)) = tg_app_core::core_types::country_bounds::country_center(code)
-        {
+        if let Some(code) = iso2 {
+            self.go_to_country(code);
+        }
+        self
+    }
+
+    fn go_to_country(&mut self, code: &str) {
+        if let Some((lat, lon)) = tg_app_core::core_types::country_bounds::country_center(code) {
             self.lat = lat;
             self.lon = lon;
             self.default_country_iso2 = Some(code.trim().to_ascii_uppercase());
             self.invalidate_map_tile();
         }
-        self
+    }
+
+    /// Whether the map still waits for the country of the person, which the server can tell later.
+    #[must_use]
+    pub const fn waits_for_country(&self) -> bool {
+        self.default_country_iso2.is_none() && !self.was_placed
+    }
+
+    /// Moves the map to the country the server has told meanwhile.
+    pub fn put_country(&mut self, iso2: &str) {
+        if self.waits_for_country() {
+            self.go_to_country(iso2);
+            self.venues_dirty = true;
+        }
     }
 
     /// Returns the ISO 3166-1 alpha-2 country code used for the default centre, if any.
@@ -1833,6 +1860,7 @@ impl LocationPickerBoxState {
     fn apply_location_fix(&mut self, outcome: LocationFixResult) -> LocationFixResult {
         match outcome {
             Ok(Some(loc)) if loc.point.is_valid() => {
+                self.was_placed = true;
                 self.lat = loc.point.latitude.clamp(-85.0511, 85.0511);
                 self.lon = loc.point.longitude.clamp(-180.0, 180.0);
                 self.invalidate_map_tile();
@@ -1849,7 +1877,9 @@ impl LocationPickerBoxState {
                 Ok(None)
             }
             Err(err) => {
-                let msg = format!("Location lookup failed: {err}");
+                let msg = tg_app_core::user_error::in_plain_words(&format!(
+                    "Your place could not be found: {err}"
+                ));
                 self.location_status = Some(msg.clone());
                 Err(msg)
             }
@@ -1953,6 +1983,7 @@ impl LocationPickerBoxState {
                 let nx = ((ptr.x - map_rect.center().x) / map_rect.width()) as f64;
                 let ny = ((map_rect.center().y - ptr.y) / map_rect.height()) as f64;
                 let scale = 0.04 / f64::from(self.zoom);
+                self.was_placed = true;
                 self.lat = (self.lat + ny * scale).clamp(-85.0, 85.0);
                 self.lon = (self.lon + nx * scale).clamp(-180.0, 180.0);
                 self.invalidate_map_tile();
@@ -2371,7 +2402,7 @@ impl ShareContactBoxState {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if paint_primary_button(ui, "Share", colors) {
+                        if paint_primary_button(ui, &tg_lang::tr::lng_iv_share(), colors) {
                             let first = if self.edit_first.trim().is_empty() {
                                 selected.first_name.clone()
                             } else {
@@ -2385,12 +2416,12 @@ impl ShareContactBoxState {
                             }));
                         }
                         ui.add_space(8.0);
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                             action = Some(ShareContactAction::Cancelled);
                         }
                     });
                 });
-            } else if ui.button("Cancel").clicked() {
+            } else if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                 action = Some(ShareContactAction::Cancelled);
             }
         });
@@ -2995,7 +3026,7 @@ impl PhotoEditorModalState {
                 }
                 if tg_app_core::ui_icons::icon_label_button(
                     ui,
-                    "Flip",
+                    &tg_lang::tr::lng_photo_editor_menu_flip(),
                     false,
                     tg_app_core::ui_icons::paint_flip_horizontal,
                 )
@@ -3004,7 +3035,10 @@ impl PhotoEditorModalState {
                     self.toggle_flip();
                 }
                 if ui
-                    .selectable_label(self.crop_preset == CropPreset::Original, "Original")
+                    .selectable_label(
+                        self.crop_preset == CropPreset::Original,
+                        tg_lang::tr::lng_photo_editor_crop_original(),
+                    )
                     .clicked()
                 {
                     self.set_crop_preset(CropPreset::Original);
@@ -3044,11 +3078,23 @@ impl PhotoEditorModalState {
             });
             ui.horizontal_wrapped(|ui| {
                 for (sh, name) in [
-                    (ShapeType::Circle, "Circle"),
-                    (ShapeType::Rectangle, "Rectangle"),
-                    (ShapeType::Star, "Star"),
-                    (ShapeType::Bubble, "Bubble"),
-                    (ShapeType::Arrow, "Arrow"),
+                    (
+                        ShapeType::Circle,
+                        &tg_lang::tr::lng_photo_editor_shape_circle(),
+                    ),
+                    (
+                        ShapeType::Rectangle,
+                        &tg_lang::tr::lng_photo_editor_shape_rectangle(),
+                    ),
+                    (ShapeType::Star, &tg_lang::tr::lng_photo_editor_shape_star()),
+                    (
+                        ShapeType::Bubble,
+                        &tg_lang::tr::lng_photo_editor_shape_bubble(),
+                    ),
+                    (
+                        ShapeType::Arrow,
+                        &tg_lang::tr::lng_photo_editor_shape_arrow(),
+                    ),
                 ] {
                     let selected = self.selected_shape == sh;
                     let (rect, resp) =
@@ -3123,7 +3169,10 @@ impl PhotoEditorModalState {
                     self.add_story_reaction_overlay("🔥");
                 }
                 if ui.small_button("+ Link").clicked() {
-                    self.add_story_link_overlay("https://example.org", "Link");
+                    self.add_story_link_overlay(
+                        "https://example.org",
+                        &tg_lang::tr::lng_info_link_label(),
+                    );
                 }
             });
             let story_areas = collect_story_areas(
@@ -3153,13 +3202,19 @@ impl PhotoEditorModalState {
                     self.dirty = true;
                 }
                 if ui
-                    .add_enabled(self.paint_scene.has_undo(), egui::Button::new("Undo"))
+                    .add_enabled(
+                        self.paint_scene.has_undo(),
+                        egui::Button::new(tg_lang::tr::lng_wnd_menu_undo()),
+                    )
                     .clicked()
                 {
                     self.undo();
                 }
                 if ui
-                    .add_enabled(self.paint_scene.has_redo(), egui::Button::new("Redo"))
+                    .add_enabled(
+                        self.paint_scene.has_redo(),
+                        egui::Button::new(tg_lang::tr::lng_wnd_menu_redo()),
+                    )
                     .clicked()
                 {
                     self.redo();
@@ -3180,7 +3235,7 @@ impl PhotoEditorModalState {
                         outcome = result.ok().map(Some);
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         outcome = Some(None);
                     }
                 });
@@ -3917,7 +3972,7 @@ impl ReportMessageBoxState {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.asks.is_some() {
                         show_asking(ui, colors);
-                    } else if paint_primary_button(ui, "Report", colors) {
+                    } else if paint_primary_button(ui, &tg_lang::tr::lng_report_button(), colors) {
                         if self.reason == MessageReportReason::Other
                             && self.comment.trim().is_empty()
                         {
@@ -3932,7 +3987,7 @@ impl ReportMessageBoxState {
                         }
                     }
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         action = Some(ReportMessageAction::Cancelled);
                     }
                 });

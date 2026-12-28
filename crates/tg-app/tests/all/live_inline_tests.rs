@@ -356,7 +356,7 @@ mod stats_tests {
                 );
             });
 
-            let live = LiveSession::new(Arc::clone(&runtime), 1);
+            let live = crate::common::live_session(Arc::clone(&runtime), 1);
             let channel_peer = PeerId(DataPeerId::from_channel(ChannelId::from_tl(channel_id)).0);
             let supergroup_peer =
                 PeerId(DataPeerId::from_channel(ChannelId::from_tl(supergroup_id)).0);
@@ -1421,7 +1421,7 @@ mod stories_tests {
             .block_on(async { tokio::time::timeout(TEST_TIMEOUT, runtime.wait_ready()).await })
             .expect("wait_ready timeout")
             .expect("ready");
-        let live = LiveSession::new(Arc::clone(&runtime), 1);
+        let live = crate::common::live_session(Arc::clone(&runtime), 1);
         (
             fake,
             runtime,

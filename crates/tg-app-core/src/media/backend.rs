@@ -215,7 +215,7 @@ pub trait MediaBackend: Send + Sync {
     /// Opens a file that was downloaded before in the program the system has for it. The person
     /// was asked already when it can be a program.
     fn open_downloaded_file(&self, _path: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("this backend opens no files")
+        anyhow::bail!("the files are not available")
     }
 
     /// Opens a [`RangeLoader`] for progressive video streaming via `tg-video::StreamingPlayer`.

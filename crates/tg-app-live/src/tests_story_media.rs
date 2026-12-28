@@ -195,3 +195,54 @@ fn story_preload_finishes_after_the_background_load_without_blocking_execute_act
     assert!(store.is_preloaded(story_id), "the preload finishes");
     assert_eq!(store.current_preload(), None);
 }
+
+/// A story keeps its number when it is edited: its new picture has to be loaded, and the old one
+/// must not come back when it was still on its way.
+#[test]
+fn an_edited_story_gets_its_new_picture() {
+    let h = LiveStorageTestHarness::new();
+    let peer = DataPeerId::from_user(UserId(77_023));
+    let old = marked_payload(2_000);
+    let new = marked_payload(3_000);
+    let mut story = photo_story(peer, 44, old.len());
+    let id = story.full_id();
+    let edit = |story: &mut Story, photo: u64, bytes: &[u8]| {
+        let mut edited = photo_story(peer, 44, bytes.len());
+        if let StoryMedia::Photo(data) = &mut edited.media {
+            data.id = PhotoId(photo);
+        }
+        *story = edited;
+        h.live.register_story_media(story);
+    };
+    let is_open = Arc::new(AtomicBool::new(true));
+    serve_payload_held(&h.fake, &old, &is_open);
+    h.live.register_story_media(&story);
+    let load = || h.live.wait_story_media(id, Duration::from_secs(20));
+    assert_eq!(load(), Some(StoryMediaAsset::PhotoBytes(old.clone())));
+    // The same picture again, as with a new caption: nothing is loaded twice.
+    let again = serve_payload_held(&h.fake, &new, &is_open);
+    h.live.register_story_media(&story);
+    assert_eq!(load(), Some(StoryMediaAsset::PhotoBytes(old.clone())));
+    assert_eq!(again.load(Ordering::SeqCst), 0);
+
+    edit(&mut story, 908_002, &new);
+    assert_eq!(load(), Some(StoryMediaAsset::PhotoBytes(new)));
+
+    // Edited twice, and the picture in between comes last.
+    let is_held = Arc::new(AtomicBool::new(false));
+    let calls = serve_payload_held(&h.fake, &old, &is_held);
+    edit(&mut story, 908_003, &old);
+    let mut live = h.live.clone();
+    assert!(live.load_story_media(id).is_none());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let last = marked_payload(4_000);
+    serve_payload_held(&h.fake, &last, &is_open);
+    edit(&mut story, 908_004, &last);
+    assert_eq!(load(), Some(StoryMediaAsset::PhotoBytes(last.clone())));
+    is_held.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(load(), Some(StoryMediaAsset::PhotoBytes(last)));
+}

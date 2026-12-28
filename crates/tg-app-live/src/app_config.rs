@@ -11,7 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tg_api::{APP_CONFIG_REFRESH_MS, AppConfigSync, AppConfigValue, RpcClient};
+use tg_app_core::history::backend::RevokeLimits;
+use tg_app_core::info::peer_gifts::GiftLimits;
 use tg_app_core::settings::backend::MessagePrices;
+use tg_payments::credits::PaidReactionConfig;
 use tg_tl::enums as tl_enums;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::debug;
@@ -78,6 +81,66 @@ pub fn message_prices(values: &BTreeMap<String, AppConfigValue>) -> MessagePrice
     }
 }
 
+/// The limits of gifts (`pinnedGiftsLimit`, `stargiftConvertPeriodMax`, `giftResale…`).
+#[must_use]
+pub fn gift_limits(values: &BTreeMap<String, AppConfigValue>) -> GiftLimits {
+    let number = |key: &str, default: i64| match values.get(key) {
+        Some(AppConfigValue::Number(number)) => *number as i64,
+        _ => default,
+    };
+    let default = GiftLimits::default();
+    let pinned = number("stargifts_pinned_to_top_limit", default.pinned as i64);
+    let period = number(
+        "stargifts_convert_period_max",
+        i64::from(default.convert_period),
+    );
+    GiftLimits {
+        pinned: usize::try_from(pinned).unwrap_or(default.pinned),
+        convert_period: i32::try_from(period).unwrap_or(default.convert_period),
+        stars_min: number("stars_stargift_resale_amount_min", default.stars_min),
+        stars_max: number("stars_stargift_resale_amount_max", default.stars_max),
+        stars_permille: number(
+            "stars_stargift_resale_commission_permille",
+            default.stars_permille,
+        ),
+        nano_ton_min: number("ton_stargift_resale_amount_min", default.nano_ton_min),
+        nano_ton_max: number("ton_stargift_resale_amount_max", default.nano_ton_max),
+        nano_ton_permille: number(
+            "ton_stargift_resale_commission_permille",
+            default.nano_ton_permille,
+        ),
+    }
+}
+
+/// `stars_paid_reaction_amount_max`: the most Stars of one reaction (`kMaxPerReactionFallback`).
+#[must_use]
+pub fn paid_reaction_max(values: &BTreeMap<String, AppConfigValue>) -> PaidReactionConfig {
+    match values.get("stars_paid_reaction_amount_max") {
+        Some(AppConfigValue::Number(max)) => PaidReactionConfig::new(*max as i32),
+        _ => PaidReactionConfig::default(),
+    }
+}
+
+/// `topics_pinned_limit` (`Data::Forum::pinnedLimit` in `data/data_forum.cpp`).
+fn topics_pinned_limit(values: &BTreeMap<String, AppConfigValue>) -> usize {
+    match values.get("topics_pinned_limit") {
+        Some(AppConfigValue::Number(limit)) if *limit >= 1.0 => *limit as usize,
+        _ => TOPICS_PINNED_LIMIT,
+    }
+}
+
+/// How many topics may be pinned while the server has not told.
+pub(crate) const TOPICS_PINNED_LIMIT: usize = 5;
+
+/// `revoke_time_limit`, `revoke_pm_time_limit` and `revoke_pm_inbox` of `help.getConfig`.
+fn revoke_limits(config: &tg_tl::types::Config) -> RevokeLimits {
+    RevokeLimits {
+        time_limit: config.revoke_time_limit,
+        private_time_limit: config.revoke_pm_time_limit,
+        private_inbox: config.revoke_pm_inbox,
+    }
+}
+
 fn is_config_update(updates: &tl_enums::Updates) -> bool {
     let has = |list: &[tl_enums::Update]| {
         list.iter()
@@ -88,6 +151,28 @@ fn is_config_update(updates: &tl_enums::Updates) -> bool {
         tl_enums::Updates::Combined(u) => has(&u.updates),
         tl_enums::Updates::UpdateShort(u) => matches!(u.update, tl_enums::Update::Config),
         _ => false,
+    }
+}
+
+impl LiveSession {
+    fn config_value(&self, key: &str) -> Option<AppConfigValue> {
+        self.cache.lock().ok()?.app_config.get(key).cloned()
+    }
+
+    /// A text of the app config (`AppConfig::get<QString>`); `None` until it is there.
+    pub(crate) fn config_text(&self, key: &str) -> Option<String> {
+        match self.config_value(key) {
+            Some(AppConfigValue::String(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// A number of the app config, or `default`.
+    pub(crate) fn config_number(&self, key: &str, default: f64) -> f64 {
+        match self.config_value(key) {
+            Some(AppConfigValue::Number(number)) => number,
+            _ => default,
+        }
     }
 }
 
@@ -110,6 +195,18 @@ pub fn start(live: &LiveSession) {
             if let Err(err) = config.refresh(&rpc, 1, true).await {
                 debug!("app config not loaded: {err}");
             }
+            let limits = match rpc.invoke(&tg_tl::functions::help::GetConfig).await {
+                Ok(tl_enums::Config::Config(server)) => Some(revoke_limits(&server)),
+                Err(err) => {
+                    debug!("server config not loaded: {err}");
+                    None
+                }
+            };
+            if let (Some(limits), Some(cache)) = (limits, cache.upgrade())
+                && let Ok(mut cache) = cache.lock()
+            {
+                cache.revoke_limits = limits;
+            }
             let ignored = ignored_restriction_reasons(&config.values);
             let (Some(session), Some(bridge)) = (session.upgrade(), bridge.upgrade()) else {
                 return;
@@ -125,23 +222,35 @@ pub fn start(live: &LiveSession) {
                     && let Ok(mut cache) = cache.lock()
                 {
                     cache.message_prices = message_prices(&config.values);
+                    cache.app_config = config.values.clone();
+                    cache.gift_limits = gift_limits(&config.values);
+                    cache.paid_reactions = paid_reaction_max(&config.values);
+                    cache.topics_pinned_limit = topics_pinned_limit(&config.values);
+                    cache.age_check = yes(&config.values, "need_age_video_verification");
                 }
                 if changed {
                     bridge.mark_views_changed();
                     bridge.notify_ui();
                 }
             }
+            // An hour has gone by: the colours of names are due, too (`follow_peer_colors`).
+            bridge.notify_ui();
+            let asked = bridge.app_config_asked.clone();
             drop((session, bridge));
 
             let next = tokio::time::sleep(Duration::from_millis(APP_CONFIG_REFRESH_MS));
             tokio::pin!(next);
             loop {
                 let Some(rx) = updates.as_mut() else {
-                    next.as_mut().await;
+                    tokio::select! {
+                        () = &mut next => {}
+                        () = asked.notified() => {}
+                    }
                     break;
                 };
                 tokio::select! {
                     () = &mut next => break,
+                    () = asked.notified() => break,
                     received = rx.recv() => match received {
                         Ok(batch) if is_config_update(&batch) => break,
                         Ok(_) | Err(RecvError::Lagged(_)) => {}
@@ -178,6 +287,14 @@ mod tests {
         assert_eq!((prices.max, prices.commission_permille), (500, 850));
         assert!((prices.cents_per_star - 1.5).abs() < 1e-9);
         assert_eq!(message_prices(&BTreeMap::new()), MessagePrices::default());
+    }
+
+    #[test]
+    fn reads_how_many_stars_a_reaction_may_have() {
+        let key = "stars_paid_reaction_amount_max".to_owned();
+        let values = BTreeMap::from([(key, AppConfigValue::Number(2_500.0))]);
+        assert_eq!(paid_reaction_max(&values).max_per_reaction, 2_500);
+        assert_eq!(paid_reaction_max(&BTreeMap::new()).max_per_reaction, 10_000);
     }
 
     #[test]

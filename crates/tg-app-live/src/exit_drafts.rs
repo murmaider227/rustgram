@@ -24,6 +24,9 @@ use crate::session::LiveSession;
 /// How long the answers to refused sends may take to be recorded.
 const REFUSE_WAIT: Duration = Duration::from_millis(300);
 
+/// How long Stars for posts may take. They cost money, so they do not share the time of the texts.
+const STARS_WAIT: Duration = Duration::from_secs(3);
+
 /// One unsent text on its way into a draft.
 pub(crate) struct Unsent {
     pub thread: ThreadKey,
@@ -57,7 +60,9 @@ impl LiveSession {
     /// `ApiWrap::isQuitPrevent` does, and writes the ones it did not take.
     pub fn finish_drafts(&mut self) {
         let live = self.clone();
-        let started = Instant::now();
+        // Stars that could still be undone are sent, beside everything else.
+        self.hurry_paid_reactions();
+        let mut started = Instant::now();
         let idle = || live.sends_in_flight() == 0 && !live.submits.are_waiting();
         if !wait_until(idle, QUIT_WAIT) {
             self.submits.turns.close();
@@ -73,6 +78,10 @@ impl LiveSession {
         // The same for a box that was saved.
         self.wait_box_work(QUIT_WAIT.saturating_sub(started.elapsed()));
         let mut note = UnsentNote::default();
+        let asked = Instant::now();
+        self.finish_paid_reactions(STARS_WAIT.saturating_sub(started.elapsed()), &mut note);
+        // The others do not lose the time the Stars took.
+        started += asked.elapsed();
         self.unsent_messages_to_drafts();
         self.unsent_sections_to_drafts(&mut note);
         self.unsaved_fields_to_drafts();

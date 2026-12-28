@@ -24,6 +24,9 @@ pub mod members;
 pub mod mock;
 pub mod mute_menu;
 mod my_page;
+mod peer_gift_box;
+pub(crate) mod peer_gifts;
+pub mod peer_gifts_mock;
 pub mod peer_mgmt_mock;
 pub mod profile_controls;
 pub mod profile_extras_mock;
@@ -44,6 +47,8 @@ mod tests;
 mod tests_media_pages;
 #[cfg(test)]
 mod tests_own_page;
+#[cfg(test)]
+mod tests_peer_gifts;
 #[cfg(test)]
 mod tests_profile_work;
 #[cfg(test)]
@@ -616,6 +621,13 @@ impl InfoBackend for SinglePeerFallback {
         self.inner
             .toggle_peer_gift_saved(peer_id, msg_id, saved_id, unsave)
     }
+    fn with_profile_gifts(
+        &mut self,
+        ask: &mut dyn FnMut(&mut dyn tg_app_core::info::peer_gifts::ProfileGifts),
+    ) {
+        self.inner.with_profile_gifts(ask);
+    }
+
     fn peer_saved_music(
         &self,
         peer_id: PeerId,

@@ -197,3 +197,66 @@ fn reply_pictures() {
         .save(dir.join(format!("replies_{tag}.png")))
         .expect("save");
 }
+
+/// `CornerButtons::pushReplyReturn` and `downClick`: after a click on a reply the button at the
+/// bottom leads back to the message with the reply first, and to the end only then.
+#[test]
+fn the_button_goes_back_to_the_message_whose_reply_was_clicked() {
+    use tg_app_core::stand_in::types::PeerKind;
+
+    let mut all: Vec<_> = (1..=80)
+        .map(|id| message(group_peer(), id, 1002, "Ivo Marten", "One more line."))
+        .collect();
+    for (id, to) in [(60, 30), (30, 5)] {
+        let index = usize::try_from(id - 1).expect("an index");
+        all[index] = answer(id, header(to, (1002, "Ivo Marten"), "One more line."), None);
+    }
+    let mut view = inner_harness(all.clone(), Vec2::new(620.0, 600.0));
+    let shows = |view: &egui_kittest::Harness<'static, _>, id: i32| {
+        let view: &crate::history::tests_w4_text_snap::InnerState = view.state();
+        view.inner.last_painted_bubble_rect(MsgId(id)).is_some()
+    };
+    let go = |view: &mut egui_kittest::Harness<'static, _>, id: i32| {
+        let state: &mut crate::history::tests_w4_text_snap::InnerState = view.state_mut();
+        let store = &state.store;
+        state
+            .inner
+            .jump_to_message(MsgId(id), store, PeerKind::Group, 0);
+        view.run_steps(3);
+    };
+    let click_reply = |view: &mut egui_kittest::Harness<'static, _>, id: i32| {
+        let state: &crate::history::tests_w4_text_snap::InnerState = view.state();
+        let bubble = state.inner.last_painted_bubble_rect(MsgId(id));
+        let layout = state.inner.cached_message_layout(MsgId(id));
+        let name = layout.expect("laid out").header_heights.from_name_or_via;
+        click_at(
+            view,
+            bubble.expect("painted").min + Vec2::new(40.0, name as f32 + 24.0),
+        );
+        view.run_steps(3);
+    };
+
+    go(&mut view, 60);
+    click_reply(&mut view, 60);
+    assert!(shows(&view, 30));
+    assert_eq!(view.state().inner.reply_return(), Some(MsgId(60)));
+    click_reply(&mut view, 30);
+    assert!(shows(&view, 5));
+    assert_eq!(view.state().inner.reply_return(), Some(MsgId(30)));
+    // Back, one place after the other.
+    go(&mut view, 30);
+    assert_eq!(view.state().inner.reply_return(), Some(MsgId(60)));
+    go(&mut view, 60);
+    assert_eq!(view.state().inner.reply_return(), None);
+
+    // Who scrolls past the place has no way back to it, and neither has a deleted message.
+    click_reply(&mut view, 60);
+    view.state_mut().inner.request_scroll_to_bottom();
+    view.run_steps(3);
+    assert_eq!(view.state().inner.reply_return(), None);
+    go(&mut view, 60);
+    click_reply(&mut view, 60);
+    let kind = PeerKind::Group;
+    view.state_mut().inner.remove_messages(&[MsgId(60)], kind);
+    assert_eq!(view.state().inner.reply_return(), None);
+}

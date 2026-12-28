@@ -96,6 +96,9 @@ pub trait Invoker: Send + Sync {
         req: tl_fns::auth::RecoverPassword,
     ) -> impl Future<Output = InvokeResult<tl_enums::auth::Authorization>> + Send;
 
+    /// Calls `users.getUsers` for the account itself: only an authorized key has one.
+    fn users_get_self(&self) -> impl Future<Output = InvokeResult<tl_enums::User>> + Send;
+
     /// Calls `account.sendVerifyEmailCode`.
     fn account_send_verify_email_code(
         &self,
@@ -519,6 +522,17 @@ impl<C: RpcClient> Invoker for C {
         req: tl_fns::auth::RecoverPassword,
     ) -> InvokeResult<tl_enums::auth::Authorization> {
         self.invoke_handle_flood(&req).await.map_err(Into::into)
+    }
+
+    async fn users_get_self(&self) -> InvokeResult<tl_enums::User> {
+        let request = tl_fns::users::GetUsers {
+            id: vec![tl_enums::InputUser::Self_],
+        };
+        let users = self
+            .invoke_handle_flood(&request)
+            .await
+            .map_err(Into::into)?;
+        users.into_iter().next().ok_or(InvocationError::Dropped)
     }
 
     async fn account_send_verify_email_code(

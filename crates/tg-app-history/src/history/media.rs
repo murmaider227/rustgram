@@ -53,6 +53,9 @@ pub enum MediaInteraction {
     OpenLink(String),
     /// Open the person of a contact card.
     OpenPeer(PeerId),
+    /// Media for adults was clicked while it is covered: ask first
+    /// (`HistoryView::MakeSensitiveMediaLink`).
+    AskSensitive(MsgId),
     /// A sticker was clicked: show its pack (`StickerSetBox`).
     OpenStickerSet(crate::history::backend::StickerSetId),
     /// Open photo/video/album tile in media viewer.
@@ -497,6 +500,16 @@ fn paint_history_media_internal(
                     colors,
                     rt,
                 );
+                // Over the video: a click asks and does not play.
+                if rt.cover_tag(msg_id).is_some() {
+                    let now = ui.input(|i| i.time);
+                    let id = Id::unique(("tg_round_cover", msg_id.0));
+                    let cover = ui.interact(rect, id, Sense::click());
+                    let tag = rt.show_cover_tag(ui, msg_id, rect, now);
+                    return (cover.clicked() || tag == Some(true))
+                        .then(|| rt.cover_clicked(msg_id, now))
+                        .flatten();
+                }
                 None
             } else {
                 paint_round_video(ui, msg_id, rv, rect, colors)
@@ -783,6 +796,11 @@ fn paint_photo(
         let over = f32::from(u8::from(resp.hovered()));
         rt.paint_media_transfer(ui.painter(), msg_id, rect, now_secs, over)
     });
+    if let Some(rt) = runtime.as_deref_mut()
+        && rt.show_cover_tag(ui, msg_id, rect, now_secs) == Some(true)
+    {
+        return rt.cover_clicked(msg_id, now_secs);
+    }
 
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -793,10 +811,7 @@ fn paint_photo(
             return None;
         }
         if spoiler_hidden {
-            if let Some(rt) = runtime {
-                rt.reveal_spoiler(msg_id, now_secs);
-            }
-            return None;
+            return runtime.and_then(|rt| rt.cover_clicked(msg_id, now_secs));
         }
         return photo_link_clicked(runtime, msg_id, link).then_some(MediaInteraction::OpenMedia {
             msg_id,
@@ -970,7 +985,10 @@ fn paint_album(
             if let Some(dur) = item.video_duration_secs {
                 let status = transfer.map_or_else(|| format_duration(dur), |t| t.text());
                 paint_video_badge(ui.painter(), tile_rect, &status);
-                if !on_its_way {
+                let tagged = runtime
+                    .as_deref()
+                    .is_some_and(|rt| rt.cover_tag(item.msg_id).is_some());
+                if !on_its_way && !tagged {
                     paint_play_circle(ui.painter(), tile_rect.center(), 18.0);
                 }
             }
@@ -987,9 +1005,9 @@ fn paint_album(
                 if on_its_way {
                     cancel_transfer(runtime.as_deref_mut(), item.msg_id);
                 } else if spoiler_hidden {
-                    if let Some(rt) = runtime.as_deref_mut() {
-                        rt.reveal_spoiler(item.msg_id, now_secs);
-                    }
+                    let of = item.msg_id;
+                    let shown = runtime.as_deref_mut();
+                    interaction = shown.and_then(|rt| rt.cover_clicked(of, now_secs));
                 } else if photo_link_clicked(runtime.as_deref_mut(), item.msg_id, link) {
                     interaction = Some(MediaInteraction::OpenMedia {
                         msg_id,
@@ -997,6 +1015,12 @@ fn paint_album(
                     });
                 }
             }
+        }
+        // One tag for the whole album (`GroupedMedia::lookupSpoilerTagMedia`).
+        if let (Some(rt), Some(first)) = (runtime, items.first())
+            && rt.show_cover_tag(ui, first.msg_id, rect, now_secs) == Some(true)
+        {
+            interaction = rt.cover_clicked(first.msg_id, now_secs);
         }
     }
 
@@ -1148,7 +1172,15 @@ fn paint_video(
             rt.paint_media_transfer(ui.painter(), msg_id, rect, now_secs, over)
         });
     let to_download = video.is_gif && !on_its_way && file_load == Some(FileLoadState::NotLoaded);
-    if to_download {
+    let tag = runtime
+        .as_deref()
+        .and_then(|rt| rt.show_cover_tag(ui, msg_id, rect, now_secs));
+    if tag == Some(true) {
+        return runtime.and_then(|rt| rt.cover_clicked(msg_id, now_secs));
+    }
+    if tag.is_some() {
+        // The tag takes the middle (`paintInCenter`).
+    } else if to_download {
         let over = f32::from(u8::from(resp.hovered()));
         HistoryMediaRuntime::paint_photo_download(ui.painter(), rect, over);
     } else if !inline_playing && !on_its_way {
@@ -1173,10 +1205,7 @@ fn paint_video(
             return None;
         }
         if spoiler_hidden {
-            if let Some(rt) = runtime {
-                rt.reveal_spoiler(msg_id, now_secs);
-            }
-            return None;
+            return runtime.and_then(|rt| rt.cover_clicked(msg_id, now_secs));
         }
         return Some(MediaInteraction::OpenMedia {
             msg_id,
@@ -2124,6 +2153,19 @@ fn paint_sticker(
     let now_ms = (time * 1000.0).max(0.0) as i64;
     let render_px = rect.width().max(rect.height()).round() as u32;
 
+    // `Sticker::_sensitiveBlurred`: only the tag, and no pack before the question.
+    if let Some(rt) = runtime.as_deref_mut()
+        && rt.cover_tag(msg_id).is_some()
+    {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(16), Color32::from_black_alpha(40));
+        let resp = ui.interact(rect, Id::unique(("tg_sticker", msg_id.0)), Sense::click());
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        let tag = rt.show_cover_tag(ui, msg_id, rect, time);
+        let clicked = resp.clicked() || tag == Some(true);
+        return clicked.then(|| rt.cover_clicked(msg_id, time)).flatten();
+    }
+
     let mut painted = false;
     let is_video_sticker = runtime
         .as_deref()
@@ -2862,7 +2904,7 @@ fn paint_widget(
 
     // Optional capability/copy pill on top-right.
     let cap_label = if att.is_copy {
-        "Copy"
+        &tg_lang::tr::lng_mac_menu_copy()
     } else if att.can_query {
         "Interactive"
     } else {
@@ -3088,7 +3130,7 @@ fn paint_story_card(
     painter.text(
         cta_rect.center(),
         Align2::CENTER_CENTER,
-        "View Story",
+        tg_lang::tr::lng_action_story_mention_button(),
         FontId::proportional(12.0),
         ring_color,
     );
@@ -3519,7 +3561,7 @@ fn paint_video_stream_card(
     );
 
     let badge = if att.rtmp_stream {
-        "LIVE · RTMP"
+        "LIVE"
     } else {
         "LIVE STREAM"
     };

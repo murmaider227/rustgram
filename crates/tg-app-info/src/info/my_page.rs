@@ -111,7 +111,10 @@ pub(super) fn menu(has_photo_ref: bool) -> Vec<MenuItem> {
         action("qr_code", tr::lng_group_invite_context_qr()),
         action("share_peer", crate::info::strings::MENU_SHARE.to_owned()),
         MenuItem::Separator,
-        action("profile:saved_music", "Saved Music".to_owned()),
+        action(
+            "profile:saved_music",
+            tg_lang::tr::lng_settings_saved_music_privacy(),
+        ),
         action("own:archive", tr::lng_stories_profile_archive_button()),
         MenuItem::Separator,
         delete.attention(),

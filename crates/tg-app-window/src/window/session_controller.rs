@@ -498,6 +498,16 @@ impl SessionController {
         self.show_info_layer(own, InfoTab::MyProfile);
     }
 
+    /// Opens the media or the files of `peer_id` (`Info::Memento` with `Section::Type::Media`).
+    pub fn show_media_page(&mut self, peer_id: PeerId, files: bool) {
+        let tab = if files {
+            InfoTab::Files
+        } else {
+            InfoTab::Media
+        };
+        self.show_info_tab(peer_id, tab, SectionShow::forward());
+    }
+
     fn show_info_tab(&mut self, peer_id: PeerId, tab: InfoTab, params: SectionShow) {
         if peer_id.is_zero() {
             return;

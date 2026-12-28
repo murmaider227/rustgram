@@ -271,7 +271,7 @@ impl ReplyPreviewTextures {
                         next_ask_ms: now_ms + POLL_MS,
                     }
                 }
-                SharedMediaThumb::Unavailable => LoadState::Done,
+                SharedMediaThumb::Covered { .. } | SharedMediaThumb::Unavailable => LoadState::Done,
             };
             self.entries.insert(
                 key,

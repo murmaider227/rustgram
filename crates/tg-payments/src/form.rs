@@ -1105,6 +1105,13 @@ impl PaymentForm {
                         "Bad Stars Form.",
                     ));
                 }
+                let seller = data.users.iter().find_map(|user| match user {
+                    tl_enums::User::User(user) if user.id == data.bot_id => {
+                        Some(format_user_name(user))
+                    }
+                    _ => None,
+                });
+                self.invoice.cover.seller = seller.unwrap_or_default();
                 FormLoadEvent::CreditsPaymentStarted(CreditsFormData {
                     form_id: data.form_id,
                     bot_id: UserId::from_tl(data.bot_id),

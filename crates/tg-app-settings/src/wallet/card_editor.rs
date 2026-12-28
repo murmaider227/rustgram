@@ -229,7 +229,7 @@ pub fn render_card_editor(
 
     // Header navigation bar.
     ui.horizontal(|ui| {
-        if ui.button("Back").clicked() {
+        if ui.button(tg_lang::tr::lng_create_group_back()).clicked() {
             state.reset();
             outcome = CardEditorOutcome::Back;
         }
@@ -855,7 +855,7 @@ pub fn render_move_to_gifts_sheet(
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Done")
+                            RichText::new(tg_lang::tr::lng_box_done())
                                 .strong()
                                 .color(palette.window_fg_active),
                         )

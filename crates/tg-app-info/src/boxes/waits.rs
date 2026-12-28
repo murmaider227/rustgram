@@ -201,6 +201,7 @@ impl BoxKind {
             CommunityPendingRequests,
             EditBotInfo,
             PeerQr,
+            ChatImport,
         )
     }
 
@@ -501,7 +502,7 @@ pub(super) fn turns_in_title(modal: &BoxModal, busy: Option<&str>) -> bool {
 }
 
 /// Paints the turning circle around `center`.
-pub(super) fn paint_waiting(ui: &Ui, center: Pos2, colors: &dyn Colors) {
+pub(crate) fn paint_waiting(ui: &Ui, center: Pos2, colors: &dyn Colors) {
     let style = InfiniteRadialAnimationStyle::box_loading(colors);
     let rect = Rect::from_center_size(center, Vec2::new(style.size.width, style.size.height));
     InfiniteRadialAnimation::new(style).paint(ui.ctx(), ui.painter(), rect);
@@ -522,7 +523,7 @@ pub fn show_waiting_button(ui: &mut Ui, colors: &dyn Colors) {
 
 /// A button in the footer of a box; `true` when it was clicked. While the box is `busy` the button
 /// it is busy with turns, and only the ones that close the box work.
-pub(super) fn box_button(
+pub(crate) fn box_button(
     ui: &mut Ui,
     button: &BoxButton,
     style: RoundButtonStyle,

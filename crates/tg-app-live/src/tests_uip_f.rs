@@ -424,6 +424,42 @@ fn search_hits_follow_chat_list_sender_rules() {
     );
 }
 
+/// The chat is known in a search in one chat, so a row says who wrote.
+#[test]
+fn a_search_in_saved_messages_names_who_wrote() {
+    let mut s = session();
+    let from = |forward: Option<ForwardInfo>, s: &mut Session| {
+        let mut message = text_msg(self_peer(), 32, Some(self_peer()), "tea");
+        message.forward_from = forward;
+        s.insert_message(message);
+        let id = tg_data::FullMsgId::new(self_peer(), MsgId(32));
+        let found = message_to_search_result(s, s.message(id).expect("msg")).expect("result");
+        found.from.expect("a sender").name
+    };
+    assert_eq!(from(None, &mut s), "Testname Testsurname");
+    let other = ForwardInfo {
+        from_id: Some(PeerId::from_user(UserId(OTHER_ID))),
+        ..ForwardInfo::default()
+    };
+    assert_eq!(from(Some(other), &mut s), "Sample Person");
+    let hidden = ForwardInfo {
+        from_name: Some("Somebody Hidden".to_owned()),
+        ..ForwardInfo::default()
+    };
+    assert_eq!(from(Some(hidden), &mut s), "Somebody Hidden");
+}
+
+#[test]
+fn the_number_of_a_person_is_written_in_groups() {
+    let mut s = session();
+    let mut person = user(OTHER_ID, false, "Sample", "Person");
+    person.phone = "15550109999".to_owned();
+    s.upsert_user(person, PeerUpdateFlags::all());
+    let profile = peer_to_info_profile(&s, PeerId::from_user(UserId(OTHER_ID)), NOW);
+    let phone = profile.and_then(|profile| profile.phone);
+    assert_eq!(phone.as_deref(), Some("+1 555 010 9999"));
+}
+
 #[test]
 fn basic_group_admin_count_includes_creator() {
     let mut s = session();

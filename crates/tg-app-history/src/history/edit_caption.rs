@@ -71,7 +71,7 @@ impl EditCaptionBoxState {
                 (format!("Voice message ({}s)", v.duration_secs), false)
             }
             Some(HistoryMedia::Album(items)) => (format!("Album ({} items)", items.len()), true),
-            _ => ("Media".to_owned(), false),
+            _ => (tg_lang::tr::lng_media_type_media(), false),
         };
         Self {
             peer_id,
@@ -199,7 +199,7 @@ impl EditCaptionBoxState {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 if self.replacement_media.is_some()
-                                                    && ui.small_button("Revert").clicked()
+                                                    && ui.small_button(tg_lang::tr::lng_theme_revert()).clicked()
                                                 {
                                                     self.replacement_media = None;
                                                 }
@@ -223,7 +223,7 @@ impl EditCaptionBoxState {
                                                         }
                                                         Err(err) => {
                                                             self.error = Some(format!(
-                                                                "Failed to read file: {err}"
+                                                                "The file could not be read ({err})."
                                                             ));
                                                         }
                                                     }
@@ -251,7 +251,7 @@ impl EditCaptionBoxState {
                             let rem = limit as isize - used as isize;
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Caption")
+                                    egui::RichText::new(tg_lang::tr::lng_photo_caption())
                                         .strong()
                                         .size(12.5)
                                         .color(colors.active_text_fg),
@@ -275,7 +275,7 @@ impl EditCaptionBoxState {
                                 TextEdit::multiline(&mut self.caption)
                                     .desired_width(f32::INFINITY)
                                     .desired_rows(4)
-                                    .hint_text("Add a caption..."),
+                                    .hint_text(tg_lang::tr::lng_story_caption_ph()),
                             );
                             tg_ui::widgets::input_field::focus_on_open(ui, &field);
                         });
@@ -301,7 +301,7 @@ impl EditCaptionBoxState {
                                         .add_enabled(
                                             !self.saving,
                                             egui::Button::new(
-                                                egui::RichText::new("Save")
+                                                egui::RichText::new(tg_lang::tr::lng_settings_save())
                                                     .color(Color32::WHITE)
                                                     .strong(),
                                             )
@@ -318,7 +318,7 @@ impl EditCaptionBoxState {
                                         });
                                     }
                                     ui.add_space(8.0);
-                                    if ui.button("Cancel").clicked() {
+                                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                                         action = Some(EditCaptionAction::Cancelled);
                                     }
                                 },

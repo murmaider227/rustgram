@@ -351,7 +351,7 @@ fn make_live_session(
             s.sync_dialog_lists(pid);
         }
     });
-    let live = LiveSession::new(Arc::clone(&runtime), 1);
+    let live = crate::common::live_session(Arc::clone(&runtime), 1);
     (runtime, live)
 }
 

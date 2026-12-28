@@ -808,7 +808,8 @@ impl ShortcutManager {
         let parsed: Value = match serde_json::from_str(&stripped) {
             Ok(v) => v,
             Err(err) => {
-                self.errors.push(format!("Failed to parse! Error: {err}"));
+                self.errors
+                    .push(format!("The file of the shortcuts has an error: {err}"));
                 return;
             }
         };
@@ -1227,7 +1228,7 @@ pub fn render_shortcuts_section(
             let badge_text = if is_recording {
                 "Press shortcut… (Esc to cancel)".to_owned()
             } else if chords.is_empty() {
-                "None".to_owned()
+                tg_lang::tr::lng_settings_sticker_suggestions_none()
             } else {
                 chords
                     .iter()
@@ -1295,7 +1296,7 @@ pub fn render_shortcuts_section(
                 ui.painter().text(
                     reset_rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Reset",
+                    tg_lang::tr::lng_signin_reset(),
                     font_id_from_style(st::normal_font),
                     colors.color("windowActiveTextFg"),
                 );

@@ -1,6 +1,7 @@
 //! What the window asks the server for itself, away from the thread that draws: the owner of a set
 //! of stickers changes it, and the sets on a photo are looked up.
 
+use tg_app_core::core_types::dto::sponsored::SponsoredReportOutcome;
 use tg_app_core::history::backend::HistoryBackend;
 use tg_app_core::info::backend::InfoBackend;
 use tg_app_core::info::later::{Later, Progress};
@@ -8,6 +9,9 @@ use tg_app_core::session_api::{AppSession, StickerSetPreview};
 use tg_app_core::settings::backend::LANGUAGE_QUEUE;
 use tg_app_core::stand_in::types::PeerId;
 use tg_app_core::user_error;
+use tg_app_history::history::sponsored::{
+    ReportSponsoredBoxAction, ReportSponsoredBoxState, premium_without_ads,
+};
 use tg_app_info::boxes::BoxKind;
 use tg_app_info::boxes::attached_stickers::{AttachedStickersOutcome, classify_attached_stickers};
 use tg_app_info::boxes::compose_ai::AiComposeTone;
@@ -39,6 +43,8 @@ pub(super) struct SessionWork {
     running: Vec<(String, Later<End>)>,
     /// Counts the changes of own sets.
     set_changes: u64,
+    /// Counts the steps of reports of ads: an answer belongs to the box that asked.
+    ad_steps: u64,
 }
 
 /// What was on screen when something was clicked.
@@ -55,7 +61,7 @@ fn set_box(preview: StickerSetPreview) -> BoxKind {
 impl WindowController {
     /// Asks with `ask` and gives the answer to `end`. Nothing happens while the same is being
     /// asked already.
-    fn ask_session<T: Send + 'static>(
+    pub(super) fn ask_session<T: Send + 'static>(
         &mut self,
         ctx: &egui::Context,
         about: String,
@@ -90,32 +96,91 @@ impl WindowController {
         }
     }
 
-    /// Reports the advertisement of a video, and tells what the server said.
+    /// "Report Ad" in the menu of the ad of a video: the server asks what is wrong with it.
     pub(super) fn report_video_ad(&mut self, ctx: &egui::Context, random_id: Vec<u8>) {
-        use tg_app_core::core_types::dto::sponsored::SponsoredReportOutcome;
-        let about = format!("ad {random_id:?}");
+        self.video_ad_report = Some(ReportSponsoredBoxState::asking(random_id.clone()));
+        self.answer_ad_report(ctx, random_id, Vec::new());
+    }
+
+    /// One step of `ShowReportSponsoredBox`: gives the server the chosen `option`, and shows the
+    /// next options or how it ended.
+    fn answer_ad_report(&mut self, ctx: &egui::Context, random_id: Vec<u8>, option: Vec<u8>) {
+        self.session_work.ad_steps += 1;
+        let step = self.session_work.ad_steps;
+        if let Some(shown) = &mut self.video_ad_report {
+            shown.asks = Some(step);
+            shown.error = None;
+        }
         let report = move |session: &mut dyn AppSession| {
             let extras = HistoryBackend::as_layer233_extras_mut(session)?;
-            let outcome = extras.report_sponsored_message(&random_id, &[]);
+            let outcome = extras.report_sponsored_message(&random_id, &option);
             Some(outcome.unwrap_or_else(SponsoredReportOutcome::Error))
         };
-        self.ask_session(ctx, about, None, report, |window, _, outcome| {
-            window.show_toast(match outcome {
-                None => return,
-                // Nothing is reported yet: the server asks what is wrong with the ad.
-                Some(SponsoredReportOutcome::ChooseOption { title, .. }) => title,
-                Some(SponsoredReportOutcome::Error(raw)) => {
-                    user_error::toast_error("messages.reportSponsoredMessage", &raw)
+        let about = format!("ad report {step}");
+        self.ask_session(ctx, about, None, report, move |window, _, outcome| {
+            let shown = window.video_ad_report.as_mut();
+            let shown = shown.filter(|b| b.asks == Some(step));
+            match (shown, outcome.unwrap_or(SponsoredReportOutcome::Silence)) {
+                (Some(shown), outcome @ SponsoredReportOutcome::ChooseOption { .. }) => {
+                    shown.apply_outcome(outcome);
                 }
-                Some(SponsoredReportOutcome::PremiumRequired) => {
-                    "Telegram Premium is required to hide advertisements.".to_owned()
+                // The options stay: one can be chosen again.
+                (Some(shown), outcome @ SponsoredReportOutcome::Error(_))
+                    if !shown.options.is_empty() =>
+                {
+                    shown.apply_outcome(outcome);
                 }
-                Some(SponsoredReportOutcome::AdsHidden | SponsoredReportOutcome::Silence) => {
-                    "Sponsored messages hidden".to_owned()
-                }
-                Some(SponsoredReportOutcome::Reported) => "Sponsored message reported".to_owned(),
-            });
+                // The box was closed: only a failure is still told.
+                (None, SponsoredReportOutcome::Error(raw)) => window.tell_ad_error(&raw),
+                (None, _) => {}
+                (Some(_), outcome) => window.end_ad_report(outcome),
+            }
         });
+    }
+
+    fn tell_ad_error(&mut self, raw: &str) {
+        let site = "messages.reportSponsoredMessage";
+        self.show_toast(user_error::toast_error(site, raw));
+    }
+
+    fn end_ad_report(&mut self, outcome: SponsoredReportOutcome) {
+        self.video_ad_report = None;
+        match outcome {
+            SponsoredReportOutcome::Error(raw) => self.tell_ad_error(&raw),
+            SponsoredReportOutcome::PremiumRequired => {
+                // The page would lie under the viewer.
+                self.media_overlay_mut().close();
+                self.show_user_error(premium_without_ads());
+            }
+            SponsoredReportOutcome::AdsHidden => {
+                self.show_toast(tg_lang::tr::lng_report_sponsored_hidden());
+            }
+            SponsoredReportOutcome::Reported => {
+                let rules = tg_lang::tr::lng_report_sponsored_reported_link();
+                self.show_toast(tg_lang::tr::lng_report_sponsored_reported(&rules));
+            }
+            SponsoredReportOutcome::Silence | SponsoredReportOutcome::ChooseOption { .. } => {}
+        }
+    }
+
+    /// The box with the options, over the viewer.
+    pub(super) fn show_video_ad_report(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &tg_app_core::stand_in::theme::Palette,
+    ) {
+        let Some(shown) = &mut self.video_ad_report else {
+            return;
+        };
+        let colors = tg_app_history::history::theme::HistoryColors::from_palette(palette);
+        match shown.show(ui, &colors) {
+            Some(ReportSponsoredBoxAction::ChooseOption { random_id, option }) => {
+                let ctx = ui.ctx().clone();
+                self.answer_ad_report(&ctx, random_id, option);
+            }
+            Some(ReportSponsoredBoxAction::Close) => self.video_ad_report = None,
+            None => {}
+        }
     }
 
     /// Switches the program to another language.
@@ -517,5 +582,53 @@ mod tests {
         assert_ne!(ctrl.clicked_at(), asked);
         ctrl.open_asked_box(&ctx, asked, set());
         assert!(ctrl.box_host.is_empty(), "another chat was opened");
+    }
+
+    /// The answers that are on their way.
+    fn settle(window: &mut WindowController) {
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !window.session_work.running.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "no answer");
+            window.settle_session_work(&ctx);
+        }
+    }
+
+    #[test]
+    fn what_is_wrong_with_the_ad_of_a_video_can_be_chosen() {
+        let ctx = egui::Context::default();
+        let mut ctrl = window();
+        ctrl.report_video_ad(&ctx, vec![1]);
+        settle(&mut ctrl);
+        let shown = ctrl.video_ad_report.as_ref().expect("the options");
+        assert!(!shown.options.is_empty() && shown.asks.is_none());
+        assert_eq!(
+            ctrl.layer_stack.toast_text(),
+            None,
+            "nothing is reported yet"
+        );
+        let option = shown.options[0].option.clone();
+        ctrl.answer_ad_report(&ctx, vec![1], option);
+        settle(&mut ctrl);
+        assert!(ctrl.video_ad_report.is_none());
+        let rules = tg_lang::tr::lng_report_sponsored_reported_link();
+        let told = tg_lang::tr::lng_report_sponsored_reported(&rules);
+        assert_eq!(ctrl.layer_stack.toast_text(), Some(told.as_str()));
+    }
+
+    #[test]
+    fn an_answer_does_not_open_a_closed_report_again() {
+        let ctx = egui::Context::default();
+        let mut ctrl = window();
+        ctrl.video_ad_report = Some(ReportSponsoredBoxState::asking(vec![1]));
+        ctrl.end_ad_report(SponsoredReportOutcome::PremiumRequired);
+        assert!(ctrl.video_ad_report.is_none());
+        let asked = ctrl.take_deep_link_overlay_requests();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        still_asked(&mut ctrl, &move_to(1));
+        ctrl.report_video_ad(&ctx, vec![1]);
+        ctrl.video_ad_report = None;
+        settle(&mut ctrl);
+        assert!(ctrl.video_ad_report.is_none());
     }
 }

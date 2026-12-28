@@ -167,6 +167,13 @@ pub enum HistorySectionAction {
         /// The topic, its new title, its new icon.
         topic: (MsgId, String, Option<i64>),
     },
+    /// Open the menu of a topic at the pointer.
+    OpenTopicMenu {
+        /// The forum.
+        peer_id: PeerId,
+        /// The topic.
+        topic_root_id: MsgId,
+    },
     /// Close a topic, or open it again.
     ToggleTopicClosed {
         /// The forum.
@@ -853,6 +860,14 @@ impl ForumTopicsWidget {
         is_open && shown == peer_id
     }
 
+    /// Opens the bar for the title and the icon of `topic`.
+    pub(super) fn edit(&mut self, peer_id: PeerId, topic: &ForumTopic) {
+        self.use_bars_of(peer_id);
+        let icon = topic.custom_emoji.as_deref().and_then(|id| id.parse().ok());
+        self.editing_topic = Some((topic.root_id, topic.title.clone(), icon));
+        self.bar_error = None;
+    }
+
     /// The server answered about the title and the icon of a topic of `peer_id`. Returns whether
     /// the bar shows the error.
     pub(super) fn saved(
@@ -1239,8 +1254,7 @@ impl ForumTopicsWidget {
         }
 
         let mut open_topic_id = None;
-        let mut toggle_pin_id = None;
-        let mut toggle_close_id = None;
+        let mut menu_topic_id = None;
         let ctx = ui.ctx().clone();
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
@@ -1428,21 +1442,8 @@ impl ForumTopicsWidget {
                             Stroke::new(0.8, colors.divider),
                         );
 
-                        // Right-click quick actions (Edit / Pin / Close topic)
                         if resp.secondary_clicked() {
-                            if !topic.is_general {
-                                let icon_id = topic
-                                    .custom_emoji
-                                    .as_deref()
-                                    .and_then(|s| s.parse::<i64>().ok());
-                                self.editing_topic =
-                                    Some((topic.root_id, topic.title.clone(), icon_id));
-                                self.bar_error = None;
-                            } else if topic.is_closed {
-                                toggle_close_id = Some(topic.root_id);
-                            } else {
-                                toggle_pin_id = Some(topic.root_id);
-                            }
+                            menu_topic_id = Some(topic.root_id);
                         } else if resp.clicked() {
                             open_topic_id = Some(topic.root_id);
                         }
@@ -1464,13 +1465,10 @@ impl ForumTopicsWidget {
                 },
             ));
         }
-        if let Some(tid) = toggle_pin_id {
-            let _ = backend.toggle_forum_topic_pin(peer_id, tid);
-        }
-        if let Some(tid) = toggle_close_id {
-            action = Some(HistorySectionAction::ToggleTopicClosed {
+        if let Some(topic_root_id) = menu_topic_id {
+            action = Some(HistorySectionAction::OpenTopicMenu {
                 peer_id,
-                topic_root_id: tid,
+                topic_root_id,
             });
         }
 
@@ -1599,10 +1597,23 @@ impl ForumTopicHistoryWidget {
         } else {
             forum_title
         };
-        if paint_section_top_bar(ui, top_rect, &heading, &subtitle, Some("Topics"), colors) {
-            action = Some(HistorySectionAction::OpenSection(
-                HistorySectionKind::ForumTopics { peer_id },
-            ));
+        let menu_label = tg_lang::tr::lng_chat_menu();
+        let buttons = [("Topics", false), (menu_label.as_str(), false)];
+        match paint_section_top_bar_with_actions(
+            ui, top_rect, &heading, &subtitle, &buttons, colors,
+        ) {
+            Some(2) => {
+                action = Some(HistorySectionAction::OpenTopicMenu {
+                    peer_id,
+                    topic_root_id,
+                });
+            }
+            Some(_) => {
+                action = Some(HistorySectionAction::OpenSection(
+                    HistorySectionKind::ForumTopics { peer_id },
+                ));
+            }
+            None => {}
         }
 
         let content_rect = Rect::from_min_max(
@@ -3048,31 +3059,33 @@ impl SubsectionTabsWidget {
                         }
                     }
                 }
-                SliderEvent::MovePinnedEarlier(idx) => {
-                    if let Some(item) = items.get(idx)
-                        && let Some(tid) = item.topic_root_id
+                SliderEvent::MovePinned { from, to } => {
+                    let id = |at: usize| items.get(at).and_then(|item| item.topic_root_id);
+                    let mut order: Vec<MsgId> = sorted
+                        .iter()
+                        .filter(|t| t.is_pinned)
+                        .map(|t| t.root_id)
+                        .collect();
+                    let place = |id: Option<MsgId>| order.iter().position(|&o| Some(o) == id);
+                    if let (Some(from), Some(to)) = (place(id(from)), place(id(to)))
+                        && backend
+                            .topic_menu(peer_id, order[from])
+                            .is_some_and(|menu| menu.can_pin)
                     {
-                        let mut pinned_order: Vec<MsgId> = sorted
-                            .iter()
-                            .filter(|t| t.is_pinned)
-                            .map(|t| t.root_id)
-                            .collect();
-                        if let Some(pos) = pinned_order.iter().position(|&id| id == tid)
-                            && pos > 0
-                        {
-                            pinned_order.swap(pos, pos - 1);
-                            let _ = backend.reorder_pinned_forum_topics(peer_id, &pinned_order);
-                            action = Some(HistorySectionAction::Toast(
-                                "Pinned topics reordered".to_owned(),
-                            ));
+                        let moved = order.remove(from);
+                        order.insert(to, moved);
+                        if let Err(raw) = backend.reorder_pinned_forum_topics(peer_id, &order) {
+                            let text = tg_app_core::user_error::toast_error("pin topic", &raw);
+                            action = Some(HistorySectionAction::Toast(text));
                         }
                     }
                 }
-                SliderEvent::TogglePin(idx) => {
-                    if let Some(item) = items.get(idx)
-                        && let Some(tid) = item.topic_root_id
-                    {
-                        let _ = backend.toggle_forum_topic_pin(peer_id, tid);
+                SliderEvent::Menu(idx) => {
+                    if let Some(topic_root_id) = items.get(idx).and_then(|i| i.topic_root_id) {
+                        action = Some(HistorySectionAction::OpenTopicMenu {
+                            peer_id,
+                            topic_root_id,
+                        });
                     }
                 }
             }
@@ -3642,9 +3655,11 @@ impl SubsectionTabsWidget {
                 continue;
             }
 
+            // Of the topic and not of its place: the tabs may move while one of them is pressed.
+            let of = (item.topic_root_id, item.sublist_peer_id);
             let resp = ui.interact(
                 visible_r,
-                Id::unique((id_salt, "tab", idx)),
+                Id::unique((id_salt, "tab", of)),
                 Sense::click_and_drag(),
             );
             resp.widget_info(|| {
@@ -3652,7 +3667,31 @@ impl SubsectionTabsWidget {
             });
 
             // Handle horizontal/vertical drag-to-scroll when content overflows.
-            if resp.dragged() && max_scroll > 0.0 {
+            // A pinned tab moves among the pinned ones instead (`SubsectionSliderReorder`).
+            let moves = item.pinned && !item.is_all && first_pinned != last_pinned;
+            if moves && resp.dragged() {
+                any_dragged = true;
+                self.drag_scroll_active = true;
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            } else if moves && resp.drag_stopped() {
+                let start = if vertical {
+                    scroll_rect.top()
+                } else {
+                    scroll_rect.left()
+                };
+                let at = resp.interact_pointer_pos().map(|pos| {
+                    let along = if vertical { pos.y } else { pos.x };
+                    along - start + self.scroll_offset
+                });
+                let to = at.and_then(|at| {
+                    (first_pinned?..=last_pinned?)
+                        .find(|&i| at < measured[i].start + measured[i].extent)
+                        .or(last_pinned)
+                });
+                if let Some(to) = to.filter(|&to| to != idx) {
+                    event = Some(SliderEvent::MovePinned { from: idx, to });
+                }
+            } else if resp.dragged() && max_scroll > 0.0 {
                 any_dragged = true;
                 let delta = if vertical {
                     resp.drag_delta().y
@@ -3868,11 +3907,7 @@ impl SubsectionTabsWidget {
             if resp.clicked() && !self.drag_scroll_active {
                 event = Some(SliderEvent::Activate(idx));
             } else if resp.secondary_clicked() {
-                if item.pinned {
-                    event = Some(SliderEvent::MovePinnedEarlier(idx));
-                } else if item.topic_root_id.is_some() {
-                    event = Some(SliderEvent::TogglePin(idx));
-                }
+                event = Some(SliderEvent::Menu(idx));
             }
         }
 
@@ -4095,8 +4130,13 @@ impl SubsectionTabsWidget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SliderEvent {
     Activate(usize),
-    MovePinnedEarlier(usize),
-    TogglePin(usize),
+    /// The menu of a tab.
+    Menu(usize),
+    /// A pinned tab was dropped on the place of another one.
+    MovePinned {
+        from: usize,
+        to: usize,
+    },
 }
 
 // ---------------------------------------------------------------------------

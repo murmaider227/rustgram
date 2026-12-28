@@ -125,16 +125,22 @@ pub fn content_from_processing(settings: &Settings, state: &ProcessingState) -> 
 
     match state.step {
         Step::Initializing => {
-            push_main(&mut result.rows, "Initializing...");
+            push_main(
+                &mut result.rows,
+                &tg_lang::tr::lng_export_state_initializing(),
+            );
         }
         Step::DialogsList => {
-            push_main(&mut result.rows, "Processing chats...");
+            push_main(
+                &mut result.rows,
+                &tg_lang::tr::lng_export_state_chats_list(),
+            );
         }
         Step::PersonalInfo => {
-            push_main(&mut result.rows, "Account information");
+            push_main(&mut result.rows, &tg_lang::tr::lng_export_option_info());
         }
         Step::Userpics => {
-            push_main(&mut result.rows, "Profile photos");
+            push_main(&mut result.rows, &tg_lang::tr::lng_export_state_userpics());
             push_bytes(
                 &mut result.rows,
                 format!("userpic{}", state.entity_index),
@@ -143,10 +149,10 @@ pub fn content_from_processing(settings: &Settings, state: &ProcessingState) -> 
             );
         }
         Step::Contacts => {
-            push_main(&mut result.rows, "Contacts list");
+            push_main(&mut result.rows, &tg_lang::tr::lng_export_option_contacts());
         }
         Step::Stories => {
-            push_main(&mut result.rows, "Story archive");
+            push_main(&mut result.rows, &tg_lang::tr::lng_export_option_stories());
             push_bytes(
                 &mut result.rows,
                 format!("story{}", state.entity_index),
@@ -155,7 +161,10 @@ pub fn content_from_processing(settings: &Settings, state: &ProcessingState) -> 
             );
         }
         Step::ProfileMusic => {
-            push_main(&mut result.rows, "Music on Profiles");
+            push_main(
+                &mut result.rows,
+                &tg_lang::tr::lng_export_option_profile_music(),
+            );
             push_bytes(
                 &mut result.rows,
                 format!("music{}", state.entity_index),
@@ -164,23 +173,23 @@ pub fn content_from_processing(settings: &Settings, state: &ProcessingState) -> 
             );
         }
         Step::Sessions => {
-            push_main(&mut result.rows, "Active sessions");
+            push_main(&mut result.rows, &tg_lang::tr::lng_export_option_sessions());
         }
         Step::OtherData => {
-            push_main(&mut result.rows, "Miscellaneous data");
+            push_main(&mut result.rows, &tg_lang::tr::lng_export_option_other());
         }
         Step::Dialogs => {
             if state.entity_count > 1 {
-                push_main(&mut result.rows, "Chats");
+                push_main(&mut result.rows, &tg_lang::tr::lng_export_state_chats());
             }
             let chat_label = if state.entity_name.is_empty() {
-                "Deleted Account".to_owned()
+                tg_lang::tr::lng_deleted()
             } else {
                 match state.entity_type {
                     EntityType::Chat => state.entity_name.clone(),
-                    EntityType::SavedMessages => "Saved Messages".to_owned(),
-                    EntityType::RepliesMessages => "Replies".to_owned(),
-                    EntityType::VerifyCodes => "Verification Codes".to_owned(),
+                    EntityType::SavedMessages => tg_lang::tr::lng_saved_messages(),
+                    EntityType::RepliesMessages => tg_lang::tr::lng_replies_messages(),
+                    EntityType::VerifyCodes => tg_lang::tr::lng_verification_codes(),
                     EntityType::Topic | EntityType::Other => state.entity_name.clone(),
                 }
             };
@@ -210,9 +219,9 @@ pub fn content_from_processing(settings: &Settings, state: &ProcessingState) -> 
             );
         }
         Step::Topic => {
-            push_main(&mut result.rows, "Chats");
+            push_main(&mut result.rows, &tg_lang::tr::lng_export_state_chats());
             let topic_label = if state.entity_name.is_empty() {
-                "Deleted Account".to_owned()
+                tg_lang::tr::lng_deleted()
             } else {
                 state.entity_name.clone()
             };
@@ -258,7 +267,7 @@ pub fn content_from_finished(state: &FinishedState) -> Content {
         rows: vec![
             ContentRow {
                 id: DONE_ID.to_owned(),
-                label: "Data export completed.".to_owned(),
+                label: tg_lang::tr::lng_export_finished(),
                 info: String::new(),
                 progress: 1.0,
                 random_id: 0,

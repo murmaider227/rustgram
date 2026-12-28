@@ -58,7 +58,7 @@ use tg_app_core::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, AdminLogFilterFlags, CreatePollRequest,
     DraftPage, FORUM_GENERAL_TOPIC_ID, FORUM_TOPIC_ICON_COLORS, ForumTopic, ForumTopicIconEntry,
     ForwardOptions, POLL_MAX_OPTIONS, ReplyQuote, SavedSublist, ScheduleTarget, ThreadKey,
-    default_forum_topic_icons, validate_create_poll,
+    TopicMenu, default_forum_topic_icons, validate_create_poll,
 };
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_session::LaneRequest;
@@ -185,7 +185,7 @@ fn admin_log_name((peer_id, key): &(PeerId, AdminLogCacheKey)) -> String {
 mod list_pages;
 #[path = "place_pages.rs"]
 mod place_pages;
-pub(crate) use list_pages::{lists_skipped, message_edited, topic_changed};
+pub(crate) use list_pages::{group_muted, lists_skipped, message_edited, topic_changed};
 pub(crate) use place_pages::{message_added, message_deleted, message_unheard, messages_skipped};
 use tg_app_core::history::places::PageAt;
 
@@ -737,7 +737,7 @@ impl LiveSession {
         true
     }
 
-    fn known_topics(&self, peer_id: PeerId) -> Vec<ForumTopic> {
+    pub(crate) fn known_topics(&self, peer_id: PeerId) -> Vec<ForumTopic> {
         let state = sections_state_for(self);
         let known = state.lock().ok();
         known
@@ -981,6 +981,58 @@ impl LiveSession {
         write_session(self, |session| {
             session.ensure_forum(to_data_peer(peer_id)).begin_reload();
         });
+    }
+
+    /// Shows the topics of a group again after something about them changed here.
+    pub(crate) fn topics_changed(&self, peer_id: PeerId) {
+        if !self.known_topics(peer_id).is_empty() {
+            self.sync_forum_topics_cache(peer_id, now_unix_i32());
+        }
+    }
+
+    /// What the menu of a topic offers (`ForumTopic::canEdit` and its neighbours in
+    /// `data/data_forum_topic.cpp`).
+    pub(crate) fn topic_menu_live(&self, peer_id: PeerId, topic: MsgId) -> Option<TopicMenu> {
+        let limit = self.cache.lock().map_or(0, |c| c.topics_pinned_limit);
+        let own_only = self.has_own_messages_only(peer_id, topic);
+        let now = now_unix_i32();
+        read_session(self, |session| {
+            let data_peer = to_data_peer(peer_id);
+            let data = session.forum_topic(data_peer, to_data_msg(topic))?;
+            let peer = session.peer(data_peer)?;
+            let manages = peer.can_manage_topics();
+            let is_bot = matches!(peer, tg_data::Peer::User(_));
+            let can_edit = data.my || manages;
+            let is_general = topic == FORUM_GENERAL_TOPIC_ID;
+            let deletes = is_bot
+                || matches!(peer, tg_data::Peer::Channel(c) if c.can_delete_messages())
+                || (data.my && own_only);
+            let username = crate::convert::peer_primary_username(peer);
+            let own = data.notify.mute_until;
+            let group = || {
+                let until = peer.common().notify.mute_until.filter(|&until| until > now);
+                let muted = session.history(data_peer).is_some_and(|h| h.muted);
+                until.or(muted.then_some(i32::MAX))
+            };
+            Some(TopicMenu {
+                can_edit,
+                can_close: can_edit && !is_bot,
+                can_pin: manages,
+                can_delete: !is_general && deletes,
+                pinned_limit: if limit == 0 {
+                    crate::app_config::TOPICS_PINNED_LIMIT
+                } else {
+                    limit
+                },
+                link: (!is_bot).then(|| match &username {
+                    Some(name) => format!("https://t.me/{name}/{}", topic.0),
+                    None => format!("https://t.me/c/{}/{}", peer_id.bare(), topic.0),
+                }),
+                is_public: username.is_some(),
+                mute_until: own.map_or_else(group, |until| (until > now).then_some(until)),
+                last_message: from_data_msg(data.last_known_server_msg_id),
+            })
+        })
     }
 
     #[cfg(test)]
@@ -1799,13 +1851,13 @@ impl LiveSession {
             let fut = async move {
                 let mut pages = Vec::new();
                 for _ in 0..tg_api::forum::MAX_DELETE_TOPIC_HISTORY_LOOPS {
-                    let tl_enums::messages::AffectedHistory::AffectedHistory(aff) = rpc
-                        .invoke(&tl_fns::messages::DeleteTopicHistory {
-                            peer: peer.clone(),
-                            top_msg_id: data_topic_id.as_i32().unwrap_or(0),
-                        })
-                        .await
-                        .map_err(tg_api::ApiError::from)?;
+                    // The server deletes a part each time: a long topic takes as long as it takes.
+                    let request = tl_fns::messages::DeleteTopicHistory {
+                        peer: peer.clone(),
+                        top_msg_id: data_topic_id.as_i32().unwrap_or(0),
+                    };
+                    let part = with_rpc_timeout(SECTIONS_RPC_TIMEOUT, rpc.invoke(&request));
+                    let tl_enums::messages::AffectedHistory::AffectedHistory(aff) = part.await?;
                     // Ported from `PeerMenuDeleteTopic` (`window/window_peer_menu.cpp:2325-2341`)
                     // and `ApiWrap::applyAffectedHistory` (`apiwrap.cpp:2338-2348`): feed each
                     // page's `(pts, pts_count)` into `SessionActor`'s single `UpdatesHandler`.
@@ -1822,13 +1874,9 @@ impl LiveSession {
                     let mut session = session_arc.write().await;
                     session.delete_forum_topic(data_peer, data_topic_id, false);
                 }
-                Ok::<_, tg_api::ApiError>(pages)
+                Ok::<_, String>(pages)
             };
-            match tokio::time::timeout(SECTIONS_RPC_TIMEOUT, fut).await {
-                Ok(Ok(pages)) => Ok(pages),
-                Ok(Err(err)) => Err(err.to_string()),
-                Err(_) => Err("RPC timed out".to_owned()),
-            }
+            fut.await
         })?;
         let last_pts = pages.last().map_or(0, |a| a.pts);
 
@@ -4991,7 +5039,10 @@ fn forum_topic_from_data(
         is_general: root_id == FORUM_GENERAL_TOPIC_ID,
         is_pinned: topic.pinned,
         is_closed: topic.closed,
-        muted: topic.notify.is_muted(now),
+        muted: match topic.notify.mute_until {
+            Some(until) => until > now,
+            None => session.history(data_peer).is_some_and(|h| h.muted),
+        },
         unread_count: topic.unread_count.unwrap_or(0).max(0) as u32,
         unread_mentions: topic.unread_mentions_count.max(0) as u32,
         last_sender,

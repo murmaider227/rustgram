@@ -112,10 +112,8 @@ impl HistoryWidget {
         self.sent_or_not.next_check = now_secs + DOUBT_CHECK_SECS;
         if backend.draft_may_be_sent(thread) {
             self.sent_or_not.told = true;
-            self.status_toast = Some((
-                user_error::DRAFT_MAY_BE_SENT.to_owned(),
-                now_secs + DOUBT_SECS,
-            ));
+            let note = user_error::DRAFT_MAY_BE_SENT.to_owned();
+            self.status_toast.show(note, DOUBT_SECS, now_secs);
         }
     }
 
@@ -165,8 +163,12 @@ impl HistoryWidget {
             }
         }
         for failure in backend.take_background_failures() {
-            let error = user_error::background_failure(&failure);
-            self.show_user_error(error, now_secs);
+            match user_error::background_failure(&failure) {
+                UserFacingError::Toast(text) if failure.is_payment() => {
+                    self.show_payment_toast(text, now_secs);
+                }
+                error => self.show_user_error(error, now_secs),
+            }
         }
         self.give_back_submitted(backend);
         if self.rich_editor.is_none()

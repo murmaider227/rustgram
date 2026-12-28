@@ -81,6 +81,9 @@ pub struct Session {
     /// (`_messagesWithPeer` in `data/data_session.h` / `data/data_session.cpp:6145-6282`).
     /// Messages the server does not have: deleted, or never there.
     missing_messages: std::collections::HashSet<FullMsgId>,
+    /// Stars of this account the server does not know of yet, by post
+    /// (`MessageReactions::localPaidCount`).
+    local_stars: FxHashMap<FullMsgId, i32>,
     messages_with_peer: FxHashMap<PeerId, Vec<FullMsgId>>,
     contacts_loaded: bool,
     histories: FxHashMap<PeerId, History>,
@@ -196,6 +199,7 @@ impl Session {
             photos: FxHashMap::default(),
             access_hashes: FxHashMap::default(),
             missing_messages: std::collections::HashSet::new(),
+            local_stars: FxHashMap::default(),
             messages_with_peer: FxHashMap::default(),
             contacts_loaded: false,
             histories: FxHashMap::default(),
@@ -327,7 +331,16 @@ impl Session {
                 None
             }
         });
+        let reasons_before = self
+            .peers
+            .get(&peer_id)
+            .map(|prev| prev.common().unavailable_reasons.clone())
+            .unwrap_or_default();
+        let reasons_changed = reasons_before != peer.common().unavailable_reasons;
         self.peers.insert(peer_id, peer);
+        if reasons_changed {
+            self.restrict_chat_again(peer_id);
+        }
         if let Some(letters) = old_letters {
             self.changes.name_updated(peer_id, letters);
         }
@@ -1573,14 +1586,31 @@ impl Session {
         true
     }
 
+    /// Adds Stars to a post that the server does not know of yet, or takes them away again.
+    pub fn add_local_stars(&mut self, id: FullMsgId, stars: i32) {
+        let now = self.local_stars(id).saturating_add(stars);
+        if now > 0 {
+            self.local_stars.insert(id, now);
+        } else {
+            self.local_stars.remove(&id);
+        }
+    }
+
+    /// The Stars of [`Self::add_local_stars`].
+    #[must_use]
+    pub fn local_stars(&self, id: FullMsgId) -> i32 {
+        self.local_stars.get(&id).copied().unwrap_or(0)
+    }
+
     /// Updates a message's reactions summary and keeps `HAS_UNREAD_REACTION` and
     /// `history.unread_reactions_count` in sync
     /// (`history/history_item.cpp:5566-5583`, `HistoryItem::updateReactions`).
     pub fn update_message_reactions(
         &mut self,
         id: FullMsgId,
-        reactions: MessageReactionsSummary,
+        mut reactions: MessageReactionsSummary,
     ) -> bool {
+        let own = self.self_peer_id();
         let has_unread = reactions.recent_reactors.iter().any(|r| r.unread);
         let Some(msg) = self.messages.get_mut(&id) else {
             // The number of unread reactions may have changed (`api/api_updates.cpp`,
@@ -1594,6 +1624,7 @@ impl Session {
             }
             return false;
         };
+        reactions.keep_own_stars(&msg.reactions.take().unwrap_or_default(), own);
         let had_unread = msg.has_unread_reaction();
         msg.flags
             .set(MessageFlags::CAN_VIEW_REACTIONS, reactions.can_see_list);
@@ -1727,6 +1758,12 @@ impl Session {
                 }
                 self.changes
                     .message_updated(full_id, MessageUpdateFlags::DESTROYED);
+            }
+            // A topic goes with its first message: the server is asked whether it is still there.
+            if msg_id != crate::forum::FORUM_GENERAL_TOPIC_ID
+                && self.forum_topic(peer_id, msg_id).is_some()
+            {
+                self.request_topic(peer_id, msg_id);
             }
             if let Some(history) = self.histories.get_mut(&peer_id) {
                 history.loaded_ranges.remove_one(msg_id, false);
@@ -2838,6 +2875,28 @@ impl Session {
     #[must_use]
     pub fn is_missing(&self, id: FullMsgId) -> bool {
         self.missing_messages.contains(&id) && !self.messages.contains_key(&id)
+    }
+
+    /// Mutes a topic until `until`; `None`: it has no settings of its own.
+    pub fn set_topic_muted(
+        &mut self,
+        peer_id: PeerId,
+        root_id: MsgId,
+        until: Option<TimeId>,
+        muted: bool,
+    ) {
+        let Some(topic) = self
+            .forums
+            .get_mut(&peer_id)
+            .and_then(|forum| forum.topics.get_mut(&root_id))
+        else {
+            return;
+        };
+        topic.notify.mute_until = until;
+        topic.muted = muted;
+        self.topics_counted(peer_id);
+        self.changes
+            .topic_updated(peer_id, root_id, TopicUpdateFlags::NOTIFICATIONS);
     }
 
     /// Removes a deleted forum topic from `peer_id` and emits [`TopicUpdateFlags::DESTROYED`].

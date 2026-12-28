@@ -330,7 +330,7 @@ pub fn parse_paid_reaction_privacy(
 
 /// Converts [`PaidReactionPrivacy`] to TL `PaidReactionPrivacy`, matching
 /// `PaidReactionShownPeerToTL` (`data/data_message_reactions.cpp:165-176`).
-fn paid_reaction_privacy_to_tl(
+pub(crate) fn paid_reaction_privacy_to_tl(
     live: &LiveSession,
     privacy: PaidReactionPrivacy,
 ) -> Result<tl_enums::PaidReactionPrivacy, String> {
@@ -1397,6 +1397,16 @@ impl LiveSession {
         }
     }
 
+    /// As whom paid reactions are sent, when the server told it
+    /// (`GlobalPrivacy::paidReactionShownPeerCurrent`). Asks nothing.
+    pub(crate) fn known_paid_reaction_privacy(&self) -> Option<PaidReactionPrivacy> {
+        let state = state_for_live(self);
+        let known = state.lock().unwrap_or_else(|e| e.into_inner());
+        known
+            .paid_reaction_privacy_loaded
+            .then_some(known.paid_reaction_privacy)
+    }
+
     /// `messages.getPaidReactionPrivacy` — fetches account-wide default paid-reaction
     /// privacy (`api/api_global_privacy.cpp:177-194`), routing returned `Updates` through
     /// `SessionRuntime::apply_updates_blocking` and caching `Update::PaidReactionPrivacy`.
@@ -1416,15 +1426,58 @@ impl LiveSession {
             .apply_updates_blocking(updates)
             .map_err(|e| format!("failed to apply messages.getPaidReactionPrivacy updates: {e}"))?;
 
-        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(privacy) = parsed {
-            g.paid_reaction_privacy = privacy;
-        }
-        g.paid_reaction_privacy_loaded = true;
-        let current = g.paid_reaction_privacy;
-        drop(g);
+        // An answer without it is no answer: it is asked for again, and nobody guesses meanwhile.
+        let privacy = parsed.ok_or_else(|| "The server did not say who is seen.".to_owned())?;
+        self.set_paid_reaction_privacy(privacy);
         self.bridge_state().notify_ui();
-        Ok(current)
+        Ok(privacy)
+    }
+
+    /// `GlobalPrivacy::updatePaidReactionShownPeer`.
+    fn set_paid_reaction_privacy(&self, privacy: PaidReactionPrivacy) {
+        let state = state_for_live(self);
+        let mut known = state.lock().unwrap_or_else(|e| e.into_inner());
+        known.paid_reaction_privacy = privacy;
+        known.paid_reaction_privacy_loaded = true;
+    }
+
+    /// `GlobalPrivacy::loadPaidReactionShownPeer`, in the background.
+    pub(crate) fn ask_paid_reaction_privacy(&self) {
+        if self.known_paid_reaction_privacy().is_none() {
+            self.load_later("paid privacy".to_owned(), |live| {
+                live.paid_reaction_privacy_live(false).map(|_| ())
+            });
+        }
+    }
+
+    /// Stars were sent as `sent`: the next ones are seen so too. When the answer does not say it,
+    /// only "anonymous" is taken over: nobody is shown by a guess.
+    pub(crate) fn paid_reactions_sent_as(
+        &self,
+        sent: Option<PaidReactionPrivacy>,
+        answer: Option<&tl_enums::Updates>,
+    ) {
+        let own = read_session(self, |s| DataPeerId::from_user(s.self_user_id()));
+        let told = answer.and_then(|updates| extract_paid_reaction_privacy(own, updates));
+        let hidden = sent.filter(|sent| *sent == PaidReactionPrivacy::Anonymous);
+        if let Some(privacy) = told.or(hidden) {
+            self.set_paid_reaction_privacy(privacy);
+        }
+    }
+
+    /// The name on a message that the server has taken, or that is on its way there.
+    pub(crate) fn set_message_paid_reaction_privacy(
+        &self,
+        post: (PeerId, MsgId),
+        privacy: Option<PaidReactionPrivacy>,
+    ) {
+        let state = state_for_live(self);
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        let known = &mut g.message_paid_reaction_privacy;
+        match privacy {
+            Some(privacy) => known.insert(post, privacy),
+            None => known.remove(&post),
+        };
     }
 
     /// Returns the last toggled paid-reaction privacy for `(peer_id, msg_id)`, if any.
@@ -1449,22 +1502,21 @@ impl LiveSession {
         msg_id: MsgId,
         privacy: PaidReactionPrivacy,
     ) -> Result<bool, String> {
+        let post = (peer_id, msg_id);
+        if self.rename_after_payment(post, privacy) {
+            return Ok(true);
+        }
         let request = tl_fns::messages::TogglePaidReactionPrivacy {
             peer: resolve_input_peer(self, peer_id)?,
             msg_id: msg_id_to_i32(msg_id),
             r#private: paid_reaction_privacy_to_tl(self, privacy)?,
         };
         let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
-        let show = move |live: &Self, privacy: Option<PaidReactionPrivacy>| {
-            let state = state_for_live(live);
-            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-            let known = &mut g.message_paid_reaction_privacy;
-            match privacy {
-                Some(privacy) => known.insert((peer_id, msg_id), privacy),
-                None => known.remove(&(peer_id, msg_id)),
-            };
+        let show = move |live: &Self, privacy| {
+            live.set_message_paid_reaction_privacy(post, privacy);
         };
         let _click = self.chat_actions.click();
+        self.choose_paid_name(post, privacy);
         let before = self.cached_message_paid_reaction_privacy(peer_id, msg_id);
         let change = Change::new(
             Lane::Chat(id.peer),
@@ -1473,7 +1525,13 @@ impl LiveSession {
             move |live| show(live, before),
             move |live| async move {
                 match live.runtime().rpc().invoke(&request).await {
-                    Ok(true) => Ok(Answer::Done),
+                    Ok(true) => {
+                        let done = tokio::task::spawn_blocking(move || {
+                            live.paid_name_taken(post, privacy);
+                        });
+                        let _ = done.await;
+                        Ok(Answer::Done)
+                    }
                     Ok(false) => Err("The server did not change it.".to_owned()),
                     Err(error) => Err(error.to_string()),
                 }

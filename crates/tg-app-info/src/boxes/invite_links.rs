@@ -146,7 +146,7 @@ pub fn format_invite_link_status(link: &InviteLinkInfo, now: i32) -> String {
     } else if !expired && !link.revoked && usage_limit > 0 {
         format!("{usage_limit} can join")
     } else {
-        "No one joined yet".to_owned()
+        tg_lang::tr::lng_group_invite_no_joined()
     };
     parts.push(base);
 
@@ -155,7 +155,7 @@ pub fn format_invite_link_status(link: &InviteLinkInfo, now: i32) -> String {
         return parts.join(" · ");
     }
     if expired {
-        parts.push("Expired".to_owned());
+        parts.push(tg_lang::tr::lng_group_invite_link_expired());
         return parts.join(" · ");
     }
     if let Some(exp) = link.expire_date
@@ -616,11 +616,14 @@ impl EditInviteLinksBoxState {
                 let save_lbl = if form.editing_link.is_some() {
                     tr::lng_settings_save()
                 } else {
-                    "Create".to_owned()
+                    tg_lang::tr::lng_create_group_create()
                 };
                 BoxModal::new(id, title)
                     .width(st::box_wide_width.0 as f32 + 32.0)
-                    .with_left_button(BoxButton::default_btn("back_list", "Back"))
+                    .with_left_button(BoxButton::default_btn(
+                        "back_list",
+                        tg_lang::tr::lng_create_group_back(),
+                    ))
                     .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
                     .add_button(BoxButton::default_btn("save_link", save_lbl))
             }
@@ -632,10 +635,16 @@ impl EditInviteLinksBoxState {
                 };
                 let mut modal = BoxModal::new(id, heading)
                     .width(st::box_wide_width.0 as f32 + 32.0)
-                    .with_left_button(BoxButton::default_btn("back_list", "Back"))
+                    .with_left_button(BoxButton::default_btn(
+                        "back_list",
+                        tg_lang::tr::lng_create_group_back(),
+                    ))
                     .add_button(BoxButton::default_btn("close", tr::lng_close()));
                 if !link.revoked && !link.permanent {
-                    modal = modal.add_button(BoxButton::default_btn("edit_stats_link", "Edit"));
+                    modal = modal.add_button(BoxButton::default_btn(
+                        "edit_stats_link",
+                        tg_lang::tr::lng_proxy_menu_edit(),
+                    ));
                 }
                 modal
             }
@@ -717,7 +726,7 @@ impl EditInviteLinksBoxState {
                 if inline_action_pill(
                     ui,
                     "inv_copy_primary",
-                    "Copy Link",
+                    &tg_lang::tr::lng_group_invite_copy(),
                     colors.color("activeButtonBg"),
                     Color32::WHITE,
                 ) {
@@ -741,7 +750,7 @@ impl EditInviteLinksBoxState {
                 if inline_action_pill(
                     ui,
                     "inv_revoke_primary",
-                    "Revoke",
+                    &tg_lang::tr::lng_group_invite_context_revoke(),
                     colors.color("windowBgOver"),
                     colors.color("attentionButtonFg"),
                 ) {
@@ -909,7 +918,11 @@ impl EditInviteLinksBoxState {
             Pos2::new(right_x - 28.0, rect.center().y),
             Vec2::new(52.0, 26.0),
         );
-        let btn1_lbl = if is_revoked { "Delete" } else { "Revoke" };
+        let btn1_lbl = if is_revoked {
+            &tg_lang::tr::lng_box_delete()
+        } else {
+            &tg_lang::tr::lng_group_invite_context_revoke()
+        };
         let btn1_resp = ui.interact(
             btn1_rect,
             ui.make_persistent_id(("inv_row_act1", &link.link)),
@@ -969,7 +982,7 @@ impl EditInviteLinksBoxState {
             ui.painter().text(
                 edit_rect.center(),
                 Align2::CENTER_CENTER,
-                "Edit",
+                tg_lang::tr::lng_proxy_menu_edit(),
                 FontId::new(11.5, family_semibold()),
                 colors.color("windowActiveTextFg"),
             );
@@ -1050,7 +1063,7 @@ impl EditInviteLinksBoxState {
         InputField::single_line(
             "inv_editor_label",
             &mut form.title,
-            "Link Name (optional)",
+            &tg_lang::tr::lng_group_invite_label_header(),
             input_st,
         )
         .max_length(MAX_INVITE_LABEL_LEN)
@@ -1191,7 +1204,7 @@ impl EditInviteLinksBoxState {
             if inline_action_pill(
                 ui,
                 "inv_stats_copy",
-                "Copy Link",
+                &tg_lang::tr::lng_group_invite_copy(),
                 colors.color("activeButtonBg"),
                 Color32::WHITE,
             ) {
@@ -1206,7 +1219,7 @@ impl EditInviteLinksBoxState {
                 if inline_action_pill(
                     ui,
                     "inv_stats_revoke",
-                    "Revoke Link",
+                    &tg_lang::tr::lng_star_ref_revoke_title(),
                     colors.color("windowBgOver"),
                     colors.color("attentionButtonFg"),
                 ) {
@@ -1366,7 +1379,7 @@ fn render_importer_row(
         ui.painter().text(
             rej_rect.center(),
             Align2::CENTER_CENTER,
-            "Dismiss",
+            tg_lang::tr::lng_group_requests_dismiss(),
             FontId::new(11.0, family_semibold()),
             colors.color("attentionButtonFg"),
         );

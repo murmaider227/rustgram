@@ -50,7 +50,7 @@ impl ScreenSharePickerDialog {
         let mut close_now = false;
         let mut do_refresh = false;
 
-        egui::Window::new("Share Screen")
+        egui::Window::new(tg_lang::tr::lng_group_call_screen_share_start())
             .id(egui::Id::unique(id_salt))
             .collapsible(false)
             .resizable(false)
@@ -129,14 +129,17 @@ impl ScreenSharePickerDialog {
                             .and_then(|id| self.sources.iter().find(|s| s.id == id))
                             .cloned();
                         if ui
-                            .add_enabled(selected.is_some(), egui::Button::new("Share"))
+                            .add_enabled(
+                                selected.is_some(),
+                                egui::Button::new(tg_lang::tr::lng_iv_share()),
+                            )
                             .clicked()
                             && let Some(src) = selected
                         {
                             chosen = Some(src);
                             close_now = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                             close_now = true;
                         }
                     });

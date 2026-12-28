@@ -80,8 +80,9 @@ fn join_chat_channels_too_much_shows_limit_box_not_toast() {
 }
 
 #[test]
-fn unmapped_rpc_failure_in_any_toast_shows_only_the_error_type() {
+fn unmapped_rpc_failure_in_any_toast_shows_a_sentence() {
     let mut ctrl = controller();
     ctrl.show_toast("Could not frobnicate: RPC error 400: PEER_ID_INVALID");
-    assert_eq!(ctrl.layer_stack.toast_text(), Some("PEER_ID_INVALID"));
+    let shown = tg_app_core::user_error::server_refusal("PEER_ID_INVALID");
+    assert_eq!(ctrl.layer_stack.toast_text(), Some(shown.as_str()));
 }

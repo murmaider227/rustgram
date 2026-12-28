@@ -87,7 +87,7 @@ pub fn paint_todo_list_bubble(
 
     // Title
     let title_text = if todo.title.text.is_empty() {
-        "Checklist"
+        &tg_lang::tr::lng_todo_title()
     } else {
         todo.title.text.as_str()
     };
@@ -220,14 +220,16 @@ pub fn paint_todo_list_bubble(
             Id::unique(("tg_todo_edit", msg_id.0)),
             Sense::click(),
         );
-        edit_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Edit"));
+        edit_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, tg_lang::tr::lng_proxy_menu_edit())
+        });
         if edit_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         ui.painter().text(
             edit_rect.center(),
             Align2::CENTER_CENTER,
-            "Edit",
+            tg_lang::tr::lng_proxy_menu_edit(),
             FontId::proportional(11.5),
             accent,
         );
@@ -429,7 +431,7 @@ impl EditTodoListBoxState {
         let heading = if self.editing_msg_id.is_some() {
             "Edit Checklist"
         } else {
-            "New Checklist"
+            &tg_lang::tr::lng_todo_create_title()
         };
 
         egui::Window::new(heading)
@@ -440,7 +442,7 @@ impl EditTodoListBoxState {
             .fixed_size(Vec2::new(390.0, 440.0))
             .show(ui.ctx(), |ui| {
                 ui.label(
-                    egui::RichText::new("Title")
+                    egui::RichText::new(tg_lang::tr::lng_todo_create_title_placeholder())
                         .strong()
                         .color(colors.active_text_fg),
                 );
@@ -527,7 +529,7 @@ impl EditTodoListBoxState {
                         self.max_items.saturating_sub(filled_count)
                     )
                 } else {
-                    "You have added the maximum number of tasks.".to_owned()
+                    tg_lang::tr::lng_todo_create_maximum()
                 };
                 ui.label(
                     egui::RichText::new(limit_label)
@@ -538,7 +540,7 @@ impl EditTodoListBoxState {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("Settings")
+                    egui::RichText::new(tg_lang::tr::lng_menu_settings())
                         .strong()
                         .color(colors.active_text_fg),
                 );
@@ -555,13 +557,13 @@ impl EditTodoListBoxState {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         action = Some(EditTodoListBoxAction::Cancelled);
                     }
                     let submit_label = if self.editing_msg_id.is_some() {
-                        "Save"
+                        &tg_lang::tr::lng_settings_save()
                     } else {
-                        "Create"
+                        &tg_lang::tr::lng_create_group_create()
                     };
                     if ui.button(submit_label).clicked() {
                         match self.build_request() {
@@ -688,7 +690,7 @@ impl AddTodoListTasksBoxState {
         let is_filled = has_task(&self.new_tasks);
         let mut action =
             (over.back() && !is_filled).then_some(AddTodoListTasksBoxAction::Cancelled);
-        egui::Window::new("Add Tasks")
+        egui::Window::new(tg_lang::tr::lng_todo_add_title())
             .id(Id::unique("tg_add_todo_tasks_box"))
             .collapsible(false)
             .resizable(false)
@@ -731,10 +733,10 @@ impl AddTodoListTasksBoxState {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         action = Some(AddTodoListTasksBoxAction::Cancelled);
                     }
-                    if ui.button("Save").clicked() {
+                    if ui.button(tg_lang::tr::lng_settings_save()).clicked() {
                         match self.build_appended_items() {
                             Ok(items) => {
                                 self.error = None;

@@ -13,7 +13,7 @@ use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use tg_data::FullStoryId;
 use tg_media::image::prepare::blur;
 use tg_media::image::{ReadArgs, read_image};
-use tg_stories::{PlaybackStatus, TrackState};
+use tg_stories::{PlaybackStatus, Story, TrackState};
 use tg_video::streaming::RangeLoader;
 use tg_video::{
     DURATION_UNAVAILABLE, FfmpegStreamDecoder, FramePopOutcome, OutputPixelFormat, PlaybackMode,
@@ -361,6 +361,8 @@ pub struct StoryMediaCache {
     video_covers: HashMap<FullStoryId, TextureHandle>,
     active_video: Option<StoryVideoPlayback>,
     failed_ids: HashMap<FullStoryId, String>,
+    /// The photo or video each story had when it was seen last ([`tg_stories::StoryMedia::file_id`]).
+    files: HashMap<FullStoryId, Option<(bool, u64)>>,
     /// Where story videos play their sound (the app's mixer); `None` plays them silently.
     video_sound: Option<VideoSoundOutput>,
 }
@@ -399,6 +401,26 @@ impl StoryMediaCache {
     pub fn set_video_volume(&self, volume: f64) {
         if let Some(output) = &self.video_sound {
             output.set_volume(volume);
+        }
+    }
+
+    /// Forgets the picture of a story that got another one in an edit
+    /// (`Data::Story::applyFields`). Call it before the story is drawn.
+    pub fn follow_edits(&mut self, story: &Story) {
+        let (id, file) = (story.full_id(), story.media.file_id());
+        if self
+            .files
+            .insert(id, file)
+            .is_none_or(|before| before == file)
+        {
+            return;
+        }
+        self.photos.remove(&id);
+        self.blurred_photos.remove(&id);
+        self.video_covers.remove(&id);
+        self.failed_ids.remove(&id);
+        if self.active_video_mut(id).is_some() {
+            self.active_video = None;
         }
     }
 

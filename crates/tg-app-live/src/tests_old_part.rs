@@ -685,6 +685,53 @@ fn the_search_goes_on_in_the_old_group() {
     assert_eq!(third.ids, [old(146), old(145), old(144)]);
 }
 
+/// The list of chats finds the same as the search over the chat: the old group comes after.
+#[test]
+fn the_search_in_the_list_of_chats_goes_on_in_the_old_group() {
+    use tg_app_core::dialogs::backend::{DialogsBackend, SearchRequest};
+    let (_rpc, live, peer) = setup(5, true);
+    let search = |limit: usize| {
+        let request = SearchRequest {
+            query: "trip".to_owned(),
+            in_peer: Some(peer),
+            messages_limit: limit,
+            ..SearchRequest::default()
+        };
+        live.search_dialogs(&request)
+    };
+    wait_for("both groups", || search(20).messages.len() == 20);
+    let found = search(20);
+    assert_eq!(found.total_messages, 4 + 148);
+    assert!(found.has_more_messages);
+    assert!(found.messages.iter().all(|m| m.peer_id == peer));
+    let ids: Vec<_> = found.messages.iter().map(|m| m.msg_id).collect();
+    assert_eq!(ids[..5], [MsgId(5), MsgId(4), MsgId(3), MsgId(2), old(149)]);
+    // To the end.
+    wait_for("all", || !search(400).has_more_messages);
+    assert_eq!(search(400).messages.len(), 4 + 148);
+}
+
+/// What was written since is found when the same is looked for again.
+#[test]
+fn a_new_search_asks_the_server_again() {
+    use tg_app_core::dialogs::backend::{DialogsBackend, SearchRequest};
+    let (rpc, live, peer) = setup(5, true);
+    let request = SearchRequest {
+        query: "trip".to_owned(),
+        in_peer: Some(peer),
+        ..SearchRequest::default()
+    };
+    let found = || !live.search_dialogs(&request).messages.is_empty();
+    let asked = || rpc.calls::<tl_fns::messages::Search>().len();
+    wait_for("the messages", found);
+    let before = asked();
+    assert!(found());
+    assert_eq!(asked(), before, "a frame later: what is here is shown");
+    live.forget_found_in(peer);
+    wait_for("the messages again", found);
+    assert!(asked() > before);
+}
+
 #[test]
 fn pinned_messages_of_both_groups_are_listed_newest_first() {
     let (_rpc, live, peer) = setup(5, true);

@@ -545,10 +545,9 @@ impl QrStepState {
                                 "Passkey verified".to_owned(),
                                 Color32::from_rgb(0x1E, 0x82, 0x42),
                             ),
-                            PasskeyHybridQrStatus::Error(err) => (
-                                format!("{} ({err})", tr::lng_passkey_cable_error()),
-                                palette.attention_fg,
-                            ),
+                            PasskeyHybridQrStatus::Error(_) => {
+                                (tr::lng_passkey_cable_error(), palette.attention_fg)
+                            }
                         };
                         ui.add(
                             egui::Label::new(

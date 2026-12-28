@@ -485,7 +485,7 @@ pub trait BotsBackend: Send {
     /// # Errors
     /// Returns a Telegram error tag (such as `"USER_BOT"` for broadcast channels) or message.
     fn start_bot(&mut self, _params: &StartBotParams) -> Result<BotChatMessage, String> {
-        Err("start_bot is not supported by this backend".to_owned())
+        Err("This is not available.".to_owned())
     }
 
     /// Verifies an OAuth / URL login emoji match code via `messages.checkUrlAuthMatchCode`.
@@ -499,7 +499,7 @@ pub trait BotsBackend: Send {
         _url: &str,
         _match_code: &str,
     ) -> Result<UrlAuthMatchCodeResult, String> {
-        Err("check_url_auth_match_code is not supported by this backend".to_owned())
+        Err("This is not available.".to_owned())
     }
 
     /// Fetches similar bot recommendations via `bots.getBotRecommendations`.

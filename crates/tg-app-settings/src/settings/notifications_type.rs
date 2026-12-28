@@ -377,7 +377,10 @@ fn delete_link(ui: &Ui, row: Rect, enabled: bool, colors: &dyn Colors) -> bool {
 fn choose_file(toast: &mut Option<String>) -> Option<(String, Vec<u8>)> {
     let path = rfd::FileDialog::new()
         .set_title(tr::lng_ringtones_box_upload_choose())
-        .add_filter("Audio files", &["mp3", "ogg", "opus", "wav"])
+        .add_filter(
+            tg_lang::tr::lng_media_type_songs(),
+            &["mp3", "ogg", "opus", "wav"],
+        )
         .pick_file()?;
     match std::fs::read(&path) {
         Ok(bytes) if bytes.len() > DEFAULT_RINGTONE_MAX_SIZE => {

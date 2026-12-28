@@ -746,6 +746,7 @@ fn wp71_delete_participant_reactions_strips_only_target_participant_in_target_pe
         s.update_message_reactions(
             msg_only_target,
             MessageReactionsSummary {
+                top_paid: Vec::new(),
                 results: vec![MessageReactionCount {
                     id: ReactionId::Emoji("👍".to_owned()),
                     count: 1,
@@ -775,6 +776,7 @@ fn wp71_delete_participant_reactions_strips_only_target_participant_in_target_pe
         s.update_message_reactions(
             msg_mixed,
             MessageReactionsSummary {
+                top_paid: Vec::new(),
                 results: vec![
                     MessageReactionCount {
                         id: ReactionId::Emoji("👍".to_owned()),
@@ -827,6 +829,7 @@ fn wp71_delete_participant_reactions_strips_only_target_participant_in_target_pe
         s.update_message_reactions(
             msg_other_chat,
             MessageReactionsSummary {
+                top_paid: Vec::new(),
                 results: vec![MessageReactionCount {
                     id: ReactionId::Emoji("❤️".to_owned()),
                     count: 1,
@@ -1266,6 +1269,7 @@ fn wp71_visible_messages_reactions_poll_triggers_get_messages_reactions_with_20s
         s.update_message_reactions(
             full_10,
             MessageReactionsSummary {
+                top_paid: Vec::new(),
                 results: vec![MessageReactionCount {
                     id: ReactionId::Emoji("👍".to_owned()),
                     count: 1,
@@ -1298,6 +1302,7 @@ fn wp71_visible_messages_reactions_poll_triggers_get_messages_reactions_with_20s
         s.update_message_reactions(
             full_user_20,
             MessageReactionsSummary {
+                top_paid: Vec::new(),
                 results: vec![MessageReactionCount {
                     id: ReactionId::Emoji("🔥".to_owned()),
                     count: 1,

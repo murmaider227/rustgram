@@ -490,8 +490,14 @@ impl PeerQrBoxState {
     pub fn to_modal(&self, id: &str) -> BoxModal {
         let mut modal = BoxModal::new(id, "QR Code")
             .width(st::box_wide_width.0 as f32)
-            .with_left_button(BoxButton::default_btn("share_qr", "Share"))
-            .add_button(BoxButton::default_btn("copy_qr_link", "Copy Link"))
+            .with_left_button(BoxButton::default_btn(
+                "share_qr",
+                tg_lang::tr::lng_iv_share(),
+            ))
+            .add_button(BoxButton::default_btn(
+                "copy_qr_link",
+                tg_lang::tr::lng_group_invite_copy(),
+            ))
             .add_button(BoxButton::default_btn("close", tr::lng_close()));
         modal.max_content_height = 510.0;
         modal

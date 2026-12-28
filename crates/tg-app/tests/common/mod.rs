@@ -62,6 +62,7 @@ static INIT_ENV: Once = Once::new();
 /// Ensures headless environment variables are set before constructing any app state.
 pub fn init_headless_env() {
     INIT_ENV.call_once(|| {
+        tg_app_core::core_types::drawing_thread::refuse_waits();
         // SAFETY: Called once before spawning any test audio streams; prevents `cpal` hardware init.
         unsafe {
             std::env::set_var("RUSTGRAM_HEADLESS_AUDIO", "1");
@@ -70,6 +71,16 @@ pub fn init_headless_env() {
         // machine's time zone.
         tg_history::datetime::set_utc_offset_override(Some(0));
     });
+}
+
+/// A session as the app has it, in a program whose window waits for nothing: a frame that waits for
+/// a request fails the test (`drawing_thread::refuse_waits`).
+pub fn live_session(
+    runtime: Arc<tg_session::SessionRuntime<tg_app::live::ErasedRpcClient>>,
+    session_id: u64,
+) -> tg_app::live::LiveSession {
+    init_headless_env();
+    tg_app::live::LiveSession::new(runtime, session_id)
 }
 
 /// Applies deterministic `egui` style knobs (zero built-in animation time, no cursor blink,
@@ -280,6 +291,7 @@ pub fn build_widget_harness<S>(
                 if delta_secs > 0.0 {
                     tg_app::clock::advance_test_now(Duration::from_secs_f64(delta_secs));
                 }
+                let _draws = tg_app_core::core_types::drawing_thread::draws();
                 render(ui, st);
             },
             state,

@@ -517,12 +517,13 @@ fn a11y_history_header_and_compose_buttons_by_label() {
         &mut harness,
         DEFAULT_MAX_FRAMES,
         "clicking history header 'Search in chat' button via AccessKit must open chat search",
+        // With the list of chats beside the chat, its results are there (`Dialogs::Widget`).
         |h| {
             h.state_mut()
                 .controller
                 .main_widget_mut()
-                .history_mut()
-                .is_chat_search_open()
+                .dialogs_mut()
+                .searches_in_chat()
         },
     );
 }

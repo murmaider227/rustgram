@@ -175,7 +175,7 @@ impl HistoryWidget {
         let sure = super::compose_boxes::show_question(
             ui,
             &text,
-            (&tr::lng_record_lock_discard(), "Cancel"),
+            (&tr::lng_record_lock_discard(), &tg_lang::tr::lng_cancel()),
             &HistoryColors::from_palette(palette),
         )?;
         if sure {

@@ -126,6 +126,10 @@ pub enum SettingsIconKind {
     Folder,
     /// Manage local storage (`menuIconStorage`).
     LocalStorage,
+    /// Windows Hello (`menuIconWinHello`).
+    WinHello,
+    /// The time until the program locks itself (`menuIconTimer`).
+    AutoLock,
 }
 
 impl SettingsIconKind {
@@ -181,6 +185,8 @@ impl SettingsIconKind {
             Self::NameColor => st::menu_icon_change_colors,
             Self::Folder => st::menu_icon_show_in_folder,
             Self::LocalStorage => st::menu_icon_storage,
+            Self::WinHello => st::menu_icon_win_hello,
+            Self::AutoLock => st::menu_icon_timer,
         }
     }
 

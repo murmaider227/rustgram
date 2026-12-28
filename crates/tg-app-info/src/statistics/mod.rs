@@ -180,9 +180,7 @@ impl HasWork for StatisticsScreenHost {
         notes.extend(self.message_view.iter_mut().flat_map(HasWork::settle));
         notes.extend(self.boosts_view.iter_mut().flat_map(HasWork::settle));
         notes.extend(self.channel_earn_view.iter_mut().flat_map(HasWork::settle));
-        if let Some(view) = self.bot_earn_view.as_mut() {
-            notes.extend(view.withdrawal_prompt.settle());
-        }
+        notes.extend(self.bot_earn_view.iter_mut().flat_map(HasWork::settle));
         notes
     }
 }
@@ -621,7 +619,11 @@ impl StatisticsScreenHost {
                                                     now_ms,
                                                 ),
                                                 Err(err) => self.show_toast(
-                                                    format!("Failed to save XLSX: {err}"),
+                                                    tg_app_core::user_error::in_plain_words(
+                                                        &format!(
+                                                            "The file could not be saved: {err}"
+                                                        ),
+                                                    ),
                                                     now_ms,
                                                 ),
                                             }
@@ -1474,5 +1476,65 @@ mod tests {
             &ChartPalette::light(),
         );
         assert_eq!(empty.zoom_error.as_deref(), Some("No data"));
+    }
+
+    /// "Show more" under the Stars of a channel and of a bot (`AddCreditsHistoryList`).
+    #[test]
+    fn the_stars_history_goes_on_page_by_page() {
+        let backend = MockStatsBackend::new();
+        let palette = ChartPalette::light();
+        let first = |mut slice: tg_stats::EarnHistorySlice| {
+            slice.all_loaded = false;
+            slice.token = "stars 2".to_owned();
+            slice
+        };
+        let mut bundle = backend.channel_earn().unwrap();
+        bundle.credits_history = first(bundle.credits_history);
+        let shown = bundle.credits_history.list.len();
+        let mut channel = ChannelEarnView::new(bundle, &palette);
+        assert_eq!(channel.load_more_stars_history(&backend), None);
+        assert_eq!(channel.bundle.credits_history.list.len(), shown + 1);
+        assert!(channel.bundle.credits_history.all_loaded);
+
+        let mut bundle = backend.bot_earn().unwrap();
+        bundle.full_history = first(bundle.full_history);
+        bundle.in_history = first(bundle.in_history);
+        let (all, incoming) = (bundle.full_history.list.len(), bundle.in_history.list.len());
+        let mut bot = BotEarnView::new(bundle, &palette);
+        bot.history_tab = BotEarnHistoryTab::Incoming;
+        assert_eq!(bot.load_more_history(&backend), None);
+        assert_eq!(bot.active_history_entries().len(), incoming + 1);
+        assert_eq!(bot.active_history_entries()[incoming].id, "stars_in");
+        bot.history_tab = BotEarnHistoryTab::All;
+        assert_eq!(bot.active_history_entries().len(), all, "its own list");
+        bot.load_more_history(&backend);
+        assert_eq!(bot.active_history_entries()[all].id, "stars_all");
+    }
+
+    /// The first page of the Stars did not come: its tab is there, and "Show more" asks again.
+    #[test]
+    fn a_history_that_did_not_come_can_be_asked_for() {
+        let backend = MockStatsBackend::new();
+        let mut bundle = backend.channel_earn().unwrap();
+        assert!(!bundle.ton.first_history_slice.list.is_empty());
+        bundle.credits_history = tg_stats::EarnHistorySlice::default();
+        let mut view = ChannelEarnView::new(bundle, &ChartPalette::light());
+        assert!(view.has_both_histories());
+        view.history_tab = ChannelEarnHistoryTab::Stars;
+        assert_eq!(view.load_more_stars_history(&backend), None);
+        assert!(!view.bundle.credits_history.list.is_empty());
+    }
+
+    #[test]
+    fn people_on_later_pages_of_the_boosts_have_names() {
+        let backend = MockStatsBackend::new();
+        let mut view = BoostsView::new(backend.boost_status().unwrap());
+        view.active_tab = BoostsListTab::Boosts;
+        // The server names only the people of the page it sends.
+        view.bundle.users.retain(|id, _| *id < 1004);
+        assert_eq!(view.load_more(&backend), None);
+        let list = &view.bundle.status.first_slice_boosts.list;
+        let last = list.last().expect("a boost").user_id;
+        assert_eq!(view.bundle.users[&last].title, "Contributor Epsilon");
     }
 }

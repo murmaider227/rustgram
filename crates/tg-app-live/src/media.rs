@@ -25,8 +25,8 @@ use tg_api::convert::{
 use tg_app_core::core_types::drawing_thread;
 use tg_app_core::core_types::erased_rpc::ErasedRpcClient;
 use tg_audio::{
-    AudioDataSource, AudioError, AudioInput, AudioMsgId, AudioResult, AudioType, MediaKind,
-    PlaylistContext, PlaylistEntry, PlaylistProvider,
+    AudioDataSource, AudioDecoder, AudioError, AudioInput, AudioMsgId, AudioResult, AudioStream,
+    AudioType, BackgroundAudioStream, MediaKind, PlaylistContext, PlaylistEntry, PlaylistProvider,
 };
 use tg_crypto::random_u64;
 use tg_data::{
@@ -55,9 +55,9 @@ use tg_storage::streamed_downloader::{
     StreamedFileDownloader,
 };
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
-use tg_video::RangeLoader;
 use tg_video::error::StreamingError;
 use tg_video::streaming::cache::CacheKey;
+use tg_video::{RangeLoader, RangeReadSeek};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::RwLock;
 use tokio::task::AbortHandle;
@@ -2454,6 +2454,7 @@ impl<C: RpcClient + Clone + 'static> RangeLoader for TelegramRangeLoader<C> {
 
 /// [`tg_audio::AudioDataSource`] backed by `tg_data::Session` + `upload.getFile`
 /// (with optional resumable [`StreamedFileDownloader`] range storage via [`Self::with_storage_dir`]).
+#[derive(Clone)]
 pub struct LiveAudioDataSource<C: RpcClient + Clone + 'static> {
     rpc: C,
     handle: Handle,
@@ -2567,6 +2568,31 @@ impl<C: RpcClient + Clone + 'static> AudioDataSource for LiveAudioDataSource<C> 
         .map_err(|e| AudioError::SourceNotFound(e.to_string()))?;
 
         Ok(AudioInput::from_bytes(bytes, ext_hint))
+    }
+
+    /// The player asks for it on the thread that draws: only the background waits for the network,
+    /// and the track starts with its first part (as the voice messages of a chat do).
+    fn open_stream(&self, id: &AudioMsgId) -> AudioResult<Box<dyn AudioStream>> {
+        let resolved = self.resolve_audio_location(id)?;
+        let (source, id) = (self.clone(), *id);
+        let open = move || {
+            let input = if resolved.size > 0 {
+                let loader = Arc::new(source.open_range_loader(&id)?);
+                let reader = RangeReadSeek::new(loader)
+                    .map_err(|e| AudioError::SourceNotFound(e.to_string()))?;
+                AudioInput {
+                    reader: Box::new(reader),
+                    // With a length the decoder would read the end of the file first.
+                    byte_len: None,
+                    hint_ext: resolved.ext_hint,
+                }
+            } else {
+                source.open(&id)?
+            };
+            Ok(Box::new(AudioDecoder::open(input)?) as Box<dyn AudioStream>)
+        };
+        let stream = BackgroundAudioStream::spawn(Box::new(open), id.duration_ms)?;
+        Ok(Box::new(stream))
     }
 }
 

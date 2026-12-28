@@ -192,7 +192,7 @@ impl EmojiSetState {
                 if err.is_empty() {
                     "Download failed".to_owned()
                 } else {
-                    format!("Failed: {err}")
+                    crate::user_error::in_plain_words(&format!("Failed: {err}"))
                 }
             }
         }
@@ -512,7 +512,7 @@ impl EmojiSetsManager {
 
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Close").clicked() {
+                if ui.button(tg_lang::tr::lng_close()).clicked() {
                     action = Some(ManageEmojiSetsAction::Close);
                 }
             });

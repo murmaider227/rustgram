@@ -247,7 +247,7 @@ fn build_live_harness(self_premium: bool) -> TestLiveHarness {
         );
     });
 
-    let live = LiveSession::new(runtime, 1);
+    let live = crate::common::live_session(runtime, 1);
     TestLiveHarness {
         _rt: rt,
         rpc,
@@ -952,6 +952,7 @@ fn payments_backend_renamed_methods_invoke_live_rpcs() {
             recipient: "@jordan_demo".to_owned(),
             recipient_id: None,
             message: "Happy birthday!".to_owned(),
+            entities: Vec::new(),
             hide_name: false,
             include_upgrade: false,
             price: 25,

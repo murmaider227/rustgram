@@ -4,6 +4,8 @@
 //! Port origin: `payments/payments_checkout_process.h`, `payments/payments_form.h`,
 //! `api/api_credits.h`, `api/api_premium.h`, `passport/passport_form_controller.h`.
 
+use crate::info::backend::SharedMediaThumb;
+use crate::info::peer_gifts::GiftCost;
 use crate::stand_in::types::{MsgId, PeerId};
 use tg_data::TimeId;
 use tg_passport::types::{
@@ -173,6 +175,72 @@ pub enum ReceivedGiftAction {
     ToggleVisibility,
 }
 
+/// Somebody a gift can go to (`ChooseStarGiftRecipient`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GiftRecipient {
+    /// The person or channel.
+    pub peer_id: PeerId,
+    /// Its name.
+    pub name: String,
+    /// Its user name without `@`, for the search.
+    pub username: String,
+    /// The part of the list it stands in.
+    pub kind: GiftRecipientKind,
+}
+
+/// The parts of the list of recipients, in their order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GiftRecipientKind {
+    /// The account itself.
+    Own,
+    /// A contact.
+    Contact,
+    /// A channel that takes gifts (`stargiftsAvailable`) and belongs to somebody else.
+    Channel,
+}
+
+/// What the gift box has to know about whom it is for, and about the account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GiftBoxFacts {
+    /// The first name of the recipient, or the name of the channel.
+    pub short_name: String,
+    /// The recipient is a channel.
+    pub is_channel: bool,
+    /// The recipient takes a text with the gift (`StarGiftMessageAllowedValue`).
+    pub takes_text: bool,
+    /// The recipient takes no unlimited gifts (`DisallowedGiftType::Unlimited`).
+    pub no_unlimited: bool,
+    /// The recipient takes no limited gifts.
+    pub no_limited: bool,
+    /// The recipient takes no unique gifts.
+    pub no_unique: bool,
+    /// The first name of the account.
+    pub own_name: String,
+    /// The account has Premium.
+    pub am_premium: bool,
+    /// The own unique gifts that can go to somebody else (`MyUniqueGiftsSlice`).
+    pub my_unique: Vec<SavedStarGift>,
+    /// The longest text of a gift (`stargifts_message_length_max`).
+    pub text_limit: usize,
+}
+
+impl Default for GiftBoxFacts {
+    fn default() -> Self {
+        Self {
+            short_name: String::new(),
+            is_channel: false,
+            takes_text: true,
+            no_unlimited: false,
+            no_limited: false,
+            no_unique: false,
+            own_name: String::new(),
+            am_premium: false,
+            my_unique: Vec::new(),
+            text_limit: 255,
+        }
+    }
+}
+
 /// Bundle for the Star Gifts screen (`boxes/star_gift_box.cpp`).
 #[derive(Debug, Clone)]
 pub struct StarGiftsBundle {
@@ -188,6 +256,8 @@ pub struct StarGiftsBundle {
     pub catalog: Vec<CatalogGiftItem>,
     /// Received gifts owned by the current user.
     pub received: Vec<ReceivedGiftItem>,
+    /// The recipient and the account.
+    pub facts: GiftBoxFacts,
 }
 
 /// One Telegram Premium feature row (`settings_premium.cpp`).
@@ -311,6 +381,8 @@ pub struct GiftOrder {
     pub recipient_id: Option<PeerId>,
     /// The text sent with it.
     pub message: String,
+    /// Its formatting and custom emoji.
+    pub entities: Vec<tg_text::EntityInText>,
     /// The recipient's profile does not show who sent it.
     pub hide_name: bool,
     /// The upgrade is paid for too.
@@ -356,6 +428,12 @@ pub trait PaymentsBackend: Send {
 
     /// Loads a checkout invoice form by identifier.
     fn load_checkout_form(&self, invoice_id: &str) -> Result<CheckoutBundle, String>;
+
+    /// The picture of the product of an invoice that was loaded; `None` when it has none. Asks for
+    /// it in the background, again after a pause when it did not come.
+    fn invoice_photo(&self, _invoice_id: &str) -> Option<SharedMediaThumb> {
+        None
+    }
 
     /// Validates customer info and returns shipping options (if flexible).
     fn validate_requested_info(
@@ -413,6 +491,39 @@ pub trait PaymentsBackend: Send {
 
     /// Loads the Star Gifts catalog and user's received gifts.
     fn load_star_gifts(&self) -> Result<StarGiftsBundle, String>;
+
+    /// The list of recipients was opened: the contacts are asked for.
+    fn gift_recipients_opened(&mut self) {}
+
+    /// The account itself.
+    fn own_peer(&self) -> PeerId {
+        PeerId::ZERO
+    }
+
+    /// The name of `peer`, whether it is the account itself, and what the gift box has to know.
+    fn load_gift_facts(&self, _peer: PeerId) -> Result<(String, bool, GiftBoxFacts), String> {
+        Err("Gifts are not supported by this backend.".to_owned())
+    }
+
+    /// What it costs to give the own unique `gift` to `to`, from the payment form.
+    fn own_gift_cost(&mut self, _gift: &SavedStarGift, _to: PeerId) -> Result<GiftCost, String> {
+        Err("Gifts cannot be given away here.".to_owned())
+    }
+
+    /// Gives the own unique `gift` to `to` for the price that was shown.
+    fn give_own_gift(
+        &mut self,
+        _gift: &SavedStarGift,
+        _to: PeerId,
+        _cost: GiftCost,
+    ) -> Result<(), String> {
+        Err("Gifts cannot be given away here.".to_owned())
+    }
+
+    /// Who can get a gift, in the order of the list. Read at every frame: nothing is asked.
+    fn gift_recipients(&self) -> Vec<GiftRecipient> {
+        Vec::new()
+    }
 
     /// Sends a Star Gift (`payments.getPaymentForm` + `payments.sendStarsForm` when live), for the
     /// price in `order` only.
@@ -575,7 +686,7 @@ pub trait PassportBackend: Send {
         _file_type: FileType,
         _raw_bytes: &[u8],
     ) -> Result<PassportFile, String> {
-        Err("Passport file upload is not supported by this backend.".to_owned())
+        Err("Passport file upload is not available.".to_owned())
     }
 
     /// Saves edited fields and document scans for one Passport [`ValueType`].
@@ -593,7 +704,7 @@ pub trait PassportBackend: Send {
         _value_type: ValueType,
         _value: &str,
     ) -> Result<PassportVerificationChallenge, String> {
-        Err("Contact verification is not supported by this backend.".to_owned())
+        Err("Contact verification is not available.".to_owned())
     }
 
     /// Resends the Passport phone verification code via `auth.resendCode`.
@@ -602,7 +713,7 @@ pub trait PassportBackend: Send {
         _phone: &str,
         _phone_code_hash: &str,
     ) -> Result<PassportVerificationChallenge, String> {
-        Err("Phone code resend is not supported by this backend.".to_owned())
+        Err("Phone code resend is not available.".to_owned())
     }
 
     /// Submits a Passport phone (`account.verifyPhone`) or email (`account.verifyEmail`)
@@ -614,18 +725,18 @@ pub trait PassportBackend: Send {
         _phone_code_hash: Option<&str>,
         _code: &str,
     ) -> Result<PassportForm, String> {
-        Err("Contact verification confirmation is not supported by this backend.".to_owned())
+        Err("Contact verification confirmation is not available.".to_owned())
     }
 
     /// Deletes one or more stored Passport values (`account.deleteSecureValue`).
     fn delete_passport_values(&mut self, _types: &[ValueType]) -> Result<PassportForm, String> {
-        Err("Deleting Passport values is not supported by this backend.".to_owned())
+        Err("Deleting Passport values is not available.".to_owned())
     }
 
     /// Resets the Telegram Passport secret and wipes all stored Passport values
     /// (`FormController::resetSecret` + `account.deleteSecureValue`).
     fn reset_passport(&mut self, _password: &str) -> Result<PassportUnlockResult, String> {
-        Err("Resetting Telegram Passport is not supported by this backend.".to_owned())
+        Err("Resetting Telegram Passport is not available.".to_owned())
     }
 
     /// Loads or refreshes the country-to-preferred-language mapping via `help.getPassportConfig`

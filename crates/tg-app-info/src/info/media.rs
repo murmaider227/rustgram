@@ -587,7 +587,7 @@ fn tab_short_label(tab: SharedMediaTab) -> String {
         SharedMediaTab::Voice => tr::lng_media_type_audios()
             .split_whitespace()
             .next()
-            .unwrap_or("Voice")
+            .unwrap_or(&tg_lang::tr::lng_all_voice())
             .to_owned(),
         SharedMediaTab::Music => tr::lng_rights_chat_music(),
         SharedMediaTab::Gifs => tr::lng_media_type_gifs(),
@@ -659,14 +659,17 @@ fn render_photo_video_grid(
             ui.painter().rect_filled(lower, CornerRadius::same(4), dark);
             // `Overview::Layout::Photo` / `Video`: the thumbnail cropped to the square tile, the
             // blurred stripped preview while the full thumbnail downloads.
-            if let Some((texture, uv)) = shared_media_thumb_texture(ui.ctx(), id, &thumb_for(id)) {
+            let thumb = thumb_for(id);
+            if let Some((texture, uv)) = shared_media_thumb_texture(ui.ctx(), id, &thumb) {
                 ui.painter().add(
                     egui::epaint::RectShape::filled(tile_rect, CornerRadius::ZERO, Color32::WHITE)
                         .with_texture(texture, uv),
                 );
             }
 
-            if let Some(secs) = duration {
+            if matches!(thumb, SharedMediaThumb::Covered { .. }) {
+                paint_sensitive_tag(ui.painter(), tile_rect);
+            } else if let Some(secs) = duration {
                 let badge_rect = Rect::from_min_size(
                     Pos2::new(tile_rect.min.x + 5.0, tile_rect.min.y + 5.0),
                     Vec2::new(40.0, 17.0),
@@ -731,6 +734,21 @@ fn render_photo_video_grid(
         }
     }
     action
+}
+
+/// "18+" in the middle of a tile (`PaintSensitiveTag`, `overview/overview_layout.cpp`).
+fn paint_sensitive_tag(painter: &egui::Painter, tile: Rect) {
+    let font = tg_ui::fonts::font_id_from_style(st::semibold_font);
+    let galley = painter.layout_no_wrap(tr::lng_sensitive_tag(), font, Color32::WHITE);
+    // `st::paidTagPadding`, `st::radialBg`.
+    let plate = Rect::from_center_size(tile.center(), galley.size() + Vec2::new(32.0, 12.0));
+    let radius = (plate.height() / 2.0).round() as u8;
+    painter.rect_filled(
+        plate,
+        CornerRadius::same(radius),
+        Color32::from_black_alpha(0x56),
+    );
+    painter.galley(plate.min + Vec2::new(16.0, 6.0), galley, Color32::WHITE);
 }
 
 fn render_gif_grid(
@@ -1053,6 +1071,9 @@ pub(super) fn shared_media_thumb_texture(
     let (bytes, stripped) = match thumb {
         SharedMediaThumb::Ready { bytes } => (bytes.as_slice(), false),
         SharedMediaThumb::Loading {
+            stripped_thumb: Some(bytes),
+        }
+        | SharedMediaThumb::Covered {
             stripped_thumb: Some(bytes),
         } => (bytes.as_slice(), true),
         _ => return None,

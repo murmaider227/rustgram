@@ -208,14 +208,12 @@ pub fn takeout_delay_info_from_error(
     let hours = parsed / 3600;
     let hours_text = if hours <= 0 {
         tg_lang::tr::lng_export_delay_less_than_hour()
-    } else if hours == 1 {
-        "1 hour".to_owned()
     } else {
-        format!("{hours} hours")
+        tg_lang::tr::lng_hours(i64::from(hours))
     };
     let available_at = now_unix.saturating_add(parsed);
     let available_date_text = format_date_time_full(available_at);
-    let message = tg_lang::tr::lng_export_delay(&available_date_text, &hours_text);
+    let message = tg_lang::tr::lng_export_delay(&hours_text, &available_date_text);
     Some(TakeoutDelayInfo {
         delay_seconds: parsed,
         hours,
@@ -980,10 +978,8 @@ impl ExportManager {
         self.panel_visible = true;
         if error.is_takeout_invalid() {
             self.modal = Some(ExportModal::Inform {
-                title: "Export Your Data".to_owned(),
-                message:
-                    "Sorry, you started a new data export, so this data export has been canceled."
-                        .to_owned(),
+                title: tg_lang::tr::lng_export_title(),
+                message: tg_lang::tr::lng_export_invalid(),
                 close_panel_on_ok: true,
             });
         } else if let Some(delay) = takeout_delay_info_from_error(error, now_unix) {
@@ -991,7 +987,7 @@ impl ExportManager {
             self.mark_settings_dirty();
             let _ = self.save_settings_now();
             self.modal = Some(ExportModal::Inform {
-                title: "Export Your Data".to_owned(),
+                title: tg_lang::tr::lng_export_title(),
                 message: delay.message.clone(),
                 close_panel_on_ok: true,
             });
@@ -1020,7 +1016,7 @@ impl ExportManager {
                 SettingsViewAction::ChooseFolder => {
                     if let Some(chosen) = self
                         .folder_chooser
-                        .pick_folder("Choose export folder", &self.settings.path)
+                        .pick_folder(&tg_lang::tr::lng_export_folder(), &self.settings.path)
                     {
                         let chosen_str = chosen.to_string_lossy().into_owned();
                         self.settings.path = chosen_str;

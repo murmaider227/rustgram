@@ -37,6 +37,7 @@ use tg_video::RangeLoader;
 
 use tg_app_core::core_types::dto::inline_media::InlineMediaDescriptor;
 use tg_app_core::core_types::dto::rich_message::RichMessagePayload;
+use tg_app_core::history::paid_reactions::{DemoStars, PaidClick};
 use tg_app_core::history::pending_sends::EditDraft;
 use tg_app_core::stand_in::backend::Backend;
 use tg_app_core::stand_in::types::{
@@ -70,13 +71,14 @@ use tg_app_history::history::mock::{
 };
 use tg_app_history::history::sections_model::{
     FORUM_GENERAL_TOPIC_ID, FORUM_TOPIC_ICON_COLORS, ForumTopic, ForwardOptions, ThreadKey,
+    TopicMenu,
 };
 use tg_app_info::dialogs::backend::{
     ArchiveSummary, ChatFolder as DialogChatFolder, DialogDraft, DialogItem, DialogListQuery,
     DialogMediaPreview, DialogMediaPreviewKind, DialogPeerKind, DialogSlice, DialogsBackend,
-    FolderIconKind, FolderTagBadge, FolderUnreadState, GlobalPeerResult, HashtagSuggestion,
-    MessageSearchResult, RecentPeerItem, SearchRequest, SearchResults, SearchTab, SearchTagChip,
-    SpecialRowKind, TopPeerItem, TypingState,
+    FolderIconKind, FolderTagBadge, FolderUnreadState, FoundSender, GlobalPeerResult,
+    HashtagSuggestion, MessageSearchResult, RecentPeerItem, SearchPlace, SearchRequest,
+    SearchResults, SearchTab, SearchTagChip, SpecialRowKind, TopPeerItem, TypingState,
 };
 use tg_app_info::info::backend::{
     CommonGroupEntry, CreateChannelRequest, CreateGroupRequest, DownloadEntry, EmojiUserpicRequest,
@@ -339,6 +341,8 @@ impl PeerRecord {
 /// Shared mutable state locked behind `Arc<VersionedState<...>>` so every screen and backend handle sees
 /// identical live state.
 struct MockSessionState {
+    /// Stars under posts.
+    stars: DemoStars,
     signed_in: bool,
     user: AuthUser,
     expected_code: String,
@@ -904,6 +908,7 @@ impl MockSessionState {
         };
 
         Self {
+            stars: DemoStars::default(),
             signed_in: start_signed_in,
             user,
             expected_code: "12345".to_owned(),
@@ -2959,7 +2964,7 @@ impl DialogsBackend for SharedSessionHandle {
         };
         let q = request.query.trim().to_lowercase();
         let mut results = SearchResults::default();
-        if q.is_empty() && request.selected_tag.is_none() {
+        if q.is_empty() && request.selected_tag.is_none() && request.from.is_none() {
             return results;
         }
 
@@ -3036,7 +3041,13 @@ impl DialogsBackend for SharedSessionHandle {
                         .selected_tag
                         .as_deref()
                         .is_none_or(|t| hay.contains(&t.to_lowercase()));
-                    if matches_q && matches_tag {
+                    let matches_from = request.from.is_none_or(|from| m.from_id == from);
+                    let matches_place = match request.place {
+                        Some(SearchPlace::Thread(root)) => m.extra.thread_id == Some(root),
+                        Some(SearchPlace::Saved(chat)) => m.extra.saved_from_peer == Some(chat),
+                        None => true,
+                    };
+                    if matches_q && matches_tag && matches_from && matches_place {
                         all_matches.push(MessageSearchResult {
                             peer_id: peer.id,
                             kind: peer.dialog_kind(),
@@ -3067,6 +3078,11 @@ impl DialogsBackend for SharedSessionHandle {
                             verified: false,
                             premium: false,
                             emoji_status_id: None,
+                            from: (!peer.kind.is_channel()).then(|| FoundSender {
+                                peer_id: m.from_id,
+                                name: m.sender_name.clone(),
+                                color_index: (m.from_id.bare() % 7) as u8,
+                            }),
                         });
                     }
                 }
@@ -3175,6 +3191,13 @@ impl DialogsBackend for SharedSessionHandle {
         if let Ok(mut st) = self.state.lock() {
             st.recent_hashtags.retain(|t| !t.eq_ignore_ascii_case(tag));
         }
+    }
+
+    fn search_senders(&self, peer_id: PeerId) -> Vec<(PeerId, String)> {
+        HistoryBackend::chat_mention_candidates(self, peer_id)
+            .into_iter()
+            .map(|person| (PeerId::from_user(person.user_id), person.display_name))
+            .collect()
     }
 
     fn search_tags(&self) -> Vec<SearchTagChip> {
@@ -3411,6 +3434,9 @@ impl DialogsBackend for MockSession {
     fn remove_recent_hashtag(&mut self, tag: &str) {
         self.handle.remove_recent_hashtag(tag);
     }
+    fn search_senders(&self, peer_id: PeerId) -> Vec<(PeerId, String)> {
+        DialogsBackend::search_senders(&self.handle, peer_id)
+    }
     fn search_tags(&self) -> Vec<SearchTagChip> {
         self.handle.search_tags()
     }
@@ -3455,7 +3481,64 @@ impl DialogsBackend for MockSession {
 // 3. history::backend::HistoryBackend
 // =============================================================================
 
+impl tg_app_core::history::paid_reactions::PaidReactionsBackend for SharedSessionHandle {
+    fn add_paid_reaction(
+        &mut self,
+        post: tg_app_core::history::paid_reactions::Post,
+        stars: i32,
+        shown: Option<tg_app_core::chat_helpers::backend::PaidReactionPrivacy>,
+    ) -> tg_app_core::history::paid_reactions::PaidClick {
+        let channel = HistoryBackend::peer_info(self, post.0);
+        let channel = channel.map_or(String::new(), |info| info.summary.title);
+        let Ok(mut state) = self.state.lock() else {
+            return PaidClick::Refused("Session state lock poisoned".to_owned());
+        };
+        let click = state.stars.add(post, stars, shown, &channel);
+        if click == PaidClick::Added {
+            let _ = state.change_message(post.0, post.1, |message| {
+                DemoStars::count(&mut message.reactions, stars);
+            });
+        }
+        click
+    }
+
+    fn undo_paid_reaction(&mut self, post: tg_app_core::history::paid_reactions::Post) {
+        if let Ok(mut state) = self.state.lock() {
+            let undone = state.stars.undo(post);
+            let _ = state.change_message(post.0, post.1, |message| {
+                DemoStars::count(&mut message.reactions, -undone);
+            });
+        }
+    }
+
+    fn paid_note(&self) -> Option<tg_app_core::history::paid_reactions::PaidNote> {
+        self.state.lock().ok()?.stars.note()
+    }
+
+    fn paid_shown(
+        &self,
+        _post: tg_app_core::history::paid_reactions::Post,
+    ) -> Option<tg_app_core::chat_helpers::backend::PaidReactionPrivacy> {
+        Some(self.state.lock().ok()?.stars.shown)
+    }
+
+    fn paid_box(
+        &self,
+        post: tg_app_core::history::paid_reactions::Post,
+    ) -> Option<tg_app_core::history::paid_reactions::PaidBoxInfo> {
+        let channel = HistoryBackend::peer_info(self, post.0)?.summary.title;
+        let me = HistoryBackend::self_peer(self);
+        Some(self.state.lock().ok()?.stars.info(post, &channel, me))
+    }
+}
+
 impl HistoryBackend for SharedSessionHandle {
+    fn as_paid_reactions(
+        &mut self,
+    ) -> Option<&mut dyn tg_app_core::history::paid_reactions::PaidReactionsBackend> {
+        Some(self)
+    }
+
     fn peer_menu_caps(
         &self,
         peer_id: PeerId,
@@ -4344,6 +4427,8 @@ impl HistoryBackend for SharedSessionHandle {
                 sender_accent: None,
                 no_forwards: false,
                 restricted: false,
+                paid: None,
+                forward_post: None,
                 recent_reactors: Vec::new(),
                 grouped_id: None,
                 answered: None,
@@ -4582,6 +4667,55 @@ impl HistoryBackend for SharedSessionHandle {
             .ok_or_else(|| "Topic not found.".to_owned())?;
         t.is_closed = !t.is_closed;
         Ok(t.is_closed)
+    }
+
+    fn topic_menu(&self, peer_id: PeerId, topic_root_id: MsgId) -> Option<TopicMenu> {
+        let st = self.state.lock().ok()?;
+        let topics = st.forum_topics.get(&peer_id)?;
+        let topic = topics.iter().find(|t| t.root_id == topic_root_id)?;
+        Some(TopicMenu {
+            can_edit: true,
+            can_close: true,
+            can_pin: true,
+            can_delete: !topic.is_general,
+            pinned_limit: 5,
+            link: Some(format!(
+                "https://t.me/c/{}/{}",
+                peer_id.bare(),
+                topic_root_id.0
+            )),
+            is_public: false,
+            mute_until: topic.muted.then_some(i32::MAX),
+            last_message: topic_root_id,
+        })
+    }
+
+    fn mute_topic(
+        &mut self,
+        peer_id: PeerId,
+        topic_root_id: MsgId,
+        seconds: i32,
+    ) -> Result<(), String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?;
+        let topics = st.forum_topics.get_mut(&peer_id);
+        let topic = topics.and_then(|t| t.iter_mut().find(|t| t.root_id == topic_root_id));
+        topic.ok_or("Topic not found.")?.muted = seconds > 0;
+        Ok(())
+    }
+
+    fn delete_topic(&mut self, peer_id: PeerId, topic_root_id: MsgId) -> Result<(), String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "Session state lock poisoned".to_owned())?;
+        let topics = st.forum_topics.get_mut(&peer_id);
+        topics
+            .ok_or("Forum not found.")?
+            .retain(|t| t.root_id != topic_root_id);
+        Ok(())
     }
 
     fn load_topic_messages(&self, peer_id: PeerId, topic_root_id: MsgId) -> Vec<HistoryMessage> {
@@ -5302,6 +5436,12 @@ impl HistoryBackend for SharedSessionHandle {
 }
 
 impl HistoryBackend for MockSession {
+    fn as_paid_reactions(
+        &mut self,
+    ) -> Option<&mut dyn tg_app_core::history::paid_reactions::PaidReactionsBackend> {
+        Some(&mut self.handle)
+    }
+
     fn self_peer(&self) -> (PeerId, String) {
         self.handle.self_peer()
     }
@@ -5521,6 +5661,20 @@ impl HistoryBackend for MockSession {
     ) -> Result<bool, String> {
         self.handle
             .toggle_forum_topic_closed(peer_id, topic_root_id)
+    }
+    fn topic_menu(&self, peer_id: PeerId, topic_root_id: MsgId) -> Option<TopicMenu> {
+        self.handle.topic_menu(peer_id, topic_root_id)
+    }
+    fn mute_topic(
+        &mut self,
+        peer_id: PeerId,
+        topic_root_id: MsgId,
+        seconds: i32,
+    ) -> Result<(), String> {
+        self.handle.mute_topic(peer_id, topic_root_id, seconds)
+    }
+    fn delete_topic(&mut self, peer_id: PeerId, topic_root_id: MsgId) -> Result<(), String> {
+        self.handle.delete_topic(peer_id, topic_root_id)
     }
     fn load_topic_messages(&self, peer_id: PeerId, topic_root_id: MsgId) -> Vec<HistoryMessage> {
         self.handle.load_topic_messages(peer_id, topic_root_id)
@@ -8555,6 +8709,15 @@ impl InfoBackend for SharedSessionHandle {
             .toggle_peer_gift_saved(peer_id, msg_id, saved_id, unsave)
     }
 
+    fn with_profile_gifts(
+        &mut self,
+        ask: &mut dyn FnMut(&mut dyn tg_app_core::info::peer_gifts::ProfileGifts),
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            ask(&mut st.profile_extras);
+        }
+    }
+
     fn peer_saved_music(
         &self,
         peer_id: PeerId,
@@ -9834,6 +9997,13 @@ impl InfoBackend for MockSession {
         self.handle
             .toggle_peer_gift_saved(peer_id, msg_id, saved_id, unsave)
     }
+    fn with_profile_gifts(
+        &mut self,
+        ask: &mut dyn FnMut(&mut dyn tg_app_core::info::peer_gifts::ProfileGifts),
+    ) {
+        self.handle.with_profile_gifts(ask);
+    }
+
     fn peer_saved_music(
         &self,
         peer_id: PeerId,
@@ -11641,6 +11811,9 @@ impl ChatHelpersBackend for MockSession {
         msg_id: MsgId,
         privacy: tg_app_core::chat_helpers::backend::PaidReactionPrivacy,
     ) -> Result<bool, String> {
+        if let Ok(mut state) = self.handle.state.lock() {
+            state.stars.shown = privacy;
+        }
         self.chat_helpers
             .toggle_paid_reaction_privacy(peer_id, msg_id, privacy)
     }
@@ -12455,6 +12628,12 @@ impl StoriesBackend for MockSession {
     fn dismiss_failed_uploads(&mut self, peer_id: tg_data::PeerId) {
         self.stories.dismiss_failed_uploads(peer_id);
     }
+    fn retry_upload(&mut self, upload: u64, now_secs: tg_data::TimeId) -> Result<(), String> {
+        self.stories.retry_upload(upload, now_secs)
+    }
+    fn remove_upload(&mut self, upload: u64) {
+        self.stories.remove_upload(upload);
+    }
     fn close_friends(&self) -> Vec<tg_data::PeerId> {
         self.stories.close_friends()
     }
@@ -12573,6 +12752,12 @@ impl BusinessBackend for MockSession {
 // =============================================================================
 
 impl PaymentsBackend for MockSession {
+    fn invoice_photo(
+        &self,
+        invoice_id: &str,
+    ) -> Option<tg_app_core::info::backend::SharedMediaThumb> {
+        self.payments.invoice_photo(invoice_id)
+    }
     fn load_checkout_form(&self, invoice_id: &str) -> Result<CheckoutBundle, String> {
         self.payments.load_checkout_form(invoice_id)
     }
@@ -15345,6 +15530,7 @@ mod tests {
                 url_override: None,
                 fullscreen: false,
                 theme_params_json: "{}".to_owned(),
+                origin: Default::default(),
             },
         )
         .expect("catalog mini app");

@@ -173,6 +173,7 @@ fn capture_w7_strip() {
     let (store, mut backend) = mock();
     let me = backend.self_peer_id();
     backend.set_pending_uploads(vec![tg_stories::StoryUploadStatus {
+        id: 1,
         peer_id: me,
         peer_name: "My Story".to_owned(),
         progress: 0.4,

@@ -146,6 +146,22 @@ fn e2e_todo_checklist_bubble_toggle_and_edit_box() {
 }
 
 #[test]
+fn e2e_without_premium_remove_ads_opens_premium_and_the_ad_stays() {
+    let mut harness = build_history_harness(session_peers::CHANNEL_DEV_LOG);
+    harness.state_mut().widget.set_is_premium(false);
+    step_settle(&mut harness);
+    harness.get_by_label("Remove Ads").click();
+    step_settle(&mut harness);
+    let asked = harness.state_mut().widget.take_user_errors();
+    assert_eq!(
+        asked,
+        [tg_app::history::sponsored::premium_without_ads()],
+        "the page of Premium"
+    );
+    assert!(harness.query_by_label("Remove Ads").is_some());
+}
+
+#[test]
 fn e2e_channel_sponsored_banner_about_box_and_premium_hide_ads() {
     let mut harness = build_history_harness(session_peers::CHANNEL_DEV_LOG);
     step_settle(&mut harness);

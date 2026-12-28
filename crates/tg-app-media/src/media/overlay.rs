@@ -15,6 +15,7 @@ use egui::{
 };
 use image::DynamicImage;
 use tg_app_core::chat_helpers::backend::AttachedStickersMedia;
+use tg_app_core::info::backend::SharedMediaTab;
 use tg_app_core::media::transfers::{FileTarget, FinishedTransfer, TransferError, TransferKind};
 use tg_text::{EntityType, TextWithEntities, utf16_range_to_utf8};
 use tg_ui::fonts::{ensure_tdesktop_fonts, font_id_from_style};
@@ -311,11 +312,39 @@ impl ControlsFade {
     }
 }
 
+/// `mediaview/shadow_top` and the height of `mediaview/shadow_bottom`, at 100 %.
+const SHADOW_TOP: Vec2 = Vec2::new(150.0, 40.0);
+const SHADOW_BOTTOM: f32 = 70.0;
+/// `st::mediaviewSpeedBoostHoldDelay`.
+const SPEED_HOLD_MS: i64 = 200;
+/// `kSpeedBoost`.
+const SPEED_BOOST: f64 = 2.0;
+const DIGITS: [Key; 10] = [
+    Key::Num0,
+    Key::Num1,
+    Key::Num2,
+    Key::Num3,
+    Key::Num4,
+    Key::Num5,
+    Key::Num6,
+    Key::Num7,
+    Key::Num8,
+    Key::Num9,
+];
+
 /// Action events emitted by [`MediaOverlayWidget::show`] to the host window.
 #[derive(Debug)]
 pub enum OverlayEvent {
     /// User closed the viewer (`Esc`, close button, or backdrop click).
     Closed,
+    /// The title was clicked, or "View all photos" / "View all files" in the menu: the page of
+    /// the profile with these media (`OverlayWidget::showMediaOverview`).
+    ShowOverview {
+        /// Chat of the media on show.
+        peer_id: i64,
+        /// The page.
+        tab: SharedMediaTab,
+    },
     /// The name of the sender was clicked: this person's profile.
     OpenSender(i64),
     /// User clicked "Show in Chat".
@@ -453,6 +482,12 @@ pub struct MediaOverlayWidget {
     disappearing_events: Vec<DisappearingEvent>,
     /// Something besides the viewer shows protected content in the window.
     protected_elsewhere: bool,
+    /// The video the marks on the playback line are of, with its length.
+    chapters_of: Option<(MediaRef, i64)>,
+    /// Where the menu of a right click opened; `None`: over the three dots.
+    menu_at: Option<Pos2>,
+    /// The space bar is down since then, and the speed before it doubled.
+    space_held_since: Option<(i64, Option<f64>)>,
 }
 
 impl Default for MediaOverlayWidget {
@@ -528,6 +563,9 @@ impl MediaOverlayWidget {
             disappearing: None,
             disappearing_events: Vec::new(),
             protected_elsewhere: false,
+            chapters_of: None,
+            menu_at: None,
+            space_held_since: None,
         }
     }
 
@@ -808,6 +846,7 @@ impl MediaOverlayWidget {
     /// Closes the overlay and releases active streaming/photo buffers.
     pub fn close(&mut self) {
         self.finish_disappearing();
+        self.end_space_boost();
         self.open = false;
         self.content = ActiveContent::None;
         self.forget_album_pictures();
@@ -836,11 +875,7 @@ impl MediaOverlayWidget {
             file_name: descriptor.title.clone(),
             mime_type: "application/x-tg-video-stream".to_owned(),
             sender_name: descriptor.title.clone(),
-            date_text: if descriptor.rtmp_stream {
-                "LIVE · RTMP".to_owned()
-            } else {
-                "LIVE".to_owned()
-            },
+            date_text: "LIVE".to_owned(),
             caption: TextWithEntities::default(),
             rotation_degrees: 0,
             has_alpha: false,
@@ -1166,6 +1201,9 @@ impl MediaOverlayWidget {
         self.caption_expanded = false;
         self.revealed_spoilers.clear();
         self.controls.timestamps.clear();
+        self.chapters_of = None;
+        self.menu_at = None;
+        self.end_space_boost();
         self.ocr.reset();
         self.playback_sponsored = PlaybackSponsoredOverlay::new();
 
@@ -1439,6 +1477,7 @@ impl MediaOverlayWidget {
         {
             item.caption = linked;
         }
+        self.refresh_chapters(&item);
 
         ensure_tdesktop_fonts(ctx);
         let colors = MediaColors::from_ctx(ctx);
@@ -1570,6 +1609,12 @@ impl MediaOverlayWidget {
                     }
                 }
 
+                if !is_stream_mode && !is_theme_preview && !self.zoom.full_screen_video {
+                    let mut shadows = painter.clone();
+                    shadows.multiply_opacity(self.controls_opacity());
+                    Self::paint_shadows(&shadows, viewport_rect, content_rect);
+                }
+
                 for act in stream_actions {
                     if matches!(act, VideoStreamAction::Close) {
                         self.close();
@@ -1641,9 +1686,23 @@ impl MediaOverlayWidget {
                             self.zoom
                                 .toggle_fullscreen_video(self.bottom_controls_skip(&item));
                             self.controls.in_fullscreen = self.zoom.full_screen_video;
+                            // Its first click paused the video (`handleDoubleClick`).
+                            self.toggle_video_play_pause(world_now_ms);
                         } else {
                             self.zoom.zoom_reset();
                         }
+                    } else if bg_resp.middle_clicked() {
+                        self.zoom.zoom_reset();
+                    } else if bg_resp.secondary_clicked()
+                        && let Some(pos) = bg_resp.interact_pointer_pos()
+                        && content_rect.contains(pos)
+                        && !is_stream_mode
+                        && !is_theme_preview
+                        && pos.y > viewport_rect.min.y + st::mediaview_title_button.height.0 as f32
+                    {
+                        // `OverlayWidget::handleContextMenu`.
+                        self.more_menu_open = true;
+                        self.menu_at = Some(pos);
                     } else if bg_resp.clicked()
                         && let Some(pos) = bg_resp.interact_pointer_pos()
                     {
@@ -2073,7 +2132,12 @@ impl MediaOverlayWidget {
                 i.key_pressed(Key::L),
                 i.key_pressed(Key::H),
                 i.key_pressed(Key::V),
-                i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
+                [Key::Plus, Key::Equals, Key::CloseBracket]
+                    .into_iter()
+                    .any(|key| i.key_pressed(key))
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Text(t) if t == "*")),
                 i.key_pressed(Key::Minus),
                 i.key_pressed(Key::Num0),
                 ctrl && i.key_pressed(Key::S),
@@ -2132,8 +2196,30 @@ impl MediaOverlayWidget {
         }
 
         if is_video {
-            if space || k_key {
+            let (full, enter, star, digit) = ctx.input(|i| {
+                let enter = i.key_pressed(Key::Enter);
+                let digit = (0..10).find(|&n| i.key_pressed(DIGITS[n]));
+                let by_f = ctrl && i.key_pressed(Key::F);
+                (by_f || (enter && (ctrl || alt)), enter, ctrl, digit)
+            });
+            if full {
+                self.toggle_fullscreen_video();
+                return;
+            }
+            if self.space_boost(ctx, space, world_now_ms) {
+                return;
+            }
+            if k_key || enter {
                 self.toggle_video_play_pause(world_now_ms);
+                return;
+            }
+            if self.zoom.full_screen_video
+                && !star
+                && let Some(tenth) = digit
+            {
+                let total = self.controls.duration_ms;
+                self.seek_video(total * tenth as i64 / 10, world_now_ms);
+                self.controls.note_activity(world_now_ms);
                 return;
             }
             if j_key {
@@ -2185,6 +2271,66 @@ impl MediaOverlayWidget {
             self.zoom.zoom_out(None);
         } else if ctrl && zero {
             self.zoom.zoom_reset();
+        }
+    }
+
+    fn set_playing_speed(&mut self, speed: f64, world_now_ms: i64) {
+        self.speed = speed;
+        self.controls.set_speed(speed);
+        if let ActiveContent::Video { player, .. } = &mut self.content {
+            let _ = player.set_speed(speed, world_now_ms);
+        }
+    }
+
+    fn toggle_fullscreen_video(&mut self) {
+        let skip = self.gallery.current();
+        let skip = skip.map_or(0.0, |item| self.bottom_controls_skip(item));
+        self.zoom.toggle_fullscreen_video(skip);
+        self.controls.in_fullscreen = self.zoom.full_screen_video;
+    }
+
+    /// The double speed was for the video the space bar was held on: the next one starts as before.
+    fn end_space_boost(&mut self) {
+        if let Some((_, Some(before))) = self.space_held_since.take() {
+            self.speed = before;
+            self.controls.set_speed(before);
+        }
+    }
+
+    /// The space bar pauses when it is let go, and doubles the speed while it is held
+    /// (`_speedBoostHoldTimer`). Returns whether it was for the video.
+    fn space_boost(&mut self, ctx: &egui::Context, pressed: bool, world_now_ms: i64) -> bool {
+        let down = ctx.input(|i| i.key_down(Key::Space));
+        match self.space_held_since {
+            None if pressed && !down => {
+                // Pressed and let go between two frames.
+                self.toggle_video_play_pause(world_now_ms);
+                true
+            }
+            None if pressed => {
+                self.space_held_since = Some((world_now_ms, None));
+                ctx.request_repaint_after(std::time::Duration::from_millis(SPEED_HOLD_MS as u64));
+                true
+            }
+            None => false,
+            Some((_, before)) if !down => {
+                self.space_held_since = None;
+                match before {
+                    Some(speed) => self.set_playing_speed(speed, world_now_ms),
+                    None => self.toggle_video_play_pause(world_now_ms),
+                }
+                true
+            }
+            Some((since, None)) if world_now_ms - since >= SPEED_HOLD_MS => {
+                let before = self.controls.speed;
+                self.space_held_since = Some((since, Some(before)));
+                self.set_playing_speed(SPEED_BOOST, world_now_ms);
+                true
+            }
+            Some(_) => {
+                ctx.request_repaint();
+                true
+            }
         }
     }
 
@@ -2278,10 +2424,7 @@ impl MediaOverlayWidget {
                 }
             }
             PlaybackControlsAction::SpeedChanged(speed) => {
-                self.speed = speed;
-                if let ActiveContent::Video { player, .. } = &mut self.content {
-                    let _ = player.set_speed(speed, world_now_ms);
-                }
+                self.set_playing_speed(speed, world_now_ms);
             }
             PlaybackControlsAction::ToggleFullScreen => {
                 self.zoom
@@ -2324,6 +2467,55 @@ impl MediaOverlayWidget {
             _ if item.file_name.is_empty() => tg_lang::tr::lng_mediaview_doc_image(),
             _ => item.file_name.clone(),
         }
+    }
+
+    /// The page of the profile the title leads to (`OverlayWidget::computeOverviewType`): photos
+    /// and videos share one here. `None` for GIFs, profile photos and self-destructing media.
+    fn overview_tab(&self, item: &MediaItem) -> Option<SharedMediaTab> {
+        if item.msg_id <= 0 || self.disappearing.is_some() {
+            return None;
+        }
+        match item.kind {
+            MediaItemKind::Photo | MediaItemKind::Video => Some(SharedMediaTab::PhotosVideos),
+            MediaItemKind::Document => Some(SharedMediaTab::Files),
+            _ => None,
+        }
+    }
+
+    /// The shadows under the window buttons and the footer, only where they are over the picture
+    /// (`RendererSW::paintControlsFade`).
+    fn paint_shadows(painter: &egui::Painter, screen: Rect, content: Rect) {
+        let clipped = painter.with_clip_rect(content.intersect(screen));
+        let top_left = Pos2::new(screen.max.x - SHADOW_TOP.x, screen.min.y);
+        let corner = Rect::from_min_size(top_left, SHADOW_TOP);
+        let above = Pos2::new(screen.min.x, screen.max.y - SHADOW_BOTTOM);
+        let bottom = Rect::from_min_max(above, screen.max);
+        for (icon, rect) in [
+            (st::mediaview_shadow_top, corner),
+            (st::mediaview_shadow_bottom, bottom),
+        ] {
+            tg_ui::icons::fill_with_style_icon(&clipped, rect, icon, Color32::BLACK);
+        }
+    }
+
+    /// Marks the times of the caption on the playback line (`refreshTimestampDividers`).
+    fn refresh_chapters(&mut self, item: &MediaItem) {
+        if item.kind != MediaItemKind::Video || item.duration_ms <= 0 {
+            return;
+        }
+        let known = (item.media_ref(), item.duration_ms);
+        if self.chapters_of == Some(known) {
+            return;
+        }
+        self.chapters_of = Some(known);
+        let chapters = tg_text::timestamps::chapters(&item.caption, item.duration_ms / 1000);
+        self.controls.timestamps = chapters
+            .into_iter()
+            .map(|(second, label)| TimestampChapter {
+                position: second as f64 * 1000.0 / item.duration_ms as f64,
+                label,
+            })
+            .collect();
     }
 
     /// Minimize, maximize / restore and close in the top-right corner (`mediaviewTitle`,
@@ -2403,12 +2595,34 @@ impl MediaOverlayWidget {
         let normal = font_id_from_style(st::mediaview_font);
         let painter = ui.painter().clone();
 
+        let overview = self.overview_tab(item);
+        let mut header_ink = idle;
+        if let Some(tab) = overview {
+            let id = Id::unique("mv_footer_header");
+            let resp = ui.interact(footer.header_rect, id, Sense::click());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Link, true, &footer.header));
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                header_ink = with_opacity(fg, control_opacity(true));
+                let y = footer.header_rect.max.y - 1.0;
+                let line = Stroke::new(1.0, header_ink);
+                painter.hline(footer.header_rect.x_range(), y, line);
+            }
+            if resp.clicked() {
+                self.close();
+                events.push(OverlayEvent::ShowOverview {
+                    peer_id: item.peer_id,
+                    tab,
+                });
+                return;
+            }
+        }
         painter.with_clip_rect(footer.header_rect).text(
             footer.header_rect.min,
             Align2::LEFT_TOP,
             &footer.header,
             thick,
-            idle,
+            header_ink,
         );
         if let Some(name_rect) = footer.name_rect {
             let name = ellipsize_single_line(ui, &item.sender_name, &normal, name_rect.width());
@@ -2445,13 +2659,15 @@ impl MediaOverlayWidget {
             );
         }
 
-        let date_resp = ui.interact(
-            footer.date_rect,
-            Id::unique("mv_footer_date"),
-            Sense::click(),
-        );
+        // The photo of a profile is in no message.
+        let sense = if item.msg_id == 0 {
+            Sense::hover()
+        } else {
+            Sense::click()
+        };
+        let date_resp = ui.interact(footer.date_rect, Id::unique("mv_footer_date"), sense);
         date_resp.widget_info(|| WidgetInfo::labeled(Role::Link, true, &item.date_text));
-        let hovered = date_resp.hovered();
+        let hovered = date_resp.hovered() && item.msg_id != 0;
         let date_fg = with_opacity(fg, control_opacity(hovered));
         let galley = painter.layout_no_wrap(item.date_text.clone(), normal, date_fg);
         if hovered {
@@ -2692,7 +2908,10 @@ impl MediaOverlayWidget {
         }
 
         match clicked {
-            Some(BottomButton::More) => self.more_menu_open = !self.more_menu_open,
+            Some(BottomButton::More) => {
+                self.more_menu_open = !self.more_menu_open;
+                self.menu_at = None;
+            }
             Some(BottomButton::Rotate) => self.zoom.rotate_cw(),
             Some(BottomButton::Save) => self.trigger_save(item, backend, world_now_ms, events),
             Some(BottomButton::Recognize) => self.ocr.active = !self.ocr.active,
@@ -2724,6 +2943,9 @@ impl MediaOverlayWidget {
         } else {
             tg_lang::tr::lng_mediaview_copy()
         };
+        let anchor_rect = self
+            .menu_at
+            .map_or(anchor_rect, |pos| Rect::from_min_size(pos, Vec2::ZERO));
         let mut entries: Vec<(&str, String, bool)> = vec![
             ("show_in_chat", tg_lang::tr::lng_context_to_msg(), false),
             ("rotate", strings::ROTATE_CW_90.to_owned(), false),
@@ -2764,14 +2986,29 @@ impl MediaOverlayWidget {
         if item.allows_delete {
             entries.push(("delete", tg_lang::tr::lng_mediaview_delete(), true));
         }
+        let overview = self.overview_tab(item);
+        if let Some(tab) = overview {
+            let label = if tab == SharedMediaTab::Files {
+                tg_lang::tr::lng_mediaview_files_all()
+            } else {
+                tg_lang::tr::lng_mediaview_photos_all()
+            };
+            entries.push(("overview", label, false));
+        }
 
         let menu_w = 210.0;
         let row_h = 32.0;
         let menu_h = entries.len() as f32 * row_h + 12.0;
-        let menu_rect = Rect::from_min_size(
-            Pos2::new(anchor_rect.max.x - menu_w, anchor_rect.min.y - menu_h - 8.0),
-            Vec2::new(menu_w, menu_h),
-        );
+        let menu_size = Vec2::new(menu_w, menu_h);
+        let menu_rect = if self.menu_at.is_some() {
+            // Beside the pointer, inside the window (`Ui::PopupMenu`).
+            let room = ui.ctx().content_rect().shrink(4.0);
+            let most = (room.max - menu_size).max(room.min);
+            Rect::from_min_size(anchor_rect.min.clamp(room.min, most), menu_size)
+        } else {
+            let corner = Pos2::new(anchor_rect.max.x - menu_w, anchor_rect.min.y - menu_h - 8.0);
+            Rect::from_min_size(corner, menu_size)
+        };
 
         let painter = ui.painter();
         painter.rect_filled(menu_rect, CornerRadius::same(8), menu_bg);
@@ -2819,7 +3056,17 @@ impl MediaOverlayWidget {
 
         if let Some(action_id) = chosen {
             self.more_menu_open = false;
+            self.menu_at = None;
             match action_id {
+                "overview" => {
+                    if let Some(tab) = overview {
+                        self.close();
+                        events.push(OverlayEvent::ShowOverview {
+                            peer_id: item.peer_id,
+                            tab,
+                        });
+                    }
+                }
                 "show_in_chat" => {
                     backend.show_in_chat(item.peer_id, item.msg_id);
                     events.push(OverlayEvent::ShowInChat {
@@ -2972,9 +3219,14 @@ impl MediaOverlayWidget {
                 | TransferError::Broken(err),
             ) => {
                 let toast = if saves {
-                    format!("{}: {err}", strings::SAVE_FAILED_PREFIX)
+                    tg_app_core::user_error::in_plain_words(&format!(
+                        "{}: {err}",
+                        strings::SAVE_FAILED_PREFIX
+                    ))
                 } else {
-                    format!("Failed to open file: {err}")
+                    tg_app_core::user_error::in_plain_words(&format!(
+                        "The file could not be opened: {err}"
+                    ))
                 };
                 self.show_toast(toast, world_now_ms);
                 None
@@ -3006,7 +3258,10 @@ impl MediaOverlayWidget {
             Ok(p) => p,
             Err(err) => {
                 self.show_toast(
-                    format!("{}: {err}", strings::SAVE_FAILED_PREFIX),
+                    tg_app_core::user_error::in_plain_words(&format!(
+                        "{}: {err}",
+                        strings::SAVE_FAILED_PREFIX
+                    )),
                     world_now_ms,
                 );
                 return;

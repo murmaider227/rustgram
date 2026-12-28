@@ -10,7 +10,9 @@ use crate::history::inline_media::synthesize_tone_wav;
 use crate::history::mock::MockHistoryStore;
 use crate::history::tests_round_video_snap::{generated_round_mp4, round_post};
 use crate::history::theme::HistoryColors;
-use tg_app_core::core_types::dto::inline_media::{InlineMediaDescriptor, VoiceLoadState};
+use tg_app_core::core_types::dto::inline_media::{
+    FileLoadState, InlineMediaDescriptor, VoiceLoadState,
+};
 use tg_app_core::core_types::misc::InlineDocumentData;
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
@@ -213,6 +215,26 @@ fn a_round_video_is_viewed_with_its_first_frame() {
 }
 
 #[test]
+fn a_covered_round_video_plays_once_it_is_opened() {
+    let Some(mp4) = generated_round_mp4("view_once_covered") else {
+        return;
+    };
+    let round = round_post(peer(), MSG.0, 3, 0).media.expect("round video");
+    let covered = InlineMediaDescriptor {
+        has_spoiler: true,
+        video_data: Some(InlineDocumentData::Bytes(mp4.clone())),
+        audio_bytes: Some(mp4),
+        audio_ext: Some("mp4".to_owned()),
+        ..InlineMediaDescriptor::default()
+    };
+    let mut f = Fixture::open(&message(round, false), covered);
+    for _ in 0..4 {
+        f.play(50);
+    }
+    assert_eq!(f.calls(), [("viewed", MSG)]);
+}
+
+#[test]
 fn a_broken_round_video_stays_unopened() {
     let msg = message(
         round_post(peer(), MSG.0, 3, 0).media.expect("round video"),
@@ -230,4 +252,38 @@ fn a_broken_round_video_stays_unopened() {
     }
     assert!(!f.widget.is_view_once_open());
     assert!(f.calls().is_empty());
+}
+
+/// A file over the limit of the cache is never downloaded as a whole: it plays while it comes.
+#[test]
+fn a_message_too_large_for_the_cache_plays_from_a_stream() {
+    let large = InlineMediaDescriptor {
+        file_load: Some(FileLoadState::StreamOnly),
+        ..not_loaded()
+    };
+    let mut f = Fixture::open(&voice(false), large);
+    f.frame(vec![]);
+    assert!(
+        f.store.download_calls().is_empty(),
+        "no download that is refused"
+    );
+    // Its first parts take longer than a file on the disk needs to start.
+    for _ in 0..70 {
+        f.frame(vec![]);
+    }
+    assert!(f.widget.is_view_once_open(), "still waiting");
+    assert!(f.calls().is_empty(), "nothing was heard yet");
+    let wav = synthesize_tone_wav(300.0, 2.0);
+    let loader: std::sync::Arc<dyn tg_video::RangeLoader> =
+        std::sync::Arc::new(tg_video::MemoryRangeLoader::new(wav).expect("loader"));
+    let runtime = f.widget.media_runtime_mut();
+    runtime.provide_voice_stream(MSG, Some(loader));
+    for _ in 0..100 {
+        f.play(20);
+        if !f.calls().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(f.calls(), [("viewed", MSG)], "the first sound is out");
 }

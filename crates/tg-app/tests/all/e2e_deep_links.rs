@@ -24,7 +24,7 @@ use tg_ui::fonts::register_tdesktop_fonts;
 use tokio::sync::broadcast;
 
 use tg_app::boxes::BoxKind;
-use tg_app::live::{LiveActiveWorkspace, LiveSession};
+use tg_app::live::LiveActiveWorkspace;
 use tg_app::stand_in::settings::ShellSettings;
 use tg_app::stand_in::types::{MsgId, PeerId};
 use tg_app::startup::ipc::IncomingActivation;
@@ -323,7 +323,7 @@ impl DeepLinksTestState {
             .expect("wait_ready timeout")
             .expect("startup ready");
 
-        let live_session = LiveSession::new(Arc::clone(&runtime), 1);
+        let live_session = crate::common::live_session(Arc::clone(&runtime), 1);
         let temp_dir = TempDir::new().expect("tempdir");
         let workspace = LiveActiveWorkspace::new_headless(
             live_session,
@@ -632,13 +632,11 @@ fn e2e_deep_links_resolve_invite_preview_share_settings_and_instant_view() {
         .workspace
         .controller_mut()
         .open_link("tg://settings/unsupported_mobile_route");
-    step_n(&mut harness, 3);
-    assert!(
-        harness
-            .query_by_label("This link is not supported on Desktop.")
-            .is_some(),
-        "unrecognized settings deep link must display the unsupported-link toast"
-    );
+    // After a note of the same moment, when there is one.
+    crate::send_wait::wait_screen(&mut harness, "the unsupported-link toast", |harness| {
+        let note = harness.query_by_label("This link is not supported on Desktop.");
+        note.is_some()
+    });
 
     // 7. `tg://setlanguage?lang=pirate` routes to SettingsController::open_set_language_link.
     harness.state().fake.enqueue_ok(

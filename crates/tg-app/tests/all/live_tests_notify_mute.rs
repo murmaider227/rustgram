@@ -246,7 +246,7 @@ impl Fixture {
             chat.common.name = "Team".to_owned();
             s.upsert_chat(chat, PeerUpdateFlags::empty());
         });
-        let live = LiveSession::new(Arc::clone(&runtime), SESSION_ID);
+        let live = crate::common::live_session(Arc::clone(&runtime), SESSION_ID);
         let userpics = tempfile::tempdir().expect("userpics dir");
         let system = NotificationSystem::headless(
             NotificationPreferences::default(),

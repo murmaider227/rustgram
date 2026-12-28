@@ -541,7 +541,7 @@ impl VideoCoverPickerState {
                                     }
 
                                     ui.add_space(6.0);
-                                    if ui.button("Cancel").clicked() {
+                                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                                         outcome = Some(VideoCoverPickerOutcome::Cancelled);
                                     }
                                 },

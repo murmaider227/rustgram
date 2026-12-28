@@ -173,7 +173,7 @@ pub fn render_overview(
                     && ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Copy")
+                                RichText::new(tg_lang::tr::lng_mac_menu_copy())
                                     .size(11.5)
                                     .color(palette.window_fg_active),
                             )
@@ -238,7 +238,7 @@ pub fn render_overview(
         if ui
             .add(
                 egui::Button::new(
-                    RichText::new("Send")
+                    RichText::new(tg_lang::tr::lng_send_button())
                         .strong()
                         .color(palette.window_fg_active),
                 )
@@ -296,10 +296,13 @@ pub fn render_overview(
         }
         if ui
             .add(
-                egui::Button::new(RichText::new("Collectibles").color(palette.window_fg))
-                    .fill(palette.window_bg_over)
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(96.0, 34.0)),
+                egui::Button::new(
+                    RichText::new(tg_lang::tr::lng_wallet_rows_collectibles())
+                        .color(palette.window_fg),
+                )
+                .fill(palette.window_bg_over)
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(96.0, 34.0)),
             )
             .clicked()
         {
@@ -409,7 +412,11 @@ fn render_tx_row(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    let dir = if tx.incoming { "Received" } else { "Sent" };
+                    let dir = if tx.incoming {
+                        &tg_lang::tr::lng_action_gram_transfer_received_tag()
+                    } else {
+                        &tg_lang::tr::lng_action_gram_transfer_sent_tag()
+                    };
                     ui.label(
                         RichText::new(format!("{dir} · {peer_display}"))
                             .strong()

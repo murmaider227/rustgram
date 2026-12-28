@@ -223,8 +223,11 @@ impl PlaceList {
         {
             // Takes back a jump whose page is still on its way.
             let kind = info.summary.kind;
-            self.list
-                .jump_to_message(MsgId::SHOW_AT_END, &*backend, kind, 0);
+            // `CornerButtons::downClick`, as in the chat.
+            let goes_to_end = ui.input(|i| i.modifiers.command);
+            let back_to = self.list.reply_return().filter(|_| !goes_to_end);
+            let to = back_to.unwrap_or(MsgId::SHOW_AT_END);
+            self.list.jump_to_message(to, &*backend, kind, 0);
         }
     }
 
@@ -294,7 +297,13 @@ impl HistoryWidget {
         let (list_rect, field_rect) = rect.split_top_bottom_at_y(top);
         if let Some(open) = &mut self.open_place {
             open.place_field(field_rect, tg_lang::tr::lng_message_ph());
-            open.show(ui, list_rect, "No messages here yet...", look, backend);
+            open.show(
+                ui,
+                list_rect,
+                &tg_lang::tr::lng_chat_intro_default_title(),
+                look,
+                backend,
+            );
         }
         let field = self.show_place_field(ui, read_only.as_ref(), look, backend, now_secs);
         let action = self
@@ -615,6 +624,7 @@ impl HistoryWidget {
         self.delete_box = None;
         self.report_box = None;
         self.block_from_replies_box = None;
+        self.paid_stars.close_box();
         self.reactions_picker.close();
         self.who_reacted_modal = None;
         self.seen_by_modal = None;
@@ -865,10 +875,7 @@ impl HistoryWidget {
                     | tg_ui::entity_link::EntityLink::Cashtag(tag),
                 ..
             } if tg_ui::entity_link::EntityLink::split_tag(&tag).is_none() => {
-                // The search is a part of the chat (`Controller::searchInChat`).
-                self.active_section = None;
-                self.monoforum_active = None;
-                self.search_in_chat(&tag);
+                self.start_search(&tag);
             }
             InnerEvent::Offer(pressed) => {
                 let is_admin = self

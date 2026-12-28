@@ -33,6 +33,7 @@ use crate::payments::ui_helpers::{
     paint_radial_spinner, pill_button, primary_button, section_divider, settings_value_row,
     subsection_title, thin_divider, with_alpha,
 };
+use tg_app_core::info::backend::SharedMediaThumb;
 use tg_app_core::payments::backend::PASSWORD_EXPIRED;
 pub use tg_app_core::payments::verification::{
     FakePaymentVerificationController, FakePaymentVerificationHost, PaymentVerificationEvent,
@@ -49,6 +50,11 @@ pub const DOC_TEST_VISA_NUMBER: &str = "4242 4242 4242 4242";
 pub const DOC_TEST_MC_NUMBER: &str = "5555 5555 5555 4444";
 /// Documented Stripe test Amex number (never a real card).
 pub const DOC_TEST_AMEX_NUMBER: &str = "3782 8224 6310 005";
+
+/// `st::paymentsThumbnailSize`, `st::paymentsThumbnailSkip`, `ImageRoundRadius::Large`.
+const PHOTO_SIDE: f32 = 80.0;
+const PHOTO_SKIP: f32 = 18.0;
+const PHOTO_RADIUS: u8 = 6;
 
 /// Active sub-view inside the Checkout panel (`payments_panel.cpp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -407,6 +413,12 @@ pub struct CheckoutView {
     pub demo_require_3ds: bool,
     /// Offline demo: test cards, the 3-D Secure switch and "Reset" are offered.
     demo: bool,
+    /// The bank was asked and has not said how it ended.
+    waits_for_bank: bool,
+    /// The page of the bank for the browser of the person.
+    opens_outside: Option<String>,
+    /// "Pay" was clicked, and the shop checks the address first.
+    goes_on_after_info: bool,
     /// Provider name shown in verification webview footer.
     pub verification_provider: String,
     /// Receipt reference ID after payment succeeds.
@@ -418,6 +430,8 @@ pub struct CheckoutView {
     goes_on: bool,
     /// Nobody knows whether the last payment was made.
     is_unknown: bool,
+    /// The picture of the product; `Some(None)` when it is no picture.
+    product_photo: Option<Option<egui::TextureHandle>>,
 }
 
 /// What a click asks for. It runs when the box was drawn.
@@ -462,11 +476,15 @@ impl CheckoutView {
             demo_require_3ds: bundle.requires_3ds_demo,
             demo: true,
             verification_provider,
+            goes_on_after_info: false,
+            waits_for_bank: false,
+            opens_outside: None,
             receipt_id: None,
             work: ViewWork::default(),
             box_number: 0,
             goes_on: false,
             is_unknown: false,
+            product_photo: None,
         }
     }
 
@@ -475,10 +493,41 @@ impl CheckoutView {
     pub fn ends_as(&self) -> &'static str {
         if self.receipt_id.is_some() {
             "paid"
-        } else if self.is_unknown || self.work.is_running("pay") {
+        } else if self.is_unknown || self.waits_for_bank || self.work.is_running("pay") {
             "pending"
         } else {
             "cancelled"
+        }
+    }
+
+    /// So many Stars a month, when the invoice is a subscription.
+    fn monthly_stars(&self) -> Option<i64> {
+        let invoice = &self.form.invoice;
+        let is_subscription = invoice.currency == "XTR" && invoice.subscription_period.is_some();
+        is_subscription.then(|| self.total_amount())
+    }
+
+    /// What is paid to whom (`SendCreditsConfirmBoxText`); `None` for a card.
+    fn stars_question(&self) -> Option<String> {
+        let invoice = &self.form.invoice;
+        let (title, seller) = (&invoice.cover.title, &invoice.cover.seller);
+        let text = match self.monthly_stars() {
+            Some(stars) => {
+                tg_lang::tr::lng_credits_box_out_subscription_business(stars, title, seller)
+            }
+            None if invoice.currency == "XTR" => {
+                tg_lang::tr::lng_credits_box_out_sure(self.total_amount(), title, seller)
+            }
+            None => return None,
+        };
+        Some(text.replace("**", ""))
+    }
+
+    /// The text of the button that pays.
+    fn pay_label(&self) -> String {
+        match self.monthly_stars() {
+            Some(stars) => tg_lang::tr::lng_credits_box_out_subscription_confirm(stars, "⭐"),
+            None => format!("Pay {}", self.format_amount(self.total_amount(), false)),
         }
     }
 
@@ -497,6 +546,7 @@ impl CheckoutView {
         self.mode == CheckoutMode::Payment
             && self.receipt_id.is_none()
             && !self.is_unknown
+            && !self.waits_for_bank
             && (has_card || edits_info)
     }
 
@@ -509,6 +559,7 @@ impl CheckoutView {
     /// The screen was closed: nothing is paid without the person looking at it.
     pub fn closed(&mut self) {
         self.goes_on = false;
+        self.goes_on_after_info = false;
         self.box_number += 1;
         if matches!(self.modal, Some(CheckoutModal::TmpPassword { .. })) {
             self.modal = None;
@@ -611,6 +662,14 @@ impl CheckoutView {
         if self.form.invoice.receipt.paid {
             return Some("Invoice is already paid.".to_owned());
         }
+        if std::mem::take(&mut self.waits_for_bank) {
+            // The payment before this one can still go through.
+            return Some(
+                "Your bank may still take the last payment. Look there first: the next click pays \
+                 again."
+                    .to_owned(),
+            );
+        }
         if !self.form.shipping_options.list.is_empty()
             && self.form.shipping_options.selected_id.is_empty()
         {
@@ -625,6 +684,13 @@ impl CheckoutView {
         {
             self.open_edit_info();
             return Some("Please complete the required shipping/contact info.".to_owned());
+        }
+        // `panelSubmit`: the shop checks what it kept too, and names what sending costs.
+        if self.form.invoice.requires_information() && self.form.requested_information_id.is_empty()
+        {
+            self.edit_info.info = self.form.information.clone();
+            self.goes_on_after_info = true;
+            return self.save_information(backend);
         }
         // Stars come from the balance (`payments.sendStarsForm`), not from a card.
         let in_stars = self.form.invoice.currency == "XTR";
@@ -689,7 +755,7 @@ impl CheckoutView {
             }) => {
                 self.finish_payment(date, total_amount, currency, receipt_id);
                 Some(if self.demo {
-                    "Test payment completed (offline demo).".to_owned()
+                    "The test payment is done.".to_owned()
                 } else {
                     let amount = self.format_amount(self.total_amount(), false);
                     let title = self.form.invoice.cover.title.clone();
@@ -767,8 +833,17 @@ impl CheckoutView {
                     let options = &mut view.form.shipping_options;
                     options.list = checked.shipping_options;
                     if !options.list.iter().any(|o| o.id == options.selected_id) {
-                        let first = options.list.first();
-                        options.selected_id = first.map(|o| o.id.clone()).unwrap_or_default();
+                        // The person chooses among several: each has its price.
+                        options.selected_id = match &options.list[..] {
+                            [only] => only.id.clone(),
+                            _ => String::new(),
+                        };
+                    }
+                    // With a price for sending the total is another one: it is to be seen first.
+                    let has_same_price = options.list.is_empty();
+                    if std::mem::take(&mut view.goes_on_after_info) {
+                        view.goes_on = has_same_price;
+                        return (!has_same_price).then(tg_lang::tr::lng_payments_shipping_method);
                     }
                     if view.sub_view == CheckoutSubView::EditInformation {
                         view.sub_view = CheckoutSubView::Summary;
@@ -776,6 +851,9 @@ impl CheckoutView {
                     Some("Shipping & contact information validated.".to_owned())
                 }
                 Err(raw) => {
+                    if std::mem::take(&mut view.goes_on_after_info) {
+                        view.open_edit_info();
+                    }
                     let refused = user_error::validate_requested_info(&raw).into_text();
                     refused.or_else(|| Some(user_error::box_error("checkout", &raw)))
                 }
@@ -835,13 +913,17 @@ impl CheckoutView {
         self.verification_provider = provider.clone();
         self.verification_host_error = None;
         self.sub_view = CheckoutSubView::VerificationWebView;
+        self.waits_for_bank = true;
 
         if let Some(ref mut host) = self.verification_host
             && let Err(err) = host.open_verification(&url, &provider)
         {
-            self.verification_host_error = Some(err.clone()); // local error: the web view
-            self.verification = VerificationFlowState::Failed { error: err.clone() };
-            return Some(format!("Could not open 3-D Secure verification: {err}"));
+            tracing::warn!(error = %err, "the page of the bank opens in the browser");
+            // `VerificationNeeded` without a web view: the browser of the person has it.
+            self.verification = VerificationFlowState::Idle;
+            self.sub_view = CheckoutSubView::Summary;
+            self.opens_outside = Some(url);
+            return Some("Confirm the payment on the page of your bank in the browser.".to_owned());
         }
         Some(format!("3-D Secure verification required ({provider})."))
     }
@@ -867,6 +949,7 @@ impl CheckoutView {
                     break;
                 }
                 PaymentVerificationEvent::Cancelled => {
+                    self.waits_for_bank = false;
                     last_toast = Some(self.cancel_verification());
                     break;
                 }
@@ -887,7 +970,10 @@ impl CheckoutView {
             PaymentVerificationEvent::Completed { redirect_url } => {
                 Some(self.complete_verification(&redirect_url))
             }
-            PaymentVerificationEvent::Cancelled => Some(self.cancel_verification()),
+            PaymentVerificationEvent::Cancelled => {
+                self.waits_for_bank = false;
+                Some(self.cancel_verification())
+            }
             PaymentVerificationEvent::Failed(err) => {
                 self.verification_host_error = Some(err.clone()); // local error: the web view
                 self.verification = VerificationFlowState::Failed { error: err };
@@ -950,6 +1036,7 @@ impl CheckoutView {
             paid: true,
         };
         self.mode = CheckoutMode::Receipt;
+        self.waits_for_bank = false;
         self.receipt_id = Some(receipt_id);
         self.modal = None;
     }
@@ -982,6 +1069,11 @@ impl CheckoutView {
         palette: &Palette,
     ) -> Option<String> {
         let told = self.settle().pop();
+        if let Some(url) = self.opens_outside.take()
+            && let Ok(url) = tg_platform::url_policy::validate_external_url(&url)
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
         let mut toast = if self.sub_view == CheckoutSubView::VerificationWebView {
             self.poll_verification_host()
         } else {
@@ -1004,6 +1096,46 @@ impl CheckoutView {
         toast
     }
 
+    /// The picture of the product in its corner (`Form::loadThumbnail`,
+    /// `Form::prepareThumbnail`); the place stays empty while it is on its way. `false`: the
+    /// invoice has none.
+    fn show_product_photo(&mut self, ui: &mut Ui, backend: &dyn PaymentsBackend) -> bool {
+        if self.product_photo.is_none() {
+            let Some(photo) = backend.invoice_photo(&self.invoice_id) else {
+                return false;
+            };
+            if let SharedMediaThumb::Ready { bytes } = photo {
+                let picture = tg_media::image::read_image(tg_media::image::ReadArgs {
+                    content: bytes,
+                    max_size: Some((PHOTO_SIDE as u32 * 3, PHOTO_SIDE as u32 * 3)),
+                    ..Default::default()
+                });
+                self.product_photo = Some(picture.ok().map(|read| {
+                    let size = [read.image.width() as usize, read.image.height() as usize];
+                    let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &read.image);
+                    let options = egui::TextureOptions::LINEAR;
+                    ui.ctx().load_texture("tg_invoice_photo", pixels, options)
+                }));
+            }
+        }
+        // It is no picture this program reads.
+        if self.product_photo == Some(None) {
+            return false;
+        }
+        let place = Vec2::splat(PHOTO_SIDE);
+        let (place, _) = ui.allocate_exact_size(place, Sense::hover());
+        if let Some(Some(photo)) = &self.product_photo {
+            let size = photo.size_vec2();
+            // `Qt::KeepAspectRatio`: all of it is seen.
+            let size = size * (PHOTO_SIDE / size.x.max(size.y).max(1.0));
+            let place = Rect::from_min_size(place.min, size);
+            egui::Image::new((photo.id(), size))
+                .corner_radius(CornerRadius::same(PHOTO_RADIUS))
+                .paint_at(ui, place);
+        }
+        true
+    }
+
     fn show_summary(
         &mut self,
         ui: &mut Ui,
@@ -1021,7 +1153,7 @@ impl CheckoutView {
                     let heading = if is_receipt {
                         "Payment Receipt"
                     } else {
-                        "Checkout"
+                        &tg_lang::tr::lng_payments_checkout_title()
                     };
                     ui.label(
                         egui::RichText::new(heading)
@@ -1062,39 +1194,10 @@ impl CheckoutView {
 
                 // Cover card (`FormSummary::setupCover`)
                 ui.horizontal(|ui| {
-                    let (thumb_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(78.0, 78.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        thumb_rect,
-                        CornerRadius::same(10),
-                        Color32::from_rgb(0x23, 0x3D, 0x5B),
-                    );
-                    // Stylized synth waveform artwork inside product thumbnail
-                    let bars = [0.35_f32, 0.62, 0.88, 0.54, 0.78, 0.42];
-                    let bar_w = 7.0;
-                    let start_x = thumb_rect.center().x - (bars.len() as f32 * (bar_w + 3.0)) / 2.0;
-                    for (i, &frac) in bars.iter().enumerate() {
-                        let h = 42.0 * frac;
-                        let x = start_x + (i as f32) * (bar_w + 3.0);
-                        let bar = Rect::from_min_size(
-                            Pos2::new(x, thumb_rect.center().y - h / 2.0),
-                            Vec2::new(bar_w, h),
-                        );
-                        ui.painter().rect_filled(
-                            bar,
-                            CornerRadius::same(3),
-                            Color32::from_rgb(0x5E, 0xC4, 0xF7),
-                        );
+                    // Without a picture the texts begin at the left (`thumbnailSkip`).
+                    if self.show_product_photo(ui, backend) {
+                        ui.add_space(PHOTO_SKIP);
                     }
-                    ui.painter().text(
-                        Pos2::new(thumb_rect.right() - 6.0, thumb_rect.top() + 8.0),
-                        Align2::RIGHT_TOP,
-                        &self.cover_badge,
-                        FontId::proportional(8.5),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 190),
-                    );
-
-                    ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(&self.form.invoice.cover.title)
@@ -1110,10 +1213,14 @@ impl CheckoutView {
                         );
                         ui.add_space(3.0);
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Seller: {}  •  {}",
-                                self.form.invoice.cover.seller, self.form.invoice.provider
-                            ))
+                            egui::RichText::new(if self.form.invoice.provider.is_empty() {
+                                format!("Seller: {}", self.form.invoice.cover.seller)
+                            } else {
+                                format!(
+                                    "Seller: {}  •  {}",
+                                    self.form.invoice.cover.seller, self.form.invoice.provider
+                                )
+                            })
                             .size(11.5)
                             .color(palette.window_active_text_fg),
                         );
@@ -1224,7 +1331,13 @@ impl CheckoutView {
                 ui.add_space(8.0);
 
                 let total_str = self.format_amount(self.total_amount(), false);
-                price_row(ui, "Total", &total_str, palette, true);
+                price_row(
+                    ui,
+                    &tg_lang::tr::lng_payments_total_label(),
+                    &total_str,
+                    palette,
+                    true,
+                );
             });
 
         section_divider(ui, palette);
@@ -1237,7 +1350,7 @@ impl CheckoutView {
                 let method_label = self.selected_payment_method_label();
                 if settings_value_row(
                     ui,
-                    "Payment Method",
+                    &tg_lang::tr::lng_payments_payment_method(),
                     &method_label,
                     "CC",
                     palette.window_bg_active,
@@ -1258,7 +1371,7 @@ impl CheckoutView {
                     let addr = format_post_address(&self.form.information.shipping_address);
                     if settings_value_row(
                         ui,
-                        "Shipping Address",
+                        &tg_lang::tr::lng_payments_shipping_address(),
                         &addr,
                         "AD",
                         Color32::from_rgb(0x46, 0xA8, 0x62),
@@ -1281,7 +1394,7 @@ impl CheckoutView {
                         .unwrap_or("");
                     if settings_value_row(
                         ui,
-                        "Shipping Method",
+                        &tg_lang::tr::lng_payments_shipping_method(),
                         ship_title,
                         "SH",
                         Color32::from_rgb(0xF0, 0x93, 0x2B),
@@ -1298,7 +1411,7 @@ impl CheckoutView {
                 if self.form.invoice.is_name_requested
                     && settings_value_row(
                         ui,
-                        "Name",
+                        &tg_lang::tr::lng_payments_info_name(),
                         &self.form.information.name,
                         "NM",
                         Color32::from_rgb(0x6C, 0x7A, 0xE0),
@@ -1314,7 +1427,7 @@ impl CheckoutView {
                 if self.form.invoice.is_email_requested
                     && settings_value_row(
                         ui,
-                        "Email",
+                        &tg_lang::tr::lng_payments_info_email(),
                         &self.form.information.email,
                         "@",
                         Color32::from_rgb(0x9B, 0x59, 0xB6),
@@ -1330,7 +1443,7 @@ impl CheckoutView {
                 if self.form.invoice.is_phone_requested
                     && settings_value_row(
                         ui,
-                        "Phone",
+                        &tg_lang::tr::lng_payments_info_phone(),
                         &self.form.information.phone,
                         "PH",
                         Color32::from_rgb(0x2D, 0xB8, 0x9A),
@@ -1375,8 +1488,7 @@ impl CheckoutView {
                         toast = Some("Demo invoice reset.".to_owned());
                     }
                 } else {
-                    let pay_label =
-                        format!("Pay {}", self.format_amount(self.total_amount(), false));
+                    let pay_label = self.pay_label();
                     if asking_button(
                         ui,
                         &self.work,
@@ -1463,7 +1575,7 @@ impl CheckoutView {
                 }
 
                 if self.form.invoice.is_shipping_address_requested {
-                    subsection_title(ui, "Shipping Address", palette);
+                    subsection_title(ui, &tg_lang::tr::lng_payments_shipping_address(), palette);
                     ui.add_space(4.0);
                     labeled_field(
                         ui,
@@ -1641,64 +1753,64 @@ impl CheckoutView {
 
                 // Safety banner + documented test card quick-fill presets
                 if self.demo {
-                Frame::NONE
-                    .fill(with_alpha(palette.window_bg_active, 0.08))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.label(
+                    Frame::NONE
+                        .fill(with_alpha(palette.window_bg_active, 0.08))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.label(
                             egui::RichText::new(
-                                "Offline demo mode — never enter real bank cards. Use documented test patterns:",
+                                "This is a demo: never type a real card here. These are for tests:",
                             )
                             .size(11.5)
                             .color(palette.window_sub_text_fg),
                         );
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if pill_button(
-                                ui,
-                                "Test Visa",
-                                palette.window_bg,
-                                palette.window_active_text_fg,
-                                Some(palette.divider),
-                            )
-                            .clicked()
-                            {
-                                self.card_form.number = DOC_TEST_VISA_NUMBER.to_owned();
-                                self.card_form.expire_date = "12/28".to_owned();
-                                self.card_form.cvc = "424".to_owned();
-                                self.card_form.submit_error = None;
-                            }
-                            if pill_button(
-                                ui,
-                                "Test MasterCard",
-                                palette.window_bg,
-                                palette.window_active_text_fg,
-                                Some(palette.divider),
-                            )
-                            .clicked()
-                            {
-                                self.card_form.number = DOC_TEST_MC_NUMBER.to_owned();
-                                self.card_form.expire_date = "09/29".to_owned();
-                                self.card_form.cvc = "555".to_owned();
-                                self.card_form.submit_error = None;
-                            }
-                            if pill_button(
-                                ui,
-                                "Test Amex (4-digit CVC)",
-                                palette.window_bg,
-                                palette.window_active_text_fg,
-                                Some(palette.divider),
-                            )
-                            .clicked()
-                            {
-                                self.card_form.number = DOC_TEST_AMEX_NUMBER.to_owned();
-                                self.card_form.expire_date = "06/29".to_owned();
-                                self.card_form.cvc = "1234".to_owned();
-                                self.card_form.submit_error = None;
-                            }
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if pill_button(
+                                    ui,
+                                    "Test Visa",
+                                    palette.window_bg,
+                                    palette.window_active_text_fg,
+                                    Some(palette.divider),
+                                )
+                                .clicked()
+                                {
+                                    self.card_form.number = DOC_TEST_VISA_NUMBER.to_owned();
+                                    self.card_form.expire_date = "12/28".to_owned();
+                                    self.card_form.cvc = "424".to_owned();
+                                    self.card_form.submit_error = None;
+                                }
+                                if pill_button(
+                                    ui,
+                                    "Test MasterCard",
+                                    palette.window_bg,
+                                    palette.window_active_text_fg,
+                                    Some(palette.divider),
+                                )
+                                .clicked()
+                                {
+                                    self.card_form.number = DOC_TEST_MC_NUMBER.to_owned();
+                                    self.card_form.expire_date = "09/29".to_owned();
+                                    self.card_form.cvc = "555".to_owned();
+                                    self.card_form.submit_error = None;
+                                }
+                                if pill_button(
+                                    ui,
+                                    "Test Amex (4-digit CVC)",
+                                    palette.window_bg,
+                                    palette.window_active_text_fg,
+                                    Some(palette.divider),
+                                )
+                                .clicked()
+                                {
+                                    self.card_form.number = DOC_TEST_AMEX_NUMBER.to_owned();
+                                    self.card_form.expire_date = "06/29".to_owned();
+                                    self.card_form.cvc = "1234".to_owned();
+                                    self.card_form.submit_error = None;
+                                }
+                            });
                         });
-                    });
                 }
 
                 ui.add_space(12.0);
@@ -1770,7 +1882,7 @@ impl CheckoutView {
                 // Card Number row with live brand icon + Luhn badge
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Card Number")
+                        egui::RichText::new(tg_lang::tr::lng_payments_card_number())
                             .size(12.0)
                             .color(palette.window_sub_text_fg),
                     );
@@ -1793,7 +1905,11 @@ impl CheckoutView {
                                 palette.window_sub_text_fg,
                             ),
                         };
-                        ui.label(egui::RichText::new(status_text).size(11.5).color(status_col));
+                        ui.label(
+                            egui::RichText::new(status_text)
+                                .size(11.5)
+                                .color(status_col),
+                        );
                     });
                 });
                 ui.horizontal(|ui| {
@@ -1920,7 +2036,10 @@ impl CheckoutView {
 
                 if native.can_save_information {
                     ui.add_space(4.0);
-                    ui.checkbox(&mut self.card_form.save_card, "Save card information for future payments");
+                    ui.checkbox(
+                        &mut self.card_form.save_card,
+                        "Save card information for future payments",
+                    );
                 }
 
                 if let Some((_, ref err_msg)) = self.card_form.submit_error {
@@ -2093,7 +2212,7 @@ impl CheckoutView {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(
-                                            "Complete 3-D Secure authentication in the secure tg-webview window. Checkout will update automatically when redirected back to Telegram.",
+                                            "Confirm the payment in the window of your bank. This page goes on by itself afterwards.",
                                         )
                                         .size(12.0)
                                         .color(palette.window_sub_text_fg),
@@ -2135,9 +2254,9 @@ impl CheckoutView {
                                 );
                                 ui.add_space(6.0);
                                 let body = if host_attached {
-                                    "Click Open Verification Window to launch the embedded tg-webview challenge and await the tg:// redirect."
+                                    "Your bank wants to confirm the payment. Its page opens in a window of its own."
                                 } else {
-                                    "Complete 3-D Secure verification via the payment provider's secure WebView window."
+                                    "Your bank wants to confirm the payment on its own page."
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -2243,7 +2362,7 @@ impl CheckoutView {
                     ui.add_space(6.0);
                     if pill_button(
                         ui,
-                        "Cancel",
+                        &tg_lang::tr::lng_cancel(),
                         palette.window_bg_over,
                         palette.window_fg,
                         Some(palette.divider),
@@ -2301,7 +2420,7 @@ impl CheckoutView {
                         }
                         if pill_button(
                             ui,
-                            "Cancel",
+                            &tg_lang::tr::lng_cancel(),
                             palette.window_bg_over,
                             palette.window_fg,
                             Some(palette.divider),
@@ -2359,7 +2478,7 @@ impl CheckoutView {
                         }
                         if pill_button(
                             ui,
-                            "Cancel",
+                            &tg_lang::tr::lng_cancel(),
                             palette.window_bg_over,
                             palette.window_fg,
                             Some(palette.divider),
@@ -2375,17 +2494,23 @@ impl CheckoutView {
                 }
                 CheckoutModal::TermsAcceptance => {
                     ui.label(
-                        egui::RichText::new("Terms of Service")
+                        egui::RichText::new(tg_lang::tr::lng_payments_terms_link())
                             .size(14.5)
                             .strong()
                             .color(palette.window_bold_fg),
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(format!(
-                            "To continue paying @{}, please accept the seller's Terms of Service ({}).",
-                            self.form.details.terms_bot_username, self.form.invoice.terms_url
-                        ))
+                        egui::RichText::new({
+                            let bot = format!("@{}", self.form.details.terms_bot_username);
+                            // A payment that repeats is called a subscription.
+                            let asks = if self.form.invoice.is_recurring {
+                                tg_lang::tr::lng_payments_terms_text(&bot)
+                            } else {
+                                tg_lang::tr::lng_payments_terms_text_once(&bot)
+                            };
+                            format!("{asks}\n{}", self.form.invoice.terms_url)
+                        })
                         .size(12.0)
                         .color(palette.window_fg),
                     );
@@ -2405,7 +2530,7 @@ impl CheckoutView {
                         }
                         if pill_button(
                             ui,
-                            "Cancel",
+                            &tg_lang::tr::lng_cancel(),
                             palette.window_bg_over,
                             palette.window_fg,
                             Some(palette.divider),
@@ -2425,12 +2550,14 @@ impl CheckoutView {
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Do you trust {} to process your {} through {}?",
-                            self.form.invoice.cover.seller,
-                            if self.demo { "test payment" } else { "payment" },
-                            self.form.invoice.provider
-                        ))
+                        egui::RichText::new(self.stars_question().unwrap_or_else(|| {
+                            format!(
+                                "Do you trust {} to process your {} through {}?",
+                                self.form.invoice.cover.seller,
+                                if self.demo { "test payment" } else { "payment" },
+                                self.form.invoice.provider
+                            )
+                        }))
                         .size(12.0)
                         .color(palette.window_fg),
                     );
@@ -2438,7 +2565,11 @@ impl CheckoutView {
                     ui.horizontal(|ui| {
                         if pill_button(
                             ui,
-                            "Trust & Pay",
+                            &if self.stars_question().is_some() {
+                                self.pay_label()
+                            } else {
+                                "Trust & Pay".to_owned()
+                            },
                             palette.window_bg_active,
                             palette.window_fg_active,
                             None,
@@ -2450,7 +2581,7 @@ impl CheckoutView {
                         }
                         if pill_button(
                             ui,
-                            "Cancel",
+                            &tg_lang::tr::lng_cancel(),
                             palette.window_bg_over,
                             palette.window_fg,
                             Some(palette.divider),
@@ -2512,7 +2643,7 @@ impl CheckoutView {
                         }
                         if pill_button(
                             ui,
-                            "Cancel",
+                            &tg_lang::tr::lng_cancel(),
                             palette.window_bg_over,
                             palette.window_fg,
                             Some(palette.divider),
@@ -2625,4 +2756,111 @@ pub fn format_post_address(addr: &PostAddress) -> String {
     .filter(|s| !s.is_empty())
     .collect();
     parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::payments::mock::MockPaymentsBackend;
+
+    /// Draws the summary; returns where its title begins.
+    fn title_of(view: CheckoutView, backend: MockPaymentsBackend) -> (f32, CheckoutView) {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(420.0, 700.0))
+            .with_context_setup(tg_ui::fonts::register_tdesktop_fonts)
+            .build_ui_state(
+                |ui, (view, backend): &mut (CheckoutView, MockPaymentsBackend)| {
+                    let _ = view.show(ui, backend, &Palette::day());
+                },
+                (view, backend),
+            );
+        harness.run_steps(3);
+        let title = harness.state().0.form.invoice.cover.title.clone();
+        let left = harness.get_by_label(&title).rect().left();
+        let (view, _) = harness.into_state();
+        (left, view)
+    }
+
+    fn checkout() -> CheckoutView {
+        let bundle = MockPaymentsBackend::new().load_checkout_form("invoice");
+        let today = YearMonth::new(2027, 1);
+        let mut view = CheckoutView::new(bundle.expect("form")).for_real_payment(today);
+        view.form.invoice.terms_url = String::new();
+        view.form.bot_trusted = true;
+        view.demo_require_3ds = false;
+        view.form.payment_method.new_credentials.title = "Visa".to_owned();
+        view
+    }
+
+    /// The bank asks for a yes, and its page cannot be shown here: the browser gets it, and nothing
+    /// is called cancelled or paid once more by one click.
+    #[test]
+    fn a_page_of_the_bank_that_does_not_open_goes_to_the_browser() {
+        let (host, control) = FakePaymentVerificationHost::new();
+        control.set_fail_on_open(Some("no window".to_owned()));
+        let mut view = checkout().with_verification_host(Box::new(host));
+        let page = "https://bank.example.test/3ds".to_owned();
+        view.begin_verification(page.clone(), "Stripe".to_owned());
+        assert_eq!(view.opens_outside, Some(page));
+        assert_eq!(view.ends_as(), "pending");
+        assert_eq!(view.sub_view, CheckoutSubView::Summary);
+        let mut backend = MockPaymentsBackend::new();
+        assert!(view.try_submit(&mut backend).is_some(), "it warns");
+        assert!(view.receipt_id.is_none());
+    }
+
+    /// The address the shop kept is checked before the payment, and nobody pays for the first of
+    /// several ways of sending without having seen it.
+    #[test]
+    fn a_kept_address_is_checked_before_the_payment() {
+        let mut backend = MockPaymentsBackend::new();
+        let mut view = checkout();
+        view.form.requested_information_id = String::new();
+        view.form.shipping_options = Default::default();
+        assert!(view.form.invoice.requires_information());
+        view.try_submit(&mut backend);
+        assert!(view.receipt_id.is_none(), "not paid yet");
+        assert!(!view.form.requested_information_id.is_empty(), "checked");
+        assert!(view.form.shipping_options.list.len() > 1);
+        assert_eq!(view.form.shipping_options.selected_id, "");
+        view.try_submit(&mut backend);
+        assert_eq!(view.modal, Some(CheckoutModal::ChooseShipping));
+    }
+
+    /// `SendCreditsConfirmBoxText`: a subscription is called one, and says who gets the Stars.
+    #[test]
+    fn a_subscription_for_stars_says_so_and_names_the_seller() {
+        let mut view = checkout();
+        view.form.invoice.currency = "XTR".to_owned();
+        view.form.invoice.cover.seller = "Cloud Shop".to_owned();
+        let once = view.stars_question().expect("Stars");
+        assert!(once.contains("Cloud Shop"), "{once}");
+        view.form.invoice.subscription_period = Some(2_592_000);
+        let monthly = view.stars_question().expect("Stars");
+        assert!(
+            monthly.contains("Cloud Shop") && monthly.contains("month"),
+            "{monthly}"
+        );
+        assert!(view.pay_label().contains("month"));
+    }
+
+    #[test]
+    fn the_product_has_its_picture_and_no_place_is_kept_without_one() {
+        let backend = MockPaymentsBackend::new();
+        let open = || {
+            let bundle = backend.load_checkout_form("invoice").expect("form");
+            CheckoutView::new(bundle)
+        };
+        let (beside, view) = title_of(open(), MockPaymentsBackend::new());
+        assert!(matches!(view.product_photo, Some(Some(_))));
+        // Bytes that are no picture count as none.
+        let mut broken = open();
+        broken.product_photo = Some(None);
+        let (alone, _) = title_of(broken, MockPaymentsBackend::new());
+        assert!(
+            (beside - alone - PHOTO_SIDE - PHOTO_SKIP).abs() < 12.0,
+            "{beside} {alone}"
+        );
+    }
 }

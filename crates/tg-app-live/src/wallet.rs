@@ -61,6 +61,7 @@ use crate::session::LiveSession;
 use tg_app_core::core_types::dto::collectible_info::CollectibleInfoData;
 use tg_app_core::core_types::erased_rpc::ErasedRpcClient;
 use tg_app_core::core_types::misc::nft_display_title;
+use tg_app_core::core_types::platform_call::{PlatformCall, PlatformCallState};
 use tg_app_core::info::backend::InfoBackend;
 use tg_app_core::info::values::{
     CollectibleEntityKind, detect_collectible_type, normalize_username,
@@ -604,6 +605,11 @@ pub struct LiveWalletBackend {
     sessions: Vec<LiveTonConnectSession>,
     next_session_id: u64,
     pending_connect: Option<PendingConnectApproval>,
+    /// The link whose app is asked for its manifest.
+    asked_manifest: Option<(
+        tg_wallet::tonconnect::TonConnectLink,
+        PlatformCall<Result<DappManifest, String>>,
+    )>,
     pending_tx_queue: VecDeque<PendingTxApproval>,
     pending_sign_data_queue: VecDeque<PendingSignDataApproval>,
     collectibles: Vec<NftItem>,
@@ -695,6 +701,7 @@ impl LiveWalletBackend {
             sessions: Vec::new(),
             next_session_id: 1,
             pending_connect: None,
+            asked_manifest: None,
             pending_tx_queue: VecDeque::new(),
             pending_sign_data_queue: VecDeque::new(),
             collectibles: Vec::new(),
@@ -1068,6 +1075,42 @@ impl LiveWalletBackend {
             Err(err) => {
                 debug!(error = %err, "TON Connect emulate_message preview unavailable");
                 (DEFAULT_ESTIMATED_FEE_NANO, None, None)
+            }
+        }
+    }
+
+    /// Waits for the app of the last link (tests and scripts, never the window).
+    #[doc(hidden)]
+    pub fn wait_ton_connect_link(&mut self, limit: Duration) -> Result<(), String> {
+        let Some((_, call)) = &self.asked_manifest else {
+            return Ok(());
+        };
+        let answer = call.wait(limit);
+        self.take_manifest(answer).map_or(Ok(()), Err)
+    }
+
+    fn take_manifest(
+        &mut self,
+        answer: PlatformCallState<Result<DappManifest, String>>,
+    ) -> Option<String> {
+        let answer = match answer {
+            PlatformCallState::Pending => return None,
+            PlatformCallState::Done(answer) => answer,
+            PlatformCallState::Lost => Err("the request ended".to_owned()),
+        };
+        let (link, _) = self.asked_manifest.take()?;
+        match answer {
+            Ok(manifest) => {
+                self.pending_connect = Some(PendingConnectApproval {
+                    requests_proof: link.proof_payload.is_some(),
+                    link,
+                    manifest,
+                });
+                None
+            }
+            Err(err) => {
+                warn!(error = %err, "the manifest of a TON Connect app did not come");
+                Some("The app did not say who it is. Try the link again.".to_owned())
             }
         }
     }
@@ -1931,19 +1974,26 @@ impl WalletBackend for LiveWalletBackend {
                     .ok_or_else(|| "TON Connect bridge endpoint is not configured".to_owned())?;
                 let bridge_ref = Arc::clone(bridge);
                 let manifest_url = link.manifest_url.clone();
-                let manifest = block_on_runtime(&self.rt_handle, async move {
-                    bridge_ref.fetch_manifest(&manifest_url).await
-                })
-                .map_err(|e| format!("Failed to fetch dApp manifest: {e}"))?;
-
-                self.pending_connect = Some(PendingConnectApproval {
-                    requests_proof: link.proof_payload.is_some(),
-                    link,
-                    manifest,
+                let (tx, answer) = std::sync::mpsc::sync_channel(1);
+                self.rt_handle.spawn(async move {
+                    let manifest = bridge_ref.fetch_manifest(&manifest_url).await;
+                    let _ = tx.send(manifest.map_err(|e| e.to_string()));
                 });
+                // The answer to an older link is not waited for any more.
+                self.pending_connect = None;
+                self.asked_manifest = Some((link, PlatformCall::from_receiver(answer)));
                 Ok(())
             }
         }
+    }
+
+    fn is_ton_connect_link_loading(&self) -> bool {
+        self.asked_manifest.is_some()
+    }
+
+    fn settle_ton_connect_link(&mut self) -> Option<String> {
+        let answer = self.asked_manifest.as_ref()?.1.poll();
+        self.take_manifest(answer)
     }
 
     fn approve_ton_connect(&mut self) -> Result<TonConnectSessionCard, String> {
@@ -2033,6 +2083,7 @@ impl WalletBackend for LiveWalletBackend {
     }
 
     fn decline_ton_connect(&mut self) {
+        self.asked_manifest = None;
         self.pending_connect = None;
     }
 
@@ -3268,7 +3319,8 @@ mod sec2c_tests {
 
     #[test]
     fn sec2c_w1_ton_connect_persists_last_event_id_before_processing() {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .expect("tokio runtime");
@@ -3317,6 +3369,9 @@ mod sec2c_tests {
         backend
             .handle_ton_connect_link(&connect_url)
             .expect("begin connect");
+        backend
+            .wait_ton_connect_link(Duration::from_secs(10))
+            .expect("the app says who it is");
         backend
             .approve_ton_connect()
             .expect("approve synthetic connect");
@@ -3375,7 +3430,8 @@ mod sec2c_tests {
 
     #[test]
     fn sec3_d3_ton_connect_event_is_deferred_when_cursor_cannot_be_saved() {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .expect("tokio runtime");
@@ -3419,6 +3475,9 @@ mod sec2c_tests {
         backend
             .handle_ton_connect_link(&connect_url)
             .expect("begin connect");
+        backend
+            .wait_ton_connect_link(Duration::from_secs(10))
+            .expect("the app says who it is");
         backend
             .approve_ton_connect()
             .expect("approve synthetic connect");

@@ -16,6 +16,8 @@ use tg_ui::entity_link::EntityLink;
 
 use crate::history::backend::{HistoryBackend, HistoryPeerInfo, SendMessageRequest, to_bot_peer};
 use crate::history::{HistoryAction, HistoryWidget};
+use tg_app_core::dialogs::backend::SearchPlace;
+use tg_app_core::history::sections_model::ThreadKey;
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind};
 
 /// `Bot::WrapCommandInChat` for a command clicked in a message: only a group (`isChat` /
@@ -32,11 +34,79 @@ pub(crate) fn clicked_command_text(
     }
 }
 
+/// A search the list of chats does for the chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnSearch {
+    /// The chat.
+    pub peer_id: PeerId,
+    /// The part of it that is open.
+    pub place: Option<SearchPlace>,
+    /// What is looked for.
+    pub query: String,
+}
+
 impl HistoryWidget {
     /// Opens the in-chat search with `query` (`HistoryInner::elementSearchInList`).
     pub fn search_in_chat(&mut self, query: &str) {
         self.compose_search.open(query);
         self.search_open = true;
+    }
+
+    /// Whether the window has the list of chats beside the chat: the search is there then
+    /// (`MainWidget::searchMessages`), and not in this view.
+    pub const fn set_searches_in_column(&mut self, in_column: bool) {
+        self.searches_in_column = in_column;
+    }
+
+    /// A search for the list of chats, asked for since the last call: where and what.
+    pub fn take_column_search(&mut self) -> Option<ColumnSearch> {
+        self.column_search.take()
+    }
+
+    /// The open part of the chat a search can be narrowed to, and its chat.
+    #[must_use]
+    pub fn search_place(&self) -> Option<(PeerId, SearchPlace)> {
+        let open = self.open_place.as_ref().filter(|o| !o.place.scheduled)?;
+        match open.place.thread {
+            ThreadKey::Topic {
+                peer_id,
+                topic_root_id,
+            } => Some((peer_id, SearchPlace::Thread(topic_root_id))),
+            ThreadKey::SavedSublist {
+                peer_id,
+                sublist_peer_id,
+            } => Some((peer_id, SearchPlace::Saved(sublist_peer_id))),
+            ThreadKey::Main(_) | ThreadKey::Replies { .. } => None,
+        }
+    }
+
+    /// Searches `query` where the person is: in the open topic or saved chat, else in the chat
+    /// (`SessionNavigation::searchInChat`).
+    pub fn start_search(&mut self, query: &str) {
+        let place = self.search_place();
+        if !self.searches_in_column {
+            // The search is a part of the chat.
+            self.active_section = None;
+            self.monoforum_active = None;
+            self.search_in_chat(query);
+            return;
+        }
+        self.close_chat_search();
+        self.column_search = Some(ColumnSearch {
+            peer_id: place.map_or(self.active_peer, |(peer_id, _)| peer_id),
+            place: place.map(|(_, place)| place),
+            query: query.to_owned(),
+        });
+    }
+
+    /// Shows a found message in the open part of the chat.
+    pub fn show_found_in_place(
+        &mut self,
+        msg_id: MsgId,
+        backend: &dyn HistoryBackend,
+        now_ms: i64,
+    ) {
+        self.show_message_in_list(msg_id, backend, now_ms);
     }
 
     /// Searches `query` in `peer_id` once that chat is on the screen.
@@ -54,7 +124,7 @@ impl HistoryWidget {
         if let Some((peer, query)) = self.search_when_open.take()
             && peer == self.active_peer
         {
-            self.search_in_chat(&query);
+            self.start_search(&query);
         }
     }
 
@@ -73,7 +143,7 @@ impl HistoryWidget {
                 if EntityLink::split_tag(&tag).is_some() {
                     return Some(HistoryAction::SearchTag(tag));
                 }
-                self.search_in_chat(&tag);
+                self.start_search(&tag);
                 None
             }
             EntityLink::BotCommand(command) => {

@@ -588,7 +588,7 @@ impl TestHarness {
             .expect("wait_ready timeout")
             .expect("startup ready");
 
-        let live = LiveSession::new(Arc::clone(&runtime), 1);
+        let live = crate::common::live_session(Arc::clone(&runtime), 1);
 
         Self {
             self_uid,

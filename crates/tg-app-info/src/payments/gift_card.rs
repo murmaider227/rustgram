@@ -624,7 +624,7 @@ fn asset_for(media: StickerMedia) -> CustomEmojiAsset {
 
 /// Paints the gift sticker: plays once from the first time it is shown, then rests on frame 0
 /// (`GiftButtonPlayback::Once` -> `Rest`). Nothing is drawn until the document is downloaded.
-fn paint_gift_sticker(ui: &Ui, painter: &egui::Painter, rect: Rect, document_id: u64) {
+pub(crate) fn paint_gift_sticker(ui: &Ui, painter: &egui::Painter, rect: Rect, document_id: u64) {
     if document_id == 0 {
         return;
     }

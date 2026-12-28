@@ -130,7 +130,7 @@ impl UnsentNote {
         }
     }
 
-    fn into_text(self) -> String {
+    pub(crate) fn into_text(self) -> String {
         let mut text = String::new();
         for (heading, lines) in [
             ("Rustgram closed before this was sent:", self.not_sent),

@@ -1837,6 +1837,7 @@ fn viewer_waiting_resolve_actions_polling_and_uploads() {
 
     // Dialogs bar upload status merging + ring clamping to 180 segments.
     let uploads = vec![StoryUploadStatus {
+        id: 1,
         peer_id: SELF_USER,
         peer_name: "Me".to_string(),
         progress: 0.42,

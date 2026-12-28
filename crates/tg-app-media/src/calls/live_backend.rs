@@ -1073,8 +1073,7 @@ impl CallsBackend for LiveCallsBackend {
     }
 
     fn simulate_incoming_call(&mut self, _peer_id: PeerId, _video: bool, _now_ms: u64) {
-        self.toast_queue
-            .push("Incoming calls in live mode arrive via MTProto updatePhoneCall".to_owned());
+        self.toast_queue.push("This is not available.".to_owned());
     }
 
     fn answer_call(&mut self, now_ms: u64) {

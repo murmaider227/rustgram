@@ -441,13 +441,7 @@ impl VideoStreamViewer {
                 StrokeKind::Inside,
             );
             let status_text = match &self.status {
-                VideoStreamStatus::Connecting => {
-                    if self.descriptor.rtmp_stream {
-                        "Connecting to RTMP/HLS live stream\u{2026}"
-                    } else {
-                        "Connecting to live video stream\u{2026}"
-                    }
-                }
+                VideoStreamStatus::Connecting => "Connecting to the live stream\u{2026}",
                 VideoStreamStatus::Live => "Live video stream active",
                 VideoStreamStatus::Finished => "Live stream ended",
                 VideoStreamStatus::Failed(err) => err.as_str(),
@@ -499,9 +493,9 @@ impl VideoStreamViewer {
         let badge_label = if self.descriptor.is_live_story {
             "LIVE STORY"
         } else if self.descriptor.rtmp_stream {
-            "LIVE · RTMP"
-        } else {
             "LIVE"
+        } else {
+            &tg_lang::tr::lng_video_stream_live()
         };
         let badge_col = match self.status {
             VideoStreamStatus::Live | VideoStreamStatus::Connecting => {
@@ -700,9 +694,9 @@ impl VideoStreamViewer {
         }
 
         let vol_label = if self.muted || self.volume <= 0.01 {
-            "Muted"
+            &tg_lang::tr::lng_sr_chat_column_muted()
         } else {
-            "Audio"
+            &tg_lang::tr::lng_attach_audio()
         };
         let vol_w = if is_narrow { 48.0 } else { 52.0 };
         let vol_rect = Rect::from_min_size(
@@ -1501,7 +1495,7 @@ impl PlaybackSponsoredOverlay {
             let rows = [
                 ("About Telegram Ads", 0usize),
                 ("Hide Ads (Premium)", 1usize),
-                ("Report Ad", 2usize),
+                (&tg_lang::tr::lng_sponsored_menu_revenued_report(), 2usize),
             ];
             for (label, idx) in rows {
                 let r = Rect::from_min_size(
@@ -1890,7 +1884,7 @@ impl ThemeFilePreview {
         painter.text(
             share_rect.center(),
             Align2::CENTER_CENTER,
-            "Share",
+            tg_lang::tr::lng_iv_share(),
             FontId::proportional(13.0),
             active_bg,
         );
@@ -1914,7 +1908,7 @@ impl ThemeFilePreview {
         painter.text(
             apply_rect.center(),
             Align2::CENTER_CENTER,
-            "Apply Theme",
+            tg_lang::tr::lng_chat_theme_apply(),
             FontId::proportional(13.0),
             active_fg,
         );
@@ -1950,7 +1944,7 @@ impl ThemeFilePreview {
         painter.text(
             cancel_rect.center(),
             Align2::CENTER_CENTER,
-            "Cancel",
+            tg_lang::tr::lng_cancel(),
             FontId::proportional(13.0),
             active_bg,
         );

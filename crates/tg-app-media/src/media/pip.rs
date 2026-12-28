@@ -513,6 +513,13 @@ impl PipWindow {
         }
     }
 
+    /// Whether the video is from a chat that forbids saving: the window is not for screenshots
+    /// while it is here (`Pip::setupPanel`).
+    #[must_use]
+    pub const fn is_protected(&self) -> bool {
+        !self.item.allows_save || !self.item.allows_forward
+    }
+
     /// Renders the PiP floating window as an always-on-top `egui::Area` and returns any event.
     pub fn show(
         &mut self,

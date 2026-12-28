@@ -616,7 +616,7 @@ fn escape_goes_through_the_steps_of_a_new_password() {
 }
 
 #[test]
-fn the_passcode_is_changed_and_turned_off_in_boxes() {
+fn the_passcode_is_changed_on_a_page_and_turned_off_in_a_box() {
     let mut h = settings(SettingsSection::LocalPasscode, MockSettingsBackend::new());
     let ctrl = &mut h.state_mut().ctrl;
     let mut global = std::mem::take(&mut ctrl.global_config);
@@ -629,16 +629,22 @@ fn the_passcode_is_changed_and_turned_off_in_boxes() {
     click(&mut h, &tr::lng_passcode_change());
     typed(&mut h, "another");
     press(&mut h, Key::Enter);
+    typed(&mut h, "anothre");
+    press(&mut h, Key::Enter);
     let passcode = &h.state().ctrl.local_passcode;
     assert!(passcode.error.is_some(), "it is typed twice");
     assert_eq!(passcode.new_input, "another", "and what was typed stays");
     press(&mut h, Key::Escape);
-    click(&mut h, &tr::lng_passcode_autolock_away());
+    let section = h.state().ctrl.current_section();
+    assert_eq!(section, SettingsSection::LocalPasscode, "back to its rows");
+    click(&mut h, &super::local_passcode::auto_lock_title());
     click(&mut h, &super::local_passcode::format_auto_lock(300));
     assert_eq!(h.state().ctrl.core_settings.auto_lock, 300);
-    click(&mut h, &tr::lng_passcode_remove());
-    click(&mut h, &tr::lng_passcode_remove_button());
+    click(&mut h, &tr::lng_settings_passcode_disable());
+    click(&mut h, &tr::lng_settings_auto_night_disable());
     assert!(!h.state().ctrl.local_passcode.is_enabled());
+    let section = h.state().ctrl.current_section();
+    assert_eq!(section, SettingsSection::Main, "nothing is left to manage");
 }
 
 #[test]
@@ -877,9 +883,14 @@ fn opened_by_the_system() -> Settings {
     let hello = FakeWindowsHelloVerifier::available_verified();
     let page = &mut ctrl.local_passcode;
     page.set_windows_hello_verifier(std::sync::Arc::new(hello));
-    h.run_steps(4);
-    click(&mut h, &tr::lng_settings_use_winhello());
     let started = std::time::Instant::now();
+    // The system is asked in the background whether it can say who is there.
+    while !has(&h, &tr::lng_settings_use_winhello()) {
+        assert!(started.elapsed().as_secs() < 10, "it is not offered");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(1);
+    }
+    click(&mut h, &tr::lng_settings_use_winhello());
     while !h.state().ctrl.local_passcode.unlocked_for_manage {
         assert!(
             started.elapsed().as_secs() < 10,
@@ -892,27 +903,22 @@ fn opened_by_the_system() -> Settings {
     h
 }
 
-/// Types a new passcode twice into the box "Change passcode" and saves it.
+/// Types a new passcode twice on the page "Change passcode" and saves it.
 fn change_passcode(h: &mut Settings, new: &str) {
     click(h, &tr::lng_passcode_change());
     let page = &mut h.state_mut().ctrl.local_passcode;
     page.new_input = new.to_owned();
     page.confirm_input = new.to_owned();
     h.run_steps(2);
-    click(h, &save());
+    click(h, &tr::lng_passcode_change_button());
 }
 
 /// Whom Windows Hello knows may change the passcode, and nothing is told before it is stored.
 #[test]
 fn the_system_proves_who_changes_the_passcode() {
     use super::local_passcode::{LocalPasscodeCommand, PasscodeProof};
-    let told = |h: &Settings| {
-        let texts = [
-            super::strings::PASSCODE_CHANGED_TOAST,
-            super::strings::PASSCODE_DISABLED_TOAST,
-        ];
-        texts.iter().any(|text| has(h, text))
-    };
+    // The page goes on to its rows only when the storage took the new passcode.
+    let told = |h: &Settings| has(h, &tr::lng_settings_passcode_disable());
     let mut h = opened_by_the_system();
     change_passcode(&mut h, "567890");
     let command = h.state_mut().ctrl.take_passcode_command();
@@ -924,36 +930,43 @@ fn the_system_proves_who_changes_the_passcode() {
     assert!(!format!("{asked:?}").contains("567890"));
     assert!(!told(&h), "nobody knows yet whether it worked");
 
-    // The disk is full: it is told in the box, and what was typed stays.
+    // The disk is full: it is told on the page, and what was typed stays.
     let page = &mut h.state_mut().ctrl.local_passcode;
     page.change_refused("no space left", false);
     h.run_steps(4);
-    assert!(has(&h, "no space left"));
+    assert!(has(&h, tg_lang::hardcoded::secure_save_error()));
+    assert!(!has(&h, "no space left"));
     assert_eq!(h.state().ctrl.local_passcode.new_input, "567890");
 
     // The proof does not count any more: the passcode is asked for.
     let page = &mut h.state_mut().ctrl.local_passcode;
     page.change_refused("", true);
     h.run_steps(4);
-    assert!(!has(&h, &tr::lng_passcode_remove()) && has(&h, &tr::lng_passcode_wrong()));
+    assert!(!told(&h) && has(&h, &tr::lng_passcode_wrong()));
     let page = &h.state().ctrl.local_passcode;
     assert!(page.new_input.is_empty() && page.is_enabled());
 
+    // It took it: the page shows its rows, not the question for the passcode that was just typed.
     let mut h = opened_by_the_system();
-    click(&mut h, &tr::lng_passcode_remove());
-    click(&mut h, &tr::lng_passcode_remove_button());
+    let page = &mut h.state_mut().ctrl.local_passcode;
+    page.change_stored(&asked);
+    h.run_steps(4);
+    assert!(told(&h) && !has(&h, &tr::lng_passcode_check_title()));
+
+    let mut h = opened_by_the_system();
+    click(&mut h, &tr::lng_settings_passcode_disable());
+    click(&mut h, &tr::lng_settings_auto_night_disable());
     let command = h.state_mut().ctrl.take_passcode_command();
     let proof = PasscodeProof::System;
     assert_eq!(command, Some(LocalPasscodeCommand::Remove { proof }));
     let ctrl = &h.state().ctrl;
     assert!(ctrl.local_passcode.is_enabled() && ctrl.core_settings.system_unlock_enabled);
-    assert!(!told(&h));
 
     // The page was left: the system is asked again.
     let page = &mut h.state_mut().ctrl.local_passcode;
     page.clear_manage_session();
     h.run_steps(4);
-    assert!(!has(&h, &tr::lng_passcode_remove()));
+    assert!(!told(&h));
 }
 
 /// Whoever opens the page of the passcode after somebody left it is asked for the passcode.
@@ -969,7 +982,7 @@ fn the_passcode_is_asked_again_when_its_page_was_left() {
             .apply_new_passcode("1234", "1234", &mut global);
         set.expect("set");
         h.run_steps(4);
-        let remove = tr::lng_passcode_remove();
+        let remove = tr::lng_settings_passcode_disable();
         assert!(has(&h, &remove), "it was just typed");
         h.state_mut().ctrl.local_passcode.current_input = "12".to_owned();
         if closes_settings {
@@ -1140,8 +1153,6 @@ fn a_group_without_the_right_is_not_offered_for_the_timer() {
 fn enter_works_on_the_pages_of_the_passcode() {
     use super::local_passcode::LocalPasscodeCommand;
     let mut h = settings(SettingsSection::LocalPasscode, MockSettingsBackend::new());
-    let step = &mut h.state_mut().ctrl.local_passcode.step;
-    *step = LocalPasscodeStep::Create;
     h.run_steps(4);
     let page = |h: &Settings| h.state().ctrl.local_passcode.clone();
     // The first Enter goes to the second field, the second one sets the passcode.
@@ -1151,9 +1162,11 @@ fn enter_works_on_the_pages_of_the_passcode() {
     typed(&mut h, "12345");
     press(&mut h, Key::Enter);
     assert!(page(&h).error.is_some() && !page(&h).is_enabled());
-    press(&mut h, Key::Backspace);
+    // What does not fit is selected: the next text replaces it.
+    typed(&mut h, "1234");
     press(&mut h, Key::Enter);
     assert!(page(&h).is_enabled());
+    assert!(has(&h, &tr::lng_settings_passcode_disable()), "its rows");
     let command = h.state_mut().ctrl.take_passcode_command();
     assert!(matches!(command, Some(LocalPasscodeCommand::Set { .. })));
 
@@ -1163,9 +1176,17 @@ fn enter_works_on_the_pages_of_the_passcode() {
     typed(&mut h, "12");
     press(&mut h, Key::Enter);
     assert!(page(&h).error.is_some() && !page(&h).unlocked_for_manage);
-    typed(&mut h, "34");
+    typed(&mut h, "1234");
     press(&mut h, Key::Enter);
     assert!(page(&h).unlocked_for_manage);
+    // Nobody is there for a minute: the page closes.
+    h.run_steps(4);
+    h.input_mut().time = Some(h.ctx.input(|i| i.time) + 61.0);
+    h.run_steps(2);
+    assert_ne!(
+        h.state().ctrl.current_section(),
+        SettingsSection::LocalPasscode
+    );
 }
 
 #[test]

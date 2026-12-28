@@ -509,6 +509,52 @@ fn a_long_place_loads_older_messages_and_jumps_to_the_answered_one() {
     }
 }
 
+/// `CornerButtons::downClick` in a topic and under a post: after a click on a reply the button goes
+/// back to the message with it, and to the end only then.
+#[test]
+fn the_button_goes_back_to_the_reply_in_a_place_too() {
+    for place in PLACES {
+        let mut messages = many(120);
+        let (answered, with_reply) = (MsgId(1010), MsgId(1060));
+        messages[59].reply = contents()[3].reply.clone();
+        if let Some(reply) = &mut messages[59].reply {
+            reply.reply_to_msg_id = answered;
+        }
+        let mut harness = open_with(place, store_with(place, messages), SIZE, false, false);
+        let kind = tg_app_core::stand_in::types::PeerKind::Group;
+        let stage = harness.state_mut();
+        let list = stage.widget.list_mut();
+        list.jump_to_message(with_reply, &stage.store, kind, 0);
+        settle(&mut harness);
+        let at = bubble(&harness, with_reply);
+        let mut y = at.top() + 6.0;
+        while y < at.bottom() && harness.state().widget.list().reply_return().is_none() {
+            let pos = Pos2::new(at.left() + 40.0, y);
+            click(&mut harness, pos, PointerButton::Primary);
+            y += 7.0;
+        }
+        settle(&mut harness);
+        let painted = |harness: &Harness<'static, Stage>, id: MsgId| {
+            let list = harness.state().widget.list();
+            list.painted_message_ids().contains(&id)
+        };
+        assert!(
+            painted(&harness, answered),
+            "{place:?}: at the answered one"
+        );
+
+        harness.get_by_label("Scroll to bottom").click();
+        settle(&mut harness);
+        assert!(
+            painted(&harness, with_reply),
+            "{place:?}: back at the reply"
+        );
+        harness.get_by_label("Scroll to bottom").click();
+        settle(&mut harness);
+        assert!(painted(&harness, MsgId(1120)), "{place:?}: at the end");
+    }
+}
+
 #[test]
 fn messages_that_arrive_change_or_go_are_followed_and_the_view_stays() {
     for place in PLACES {
@@ -1987,4 +2033,30 @@ fn files_in_comments_and_notes_offer_no_later_time() {
         let never = files.expect("the box").never_later;
         assert_eq!(never, place != Place::Topic, "{place:?}");
     }
+}
+
+/// `SessionNavigation::searchInChat(topic)`: with a list of chats the topic stays open, and the
+/// search there is about it.
+#[test]
+fn a_tag_in_a_topic_is_searched_in_the_list_of_chats() {
+    use tg_app_core::dialogs::backend::SearchPlace;
+    let store = store_with(Place::Topic, contents());
+    let mut harness = open_with(Place::Topic, store, SIZE, false, false);
+    let widget = &mut harness.state_mut().widget;
+    let topic = widget.active_section();
+    let place = widget.search_place();
+    let (peer, SearchPlace::Thread(root)) = place.expect("a topic is open") else {
+        panic!("{place:?}");
+    };
+    widget.set_searches_in_column(true);
+    widget.start_search("#build");
+    assert!(!widget.is_chat_search_open());
+    assert!(topic.is_some() && widget.active_section() == topic);
+    let asked = widget.take_column_search().expect("asked");
+    assert_eq!((asked.peer_id, asked.query.as_str()), (peer, "#build"));
+    assert_eq!(asked.place, Some(SearchPlace::Thread(root)));
+    // In one column it is a part of the chat.
+    widget.set_searches_in_column(false);
+    widget.start_search("#build");
+    assert!(widget.is_chat_search_open() && widget.active_section().is_none());
 }

@@ -207,7 +207,7 @@ fn make_live(self_uid: u64, rpc: FakeRpcClient) -> LiveSession {
         no_sync_runtime_config(),
     )
     .expect("start runtime");
-    LiveSession::new(Arc::new(runtime), self_uid)
+    crate::common::live_session(Arc::new(runtime), self_uid)
 }
 
 #[derive(Default)]
@@ -739,6 +739,7 @@ fn mini_app_confirm_prepared_message_invokes_live_rpc_and_sends_inline_result() 
             url_override: Some("https://bot.example/app".to_owned()),
             fullscreen: false,
             theme_params_json: "{}".to_owned(),
+            origin: Default::default(),
         })
         .expect("request web view");
     let mut win = tg_app::webview::mini_app::MiniAppWindow::new(launch);
@@ -916,6 +917,7 @@ fn bot_local_storage_persists_per_bot_and_per_account_in_tdata_across_reloads() 
         url_override: Some("https://miniapp.example/index".to_owned()),
         fullscreen: false,
         theme_params_json: "{}".to_owned(),
+        origin: Default::default(),
     });
     let mut backend1_mut = live1.clone();
     wait_asked(&live1);
@@ -997,6 +999,7 @@ fn bot_local_storage_persists_per_bot_and_per_account_in_tdata_across_reloads() 
         url_override: Some("https://miniapp.example/index".to_owned()),
         fullscreen: false,
         theme_params_json: "{}".to_owned(),
+        origin: Default::default(),
     });
     {
         wait_asked(&live1);
@@ -1040,6 +1043,7 @@ fn bot_local_storage_persists_per_bot_and_per_account_in_tdata_across_reloads() 
         url_override: Some("https://miniapp.example/index".to_owned()),
         fullscreen: false,
         theme_params_json: "{}".to_owned(),
+        origin: Default::default(),
     });
     {
         wait_asked(&live2);
@@ -1314,6 +1318,7 @@ impl Page {
             url_override: Some("https://bot.example/app".to_owned()),
             fullscreen: false,
             theme_params_json: "{}".to_owned(),
+            origin: Default::default(),
         };
         let launch = live.request_web_view(request).expect("the page");
         let window = tg_app::webview::mini_app::MiniAppWindow::new(launch);
@@ -1578,6 +1583,7 @@ fn a_file_of_a_page_is_loaded_after_the_page_is_closed() {
         url_override: Some("https://bot.example/app".to_owned()),
         fullscreen: false,
         theme_params_json: "{}".to_owned(),
+        origin: Default::default(),
     });
     // The next frame opens what the server allowed.
     wait_asked(&live);

@@ -64,7 +64,7 @@ impl CommunityBoxState {
     #[must_use]
     pub fn to_modal(&self, id: &str) -> BoxModal {
         let heading = if self.title.is_empty() {
-            "Community".to_owned()
+            tg_lang::tr::lng_community_title()
         } else {
             self.title.clone()
         };
@@ -201,7 +201,13 @@ impl CommunityBoxState {
         if details.can_manage_linked_peers && details.pending_requests_count > 0 {
             ui.add_space(8.0);
             let label = format!("Pending Link Requests ({})", details.pending_requests_count);
-            if community_action_row(ui, "community_pending_req_row", &label, "Review", colors) {
+            if community_action_row(
+                ui,
+                "community_pending_req_row",
+                &label,
+                &tg_lang::tr::lng_action_gift_onchain_offer_review(),
+                colors,
+            ) {
                 action = Some(CommunityBoxAction::OpenPendingRequests(self.community_id));
             }
         }
@@ -220,7 +226,7 @@ impl CommunityBoxState {
                     self.pending_join_peer = None;
                     action = Some(CommunityBoxAction::OpenPeer(join_pid));
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                     self.pending_join_peer = None;
                 }
             });
@@ -230,9 +236,12 @@ impl CommunityBoxState {
         let joined = details.joined_chats();
         if !joined.is_empty() {
             ui.add_space(10.0);
-            FlatLabel::plain("Your Chats", FlatLabelStyle::subsection_title(colors))
-                .id_salt("community_joined_hdr")
-                .show(ui);
+            FlatLabel::plain(
+                &tg_lang::tr::lng_forward_your_chats(),
+                FlatLabelStyle::subsection_title(colors),
+            )
+            .id_salt("community_joined_hdr")
+            .show(ui);
             ui.add_space(4.0);
             for peer in joined {
                 let row_act =
@@ -276,9 +285,12 @@ impl CommunityBoxState {
         let bots = details.linked_bots();
         if !bots.is_empty() {
             ui.add_space(10.0);
-            FlatLabel::plain("Bots", FlatLabelStyle::subsection_title(colors))
-                .id_salt("community_bots_hdr")
-                .show(ui);
+            FlatLabel::plain(
+                &tg_lang::tr::lng_filters_type_bots(),
+                FlatLabelStyle::subsection_title(colors),
+            )
+            .id_salt("community_bots_hdr")
+            .show(ui);
             ui.add_space(4.0);
             for bot in bots {
                 let row_act =
@@ -443,7 +455,7 @@ impl ManageCommunityBoxState {
             InputField::single_line(
                 "manage_community_title",
                 &mut self.title,
-                "Community Name",
+                &tg_lang::tr::lng_community_create_name(),
                 input_st,
             )
             .max_length(MAX_GROUP_CHANNEL_TITLE)
@@ -477,7 +489,7 @@ impl ManageCommunityBoxState {
             Radio::new(
                 &mut self.add_policy,
                 CommunityAddPolicy::AllMembers,
-                "All members",
+                &tg_lang::tr::lng_community_manage_all_members(),
                 cb_st,
                 rad_st,
             )
@@ -580,9 +592,9 @@ impl ManageCommunityBoxState {
                                 .color(colors.color("windowBoldFg")),
                         );
                         let vis_label = if peer.is_hidden() {
-                            "Hidden"
+                            &tg_lang::tr::lng_community_visibility_hidden()
                         } else {
-                            "Visible"
+                            &tg_lang::tr::lng_community_visibility_visible()
                         };
                         if ui
                             .small_button(vis_label)
@@ -596,7 +608,7 @@ impl ManageCommunityBoxState {
                             };
                             self.ask_link(peer.peer_id, next);
                         }
-                        if ui.small_button("Remove").clicked() {
+                        if ui.small_button(tg_lang::tr::lng_box_remove()).clicked() {
                             self.ask_link(peer.peer_id, CommunityPeerLinkAction::Deleted);
                         }
                     });
@@ -611,7 +623,7 @@ impl ManageCommunityBoxState {
             ui.add_space(6.0);
             if !self.confirm_delete {
                 let btn = egui::Button::new(
-                    egui::RichText::new("Delete Community")
+                    egui::RichText::new(tg_lang::tr::lng_community_delete())
                         .color(colors.color("attentionButtonFg")),
                 );
                 if ui.add(btn).clicked() {
@@ -637,7 +649,7 @@ impl ManageCommunityBoxState {
                             ]
                         });
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tg_lang::tr::lng_cancel()).clicked() {
                         self.confirm_delete = false;
                     }
                 });
@@ -717,7 +729,7 @@ impl CreateCommunityBoxState {
     /// Builds the `tg-ui` [`BoxModal`] descriptor.
     #[must_use]
     pub fn to_modal(&self, id: &str) -> BoxModal {
-        BoxModal::new(id, "New Community")
+        BoxModal::new(id, tg_lang::tr::lng_community_create_title())
             .width(st::box_width.0 as f32 + 36.0)
             .add_button(BoxButton::default_btn("cancel", tr::lng_cancel()))
             .add_button(BoxButton::default_btn(
@@ -739,7 +751,7 @@ impl CreateCommunityBoxState {
         InputField::single_line(
             "create_community_title",
             &mut self.title,
-            "Community Name",
+            &tg_lang::tr::lng_community_create_name(),
             input_st,
         )
         .max_length(MAX_GROUP_CHANNEL_TITLE)
@@ -750,7 +762,7 @@ impl CreateCommunityBoxState {
         InputField::multi_line(
             "create_community_about",
             &mut self.about,
-            "Description (optional)",
+            &tg_lang::tr::lng_create_group_description(),
             input_st,
         )
         .max_length(MAX_CHANNEL_DESCRIPTION)
@@ -931,7 +943,11 @@ impl CommunityPendingRequestsBoxState {
                                 .font(FontId::new(13.5, family_semibold()))
                                 .color(colors.color("windowBoldFg")),
                         );
-                        let vis = if req.visible { "Visible" } else { "Hidden" };
+                        let vis = if req.visible {
+                            &tg_lang::tr::lng_community_visibility_visible()
+                        } else {
+                            &tg_lang::tr::lng_community_visibility_hidden()
+                        };
                         let sub = if req.requested_by_name.is_empty() {
                             vis.to_owned()
                         } else {
@@ -944,7 +960,10 @@ impl CommunityPendingRequestsBoxState {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Reject").clicked() {
+                        if ui
+                            .small_button(tg_lang::tr::lng_community_request_decline())
+                            .clicked()
+                        {
                             self.ask_decide(req.peer_id, true);
                         }
                         if ui.small_button("Approve").clicked() {
@@ -1158,9 +1177,9 @@ fn community_peer_row(
         } else if !peer.last_message.is_empty() {
             peer.last_message.clone()
         } else if peer.is_channel {
-            "Channel".to_owned()
+            tg_lang::tr::lng_sr_chat_channel()
         } else {
-            "Group".to_owned()
+            tg_lang::tr::lng_sr_chat_group()
         };
         ui.painter().text(
             Pos2::new(tx, rect.top() + 32.0),
@@ -1198,7 +1217,7 @@ fn community_peer_row(
         if can_remove {
             let rm_id = ui.make_persistent_id((salt, "rm", peer.peer_id.0));
             ui.push_id(rm_id, |ui| {
-                if ui.small_button("Remove").clicked() {
+                if ui.small_button(tg_lang::tr::lng_box_remove()).clicked() {
                     result = Some(PeerRowClick::Remove);
                 }
             });

@@ -186,7 +186,7 @@ fn make_live_session() -> (LiveSession, FakeRpcClient, tempfile::TempDir) {
         cfg,
     )
     .expect("start runtime");
-    let live = LiveSession::new(Arc::new(runtime), 37);
+    let live = crate::common::live_session(Arc::new(runtime), 37);
     let cache_dir = tempfile::tempdir().expect("tempdir for media cache");
     live.set_media_cache_dir(cache_dir.path().join("media_cache"))
         .expect("reopen media cache in TempDir");
