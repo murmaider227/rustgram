@@ -1474,3 +1474,38 @@ fn view_as_messages_and_as_topics_does_not_wait_for_the_server() {
     }
     rpc.answer();
 }
+
+/// A change that is shown once more before its request does not cover what was clicked meanwhile.
+#[test]
+fn a_change_shown_before_its_request_leaves_the_later_click_on_screen() {
+    use crate::chat_actions::{Answer, Change, Lane, Thing};
+    use std::sync::{Arc, Mutex};
+    let (_rpc, live) = chat();
+    let screen = Arc::new(Mutex::new("before"));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let change = |to: &'static str| {
+        let (shown, undone) = (Arc::clone(&screen), Arc::clone(&screen));
+        let (sent, asked) = (Arc::clone(&screen), Arc::clone(&asked));
+        let change = Change::new(
+            Lane::ChatList,
+            ChatAction::Folder,
+            move |_| *shown.lock().expect("screen") = to,
+            move |_| *undone.lock().expect("screen") = "before",
+            move |_| async move {
+                let now = *sent.lock().expect("screen");
+                asked.lock().expect("asked").push(now);
+                Ok(Answer::Done)
+            },
+        );
+        change.of(Thing::FolderOrder).sends_the_screen()
+    };
+    {
+        // The first one is not shown again before both clicks are done.
+        let _click = live.chat_actions.click();
+        live.act(change("first"));
+        live.act(change("second"));
+    }
+    assert!(live.wait_chat_actions(SOON));
+    assert_eq!(*asked.lock().expect("asked"), ["second", "second"]);
+    assert_eq!(*screen.lock().expect("screen"), "second");
+}

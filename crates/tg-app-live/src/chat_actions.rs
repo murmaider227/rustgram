@@ -309,6 +309,13 @@ impl ChatActions {
         }
     }
 
+    /// What the changes behind the first one of the lane show.
+    fn behind(&self, lane: Lane) -> Vec<Step> {
+        let waiting = self.lock();
+        let queue = waiting.lanes.get(&lane).into_iter().flatten();
+        queue.skip(1).map(|c| Arc::clone(&c.show)).collect()
+    }
+
     /// Takes the first change out of the lane. When the server refused it, the next change of the
     /// same thing goes back to what this one would have gone back to. Also returns whether there is
     /// such a change, and what the rest of the lane shows.
@@ -353,6 +360,10 @@ impl LiveSession {
                 let shown = tokio::task::spawn_blocking(move || {
                     let _screen = live.chat_actions.click();
                     show(&live);
+                    // What was clicked meanwhile stays on screen.
+                    for later in live.chat_actions.behind(lane) {
+                        later(&live);
+                    }
                 });
                 if shown.await.is_err() {
                     // The runtime is closing.
