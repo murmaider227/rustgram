@@ -41,6 +41,19 @@ pub enum VoiceLoadState {
     NotLoaded,
     /// The download started by a play is running.
     Loading,
+    /// A song whose file is in the media cache. It is read when it plays, not with the chat.
+    Cached,
+}
+
+/// Whether the file of a video or a GIF is in the media cache, set for data that has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileLoadState {
+    /// Not there: it can be downloaded with a click.
+    NotLoaded,
+    /// Not there, and too large for the cache: it plays from a stream only.
+    StreamOnly,
+    /// In the cache.
+    Loaded,
 }
 
 /// Optional rich media descriptor associated with a chat message `MsgId`.
@@ -72,4 +85,6 @@ pub struct InlineMediaDescriptor {
     /// in the media cache (`audio_bytes` is then `None`). `None` with no `audio_bytes` means
     /// stand-in data without a cache (demo).
     pub voice_load: Option<VoiceLoadState>,
+    /// The same for a video or a GIF; `None` for data without a cache (demo).
+    pub file_load: Option<FileLoadState>,
 }

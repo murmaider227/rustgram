@@ -303,6 +303,7 @@ impl CommunitiesMockStore {
         self.joined_communities()
             .into_iter()
             .map(|c| CommunityDialogGroup {
+                unread_chats: None,
                 community_id: c.id,
                 title: c.title,
                 collapsed_in_dialogs: c.collapsed_in_dialogs,

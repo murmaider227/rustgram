@@ -573,7 +573,7 @@ pub fn snapshot_emoji_stickers_pack(live: &LiveSession) -> EmojiStickersPack {
     with_emoji_pack(live, |pack| pack.clone())
 }
 
-fn tl_document_to_data(doc: &tl_enums::Document) -> Option<DocumentData> {
+pub(crate) fn tl_document_to_data(doc: &tl_enums::Document) -> Option<DocumentData> {
     let tl_enums::Document::Document(d) = doc else {
         return None;
     };

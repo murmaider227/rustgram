@@ -10,6 +10,7 @@ use super::backend::{
     ChatFolder, PrivacyKey, PrivacyOption, PrivacyRule, SettingsBackend, SettingsRead,
     UsernameStatus,
 };
+use super::blocked::{BlockedState, render_blocked_section};
 use super::cloud_password::{
     CloudPasswordStep, CloudPasswordWizard, render_cloud_password_section,
 };
@@ -315,12 +316,12 @@ fn is_on(h: &Harness<'static, Page<PrivacyState>>, title: &str) -> bool {
 
 #[test]
 fn a_privacy_switch_shows_its_state_at_once_and_goes_back_with_a_note() {
-    let title = strings::HIDE_READ_TIME_TITLE;
+    let title = &tr::lng_settings_auto_archive();
     let mut h = privacy(PrivacyEditor::None, slow());
     assert!(!is_on(&h, title));
     toggle(&mut h, title);
     assert!(is_on(&h, title), "at once");
-    assert!(!h.state().backend.global_privacy().hide_read_time);
+    assert!(!h.state().backend.global_privacy().archive_and_mute_new);
     h.state_mut().backend.server.refusal = Some(format!("RPC error 400: {REFUSED}"));
     answer(&mut h);
     assert!(!is_on(&h, title), "back");
@@ -333,7 +334,7 @@ fn a_privacy_switch_shows_its_state_at_once_and_goes_back_with_a_note() {
     }
     assert!(is_on(&h, title));
     let mut settings = h.state().backend.global_privacy();
-    settings.archive_and_mute_new = true;
+    settings.hide_read_time = true;
     let backend = &mut h.state_mut().backend;
     backend
         .set_global_privacy(settings)
@@ -354,8 +355,8 @@ fn privacy_that_is_not_known_cannot_be_changed() {
     backend.set_read_failed(SettingsRead::Privacy(PrivacyKey::LastSeen));
     backend.set_read_failed(SettingsRead::CloudPassword);
     let mut h = privacy(PrivacyEditor::None, backend);
-    toggle(&mut h, strings::HIDE_READ_TIME_TITLE);
-    assert!(!is_on(&h, strings::HIDE_READ_TIME_TITLE));
+    toggle(&mut h, &tr::lng_settings_auto_archive());
+    assert!(!is_on(&h, &tr::lng_settings_auto_archive()));
     let last_seen = format!("{}, {}", tr::lng_settings_last_seen(), strings::READ_FAILED);
     click(&mut h, &last_seen);
     assert_eq!(h.state().state.editor, PrivacyEditor::None);
@@ -367,18 +368,25 @@ fn privacy_that_is_not_known_cannot_be_changed() {
     assert_eq!(waiting(&h), 0);
 }
 
+fn blocked(backend: MockSettingsBackend) -> Harness<'static, Page<BlockedState>> {
+    let state = BlockedState::default();
+    page(state, backend, |ui, state, backend, colors| {
+        render_blocked_section(ui, state, backend, colors).toast
+    })
+}
+
 #[test]
 fn a_second_click_on_unblock_asks_nothing() {
-    let mut h = privacy(PrivacyEditor::BlockedUsers, slow());
-    let blocked = h.state().backend.blocked_users();
-    assert_eq!(blocked.len(), 1);
+    let mut h = blocked(slow());
+    assert_eq!(h.state().backend.blocked_users().len(), 1);
     let unblock = tr::lng_blocked_list_unblock();
     click(&mut h, &unblock);
     click(&mut h, &unblock);
     assert_eq!(waiting(&h), 1);
     answer(&mut h);
     assert!(h.state().backend.blocked_users().is_empty());
-    assert_eq!(h.state().notes.len(), 1);
+    // As in Telegram Desktop nothing is told: the row is gone.
+    assert!(h.state().notes.is_empty());
 }
 
 fn with_password() -> MockSettingsBackend {
@@ -423,7 +431,7 @@ fn a_password_turned_off_after_cancel_is_forgotten() {
         ..CloudPasswordWizard::default()
     };
     let mut h = password(wizard, with_password());
-    click(&mut h, strings::PASSCODE_TURN_OFF_BTN);
+    click(&mut h, &tr::lng_settings_auto_night_disable());
     click(&mut h, &tr::lng_cancel());
     assert_eq!(h.state().state.step, CloudPasswordStep::Manage);
     answer(&mut h);
@@ -445,7 +453,7 @@ fn a_password_changed_after_cancel_is_the_current_one() {
         ..CloudPasswordWizard::default()
     };
     let mut h = password(wizard, with_password());
-    click(&mut h, strings::CLOUD_PWD_SAVE_SEND_CODE);
+    click(&mut h, &tr::lng_settings_cloud_password_save());
     click(&mut h, &tr::lng_cancel());
     answer(&mut h);
     assert_eq!(h.state().state.verified_current, "new one");
@@ -457,7 +465,10 @@ fn no_password_can_be_set_while_nobody_knows_whether_there_is_one() {
     backend.set_read_failed(SettingsRead::CloudPassword);
     let h = password(CloudPasswordWizard::default(), backend);
     assert_eq!(h.state().state.step, CloudPasswordStep::Start);
-    assert!(h.query_by_label(strings::CLOUD_PWD_SET_BUTTON).is_none());
+    assert!(
+        h.query_by_label(&tr::lng_settings_cloud_password_password_subtitle())
+            .is_none()
+    );
     assert!(h.query_by_label(strings::READ_FAILED).is_some());
 }
 
@@ -570,7 +581,7 @@ fn a_password_whose_email_was_given_up_is_not_the_current_one() {
         ..CloudPasswordWizard::default()
     };
     let mut h = password(wizard, with_password());
-    click(&mut h, strings::CLOUD_PWD_SAVE_SEND_CODE);
+    click(&mut h, &tr::lng_settings_cloud_password_save());
     answer(&mut h);
     assert_eq!(h.state().state.step, CloudPasswordStep::EmailConfirm);
     click(&mut h, strings::CLOUD_PWD_ABORT_EMAIL_BTN);
@@ -732,21 +743,24 @@ fn a_name_that_was_taken_meanwhile_is_told_in_words() {
 #[test]
 fn a_sound_of_the_account_is_chosen_by_its_number() {
     use super::backend::NotifyScope;
-    use super::notifications::{NotificationsState, render_notifications_section};
-    let mut state = NotificationsState::default();
-    state.editing_scope = Some(NotifyScope::PrivateChats);
+    use super::notifications::NotificationsState;
+    use super::notifications_type::render_notifications_type_section;
     let mut h = page(
-        state,
+        NotificationsState::default(),
         MockSettingsBackend::new(),
         |ui, state, backend, colors| {
-            let mut core = tg_core::CoreSettings::default();
-            render_notifications_section(ui, state, &mut core, backend, colors).toast
+            render_notifications_type_section(ui, NotifyScope::PrivateChats, state, backend, colors)
         },
     );
+    let row = tr::lng_notification_tone();
+    let row = h.query_all_by_label_contains(&row).next();
+    row.expect("the row of the sound").click();
+    h.run_steps(3);
     let tone = h.state().backend.saved_ringtones()[0].clone();
     let name = tone.display_name();
     h.get_all_by_label(&name).next().expect("the sound").click();
     h.run_steps(3);
+    click(&mut h, &tr::lng_settings_save());
     let scope = NotifyScope::PrivateChats;
     let sound = h.state().backend.scope_notifications(scope).sound;
     assert_eq!(sound, format!("Ringtone {}", tone.id));

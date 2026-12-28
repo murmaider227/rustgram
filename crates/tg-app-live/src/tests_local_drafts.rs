@@ -29,7 +29,8 @@ use tg_app_core::history::backend::{
 };
 use tg_app_core::history::pending_sends::SendPlace;
 use tg_app_core::history::sections_model::{
-    ContactAttachment, CreatePollRequest, ForwardOptions, LocationAttachment, ReplyQuote, ThreadKey,
+    ContactAttachment, CreatePollRequest, DraftPage, ForwardOptions, LocationAttachment,
+    ReplyQuote, ThreadKey,
 };
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
@@ -112,18 +113,28 @@ fn text_typed_without_a_connection_is_back_after_a_restart() {
             offset_utf16: 2,
         }),
         no_webpage: true,
+        page: None,
         suggest: None,
+    };
+    let with_page = RichThreadDraft {
+        page: Some(DraftPage {
+            url: "https://example.org/post".to_owned(),
+            large: Some(false),
+            above: true,
+            manual: true,
+        }),
+        ..draft("example.org/post")
     };
     {
         let (_rpc, mut live) = profile.start(false);
         live.save_rich_draft(chat(), Some(written.clone()));
-        live.save_rich_draft(topic(), Some(draft("for the topic")));
+        live.save_rich_draft(topic(), Some(with_page.clone()));
         assert!(live.flush_drafts(LIMIT));
         // No clean exit: the process is gone here.
     }
     let (_rpc, live) = profile.start(false);
     assert_eq!(live.load_rich_draft(chat()), Some(written));
-    assert_eq!(live.load_rich_draft(topic()), Some(draft("for the topic")));
+    assert_eq!(live.load_rich_draft(topic()), Some(with_page));
 }
 
 fn article(title: &str) -> (tl_types::InputRichMessage, RichPage) {

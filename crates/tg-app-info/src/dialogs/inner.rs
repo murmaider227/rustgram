@@ -330,6 +330,8 @@ pub struct DialogsInnerWidget {
     /// Animated video avatars of visible rows (`InnerWidget::_videoUserpics`).
     video_userpics: crate::dialogs::video_userpic::DialogVideoUserpicCache,
     /// Configured swipe / middle-click / hover quick action (`CoreSettings::quick_dialog_action`).
+    /// Hidden stories keep the row of an archive without chats.
+    pub hidden_stories: crate::dialogs::list_cache::HiddenStories,
     quick_dialog_action: QuickDialogAction,
     /// Active horizontal swipe-to-act gesture on a dialog row.
     swipe_state: Option<DialogSwipeState>,
@@ -366,6 +368,7 @@ impl DialogsInnerWidget {
             scroll_max_y: 0.0,
             pending_scroll_to_y: None,
             video_userpics: crate::dialogs::video_userpic::DialogVideoUserpicCache::new(),
+            hidden_stories: crate::dialogs::list_cache::HiddenStories::default(),
             quick_dialog_action: QuickDialogAction::Disabled,
             swipe_state: None,
             swipe_drag_origin: None,
@@ -531,6 +534,7 @@ impl DialogsInnerWidget {
                 loaded_limit: self.loaded_limit,
                 show_folder_tags,
                 narrow,
+                hidden_stories: self.hidden_stories,
             },
             anim_time,
         );

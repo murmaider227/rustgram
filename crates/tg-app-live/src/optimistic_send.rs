@@ -577,6 +577,7 @@ pub(crate) fn local_message(
     local
         .flags
         .set(MessageFlags::INVERT_MEDIA, options.invert_media);
+    local.preview_removed = options.no_webpage;
     local.effect_id = extras.effect_id.map(EffectId);
     local.reply_to = local_reply(
         session,

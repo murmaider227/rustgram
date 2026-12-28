@@ -22,8 +22,9 @@ use crate::history::mock_ext::MockSectionsData;
 use crate::history::rich_compose::{MentionCandidate, RichThreadDraft};
 use crate::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, ContactAttachment, CreatePollRequest, ForumTopic,
-    ForwardOptions, InlineBotResult, LinkPreviewData, MessageReportReason, SavedSublist,
-    ScheduleTarget, SendAsPeer, SlowModeState, ThreadKey, VenueItem,
+    ForwardOptions, InlineBotResult, LinkPage, LinkPreviewAnswer, LinkPreviewData,
+    MessageReportReason, SavedSublist, ScheduleTarget, SendAsPeer, SlowModeState, ThreadKey,
+    VenueItem,
 };
 use crate::history::text_bridge::parse_compose_markdown;
 use tg_app_core::history::file_sending::FileSendRights;
@@ -239,8 +240,15 @@ pub struct MockHistoryStore {
     voice_files: HashMap<(PeerId, MsgId), Vec<u8>>,
     /// `(msg, started)` per `start_media_download` / `cancel_media_download` call (tests).
     download_calls: RefCell<Vec<(MsgId, bool)>>,
+    /// Files on their way to the server and from it (tests).
+    pub(crate) uploads: Vec<tg_app_core::history::backend::MediaUploadStatus>,
+    pub(crate) downloads: Vec<tg_app_core::history::backend::MessageDownload>,
     /// Thumbnails served by `reply_preview_thumb` (tests and screenshots).
     reply_preview_thumbs: HashMap<(PeerId, MsgId), Vec<u8>>,
+    /// What the server says about links, instead of what the demo knows.
+    pub link_pages: HashMap<String, LinkPreviewAnswer>,
+    /// The pictures of their pages.
+    pub link_pictures: HashMap<String, Vec<u8>>,
     typing_log: Vec<(PeerId, TypingAction)>,
     next_msg_id: i32,
     pub(crate) ext: MockSectionsData,
@@ -1213,7 +1221,11 @@ impl MockHistoryStore {
             media_descriptors: RefCell::new(HashMap::new()),
             voice_files: HashMap::new(),
             download_calls: RefCell::new(Vec::new()),
+            uploads: Vec::new(),
+            downloads: Vec::new(),
             reply_preview_thumbs: HashMap::new(),
+            link_pages: HashMap::new(),
+            link_pictures: HashMap::new(),
             typing_log: Vec::new(),
             next_msg_id: 2000,
             ext: MockSectionsData::new(),
@@ -2673,6 +2685,34 @@ impl HistoryBackend for MockHistoryStore {
         MockSectionsData::resolve_link_preview(url)
     }
 
+    fn known_message(&self, peer_id: PeerId, msg_id: MsgId) -> Option<HistoryMessage> {
+        let slice = self.load_slice_around(peer_id, msg_id, 1, 1);
+        slice.messages.into_iter().find(|m| m.id == msg_id)
+    }
+
+    fn link_page(&self, url: &str) -> LinkPreviewAnswer {
+        let demo = |shown: LinkPreviewData| {
+            LinkPreviewAnswer::Page(Box::new(LinkPage {
+                bar_title: shown.site_name.clone(),
+                bar_text: shown.title.clone(),
+                can_resize: shown.photo.is_some(),
+                is_video: false,
+                shown,
+            }))
+        };
+        let told = self.link_pages.get(url).cloned();
+        let known = || self.resolve_link_preview(url).map(demo);
+        told.or_else(known).unwrap_or(LinkPreviewAnswer::None)
+    }
+
+    fn link_page_picture(&self, url: &str) -> tg_app_core::info::backend::SharedMediaThumb {
+        use tg_app_core::info::backend::SharedMediaThumb;
+        let bytes = self.link_pictures.get(url).cloned();
+        bytes.map_or(SharedMediaThumb::Unavailable, |bytes| {
+            SharedMediaThumb::Ready { bytes }
+        })
+    }
+
     fn query_inline_bot(&self, bot_username: &str, query: &str) -> Vec<InlineBotResult> {
         MockSectionsData::query_inline_bot(bot_username, query)
     }
@@ -2878,6 +2918,29 @@ impl HistoryBackend for MockHistoryStore {
     fn expire_ttl_media(&mut self, _peer_id: PeerId, msg_id: MsgId) -> Result<(), String> {
         self.ttl_calls.push(("expired", msg_id));
         Ok(())
+    }
+
+    fn pending_media_uploads(
+        &self,
+        peer_id: PeerId,
+    ) -> Vec<tg_app_core::history::backend::MediaUploadStatus> {
+        let of_chat = self.uploads.iter().filter(|u| u.peer_id == peer_id);
+        of_chat.cloned().collect()
+    }
+
+    fn cancel_media_upload(&mut self, upload_id: u64) -> bool {
+        let before = self.uploads.len();
+        self.uploads.retain(|u| u.upload_id != upload_id);
+        self.uploads.len() != before
+    }
+
+    fn message_downloads(
+        &self,
+        _peer_id: PeerId,
+        shown: &[MsgId],
+    ) -> Vec<tg_app_core::history::backend::MessageDownload> {
+        let on_screen = self.downloads.iter().filter(|d| shown.contains(&d.msg_id));
+        on_screen.copied().collect()
     }
 
     fn start_media_download(&self, peer_id: PeerId, msg_id: MsgId) {

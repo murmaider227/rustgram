@@ -330,9 +330,10 @@ impl ProfileCover {
             paint_ring(ui.painter(), av_rect, look, colors);
         }
         if av_resp.hovered() && peer.can_edit && face.is_none() {
-            ui.painter().circle_filled(
-                av_rect.center(),
-                av_size * 0.5,
+            let corner = tg_ui::userpic_images::userpic_corner(ui.ctx(), peer.id.0, av_size);
+            ui.painter().rect_filled(
+                av_rect,
+                corner.unwrap_or(av_size * 0.5),
                 Color32::from_rgba_unmultiplied(0, 0, 0, 72),
             );
             ui.painter().text(

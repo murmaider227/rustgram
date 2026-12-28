@@ -823,6 +823,9 @@ pub(crate) fn message_to_search_result(
         SpecialRowKind::None
     };
     let color_index = peer.map_or(0, |p| p.common().color_index % 7);
+    // Saved Messages has no signs after its name.
+    let named = peer.filter(|_| special == SpecialRowKind::None);
+    let signed = named.filter(|_| session.premium_possible());
     let archived = session
         .history(msg.peer_id)
         .is_some_and(|h| h.folder_id() == Some(tg_data::ARCHIVE_FOLDER_ID));
@@ -845,6 +848,13 @@ pub(crate) fn message_to_search_result(
         send_state: crate::convert::message_send_state(session, msg),
         archived,
         media_preview: crate::preview_text::message_media_preview(msg),
+        verified: named.is_some_and(Peer::is_verified),
+        premium: signed
+            .and_then(Peer::as_user)
+            .is_some_and(tg_data::User::is_premium),
+        emoji_status_id: signed.and_then(|p| {
+            crate::peer_emoji_status::row_emoji_status_id(p, crate::convert::now_unix_i32())
+        }),
     })
 }
 
@@ -874,6 +884,7 @@ fn build_global_peer_result(
         Peer::Channel(ch) => ch.is_verified(),
         Peer::Chat(_) => false,
     };
+    let signs = session.premium_possible();
     Some(GlobalPeerResult {
         peer_id: from_data_peer(pid),
         kind: peer_dialog_kind(peer),
@@ -882,7 +893,10 @@ fn build_global_peer_result(
         subtitle,
         color_index: peer.common().color_index % 7,
         verified,
-        premium: peer.as_user().is_some_and(|u| u.is_premium()),
+        premium: signs && peer.as_user().is_some_and(|u| u.is_premium()),
+        emoji_status_id: signs
+            .then(|| crate::peer_emoji_status::row_emoji_status_id(peer, now))
+            .flatten(),
     })
 }
 
@@ -3193,6 +3207,9 @@ pub(super) fn search_dialogs(
                             send_state: crate::convert::message_send_state(session, msg),
                             archived: item.archived,
                             media_preview: crate::preview_text::message_media_preview(msg),
+                            verified: item.verified,
+                            premium: item.premium,
+                            emoji_status_id: item.emoji_status_id,
                         });
                     }
                 }

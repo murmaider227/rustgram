@@ -10,7 +10,7 @@
 //! TGB-2980: the same fake answers `account.getNotifySettings(inputNotifyPeer)` for the author
 //! of a mention whose own settings were never received.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,8 @@ struct NotifyFakeRpc {
     /// `mute_until` the server holds for any single peer asked about; `None`: the request fails.
     peer_mute: Arc<Mutex<Option<i32>>>,
     peer_requests: Arc<Mutex<usize>>,
+    /// So many single-peer requests are lost with the connection first.
+    lose_peer_requests: Arc<AtomicUsize>,
     /// While set, a single-peer request stays unanswered.
     hold_peer_requests: Arc<AtomicBool>,
     updates_tx: broadcast::Sender<tl_enums::Updates>,
@@ -61,6 +63,7 @@ impl NotifyFakeRpc {
             default_requests: Arc::new(Mutex::new(0)),
             peer_mute: Arc::new(Mutex::new(None)),
             peer_requests: Arc::new(Mutex::new(0)),
+            lose_peer_requests: Arc::new(AtomicUsize::new(0)),
             hold_peer_requests: Arc::new(AtomicBool::new(false)),
             updates_tx,
         }
@@ -110,6 +113,13 @@ impl RpcClient for NotifyFakeRpc {
             *self.peer_requests.lock().expect("count") += 1;
             while self.hold_peer_requests.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let left = |left: usize| left.checked_sub(1);
+            let lost =
+                self.lose_peer_requests
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, left);
+            if lost.is_ok() {
+                return Err(InvocationError::Transport("connection lost".to_owned()));
             }
             let mute_until = *self.peer_mute.lock().expect("peer mute");
             if let Some(mute_until) = mute_until {
@@ -551,4 +561,121 @@ fn timed_mute_expires_by_unix_seconds() {
     f.receive(alice(), alice(), 502, false);
     f.pump_until_shown(502);
     assert!(!f.shown().contains(&501));
+}
+
+/// A chat whose settings never came (no page of the chat list held it) and that is muted on the
+/// server: its message waits for the answer and stays silent (`NotifySettings::request(thread)`).
+#[test]
+fn a_chat_that_is_not_loaded_waits_for_its_settings() {
+    for (mute_until, shown) in [(FOREVER, false), (0, true)] {
+        let mut f = Fixture::new(ALL_UNMUTED);
+        *f.rpc.peer_mute.lock().expect("peer mute") = Some(mute_until);
+        f.rpc.hold_peer_requests.store(true, Ordering::Release);
+        f.apply_dialog(tl_user_peer(ALICE_UID), Some(0));
+
+        f.receive(bob(), bob(), 401, false);
+        f.receive(alice(), alice(), 402, false);
+        f.pump_until_shown(402);
+        assert_eq!(f.shown(), [402], "held until the settings are here");
+
+        f.rpc.hold_peer_requests.store(false, Ordering::Release);
+        if shown {
+            f.pump_until_shown(401);
+        } else {
+            let deadline = Instant::now() + PUMP_TIMEOUT;
+            while !f.notify_known(bob()) {
+                assert!(Instant::now() < deadline, "the settings of the chat arrive");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            f.receive(alice(), alice(), 403, false);
+            f.pump_until_shown(403);
+            assert_eq!(f.shown(), [402, 403]);
+        }
+        assert_eq!(f.rpc.peer_requests(), 1);
+    }
+}
+
+/// A topic that is not loaded is asked about too, and its own settings win over the group's.
+#[test]
+fn a_topic_that_is_not_loaded_waits_for_its_settings() {
+    let mut f = Fixture::new(ALL_UNMUTED);
+    let forum = DataPeerId::from_channel(tg_data::ChannelId(900));
+    let session = Arc::clone(f.runtime.session());
+    f.runtime.tokio_handle().block_on(async move {
+        let mut s = session.write().await;
+        let mut channel = tg_data::Channel::new(tg_data::ChannelId(900));
+        channel.common.name = "Topics".to_owned();
+        channel.access_hash = 77;
+        channel.flags = tg_data::ChannelFlags::MEGAGROUP | tg_data::ChannelFlags::FORUM;
+        s.upsert_channel(channel, PeerUpdateFlags::empty());
+        let unmuted = tg_data::PeerNotifySettings {
+            mute_until: Some(0),
+            ..Default::default()
+        };
+        s.set_peer_notify(forum, unmuted, 1);
+    });
+    *f.rpc.peer_mute.lock().expect("peer mute") = Some(FOREVER);
+    f.apply_dialog(tl_user_peer(ALICE_UID), Some(0));
+    // Names no topic, so it is in "General", which is muted on the server.
+    f.receive(forum, bob(), 501, false);
+    f.receive(alice(), alice(), 502, false);
+    f.pump_until_shown(502);
+    assert_eq!(f.rpc.peer_requests(), 1, "the settings of the topic");
+    assert_eq!(f.shown(), [502]);
+}
+
+/// "No connection" is no answer: the message waits until the server says that its chat is muted.
+#[test]
+fn a_chat_whose_settings_are_lost_with_the_connection_is_asked_about_again() {
+    let mut f = Fixture::new(ALL_UNMUTED);
+    *f.rpc.peer_mute.lock().expect("peer mute") = Some(FOREVER);
+    f.rpc.lose_peer_requests.store(1, Ordering::Release);
+    f.apply_dialog(tl_user_peer(ALICE_UID), Some(0));
+    f.receive(bob(), bob(), 801, false);
+    f.receive(alice(), alice(), 802, false);
+    f.pump_until_shown(802);
+    let deadline = Instant::now() + PUMP_TIMEOUT;
+    while !f.notify_known(bob()) {
+        assert!(Instant::now() < deadline, "asked again");
+        f.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    f.receive(alice(), alice(), 803, false);
+    f.pump_until_shown(803);
+    assert_eq!(f.shown(), [802, 803]);
+    assert_eq!(f.rpc.peer_requests(), 2);
+}
+
+#[test]
+fn a_chat_of_a_muted_community_stays_silent() {
+    let mut f = Fixture::new(ALL_UNMUTED);
+    f.apply_dialog(tl_user_peer(ALICE_UID), Some(0));
+    let member = DataPeerId::from_channel(tg_data::ChannelId(900));
+    let session = Arc::clone(f.runtime.session());
+    f.runtime.tokio_handle().block_on(async move {
+        let mut s = session.write().await;
+        let mut hub = tg_data::Channel::new(tg_data::ChannelId(901));
+        hub.flags |= tg_data::ChannelFlags::COMMUNITY;
+        s.upsert_channel(hub, PeerUpdateFlags::empty());
+        let mut channel = tg_data::Channel::new(tg_data::ChannelId(900));
+        channel.flags = tg_data::ChannelFlags::empty();
+        channel.linked_community_id = Some(tg_data::ChannelId(901));
+        s.upsert_channel(channel, PeerUpdateFlags::empty());
+        s.set_peer_notify(member, tg_data::PeerNotifySettings::default(), 1);
+    });
+    f.receive(member, member, 900, false);
+    f.pump_until_shown(900);
+    let session = Arc::clone(f.runtime.session());
+    f.runtime.tokio_handle().block_on(async move {
+        let mut s = session.write().await;
+        let muted = tg_data::PeerNotifySettings {
+            mute_until: Some(FOREVER),
+            ..tg_data::PeerNotifySettings::default()
+        };
+        s.set_peer_notify(DataPeerId::from_channel(tg_data::ChannelId(901)), muted, 1);
+    });
+    f.receive(member, member, 901, false);
+    f.receive(alice(), alice(), 902, false);
+    f.pump_until_shown(902);
+    assert_eq!(f.shown(), [900, 902]);
 }

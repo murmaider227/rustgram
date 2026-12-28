@@ -872,7 +872,6 @@ fn stories_send_reaction_sets_add_to_recent_false() {
             false,
         ))],
         &[],
-        false,
     );
     store.apply_single_tl(
         bob_peer,
@@ -953,7 +952,6 @@ fn stories_fail_album_stories_and_fail_albums_recover_on_rpc_error() {
             false,
         ))],
         &[],
-        false,
     );
     let _ = store.take_events();
 

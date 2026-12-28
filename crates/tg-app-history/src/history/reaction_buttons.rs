@@ -201,9 +201,9 @@ pub fn paint_reaction_userpics(
             Vec2::splat(USERPIC_SIZE),
         );
         painter.circle_filled(pic.center(), USERPIC_SIZE * 0.5 + USERPIC_STROKE, bg);
-        if !tg_ui::userpic_images::paint_userpic_image(painter, pic, peer.0) {
+        if !tg_ui::userpic_images::paint_userpic_image_in_shape(painter, pic, peer.0) {
             tg_ui::userpic::EmptyUserpic::for_peer(peer.bare(), name, ui_colors)
-                .paint_circle(painter, pic);
+                .paint_for_peer(painter, pic, peer.0);
         }
     }
 }
@@ -226,6 +226,40 @@ pub fn paint_special_reaction_image(
         paid_star_rect(inner_top_left),
         text_color,
     )
+}
+
+/// Opacity of the disc that stands for a custom emoji that is not loaded yet.
+const WAITING_REACTION_OPACITY: f32 = 0.12;
+
+/// Paints `key` as something to choose from (the strip over the menu, the picker): never an
+/// empty cell. A custom emoji that is still loading is a disc, as tdesktop shows the outline of
+/// one (`CustomEmoji::Preview`).
+pub fn paint_reaction_choice(
+    painter: &Painter,
+    emoji: &mut tg_emoji::egui_ext::EmojiTextureCache,
+    key: &str,
+    image: Rect,
+    text_color: Color32,
+) {
+    let waits = match reaction_image(key) {
+        ReactionImage::Custom(id) => {
+            !tg_ui::custom_emoji::has_registered_custom_emoji(&id.to_string())
+        }
+        ReactionImage::Emoji(_) | ReactionImage::Paid => false,
+    };
+    if waits {
+        painter.circle_filled(
+            image.center(),
+            image.width() * 0.4,
+            text_color.gamma_multiply(WAITING_REACTION_OPACITY),
+        );
+        return;
+    }
+    let ctx = painter.ctx().clone();
+    let star = Rect::from_center_size(image.center(), image.size() * 0.5);
+    if !paint_special_reaction(&ctx, painter, key, image, star, text_color) {
+        let _ = emoji.paint_emoji_str(painter, &ctx, key, image, Color32::WHITE);
+    }
 }
 
 /// [`paint_special_reaction_image`] with explicit rects for the custom emoji and the star (the

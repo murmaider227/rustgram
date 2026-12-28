@@ -9,7 +9,7 @@ use crate::calls::backend::{CallPeerInfo, CallsBackend, RecentCallDirection, Rec
 use crate::calls::format::format_recent_call_status;
 use crate::calls::strings;
 use crate::calls::theme::{
-    CallPalette, paint_avatar, paint_call_arrow, paint_camera_icon, paint_close_icon,
+    CallPalette, paint_call_arrow, paint_camera_icon, paint_close_icon, paint_peer_avatar,
     paint_phone_icon,
 };
 use tg_app_core::stand_in::types::PeerId;
@@ -244,12 +244,11 @@ fn show_active_group_row(ui: &mut Ui, group: &CallPeerInfo, palette: &CallPalett
     if resp.hovered() {
         painter.rect_filled(rect, CornerRadius::same(8), ui.visuals().faint_bg_color);
     }
-    paint_avatar(
+    paint_peer_avatar(
         painter,
         Pos2::new(rect.left() + 26.0, rect.center().y),
         19.0,
-        group.avatar_color,
-        &group.initials,
+        group,
         13.0,
     );
     painter.text(
@@ -298,12 +297,11 @@ fn show_recent_call_row(
         painter.rect_filled(rect, CornerRadius::same(8), ui.visuals().faint_bg_color);
     }
 
-    paint_avatar(
+    paint_peer_avatar(
         painter,
         Pos2::new(rect.left() + 26.0, rect.center().y),
         20.0,
-        row.newest.peer.avatar_color,
-        &row.newest.peer.initials,
+        &row.newest.peer,
         13.5,
     );
 

@@ -57,6 +57,35 @@ pub(crate) struct ListRequest {
     pub(crate) loaded_limit: usize,
     pub(crate) show_folder_tags: bool,
     pub(crate) narrow: bool,
+    pub(crate) hidden_stories: HiddenStories,
+}
+
+/// How many people have stories that are hidden, and how many of them new ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HiddenStories {
+    /// `Folder::storiesCount`.
+    pub total: usize,
+    /// `Folder::storiesUnreadCount`.
+    pub unread: usize,
+}
+
+impl HiddenStories {
+    /// The row of an archive without chats: it is the way to these stories
+    /// (`Folder::shouldBeInChatList`, `ComposeFolderListEntryText` in `data/data_folder.cpp`).
+    fn archive_row(self) -> Option<ArchiveSummary> {
+        let text = match self {
+            Self { total: 0, .. } => return None,
+            Self { total, unread: 0 } => tg_lang::tr::lng_contacts_stories_status(total as i64),
+            Self { unread, .. } => tg_lang::tr::lng_contacts_stories_status_new(unread as i64),
+        };
+        Some(ArchiveSummary {
+            chat_count: 0,
+            unread_count: 0,
+            all_muted: true,
+            preview_titles: vec![text],
+            collapsed: false,
+        })
+    }
 }
 
 /// One read of the shown list with the per-row geometry derived from it.
@@ -83,7 +112,8 @@ impl ListSnapshot {
     fn read(backend: &dyn DialogsBackend, request: ListRequest, version: u64, time: f64) -> Self {
         let all_chats = matches!(request.list, DialogListQuery::Filter(FilterId::ALL));
         let archive_summary = if all_chats {
-            backend.archive_summary()
+            let hidden = request.hidden_stories;
+            backend.archive_summary().or_else(|| hidden.archive_row())
         } else {
             None
         };

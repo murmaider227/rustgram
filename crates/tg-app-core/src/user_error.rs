@@ -63,7 +63,7 @@ impl UserFacingError {
         match self {
             Self::Toast(text) | Self::Inform { text, .. } => Some(text),
             Self::InformRich { text, .. } => Some(text.text),
-            Self::LimitBox(kind) => Some(limit_box_content(kind, false).text.text),
+            Self::LimitBox(kind) => Some(limit_box_content(kind, false, true).text.text),
             Self::PremiumScreen { .. } | Self::Silent => None,
         }
     }

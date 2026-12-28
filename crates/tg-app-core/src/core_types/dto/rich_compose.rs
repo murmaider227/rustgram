@@ -4,7 +4,7 @@ use tg_text::TextWithEntities;
 
 use crate::core_types::dto::monoforum::SuggestOptions;
 use crate::history::backend::ThreadDraft;
-use crate::history::sections_model::ReplyQuote;
+use crate::history::sections_model::{DraftPage, ReplyQuote};
 use crate::stand_in::types::MsgId;
 
 /// Chat participant entry offered by the `@mention` autocomplete popup.
@@ -73,6 +73,8 @@ pub struct RichThreadDraft {
     pub reply_quote: Option<ReplyQuote>,
     /// True if link preview was disabled for this draft.
     pub no_webpage: bool,
+    /// The page the draft goes with.
+    pub page: Option<DraftPage>,
     /// Offer of a suggested post in channel direct messages, kept even without a text.
     pub suggest: Option<SuggestOptions>,
 }
@@ -97,6 +99,7 @@ impl RichThreadDraft {
             reply_to: d.reply_to,
             reply_quote: d.reply_quote,
             no_webpage: d.no_webpage,
+            page: None,
             suggest: None,
         }
     }

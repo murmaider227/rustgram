@@ -780,6 +780,7 @@ fn upload_progress_bar_renders_and_cancels_in_demo_and_live_mode() {
             total_bytes: 1024 * 1024,
             failed: false,
             cancelled: false,
+            msg_id: None,
         });
 
     let mut demo_harness = build_demo_harness(ctrl);
@@ -1105,6 +1106,9 @@ fn clicking_invoice_and_paid_media_bubbles_opens_checkout_and_unlock_in_demo_and
             thumb_rgb: None,
             large_media: false,
             above_text: false,
+            photo: None,
+            button: None,
+            facts: Default::default(),
         });
         let mut paid_msg = make_demo_message(
             MsgId(902),
@@ -1122,6 +1126,9 @@ fn clicking_invoice_and_paid_media_bubbles_opens_checkout_and_unlock_in_demo_and
             thumb_rgb: None,
             large_media: false,
             above_text: false,
+            photo: None,
+            button: None,
+            facts: Default::default(),
         });
         ctrl.session_handle().push_history_message(peer, inv_msg);
         ctrl.session_handle().push_history_message(peer, paid_msg);

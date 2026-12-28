@@ -48,6 +48,8 @@ pub(crate) struct SentContent {
     pub reply_to: Option<MsgId>,
     /// Quoted part of that message.
     pub reply_quote: Option<ReplyQuote>,
+    /// Its link preview was removed.
+    pub no_webpage: bool,
     /// Offer of a suggested post.
     pub suggest: Option<SuggestOptions>,
     /// The post that only gets new terms.
@@ -473,6 +475,7 @@ impl LiveSession {
                     text: content.text,
                     reply_to: content.reply_to,
                     reply_quote: content.reply_quote,
+                    no_webpage: content.no_webpage,
                     suggest: content.suggest,
                     change_of: content.change_of,
                     error: error.take(),
@@ -568,6 +571,7 @@ fn section_draft(content: SentContent) -> RichThreadDraft {
         text: content.text,
         reply_to: content.reply_to,
         reply_quote: content.reply_quote,
+        no_webpage: content.no_webpage,
         suggest: content.suggest,
         ..RichThreadDraft::default()
     }

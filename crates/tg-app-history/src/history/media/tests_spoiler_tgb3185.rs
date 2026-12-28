@@ -151,7 +151,6 @@ fn a_click_reveals_the_photo_over_fade_wrap_duration() {
 /// ```sh
 /// TGFORK_SHOTS_DIR=<dir> cargo test -p tg-app-history spoiler_tgb3185_shots -- --ignored
 /// ```
-#[cfg(windows)]
 mod shots {
     use std::sync::Arc;
 

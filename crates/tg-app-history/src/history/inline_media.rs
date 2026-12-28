@@ -49,11 +49,15 @@ use tg_app_media::media::player_bar::{AudioPlayerBar, AudioPlayerBarEvent};
 mod asset_lru;
 mod decode_pool;
 mod downloads;
+mod round_float;
 mod round_video;
+mod transfer;
 
 #[cfg(test)]
 pub(crate) use downloads::WaitingRadial;
 pub use downloads::{MSG_FILE_OVER_DURATION_SECS, MediaDownloadAction, PhotoLink};
+pub use round_float::FloatingRound;
+pub use transfer::FileTransfer;
 
 #[cfg(test)]
 mod tests_decode;
@@ -253,6 +257,15 @@ impl AutoplayPolicy {
             && !self
                 .power_saving_flags
                 .contains(PowerSavingFlags::STICKERS_CHAT)
+    }
+
+    /// Whether messages of one emoji are animated (`PowerSaving::kEmojiChat`).
+    #[must_use]
+    pub const fn allows_emoji_autoplay(&self) -> bool {
+        !self.power_saving_active
+            && !self
+                .power_saving_flags
+                .contains(PowerSavingFlags::EMOJI_CHAT)
     }
 
     /// Returns `true` if animated Lottie stickers should loop continuously.
@@ -636,6 +649,13 @@ impl MediaBackend for SharedAudioBackend {
     }
 }
 
+/// The coloured picture of a selected static sticker; no texture while it is made.
+struct TintedSticker {
+    revision: u64,
+    add: Color32,
+    texture: Option<TextureHandle>,
+}
+
 struct BlurUpEntry {
     texture: TextureHandle,
     /// First paint with this texture; `None` until then (and after a descriptor reload, which
@@ -645,6 +665,14 @@ struct BlurUpEntry {
     max_side: u32,
     /// `true` when the source is larger than `max_side` (a larger display needs a new decode).
     downscaled: bool,
+}
+
+/// A document id for the track of a message: the player keeps files and positions by it.
+fn track_document_id(kind: u64, peer_id: PeerId, msg_id: MsgId) -> DocumentId {
+    // Two odd factors keep the chats apart (`FullMsgId` in one number).
+    let peer = (peer_id.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let msg = (msg_id.0 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    DocumentId((peer.rotate_left(17) ^ msg).wrapping_add(kind))
 }
 
 /// Complete inline media playback coordinator owned by [`crate::history::HistoryWidget`] /
@@ -660,12 +688,16 @@ pub struct HistoryMediaRuntime {
     visible_this_frame: HashSet<MsgId>,
     /// Messages that were visible in the previous frame.
     visible_last_frame: HashSet<MsgId>,
+    /// The list was painted since [`Self::floating_round`] looked: what it shows is on screen.
+    list_painted: bool,
     /// Messages currently paused solely because they scrolled offscreen.
     offscreen_paused: HashSet<MsgId>,
     /// Messages whose spoiler veil has been clicked to reveal -> reveal timestamp (secs).
     revealed_spoilers: HashMap<MsgId, f64>,
     /// Round video message currently playing with sound enabled (unmuted).
     unmuted_round_msg: Option<MsgId>,
+    /// The same message for the floating circle, whatever chat is open.
+    round_play: Option<round_float::RoundPlay>,
     /// Per-round-video circular seek ring state (`HistoryView::VideoMessageSeek`).
     round_seeks: HashMap<MsgId, crate::history::video_message_seek::VideoMessageSeek>,
     /// Last explicitly sought normalized position (`0.0..=1.0`) per round video message.
@@ -683,6 +715,8 @@ pub struct HistoryMediaRuntime {
     video_thumbs_pending: HashMap<MsgId, u64>,
     /// Decoded inline photo textures (display size) with blur-up start timestamps.
     full_photos: AssetLru<MsgId, BlurUpEntry>,
+    /// Pictures of the selected static stickers.
+    tinted_stickers: HashMap<MsgId, TintedSticker>,
     /// Photos being decoded in the background (`msg_id -> (media revision, max side)`).
     photos_pending: HashMap<MsgId, (u64, u32)>,
     /// Photos whose bytes failed to decode (`msg_id -> media revision`), not retried.
@@ -708,6 +742,8 @@ pub struct HistoryMediaRuntime {
     upload_budget_left: usize,
     /// Lottie first-seen timestamp per message (for single-play when `loop_animated_stickers == false`).
     lottie_started_at: HashMap<MsgId, f64>,
+    /// Messages of one emoji: their stickers play once (`Sticker::emojiSticker`).
+    emoji_stickers: HashSet<MsgId>,
     /// Underlying shared audio backend & single unified [`AudioPlayerBar`] (`tg-audio::PlayerInstance`).
     audio_backend: SharedAudioBackend,
     audio_player_bar: AudioPlayerBar,
@@ -721,6 +757,10 @@ pub struct HistoryMediaRuntime {
     spinner: InfiniteRadialAnimation,
     /// Loading arcs of photos (`Photo::_animation->radial`), only while one animates.
     photo_radials: HashMap<MsgId, RadialAnimation>,
+    /// Arcs of files, songs and videos that load or are sent, only while one animates.
+    file_radials: HashMap<MsgId, RadialAnimation>,
+    /// Files that are downloaded or sent now.
+    transfers: transfer::Transfers,
     /// Download requests for the backend and the voice message waiting for its file.
     downloads: downloads::MediaDownloads,
     /// Last frame timestamp in ms.
@@ -771,9 +811,11 @@ impl HistoryMediaRuntime {
             descriptors: HashMap::new(),
             visible_this_frame: HashSet::new(),
             visible_last_frame: HashSet::new(),
+            list_painted: false,
             offscreen_paused: HashSet::new(),
             revealed_spoilers: HashMap::new(),
             unmuted_round_msg: None,
+            round_play: None,
             round_seeks: HashMap::new(),
             round_seek_positions: HashMap::new(),
             round_thumbs: HashMap::new(),
@@ -782,6 +824,7 @@ impl HistoryMediaRuntime {
             video_thumbs: AssetLru::new(VIDEO_THUMB_BUDGET_BYTES),
             video_thumbs_pending: HashMap::new(),
             full_photos: AssetLru::new(FULL_PHOTO_BUDGET_BYTES),
+            tinted_stickers: HashMap::new(),
             photos_pending: HashMap::new(),
             photos_failed: HashMap::new(),
             media_revisions: HashMap::new(),
@@ -797,6 +840,7 @@ impl HistoryMediaRuntime {
             upload_pass: u64::MAX,
             upload_budget_left: UPLOAD_BUDGET_BYTES_PER_FRAME,
             lottie_started_at: HashMap::new(),
+            emoji_stickers: HashSet::new(),
             audio_backend,
             audio_player_bar,
             hardware_audio_enabled: enable_hardware_audio,
@@ -804,6 +848,8 @@ impl HistoryMediaRuntime {
             active_peer: PeerId::ZERO,
             spinner,
             photo_radials: HashMap::new(),
+            file_radials: HashMap::new(),
+            transfers: transfer::Transfers::new(),
             downloads: downloads::MediaDownloads::default(),
             last_now_ms: 0,
         }
@@ -832,12 +878,19 @@ impl HistoryMediaRuntime {
     /// Gives the player and what it plays to the list that comes on screen: the sound goes on when
     /// the person looks at another place.
     pub(crate) fn hand_audio_to(&mut self, next: &mut Self) {
+        // The tracks are registered with the backend that goes: both lists register theirs again.
+        self.leave_tracks();
+        next.leave_tracks();
+        std::mem::swap(&mut self.downloads.left, &mut next.downloads.left);
+        std::mem::swap(&mut self.downloads.away, &mut next.downloads.away);
         std::mem::swap(&mut self.audio_backend, &mut next.audio_backend);
         std::mem::swap(&mut self.audio_player_bar, &mut next.audio_player_bar);
+        std::mem::swap(&mut self.round_play, &mut next.round_play);
         std::mem::swap(
             &mut self.hardware_audio_enabled,
             &mut next.hardware_audio_enabled,
         );
+        next.take_tracks_back();
     }
 
     /// Returns `true` if the shared [`AudioPlayerBar`] is configured for real `cpal` output.
@@ -879,6 +932,27 @@ impl HistoryMediaRuntime {
         self.round_seeks.remove(&msg_id);
         self.round_seek_positions.remove(&msg_id);
         self.bump_media_revision(msg_id);
+    }
+
+    /// Messages were deleted: what plays of them stops (`Instance::setSession`, `itemRemoved`).
+    pub fn stop_deleted(&mut self, ids: &[MsgId]) {
+        for id in ids {
+            let Some(audio_id) = self.registered_audio.get(id).copied() else {
+                continue;
+            };
+            let kind = audio_id.audio_type;
+            let player = self.audio_player_bar.player();
+            if player.current(kind) != audio_id
+                || player.get_state(kind).state.is_stopped_or_stopping()
+            {
+                continue;
+            }
+            self.audio_player_bar.player_mut().stop(kind, false);
+            if self.unmuted_round_msg == Some(*id) {
+                self.unmuted_round_msg = None;
+                self.round_sound_seen_active = false;
+            }
+        }
     }
 
     /// Clears the unmuted round-video marker (e.g. when the shared audio bar is closed).
@@ -1098,6 +1172,21 @@ impl HistoryMediaRuntime {
                     size,
                 );
             }
+            DecodeOutput::Tinted {
+                msg_id,
+                revision,
+                add,
+                image,
+            } => {
+                // Gone when the message is not selected any more.
+                if let Some(tinted) = self.tinted_stickers.get_mut(&msg_id)
+                    && (tinted.revision, tinted.add) == (revision, add)
+                    && let Some(image) = image
+                {
+                    let name = format!("tg_tinted_sticker_{}", msg_id.0);
+                    tinted.texture = Some(ctx.load_texture(name, image, TextureOptions::LINEAR));
+                }
+            }
             DecodeOutput::VideoThumb {
                 msg_id,
                 revision,
@@ -1245,6 +1334,7 @@ impl HistoryMediaRuntime {
         }
         std::mem::swap(&mut self.visible_last_frame, &mut self.visible_this_frame);
         self.visible_this_frame.clear();
+        self.list_painted = true;
     }
 
     /// Returns `true` if `msg_id` is currently paused because it is offscreen.
@@ -1315,9 +1405,42 @@ impl HistoryMediaRuntime {
         ev
     }
 
+    /// The messages are those of `peer_id` from now on. Everything here is kept by the number of a
+    /// message, and every chat has numbers of its own: a song, a video, a spoiler or an emoji
+    /// that played must not be taken for the message of the same number in another chat. What
+    /// plays goes on.
+    pub fn enter_peer(&mut self, peer_id: PeerId) {
+        if self.active_peer == peer_id {
+            return;
+        }
+        if self.active_peer != PeerId::default() {
+            self.leave_tracks();
+            for (id, _) in std::mem::take(&mut self.descriptors) {
+                self.inline.remove(media_item_id_for_msg(id));
+                self.full_photos.remove(&id);
+                self.video_thumbs.remove(&id);
+                // A picture that is decoded now is not one of the next chat.
+                self.bump_media_revision(id);
+            }
+            self.downloads.leave_messages();
+            self.revealed_spoilers.clear();
+            self.round_seeks.clear();
+            self.round_seek_positions.clear();
+            self.round_thumbs.clear();
+            self.photo_radials.clear();
+            self.file_radials.clear();
+            self.lottie_started_at.clear();
+            self.emoji_stickers.clear();
+            self.offscreen_paused.clear();
+            self.visible_last_frame.clear();
+        }
+        self.active_peer = peer_id;
+        self.take_tracks_back();
+    }
+
     /// Synchronizes voice, music, and round-video tracks from loaded messages into `tg-audio`.
     pub fn sync_peer_audio_tracks(&mut self, peer_id: PeerId, messages: &[HistoryMessage]) {
-        self.active_peer = peer_id;
+        self.enter_peer(peer_id);
         let mut voice_entries = Vec::new();
         let mut song_entries = Vec::new();
 
@@ -1388,7 +1511,7 @@ impl HistoryMediaRuntime {
         }
         self.remember_voice_meta(msg_id, sender_name, duration_secs);
         let dur_ms = i64::from(duration_secs.max(1)) * 1000;
-        let doc_id = DocumentId(0x5000_0000 + msg_id.0.unsigned_abs() as u64);
+        let doc_id = track_document_id(0x5000_0000, peer_id, msg_id);
         let full = AudioFullMsgId::new(AudioPeerId(peer_id.0), AudioMsgIdNum(i64::from(msg_id.0)));
         let kind = if is_round {
             MediaKind::VideoMessage
@@ -1466,9 +1589,24 @@ impl HistoryMediaRuntime {
         }
         let (title, performer, dur_secs) = music_display_info(doc, self.descriptors.get(&msg_id));
         let dur_ms = i64::from(dur_secs.max(1)) * 1000;
-        let doc_id = DocumentId(0x6000_0000 + msg_id.0.unsigned_abs() as u64);
+        let doc_id = track_document_id(0x6000_0000, peer_id, msg_id);
         let full = AudioFullMsgId::new(AudioPeerId(peer_id.0), AudioMsgIdNum(i64::from(msg_id.0)));
         let audio_id = AudioMsgId::new(doc_id, full, MediaKind::AudioFile, dur_ms, 0);
+        let metadata = AudioTrackMetadata {
+            id: audio_id,
+            title,
+            subtitle: performer,
+            duration_ms: dur_ms,
+        };
+        if self.streams_voice(msg_id) {
+            // The song plays while it loads, or from the media cache (`Document::playSong` ->
+            // `Media::Streaming`): the decoder reads what it needs.
+            self.registered_audio.insert(msg_id, audio_id);
+            let open = self.voice_stream_opener(msg_id, false);
+            self.audio_backend
+                .register_streamed_track(audio_id, open, metadata);
+            return audio_id;
+        }
 
         let (bytes, ext) = self
             .descriptors
@@ -1486,17 +1624,8 @@ impl HistoryMediaRuntime {
                 )
             });
 
-        self.audio_backend.register_track(
-            audio_id,
-            bytes,
-            ext,
-            AudioTrackMetadata {
-                id: audio_id,
-                title,
-                subtitle: performer,
-                duration_ms: dur_ms,
-            },
-        );
+        self.audio_backend
+            .register_track(audio_id, bytes, ext, metadata);
         self.registered_audio.insert(msg_id, audio_id);
         audio_id
     }
@@ -1560,6 +1689,9 @@ impl HistoryMediaRuntime {
         seek_frac: Option<f64>,
     ) {
         let audio_id = self.ensure_music_registered(peer_id, msg_id, doc);
+        if self.streams_voice(msg_id) {
+            self.request_voice_stream(msg_id);
+        }
         let ctx = PlaylistContext {
             peer_id: AudioPeerId(peer_id.0),
             ..PlaylistContext::default()
@@ -1732,6 +1864,21 @@ impl HistoryMediaRuntime {
         Some(self.inline.frame_for(ctx, &source, now_ms))
     }
 
+    /// The frame of a video sticker, coloured with `overlay` in a selected message.
+    pub fn video_sticker_frame(
+        &mut self,
+        ctx: &egui::Context,
+        msg_id: MsgId,
+        overlay: Option<Color32>,
+        target_size: Option<(u32, u32)>,
+        now_ms: i64,
+    ) -> Option<InlineFrameState> {
+        self.inline
+            .set_item_overlay(media_item_id_for_msg(msg_id), overlay);
+        let kind = InlinePlaybackKind::VideoSticker;
+        self.inline_clip_frame(ctx, msg_id, kind, target_size, now_ms)
+    }
+
     /// Generates and caches a video thumbnail via `tg-video` when a video has no `stripped_thumb`.
     pub fn get_or_generate_video_thumb(
         &mut self,
@@ -1805,12 +1952,14 @@ impl HistoryMediaRuntime {
             time_secs,
             render_px,
             None,
+            0,
         )
     }
 
     /// [`Self::lottie_frame_per_size`] with the frames coloured with `overlay`: a selected
     /// message's sticker gets `msgStickerOverlay` (`Sticker::paintLottie` asks its frames
-    /// `.colored`), cached apart from the plain frames.
+    /// `.colored`), cached apart from the plain frames. `tone` is the skin tone of an emoji, 0 for
+    /// none.
     #[allow(clippy::too_many_arguments)]
     pub fn lottie_frame_colored(
         &mut self,
@@ -1821,6 +1970,7 @@ impl HistoryMediaRuntime {
         time_secs: f64,
         render_px: u32,
         overlay: Option<Color32>,
+        tone: u8,
     ) -> LottieFrameState {
         self.mark_visible(msg_id);
         self.pump_decoded(ctx);
@@ -1844,6 +1994,7 @@ impl HistoryMediaRuntime {
                 DecodeJob::LottieParse {
                     sticker_id,
                     json: Arc::from(lottie_json),
+                    tone,
                 },
             );
         }
@@ -1857,8 +2008,13 @@ impl HistoryMediaRuntime {
         let total_steps = (frame_span as u32).clamp(1, 24);
         let duration_secs = frame_span / fps;
 
-        let looping = self.policy.allows_lottie_loop();
-        let autoplay = self.policy.allows_lottie_autoplay();
+        let once = self.emoji_stickers.contains(&msg_id);
+        let looping = !once && self.policy.allows_lottie_loop();
+        let autoplay = if once {
+            self.policy.allows_emoji_autoplay()
+        } else {
+            self.policy.allows_lottie_autoplay()
+        };
 
         let (step_idx, still_animating) = if looping {
             let started_at = *self.lottie_started_at.entry(msg_id).or_insert(time_secs);
@@ -1946,6 +2102,44 @@ impl HistoryMediaRuntime {
         }
     }
 
+    /// Paints the sticker of a message of one emoji into `rect`: it plays once, and again after
+    /// a click on it (`Sticker::emojiStickerClicked`).
+    pub fn paint_emoji_sticker(
+        &mut self,
+        ui: &egui::Ui,
+        msg_id: MsgId,
+        sticker: &tg_ui::animated_emoji::AnimatedEmoji,
+        rect: Rect,
+        overlay: Option<Color32>,
+    ) {
+        self.emoji_stickers.insert(msg_id);
+        let ctx = ui.ctx();
+        let now_secs = ctx.input(|i| i.time);
+        // The whole emoji also takes clicks for the effect over the chat: only look at them.
+        let clicked = ctx.input(|i| i.pointer.primary_clicked());
+        if clicked && ui.rect_contains_pointer(rect) && self.policy.allows_emoji_autoplay() {
+            self.restart_lottie(msg_id, now_secs);
+        }
+        let side = (rect.width() * ctx.pixels_per_point()).round() as u32;
+        let frame = self.lottie_frame_colored(
+            ctx,
+            msg_id,
+            sticker.frames_id(),
+            &sticker.json,
+            now_secs,
+            side,
+            overlay,
+            sticker.tone,
+        );
+        if let LottieFrameState::Ready { texture, animated } = frame {
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+            if animated {
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            }
+        }
+    }
+
     /// Replays a non-looping animated sticker from frame 0 (e.g. on click).
     pub fn restart_lottie(&mut self, msg_id: MsgId, now_secs: f64) {
         self.lottie_started_at.insert(msg_id, now_secs);
@@ -1961,8 +2155,12 @@ impl HistoryMediaRuntime {
         msg_id: MsgId,
         rect: Rect,
         now_secs: f64,
+        overlay: Option<Color32>,
     ) -> bool {
         self.pump_decoded(ctx);
+        if overlay.is_none() {
+            self.tinted_stickers.remove(&msg_id);
+        }
         let ready = match self
             .descriptors
             .get(&msg_id)
@@ -1972,6 +2170,13 @@ impl HistoryMediaRuntime {
             Some(PhotoLoadState::Ready { .. }) => true,
             Some(_) => false,
         };
+        if let Some(add) = overlay.filter(|_| ready)
+            && let Some(texture) = self.tinted_sticker(ctx, msg_id, rect, add)
+        {
+            let frame = photo_frame(rect, texture.size_vec2(), PhotoFit::Contain);
+            painter.image(texture.id(), frame.rect, frame.uv, Color32::WHITE);
+            return true;
+        }
         let corners = CornerRadius::ZERO;
         if ready {
             self.paint_full_photo(
@@ -1995,6 +2200,42 @@ impl HistoryMediaRuntime {
             );
         }
         true
+    }
+
+    /// The picture of a selected static sticker (`Images::Colored`), made in the background;
+    /// `None` until it is there.
+    fn tinted_sticker(
+        &mut self,
+        ctx: &egui::Context,
+        msg_id: MsgId,
+        rect: Rect,
+        add: Color32,
+    ) -> Option<TextureHandle> {
+        let revision = self.media_revision(msg_id);
+        if let Some(tinted) = self.tinted_stickers.get(&msg_id)
+            && (tinted.revision, tinted.add) == (revision, add)
+        {
+            return tinted.texture.clone();
+        }
+        let bytes = Arc::clone(photo_ready_bytes(self.descriptors.get(&msg_id)?)?);
+        let waiting = TintedSticker {
+            revision,
+            add,
+            texture: None,
+        };
+        self.tinted_stickers.insert(msg_id, waiting);
+        let max_side = photo_decode_side(rect, ctx.pixels_per_point());
+        self.run_decode(
+            ctx,
+            DecodeJob::Tinted {
+                msg_id,
+                revision,
+                bytes,
+                max_side,
+                add,
+            },
+        );
+        self.tinted_stickers.get(&msg_id)?.texture.clone()
     }
 
     /// Whether the message's media is a live sticker that has a descriptor (its file comes
@@ -2323,6 +2564,16 @@ pub fn music_display_info(
     }
 }
 
+/// The line under the title of a song that does not play.
+fn music_status(performer: &str, duration_secs: u32, size: Option<u64>) -> String {
+    let duration = format_duration(duration_secs);
+    match size.filter(|&size| size > 0).map(format_file_size) {
+        // Without tags the size stands where the performer would.
+        Some(size) if size != performer => format!("{performer} · {duration}, {size}"),
+        _ => format!("{performer} · {duration}"),
+    }
+}
+
 /// Paints an interactive inline music file bubble driven by `tg-audio::PlayerInstance`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_music_document_bubble(
@@ -2359,6 +2610,10 @@ pub fn paint_music_document_bubble(
             .request_repaint_after(std::time::Duration::from_millis(40));
     }
 
+    // `Ui::FormatDurationAndSizeText`: the size stays there until the file is.
+    let not_here = runtime.voice_loaded(msg_id) == Some(false);
+    let transfer = runtime.transfer(msg_id);
+    let sent = transfer.is_some_and(|t| t.upload.is_some());
     let btn_size = 44.0;
     let btn_rect = Rect::from_min_size(
         Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
@@ -2367,7 +2622,9 @@ pub fn paint_music_document_bubble(
     ui.painter()
         .circle_filled(btn_rect.center(), btn_size * 0.5, accent);
     let c = btn_rect.center();
-    if is_playing {
+    if sent {
+        paint_cancel_cross(ui.painter(), c, Color32::WHITE);
+    } else if is_playing {
         ui.painter().rect_filled(
             Rect::from_center_size(Pos2::new(c.x - 3.6, c.y), Vec2::new(3.2, 13.0)),
             CornerRadius::same(1),
@@ -2388,6 +2645,22 @@ pub fn paint_music_document_bubble(
             .add(Shape::convex_polygon(pts, Color32::WHITE, Stroke::NONE));
     }
 
+    let now_secs = ui.input(|i| i.time);
+    let arc = if sent {
+        transfer.map(|t| t.progress())
+    } else {
+        runtime.stream_progress(msg_id)
+    };
+    // A song that is downloaded has its arc in the corner, below.
+    // A song that is too large for the cache plays from a stream only.
+    let too_large =
+        runtime.descriptor(msg_id).and_then(|d| d.file_load) == Some(FileLoadState::StreamOnly);
+    let in_corner = not_here && !sent && !too_large;
+    if !in_corner || transfer.is_none() {
+        let painter = ui.painter();
+        runtime.paint_file_radial(painter, msg_id, btn_rect, arc, Color32::WHITE, now_secs);
+    }
+
     let btn_resp = ui.interact(
         btn_rect,
         Id::unique(("tg_music_play", msg_id.0)),
@@ -2397,7 +2670,55 @@ pub fn paint_music_document_bubble(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if btn_resp.clicked() {
-        runtime.toggle_or_seek_music(peer_id, msg_id, doc, None);
+        if sent {
+            runtime.queue_download(msg_id, MediaDownloadAction::Cancel);
+        } else {
+            runtime.toggle_or_seek_music(peer_id, msg_id, doc, None);
+        }
+    }
+    if in_corner {
+        // `Document::drawCornerDownload`.
+        let corner = Rect::from_min_size(btn_rect.min + Vec2::splat(28.0), Vec2::splat(20.0));
+        let corner_resp = ui
+            .interact(
+                corner,
+                Id::unique(("tg_music_download", msg_id.0)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let around = if outgoing {
+            colors.msg_out_bg
+        } else {
+            colors.msg_in_bg
+        };
+        ui.painter().circle_filled(corner.center(), 11.0, around);
+        ui.painter().circle_filled(corner.center(), 10.0, accent);
+        let icon = if transfer.is_some() {
+            tg_ui::tg_style::st::history_audio_in_cancel
+        } else {
+            tg_ui::tg_style::st::history_audio_in_download
+        };
+        tg_app_core::ui_icons::paint_style_tinted(ui.painter(), corner, icon, Color32::WHITE);
+        if let Some(transfer) = transfer {
+            let arc = corner.expand(1.0);
+            let progress = Some(transfer.progress());
+            runtime.paint_file_radial(
+                ui.painter(),
+                msg_id,
+                arc,
+                progress,
+                Color32::WHITE,
+                now_secs,
+            );
+        }
+        if corner_resp.clicked() {
+            let action = if transfer.is_some() {
+                MediaDownloadAction::Cancel
+            } else {
+                MediaDownloadAction::Start
+            };
+            runtime.queue_download(msg_id, action);
+        }
     }
 
     let text_left = btn_rect.right() + 10.0;
@@ -2505,7 +2826,10 @@ pub fn paint_music_document_bubble(
         ui.painter().text(
             Pos2::new(text_left, sub_y),
             Align2::LEFT_TOP,
-            format!("{performer} · {}", format_duration(dur_secs)),
+            match transfer {
+                Some(transfer) => transfer.text(),
+                None => music_status(&performer, dur_secs, not_here.then_some(doc.size_bytes)),
+            },
             FontId::proportional(12.0),
             status_fg,
         );
@@ -2518,7 +2842,9 @@ fn decode_output_bytes(output: &DecodeOutput) -> usize {
         DecodeOutput::Photo { image, .. } => {
             image.as_ref().map_or(0, |(img, _)| texture_bytes(img.size))
         }
-        DecodeOutput::VideoThumb { image, .. } | DecodeOutput::RoundThumb { image, .. } => {
+        DecodeOutput::VideoThumb { image, .. }
+        | DecodeOutput::Tinted { image, .. }
+        | DecodeOutput::RoundThumb { image, .. } => {
             image.as_ref().map_or(0, |img| texture_bytes(img.size))
         }
         DecodeOutput::LottieParsed { .. } => 0,

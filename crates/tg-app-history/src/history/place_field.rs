@@ -23,6 +23,7 @@ pub(super) struct FieldState {
     draft_sync: draft_sync::DraftSync,
     edits: edit_drafts::EditDrafts,
     schedule_box: Option<ScheduleBoxState>,
+    draft_options: Option<Box<draft_options::DraftOptionsBox>>,
     waiting_for_time: Option<Outgoing>,
     poll_box: Option<CreatePollBoxState>,
     location_box: Option<LocationPickerBoxState>,
@@ -63,6 +64,7 @@ impl HistoryWidget {
         swap(&mut self.draft_sync, &mut other.draft_sync);
         swap(&mut self.edits, &mut other.edits);
         swap(&mut self.schedule_box, &mut other.schedule_box);
+        swap(&mut self.draft_options, &mut other.draft_options);
         swap(&mut self.waiting_for_time, &mut other.waiting_for_time);
         swap(&mut self.poll_box, &mut other.poll_box);
         swap(&mut self.location_box, &mut other.location_box);
@@ -147,6 +149,7 @@ impl HistoryWidget {
             return true;
         }
         closed
+            || self.draft_options.take().is_some()
             || self.poll_box.take().is_some()
             || self.todo_box.take().is_some()
             || self.location_box.take().is_some()
@@ -163,6 +166,7 @@ impl HistoryWidget {
             || self.discard_box.is_some()
             || self.cancel_edit_box
             || self.schedule_box.is_some()
+            || self.draft_options.is_some()
             || self.poll_box.is_some()
             || self.todo_box.is_some()
             || self.location_box.is_some()

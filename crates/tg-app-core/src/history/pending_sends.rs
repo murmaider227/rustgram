@@ -160,6 +160,8 @@ pub struct RefusedSend {
     pub reply_to: Option<MsgId>,
     /// The quoted part of that message.
     pub reply_quote: Option<ReplyQuote>,
+    /// Its link preview was removed.
+    pub no_webpage: bool,
     /// The offer that went with a suggested post.
     pub suggest: Option<SuggestOptions>,
     /// Set when only new terms for this post were sent: there is no text to give back.

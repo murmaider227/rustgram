@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use egui::{Event, MouseWheelUnit, Pos2, Vec2};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use tg_app::boxes::{BoxKind, peer_qr::PeerQrBoxState};
 use tg_app::info::InfoBackend;
 use tg_app::stand_in::mock_session::session_peers;
@@ -25,6 +25,7 @@ use tg_app::stories::mock::mock_peers;
 use tg_app::themes::{AppThemesHost, ThemesTab};
 use tg_app::window::section::SettingsPage;
 use tg_data::{FullStoryId, StoryId, TextWithEntities};
+use tg_lang::tr;
 use tg_stories::{
     ParseSource, ParsedPeerStories, ParsedStoryItem, Story, StoryMedia, StoryPeerContext,
     StoryPrivacy, StoryRepostInfo, story_item_from_tl,
@@ -288,7 +289,7 @@ fn fu7b_item1_privacy_and_notifications_toggles_accessible_and_clickable_at_390p
         .session_backend()
         .global_privacy()
         .archive_and_mute_new;
-    h.get_by_label("Archive and mute").click();
+    h.get_by_label(&tr::lng_settings_auto_archive()).click();
     step_frames(&mut h, 3);
     assert_ne!(
         h.state()
@@ -306,8 +307,20 @@ fn fu7b_item1_privacy_and_notifications_toggles_accessible_and_clickable_at_390p
         .session_backend()
         .global_privacy()
         .new_noncontact_peers_require_premium;
-    h.get_by_label("Require Premium for new non-contact chats")
+    // Who may write is chosen in the box "Messages".
+    let messages = tr::lng_settings_messages_privacy();
+    h.get_all_by_role(egui::accesskit::Role::Button)
+        .find(|node| {
+            let name = node.accesskit_node().label().unwrap_or_default();
+            name.starts_with(&format!("{messages}, "))
+        })
+        .expect("the row of the messages")
         .click();
+    step_frames(&mut h, 5);
+    h.get_by_label(&tr::lng_messages_privacy_restricted())
+        .click();
+    step_frames(&mut h, 3);
+    h.get_by_label(&tr::lng_settings_save()).click();
     step_frames(&mut h, 3);
     assert_ne!(
         h.state()
@@ -316,7 +329,7 @@ fn fu7b_item1_privacy_and_notifications_toggles_accessible_and_clickable_at_390p
             .global_privacy()
             .new_noncontact_peers_require_premium,
         before_premium,
-        "clicking Require Premium toggle row at 390px must toggle new_noncontact_peers_require_premium"
+        "contacts and Premium users in the box at 390px must set new_noncontact_peers_require_premium"
     );
 }
 

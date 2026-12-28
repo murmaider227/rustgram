@@ -22,6 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2};
+use tg_app_core::core_types::dto::inline_media::FileLoadState;
 use tg_app_core::core_types::misc::{InlineDocumentData, StreamedDocument};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_audio::{AudioError, AudioInput, AudioMsgId, AudioType, StreamedInputOpener};
@@ -224,18 +225,36 @@ pub(super) struct MediaDownloads {
     voice_meta: HashMap<MsgId, VoiceMeta>,
     /// The voice track last checked by [`HistoryMediaRuntime::guard_unloaded_voice`].
     guarded: Option<AudioMsgId>,
+    /// The same for the song that plays.
+    guarded_song: Option<AudioMsgId>,
     /// Loaders of the streamed voice tracks, by message.
     voice_streams: HashMap<MsgId, Arc<VoiceStreamSlot>>,
     /// Messages whose loader was asked from the backend.
     stream_requested: HashSet<MsgId>,
     /// Voice messages whose registered track streams its file.
     streamed_tracks: HashSet<MsgId>,
+    /// Loaders of the tracks of a chat that plays and is not shown here.
+    pub(super) left: HashMap<AudioMsgId, Arc<VoiceStreamSlot>>,
+    /// Those of them that have to be asked from the backend.
+    pub(super) away: Vec<AudioMsgId>,
     /// The backend cannot stream: voice messages download in full before they play.
     streams_unavailable: bool,
     /// Streamed messages asked for again after their track stopped (TGB-3115).
     rechecks: HashMap<MsgId, StreamRecheck>,
     /// Waiting radials of streamed round videos.
     pub(super) waiting: HashMap<MsgId, WaitingRadial>,
+}
+
+impl MediaDownloads {
+    /// Forgets what was kept by the numbers of the messages of a chat that is left.
+    pub(super) fn leave_messages(&mut self) {
+        self.actions.clear();
+        self.pending_voice = None;
+        self.pending_round = None;
+        self.voice_meta.clear();
+        self.rechecks.clear();
+        self.waiting.clear();
+    }
 }
 
 /// Circle colour between `msgDateImgBg` and `msgDateImgBgOver` (`anim::brush`).
@@ -292,7 +311,7 @@ impl HistoryMediaRuntime {
 
     /// The not loaded state of a photo (`Photo::draw` with `!loaded && !_data->loading()`):
     /// the circle with the download arrow.
-    pub(super) fn paint_photo_download(painter: &Painter, rect: Rect, over: f32) {
+    pub(in crate::history) fn paint_photo_download(painter: &Painter, rect: Rect, over: f32) {
         let center = rect.center();
         painter.circle_filled(center, PHOTO_RADIAL_SIZE / 2.0, circle_bg(over));
         paint_download_arrow(painter, center, Color32::WHITE);
@@ -306,8 +325,33 @@ impl HistoryMediaRuntime {
         if desc.audio_bytes.is_some() {
             Some(true)
         } else {
-            desc.voice_load.map(|_| false)
+            desc.voice_load.map(|load| load == VoiceLoadState::Cached)
         }
+    }
+
+    /// Which player `msg_id` belongs to: songs have one of their own.
+    fn track_type(&self, msg_id: MsgId) -> AudioType {
+        match self.registered_audio.get(&msg_id) {
+            Some(id) => id.audio_type,
+            None => AudioType::Voice,
+        }
+    }
+
+    /// How much of the file of `msg_id` its stream has got (`Document::dataProgress`); `None`
+    /// when it does not stream, or all of it is here.
+    #[must_use]
+    pub fn stream_progress(&self, msg_id: MsgId) -> Option<f32> {
+        let slot = self.downloads.voice_streams.get(&msg_id)?;
+        if self.voice_loaded(msg_id) != Some(false)
+            || !self.audio_item_state(msg_id, self.track_type(msg_id)).0
+        {
+            return None;
+        }
+        let Some(loader) = slot.ready() else {
+            return slot.is_waiting().then_some(0.0);
+        };
+        let (loaded, size) = (loader.loaded_bytes()?, loader.size().max(1));
+        (loaded < size).then_some((loaded as f64 / size as f64) as f32)
     }
 
     /// Whether `msg_id` was started and waits for its file.
@@ -421,6 +465,17 @@ impl HistoryMediaRuntime {
         true
     }
 
+    /// Whether the round video `msg_id` is to start by itself from a stream, and does not yet.
+    pub(in crate::history) fn round_autoplays_from_stream(&self, msg_id: MsgId) -> bool {
+        self.policy
+            .allows_inline(tg_app_media::media::inline::InlinePlaybackKind::RoundVideo)
+            && !self.downloads.stream_requested.contains(&msg_id)
+            && self.descriptors.get(&msg_id).is_some_and(|d| {
+                d.voice_load == Some(VoiceLoadState::NotLoaded)
+                    && d.file_load == Some(FileLoadState::StreamOnly)
+            })
+    }
+
     /// Whether the round video `msg_id` that is not downloaded plays from a stream: its loader
     /// was asked for and has not been refused.
     pub(super) fn round_streams(&self, msg_id: MsgId) -> bool {
@@ -441,7 +496,11 @@ impl HistoryMediaRuntime {
 
     /// Whether the not cached voice message `msg_id` plays from a stream (TGB-3000).
     pub(super) fn streams_voice(&self, msg_id: MsgId) -> bool {
-        !self.downloads.streams_unavailable && self.voice_loaded(msg_id) == Some(false)
+        !self.downloads.streams_unavailable
+            && self
+                .descriptors
+                .get(&msg_id)
+                .is_some_and(|d| d.audio_bytes.is_none() && d.voice_load.is_some())
     }
 
     /// The loader slot of `msg_id`'s streamed track.
@@ -463,6 +522,18 @@ impl HistoryMediaRuntime {
         let streamed = loader.is_some();
         self.voice_stream_slot(msg_id).set(loader);
         if streamed {
+            return;
+        }
+        if self.track_type(msg_id) == AudioType::Song {
+            // The message is gone, or its file has no size: there is nothing to play.
+            if let Some(audio_id) = self.registered_audio.remove(&msg_id)
+                && self.audio_player_bar.player().current(AudioType::Song) == audio_id
+            {
+                self.audio_player_bar
+                    .player_mut()
+                    .stop(AudioType::Song, false);
+            }
+            self.drop_voice_stream(msg_id);
             return;
         }
         self.downloads.streams_unavailable = true;
@@ -525,7 +596,7 @@ impl HistoryMediaRuntime {
         let now = std::time::Instant::now();
         let (mut due, mut more) = (Vec::new(), false);
         for msg_id in streamed {
-            let active = self.audio_item_state(msg_id, AudioType::Voice).0;
+            let active = self.audio_item_state(msg_id, self.track_type(msg_id)).0;
             let recheck = self.downloads.rechecks.entry(msg_id).or_default();
             if active {
                 *recheck = StreamRecheck {
@@ -586,7 +657,14 @@ impl HistoryMediaRuntime {
             .descriptors
             .get(&msg_id)
             .and_then(|d| d.audio_ext.clone())
-            .unwrap_or_else(|| if is_round { "mp4" } else { "ogg" }.to_owned());
+            .unwrap_or_else(|| {
+                let ext = match (is_round, self.track_type(msg_id)) {
+                    (true, _) => "mp4",
+                    (false, AudioType::Song) => "mp3",
+                    (false, _) => "ogg",
+                };
+                ext.to_owned()
+            });
         self.downloads.streamed_tracks.insert(msg_id);
         self.voice_stream_slot(msg_id).opener(ext)
     }
@@ -596,7 +674,8 @@ impl HistoryMediaRuntime {
     pub(super) fn stream_registered_voice(&mut self, msg_id: MsgId) {
         if !self.streams_voice(msg_id)
             || self.downloads.streamed_tracks.contains(&msg_id)
-            || !self.downloads.voice_meta.contains_key(&msg_id)
+            || (self.track_type(msg_id) == AudioType::Voice
+                && !self.downloads.voice_meta.contains_key(&msg_id))
         {
             return;
         }
@@ -648,11 +727,145 @@ impl HistoryMediaRuntime {
         );
     }
 
+    /// Forgets which message has which track. The loaders of the chats that play stay, so that
+    /// their playlists go on.
+    pub(super) fn leave_tracks(&mut self) {
+        let player = self.audio_player_bar.player();
+        let playing: Vec<_> = [AudioType::Voice, AudioType::Song]
+            .into_iter()
+            .filter(|&kind| !player.get_state(kind).state.is_stopped_or_stopping())
+            .map(|kind| player.current(kind).context_id.peer)
+            .collect();
+        for (msg_id, audio_id) in std::mem::take(&mut self.registered_audio) {
+            let Some(slot) = self.downloads.voice_streams.remove(&msg_id) else {
+                continue;
+            };
+            if slot.is_waiting() && self.downloads.stream_requested.contains(&msg_id) {
+                self.downloads.away.push(audio_id);
+            }
+            self.downloads.left.insert(audio_id, slot);
+        }
+        self.downloads
+            .left
+            .retain(|id, _| playing.contains(&id.context_id.peer));
+        self.downloads.voice_streams.clear();
+        self.downloads.stream_requested.clear();
+        self.downloads.streamed_tracks.clear();
+        self.unmuted_round_msg = None;
+        self.round_sound_seen_active = false;
+    }
+
+    /// The chat that is shown may be the one that plays: its messages show it again. Its loaders
+    /// stay among those of the playlist, too: a topic shows only some of its messages.
+    pub(super) fn take_tracks_back(&mut self) {
+        let peer = tg_audio::PeerId(self.active_peer.0);
+        let back: Vec<AudioMsgId> = (self.downloads.left.keys())
+            .filter(|id| id.context_id.peer == peer)
+            .copied()
+            .collect();
+        for id in back {
+            if let Some(slot) = self.downloads.left.get(&id).cloned()
+                && let Ok(msg) = i32::try_from(id.context_id.msg.0)
+            {
+                if !slot.is_waiting() {
+                    self.downloads.stream_requested.insert(MsgId(msg));
+                }
+                self.downloads.voice_streams.insert(MsgId(msg), slot);
+            }
+        }
+        if let Some(play) = &self.round_play
+            && play.peer_id == self.active_peer
+            && self.audio_player_bar.player().current(AudioType::Voice) == play.audio_id
+        {
+            self.unmuted_round_msg = Some(play.msg_id);
+            self.registered_audio.insert(play.msg_id, play.audio_id);
+        }
+    }
+
+    /// Tracks of other chats that wait for their loader: the player went on to them.
+    pub fn take_away_streams(&mut self) -> Vec<AudioMsgId> {
+        std::mem::take(&mut self.downloads.away)
+    }
+
+    /// The backend's answer for one of [`Self::take_away_streams`]. Without a loader there is
+    /// nothing to play.
+    pub fn provide_away_stream(&mut self, id: AudioMsgId, loader: Option<Arc<dyn RangeLoader>>) {
+        let gone = loader.is_none();
+        if let Some(slot) = self.downloads.left.get(&id) {
+            slot.set(loader);
+        }
+        if gone && self.audio_player_bar.player().current(id.audio_type) == id {
+            self.audio_player_bar
+                .player_mut()
+                .stop(id.audio_type, false);
+        }
+    }
+
+    /// The loaders of the shown chat that are asked for, when its list is not painted.
+    pub fn take_stream_actions(&mut self) -> Vec<MsgId> {
+        self.downloads
+            .actions
+            .extract_if(.., |(_, action)| *action == MediaDownloadAction::Stream)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Asks for the loader of `current` when its chat is not shown. `false` when it is.
+    fn guard_away(&mut self, current: AudioMsgId) -> bool {
+        let Some(slot) = self.downloads.left.get(&current) else {
+            return false;
+        };
+        if slot.is_waiting() && !self.downloads.away.contains(&current) {
+            self.downloads.away.push(current);
+        }
+        true
+    }
+
+    /// The player went on to a round video by itself: it shows that it plays like one that was
+    /// clicked, in its message or in the floating circle.
+    fn follow_round_track(&mut self, msg_id: MsgId, current: AudioMsgId) {
+        if !current.is_video_message || self.unmuted_round_msg == Some(msg_id) {
+            return;
+        }
+        self.unmuted_round_msg = Some(msg_id);
+        self.round_sound_seen_active = false;
+        self.round_play = Some(super::round_float::RoundPlay {
+            peer_id: self.active_peer,
+            msg_id,
+            audio_id: current,
+            duration_secs: u32::try_from(current.duration_ms / 1000).unwrap_or(0),
+            data: None,
+        });
+    }
+
+    /// The playlist moved on to a song: its track waits for the loader.
+    fn guard_song(&mut self) {
+        let player = self.audio_player_bar.player();
+        let current = player.current(AudioType::Song);
+        if self.downloads.guarded_song == Some(current) {
+            return;
+        }
+        self.downloads.guarded_song = Some(current);
+        if self.guard_away(current) {
+            return;
+        }
+        let next = self
+            .registered_audio
+            .iter()
+            .find_map(|(msg_id, id)| (*id == current).then_some(*msg_id));
+        if let Some(msg_id) = next
+            && self.streams_voice(msg_id)
+        {
+            self.request_voice_stream(msg_id);
+        }
+    }
+
     /// The playlist moved on to a voice message whose file is not cached (the previous one
     /// ended, or the bar's next / previous button). Its streamed track already plays and waits
     /// for its loader: ask the backend for it, the bar stays open. Without streaming the track
     /// is only a stand-in, so stop it and play the message through the download path instead.
     pub fn guard_unloaded_voice(&mut self) {
+        self.guard_song();
         let player = self.audio_player_bar.player();
         let current = player.current(AudioType::Voice);
         if self.downloads.guarded == Some(current) {
@@ -666,6 +879,9 @@ impl HistoryMediaRuntime {
         {
             return;
         }
+        if self.guard_away(current) {
+            return;
+        }
         let Some(msg_id) = self
             .registered_audio
             .iter()
@@ -673,6 +889,7 @@ impl HistoryMediaRuntime {
         else {
             return;
         };
+        self.follow_round_track(msg_id, current);
         if self.voice_loaded(msg_id) != Some(false) {
             return;
         }

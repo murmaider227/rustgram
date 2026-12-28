@@ -8,9 +8,11 @@
 //! handed to `fill`, which puts it into the media cache under the document's key.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tg_video::{CacheKey, PART_SIZE, RangeLoader};
+
+use crate::media_cache::LiveMediaCache;
 
 type Fill = Box<dyn FnOnce(Vec<u8>) + Send>;
 
@@ -20,6 +22,66 @@ pub(crate) struct FillingLoader {
     served: Mutex<Vec<bool>>,
     complete: AtomicBool,
     fill: Mutex<Option<Fill>>,
+}
+
+/// The file of `key` in the media cache as a loader. It is read by the thread that decodes it, on
+/// its first read; when it left the cache meanwhile, `inner` loads it.
+pub(crate) struct CachedLoader {
+    inner: Arc<dyn RangeLoader>,
+    cache: LiveMediaCache,
+    key: String,
+    bytes: OnceLock<Option<Arc<[u8]>>>,
+}
+
+impl CachedLoader {
+    pub(crate) const fn new(
+        inner: Arc<dyn RangeLoader>,
+        cache: LiveMediaCache,
+        key: String,
+    ) -> Self {
+        Self {
+            inner,
+            cache,
+            key,
+            bytes: OnceLock::new(),
+        }
+    }
+}
+
+impl RangeLoader for CachedLoader {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn base_cache_key(&self) -> CacheKey {
+        self.inner.base_cache_key()
+    }
+
+    fn load_range(&self, offset: u64, len: usize) -> tg_video::Result<Vec<u8>> {
+        let file = self
+            .bytes
+            .get_or_init(|| self.cache.read_file(&self.key))
+            .as_ref()
+            .filter(|bytes| bytes.len() as u64 == self.size());
+        let Some(bytes) = file else {
+            return self.inner.load_range(offset, len);
+        };
+        let from = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let till = from.saturating_add(len).min(bytes.len());
+        if from == till {
+            return Err(tg_video::error::StreamingError::LoadFailed.into());
+        }
+        Ok(bytes[from..till].to_vec())
+    }
+
+    fn loaded_bytes(&self) -> Option<u64> {
+        match self.bytes.get() {
+            Some(None) => self.inner.loaded_bytes(),
+            _ => Some(self.size()),
+        }
+    }
 }
 
 impl FillingLoader {
@@ -34,6 +96,13 @@ impl FillingLoader {
             complete: AtomicBool::new(false),
             fill: Mutex::new(Some(Box::new(fill))),
         }
+    }
+
+    /// Only counts what came: the file is not handed over.
+    pub(crate) fn counting(inner: Arc<dyn RangeLoader>) -> Self {
+        let loader = Self::new(inner, |_| {});
+        *loader.fill.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        loader
     }
 
     /// Marks the parts `[offset, offset + len)` covers whole; the last one ends at the file end.
@@ -136,6 +205,12 @@ impl RangeLoader for FillingLoader {
     fn stop(&self) {
         self.inner.stop();
     }
+
+    fn loaded_bytes(&self) -> Option<u64> {
+        let served = self.served.lock().unwrap_or_else(PoisonError::into_inner);
+        let parts = served.iter().filter(|part| **part).count() as u64;
+        Some((parts * PART_SIZE).min(self.inner.size()))
+    }
 }
 
 #[cfg(test)]
@@ -182,6 +257,18 @@ mod tests {
             filled.recv_timeout(Duration::from_millis(100)).is_err(),
             "once"
         );
+    }
+
+    #[test]
+    fn the_part_that_came_is_counted() {
+        let (loader, _filled) = filling(file(3));
+        assert_eq!(loader.loaded_bytes(), Some(0));
+        loader.load_range(0, PART_SIZE as usize).expect("part");
+        assert_eq!(loader.loaded_bytes(), Some(PART_SIZE));
+        loader
+            .load_range(PART_SIZE, 2 * PART_SIZE as usize)
+            .expect("the rest");
+        assert_eq!(loader.loaded_bytes(), Some(loader.size()));
     }
 
     #[test]

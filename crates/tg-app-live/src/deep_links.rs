@@ -536,11 +536,20 @@ impl LiveSession {
         }
     }
 
-    /// Checks whether a private channel (`t.me/c/<id>`) is loaded in the local session.
+    /// Checks whether a private channel (`t.me/c/<id>`) is loaded in the local session and can be
+    /// opened (`channel->isForbidden()` in `Reply::setLinkFrom`: one that threw us out cannot).
     pub(crate) fn deep_link_resolve_private_channel(&self, raw_channel_id: u64) -> Option<PeerId> {
         let candidate = PeerId::from_channel(raw_channel_id);
         let data_peer = to_data_peer(candidate);
-        self.dl_read_session(|session| session.peer(data_peer).map(|_| candidate))
+        self.dl_read_session(|session| {
+            let forbidden = session
+                .channel(data_peer.to_channel()?)
+                .is_some_and(tg_data::Channel::is_forbidden);
+            session
+                .peer(data_peer)
+                .filter(|_| !forbidden)
+                .map(|_| candidate)
+        })
     }
 
     fn apply_single_chat(&mut self, chat: &tl_enums::Chat) -> PeerId {

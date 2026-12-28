@@ -166,6 +166,18 @@ impl Transfers {
             .collect()
     }
 
+    /// The downloads of the files of messages: number, message, how far.
+    pub(crate) fn of_messages(&self) -> Vec<(u64, MediaRef, u64, u64)> {
+        let state = self.lock();
+        let files = state.running.iter().filter_map(|job| match job.view.kind {
+            TransferKind::File { item, .. } => {
+                Some((job.view.id, item, job.view.done, job.view.total))
+            }
+            TransferKind::Photo { .. } => None,
+        });
+        files.collect()
+    }
+
     /// Stops a transfer; its row in the list of downloads, if it has one.
     fn cancel(&self, id: u64) -> Option<u64> {
         let mut state = self.lock();

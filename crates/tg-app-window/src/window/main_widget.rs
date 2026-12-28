@@ -23,6 +23,7 @@ use crate::window::adaptive::{
 use crate::window::connecting_widget::{ConnectionIndicator, ConnectionWidgetAction};
 use crate::window::section::{InfoTab, SectionMemento, SectionShow, SettingsPage};
 use crate::window::session_controller::{SessionController, ShownState};
+use tg_app_core::history::sections_model::ForwardOptions;
 use tg_app_core::session_api::AppSession;
 use tg_app_core::stand_in::backend::Backend;
 use tg_app_core::stand_in::strings::Strings;
@@ -103,6 +104,15 @@ pub enum MainWidgetAction {
     ConfirmScaleRestart(i32),
     /// Show the pack of a clicked sticker (`StickerSetBox`).
     OpenStickerSet(tg_app_core::history::backend::StickerSetId),
+    /// Show the video of a message from a moment of it.
+    OpenVideoAt {
+        /// Peer owning the message.
+        peer_id: PeerId,
+        /// Message identifier.
+        msg_id: MsgId,
+        /// Milliseconds from the start.
+        position_ms: i64,
+    },
     /// Open media viewer (or audio player bar) for a history message attachment.
     OpenHistoryMedia {
         /// Owning peer id.
@@ -121,6 +131,8 @@ pub enum MainWidgetAction {
     },
     /// Route a clicked link (internal `tg://`/`t.me/`, Instant View, or system browser).
     OpenLink(String),
+    /// Search a tag, in the channel it names or in every chat.
+    SearchTag(String),
     /// Route a clicked hidden link (`messageEntityTextUrl`) or widget `ConfirmExternal` link
     /// through scheme validation and confirmation before opening externally.
     OpenHiddenLink {
@@ -188,6 +200,11 @@ pub enum MainWidgetAction {
     OpenBusiness,
     /// Open `EditPeerColorBox` for the currently signed-in user.
     OpenEditSelfColor,
+    /// Open the story composer, or the box with story drafts.
+    OpenStoryBox {
+        /// The drafts, not the composer.
+        drafts: bool,
+    },
     /// Open a specific peer's story viewer from an interactive Story bubble.
     OpenStory {
         /// Story owner peer ID.
@@ -228,6 +245,8 @@ pub enum MainWidgetAction {
         from_peer: PeerId,
         /// Messages to forward.
         msg_ids: Vec<MsgId>,
+        /// What they say about their senders.
+        options: ForwardOptions,
     },
     /// Show an informational toast.
     Toast(String),
@@ -282,9 +301,6 @@ pub struct MainWidget {
     history: HistoryWidget,
     /// The chat last passed to `AppSession::prepare_open_chat`.
     prepared_chat: PeerId,
-    /// Open chat and `DialogsBackend::dialogs_version` the next-unread-channel hint was found
-    /// for: the chat list is searched again only when one of them changes (TGB-2949).
-    next_unread_channel_key: Option<(PeerId, u64)>,
     main_info: InfoWrapWidget,
     third_info: InfoWrapWidget,
     settings: Option<SettingsController>,
@@ -341,7 +357,7 @@ pub struct MainWidget {
     /// What the lists of separate chat windows asked for since the last frame.
     window_actions: Vec<HistoryAction>,
     /// Forward requested from the message menu, turned into [`MainWidgetAction::OpenForwardBox`].
-    pending_forward: Option<(PeerId, Vec<MsgId>)>,
+    pending_forward: Option<(PeerId, Vec<MsgId>, ForwardOptions)>,
 }
 
 impl Default for MainWidget {
@@ -369,7 +385,6 @@ impl MainWidget {
             dialogs: DialogsPanel::new(),
             history,
             prepared_chat: PeerId::ZERO,
-            next_unread_channel_key: None,
             main_info: InfoWrapWidget::for_peer(PeerId::ZERO),
             third_info: InfoWrapWidget::for_peer(PeerId::ZERO),
             settings: None,
@@ -418,7 +433,7 @@ impl MainWidget {
     /// [`MainWidgetAction::OpenForwardBox`].
     pub fn request_forward_box(&mut self, from_peer: PeerId, msg_ids: Vec<MsgId>) {
         if !msg_ids.is_empty() {
-            self.pending_forward = Some((from_peer, msg_ids));
+            self.pending_forward = Some((from_peer, msg_ids, ForwardOptions::default()));
         }
     }
 
@@ -1059,6 +1074,13 @@ impl MainWidget {
         let show_vertical_sidebar = layout.filters_width > 0;
         let body_left = full_rect.left() + layout.filters_width as f32;
 
+        if let Some(settings) = self.settings() {
+            let include = settings.core_settings.include_muted_counter_folders;
+            self.dialogs
+                .filters_sidebar
+                .set_include_muted_in_badges(include);
+        }
+
         // 1. Optional vertical folders sidebar (`dialogs::FiltersMenuWidget`, width = 72px).
         if show_vertical_sidebar {
             let sidebar_rect = Rect::from_min_size(
@@ -1302,8 +1324,12 @@ impl MainWidget {
         for act in std::mem::take(&mut self.window_actions) {
             self.apply_history_action(act, session, session_backend, now_secs, &mut actions);
         }
-        if let Some((from_peer, msg_ids)) = self.pending_forward.take() {
-            actions.push(MainWidgetAction::OpenForwardBox { from_peer, msg_ids });
+        if let Some((from_peer, msg_ids, options)) = self.pending_forward.take() {
+            actions.push(MainWidgetAction::OpenForwardBox {
+                from_peer,
+                msg_ids,
+                options,
+            });
         }
 
         if session.columns_mut().take_dirty() {
@@ -1410,6 +1436,7 @@ impl MainWidget {
             &mut self.dialogs.search_state,
             &self.dialogs.search_query,
             &*session_backend,
+            tg_app_info::dialogs::backend::DialogsBackend::search_version(&*session_backend),
         );
 
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
@@ -1417,6 +1444,14 @@ impl MainWidget {
             // expanded ones right under the search bar (`Dialogs::Widget::updateControlsGeometry`).
             let mut stories = stories;
             let mut strip_shown = false;
+            if let Some(host) = stories.as_deref() {
+                let hidden = host.store().sources(tg_stories::StorySourcesList::Hidden);
+                self.dialogs.inner.hidden_stories =
+                    tg_app_info::dialogs::list_cache::HiddenStories {
+                        total: hidden.len(),
+                        unread: hidden.iter().filter(|s| s.unread_count > 0).count(),
+                    };
+            }
             let shown_action = self.dialogs.show_column_with_search_row(
                 ui,
                 session_backend,
@@ -1429,6 +1464,7 @@ impl MainWidget {
                 strings,
                 &mut |ui, row| {
                     if let Some(host) = stories.as_deref_mut() {
+                        host.strip_mut().show_list_of(row.archive);
                         host.show_strip(
                             ui,
                             StoriesSearchSlot {
@@ -1480,7 +1516,10 @@ impl MainWidget {
                     SectionShow::clear_stack(),
                     MsgId::SHOW_AT_UNREAD,
                 );
-                if session_backend.is_forum_peer(peer_id) {
+                // `Widget::chosenRow`: in one column "View as messages" opens the chat itself.
+                let as_messages = session.adaptive().is_one_column()
+                    && session_backend.views_forum_as_messages(peer_id);
+                if session_backend.is_forum_peer(peer_id) && !as_messages {
                     self.history
                         .open_section(HistorySectionKind::ForumTopics { peer_id });
                 } else {
@@ -1871,6 +1910,11 @@ impl MainWidget {
                     let me = HistoryBackend::self_peer(session_backend).0;
                     actions.push(MainWidgetAction::InfoEvent(InfoWrapEvent::OpenPeerQr(me)));
                 }
+                SettingsAction::OpenChat(peer) => {
+                    self.last_settings_page = None;
+                    let place = MsgId::SHOW_AT_UNREAD;
+                    session.show_peer_history(PeerId(peer), SectionShow::default(), place);
+                }
                 SettingsAction::OpenDownloads => {
                     let me = HistoryBackend::self_peer(session_backend).0;
                     session.show_downloads(me);
@@ -1969,39 +2013,26 @@ impl MainWidget {
         }
         self.chat_on_screen = peer_id;
         self.history
+            .set_one_column(session.adaptive().is_one_column());
+        self.history
             .set_menu_elsewhere(self.switcher_open || self.dialogs.inner.is_context_menu_open());
         if self.prepared_chat != peer_id {
             self.prepared_chat = peer_id;
             session_backend.prepare_open_chat(peer_id);
         }
 
-        // Populate next unread broadcast channel hint for `PullToNextChannel`. Searching it
-        // converts the whole chat list, so it runs when the open chat or the list's data changed,
-        // not on every frame.
-        let list_version =
-            tg_app_info::dialogs::backend::DialogsBackend::dialogs_version(&*session_backend);
-        if self.next_unread_channel_key != Some((peer_id, list_version)) {
-            self.next_unread_channel_key = Some((peer_id, list_version));
-            let next_unread_channel = Backend::dialogs(
-                session_backend,
-                tg_app_core::stand_in::types::FilterId::ALL,
-                "",
-            )
-            .into_iter()
-            .find(|d| {
-                d.peer.id != peer_id
-                    && d.peer.kind == tg_app_core::stand_in::types::PeerKind::Channel
-                    && d.unread_count > 0
-            })
-            .map(|d| {
-                tg_app_history::history::pull_to_next_channel::NextUnreadChannelHint {
-                    peer_id: d.peer.id,
-                    title: d.peer.title,
-                    unread_count: d.unread_count,
-                    color_index: (d.peer.id.bare() % 8) as u8,
-                }
-            });
-            self.history.set_next_unread_channel(next_unread_channel);
+        // Looked for once, when a pull begins: the place it leads to stays the same.
+        if self.history.wants_next_unread_channel() {
+            let promoted = session_backend
+                .promo_data()
+                .and_then(|promo| promo.promo_peer);
+            let shown = |peer| {
+                Some(peer) != promoted && session_backend.peer_unavailable_reason(peer).is_none()
+            };
+            let folder = session.active_filter();
+            let next =
+                super::next_unread::next_unread_channel(&*session_backend, folder, peer_id, shown);
+            self.history.set_next_unread_channel(next);
         }
 
         if session_backend.is_live_session() {
@@ -2267,8 +2298,15 @@ impl MainWidget {
             HistoryAction::SendMessage { peer_id, .. } => {
                 Backend::mark_read(session_backend, peer_id);
             }
-            HistoryAction::ForwardMessages { from_peer, msg_ids } => {
+            HistoryAction::ForwardMessages {
+                from_peer,
+                msg_ids,
+                options,
+            } => {
                 self.request_forward_box(from_peer, msg_ids);
+                if let Some((.., asked)) = &mut self.pending_forward {
+                    *asked = options;
+                }
             }
             HistoryAction::OpenSection(section) => {
                 let peer_id = section.peer_id();
@@ -2288,6 +2326,20 @@ impl MainWidget {
                     msg_id,
                     album_index,
                 });
+            }
+            HistoryAction::OpenVideoAt {
+                peer_id,
+                msg_id,
+                position_ms,
+            } => {
+                actions.push(MainWidgetAction::OpenVideoAt {
+                    peer_id,
+                    msg_id,
+                    position_ms,
+                });
+            }
+            HistoryAction::SearchTag(tag) => {
+                actions.push(MainWidgetAction::SearchTag(tag));
             }
             HistoryAction::OpenLink(url) => {
                 actions.push(MainWidgetAction::OpenLink(url));
@@ -2425,6 +2477,11 @@ impl MainWidget {
                 actions.push(MainWidgetAction::OpenMusicAttach(pid));
             }
             HistoryAction::OpenNextUnreadChannel(next_peer_id) => {
+                // Read meanwhile on another device: there is nothing to go for.
+                let row = session_backend.dialog_by_peer(next_peer_id);
+                if row.is_some_and(|row| row.badges.unread_counter <= 0) {
+                    return;
+                }
                 session.show_peer_history(
                     next_peer_id,
                     SectionShow::clear_stack(),
@@ -2444,6 +2501,15 @@ impl MainWidget {
                     session_backend,
                     actions,
                 );
+                if command == tg_app_history::history::peer_menu::PeerMenuCommand::StoryArchive {
+                    let info = if session.third_section().is_some() {
+                        &mut self.third_info
+                    } else {
+                        &mut self.main_info
+                    };
+                    info.set_peer(peer_id);
+                    info.open_stories(true);
+                }
             }
         }
     }

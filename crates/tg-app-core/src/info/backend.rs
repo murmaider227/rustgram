@@ -8,6 +8,7 @@
 use tg_data::rights::{ChatAdminRights, ChatBannedRights};
 
 use crate::core_types::video_userpic::VideoUserpicFetch;
+use crate::history::sections_model::ForwardOptions;
 use crate::info::own_profile::{OwnProfile, SavedChats, SavedTag};
 use crate::info::values::{Birthday, UsernameAvailability};
 use crate::media::transfers::Started;
@@ -1466,6 +1467,23 @@ pub trait InfoBackend: Send {
         message_ids: &[i32],
         comment: &str,
     ) -> Result<usize, String>;
+
+    /// [`Self::forward_messages`] with what the messages say about their senders. A backend that
+    /// cannot hide the names refuses.
+    fn forward_messages_with(
+        &mut self,
+        from_peer: Option<PeerId>,
+        target_peers: &[PeerId],
+        message_ids: &[i32],
+        comment: &str,
+        options: ForwardOptions,
+    ) -> Result<usize, String> {
+        if options == ForwardOptions::default() {
+            self.forward_messages(from_peer, target_peers, message_ids, comment)
+        } else {
+            Err("The names of the senders cannot be hidden here.".to_owned())
+        }
+    }
 
     /// Deletes `message_ids` from `peer_id` (optionally revoking for everyone).
     fn delete_messages(

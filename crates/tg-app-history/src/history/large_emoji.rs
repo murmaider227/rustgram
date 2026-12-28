@@ -18,6 +18,7 @@ use tg_history::consts::{
 };
 use tg_text::emoji::{EmojiRef, find_emoji};
 use tg_text::{EntityType, TextWithEntities};
+use tg_ui::animated_emoji::{AnimatedEmoji, animated_emoji};
 
 use crate::history::backend::HistoryMessage;
 
@@ -36,6 +37,8 @@ pub enum LargeEmoji {
     /// `HistoryView::CustomEmoji`: only custom emoji, any number per line, one entry per line
     /// (`Ui::Text::OnlyCustomEmoji`, checked first).
     OnlyCustom(Vec<Vec<String>>),
+    /// `HistoryView::Sticker` with `setEmojiSticker`: one emoji the server has a sticker for.
+    Animated(std::sync::Arc<AnimatedEmoji>),
     /// `HistoryView::LargeEmoji`: 1-3 emoji, regular or custom (`Ui::Text::IsolatedEmoji`).
     Isolated(IsolatedEmoji),
 }
@@ -51,6 +54,13 @@ impl LargeEmoji {
                     bottom_info_width,
                 })
             }
+            Self::Animated(_) => tg_history::MediaInput::Sticker(tg_history::StickerInput {
+                kind: tg_history::StickerKind::AnimatedEmoji,
+                dimensions: tg_history::Size::new(512, 512),
+                custom_size: 0,
+                option_sticker_size: None,
+                bottom_info_width: Some(bottom_info_width),
+            }),
             Self::OnlyCustom(lines) => {
                 tg_history::MediaInput::CustomEmoji(tg_history::CustomEmojiInput {
                     lines: lines.iter().map(Vec::len).collect(),
@@ -66,6 +76,7 @@ impl LargeEmoji {
     pub fn always_show_out_timestamp(&self) -> bool {
         match self {
             Self::Isolated(_) => true,
+            Self::Animated(_) => false,
             Self::OnlyCustom(lines) => lines.len() == 1 && lines[0].len() > 3,
         }
     }
@@ -180,6 +191,12 @@ pub fn large_emoji_text(text: &TextWithEntities) -> Option<LargeEmoji> {
                 })
                 .collect(),
         ));
+    }
+    if let [line] = &lines[..]
+        && let [LargeEmojiItem::Emoji(emoji)] = &line[..]
+        && let Some(sticker) = animated_emoji(&emoji.text())
+    {
+        return Some(LargeEmoji::Animated(sticker));
     }
     if lines.len() == 1 && total <= ISOLATED_EMOJI_LIMIT {
         lines.pop().map(LargeEmoji::Isolated)

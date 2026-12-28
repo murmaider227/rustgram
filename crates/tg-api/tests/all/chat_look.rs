@@ -29,12 +29,8 @@ fn paper() -> tl_enums::WallPaper {
     })
 }
 
-#[tokio::test]
-async fn an_update_sets_and_removes_the_wallpaper_of_a_chat() {
-    let peer = PeerId::from_user(UserId(10));
-    let mut session = Session::new(UserId(1));
-    session.upsert_user(User::new(UserId(10), false), PeerUpdateFlags::empty());
-    let client = FakeRpcClient::new(2);
+/// A handler that knows where the updates are.
+async fn started(client: &FakeRpcClient, session: &mut Session) -> UpdatesHandler {
     client.enqueue_ok::<tl_fns::updates::GetState>(&tl_enums::updates::State::State(
         tl_types::updates::State {
             pts: 1,
@@ -45,10 +41,17 @@ async fn an_update_sets_and_removes_the_wallpaper_of_a_chat() {
         },
     ));
     let mut handler = UpdatesHandler::new();
+    handler.initialize(client, session, 0).await.expect("state");
     handler
-        .initialize(&client, &mut session, 0)
-        .await
-        .expect("state");
+}
+
+#[tokio::test]
+async fn an_update_sets_and_removes_the_wallpaper_of_a_chat() {
+    let peer = PeerId::from_user(UserId(10));
+    let mut session = Session::new(UserId(1));
+    session.upsert_user(User::new(UserId(10), false), PeerUpdateFlags::empty());
+    let client = FakeRpcClient::new(2);
+    let mut handler = started(&client, &mut session).await;
     for (wallpaper, expected) in [
         (Some(paper()), Some(chat_wallpaper_from_tl(&paper()))),
         (None, None),
@@ -67,6 +70,60 @@ async fn an_update_sets_and_removes_the_wallpaper_of_a_chat() {
             .expect("update");
         let common = session.peer(peer).expect("peer").common();
         assert_eq!(common.wallpaper.as_deref(), expected.as_ref());
+    }
+}
+
+#[tokio::test]
+async fn an_update_brings_and_removes_the_bot_of_a_business() {
+    let peer = PeerId::from_user(UserId(10));
+    let mut session = Session::new(UserId(1));
+    session.upsert_user(User::new(UserId(10), false), PeerUpdateFlags::empty());
+    let client = FakeRpcClient::new(2);
+    let mut handler = started(&client, &mut session).await;
+    for bot in [Some(77), None] {
+        let settings = tl_types::PeerSettings {
+            spam: false,
+            bot_inviter_id: None,
+            bot_owner_id: None,
+            report_spam: false,
+            add_contact: false,
+            block_contact: false,
+            share_contact: false,
+            need_contacts_exception: false,
+            report_geo: false,
+            autoarchived: false,
+            invite_members: false,
+            request_chat_broadcast: false,
+            business_bot_paused: bot.is_some(),
+            business_bot_can_reply: false,
+            geo_distance: None,
+            request_chat_title: None,
+            request_chat_date: None,
+            business_bot_id: bot,
+            business_bot_manage_url: None,
+            charge_paid_message_stars: None,
+            registration_month: None,
+            phone_country: None,
+            name_change_date: None,
+            photo_change_date: None,
+        };
+        let update = tl_enums::Updates::UpdateShort(tl_types::UpdateShort {
+            update: tl_enums::Update::PeerSettings(tl_types::UpdatePeerSettings {
+                peer: tl_enums::Peer::User(tl_types::PeerUser { user_id: 10 }),
+                settings: tl_enums::PeerSettings::PeerSettings(settings),
+            }),
+            date: 1_700_000_001,
+        });
+        handler
+            .handle_updates(&client, &mut session, update, None, 0)
+            .await
+            .expect("update");
+        let common = session.peer(peer).expect("peer").common();
+        let shown = common.business_bot.as_ref();
+        assert_eq!(
+            shown.map(|bot| (bot.bot_id, bot.paused)),
+            bot.map(|_| (UserId(77), true))
+        );
     }
 }
 

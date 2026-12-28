@@ -305,8 +305,13 @@ impl HistoryList {
     }
 
     /// Sets the unread bar onto item `index` (or clears it with `None`) and updates attachments.
+    ///
+    /// A part hidden by its album (`Element::isHiddenByGroup`) gives the bar to the item that
+    /// draws the album.
     pub fn set_unread_bar(&mut self, index: Option<usize>) {
-        self.unread_bar_index = index.filter(|&i| i < self.items.len());
+        self.unread_bar_index = index
+            .filter(|&i| i < self.items.len())
+            .map(|i| self.displayed_index(i));
         for (i, item) in self.items.iter_mut().enumerate() {
             item.has_unread_bar = self.unread_bar_index == Some(i);
         }
@@ -325,10 +330,24 @@ impl HistoryList {
         }
     }
 
-    /// Recomputes `y` coordinates and `items_height` from item heights.
+    /// `index`, or the closest item above it that is displayed when `index` is hidden by its
+    /// album (`Element::isHidden`).
+    #[must_use]
+    pub fn displayed_index(&self, index: usize) -> usize {
+        self.items
+            .get(..=index)
+            .and_then(|items| items.iter().rposition(|it| !it.attach_meta.is_hidden))
+            .unwrap_or(index)
+    }
+
+    /// Recomputes `y` coordinates and `items_height` from item heights. A hidden item takes no
+    /// room.
     pub fn relayout_positions(&mut self) {
         let mut y = 0;
         for item in &mut self.items {
+            if item.attach_meta.is_hidden {
+                item.height = 0;
+            }
             item.y = y;
             y += item.height;
         }
@@ -374,7 +393,7 @@ impl HistoryList {
                 .sum();
             logical + shift + item.height <= y
         });
-        Some(idx.min(self.items.len() - 1))
+        Some(self.displayed_index(idx.min(self.items.len() - 1)))
     }
 
     /// Hit-tests `y` strictly within `[items_top, items_top + items_height + gap_total)`
@@ -428,6 +447,10 @@ impl HistoryList {
 
         let mut out = Vec::new();
         while from < self.items.len() {
+            if self.items[from].attach_meta.is_hidden {
+                from += 1;
+                continue;
+            }
             let logical_top = self.item_top(from);
             while next_gap_idx < gap_count
                 && self.items[from].y >= self.collapse_gaps[next_gap_idx].abs_y

@@ -29,8 +29,8 @@ pub use dialogs::{
     dialog_pos_from_date, fixed_on_top_dialog_pos, pinned_dialog_pos, unread_on_top_dialog_pos,
 };
 pub use forum::{
-    FORUM_GENERAL_TOPIC_ID, FORUM_TOPIC_COLOR_IDS, ForumOffsets, ForumState, ForumTopicData,
-    TOPICS_FIRST_LOAD, TOPICS_PER_PAGE, TOPICS_STALE_PER_REQUEST,
+    FORUM_GENERAL_TOPIC_ID, FORUM_TOPIC_COLOR_IDS, ForumOffsets, ForumPage, ForumState,
+    ForumTopicData, TOPICS_FIRST_LOAD, TOPICS_PER_PAGE, TOPICS_STALE_PER_REQUEST,
 };
 pub use history::{
     Draft, DraftKey, DraftSuggest, History, IdSlice, InboxReadOutcome, SparseIdsList,
@@ -70,8 +70,8 @@ pub use peer::{
     BotVerifyDetails, CallsStatus, Channel, ChannelFlags, ChannelLocation, Chat, ChatFlags,
     ChatUpdateVersionStatus, ChatWallPaper, ChatWallPaperFile, ColorCollectibleAccent,
     ContactStatus, EmojiStatus, GeoPoint, LoadedStatus, MegagroupInfo, Peer, PeerBarSettings,
-    PeerCommon, PeerNotifySettings, ProfileTab, ReactionId, StarsRating, StoriesState,
-    UnavailableReason, User, UserFlags, Username, UsernamesInfo,
+    PeerBusinessBot, PeerCommon, PeerNotifySettings, ProfileTab, ReactionId, StarsRating,
+    StoriesState, UnavailableReason, User, UserFlags, Username, UsernamesInfo,
 };
 pub use rights::{
     ChatAdminRights, ChatBannedRights, ChatRestrictions, ChatRestrictionsInfo,

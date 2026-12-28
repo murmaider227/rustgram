@@ -212,6 +212,7 @@ impl HistoryWidget {
             || self.location_box.is_some()
             || self.contact_box.is_some()
             || self.schedule_box.is_some()
+            || self.draft_options.is_some()
             || self.delete_box.is_some()
             || self.report_box.is_some()
             || self.rich_editor.is_some()

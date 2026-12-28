@@ -500,8 +500,12 @@ fn wp61_pull_to_next_channel_navigates_to_next_unread_channel() {
     );
 
     // Since Step 1 read `CHANNEL_DEV_LOG` to the bottom (marking it read as in tdesktop),
-    // scrolling `CHANNEL_RELEASES` to the bottom leaves no other unread channel, so no pull
-    // hint appears even during a pull (`FindNextUnreadChannel`).
+    // scrolling `CHANNEL_RELEASES` to the bottom leaves unread channels in the archive only. With
+    // that one read too, no pull hint appears even during a pull (`FindNextUnreadChannel`).
+    h.state_mut()
+        .controller
+        .session_backend_mut()
+        .mark_archive_read();
     h.state_mut()
         .controller
         .main_widget_mut()

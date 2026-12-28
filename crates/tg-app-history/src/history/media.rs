@@ -42,6 +42,7 @@ use crate::history::voice_view::{
     locale_decimal_point, paint_waveform_bars, voice_status_text, waveform_available_width,
     waveform_progress,
 };
+use tg_app_core::core_types::dto::inline_media::FileLoadState;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_app_media::media::inline::InlinePlaybackKind;
 
@@ -456,13 +457,14 @@ fn paint_history_media_internal(
             paint_video(ui, msg_id, video, rect, rounding, assets, runtime)
         }
         HistoryMedia::Document(doc) => {
-            if let Some(rt) = runtime
-                && is_music_document(doc, rt.descriptor(msg_id))
-            {
+            let is_music = runtime
+                .as_deref()
+                .is_some_and(|rt| is_music_document(doc, rt.descriptor(msg_id)));
+            if is_music && let Some(rt) = runtime {
                 paint_music_document_bubble(ui, peer_id, msg_id, doc, rect, outgoing, colors, rt);
                 return None;
             }
-            paint_document(ui, msg_id, doc, rect, outgoing, colors)
+            paint_document(ui, msg_id, doc, rect, outgoing, colors, runtime)
         }
         HistoryMedia::Voice(voice) => paint_voice(
             ui,
@@ -777,10 +779,19 @@ fn paint_photo(
         );
     }
 
+    let on_its_way = runtime.as_deref_mut().is_some_and(|rt| {
+        let over = f32::from(u8::from(resp.hovered()));
+        rt.paint_media_transfer(ui.painter(), msg_id, rect, now_secs, over)
+    });
+
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if resp.clicked() {
+        if on_its_way {
+            cancel_transfer(runtime, msg_id);
+            return None;
+        }
         if spoiler_hidden {
             if let Some(rt) = runtime {
                 rt.reveal_spoiler(msg_id, now_secs);
@@ -793,6 +804,57 @@ fn paint_photo(
         });
     }
     None
+}
+
+/// The picture of a web page: the small one at the right or the large one below the text
+/// (`WebPage::draw`). A click on it is a click on the page.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_preview_photo(
+    ui: &Ui,
+    msg_id: MsgId,
+    photo: &tg_app_core::history::sections_model::PreviewPhoto,
+    rect: Rect,
+    small: bool,
+    [r, g, b]: [u8; 3],
+    assets: &mut MediaAssetCache,
+    runtime: Option<&mut HistoryMediaRuntime>,
+) {
+    let corners = CornerRadius::same(4);
+    let now_secs = ui.input(|i| i.time);
+    let shade = [r / 2, g / 2, b / 2];
+    paint_photo_surface(
+        ui.ctx(),
+        ui.painter(),
+        rect,
+        corners,
+        (msg_id.0 as u64).wrapping_mul(41) ^ 0x303,
+        photo.stripped_thumb.as_deref(),
+        ([r, g, b], shade),
+        assets,
+    );
+    if let Some(rt) = runtime {
+        rt.paint_photo_load_and_blur_up(
+            ui.ctx(),
+            ui.painter(),
+            msg_id,
+            rect,
+            corners,
+            PhotoFit::Cover,
+            now_secs,
+            0.0,
+        );
+    }
+    if let Some(secs) = photo.video_secs.filter(|_| !small) {
+        paint_play_circle(ui.painter(), rect.center(), 24.0);
+        paint_video_badge(ui.painter(), rect, &format_duration(secs));
+    }
+}
+
+/// A click on the cross of a file that is downloaded or sent.
+fn cancel_transfer(runtime: Option<&mut HistoryMediaRuntime>, msg_id: MsgId) {
+    if let Some(rt) = runtime {
+        rt.queue_download(msg_id, MediaDownloadAction::Cancel);
+    }
 }
 
 /// How far the circle of a loading / not loaded photo is towards `msgDateImgBgOver`
@@ -899,10 +961,18 @@ fn paint_album(
                     now_secs,
                 );
             }
+            let transfer = runtime.as_deref().and_then(|rt| rt.transfer(item.msg_id));
+            let on_its_way = runtime.as_deref_mut().is_some_and(|rt| {
+                let over = f32::from(u8::from(resp.hovered()));
+                rt.paint_media_transfer(ui.painter(), item.msg_id, tile_rect, now_secs, over)
+            });
             // The duration and the play button stay over the spoiler (`paintInCenter`).
             if let Some(dur) = item.video_duration_secs {
-                paint_video_badge(ui.painter(), tile_rect, &format_duration(dur));
-                paint_play_circle(ui.painter(), tile_rect.center(), 18.0);
+                let status = transfer.map_or_else(|| format_duration(dur), |t| t.text());
+                paint_video_badge(ui.painter(), tile_rect, &status);
+                if !on_its_way {
+                    paint_play_circle(ui.painter(), tile_rect.center(), 18.0);
+                }
             }
 
             if resp.hovered() {
@@ -914,7 +984,9 @@ fn paint_album(
                 );
             }
             if resp.clicked() {
-                if spoiler_hidden {
+                if on_its_way {
+                    cancel_transfer(runtime.as_deref_mut(), item.msg_id);
+                } else if spoiler_hidden {
                     if let Some(rt) = runtime.as_deref_mut() {
                         rt.reveal_spoiler(item.msg_id, now_secs);
                     }
@@ -1044,29 +1116,62 @@ fn paint_video(
         )
     });
 
-    let badge = if video.is_gif {
-        if inline_playing {
-            "GIF".to_owned()
-        } else {
-            format!("GIF  {}", format_file_size(video.size_bytes))
-        }
+    let transfer = runtime.as_deref().and_then(|rt| rt.transfer(msg_id));
+    let file_load = runtime
+        .as_deref()
+        .and_then(|rt| rt.descriptor(msg_id))
+        .and_then(|d| d.file_load);
+    let resp = ui.interact(rect, Id::unique(("tg_video", msg_id.0)), Sense::click());
+    // `Gif::downloadInCorner`: a video plays from a stream, so the middle plays it and its download
+    // is in the corner. A GIF has to be there first, and what is sent has nothing to play yet.
+    let in_corner = !video.is_gif
+        && transfer.is_none_or(|t| t.upload.is_none())
+        && (transfer.is_some() || file_load == Some(FileLoadState::NotLoaded));
+    let mut cornered = None;
+    if in_corner && let Some(rt) = runtime.as_deref_mut() {
+        cornered = Some(paint_video_corner(ui, rt, msg_id, video, rect, now_secs));
     } else {
-        format!(
-            "{}  {}",
-            format_duration(video.duration_secs),
-            format_file_size(video.size_bytes)
-        )
-    };
-    paint_video_badge(ui.painter(), rect, &badge);
-    if !inline_playing {
+        let size = format_file_size(video.size_bytes);
+        let loaded = file_load == Some(FileLoadState::Loaded);
+        let badge = match transfer {
+            Some(transfer) => transfer.text(),
+            None if video.is_gif && (inline_playing || loaded) => "GIF".to_owned(),
+            None if video.is_gif => format!("GIF, {size}"),
+            None if loaded => format_duration(video.duration_secs),
+            None => format!("{}, {size}", format_duration(video.duration_secs)),
+        };
+        paint_video_badge(ui.painter(), rect, &badge);
+    }
+    let on_its_way = !in_corner
+        && runtime.as_deref_mut().is_some_and(|rt| {
+            let over = f32::from(u8::from(resp.hovered()));
+            rt.paint_media_transfer(ui.painter(), msg_id, rect, now_secs, over)
+        });
+    let to_download = video.is_gif && !on_its_way && file_load == Some(FileLoadState::NotLoaded);
+    if to_download {
+        let over = f32::from(u8::from(resp.hovered()));
+        HistoryMediaRuntime::paint_photo_download(ui.painter(), rect, over);
+    } else if !inline_playing && !on_its_way {
         paint_play_circle(ui.painter(), rect.center(), 24.0);
     }
 
-    let resp = ui.interact(rect, Id::unique(("tg_video", msg_id.0)), Sense::click());
-    if resp.hovered() {
+    if resp.hovered() || cornered.is_some_and(|c| c.hovered) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+    if cornered.is_some_and(|c| c.clicked) {
+        return None;
+    }
     if resp.clicked() {
+        if on_its_way {
+            cancel_transfer(runtime, msg_id);
+            return None;
+        }
+        if to_download && !spoiler_hidden {
+            if let Some(rt) = runtime {
+                rt.queue_download(msg_id, MediaDownloadAction::Start);
+            }
+            return None;
+        }
         if spoiler_hidden {
             if let Some(rt) = runtime {
                 rt.reveal_spoiler(msg_id, now_secs);
@@ -1081,6 +1186,107 @@ fn paint_video(
     None
 }
 
+/// What the pointer does with the download in the corner of a video.
+#[derive(Clone, Copy)]
+struct Cornered {
+    hovered: bool,
+    clicked: bool,
+}
+
+/// The plate in the corner of a video that is not downloaded (`Gif::drawCornerStatus`,
+/// `PaintVideoCornerStatus`): the download arrow, or the cancel cross in the arc, with the length
+/// and the size or how much has come.
+fn paint_video_corner(
+    ui: &Ui,
+    rt: &mut HistoryMediaRuntime,
+    msg_id: MsgId,
+    video: &VideoAttachment,
+    rect: Rect,
+    now_secs: f64,
+) -> Cornered {
+    const SIDE: f32 = 36.0;
+    let transfer = rt.transfer(msg_id);
+    let length = format_duration(video.duration_secs);
+    let size = match transfer {
+        Some(transfer) => transfer.text(),
+        None => format_file_size(video.size_bytes),
+    };
+    let font = FontId::proportional(11.0);
+    let lines = [length, size].map(|line| {
+        ui.painter()
+            .layout_no_wrap(line, font.clone(), Color32::WHITE)
+    });
+    let text_w = lines.iter().map(|l| l.size().x).fold(0.0, f32::max);
+    let plate = Rect::from_min_size(
+        rect.min + Vec2::splat(6.0),
+        Vec2::new(SIDE + 4.0 + text_w + 10.0, SIDE),
+    );
+    let button = Rect::from_min_size(plate.min, Vec2::splat(SIDE));
+    let resp = ui.interact(
+        button,
+        Id::unique(("tg_video_download", msg_id.0)),
+        Sense::click(),
+    );
+    let name = if transfer.is_some() {
+        tg_lang::tr::lng_cancel()
+    } else {
+        tg_lang::tr::lng_media_download()
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    ui.painter().rect_filled(
+        plate,
+        CornerRadius::same((SIDE / 2.0) as u8),
+        Color32::from_black_alpha(if resp.hovered() { 150 } else { 128 }),
+    );
+    let circle = button.shrink(4.0);
+    if transfer.is_some() {
+        tg_app_core::ui_icons::paint_style_tinted(
+            ui.painter(),
+            Rect::from_center_size(circle.center(), Vec2::splat(28.0)),
+            tg_ui::tg_style::st::history_file_thumb_cancel,
+            Color32::WHITE,
+        );
+    } else {
+        tg_app_core::ui_icons::paint_style_tinted(
+            ui.painter(),
+            Rect::from_center_size(circle.center(), Vec2::splat(28.0)),
+            tg_ui::tg_style::st::history_file_thumb_download,
+            Color32::WHITE,
+        );
+    }
+    let progress = transfer.map(|t| t.progress());
+    rt.paint_file_radial(
+        ui.painter(),
+        msg_id,
+        circle,
+        progress,
+        Color32::WHITE,
+        now_secs,
+    );
+    for (line, top) in lines.into_iter().zip([4.0, 18.0]) {
+        ui.painter().galley(
+            Pos2::new(button.right() + 4.0, plate.top() + top),
+            line,
+            Color32::WHITE,
+        );
+    }
+    if resp.clicked() {
+        rt.queue_download(
+            msg_id,
+            if transfer.is_some() {
+                MediaDownloadAction::Cancel
+            } else {
+                MediaDownloadAction::Start
+            },
+        );
+    }
+    Cornered {
+        hovered: resp.hovered(),
+        clicked: resp.clicked(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_document(
     ui: &mut Ui,
     msg_id: MsgId,
@@ -1088,7 +1294,10 @@ fn paint_document(
     rect: Rect,
     outgoing: bool,
     colors: &HistoryColors,
+    mut runtime: Option<&mut HistoryMediaRuntime>,
 ) -> Option<MediaInteraction> {
+    let now_secs = ui.input(|i| i.time);
+    let transfer = runtime.as_deref().and_then(|rt| rt.transfer(msg_id));
     let thumbed = doc.thumb_rgb.is_some();
     let st = if thumbed {
         MSG_FILE_THUMB_LAYOUT
@@ -1137,6 +1346,35 @@ fn paint_document(
     } else {
         ui.painter()
             .circle_filled(thumb_rect.center(), thumb_size * 0.5, accent);
+    }
+    if let Some(transfer) = transfer {
+        // `Document::draw` with `displayLoading`: the cancel cross in the arc.
+        let circle = Rect::from_center_size(
+            thumb_rect.center(),
+            Vec2::splat(MSG_FILE_LAYOUT.thumb_size as f32),
+        );
+        if thumbed {
+            ui.painter()
+                .circle_filled(circle.center(), circle.width() / 2.0, colors.date_img_bg);
+        }
+        tg_app_core::ui_icons::paint_style_tinted(
+            ui.painter(),
+            circle,
+            tg_ui::tg_style::st::history_file_thumb_cancel,
+            Color32::WHITE,
+        );
+        if let Some(rt) = runtime.as_deref_mut() {
+            let progress = Some(transfer.progress());
+            rt.paint_file_radial(
+                ui.painter(),
+                msg_id,
+                circle,
+                progress,
+                Color32::WHITE,
+                now_secs,
+            );
+        }
+    } else if !thumbed {
         // Down-arrow download glyph.
         let c = thumb_rect.center();
         let st_white = Stroke::new(2.0, Color32::WHITE);
@@ -1170,8 +1408,8 @@ fn paint_document(
         colors.bold_fg,
     );
 
-    // Size & MIME status
-    let status = format_file_size(doc.size_bytes);
+    // The size, or how much is through.
+    let status = transfer.map_or_else(|| format_file_size(doc.size_bytes), |t| t.text());
     let status_fg = if outgoing {
         colors.msg_out_date_fg
     } else {
@@ -1189,7 +1427,11 @@ fn paint_document(
         ui.painter().text(
             Pos2::new(text_left, rect.top() + st.link_top as f32),
             Align2::LEFT_TOP,
-            "SAVE AS",
+            if transfer.is_some() {
+                tg_lang::tr::lng_media_cancel().to_uppercase()
+            } else {
+                "SAVE AS".to_owned()
+            },
             FontId::proportional(11.5),
             accent,
         );
@@ -1200,6 +1442,10 @@ fn paint_document(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if resp.clicked() {
+        if transfer.is_some() {
+            cancel_transfer(runtime, msg_id);
+            return None;
+        }
         return Some(MediaInteraction::SaveAs {
             msg_id,
             file_name: doc.file_name.clone(),
@@ -1893,7 +2139,7 @@ fn paint_sticker(
     if !is_video_sticker
         && sticker.lottie_json.is_empty()
         && let Some(rt) = runtime.as_deref_mut()
-        && rt.paint_static_sticker(ui.ctx(), ui.painter(), msg_id, rect, time)
+        && rt.paint_static_sticker(ui.ctx(), ui.painter(), msg_id, rect, time, overlay)
     {
         painted = true;
     }
@@ -1901,10 +2147,10 @@ fn paint_sticker(
     // 1. WebM VP9 alpha video sticker via `tg-video` (`InlinePlaybackKind::VideoSticker`).
     if is_video_sticker
         && let Some(rt) = runtime.as_deref_mut()
-        && let Some(frame_state) = rt.inline_clip_frame(
+        && let Some(frame_state) = rt.video_sticker_frame(
             ui.ctx(),
             msg_id,
-            InlinePlaybackKind::VideoSticker,
+            overlay,
             Some((render_px.clamp(64, 256), render_px.clamp(64, 256))),
             now_ms,
         )
@@ -1930,6 +2176,7 @@ fn paint_sticker(
             time,
             render_px,
             overlay,
+            0,
         ) {
             LottieFrameState::Ready { texture, animated } => {
                 ui.painter().image(

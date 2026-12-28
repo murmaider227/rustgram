@@ -634,6 +634,8 @@ pub struct GlobalPeerResult {
     pub verified: bool,
     /// Premium badge.
     pub premium: bool,
+    /// Emoji status shown after the name instead of the Premium star.
+    pub emoji_status_id: Option<u64>,
 }
 
 /// Single message match in dialogs search (`FakeRow` in `dialogs_layout.cpp`).
@@ -666,6 +668,12 @@ pub struct MessageSearchResult {
     /// Media thumbnail / type icon of the matched message, drawn before the text like the chat
     /// list's preview (`MessageView::prepare` with `ItemPreview` images).
     pub media_preview: Option<DialogMediaPreview>,
+    /// Verified badge of the chat.
+    pub verified: bool,
+    /// Premium badge of the chat.
+    pub premium: bool,
+    /// Emoji status of the chat, shown after its name.
+    pub emoji_status_id: Option<u64>,
 }
 
 /// Top (frequently contacted) peer item shown in the horizontal `TopPeersStrip`.
@@ -792,6 +800,21 @@ pub trait DialogsBackend: Send {
 
     /// Returns a paginated slice of dialogs for `list` (`Filter(id)` or `Archive`).
     fn dialog_slice(&self, list: DialogListQuery, offset: usize, limit: usize) -> DialogSlice;
+
+    /// The first channel of `list` with unread messages that is `shown`. It only looks: nothing
+    /// is asked of the server.
+    fn first_unread_channel(
+        &self,
+        list: DialogListQuery,
+        shown: &dyn Fn(PeerId) -> bool,
+    ) -> Option<DialogItem> {
+        let rows = self.dialog_slice(list, 0, usize::MAX).entries;
+        rows.into_iter().find(|row| {
+            row.kind == DialogPeerKind::Channel
+                && row.badges.unread_counter > 0
+                && shown(row.peer_id)
+        })
+    }
 
     /// `false` while the first page of the main chat list is still being requested, so an
     /// empty list draws tdesktop's "Loading..." state (`InnerWidget::refreshEmpty`,

@@ -347,6 +347,11 @@ impl StickerSetBoxState {
     /// Renders pack metadata, owner management controls (strictly when `self.is_owner`),
     /// the interactive sticker/emoji preview grid, and selection footer.
     pub fn show_body(&mut self, ui: &mut Ui, colors: &dyn Colors) {
+        // `StickerSetBox::Inner::applySet`: no Premium stickers where Premium is not sold. The owner
+        // sees and orders the whole set.
+        if !self.is_owner && !tg_ui::premium_sold::premium_sold(ui.ctx()).possible {
+            self.items.retain(|item| !item.is_premium);
+        }
         let bold_fg = colors.color("windowBoldFg");
         let sub_fg = colors.color("windowSubTextFg");
         let active_fg = colors.color("windowActiveTextFg");

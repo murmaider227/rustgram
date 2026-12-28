@@ -9,7 +9,6 @@
 //!
 //! `$TGB3182_SNAP_DIR` set: the chat is saved there as `reactions_after.png`. Mock data only; the
 //! reactors' userpics are a synthetic photo.
-#![cfg(windows)]
 
 use std::sync::Arc;
 
@@ -148,6 +147,7 @@ fn render(messages: Vec<HistoryMessage>) -> image::RgbaImage {
         list_rect: Rect::from_min_size(Pos2::ZERO, size),
         colors: HistoryColors::from_palette(&Palette::for_mode(ThemeMode::Night)),
         events: Vec::new(),
+        float: None,
     };
     let mut harness = HarnessBuilder::default()
         .with_size(size)
@@ -189,6 +189,7 @@ fn near(px: &image::Rgba<u8>, rgb: [u8; 3], tol: i32) -> bool {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "its pictures are compared on Windows only")]
 fn reactions_show_userpics_and_sit_below_a_photo() {
     let img = render(messages());
     if let Some(dir) = std::env::var_os("TGB3182_SNAP_DIR") {

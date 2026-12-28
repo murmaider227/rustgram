@@ -156,6 +156,9 @@ fn messages(before: bool) -> Vec<HistoryMessage> {
             thumb_rgb: Some([0x5E, 0x72, 0xE4]),
             large_media: false,
             above_text: false,
+            photo: None,
+            button: None,
+            facts: Default::default(),
         });
     }
     vec![text_reply, to_photo, link]

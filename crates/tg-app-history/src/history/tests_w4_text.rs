@@ -315,9 +315,9 @@ fn a_preview_block_has_only_the_lines_the_page_has() {
         link_preview_card_rows(&full),
         LinkPreviewRows {
             site_name: Some(5),
-            title: Some(20),
-            description: Some(37),
-            height: 58,
+            title: Some(23),
+            description: Some(41),
+            height: 66,
         }
     );
     assert_eq!(
@@ -325,8 +325,8 @@ fn a_preview_block_has_only_the_lines_the_page_has() {
         LinkPreviewRows {
             site_name: None,
             title: Some(5),
-            description: Some(22),
-            height: 43,
+            description: Some(23),
+            height: 48,
         }
     );
     assert_eq!(
@@ -334,8 +334,8 @@ fn a_preview_block_has_only_the_lines_the_page_has() {
         LinkPreviewRows {
             site_name: Some(5),
             title: None,
-            description: Some(20),
-            height: 41,
+            description: Some(23),
+            height: 48,
         }
     );
 }

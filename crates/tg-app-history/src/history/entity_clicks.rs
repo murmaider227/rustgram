@@ -39,6 +39,25 @@ impl HistoryWidget {
         self.search_open = true;
     }
 
+    /// Searches `query` in `peer_id` once that chat is on the screen.
+    pub fn search_on_open(&mut self, peer_id: PeerId, query: String) {
+        // The search is a part of the chat: a topic, comments or another place over it closes
+        // (`MainWidget::searchMessages`, `closeFirstSection`).
+        self.active_section = None;
+        self.monoforum_active = None;
+        self.search_when_open = Some((peer_id, query));
+    }
+
+    /// Opens the search that waited for the chat that is on the screen now.
+    pub(super) fn open_waiting_search(&mut self) {
+        // Another chat was opened instead: the search is not wanted any more.
+        if let Some((peer, query)) = self.search_when_open.take()
+            && peer == self.active_peer
+        {
+            self.search_in_chat(&query);
+        }
+    }
+
     /// Handles a click on `link` in the text of message `msg_id`.
     pub(super) fn handle_entity_link(
         &mut self,
@@ -51,6 +70,9 @@ impl HistoryWidget {
     ) -> Option<HistoryAction> {
         match link {
             EntityLink::Hashtag(tag) | EntityLink::Cashtag(tag) => {
+                if EntityLink::split_tag(&tag).is_some() {
+                    return Some(HistoryAction::SearchTag(tag));
+                }
                 self.search_in_chat(&tag);
                 None
             }
@@ -61,7 +83,80 @@ impl HistoryWidget {
             EntityLink::MentionName(user_id) => {
                 Some(HistoryAction::OpenPeerProfile(PeerId::from_user(user_id)))
             }
+            EntityLink::InlineBot(bot) => {
+                // `HistoryWidget::insertBotCommand`, `ChatWidget::listHandleViaClick`
+                if peer_info.summary.can_send && self.why_read_only(&*backend).is_none() {
+                    let now_ms = (now_secs.max(0.0) * 1000.0) as u64;
+                    self.compose.write_inline_bot(&bot, now_ms);
+                }
+                None
+            }
+            EntityLink::MediaTimestamp {
+                msg_id: media,
+                seconds,
+            } => {
+                let media = MsgId(i32::try_from(media).ok()?);
+                self.play_from(peer_id, (msg_id, media), seconds, backend)
+            }
         }
+    }
+
+    /// Plays the video, song or voice message `msg_id` from `seconds` (`OpenMediaTimestamp`). The
+    /// time is in the text of `holder`, which can answer a message that is not loaded.
+    fn play_from(
+        &mut self,
+        peer_id: PeerId,
+        (holder, msg_id): (MsgId, MsgId),
+        seconds: u32,
+        backend: &dyn HistoryBackend,
+    ) -> Option<HistoryAction> {
+        use crate::history::backend::HistoryMedia;
+        let msg = match self.find_loaded_message(msg_id) {
+            // A message of another chat can have the number of one here.
+            Some(msg) if holder == msg_id || !self.answers_another_chat(holder, peer_id) => {
+                msg.clone()
+            }
+            _ => {
+                let answered = self.find_loaded_message(holder)?.extra.answered.as_ref()?;
+                let msg = (*answered.message).clone();
+                if msg.peer_id == peer_id {
+                    let list = self.list_mut();
+                    list.request_media_descriptor(peer_id, msg_id, backend);
+                }
+                msg
+            }
+        };
+        let peer_id = msg.peer_id;
+        let part_of = |total: u32| Some(f64::from(seconds) / f64::from(total.max(1)));
+        match &msg.media {
+            Some(HistoryMedia::Voice(voice)) => {
+                self.list_mut().media_runtime_mut().toggle_or_seek_voice(
+                    peer_id,
+                    msg_id,
+                    &msg.sender_name,
+                    voice.duration_secs,
+                    part_of(voice.duration_secs),
+                );
+                None
+            }
+            Some(HistoryMedia::Document(song)) => {
+                let runtime = self.list_mut().media_runtime_mut();
+                let total = runtime.descriptor(msg_id)?.music_duration_secs?;
+                runtime.toggle_or_seek_music(peer_id, msg_id, song, part_of(total));
+                None
+            }
+            _ => Some(HistoryAction::OpenVideoAt {
+                peer_id,
+                msg_id,
+                position_ms: i64::from(seconds) * 1000,
+            }),
+        }
+    }
+
+    fn answers_another_chat(&self, holder: MsgId, peer_id: PeerId) -> bool {
+        self.find_loaded_message(holder)
+            .and_then(|holder| holder.extra.answered.as_ref())
+            .is_some_and(|answered| answered.message.peer_id != peer_id)
     }
 
     /// `Bot::WrapCommandInChat(peer, command, context)`: in a group, a command from a bot's

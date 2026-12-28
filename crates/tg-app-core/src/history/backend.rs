@@ -34,9 +34,10 @@ pub use crate::history::pending_sends::{
 use crate::history::places::{HeldRange, PageAt};
 use crate::history::sections_model::{
     AddPollOptionRequest, AdminLogAdmin, AdminLogEntry, AdminLogFilter, ContactAttachment,
-    CreatePollRequest, ForumTopic, ForwardOptions, InlineBotResult, LinkPreviewData,
-    LocationAttachment, MessageReportReason, PollMessageExtras, ReplyQuote, RoundVideoAttachment,
-    SavedSublist, ScheduleTarget, SendAsPeer, SlowModeState, ThreadKey, VenueItem,
+    CreatePollRequest, ForumTopic, ForwardOptions, InlineBotResult, LinkPage, LinkPreviewAnswer,
+    LinkPreviewData, LocationAttachment, MessageReportReason, PollMessageExtras, ReplyQuote,
+    RoundVideoAttachment, SavedSublist, ScheduleTarget, SendAsPeer, SlowModeState, ThreadKey,
+    VenueItem,
 };
 use crate::stand_in::types::{FullMsgId, MsgId, PeerId, PeerKind, PeerSummary};
 
@@ -181,6 +182,47 @@ pub struct ReplyHeader {
     pub preview_spoilers: Vec<std::ops::Range<usize>>,
     /// Optional quoted excerpt if replying to a specific quote.
     pub quote_text: Option<String>,
+}
+
+/// A message with a video, a song, a voice message or the page of a video, answered by another one
+/// whose text has a time (`HistoryMessageReply::updateData`, `replyToDocumentId`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnsweredMedia {
+    /// The message, with its number as this chat shows it, or in the chat it is in.
+    pub message: Box<HistoryMessage>,
+    /// Length of its media in seconds, 0 for a page.
+    pub secs: u32,
+}
+
+/// What a click on "via @bot" has to know (`HistoryMessageVia::create`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViaBotPeer {
+    /// The bot.
+    pub id: PeerId,
+    /// It answers what is written after its name in the field (`botInfo->inlinePlaceholder`).
+    pub is_inline: bool,
+}
+
+/// Where a click on a reply header leads when it is not to a message of the same chat
+/// (`Reply::setLinkFrom`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyLink {
+    /// The answered story (`JumpToStoryClickHandler`).
+    Story {
+        /// Owner of the story.
+        peer_id: PeerId,
+        /// Its number there.
+        story_id: i32,
+    },
+    /// A message of another channel or group.
+    OtherChat {
+        /// Bare id of the channel or group.
+        channel: u64,
+        /// The message there.
+        msg_id: i32,
+    },
+    /// A message of a private chat of somebody else.
+    PrivateChat,
 }
 
 /// Forwarded-from header displayed inside a message bubble.
@@ -857,6 +899,11 @@ pub struct MessageSummaryEntry {
 /// silent/effect flags, inline bot attribution, translation, link preview, and comments counter).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MessageExtra {
+    /// The answered message, when the text has a time and that message has moments it can lead
+    /// to: it need not be loaded, or in this chat.
+    pub answered: Option<AnsweredMedia>,
+    /// What the reply header leads to when that is not a message of this chat.
+    pub reply_link: Option<ReplyLink>,
     /// The caption goes above the photo, video or file (`HistoryItem::invertMedia`).
     pub caption_above: bool,
     /// How the card of a service message calls the other side, when not by its whole name.
@@ -873,6 +920,8 @@ pub struct MessageExtra {
     pub effect_id: Option<u64>,
     /// Optional inline bot username (e.g. `"gif"` -> `"via @gif"`).
     pub via_bot: Option<String>,
+    /// Who that bot is, when the session knows it.
+    pub via_bot_peer: Option<ViaBotPeer>,
     /// Optional "Send As" display label if sent as a channel/alias.
     pub send_as_name: Option<String>,
     /// Optional `(lang_code, translated_text)` displayed inline below the original text.
@@ -915,6 +964,8 @@ pub struct MessageExtra {
     /// Who reacted, per reaction, when the reaction buttons show userpics instead of counts in
     /// a group or channel (`InlineListData::recent`). Empty: the buttons show counts.
     pub recent_reactors: Vec<RecentReactors>,
+    /// The album this message is a part of (`HistoryItem::groupId`).
+    pub grouped_id: Option<u64>,
 }
 
 impl MessageExtra {
@@ -1535,6 +1586,19 @@ pub struct MediaUploadStatus {
     pub failed: bool,
     /// True if the upload was cancelled.
     pub cancelled: bool,
+    /// The message that shows it, once there is one.
+    pub msg_id: Option<MsgId>,
+}
+
+/// How far the download of a message's file is (`DocumentData::loadOffset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageDownload {
+    /// The message.
+    pub msg_id: MsgId,
+    /// Bytes that are here.
+    pub done: u64,
+    /// Bytes of the whole file, 0 when not known.
+    pub total: u64,
 }
 
 impl MediaUploadStatus {
@@ -1852,6 +1916,11 @@ pub trait HistoryBackend: Send {
         None
     }
 
+    /// Whether a message that was not sent goes without a link preview.
+    fn unsent_without_preview(&self, _peer_id: PeerId, _msg_id: MsgId) -> bool {
+        false
+    }
+
     /// Drops the draft of `place` after its text was sent.
     fn forget_place_draft(&mut self, place: SendPlace) {
         match place.local_field(self.self_peer().0) {
@@ -2135,6 +2204,23 @@ pub trait HistoryBackend: Send {
         Err("Scheduled messages are not supported by this backend.".to_owned())
     }
 
+    /// Dispatches all parts of a scheduled album at once, so that they stay one album
+    /// (`Window::ShowSendNowMessagesBox` with the group). Answers with the first one.
+    fn send_scheduled_album_now(
+        &mut self,
+        peer_id: PeerId,
+        msg_ids: &[MsgId],
+    ) -> Result<HistoryMessage, String> {
+        let mut first = Err("Scheduled message not found.".to_owned());
+        for (index, &id) in msg_ids.iter().enumerate() {
+            let sent = self.send_scheduled_now(peer_id, id);
+            if index == 0 || sent.is_err() {
+                first = sent;
+            }
+        }
+        first
+    }
+
     /// Updates the schedule timestamp (or "send when online") of a scheduled message.
     fn reschedule_message(
         &mut self,
@@ -2392,6 +2478,37 @@ pub trait HistoryBackend: Send {
     /// Resolves a link preview card for `url`.
     fn resolve_link_preview(&self, _url: &str) -> Option<LinkPreviewData> {
         None
+    }
+
+    /// A message of any chat, when it is known without asking the server.
+    fn known_message(&self, _peer_id: PeerId, _msg_id: MsgId) -> Option<HistoryMessage> {
+        None
+    }
+
+    /// How far the preview of `url` is. It is asked for when nobody did yet; whoever shows it
+    /// looks again until it is here.
+    fn link_page(&self, url: &str) -> LinkPreviewAnswer {
+        let (page, waits) = crate::info::later::read_or_wait(
+            || self.resolve_link_preview(url),
+            Option::is_none,
+            || self.is_link_preview_loading(url),
+        );
+        match page {
+            Some(shown) => LinkPreviewAnswer::Page(Box::new(LinkPage {
+                bar_title: shown.site_name.clone(),
+                bar_text: shown.title.clone(),
+                can_resize: true,
+                is_video: false,
+                shown,
+            })),
+            None if waits => LinkPreviewAnswer::Asked,
+            None => LinkPreviewAnswer::None,
+        }
+    }
+
+    /// The picture of the preview of `url`, for the bar above the field.
+    fn link_page_picture(&self, _url: &str) -> crate::info::backend::SharedMediaThumb {
+        crate::info::backend::SharedMediaThumb::Unavailable
     }
 
     /// Whether the results of an inline bot are on their way: they are asked for again then.
@@ -2858,6 +2975,12 @@ pub trait HistoryBackend: Send {
     /// Cancels the running download of `msg_id`'s media file (`PhotoCancelClickHandler`). It
     /// stays not downloaded until [`Self::start_media_download`].
     fn cancel_media_download(&self, _peer_id: PeerId, _msg_id: MsgId) {}
+
+    /// Files of the messages `shown` of a chat that are being downloaded: into the media cache, to
+    /// be opened, or to be saved. Asked on every frame, never waits.
+    fn message_downloads(&self, _peer_id: PeerId, _shown: &[MsgId]) -> Vec<MessageDownload> {
+        Vec::new()
+    }
 
     /// Returns optional inline media descriptor (video bytes/path, spoiler flag, photo loading
     /// state, WebM video sticker, or audio stream) for `msg_id`.

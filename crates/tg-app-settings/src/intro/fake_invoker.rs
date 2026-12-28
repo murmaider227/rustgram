@@ -674,6 +674,9 @@ impl FakeRpcClient {
         req: tl_fns::auth::ResendCode,
     ) -> Result<tl_enums::auth::SentCode, InvocationError> {
         let mut g = self.inner.lock().map_err(|_| InvocationError::Dropped)?;
+        if let Some(err) = g.next_send_code_error.take() {
+            return Err(InvocationError::Rpc(err));
+        }
         g.resend_count += 1;
         let phone = digits_only(&req.phone_number);
         let data = if g.resend_count == 1 {

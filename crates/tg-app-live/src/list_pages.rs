@@ -188,6 +188,11 @@ fn show_topic(
         }
         return;
     };
+    if topic.hidden {
+        state.forum_hidden_topics.insert((chat, id));
+    } else {
+        state.forum_hidden_topics.remove(&(chat, id));
+    }
     let mut shown = forum_topic_from_data(session, chat, topic, now_unix_i32());
     match at {
         Some(at) => {

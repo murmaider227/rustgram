@@ -56,7 +56,7 @@ use tg_app_core::history::backend::{
 use tg_app_core::history::pending_sends::{ChatAction, SendAction, SendPlace, SubmitKind};
 use tg_app_core::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, AdminLogFilterFlags, CreatePollRequest,
-    FORUM_GENERAL_TOPIC_ID, FORUM_TOPIC_ICON_COLORS, ForumTopic, ForumTopicIconEntry,
+    DraftPage, FORUM_GENERAL_TOPIC_ID, FORUM_TOPIC_ICON_COLORS, ForumTopic, ForumTopicIconEntry,
     ForwardOptions, POLL_MAX_OPTIONS, ReplyQuote, SavedSublist, ScheduleTarget, ThreadKey,
     default_forum_topic_icons, validate_create_poll,
 };
@@ -680,7 +680,7 @@ impl LiveSession {
     /// The topics of `peer_id` that are known now; the first question asks the server in the
     /// background, see [`LiveSession::load_list`].
     pub(crate) fn forum_topics_now(&self, peer_id: PeerId) -> Vec<ForumTopic> {
-        if self.topics_wanted(peer_id) {
+        if self.topics_wanted(peer_id) && !self.show_preloaded_topics(peer_id) {
             self.load_list(ServerList::Topics(peer_id), move |live| {
                 live.load_more_forum_topics(peer_id).map(drop)
             });
@@ -714,6 +714,27 @@ impl LiveSession {
                 s.peer(to_data_peer(peer_id))
                     .is_some_and(|p| !p.as_channel().is_some_and(tg_data::Channel::is_forum))
             })
+    }
+
+    /// Shows the topics the session asked for to count them in the chat list, instead of asking
+    /// again. `false`: there are none, or the list starts again from its top.
+    fn show_preloaded_topics(&self, peer_id: PeerId) -> bool {
+        let list = ServerList::Topics(peer_id);
+        if list_pages::waits_for_restart(&sections_state_for(self), list) {
+            return false;
+        }
+        let pages = read_session(self, |s| {
+            s.forum(to_data_peer(peer_id))
+                .filter(|f| f.all_loaded || f.offset != tg_data::ForumOffsets::default())
+                .filter(|f| !f.topics.is_empty())
+                .map(|f| (!f.all_loaded).then_some(f.total_count))
+        });
+        let Some(rest) = pages else {
+            return false;
+        };
+        self.note_page(list, rest);
+        self.sync_forum_topics_cache(peer_id, now_unix_i32());
+        true
     }
 
     fn known_topics(&self, peer_id: PeerId) -> Vec<ForumTopic> {
@@ -765,12 +786,12 @@ impl LiveSession {
                     let Some(request) = forum_topics_request(&mut session, data_peer, None) else {
                         break None;
                     };
-                    let asked_from = session.ensure_forum(data_peer).offset;
+                    let asked_for = session.ensure_forum(data_peer).next_page();
                     drop(session);
                     let answer = rpc.invoke(&request).await;
                     let mut session = session_arc.write().await;
                     // The list starts again from its top: this page is not the next one any more.
-                    if session.ensure_forum(data_peer).offset != asked_from
+                    if session.ensure_forum(data_peer).next_page() != asked_for
                         || list_pages::waits_for_restart(&sections, list)
                     {
                         continue;
@@ -2023,32 +2044,40 @@ impl LiveSession {
         list.iter().find(|m| m.id == msg_id).cloned()
     }
 
-    /// Sends a scheduled message now via `messages.sendScheduledMessages`, in the background.
-    /// Returns it as it stays in its list until the server answered. Its place among the messages
+    /// Sends a scheduled message, or all parts of a scheduled album in one request, now via
+    /// `messages.sendScheduledMessages`, in the background. Returns the first one as it stays in its list until the server answered. Its place among the messages
     /// of the chat is that of the click.
     pub fn send_scheduled_now_live(
         &self,
         peer_id: PeerId,
-        msg_id: MsgId,
+        msg_ids: &[MsgId],
     ) -> Result<HistoryMessage, String> {
         let Some(peer) = input_peer(self, peer_id) else {
             return Err("Peer not found in session.".to_owned());
         };
-        let Some(mut message) = self.cached_scheduled(peer_id, msg_id) else {
+        let Some((msg_id, mut message)) = msg_ids
+            .first()
+            .and_then(|&id| Some((id, self.cached_scheduled(peer_id, id)?)))
+        else {
             return Err("Scheduled message not found.".to_owned());
         };
-        self.queue_scheduled_work(peer_id, msg_id, Edit::SendNow, |live, edit| {
-            let request = tl_fns::messages::SendScheduledMessages {
-                peer,
-                id: vec![msg_id.0],
-            };
-            let request = LaneRequest::SendScheduled(Box::new(request));
-            let turns = &live.submits.turns;
-            let (turn, answer) = turns.enter(|| live.runtime().queue_request(request));
-            live.note_edit(peer_id, msg_id, edit, async move {
-                (turn, answer.await.map(Some).map_err(|e| e.to_string()))
-            });
-        });
+        self.queue_scheduled_work(
+            peer_id,
+            msg_id,
+            Edit::SendNow(msg_ids.to_vec()),
+            |live, edit| {
+                let request = tl_fns::messages::SendScheduledMessages {
+                    peer,
+                    id: msg_ids.iter().map(|id| id.0).collect(),
+                };
+                let request = LaneRequest::SendScheduled(Box::new(request));
+                let turns = &live.submits.turns;
+                let (turn, answer) = turns.enter(|| live.runtime().queue_request(request));
+                live.note_edit(peer_id, msg_id, edit, async move {
+                    (turn, answer.await.map(Some).map_err(|e| e.to_string()))
+                });
+            },
+        );
         message.is_sending = true;
         Ok(message)
     }
@@ -3241,14 +3270,23 @@ impl LiveSession {
                 });
 
             let reply_to = self.reply_at_home(to_data_peer(target_peer), reply_to);
+            let page = effective.as_ref().filter(|d| !d.no_webpage);
+            let page = page.and_then(|d| d.page.as_ref());
             let req = tl_fns::messages::SaveDraft {
                 no_webpage,
-                invert_media: false,
+                invert_media: page.is_some_and(|page| page.above),
                 reply_to,
                 peer: tl_peer,
                 message,
                 entities: tl_entities,
-                media: None,
+                media: page.map(|page| {
+                    tl_enums::InputMedia::WebPage(tl_types::InputMediaWebPage {
+                        force_large_media: page.large == Some(true),
+                        force_small_media: page.large == Some(false),
+                        optional: !page.manual,
+                        url: page.url.clone(),
+                    })
+                }),
                 effect: None,
                 suggested_post: effective
                     .as_ref()
@@ -3430,6 +3468,8 @@ impl LiveSession {
                 && saved.text.text == draft.text.text
                 && saved.reply_to == draft.reply_to
                 && saved.suggest == draft.suggest
+                && saved.no_webpage == draft.no_webpage
+                && chosen_page(&saved) == chosen_page(&draft)
             {
                 return Some(saved);
             }
@@ -3485,6 +3525,7 @@ impl LiveSession {
                 text: request.text,
                 reply_to: request.reply_to,
                 reply_quote: request.reply_quote,
+                no_webpage: request.no_webpage,
                 suggest: request.suggest,
                 ..SentContent::default()
             },
@@ -4279,6 +4320,18 @@ fn apply_draft_update_to_section_caches(
                     reply_to,
                     reply_quote,
                     no_webpage: dm.no_webpage,
+                    page: match &dm.media {
+                        Some(tl_enums::InputMedia::WebPage(page)) => draft_page(&WebPageDraft {
+                            url: page.url.clone(),
+                            force_large_media: page.force_large_media,
+                            force_small_media: page.force_small_media,
+                            invert: dm.invert_media,
+                            manual: !page.optional,
+                            removed: dm.no_webpage,
+                            ..WebPageDraft::default()
+                        }),
+                        _ => None,
+                    },
                     suggest: dm
                         .suggested_post
                         .as_ref()
@@ -4829,6 +4882,55 @@ fn sort_saved_sublists(sublists: &mut [SavedSublist], pinned_order: Option<&[Pee
             })
             .then_with(|| b.last_date_unix.cmp(&a.last_date_unix))
     });
+}
+
+/// A page came later than its messages: topics, comments, saved chats, direct messages and
+/// scheduled messages take the card, and the answers to them the picture.
+pub(crate) async fn web_page_changed(session: &Arc<RwLock<Session>>, page_id: tg_data::WebPageId) {
+    let Some(state) = known_sections_state(session) else {
+        return;
+    };
+    let session = session.read().await;
+    let holders = session.messages_with_web_page(page_id);
+    let answers = session.answers_to(&holders);
+    let take = |shown: &mut HistoryMessage| {
+        let id = DataFullMsgId::new(to_data_peer(shown.peer_id), to_data_msg(shown.id));
+        let (holds, answers) = (holders.contains(&id), answers.contains(&id));
+        if !holds && !answers {
+            return;
+        }
+        let Some(now) = session.message(id) else {
+            return;
+        };
+        let now = message_to_history_message(&session, now);
+        if holds {
+            shown.extra.link_preview = now.extra.link_preview;
+        }
+        if answers {
+            shown.reply = now.reply;
+        }
+    };
+    let Ok(mut guard) = state.lock() else {
+        return;
+    };
+    let state = &mut *guard;
+    let comments = state.discussion_threads.values_mut();
+    let comments = comments.flat_map(|meta| meta.root_post.iter_mut().chain(&mut meta.comments));
+    let topics = state.topic_messages.values_mut().flatten();
+    let saved = state.saved_sublist_messages.values_mut().flatten();
+    let direct = state.pages.direct.values_mut().flatten();
+    let everywhere = topics.chain(comments).chain(saved).chain(direct);
+    everywhere.for_each(take);
+    for (&peer, list) in &mut state.scheduled_messages {
+        for message in session.scheduled_messages().list(to_data_peer(peer)) {
+            if message.web_page().is_some_and(|page| page.id == page_id) {
+                let now = scheduled_history_message_from_data(&session, message);
+                if let Some(shown) = list.iter_mut().find(|shown| shown.id == now.id) {
+                    shown.extra.link_preview = now.extra.link_preview;
+                }
+            }
+        }
+    }
 }
 
 fn scheduled_history_message_from_data(session: &Session, dm: &tg_data::Message) -> HistoryMessage {
@@ -5591,9 +5693,19 @@ pub(crate) fn draft_to_data(
             quote_offset: d.reply_quote.as_ref().map(|q| q.offset_utf16),
             ..ReplyInfo::default()
         }),
-        webpage: WebPageDraft {
-            removed: d.no_webpage,
-            ..WebPageDraft::default()
+        webpage: match d.page.clone().filter(|_| !d.no_webpage) {
+            Some(page) => WebPageDraft {
+                url: page.url,
+                force_large_media: page.large == Some(true),
+                force_small_media: page.large == Some(false),
+                invert: page.above,
+                manual: page.manual,
+                ..WebPageDraft::default()
+            },
+            None => WebPageDraft {
+                removed: d.no_webpage,
+                ..WebPageDraft::default()
+            },
         },
         suggest: d
             .suggest
@@ -5602,6 +5714,25 @@ pub(crate) fn draft_to_data(
         maybe_sent,
         ..Draft::default()
     }
+}
+
+fn draft_page(page: &WebPageDraft) -> Option<DraftPage> {
+    let large = match (page.force_large_media, page.force_small_media) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
+    (!page.removed && !page.url.is_empty()).then(|| DraftPage {
+        url: page.url.clone(),
+        large,
+        above: page.invert,
+        manual: page.manual,
+    })
+}
+
+/// The page somebody chose for `draft`; one that came by itself is no difference.
+fn chosen_page(draft: &RichThreadDraft) -> Option<&DraftPage> {
+    draft.page.as_ref().filter(|page| page.manual)
 }
 
 /// The other way round.
@@ -5619,6 +5750,7 @@ pub(crate) fn draft_from_data(session: &Session, peer: DataPeerId, d: &Draft) ->
             })
         }),
         no_webpage: d.webpage.removed,
+        page: draft_page(&d.webpage),
         suggest: d.suggest.as_ref().map(crate::convert::draft_suggest_to_ui),
     }
 }

@@ -508,127 +508,7 @@ impl EmojiSetsManager {
             );
             ui.add_space(6.0);
 
-            for set in &EMOJI_SETS {
-                let state = self.state_for(set.id);
-                let row_h = 56.0;
-                let row_w = ui.available_width().max(260.0);
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
-                let clickable = matches!(
-                    state,
-                    EmojiSetState::Ready
-                        | EmojiSetState::Available { .. }
-                        | EmojiSetState::Failed(_)
-                );
-                if resp.hovered() && clickable {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                let bg = if resp.hovered() && clickable {
-                    palette.window_bg_over
-                } else {
-                    palette.window_bg
-                };
-                ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
-
-                // 2x2 emoji preview tile (`Row::paintPreview`).
-                let preview_rect = Rect::from_min_size(
-                    Pos2::new(rect.left() + 12.0, rect.center().y - 20.0),
-                    Vec2::splat(40.0),
-                );
-                ui.painter().rect_filled(
-                    preview_rect,
-                    CornerRadius::same(8),
-                    palette.window_bg_over,
-                );
-                for (i, glyph) in set.sample_glyphs.iter().enumerate() {
-                    let gx = preview_rect.left() + 10.0 + (i % 2) as f32 * 20.0;
-                    let gy = preview_rect.top() + 10.0 + (i / 2) as f32 * 20.0;
-                    ui.painter().text(
-                        Pos2::new(gx, gy),
-                        Align2::CENTER_CENTER,
-                        *glyph,
-                        FontId::proportional(14.0),
-                        palette.window_fg,
-                    );
-                }
-
-                // Set title + status subtitle (`Row::setupLabels`).
-                let text_x = preview_rect.right() + 12.0;
-                ui.painter().text(
-                    Pos2::new(text_x, rect.top() + 12.0),
-                    Align2::LEFT_TOP,
-                    set.name,
-                    FontId::proportional(14.0),
-                    palette.window_bold_fg,
-                );
-                let status_col = match state {
-                    EmojiSetState::Active => palette.window_active_text_fg,
-                    EmojiSetState::Failed(_) => Color32::from_rgb(0xD9, 0x48, 0x48),
-                    _ => palette.window_sub_text_fg,
-                };
-                ui.painter().text(
-                    Pos2::new(text_x, rect.top() + 32.0),
-                    Align2::LEFT_TOP,
-                    state.description(),
-                    FontId::proportional(12.0),
-                    status_col,
-                );
-
-                // Right radio / radial progress indicator (`Row::paintRadio`).
-                let radio_center = Pos2::new(rect.right() - 24.0, rect.center().y);
-                let radio_r = 9.0;
-                let active_stroke = match state {
-                    EmojiSetState::Active | EmojiSetState::Loading { .. } => {
-                        palette.window_bg_active
-                    }
-                    _ => palette.window_sub_text_fg,
-                };
-                ui.painter()
-                    .circle_stroke(radio_center, radio_r, Stroke::new(2.0, active_stroke));
-                match state {
-                    EmojiSetState::Active => {
-                        ui.painter()
-                            .circle_filled(radio_center, 4.5, palette.window_bg_active);
-                    }
-                    EmojiSetState::Loading { .. } => {
-                        let frac = state.progress().max(0.15) as f32;
-                        let segments = 16usize;
-                        let count = ((segments as f32 * frac).ceil() as usize).max(2);
-                        let mut pts = Vec::with_capacity(count + 1);
-                        for step in 0..=count {
-                            let angle = -std::f32::consts::FRAC_PI_2
-                                + (step as f32 / segments as f32) * std::f32::consts::TAU;
-                            pts.push(Pos2::new(
-                                radio_center.x + angle.cos() * (radio_r - 2.0),
-                                radio_center.y + angle.sin() * (radio_r - 2.0),
-                            ));
-                        }
-                        ui.painter().add(egui::Shape::line(
-                            pts,
-                            Stroke::new(2.2, palette.window_bg_active),
-                        ));
-                    }
-                    _ => {}
-                }
-
-                resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::RadioButton,
-                        matches!(state, EmojiSetState::Active),
-                        set.name.to_owned(),
-                    )
-                });
-
-                if resp.clicked() && clickable {
-                    if self.is_set_ready(set.id) {
-                        if self.switch_to_set(set.id) {
-                            action = Some(ManageEmojiSetsAction::Switched(set.id));
-                        }
-                    } else {
-                        self.begin_loading(set.id, 0, set.size_bytes);
-                        action = Some(ManageEmojiSetsAction::DownloadAndSwitch(set.id));
-                    }
-                }
-            }
+            action = self.show_sets(ui, palette);
 
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -637,6 +517,126 @@ impl EmojiSetsManager {
                 }
             });
         });
+        action
+    }
+
+    /// The rows of the sets, without a title and a button.
+    pub fn show_sets(&mut self, ui: &mut Ui, palette: &Palette) -> Option<ManageEmojiSetsAction> {
+        let mut action = None;
+        for set in &EMOJI_SETS {
+            let state = self.state_for(set.id);
+            let row_h = 56.0;
+            let row_w = ui.available_width().max(260.0);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+            let clickable = matches!(
+                state,
+                EmojiSetState::Ready | EmojiSetState::Available { .. } | EmojiSetState::Failed(_)
+            );
+            if resp.hovered() && clickable {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let bg = if resp.hovered() && clickable {
+                palette.window_bg_over
+            } else {
+                palette.window_bg
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+
+            // 2x2 emoji preview tile (`Row::paintPreview`).
+            let preview_rect = Rect::from_min_size(
+                Pos2::new(rect.left() + 12.0, rect.center().y - 20.0),
+                Vec2::splat(40.0),
+            );
+            ui.painter()
+                .rect_filled(preview_rect, CornerRadius::same(8), palette.window_bg_over);
+            for (i, glyph) in set.sample_glyphs.iter().enumerate() {
+                let gx = preview_rect.left() + 10.0 + (i % 2) as f32 * 20.0;
+                let gy = preview_rect.top() + 10.0 + (i / 2) as f32 * 20.0;
+                ui.painter().text(
+                    Pos2::new(gx, gy),
+                    Align2::CENTER_CENTER,
+                    *glyph,
+                    FontId::proportional(14.0),
+                    palette.window_fg,
+                );
+            }
+
+            // Set title + status subtitle (`Row::setupLabels`).
+            let text_x = preview_rect.right() + 12.0;
+            ui.painter().text(
+                Pos2::new(text_x, rect.top() + 12.0),
+                Align2::LEFT_TOP,
+                set.name,
+                FontId::proportional(14.0),
+                palette.window_bold_fg,
+            );
+            let status_col = match state {
+                EmojiSetState::Active => palette.window_active_text_fg,
+                EmojiSetState::Failed(_) => Color32::from_rgb(0xD9, 0x48, 0x48),
+                _ => palette.window_sub_text_fg,
+            };
+            ui.painter().text(
+                Pos2::new(text_x, rect.top() + 32.0),
+                Align2::LEFT_TOP,
+                state.description(),
+                FontId::proportional(12.0),
+                status_col,
+            );
+
+            // Right radio / radial progress indicator (`Row::paintRadio`).
+            let radio_center = Pos2::new(rect.right() - 24.0, rect.center().y);
+            let radio_r = 9.0;
+            let active_stroke = match state {
+                EmojiSetState::Active | EmojiSetState::Loading { .. } => palette.window_bg_active,
+                _ => palette.window_sub_text_fg,
+            };
+            ui.painter()
+                .circle_stroke(radio_center, radio_r, Stroke::new(2.0, active_stroke));
+            match state {
+                EmojiSetState::Active => {
+                    ui.painter()
+                        .circle_filled(radio_center, 4.5, palette.window_bg_active);
+                }
+                EmojiSetState::Loading { .. } => {
+                    let frac = state.progress().max(0.15) as f32;
+                    let segments = 16usize;
+                    let count = ((segments as f32 * frac).ceil() as usize).max(2);
+                    let mut pts = Vec::with_capacity(count + 1);
+                    for step in 0..=count {
+                        let angle = -std::f32::consts::FRAC_PI_2
+                            + (step as f32 / segments as f32) * std::f32::consts::TAU;
+                        pts.push(Pos2::new(
+                            radio_center.x + angle.cos() * (radio_r - 2.0),
+                            radio_center.y + angle.sin() * (radio_r - 2.0),
+                        ));
+                    }
+                    ui.painter().add(egui::Shape::line(
+                        pts,
+                        Stroke::new(2.2, palette.window_bg_active),
+                    ));
+                }
+                _ => {}
+            }
+
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::RadioButton,
+                    matches!(state, EmojiSetState::Active),
+                    set.name.to_owned(),
+                )
+            });
+
+            if resp.clicked() && clickable {
+                if self.is_set_ready(set.id) {
+                    if self.switch_to_set(set.id) {
+                        action = Some(ManageEmojiSetsAction::Switched(set.id));
+                    }
+                } else {
+                    self.begin_loading(set.id, 0, set.size_bytes);
+                    action = Some(ManageEmojiSetsAction::DownloadAndSwitch(set.id));
+                }
+            }
+        }
         action
     }
 }

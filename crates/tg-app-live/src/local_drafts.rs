@@ -496,8 +496,12 @@ fn to_stored(session: &Session, peer: DataPeerId, key: DraftKey, draft: &Draft) 
         }),
         reply_msg_id: reply.and_then(|r| r.reply_to_msg_id).map_or(0, |id| id.0),
         webpage: StoredWebPageDraft {
+            url: draft.webpage.url.clone(),
+            force_large_media: draft.webpage.force_large_media,
+            force_small_media: draft.webpage.force_small_media,
+            invert: draft.webpage.invert,
+            manual: draft.webpage.manual,
             removed: draft.webpage.removed,
-            ..StoredWebPageDraft::default()
         },
         reply_details: reply
             .and_then(|r| {
@@ -575,6 +579,11 @@ fn from_stored(session: &Session, peer: DataPeerId, stored: &StoredDraft) -> Dra
             ..ReplyInfo::default()
         }),
         webpage: WebPageDraft {
+            url: stored.webpage.url.clone(),
+            force_large_media: stored.webpage.force_large_media,
+            force_small_media: stored.webpage.force_small_media,
+            invert: stored.webpage.invert,
+            manual: stored.webpage.manual,
             removed: stored.webpage.removed,
             ..WebPageDraft::default()
         },

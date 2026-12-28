@@ -483,6 +483,7 @@ impl HistoryWidget {
             open.list
                 .media_runtime_mut()
                 .hand_audio_to(self.inner.media_runtime_mut());
+            self.inner.show_what_plays();
             backend.set_place_open(open.place, false);
             // The buttons of this list are gone; those of the chat still wait for their answers.
             self.pending_callbacks = std::mem::take(&mut self.chat_callbacks);
@@ -729,6 +730,7 @@ impl HistoryWidget {
         Some(HistoryAction::ForwardMessages {
             from_peer: info.summary.id,
             msg_ids,
+            options: Default::default(),
         })
     }
 
@@ -762,7 +764,7 @@ impl HistoryWidget {
                     tg_ui::entity_link::EntityLink::Hashtag(tag)
                     | tg_ui::entity_link::EntityLink::Cashtag(tag),
                 ..
-            } => {
+            } if tg_ui::entity_link::EntityLink::split_tag(&tag).is_none() => {
                 // The search is a part of the chat (`Controller::searchInChat`).
                 self.active_section = None;
                 self.monoforum_active = None;
@@ -804,7 +806,8 @@ impl HistoryWidget {
         let peer_id = place.thread.peer_id();
         match event {
             InnerEvent::SendScheduledNow(msg_id) => {
-                match backend.send_scheduled_now(peer_id, msg_id) {
+                let ids = self.list().with_album(msg_id);
+                match backend.send_scheduled_album_now(peer_id, &ids) {
                     // Still being sent: the note comes with the server's answer.
                     Ok(message) if message.is_sending => {}
                     Ok(_) => self.show_toast("Scheduled message sent immediately", now_secs),
@@ -826,6 +829,7 @@ impl HistoryWidget {
                 self.show_toast("This can be opened once the message is sent.", now_secs);
             }
             InnerEvent::Delete(_)
+            | InnerEvent::StopUpload(_)
             | InnerEvent::Copied(_)
             | InnerEvent::CopiedRich { .. }
             | InnerEvent::CopyRestricted(_)
@@ -834,7 +838,9 @@ impl HistoryWidget {
             | InnerEvent::OpenPeer(_)
             | InnerEvent::OpenStickerSet(_)
             | InnerEvent::EntityLink {
-                link: tg_ui::entity_link::EntityLink::MentionName(_),
+                link:
+                    tg_ui::entity_link::EntityLink::MentionName(_)
+                    | tg_ui::entity_link::EntityLink::InlineBot(_),
                 ..
             } => return PlaceEvent::Other(event),
             _ => {}

@@ -13,3 +13,4 @@ mod unread_counts;
 mod unread_overflow;
 mod updates_fsm;
 mod updates_resilience;
+mod web_pages;

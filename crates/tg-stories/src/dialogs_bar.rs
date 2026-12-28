@@ -194,6 +194,36 @@ pub fn build_dialog_stories_content(
     DialogStoriesContent { elements, total }
 }
 
+impl DialogStoriesContent {
+    /// Puts the own story in front of the others. Who has none and may post one gets a place
+    /// there that posts it (`Content::placeMyStoryFirst` in `dialogs_stories_content.h`).
+    pub fn place_my_story_first(&mut self, self_id: PeerId, can_post: bool, name: String) {
+        if self.elements.is_empty() {
+            return;
+        }
+        if let Some(at) = self.elements.iter().position(|e| e.mine) {
+            self.elements[..=at].rotate_right(1);
+        } else if can_post {
+            self.elements.insert(
+                0,
+                DialogStoryElement {
+                    id: self_id.raw(),
+                    name,
+                    count: 0,
+                    unread_count: 0,
+                    has_video_stream: false,
+                    skip_small: true,
+                    mine: true,
+                    mine_unread: false,
+                    uploading: false,
+                    upload_failed: false,
+                    upload_progress: 0,
+                },
+            );
+        }
+    }
+}
+
 /// Builds the top-bar mini-strip of up to `SHOWN_LAST_COUNT` (3) most recent active stories
 /// for a single peer (`LastForPeer` in `dialogs_stories_content.cpp:175-280`).
 pub fn build_last_for_peer(store: &StoriesStore, peer_id: PeerId) -> DialogStoriesContent {

@@ -32,6 +32,7 @@ use tg_video::RangeLoader;
 use tracing::{debug, warn};
 
 use crate::bridge::{LiveBridgeState, LiveRuntimeBridge};
+use crate::convert::exception_ref;
 use crate::convert::{
     all_chats_dialog_folder, all_chats_folder_unread, app_unread_badge_state,
     chat_filter_to_dialog_folder, chat_filter_to_settings_folder, dialog_entry_from_session,
@@ -66,7 +67,7 @@ use tg_app_core::dialogs::backend::{
 use tg_app_core::history::backend::ListState;
 use tg_app_core::history::backend::{
     AvailableMessageEffect, AvailableReactionItem, DraftMessage, HistoryBackend, HistoryLiveUpdate,
-    HistoryMessage, HistoryPeerInfo, HistorySlice, Loadable, MediaUploadStatus,
+    HistoryMessage, HistoryPeerInfo, HistorySlice, Loadable, MediaUploadStatus, MessageDownload,
     MessageReactionsPage, PinnedMessageSummary, PollVotesPage, ReactionCounter,
     SavedReactionTagItem, SendMessageExtended, SendMessageRequest, ThreadDraft, TypingAction,
 };
@@ -78,7 +79,9 @@ use tg_app_core::history::sections_model::{
     AdminLogAdmin, AdminLogEntry, AdminLogFilter, CreatePollRequest, ForumTopic, ForwardOptions,
     SavedSublist, ScheduleTarget, ThreadKey,
 };
-use tg_app_core::history::sections_model::{LinkPreviewData, SendAsPeer, SlowModeState};
+use tg_app_core::history::sections_model::{
+    LinkPreviewAnswer, LinkPreviewData, SendAsPeer, SlowModeState,
+};
 use tg_app_core::info::backend::{
     CommonGroupEntry, CreateChannelRequest, CreateGroupRequest, InfoBackend, LanguageEntry,
     MediaItem as InfoMediaItem, MemberEntry, PeerProfile as InfoPeerProfile, ReportReason,
@@ -95,7 +98,7 @@ use tg_app_core::session_api::LinkQuestion;
 use tg_app_core::settings::backend::{
     ActiveSession, AutoDownloadSettings, Birthday as SettingsBirthday,
     ChatFolder as SettingsChatFolder, CloudPasswordError, CloudPasswordResetOutcome,
-    CloudPasswordState, ExportRequest, GlobalPrivacySettings, LocalStorageStats,
+    CloudPasswordState, ExportRequest, GlobalPrivacySettings, LocalStorageStats, MessagePrices,
     NotificationEventsSettings, NotifyScope, PeerRef, PrivacyKey, PrivacyRule, ProfileInfo,
     ProfilePhotoUpload, ProxyCheckStatus, SavedRingtone, ScopeNotifySettings, SettingsBackend,
     SettingsJob, SettingsQueue, SettingsRead, StickerSetInfo, SuggestedFolder, UsernameStatus,
@@ -147,7 +150,6 @@ pub(super) struct LiveSessionCache {
     privacy_rules: BTreeMap<PrivacyKey, PrivacyRule>,
     pub(super) global_privacy_loaded: bool,
     pub(super) global_privacy: GlobalPrivacySettings,
-    pub(super) global_privacy_extra: Option<crate::settings_sync::GlobalPrivacyExtra>,
     pub(super) account_ttl_loaded: bool,
     pub(super) account_ttl_days: i32,
     pub(super) sessions_loaded: bool,
@@ -157,6 +159,10 @@ pub(super) struct LiveSessionCache {
     pub(super) blocked_peers: Vec<PeerRef>,
     pub(super) cloud_password_loaded: bool,
     pub(super) own_profile_loaded: bool,
+    /// People who do not see the profile photo see another one (`UserFull::fallback_photo`).
+    pub(super) public_photo: bool,
+    /// What a message to the account can cost, from the config of the server.
+    pub(super) message_prices: MessagePrices,
     /// Devices that are being logged out.
     ending_sessions: HashSet<u64>,
     /// How many times the notifications of new contacts and of reactions were changed.
@@ -245,7 +251,6 @@ impl LiveSessionCache {
             privacy_rules: BTreeMap::new(),
             global_privacy_loaded: false,
             global_privacy: GlobalPrivacySettings::default(),
-            global_privacy_extra: None,
             account_ttl_loaded: false,
             account_ttl_days: 180,
             sessions_loaded: false,
@@ -255,6 +260,8 @@ impl LiveSessionCache {
             blocked_peers: Vec::new(),
             cloud_password_loaded: false,
             own_profile_loaded: false,
+            public_photo: false,
+            message_prices: MessagePrices::default(),
             ending_sessions: HashSet::new(),
             notify_events_changes: (0, 0),
             cloud_password: CloudPasswordState::default(),
@@ -896,7 +903,6 @@ impl LiveSession {
         if let Ok(mut c) = self.cache.lock() {
             c.privacy_loaded.clear();
             c.global_privacy_loaded = false;
-            c.global_privacy_extra = None;
             c.account_ttl_loaded = false;
             c.sessions_loaded = false;
             c.blocked_loaded = false;
@@ -1735,13 +1741,15 @@ impl LiveSession {
             self.invoke_rpc(tl_fns::account::GetPrivacy {
                 key: privacy_key_to_tl(key),
             })?;
-        self.write_session(|s| apply_tl_users_and_chats(s, &resp.users, &resp.chats));
+        let rule = self.write_session(|s| {
+            apply_tl_users_and_chats(s, &resp.users, &resp.chats);
+            privacy_rules_from_tl(&resp.rules, s)
+        });
         if let Ok(mut c) = self.cache.lock()
             && c.settings_reads.is_current(ticket)
         {
             c.privacy_loaded.insert(key);
-            c.privacy_rules
-                .insert(key, privacy_rules_from_tl(&resp.rules));
+            c.privacy_rules.insert(key, rule);
         }
         Ok(())
     }
@@ -2301,6 +2309,12 @@ impl DialogsBackend for LiveSession {
         self.bridge.state().dialogs_version()
     }
 
+    /// Every answer to a search ends with a change of all views, and so does a retry that is due
+    /// (`list_loads.rs`, `sticker_searches.rs`).
+    fn search_version(&self) -> u64 {
+        self.bridge.state().dialogs_version()
+    }
+
     fn dialog_slice(&self, list: DialogListQuery, offset: usize, limit: usize) -> DialogSlice {
         match list {
             DialogListQuery::Filter(_) => self.ensure_dialogs_loaded(MAIN_FOLDER_ID),
@@ -2368,6 +2382,32 @@ impl DialogsBackend for LiveSession {
         let past_loaded = offset.saturating_add(limit) >= slice.total;
         self.request_more_dialogs(matches!(list, DialogListQuery::Archive) && past_loaded);
         slice
+    }
+
+    fn first_unread_channel(
+        &self,
+        list: DialogListQuery,
+        shown: &dyn Fn(PeerId) -> bool,
+    ) -> Option<DialogItem> {
+        let unread: Vec<PeerId> = self.read_session(|s| {
+            let keys = match list {
+                DialogListQuery::Archive => s.archive_dialogs(),
+                DialogListQuery::Filter(FilterId::ALL) => s.main_dialogs(),
+                DialogListQuery::Filter(folder) => s.filter_dialogs(folder.0).unwrap_or(&[]),
+            };
+            let channels = keys.iter().filter_map(|key| match key {
+                DialogKey::History(peer) => Some(*peer),
+                _ => None,
+            });
+            let channels = channels.filter(|&peer| {
+                let channel = s.peer(peer).and_then(Peer::as_channel);
+                channel.is_some_and(tg_data::Channel::is_broadcast)
+                    && s.chat_list_badges_state(peer).unread_counter > 0
+            });
+            channels.map(from_data_peer).collect()
+        });
+        let next = unread.into_iter().find(|&peer| shown(peer))?;
+        self.dialog_by_peer(next)
     }
 
     fn is_peer_blocked(&self, peer_id: PeerId) -> bool {
@@ -2446,12 +2486,8 @@ impl DialogsBackend for LiveSession {
                     let DialogKey::History(pid) = k else {
                         return None;
                     };
-                    let h = s.history(pid)?;
-                    if h.unread_count.unwrap_or(0) > 0 || h.unread_mark {
-                        Some(from_data_peer(pid))
-                    } else {
-                        None
-                    }
+                    let unread = s.chat_list_badges_state(pid).unread;
+                    unread.then(|| from_data_peer(pid))
                 })
                 .collect()
         });
@@ -2462,7 +2498,6 @@ impl DialogsBackend for LiveSession {
 
     fn archive_summary(&self) -> Option<ArchiveSummary> {
         let collapsed = self.archive_collapsed();
-        let now = now_unix_i32();
         self.read_session(|s| {
             let peers: Vec<DataPeerId> = s
                 .archive_dialogs()
@@ -2477,29 +2512,17 @@ impl DialogsBackend for LiveSession {
             if peers.is_empty() {
                 return None;
             }
-            let mut unread_count: u32 = 0;
-            let mut all_muted = true;
-            let mut preview_titles = Vec::new();
-            for &pid in &peers {
-                if preview_titles.len() < 4 {
-                    preview_titles.push(peer_display_title(s, pid));
-                }
-                if let Some(h) = s.history(pid) {
-                    let u = h.unread_count.unwrap_or(0).max(0) as u32;
-                    if u > 0 || h.unread_mark {
-                        unread_count = unread_count.saturating_add(u.max(1));
-                        let muted =
-                            h.muted || s.peer(pid).is_some_and(|p| p.common().notify.is_muted(now));
-                        if !muted {
-                            all_muted = false;
-                        }
-                    }
-                }
-            }
+            let preview_titles = peers
+                .iter()
+                .take(4)
+                .map(|&pid| peer_display_title(s, pid))
+                .collect();
+            // Unread chats, those in pages that are not here too (`Folder::chatListBadgesState`).
+            let badges = s.archive().badges_state(s.badge_settings());
             Some(ArchiveSummary {
                 chat_count: peers.len(),
-                unread_count,
-                all_muted,
+                unread_count: badges.unread_counter.max(0) as u32,
+                all_muted: badges.unread_muted,
                 preview_titles,
                 collapsed,
             })
@@ -2621,7 +2644,7 @@ impl DialogsBackend for LiveSession {
         if had_unread_mark {
             self.set_unread_mark(peer_id, false);
         }
-        if max_id.0 > 0 {
+        if !self.mark_topics_read(peer_id) && max_id.0 > 0 {
             HistoryBackend::mark_history_read(self, peer_id, from_data_msg(max_id));
         }
     }
@@ -2652,7 +2675,9 @@ impl DialogsBackend for LiveSession {
             .lock()
             .map(|c| c.recent_hashtags_list.clone())
             .unwrap_or_default();
-        crate::search_and_info::search_dialogs(self, request, &hashtags)
+        let results = crate::search_and_info::search_dialogs(self, request, &hashtags);
+        crate::peer_emoji_status::request_for_search(self, &results);
+        results
     }
 
     fn top_peers(&self) -> Vec<TopPeerItem> {
@@ -2708,18 +2733,21 @@ impl DialogsBackend for LiveSession {
             c.recent_search_peers.insert(0, peer_id);
             c.recent_search_peers.truncate(20);
         }
+        self.bridge.state().mark_views_changed();
     }
 
     fn remove_recent_search_peer(&mut self, peer_id: PeerId) {
         if let Ok(mut c) = self.cache.lock() {
             c.recent_search_peers.retain(|&p| p != peer_id);
         }
+        self.bridge.state().mark_views_changed();
     }
 
     fn clear_recent_search_peers(&mut self) {
         if let Ok(mut c) = self.cache.lock() {
             c.recent_search_peers.clear();
         }
+        self.bridge.state().mark_views_changed();
     }
 
     fn recent_hashtags(&self) -> Vec<String> {
@@ -2733,6 +2761,7 @@ impl DialogsBackend for LiveSession {
         if let Ok(mut c) = self.cache.lock() {
             c.recent_hashtags_list.retain(|t| t != tag);
         }
+        self.bridge.state().mark_views_changed();
     }
 
     fn search_tags(&self) -> Vec<SearchTagChip> {
@@ -2756,7 +2785,19 @@ impl DialogsBackend for LiveSession {
     }
 
     fn promo_data(&self) -> Option<tg_app_core::core_types::misc::PromoDataSnapshot> {
-        crate::suggestions::load_promo_data(self, &self.promo_state, now_unix_i32())
+        let mut promo =
+            crate::suggestions::load_promo_data(self, &self.promo_state, now_unix_i32())?;
+        // `suggestion_premium_offer.cpp`, `_premium_grace`, `_birthday_contacts`, `_low_credits_subs`.
+        let (possible, can_buy) =
+            self.read_session(|s| (s.premium_possible(), s.premium_can_buy()));
+        promo.pending_suggestions.retain(|key| match key.as_str() {
+            "PREMIUM_ANNUAL" | "PREMIUM_UPGRADE" | "PREMIUM_RESTORE" => possible,
+            "PREMIUM_GRACE" | "BIRTHDAY_CONTACTS_TODAY" | "STARS_SUBSCRIPTION_LOW_BALANCE" => {
+                can_buy
+            }
+            _ => true,
+        });
+        Some(promo)
     }
 
     fn dismiss_promo_suggestion(
@@ -2778,6 +2819,10 @@ impl DialogsBackend for LiveSession {
         force: bool,
     ) -> Result<Vec<tg_app_core::core_types::dto::contacts_extras::ContactBirthdayEntry>, String>
     {
+        // `BirthdayContactsSuggestion`: a gift is offered, so only where one can be bought.
+        if !self.read_session(Session::premium_can_buy) {
+            return Ok(Vec::new());
+        }
         crate::contacts_extras::contact_birthdays(self, force)
     }
 
@@ -2786,6 +2831,9 @@ impl DialogsBackend for LiveSession {
     ) -> Option<
         Result<Vec<tg_app_core::core_types::dto::contacts_extras::ContactBirthdayEntry>, String>,
     > {
+        if !self.read_session(Session::premium_can_buy) {
+            return None;
+        }
         crate::contacts_extras::poll_contact_birthdays(self)
     }
 
@@ -2954,6 +3002,7 @@ impl LiveSession {
         crate::dice_pack::attach_and_prefetch_dice_lottie(self, &mut slice.messages);
         crate::reply_targets::attach_reply_targets(self, &mut slice.messages);
         crate::custom_emoji_loader::request_for_messages(self, &slice.messages);
+        crate::animated_emoji::request_for_messages(self, &slice.messages);
         if slice.loaded_at_bottom {
             crate::chat_l233::append_streamed_drafts_to_slice(self, peer_id, &mut slice.messages);
         }
@@ -3001,6 +3050,7 @@ impl LiveSession {
         crate::dice_pack::attach_and_prefetch_dice_lottie(self, &mut slice.messages);
         crate::reply_targets::attach_reply_targets(self, &mut slice.messages);
         crate::custom_emoji_loader::request_for_messages(self, &slice.messages);
+        crate::animated_emoji::request_for_messages(self, &slice.messages);
         slice
     }
 
@@ -3054,6 +3104,7 @@ impl LiveSession {
         crate::dice_pack::attach_and_prefetch_dice_lottie(self, &mut slice.messages);
         crate::reply_targets::attach_reply_targets(self, &mut slice.messages);
         crate::custom_emoji_loader::request_for_messages(self, &slice.messages);
+        crate::animated_emoji::request_for_messages(self, &slice.messages);
         slice
     }
 
@@ -4555,7 +4606,15 @@ impl HistoryBackend for LiveSession {
         peer_id: PeerId,
         msg_id: MsgId,
     ) -> Result<HistoryMessage, String> {
-        self.send_scheduled_now_live(peer_id, msg_id)
+        self.send_scheduled_now_live(peer_id, &[msg_id])
+    }
+
+    fn send_scheduled_album_now(
+        &mut self,
+        peer_id: PeerId,
+        msg_ids: &[MsgId],
+    ) -> Result<HistoryMessage, String> {
+        self.send_scheduled_now_live(peer_id, msg_ids)
     }
 
     fn reschedule_message(
@@ -4723,6 +4782,17 @@ impl HistoryBackend for LiveSession {
         self.read_session(|s| crate::exit_drafts::draft_of(s, s.message(id)?)?.reply_quote)
     }
 
+    fn unsent_without_preview(&self, peer_id: PeerId, msg_id: MsgId) -> bool {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        self.read_session(|s| {
+            let draft = s
+                .message(id)
+                .and_then(|m| crate::exit_drafts::draft_of(s, m));
+            draft.is_some_and(|draft| draft.no_webpage)
+        })
+    }
+
     fn forget_sent_draft(&mut self, thread: ThreadKey) {
         self.forget_sent_draft_live(thread);
     }
@@ -4800,7 +4870,27 @@ impl HistoryBackend for LiveSession {
     }
 
     fn resolve_link_preview(&self, url: &str) -> Option<LinkPreviewData> {
-        self.resolve_link_preview_live(url)
+        match self.link_page_live(url) {
+            LinkPreviewAnswer::Page(page) => Some(page.shown),
+            _ => None,
+        }
+    }
+
+    fn known_message(&self, peer_id: PeerId, msg_id: MsgId) -> Option<HistoryMessage> {
+        let (peer_id, msg_id) = self.home(peer_id, msg_id);
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        self.read_session(|session| {
+            let message = session.message(id)?;
+            Some(crate::convert::message_to_history_message(session, message))
+        })
+    }
+
+    fn link_page(&self, url: &str) -> LinkPreviewAnswer {
+        self.link_page_live(url)
+    }
+
+    fn link_page_picture(&self, url: &str) -> tg_app_core::info::backend::SharedMediaThumb {
+        self.link_page_picture_live(url)
     }
 
     fn translate_message(
@@ -5032,6 +5122,10 @@ impl HistoryBackend for LiveSession {
     fn cancel_media_download(&self, peer_id: PeerId, msg_id: MsgId) {
         let (peer_id, msg_id) = self.home(peer_id, msg_id);
         crate::media_download::cancel(self, peer_id, msg_id);
+    }
+
+    fn message_downloads(&self, peer_id: PeerId, shown: &[MsgId]) -> Vec<MessageDownload> {
+        crate::media_download::running(self, peer_id, shown)
     }
 
     fn place_media_descriptor(
@@ -6031,6 +6125,18 @@ impl InfoBackend for LiveSession {
         message_ids: &[i32],
         comment: &str,
     ) -> Result<usize, String> {
+        let options = ForwardOptions::default();
+        self.forward_messages_with(from_peer, target_peers, message_ids, comment, options)
+    }
+
+    fn forward_messages_with(
+        &mut self,
+        from_peer: Option<PeerId>,
+        target_peers: &[PeerId],
+        message_ids: &[i32],
+        comment: &str,
+        options: ForwardOptions,
+    ) -> Result<usize, String> {
         let mut forwarded_count = 0usize;
         let ids: Vec<MsgId> = message_ids.iter().copied().map(MsgId).collect();
         if from_peer.is_none() && !ids.is_empty() {
@@ -6038,7 +6144,7 @@ impl InfoBackend for LiveSession {
         }
         for &target in target_peers {
             if let Some(src) = from_peer.filter(|_| !ids.is_empty()) {
-                HistoryBackend::forward_messages(self, src, &ids, target)?;
+                HistoryBackend::forward_messages_with_options(self, src, &ids, target, options)?;
                 forwarded_count += ids.len();
             }
             if !comment.trim().is_empty() {
@@ -7373,6 +7479,86 @@ impl SettingsBackend for LiveSession {
         })
     }
 
+    fn people_and_groups(&self) -> Vec<PeerRef> {
+        let now = now_unix_i32();
+        self.read_session(|s| {
+            let own = s.self_peer_id();
+            let mut ids = known_peer_ids(s);
+            let mut seen: std::collections::HashSet<_> = ids.iter().copied().collect();
+            // `contactsNoChatsList`.
+            let contacts = s.contacts().into_iter().map(|user| user.common.id);
+            ids.extend(contacts.filter(|id| seen.insert(*id)));
+            let peers = ids.into_iter().filter_map(|id| s.peer(id));
+            // `PrivacyExceptionsBoxController::createRow`.
+            let peers = peers.filter(|peer| match peer {
+                Peer::User(user) => {
+                    user.common.id != own && !user.is_verify_codes() && !user.is_replies_chat(false)
+                }
+                Peer::Chat(_) => true,
+                Peer::Channel(channel) => channel.is_megagroup(),
+            });
+            peers.map(|peer| exception_ref(peer, now)).collect()
+        })
+    }
+
+    fn people(&self, ids: &[i64]) -> Vec<PeerRef> {
+        let now = now_unix_i32();
+        self.read_session(|s| {
+            let peers = ids.iter().filter_map(|id| s.peer(DataPeerId(*id)));
+            peers.map(|peer| exception_ref(peer, now)).collect()
+        })
+    }
+
+    fn count_users(&self, peers: &[i64]) -> usize {
+        self.read_session(|s| {
+            let members = |id: &i64| match s.peer(DataPeerId(*id)) {
+                Some(Peer::Chat(chat)) => usize::try_from(chat.count).unwrap_or(0),
+                Some(Peer::Channel(group)) => usize::try_from(group.members_count).unwrap_or(0),
+                _ => 1,
+            };
+            peers.iter().map(members).sum()
+        })
+    }
+
+    fn am_premium(&self) -> bool {
+        self.read_session(|s| {
+            let own = s.peer(s.self_peer_id()).and_then(Peer::as_user);
+            own.is_some_and(tg_data::User::is_premium)
+        })
+    }
+
+    fn message_prices(&self) -> MessagePrices {
+        let cache = self.cache.lock();
+        cache.map_or_else(|_| MessagePrices::default(), |c| c.message_prices)
+    }
+
+    fn has_public_photo(&self) -> bool {
+        self.need_own_profile();
+        self.cache.lock().is_ok_and(|c| c.public_photo)
+    }
+
+    fn remove_public_photo(&mut self) -> Result<(), String> {
+        crate::settings_sync::clear_profile_photo_live(self, true)?;
+        if let Ok(mut c) = self.cache.lock() {
+            c.public_photo = false;
+        }
+        Ok(())
+    }
+
+    fn set_chats_ttl(&mut self, peers: &[i64], seconds: i32) -> Result<(), String> {
+        let seconds = u32::try_from(seconds).unwrap_or(0);
+        // One group that refuses does not keep the timer from the chats after it.
+        let mut done = Ok(());
+        for peer in peers {
+            done = done.and(crate::admin::set_auto_delete_ttl(
+                self,
+                PeerId(*peer),
+                seconds,
+            ));
+        }
+        done
+    }
+
     fn privacy_rules(&self) -> BTreeMap<PrivacyKey, PrivacyRule> {
         self.load_privacy_rules_if_needed(&PrivacyKey::ALL);
         let Ok(c) = self.cache.lock() else {
@@ -7404,10 +7590,10 @@ impl SettingsBackend for LiveSession {
         };
         match self.invoke_rpc(req) {
             Ok(tl_enums::account::PrivacyRules::PrivacyRules(resp)) => {
-                self.write_session(|s| {
+                let server_rule = self.write_session(|s| {
                     apply_tl_users_and_chats(s, &resp.users, &resp.chats);
+                    privacy_rules_from_tl(&resp.rules, s)
                 });
-                let server_rule = privacy_rules_from_tl(&resp.rules);
                 if let Ok(mut c) = self.cache.lock() {
                     c.settings_reads.invalidate(SettingsRead::Privacy(key));
                     c.privacy_loaded.insert(key);
@@ -8443,6 +8629,7 @@ impl MediaBackend for LiveSession {
         if let Ok(mut c) = self.cache.lock() {
             c.pending_chat_opens.push_back(PendingChatOpen {
                 peer_id: PeerId(peer_id),
+                topic_root_id: MsgId(0),
                 msg_id: MsgId(msg_id),
                 draft: None,
             });
@@ -8556,6 +8743,33 @@ impl MediaBackend for LiveSession {
 // 8. notifications::backend::NotifyBackend
 // ============================================================================
 
+impl LiveSession {
+    /// Where a click on the notification of `msg_id` opens its chat: at the message when it
+    /// mentions one, else at the first unread one, so that what was not seen is not read
+    /// (`Manager::openNotificationMessage`). The only unread message is the first one.
+    #[must_use]
+    pub fn notification_opens_at(&self, peer_id: PeerId, msg_id: MsgId) -> MsgId {
+        let peer = to_data_peer(peer_id);
+        let id = DataFullMsgId::new(peer, to_data_msg(msg_id));
+        let exactly = self.read_session(|s| {
+            let broadcast = s
+                .peer(peer)
+                .and_then(Peer::as_channel)
+                .is_some_and(|channel| !channel.is_megagroup());
+            let history = s.history(peer);
+            let alone = history.is_some_and(|h| h.unread_count.is_some_and(|count| count <= 1));
+            let message = s.message(id).filter(|_| !broadcast);
+            alone
+                || message.is_some_and(|m| m.is_outgoing() || (m.mentions_me() && !peer.is_user()))
+        });
+        if exactly {
+            msg_id
+        } else {
+            MsgId::SHOW_AT_UNREAD
+        }
+    }
+}
+
 impl NotifyBackend for LiveSession {
     fn poll_events(&mut self) -> Vec<IncomingNotifyEvent> {
         self.bridge.state().drain_notify_events()
@@ -8565,10 +8779,18 @@ impl NotifyBackend for LiveSession {
         &mut self,
         _session_id: u64,
         peer_id: PeerId,
-        _topic_root_id: MsgId,
+        topic_root_id: MsgId,
         max_msg_id: MsgId,
     ) {
-        HistoryBackend::mark_history_read(self, peer_id, max_msg_id);
+        if topic_root_id.0 == 0 {
+            HistoryBackend::mark_history_read(self, peer_id, max_msg_id);
+            return;
+        }
+        let topic = ThreadKey::Topic {
+            peer_id,
+            topic_root_id,
+        };
+        self.mark_place_read_live(SendPlace::thread(topic), max_msg_id);
     }
 
     fn send_quick_reply(
@@ -8579,7 +8801,9 @@ impl NotifyBackend for LiveSession {
         reply_to_msg_id: MsgId,
         text: String,
     ) {
-        let reply_to = (reply_to_msg_id.0 > 0).then_some(reply_to_msg_id);
+        // `Manager::notificationReplied`: in a private chat an answer quotes nothing.
+        let quotes = reply_to_msg_id.0 > 0 && !to_data_peer(peer_id).is_user();
+        let reply_to = quotes.then_some(reply_to_msg_id);
         let _ = HistoryBackend::send_message(
             self,
             peer_id,
@@ -8595,14 +8819,16 @@ impl NotifyBackend for LiveSession {
         &mut self,
         _session_id: u64,
         peer_id: PeerId,
-        _topic_root_id: MsgId,
+        topic_root_id: MsgId,
         msg_id: MsgId,
         draft: Option<String>,
     ) {
+        let msg_id = self.notification_opens_at(peer_id, msg_id);
         let (peer_id, msg_id) = self.home(peer_id, msg_id);
         if let Ok(mut c) = self.cache.lock() {
             c.pending_chat_opens.push_back(PendingChatOpen {
                 peer_id,
+                topic_root_id,
                 msg_id,
                 draft,
             });
@@ -8636,6 +8862,12 @@ impl NotifyBackend for LiveSession {
         if session_id == self.session_id {
             crate::notify_sync::sync_store(self, store, now_unix);
         }
+    }
+
+    fn ringtone_bytes(&self, session_id: u64, sound_id: u64) -> Option<Vec<u8>> {
+        (session_id == self.session_id)
+            .then(|| crate::notify_sounds::bytes(self, sound_id))
+            .flatten()
     }
 }
 
@@ -8682,6 +8914,17 @@ impl tg_app_core::session_api::AppSession for LiveSession {
         // The session's username index (TGB-2938) instead of building every peer's profile.
         self.read_session(|s| s.peer_by_username(cleaned))
             .map(from_data_peer)
+    }
+
+    fn views_forum_as_messages(&self, peer_id: PeerId) -> bool {
+        self.read_session(|s| {
+            let channel = s.peer(to_data_peer(peer_id)).and_then(Peer::as_channel);
+            channel.is_some_and(|c| c.flags.contains(tg_data::ChannelFlags::VIEW_AS_MESSAGES))
+        })
+    }
+
+    fn premium_possible(&self) -> bool {
+        self.read_session(Session::premium_possible)
     }
 
     fn is_forum_peer(&self, peer_id: PeerId) -> bool {
@@ -8775,6 +9018,7 @@ impl tg_app_core::session_api::AppSession for LiveSession {
             .into_iter()
             .map(|open| PendingChatOpen {
                 peer_id: open.peer_id,
+                topic_root_id: open.topic_root_id,
                 msg_id: open.msg_id,
                 draft: open.draft,
             })
@@ -9196,6 +9440,7 @@ impl LiveSession {
         crate::dice_pack::attach_and_prefetch_dice_lottie(self, batch);
         crate::reply_targets::attach_reply_targets(self, batch);
         crate::custom_emoji_loader::request_for_messages(self, batch);
+        crate::animated_emoji::request_for_messages(self, batch);
     }
 
     pub(crate) fn drain_history_delta(&mut self, peer_id: PeerId) -> Vec<HistoryLiveUpdate> {

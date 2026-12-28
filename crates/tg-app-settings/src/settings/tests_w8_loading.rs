@@ -7,6 +7,7 @@ use egui::{Pos2, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use tg_core::CoreSettings;
+use tg_lang::tr;
 
 use super::backend::{NotifyScope, SettingsBackend, SettingsRead};
 use super::cloud_password::{
@@ -16,7 +17,6 @@ use super::mock::MockSettingsBackend;
 use super::notifications::{NotificationsState, render_notifications_section};
 use super::privacy::{PrivacyEditor, PrivacyOutput, PrivacyState, render_privacy_section};
 use super::sessions::{SessionsState, render_sessions_section};
-use super::strings;
 use super::theme_bridge::LiveThemeColors;
 
 const SIZE: Vec2 = Vec2::new(520.0, 2400.0);
@@ -76,7 +76,7 @@ fn privacy_shows_loading_rows_and_ignores_their_clicks() {
     assert!(h.query_by_label("Blocked users, 1").is_none());
 
     // Self-destruction: no period and no box.
-    h.get_by_label(strings::IF_AWAY_FOR_TITLE).click();
+    h.get_by_label(&tr::lng_settings_destroy_if()).click();
     h.run();
     assert!(matches!(h.state().state.editor, PrivacyEditor::None));
 }
@@ -88,7 +88,7 @@ fn privacy_rows_act_once_their_reads_answer() {
     h.run();
     assert!(h.state().out.open_cloud_password);
     assert!(h.query_by_label("Blocked users, 1").is_some());
-    let ttl_prefix = format!("{}, ", strings::IF_AWAY_FOR_TITLE);
+    let ttl_prefix = format!("{}, ", tr::lng_settings_destroy_if());
     let ttl = h.get_by_label_contains(&ttl_prefix).rect().center();
     h.input_mut().events.push(egui::Event::PointerMoved(ttl));
     h.run();

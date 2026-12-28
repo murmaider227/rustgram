@@ -251,3 +251,269 @@ fn moving_on_to_a_voice_that_is_not_cached_keeps_the_player_open() {
         position_ms(rt, SECOND) >= 300
     });
 }
+
+/// A song of `secs` seconds; it holds no seek table, so the decoder reads it from the start.
+fn song_file(secs: f32) -> Vec<u8> {
+    crate::history::inline_media::synthesize_tone_wav(440.0, secs)
+}
+
+fn song() -> crate::history::backend::DocumentAttachment {
+    crate::history::backend::DocumentAttachment {
+        file_name: "Synth Ensemble - Nocturne.wav".to_owned(),
+        size_bytes: 1_900_000,
+        mime_type: "audio/x-wav".to_owned(),
+        thumb_rgb: None,
+    }
+}
+
+fn song_not_cached() -> InlineMediaDescriptor {
+    InlineMediaDescriptor {
+        audio_ext: Some("wav".to_owned()),
+        music_title: Some("Nocturne".to_owned()),
+        music_duration_secs: Some(20),
+        ..not_cached()
+    }
+}
+
+fn song_position_ms(rt: &HistoryMediaRuntime, msg_id: MsgId) -> i64 {
+    let (active, _, _, _, state) = rt.audio_item_state(msg_id, AudioType::Song);
+    if active {
+        state.position * 1000 / i64::from(state.frequency.max(1))
+    } else {
+        0
+    }
+}
+
+#[test]
+fn a_song_that_is_not_downloaded_plays_itself_while_it_loads() {
+    let loader = GatedLoader::new(song_file(20.0));
+    assert!(loader.part_count() >= 4);
+    let mut rt = HistoryMediaRuntime::new(false);
+    rt.register_descriptor(FIRST, song_not_cached());
+    // Nothing is asked for before it is played.
+    rt.ensure_music_registered(PEER, FIRST, &song());
+    assert!(rt.take_download_actions().is_empty());
+    rt.toggle_or_seek_music(PEER, FIRST, &song(), None);
+    assert_eq!(
+        rt.take_download_actions(),
+        vec![(FIRST, MediaDownloadAction::Stream)]
+    );
+    assert_eq!(
+        rt.stream_progress(FIRST),
+        Some(0.0),
+        "the arc is there at once"
+    );
+    for _ in 0..10 {
+        rt.advance_audio_ms(20);
+    }
+    assert_eq!(
+        song_position_ms(&rt, FIRST),
+        0,
+        "no tone while nothing has come"
+    );
+
+    rt.provide_voice_stream(FIRST, Some(Arc::clone(&loader) as Arc<dyn RangeLoader>));
+    loader.release(0);
+    advance_until(&mut rt, "sound from the first part", |rt| {
+        song_position_ms(rt, FIRST) >= 300
+    });
+    assert!(!loader.served().contains(&2));
+    let length = rt.audio_item_state(FIRST, AudioType::Song).4.length_ms();
+    assert!(
+        length >= 19_000,
+        "the song and not a short tone: {length} ms"
+    );
+    loader.release_all();
+}
+
+#[test]
+fn the_next_song_asks_for_its_file() {
+    let mut rt = HistoryMediaRuntime::new(false);
+    for id in [FIRST, SECOND] {
+        rt.register_descriptor(id, song_not_cached());
+        rt.ensure_music_registered(PEER, id, &song());
+    }
+    rt.toggle_or_seek_music(PEER, FIRST, &song(), None);
+    let _ = rt.take_download_actions();
+    rt.guard_unloaded_voice();
+    assert!(rt.take_download_actions().is_empty());
+    // The player goes on by itself: only the widget's guard sees it.
+    rt.audio_player_bar_mut()
+        .play_item(rt_id(SECOND), None)
+        .expect("next song");
+    rt.guard_unloaded_voice();
+    assert_eq!(
+        rt.take_download_actions(),
+        vec![(SECOND, MediaDownloadAction::Stream)]
+    );
+}
+
+fn rt_id(msg_id: MsgId) -> tg_audio::AudioMsgId {
+    let mut rt = HistoryMediaRuntime::new(false);
+    rt.register_descriptor(msg_id, song_not_cached());
+    rt.ensure_music_registered(PEER, msg_id, &song())
+}
+
+/// A message with a song.
+fn song_message(id: MsgId) -> HistoryMessage {
+    let mut msg = crate::history::tests_w4_text_snap::message(PEER, id.0, 7001, "Ivo Marten", "");
+    msg.media = Some(HistoryMedia::Document(song()));
+    msg
+}
+
+const OTHER: PeerId = PeerId(78);
+
+#[test]
+fn a_song_is_not_taken_for_the_message_of_the_same_number_in_another_chat() {
+    let mut rt = HistoryMediaRuntime::new(false);
+    rt.enter_peer(PEER);
+    rt.register_descriptor(FIRST, song_not_cached());
+    rt.sync_peer_audio_tracks(PEER, &[song_message(FIRST)]);
+    rt.toggle_or_seek_music(PEER, FIRST, &song(), None);
+    let here = rt.ensure_music_registered(PEER, FIRST, &song());
+    assert!(rt.audio_item_state(FIRST, AudioType::Song).0);
+
+    rt.enter_peer(OTHER);
+    assert!(
+        rt.descriptor(FIRST).is_none(),
+        "a file of the other chat is not this one"
+    );
+    rt.register_descriptor(FIRST, song_not_cached());
+    rt.sync_peer_audio_tracks(OTHER, &[song_message(FIRST)]);
+    let there = rt.ensure_music_registered(OTHER, FIRST, &song());
+    assert_ne!(here, there);
+    assert_ne!(here.document_id, there.document_id);
+    assert!(
+        !rt.audio_item_state(FIRST, AudioType::Song).0,
+        "message {FIRST:?} of this chat does not play"
+    );
+    // Back in the chat its message shows that it plays.
+    rt.enter_peer(PEER);
+    rt.register_descriptor(FIRST, song_not_cached());
+    rt.sync_peer_audio_tracks(PEER, &[song_message(FIRST)]);
+    assert!(rt.audio_item_state(FIRST, AudioType::Song).0);
+}
+
+#[test]
+fn the_next_song_plays_while_another_chat_is_open() {
+    let first = GatedLoader::new(song_file(1.0));
+    let second = GatedLoader::new(song_file(3.0));
+    first.release_all();
+    second.release_all();
+    let mut rt = HistoryMediaRuntime::new(false);
+    rt.enter_peer(PEER);
+    for id in [FIRST, SECOND] {
+        rt.register_descriptor(id, song_not_cached());
+    }
+    rt.sync_peer_audio_tracks(PEER, &[song_message(FIRST), song_message(SECOND)]);
+    rt.toggle_or_seek_music(PEER, FIRST, &song(), None);
+    let _ = rt.take_download_actions();
+    rt.provide_voice_stream(FIRST, Some(Arc::clone(&first) as Arc<dyn RangeLoader>));
+    rt.guard_unloaded_voice();
+
+    rt.sync_peer_audio_tracks(OTHER, &[]);
+    let next = |rt: &HistoryMediaRuntime| rt.audio_player_bar().player().current(AudioType::Song);
+    advance_until(&mut rt, "the next song", |rt| {
+        next(rt).context_id.msg.0 == i64::from(SECOND.0)
+    });
+    rt.guard_unloaded_voice();
+    assert!(
+        rt.take_download_actions().is_empty(),
+        "the open chat is not asked for a message of its own"
+    );
+    let asked = rt.take_away_streams();
+    assert_eq!(asked, [next(&rt)]);
+    assert_eq!(asked[0].context_id.peer.0, PEER.0);
+    rt.provide_away_stream(asked[0], Some(Arc::clone(&second) as Arc<dyn RangeLoader>));
+    advance_until(&mut rt, "its sound", |rt| {
+        let state = rt.audio_player_bar().player().get_state(AudioType::Song);
+        state.position_ms() >= 300
+    });
+}
+
+#[test]
+fn the_song_goes_on_in_a_topic_and_its_message_shows_it() {
+    let mut chat = HistoryMediaRuntime::new(false);
+    chat.enter_peer(PEER);
+    chat.register_descriptor(FIRST, song_not_cached());
+    chat.sync_peer_audio_tracks(PEER, &[song_message(FIRST)]);
+    chat.toggle_or_seek_music(PEER, FIRST, &song(), None);
+    // The chat is left before the backend gave the loader.
+    let mut topic = HistoryMediaRuntime::new(false);
+    chat.hand_audio_to(&mut topic);
+    let asked = topic.take_away_streams();
+    assert_eq!(asked.len(), 1, "the loader is still asked for");
+    let loader = GatedLoader::new(song_file(3.0));
+    loader.release_all();
+    topic.enter_peer(PEER);
+    topic.provide_away_stream(asked[0], Some(loader as Arc<dyn RangeLoader>));
+    topic.register_descriptor(FIRST, song_not_cached());
+    topic.sync_peer_audio_tracks(PEER, &[song_message(FIRST)]);
+    advance_until(&mut topic, "sound", |rt| song_position_ms(rt, FIRST) >= 300);
+    topic.hand_audio_to(&mut chat);
+    chat.sync_peer_audio_tracks(PEER, &[song_message(FIRST)]);
+    assert!(song_position_ms(&chat, FIRST) >= 300);
+}
+
+#[test]
+fn the_next_song_of_the_chat_plays_while_its_topic_is_open() {
+    let mut chat = HistoryMediaRuntime::new(false);
+    chat.enter_peer(PEER);
+    for id in [FIRST, SECOND] {
+        chat.register_descriptor(id, song_not_cached());
+    }
+    chat.sync_peer_audio_tracks(PEER, &[song_message(FIRST), song_message(SECOND)]);
+    let second = chat.ensure_music_registered(PEER, SECOND, &song());
+    chat.toggle_or_seek_music(PEER, FIRST, &song(), None);
+    // The topic has the same chat and none of these messages.
+    let mut topic = HistoryMediaRuntime::new(false);
+    chat.hand_audio_to(&mut topic);
+    topic.sync_peer_audio_tracks(PEER, &[]);
+    let _ = topic.take_away_streams();
+    topic
+        .audio_player_bar_mut()
+        .play_item(second, None)
+        .expect("the player goes on");
+    topic.guard_unloaded_voice();
+    assert_eq!(topic.take_away_streams(), [second]);
+}
+
+#[test]
+fn what_plays_stops_when_its_message_is_deleted() {
+    let mut rt = HistoryMediaRuntime::new(false);
+    rt.enter_peer(PEER);
+    for id in [FIRST, SECOND] {
+        rt.register_descriptor(id, song_not_cached());
+    }
+    rt.toggle_or_seek_music(PEER, FIRST, &song(), None);
+    rt.stop_deleted(&[SECOND]);
+    assert!(
+        rt.audio_item_state(FIRST, AudioType::Song).0,
+        "another one goes on"
+    );
+    rt.stop_deleted(&[FIRST]);
+    assert!(!rt.audio_item_state(FIRST, AudioType::Song).0);
+}
+
+#[test]
+fn a_round_video_the_player_goes_on_to_is_shown_as_playing() {
+    let mut rt = HistoryMediaRuntime::new(false);
+    rt.enter_peer(PEER);
+    for id in [FIRST, SECOND] {
+        rt.register_descriptor(id, not_cached());
+    }
+    let mut round = crate::history::tests_round_video_snap::round_post(PEER, SECOND.0, 2, 0);
+    round.is_post = false;
+    rt.sync_peer_audio_tracks(PEER, &[round]);
+    rt.toggle_or_seek_voice(PEER, FIRST, "Ivo Marten", 2, None);
+    rt.guard_unloaded_voice();
+    let id = rt.ensure_voice_registered(PEER, SECOND, "Ivo Marten", 2, true);
+    rt.audio_player_bar_mut()
+        .play_item(id, None)
+        .expect("the player goes on");
+    rt.guard_unloaded_voice();
+    assert!(rt.is_round_video_unmuted(SECOND));
+    let ctx = egui::Context::default();
+    let floating = rt.floating_round(&ctx, 100, 0).expect("it has its circle");
+    assert_eq!((floating.peer_id, floating.msg_id), (PEER, SECOND));
+}

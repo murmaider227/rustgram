@@ -4,7 +4,7 @@
 //! and `Telegram/SourceFiles/boxes/filters/edit_filter_links.h`.
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
@@ -14,6 +14,7 @@ use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
+use super::boxes::{Pressed, SettingsBox, box_row};
 use crate::settings::backend::{
     FolderInviteLink, MAX_FOLDER_LINK_TITLE_LEN, PeerRef, SettingsBackend,
 };
@@ -172,49 +173,22 @@ impl FolderLinksBoxState {
         backend: &mut dyn SettingsBackend,
         colors: &dyn Colors,
     ) -> (Option<FolderLinksAction>, Option<String>) {
-        let over = tg_ui::over::Over::page(ui.ctx(), ("tg_folder_links_modal", self.filter_id));
-        let mut action = None;
-        let mut note = None;
-        let screen = ui.ctx().viewport_rect();
-
-        // Dimmed backdrop.
-        egui::Area::new(Id::unique(("tg_folder_links_backdrop", self.filter_id)))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .show(ui.ctx(), |ui| {
-                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    r,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-                );
-                if over.beside(resp.clicked()) {
-                    action = Some(FolderLinksAction::Close);
-                }
-            });
-
-        egui::Area::new(Id::unique(("tg_folder_links_modal", self.filter_id)))
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::NONE
-                    .fill(colors.color("boxBg"))
-                    .stroke(Stroke::new(1.0, colors.color("shadowFg")))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::same(18))
-                    .show(ui, |ui| {
-                        ui.set_width(430.0);
-                        ui.set_max_height((screen.height() - 80.0).max(320.0));
-                        let (clicked, copied) = self.show_body(ui, backend, colors);
-                        action = clicked.or(action.take());
-                        note = copied;
-                    });
-            });
-
-        if over.back() && !self.handle_escape() {
+        let (mut action, mut note) = (None, None);
+        let pressed = SettingsBox::new("folder_links", "")
+            .enter_is_for_body()
+            .show(
+                ui.ctx(),
+                colors,
+                |_| {},
+                |ui| {
+                    ui.add_space(18.0);
+                    (action, note) = box_row(ui, |ui| self.show_body(ui, backend, colors));
+                    ui.add_space(18.0);
+                },
+            );
+        if pressed == Pressed::Back && !self.handle_escape() {
             action = Some(FolderLinksAction::Close);
         }
-
         (action, note)
     }
 

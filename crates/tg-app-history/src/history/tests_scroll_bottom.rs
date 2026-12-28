@@ -292,6 +292,9 @@ fn last_link_preview_and_paid_media_bubbles_stay_above_list_bottom() {
                 thumb_rgb: None,
                 large_media: false,
                 above_text: false,
+                photo: None,
+                button: None,
+                facts: Default::default(),
             },
         ));
 
@@ -340,6 +343,9 @@ fn last_link_preview_and_paid_media_bubbles_stay_above_list_bottom() {
                 thumb_rgb: None,
                 large_media: false,
                 above_text: false,
+                photo: None,
+                button: None,
+                facts: Default::default(),
             },
         ));
         msgs.push(make_link_preview_message(
@@ -355,6 +361,9 @@ fn last_link_preview_and_paid_media_bubbles_stay_above_list_bottom() {
                 thumb_rgb: None,
                 large_media: false,
                 above_text: false,
+                photo: None,
+                button: None,
+                facts: Default::default(),
             },
         ));
 
@@ -410,6 +419,9 @@ fn last_link_preview_and_paid_media_bubbles_stay_above_list_bottom() {
                 thumb_rgb: None,
                 large_media: false,
                 above_text: false,
+                photo: None,
+                button: None,
+                facts: Default::default(),
             },
         );
         harness

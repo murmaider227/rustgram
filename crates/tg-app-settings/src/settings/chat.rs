@@ -19,6 +19,7 @@ use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::input_field::InputField;
 
 use super::backend::{SettingsBackend, SettingsQueue};
+use super::boxes::panel_box;
 use super::refused;
 use super::strings;
 use super::theme_bridge::{
@@ -51,7 +52,7 @@ pub struct ChatSettingsState {
     pub scroll_to_sticker_sets: bool,
     /// Show archived sets tab inside sticker sets manager.
     pub sticker_sets_show_archived: bool,
-    /// Whether the desktop Emoji Sets manager (`chat_helpers/emoji_sets_manager`) is expanded.
+    /// Whether the desktop Emoji Sets manager (`chat_helpers/emoji_sets_manager`) is open.
     pub emoji_sets_open: bool,
     /// Stateful desktop Emoji Sets manager (`Mac` / `Android` / `Twemoji` / `JoyPixels`).
     pub emoji_sets_manager: crate::chat_helpers::EmojiSetsManager,
@@ -276,33 +277,35 @@ pub fn render_chat_settings_section(
         state.font_editor_open = !state.font_editor_open;
     }
     if state.font_editor_open {
-        ui.add_space(4.0);
-        settings_card(ui, colors, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for preset in ["", "Segoe UI", "Inter", "Consolas", "Arial"] {
-                    let label = if preset.is_empty() {
-                        default_lbl.as_str()
-                    } else {
-                        preset
-                    };
-                    if ui
-                        .selectable_label(core.custom_font_family == preset, label)
-                        .clicked()
-                    {
-                        core.custom_font_family = preset.to_owned();
-                        out.toast = Some(format!("{font_row_lbl}: {label}"));
+        let closed = panel_box(ui.ctx(), "chat_font", &font_row_lbl, colors, |ui| {
+            settings_card(ui, colors, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for preset in ["", "Segoe UI", "Inter", "Consolas", "Arial"] {
+                        let label = if preset.is_empty() {
+                            default_lbl.as_str()
+                        } else {
+                            preset
+                        };
+                        if ui
+                            .selectable_label(core.custom_font_family == preset, label)
+                            .clicked()
+                        {
+                            core.custom_font_family = preset.to_owned();
+                            out.toast = Some(format!("{font_row_lbl}: {label}"));
+                        }
                     }
-                }
+                });
+                ui.add_space(6.0);
+                InputField::single_line(
+                    "settings_custom_font",
+                    &mut core.custom_font_family,
+                    strings::CUSTOM_FONT_PH,
+                    InputFieldStyle::default_input(colors),
+                )
+                .show(ui);
             });
-            ui.add_space(6.0);
-            InputField::single_line(
-                "settings_custom_font",
-                &mut core.custom_font_family,
-                strings::CUSTOM_FONT_PH,
-                InputFieldStyle::default_input(colors),
-            )
-            .show(ui);
         });
+        state.font_editor_open = !closed;
     }
     ui.add_space(st::settings_checkboxes_skip.scaled() as f32);
     settings_section_divider(ui, colors);
@@ -553,8 +556,12 @@ pub fn render_chat_settings_section(
     }
 
     if state.sticker_sets_open {
-        ui.add_space(4.0);
-        render_sticker_sets_manager(ui, state, backend, colors, &mut out);
+        let ctx = ui.ctx().clone();
+        let title = tr::lng_stickers_you_have();
+        let closed = panel_box(&ctx, "chat_sticker_sets", &title, colors, |ui| {
+            render_sticker_sets_manager(ui, state, backend, colors, &mut out);
+        });
+        state.sticker_sets_open = !closed;
     }
 
     let active_emoji_set_name = crate::chat_helpers::EmojiSetsManager::descriptor(
@@ -578,7 +585,6 @@ pub fn render_chat_settings_section(
     }
 
     if state.emoji_sets_open {
-        ui.add_space(4.0);
         let palette = tg_app_core::stand_in::theme::Palette::for_mode(
             if matches!(
                 live_theme.kind,
@@ -589,20 +595,22 @@ pub fn render_chat_settings_section(
                 tg_app_core::stand_in::theme::ThemeMode::Day
             },
         );
-        if let Some(act) = state.emoji_sets_manager.show_manage_sets_box(ui, &palette) {
-            match act {
-                crate::chat_helpers::ManageEmojiSetsAction::Switched(id) => {
-                    let name = crate::chat_helpers::EmojiSetsManager::descriptor(id)
-                        .map_or("Custom", |d| d.name);
-                    out.toast = Some(format!("Emoji set switched to {name}"));
-                }
-                crate::chat_helpers::ManageEmojiSetsAction::DownloadAndSwitch(id) => {
-                    state.download_emoji_set(backend, id);
-                }
-                crate::chat_helpers::ManageEmojiSetsAction::Close => {
-                    state.emoji_sets_open = false;
-                }
+        let ctx = ui.ctx().clone();
+        let mut action = None;
+        let closed = panel_box(&ctx, "chat_emoji_sets", "Emoji Sets", colors, |ui| {
+            action = state.emoji_sets_manager.show_sets(ui, &palette);
+        });
+        state.emoji_sets_open = !closed;
+        match action {
+            Some(crate::chat_helpers::ManageEmojiSetsAction::Switched(id)) => {
+                let name = crate::chat_helpers::EmojiSetsManager::descriptor(id)
+                    .map_or("Custom", |d| d.name);
+                out.toast = Some(format!("Emoji set switched to {name}"));
             }
+            Some(crate::chat_helpers::ManageEmojiSetsAction::DownloadAndSwitch(id)) => {
+                state.download_emoji_set(backend, id);
+            }
+            Some(crate::chat_helpers::ManageEmojiSetsAction::Close) | None => {}
         }
     }
 
@@ -663,7 +671,7 @@ pub fn render_chat_settings_section(
     subsection_title(ui, strings::TRANSLATION_SECTION, colors);
     settings_toggle_row(
         ui,
-        strings::SHOW_TRANSLATE_BUTTON,
+        &tr::lng_translate_settings_show(),
         Some(strings::SHOW_TRANSLATE_SUBTITLE),
         None,
         &mut core.translate_button_enabled,
@@ -672,7 +680,7 @@ pub fn render_chat_settings_section(
     );
     settings_toggle_row(
         ui,
-        strings::TRANSLATE_ENTIRE_CHATS,
+        &tr::lng_translate_settings_chat(),
         None,
         None,
         &mut core.translate_chat_enabled,
@@ -1086,54 +1094,58 @@ fn render_accent_palette(
     }
 
     if state.custom_accent_open {
-        ui.add_space(6.0);
-        settings_card(ui, colors, |ui| {
-            ui.horizontal(|ui| {
-                InputField::single_line(
-                    "custom_accent_hex",
-                    &mut state.custom_accent_hex,
-                    "#40a7e3",
-                    InputFieldStyle::default_input(colors),
-                )
-                .width(140.0)
-                .show(ui);
-                ui.add_space(8.0);
-                if RoundButton::new(
-                    strings::APPLY_HEX_BTN,
-                    RoundButtonStyle::default_active(colors),
-                )
-                .show(ui)
-                .clicked()
-                {
-                    if let Some(parsed) = Color::from_hex(state.custom_accent_hex.trim()) {
-                        core.themes_accent_colors
-                            .set(core_kind, theme_color_to_core(parsed));
-                        live_theme.update(live_theme.kind, Some(parsed));
-                        state.custom_accent_open = false;
-                        out.toast = Some(format!(
-                            "{}: {}",
-                            tr::lng_settings_theme_accent_title(),
-                            parsed.to_hex_string()
-                        ));
-                    } else {
-                        out.toast = Some(strings::INVALID_HEX_TOAST.to_owned());
+        let title = tr::lng_settings_theme_accent_title();
+        let ctx = ui.ctx().clone();
+        let closed = panel_box(&ctx, "chat_accent", &title, colors, |ui| {
+            settings_card(ui, colors, |ui| {
+                ui.horizontal(|ui| {
+                    InputField::single_line(
+                        "custom_accent_hex",
+                        &mut state.custom_accent_hex,
+                        "#40a7e3",
+                        InputFieldStyle::default_input(colors),
+                    )
+                    .width(140.0)
+                    .show(ui);
+                    ui.add_space(8.0);
+                    if RoundButton::new(
+                        strings::APPLY_HEX_BTN,
+                        RoundButtonStyle::default_active(colors),
+                    )
+                    .show(ui)
+                    .clicked()
+                    {
+                        if let Some(parsed) = Color::from_hex(state.custom_accent_hex.trim()) {
+                            core.themes_accent_colors
+                                .set(core_kind, theme_color_to_core(parsed));
+                            live_theme.update(live_theme.kind, Some(parsed));
+                            state.custom_accent_open = false;
+                            out.toast = Some(format!(
+                                "{}: {}",
+                                tr::lng_settings_theme_accent_title(),
+                                parsed.to_hex_string()
+                            ));
+                        } else {
+                            out.toast = Some(strings::INVALID_HEX_TOAST.to_owned());
+                        }
                     }
-                }
-                ui.add_space(6.0);
-                if RoundButton::new(
-                    strings::BIO_RESET_BUTTON,
-                    RoundButtonStyle::default_light(colors),
-                )
-                .show(ui)
-                .clicked()
-                {
-                    core.themes_accent_colors.clear(core_kind);
-                    live_theme.update(live_theme.kind, None);
-                    state.custom_accent_open = false;
-                    out.toast = Some(strings::RESET_ACCENT_TOAST.to_owned());
-                }
+                    ui.add_space(6.0);
+                    if RoundButton::new(
+                        &tr::lng_signin_reset(),
+                        RoundButtonStyle::default_light(colors),
+                    )
+                    .show(ui)
+                    .clicked()
+                    {
+                        core.themes_accent_colors.clear(core_kind);
+                        live_theme.update(live_theme.kind, None);
+                        state.custom_accent_open = false;
+                        out.toast = Some(strings::RESET_ACCENT_TOAST.to_owned());
+                    }
+                });
             });
         });
+        state.custom_accent_open &= !closed;
     }
 }
 
@@ -1198,7 +1210,7 @@ fn render_sticker_sets_manager(
                                 .or_else(|| Some(format!("{remove_lbl}: {}", set.title)));
                         }
                         let arch_label = if set.archived {
-                            strings::STICKERS_RESTORE_BTN
+                            &tr::lng_proxy_menu_restore()
                         } else {
                             strings::STICKERS_ARCHIVE_BTN
                         };

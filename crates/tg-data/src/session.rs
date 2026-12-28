@@ -18,7 +18,7 @@ use crate::dialogs::{
     BadgeSettings, BadgesState, ChatFilter, ChatFilters, CountInBadge, DialogKey, Folder,
     IncludeInBadge, MainList, UnreadState, badges_for_unread, compute_dialog_sort_key,
 };
-use crate::forum::{ForumState, ForumTopicData};
+use crate::forum::{ForumOffsets, ForumState, ForumTopicData};
 use crate::history::{Draft, DraftKey, History, InboxReadOutcome};
 use crate::id::{
     ARCHIVE_FOLDER_ID, ChannelId, ChatId, FilterId, FolderId, FullMsgId, MsgId, MsgRange, PeerId,
@@ -59,6 +59,7 @@ mod service_changes;
 mod tests_perf;
 mod ttl_media;
 mod unload;
+mod web_pages;
 
 pub use history_pages::HistoryPage;
 pub use notify_defaults::DefaultNotifyScope;
@@ -92,6 +93,8 @@ pub struct Session {
     /// Histories read past what loaded messages can count; their dialog entries bring the
     /// server's unread count (`History::inboxRead`, `history/history.cpp:2291-2299`).
     unread_count_requests: BTreeSet<PeerId>,
+    /// Groups whose first topics, or single topics, the server is asked for.
+    topic_requests: BTreeSet<PeerId>,
     random_id_map: FxHashMap<i64, FullMsgId>,
     typing_actions: FxHashMap<(PeerId, PeerId, Option<MsgId>), TypingAction>,
     main_list: MainList,
@@ -115,6 +118,8 @@ pub struct Session {
     /// Messages handed out by [`Session::message_mut`] since they were last indexed: their
     /// media may have changed, so lookups check them and the next insert or delete reindexes.
     media_dirty: FxHashSet<FullMsgId>,
+    /// Link previews, and which messages show them.
+    web_pages: web_pages::WebPages,
     /// Opened timed media -> when it is destroyed (`Session::registerMediaDestroy`).
     ttl_destroy_at: FxHashMap<FullMsgId, TimeId>,
     /// Media with a timer that was viewed here. The server may not know it yet.
@@ -123,6 +128,8 @@ pub struct Session {
     ignored_restriction_reasons: Vec<String>,
     /// `forum_upgrade_participants_min` of the app config, once it is here.
     topics_min_members: Option<i32>,
+    /// `premium_purchase_blocked`, `None` until the server said it.
+    premium_blocked: Option<bool>,
     /// Bumped by every accessor that can change a peer (usernames, loaded state).
     peers_generation: u64,
     /// Lowercased username -> peer, rebuilt on lookup when `peers_generation` moved.
@@ -196,6 +203,7 @@ impl Session {
             non_channel_messages: FxHashMap::default(),
             dialog_entry_requests: BTreeSet::new(),
             unread_count_requests: BTreeSet::new(),
+            topic_requests: BTreeSet::new(),
             random_id_map: FxHashMap::default(),
             typing_actions: FxHashMap::default(),
             main_list: MainList::new(0, DEFAULT_MAIN_PINNED_LIMIT),
@@ -213,10 +221,12 @@ impl Session {
             media_messages: FxHashMap::default(),
             message_media: FxHashMap::default(),
             media_dirty: FxHashSet::default(),
+            web_pages: web_pages::WebPages::default(),
             ttl_destroy_at: FxHashMap::default(),
             ttl_viewed: FxHashSet::default(),
             ignored_restriction_reasons: Vec::new(),
             topics_min_members: None,
+            premium_blocked: None,
             peers_generation: 0,
             username_index: Mutex::new(UsernameIndex::default()),
             message_budget: Some(DEFAULT_MESSAGE_BUDGET),
@@ -952,7 +962,7 @@ impl Session {
         let is_regular = message.is_regular();
         let is_outgoing = message.is_outgoing();
         let is_post = message.is_post();
-        let mentions_me = message.mentions_me();
+        let mentions_me = message.has_unread_mention();
         let has_unread_reaction = message.has_unread_reaction();
 
         let is_new = !self.messages.contains_key(&full_id);
@@ -1001,12 +1011,17 @@ impl Session {
             && is_regular
             && (!is_outgoing || is_post)
             && msg_id > history.inbox_read_till_id()
-            && let Some(count) = history.unread_count.as_mut()
         {
-            *count += 1;
-            self.changes
-                .history_updated(peer_id, HistoryUpdateFlags::UNREAD_VIEW);
+            if let Some(count) = history.unread_count.as_mut() {
+                *count += 1;
+                self.changes
+                    .history_updated(peer_id, HistoryUpdateFlags::UNREAD_VIEW);
+            } else {
+                // The server knows how many there are, not only what arrived here.
+                self.request_dialog_entry(peer_id);
+            }
         }
+        let history = self.ensure_history(peer_id);
         history.in_chat_list = true;
 
         self.changes.message_updated(
@@ -1073,6 +1088,23 @@ impl Session {
         }
     }
 
+    /// Queues `peer_id`'s dialog entry: its unread numbers may have changed in a way that cannot
+    /// be counted here (`Histories::requestDialogEntry`). A group with topics is counted by its
+    /// topics, a community has no entry.
+    pub fn request_dialog_entry(&mut self, peer_id: PeerId) {
+        let counted_elsewhere = self.peers.get(&peer_id).is_some_and(|peer| {
+            peer.is_forum() || peer.as_channel().is_some_and(Channel::is_community)
+        });
+        if !counted_elsewhere {
+            self.unread_count_requests.insert(peer_id);
+        }
+    }
+
+    /// Asks for the dialog entry of `peer_id` again: the server did not answer.
+    pub fn retry_dialog_entry(&mut self, peer_id: PeerId) {
+        self.unread_count_requests.insert(peer_id);
+    }
+
     /// Histories that belong in a chat list but stay out of every list until their folder is
     /// known ([`Self::request_dialog_entry_if_folder_unknown`]), sorted by peer.
     #[must_use]
@@ -1091,6 +1123,24 @@ impl Session {
     #[must_use]
     pub fn has_dialog_entry_requests(&self) -> bool {
         !self.dialog_entry_requests.is_empty() || !self.unread_count_requests.is_empty()
+    }
+
+    /// Whether Premium is sold where the account is (`Main::Session::premiumCanBuy`).
+    #[must_use]
+    pub fn premium_can_buy(&self) -> bool {
+        self.premium_blocked != Some(true)
+    }
+
+    /// Whether the account has Premium or can buy it: only then its signs and offers are shown
+    /// (`Main::Session::premiumPossible`, `premiumBadgesShown`).
+    #[must_use]
+    pub fn premium_possible(&self) -> bool {
+        self.premium_can_buy() || self.user(self.self_user_id).is_some_and(User::is_premium)
+    }
+
+    /// The server said whether Premium is not sold. Returns whether that is new.
+    pub fn set_premium_blocked(&mut self, blocked: bool) -> bool {
+        self.premium_blocked.replace(blocked) != Some(blocked)
     }
 
     /// Takes the queued dialog entry requests: histories whose folder is still unknown and
@@ -1253,9 +1303,9 @@ impl Session {
                 continue;
             };
             let had_media_unread = msg.flags.contains(MessageFlags::MEDIA_IS_UNREAD);
-            let had_mention = msg.flags.contains(MessageFlags::MENTIONS_ME);
+            let had_mention = msg.has_unread_mention();
             let had_reaction = msg.flags.contains(MessageFlags::HAS_UNREAD_REACTION);
-            if had_media_unread || had_mention || had_reaction {
+            if had_media_unread || msg.mentions_me() || had_reaction {
                 // Match `HistoryItem::markContentsRead` (`history/history_item.cpp:1939-2013`)
                 // and `HistoryUnreadThings::Proxy::erase` (`history/history_unread_things.cpp:135-145`).
                 msg.flags.remove(
@@ -1289,6 +1339,8 @@ impl Session {
                 self.changes
                     .message_updated(full_id, MessageUpdateFlags::EDITED);
                 if unread_changed {
+                    let (mentions, reactions) = (i32::from(had_mention), i32::from(had_reaction));
+                    self.add_topic_things(full_id, -mentions, -reactions);
                     self.sync_dialog_lists(p);
                 }
             }
@@ -1314,8 +1366,7 @@ impl Session {
                 .histories
                 .get(&peer_id)
                 .is_some_and(|h| h.unread_reactions.contains(&msg_id));
-            let (has_unread, topic_root, saved_sublist_peer) = match self.messages.get_mut(&full_id)
-            {
+            let (has_unread, saved_sublist_peer) = match self.messages.get_mut(&full_id) {
                 Some(msg) => {
                     let had_flag = msg.flags.contains(MessageFlags::HAS_UNREAD_REACTION);
                     let had_recent = msg
@@ -1331,14 +1382,13 @@ impl Session {
                         }
                         (
                             true,
-                            msg.topic_root_id(),
                             msg.forward_from.as_ref().and_then(|f| f.saved_from_peer),
                         )
                     } else {
-                        (false, None, None)
+                        (false, None)
                     }
                 }
-                None => (in_history_set, None, None),
+                None => (in_history_set, None),
             };
             if !has_unread {
                 continue;
@@ -1349,14 +1399,7 @@ impl Session {
                 self.changes
                     .history_updated(peer_id, HistoryUpdateFlags::UNREAD_REACTIONS);
             }
-            if let Some(top_id) = topic_root
-                && let Some(topic) = self
-                    .forums
-                    .get_mut(&peer_id)
-                    .and_then(|f| f.topic_mut(top_id))
-            {
-                topic.unread_reactions_count = (topic.unread_reactions_count - 1).max(0);
-            }
+            self.add_topic_things(full_id, 0, -1);
             if let Some(saved_peer) = saved_sublist_peer {
                 if peer_id == self.self_peer_id() {
                     if let Some(sub) = self.saved_messages.sublist_mut(saved_peer) {
@@ -1378,6 +1421,7 @@ impl Session {
             marked.push(msg_id);
         }
         if !marked.is_empty() {
+            self.topics_counted(peer_id);
             self.sync_dialog_lists(peer_id);
         }
         marked
@@ -1438,9 +1482,9 @@ impl Session {
         let Some(prev) = self.messages.get(&full_id) else {
             return false;
         };
-        let had_mention = prev.mentions_me();
+        let had_mention = prev.has_unread_mention();
         let had_reaction = prev.has_unread_reaction();
-        let now_mention = updated.mentions_me();
+        let now_mention = updated.has_unread_mention();
         let now_reaction = updated.has_unread_reaction();
         let peer_id = updated.peer_id;
         let msg_id = updated.id;
@@ -1536,11 +1580,20 @@ impl Session {
         id: FullMsgId,
         reactions: MessageReactionsSummary,
     ) -> bool {
+        let has_unread = reactions.recent_reactors.iter().any(|r| r.unread);
         let Some(msg) = self.messages.get_mut(&id) else {
+            // The number of unread reactions may have changed (`api/api_updates.cpp`,
+            // `mtpc_updateMessageReactions`).
+            if self.histories.get(&id.peer).is_some_and(|history| {
+                has_unread
+                    || history.unread_reactions_count > 0
+                    || !history.unread_reactions.is_empty()
+            }) {
+                self.request_dialog_entry(id.peer);
+            }
             return false;
         };
         let had_unread = msg.has_unread_reaction();
-        let has_unread = reactions.recent_reactors.iter().any(|r| r.unread);
         msg.flags
             .set(MessageFlags::CAN_VIEW_REACTIONS, reactions.can_see_list);
         msg.flags.set(
@@ -1568,6 +1621,7 @@ impl Session {
         }
         self.changes.message_updated(id, MessageUpdateFlags::EDITED);
         if badges_changed {
+            self.add_topic_things(id, 0, if has_unread { 1 } else { -1 });
             self.sync_dialog_lists(id.peer);
         }
         true
@@ -1662,6 +1716,7 @@ impl Session {
         let mut top_changed = false;
         for &msg_id in ids {
             let full_id = FullMsgId::new(peer_id, msg_id);
+            self.count_in_topic(full_id, -1);
             let removed = self.take_message(full_id);
             if removed.is_some() {
                 deleted += 1;
@@ -1677,7 +1732,7 @@ impl Session {
                 let removed_mention = history.unread_mentions.remove(&msg_id);
                 let removed_reaction = history.unread_reactions.remove(&msg_id);
                 if let Some(ref msg) = removed {
-                    if msg.mentions_me() || removed_mention {
+                    if msg.has_unread_mention() || removed_mention {
                         history.unread_mentions_count = (history.unread_mentions_count - 1).max(0);
                         self.changes
                             .history_updated(peer_id, HistoryUpdateFlags::UNREAD_MENTIONS);
@@ -1760,10 +1815,11 @@ impl Session {
                 // The server sent it again meanwhile, in a newer state.
                 continue;
             }
-            let mentions_me = message.mentions_me();
+            let mentions_me = message.has_unread_mention();
             let has_unread_reaction = message.has_unread_reaction();
             let counts_as_unread = !message.is_outgoing() || message.is_post();
             self.insert_existing_message(message);
+            self.count_in_topic(full_id, 1);
             let history = self.ensure_history(peer_id);
             if history.loaded_ranges.contains_range_for(msg_id) {
                 history
@@ -1940,7 +1996,29 @@ impl Session {
         }
         self.changes
             .history_updated(peer_id, HistoryUpdateFlags::UNREAD_VIEW);
+        self.read_topics_with_history(peer_id, up_to);
         self.sync_dialog_lists(peer_id);
+    }
+
+    /// A bot with topics and a group with tabs for them also show all messages in one list: who
+    /// reads there reads in the topics (`Forum::markUnreadCountsUnknown`,
+    /// `PeerData::useSubsectionTabs`).
+    fn read_topics_with_history(&mut self, peer_id: PeerId, up_to: MsgId) {
+        let one_list = match self.peers.get(&peer_id) {
+            Some(peer @ Peer::User(_)) => peer.is_forum(),
+            Some(peer @ Peer::Channel(channel)) => {
+                peer.is_forum() && channel.flags.contains(ChannelFlags::FORUM_TABS)
+            }
+            _ => false,
+        };
+        let Some(forum) = self.forums.get(&peer_id).filter(|_| one_list) else {
+            return;
+        };
+        let topics = forum.topics.values();
+        let unread = topics.filter(|topic| topic.unread_count > Some(0));
+        for root_id in unread.map(|topic| topic.root_id).collect::<Vec<_>>() {
+            self.mark_topic_inbox_read(peer_id, root_id, up_to, None);
+        }
     }
 
     /// The local half of a read the user made (`Data::Histories::readInboxTill`,
@@ -1973,6 +2051,7 @@ impl Session {
     /// Sets a draft on `peer_id`'s history and refreshes dialog sort order if applicable.
     pub fn set_draft(&mut self, peer_id: PeerId, key: DraftKey, draft: Draft) {
         let is_cloud = key.is_cloud();
+        self.set_topic_draft(peer_id, key, Some(&draft));
         let history = self.ensure_history(peer_id);
         history.set_draft(key, draft);
         if is_cloud {
@@ -1987,9 +2066,28 @@ impl Session {
         self.sync_dialog_lists(peer_id);
     }
 
+    /// The row of a topic shows the draft the server has for it (`Thread::cloudDraft`): whatever
+    /// else changes in the topic later must not bring back an older one. An Article is no text
+    /// for the row.
+    fn set_topic_draft(&mut self, peer_id: PeerId, key: DraftKey, draft: Option<&Draft>) {
+        if !key.is_cloud() || draft.is_some_and(|draft| draft.article.is_some()) {
+            return;
+        }
+        let forum = self.forums.get_mut(&peer_id);
+        let mut topics = forum.into_iter().flat_map(|forum| &mut forum.topics);
+        if let Some((&root, topic)) =
+            topics.find(|(root, _)| DraftKey::cloud(**root, PeerId::ZERO) == key)
+        {
+            topic.draft = draft.cloned();
+            self.changes
+                .topic_updated(peer_id, root, TopicUpdateFlags::CLOUD_DRAFT);
+        }
+    }
+
     /// Clears a draft on `peer_id`'s history.
     pub fn clear_draft(&mut self, peer_id: PeerId, key: DraftKey) -> Option<Draft> {
         let is_cloud = key.is_cloud();
+        self.set_topic_draft(peer_id, key, None);
         let removed = self.histories.get_mut(&peer_id)?.clear_draft(key);
         if removed.is_some() {
             if is_cloud {
@@ -2142,7 +2240,9 @@ impl Session {
         self.sync_pinned_indices(filter_id, false, &pinned_keys);
         let peer_ids: Vec<PeerId> = self.histories.keys().copied().collect();
         for peer_id in peer_ids {
-            self.refresh_history_in_filter(peer_id, filter_id);
+            let unread = self.chat_list_unread_state(peer_id);
+            let badges = self.chat_list_badges_state(peer_id);
+            self.refresh_history_in_filter(peer_id, filter_id, unread, badges);
         }
         self.changes.filters_changed();
     }
@@ -2290,6 +2390,210 @@ impl Session {
         self.filters.unread_badge(filter_id, self.badge_settings)
     }
 
+    /// The topics (or the direct messages of a channel's admin) `peer_id`'s row counts instead of
+    /// its own messages, before a mark by mute state (`peer->forum()`, `peer->monoforum()`).
+    fn unread_threads(&self, peer_id: PeerId) -> Option<(UnreadState, IncludeInBadge)> {
+        let peer = self.peers.get(&peer_id)?;
+        let muted = self.histories.get(&peer_id).is_some_and(|h| h.muted);
+        if peer.is_forum() {
+            let state = self.forums.get(&peer_id).map_or(
+                UnreadState {
+                    known: true,
+                    ..UnreadState::default()
+                },
+                |forum| forum.list_unread_state(muted),
+            );
+            return Some((state, IncludeInBadge::UnmutedOrAll));
+        }
+        None
+    }
+
+    /// What `peer_id` adds to the numbers of its folder, the archive and the app
+    /// (`History::chatListUnreadState`): a group with topics counts as one chat, muted when all
+    /// its unread topics are.
+    #[must_use]
+    pub fn chat_list_unread_state(&self, peer_id: PeerId) -> UnreadState {
+        if let Some((mut state, _)) = self.unread_threads(peer_id) {
+            let all_muted = state.chats == state.chats_muted;
+            state.chats_muted = i32::from(state.chats > 0 && all_muted);
+            state.chats = i32::from(state.chats > 0);
+            return state;
+        }
+        self.histories
+            .get(&peer_id)
+            .map(History::unread_state)
+            .unwrap_or_default()
+    }
+
+    /// The signs of `peer_id`'s row in a chat list (`History::chatListBadgesState`): a group with
+    /// topics shows how many topics have unread messages.
+    #[must_use]
+    pub fn chat_list_badges_state(&self, peer_id: PeerId) -> BadgesState {
+        let Some(history) = self.histories.get(&peer_id) else {
+            return BadgesState::default();
+        };
+        match self.unread_threads(peer_id) {
+            Some((state, include)) => history.adjust_badges_by_folder(badges_for_unread(
+                &state,
+                CountInBadge::Chats,
+                include,
+                BadgeSettings::default(),
+            )),
+            None => history.badges_state(),
+        }
+    }
+
+    /// Whether `filter` holds the known chat `peer_id` (`ChatFilter::contains`).
+    #[must_use]
+    pub fn filter_contains(&self, filter: &ChatFilter, peer_id: PeerId) -> bool {
+        let (Some(peer), Some(history)) = (self.peers.get(&peer_id), self.histories.get(&peer_id))
+        else {
+            return false;
+        };
+        filter.contains_with(peer, history, false, || {
+            self.chat_list_badges_state(peer_id)
+        })
+    }
+
+    /// Asks for the first topics of `peer_id`, which is in a chat list now: its row counts them
+    /// (`Forum::preloadTopics`).
+    fn preload_topics(&mut self, peer_id: PeerId) {
+        if self.peers.get(&peer_id).is_some_and(Peer::is_forum) {
+            let forum = self.ensure_forum(peer_id);
+            if !forum.preload_asked {
+                forum.preload_asked = true;
+                if forum.offset == ForumOffsets::default() && !forum.all_loaded {
+                    self.topic_requests.insert(peer_id);
+                }
+            }
+        }
+    }
+
+    /// The topics of `peer_id` are loaded again from the first (`Forum::reloadTopics`).
+    pub fn reload_topics(&mut self, peer_id: PeerId) {
+        if let Some(forum) = self.forums.get_mut(&peer_id) {
+            forum.begin_reload();
+            self.topic_requests.insert(peer_id);
+        }
+    }
+
+    /// Asks what the server knows of the topic `root_id` of `peer_id` (`Forum::requestTopic`).
+    pub fn request_topic(&mut self, peer_id: PeerId, root_id: MsgId) {
+        if self.peers.get(&peer_id).is_some_and(Peer::is_forum) {
+            let forum = self.ensure_forum(peer_id);
+            if !forum.deleted_topics.contains(&root_id) {
+                forum.stale_root_ids.insert(root_id);
+                self.topic_requests.insert(peer_id);
+            }
+        }
+    }
+
+    /// Asks for the single topics of `peer_id` that wait ([`ForumState::stale_root_ids`]).
+    pub fn request_stale_topics(&mut self, peer_id: PeerId) {
+        let waits = |forum: &ForumState| !forum.stale_root_ids.is_empty();
+        if self.forums.get(&peer_id).is_some_and(waits) {
+            self.topic_requests.insert(peer_id);
+        }
+    }
+
+    /// `true` when [`Self::take_topic_requests`] has groups to return.
+    #[must_use]
+    pub fn has_topic_requests(&self) -> bool {
+        !self.topic_requests.is_empty()
+    }
+
+    /// The next group whose topics are to be asked for, leaving out those in `busy`: the first
+    /// page when none came yet, and the single topics of [`ForumState::take_stale_batch`].
+    #[must_use]
+    pub fn next_topic_request(&self, busy: &BTreeSet<PeerId>) -> Option<PeerId> {
+        self.topic_requests.difference(busy).next().copied()
+    }
+
+    /// The topics of `peer_id` are being asked for ([`Self::next_topic_request`]).
+    pub fn take_topic_request(&mut self, peer_id: PeerId) {
+        self.topic_requests.remove(&peer_id);
+    }
+
+    /// Asks for the topics of `peer_id` again: the server did not answer.
+    pub fn retry_topic_request(&mut self, peer_id: PeerId) {
+        if self.peers.get(&peer_id).is_some_and(Peer::is_forum) {
+            self.topic_requests.insert(peer_id);
+        }
+    }
+
+    /// Takes up to `limit` groups of [`Self::next_topic_request`].
+    pub fn take_topic_requests(&mut self, limit: usize) -> Vec<PeerId> {
+        let mut out = Vec::new();
+        while out.len() < limit
+            && let Some(peer_id) = self.topic_requests.pop_first()
+        {
+            out.push(peer_id);
+        }
+        out
+    }
+
+    /// Unread mentions and reactions came to the topic of the loaded message `id`, or were seen
+    /// there (`HistoryUnreadThings::Proxy::add`, `erase` of the topic).
+    fn add_topic_things(&mut self, id: FullMsgId, mentions: i32, reactions: i32) {
+        let Some(message) = self.messages.get(&id) else {
+            return;
+        };
+        let root = message.topic_root_id();
+        let root = root.unwrap_or(crate::forum::FORUM_GENERAL_TOPIC_ID);
+        let forum = self.forums.get_mut(&id.peer);
+        if let Some(topic) = forum.and_then(|forum| forum.topic_mut(root)) {
+            topic.unread_mentions_count = (topic.unread_mentions_count + mentions).max(0);
+            topic.unread_reactions_count = (topic.unread_reactions_count + reactions).max(0);
+            self.changes
+                .topic_updated(id.peer, root, TopicUpdateFlags::UNREAD_REACTIONS);
+        }
+    }
+
+    /// The loaded message `id` is taken away (`delta` is -1) or brought back (1): the numbers of
+    /// its topic hold it while it is unread (`RepliesList::changeUnreadCountByPost`).
+    fn count_in_topic(&mut self, id: FullMsgId, delta: i32) {
+        let Some(message) = self.messages.get(&id) else {
+            return;
+        };
+        let mentions = message.has_unread_mention();
+        let things = (
+            i32::from(mentions),
+            i32::from(message.has_unread_reaction()),
+        );
+        let incoming = message.is_regular() && !message.is_outgoing();
+        let root = message.topic_root_id();
+        let root = root.unwrap_or(crate::forum::FORUM_GENERAL_TOPIC_ID);
+        let forum = self.forums.get_mut(&id.peer);
+        let Some(topic) = forum.and_then(|forum| forum.topic_mut(root)) else {
+            return;
+        };
+        if incoming
+            && id.msg > topic.read_inbox_max_id
+            && let Some(count) = topic.unread_count.as_mut()
+        {
+            *count = (*count + delta).max(0);
+            self.changes
+                .topic_updated(id.peer, root, TopicUpdateFlags::UNREAD_VIEW);
+        }
+        if things != (0, 0) {
+            self.add_topic_things(id, things.0 * delta, things.1 * delta);
+        }
+        self.topics_counted(id.peer);
+    }
+
+    /// The numbers of a topic of `peer_id` changed: the lists count the group again. Call it after
+    /// a change through [`Self::forum_mut`] or [`Self::ensure_forum`].
+    pub fn topics_counted(&mut self, peer_id: PeerId) {
+        let key = DialogKey::History(peer_id);
+        let was = self
+            .main_list
+            .entry_unread_state(key)
+            .or_else(|| self.archive.chats_list.entry_unread_state(key));
+        if was.is_some_and(|was| was != self.chat_list_unread_state(peer_id)) {
+            self.sync_dialog_lists(peer_id);
+        }
+    }
+
     /// Re-synchronizes a single history across the main list, archive folder,
     /// and all custom filters.
     pub fn sync_dialog_lists(&mut self, peer_id: PeerId) {
@@ -2319,7 +2623,7 @@ impl Session {
 
         let key = DialogKey::History(peer_id);
         let is_archived = history.is_archived();
-        let unread = history.unread_state();
+        let unread = self.chat_list_unread_state(peer_id);
         let date = history.adjusted_chat_list_time_id();
         let fixed_index = history.fixed_on_top_index();
         let pinned_main = history.pinned_index(0);
@@ -2357,9 +2661,12 @@ impl Session {
         self.sync_archive_entry();
 
         let filter_ids: Vec<FilterId> = self.filters.list().iter().map(|f| f.id).collect();
+        // Counted once: a group with topics adds up all of them.
+        let badges = self.chat_list_badges_state(peer_id);
         for fid in filter_ids {
-            self.refresh_history_in_filter(peer_id, fid);
+            self.refresh_history_in_filter(peer_id, fid, unread, badges);
         }
+        self.preload_topics(peer_id);
     }
 
     fn sync_archive_entry(&mut self) {
@@ -2391,9 +2698,17 @@ impl Session {
         }
     }
 
-    fn refresh_history_in_filter(&mut self, peer_id: PeerId, filter_id: FilterId) {
+    /// `unread` and `badges` are the [`Self::chat_list_unread_state`] and
+    /// [`Self::chat_list_badges_state`] of `peer_id`.
+    fn refresh_history_in_filter(
+        &mut self,
+        peer_id: PeerId,
+        filter_id: FilterId,
+        unread: UnreadState,
+        badges: BadgesState,
+    ) {
         let key = DialogKey::History(peer_id);
-        let (matches, unread, sort_key) = {
+        let (matches, sort_key) = {
             let (Some(peer), Some(history), Some(filter)) = (
                 self.peers.get(&peer_id),
                 self.histories.get(&peer_id),
@@ -2404,14 +2719,14 @@ impl Session {
                 }
                 return;
             };
-            let matches = history.in_chat_list && filter.contains(peer, history, false);
-            let unread = history.unread_state();
+            let matches =
+                history.in_chat_list && filter.contains_with(peer, history, false, || badges);
             let date = history.adjusted_chat_list_time_id();
             let pinned = history.pinned_index(filter_id);
             let unread_on_top = self.dialogs_unread_on_top && unread.has_unread_unmuted_for_sort();
             self.sort_shift = self.sort_shift.wrapping_add(1).max(1);
             let sort_key = compute_dialog_sort_key(date, self.sort_shift, 0, pinned, unread_on_top);
-            (matches, unread, sort_key)
+            (matches, sort_key)
         };
 
         let (name_sort_key, name_words, first_letters) = self.peer_search_meta(peer_id);
@@ -2536,6 +2851,7 @@ impl Session {
             .get_mut(&peer_id)
             .is_some_and(|f| f.apply_topic_deleted(root_id, preserve_general));
         if removed {
+            self.topics_counted(peer_id);
             self.changes
                 .topic_updated(peer_id, root_id, TopicUpdateFlags::DESTROYED);
         }
@@ -2559,6 +2875,11 @@ impl Session {
             return false;
         };
         topic.apply_inbox_read_till(read_max_id, unread_count);
+        if topic.unread_count.is_none() {
+            // What is left cannot be counted here (`RepliesList::reloadUnreadCountIfNeeded`).
+            self.request_topic(peer_id, root_id);
+        }
+        self.topics_counted(peer_id);
         self.changes
             .topic_updated(peer_id, root_id, TopicUpdateFlags::UNREAD_VIEW);
         true

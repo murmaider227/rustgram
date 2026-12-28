@@ -1239,6 +1239,33 @@ impl LiveSession {
             .insert(thread, Intervals(intervals.into_iter().collect()));
     }
 
+    /// Reads every topic of a group or a bot with topics to its end (`MarkAsReadThread` in
+    /// `menu/menu_mark_as_read.cpp`). `false`: `peer_id` has no topics.
+    pub(crate) fn mark_topics_read(&mut self, peer_id: PeerId) -> bool {
+        let unread = self.read_session(|s| {
+            let peer = to_data_peer(peer_id);
+            s.peer(peer).filter(|peer| peer.is_forum())?;
+            let topics = s.forum(peer).into_iter().flat_map(|f| f.topics.values());
+            let unread = topics.filter(|topic| topic.unread_count != Some(0));
+            Some(
+                unread
+                    .map(|t| (from_data_msg(t.root_id), t.last_known_server_msg_id))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let Some(unread) = unread else {
+            return false;
+        };
+        for (topic_root_id, last) in unread {
+            let topic = ThreadKey::Topic {
+                peer_id,
+                topic_root_id,
+            };
+            self.mark_place_read_live(SendPlace::thread(topic), from_data_msg(last));
+        }
+        true
+    }
+
     /// See [`HistoryBackend::mark_place_read`](tg_app_core::history::backend::HistoryBackend::mark_place_read):
     /// the read state changes now, the server hears of it in the background
     /// (`RepliesList::readTill`, `SavedSublist::readTill`).

@@ -56,7 +56,7 @@ fn unpack_or_single(env: DecryptedEnvelope) -> Vec<CoreMessage> {
 }
 
 /// Serves `peer` with `key`, answering pings and whatever `reply` returns for other requests.
-fn serve(
+pub(crate) fn serve(
     mut peer: tg_mtproto::FakeServerPeer,
     key: AuthKey,
     salt_seed: u64,

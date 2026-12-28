@@ -3,6 +3,7 @@
 pub mod calls;
 pub mod media;
 pub mod notifications;
+pub mod sound_paths;
 pub mod stories;
 pub mod tray;
 pub mod webview;

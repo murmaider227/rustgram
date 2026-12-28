@@ -105,6 +105,21 @@ pub struct CustomPopupContent {
     pub hide_mark_as_read: bool,
 }
 
+/// A notification that tells only that there is one.
+fn hidden_content(id: NotificationId) -> CustomPopupContent {
+    CustomPopupContent {
+        id,
+        title: strings::APP_NAME.to_owned(),
+        subtitle: None,
+        message: tg_lang::tr::lng_notification_preview(),
+        initials: String::new(),
+        avatar_rgb: [0; 3],
+        hide_name_and_photo: true,
+        hide_reply_button: true,
+        hide_mark_as_read: true,
+    }
+}
+
 /// User interaction emitted by [`CustomPopupManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupAction {
@@ -258,6 +273,8 @@ pub struct CustomPopupManager {
     hide_all_shift_y: f32,
     any_hovered: bool,
     demo_hidden: bool,
+    /// The program is locked: nobody reads the messages on its notifications.
+    locked: bool,
 }
 
 impl Default for CustomPopupManager {
@@ -279,6 +296,7 @@ impl CustomPopupManager {
             hide_all_shift_y: NOTIFY_DELTA_Y,
             any_hovered: false,
             demo_hidden: false,
+            locked: false,
         }
     }
 
@@ -334,6 +352,35 @@ impl CustomPopupManager {
     #[must_use]
     pub fn visible_cards(&self) -> &[PopupCard] {
         &self.visible
+    }
+
+    /// What `card` shows now (`Notification::updateNotifyDisplay`).
+    #[must_use]
+    pub fn shown_content(&self, card: &PopupCard) -> CustomPopupContent {
+        if self.locked {
+            hidden_content(card.content.id)
+        } else {
+            card.content.clone()
+        }
+    }
+
+    /// The program was locked or unlocked, or the screen was (`Manager::doUpdateAll`): a reply
+    /// that is being written goes, what else is shown says nothing any more.
+    pub fn set_locked(&mut self, locked: bool, now_ms: i64) {
+        if self.locked == locked {
+            return;
+        }
+        self.locked = locked;
+        if locked {
+            let mut unlinked = false;
+            for card in self.visible.iter_mut().filter(|card| card.replying) {
+                unlinked |= card.unlink_and_hide_fast(now_ms);
+            }
+            if unlinked {
+                self.promote_from_queue(now_ms, false);
+            }
+            self.recompute_shifts();
+        }
     }
 
     /// Returns the number of active (non-unlinked) visible cards.
@@ -571,11 +618,14 @@ impl CustomPopupManager {
         let mut submit_replies = Vec::new();
         let mut open_reply_ids = Vec::new();
 
+        let locked = self.locked;
         for (idx, geom) in card_geoms.into_iter().enumerate() {
             let Some(card) = self.visible.get_mut(idx) else {
                 continue;
             };
             let card_id = card.content.id;
+            let hidden = locked.then(|| hidden_content(card_id));
+            let shown = hidden.as_ref().unwrap_or(&card.content).clone();
             let alpha = (card.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
             let bg =
                 Color32::from_rgba_unmultiplied(notif_bg.r(), notif_bg.g(), notif_bg.b(), alpha);
@@ -622,31 +672,37 @@ impl CustomPopupManager {
                                 );
                                 // `Notification::updateNotifyDisplay`: the peer's photo
                                 // userpic once loaded, unless names and photos are hidden.
-                                let photo_painted = !card.content.hide_name_and_photo
-                                    && tg_ui::userpic_images::paint_userpic_image(
+                                let photo_painted = !shown.hide_name_and_photo
+                                    && tg_ui::userpic_images::paint_userpic_image_in_shape(
                                         ui.painter(),
                                         avatar_rect,
                                         card_id.context.peer_id,
                                     );
                                 if !photo_painted {
-                                    let avatar_color = if card.content.hide_name_and_photo {
+                                    let avatar_color = if shown.hide_name_and_photo {
                                         active_bg
                                     } else {
                                         Color32::from_rgb(
-                                            card.content.avatar_rgb[0],
-                                            card.content.avatar_rgb[1],
-                                            card.content.avatar_rgb[2],
+                                            shown.avatar_rgb[0],
+                                            shown.avatar_rgb[1],
+                                            shown.avatar_rgb[2],
                                         )
                                     };
-                                    ui.painter().circle_filled(
-                                        avatar_rect.center(),
-                                        NOTIFY_PHOTO_SIZE * 0.5,
+                                    let corner = tg_ui::userpic_images::userpic_corner(
+                                        ui.ctx(),
+                                        card_id.context.peer_id,
+                                        NOTIFY_PHOTO_SIZE,
+                                    )
+                                    .filter(|_| !shown.hide_name_and_photo);
+                                    ui.painter().rect_filled(
+                                        avatar_rect,
+                                        corner.unwrap_or(NOTIFY_PHOTO_SIZE * 0.5),
                                         avatar_color,
                                     );
-                                    let avatar_text = if card.content.hide_name_and_photo {
+                                    let avatar_text = if shown.hide_name_and_photo {
                                         strings::APP_MONOGRAM
                                     } else {
-                                        card.content.initials.as_str()
+                                        shown.initials.as_str()
                                     };
                                     ui.painter().text(
                                         avatar_rect.center(),
@@ -663,7 +719,7 @@ impl CustomPopupManager {
                                     ui.set_min_width(geom.width - NOTIFY_PHOTO_SIZE - 36.0);
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new(&card.content.title)
+                                            egui::RichText::new(&shown.title)
                                                 .font(font_id_from_style(st::semibold_font))
                                                 .color(bold_fg),
                                         );
@@ -702,7 +758,7 @@ impl CustomPopupManager {
                                         );
                                     });
 
-                                    if let Some(sub) = &card.content.subtitle
+                                    if let Some(sub) = &shown.subtitle
                                         && !sub.is_empty()
                                     {
                                         ui.label(
@@ -713,7 +769,7 @@ impl CustomPopupManager {
                                     }
 
                                     ui.label(
-                                        egui::RichText::new(&card.content.message)
+                                        egui::RichText::new(&shown.message)
                                             .font(font_id_from_style(st::normal_font))
                                             .color(body_fg),
                                     );
@@ -721,6 +777,7 @@ impl CustomPopupManager {
                                     if !card.replying && !card.unlinked {
                                         ui.horizontal(|ui| {
                                             if card.can_reply()
+                                                && !shown.hide_reply_button
                                                 && ui
                                                     .small_button(
                                                         tg_lang::tr::lng_notification_reply(),
@@ -730,7 +787,7 @@ impl CustomPopupManager {
                                                 open_reply_ids.push(card_id);
                                                 inner_handled = true;
                                             }
-                                            if !card.content.hide_mark_as_read
+                                            if !shown.hide_mark_as_read
                                                 && ui
                                                     .small_button(
                                                         tg_lang::tr::lng_context_mark_read(),

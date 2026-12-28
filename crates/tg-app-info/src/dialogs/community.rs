@@ -168,6 +168,11 @@ pub fn synthesize_community_dialog_item(
         }
     }
 
+    if let Some(unread) = group.unread_chats {
+        unread_count = unread.chats;
+        unread_muted = unread.muted;
+    }
+
     let preview = if titles.is_empty() {
         format!("{} chats", group.member_peer_ids.len())
     } else {

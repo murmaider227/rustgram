@@ -18,6 +18,7 @@ use tg_data::{
     TypingAction as DataTypingAction, UserId as DataUserId,
 };
 use tg_history::{DialogBadgesState, DialogSendState, LocalDateTime};
+use tg_lang::tr;
 use tg_text::{EntityInText, EntityType, TextWithEntities as UiText};
 use tg_tl::{enums as tl_enums, types as tl_types};
 
@@ -29,12 +30,12 @@ use tg_app_core::dialogs::backend::{
     TypingAction as DialogTyping, TypingState,
 };
 use tg_app_core::history::backend::{
-    AlbumItem, ContactStatusBanner, DocumentAttachment, DraftMessage, ForwardHeader,
+    AlbumItem, AnsweredMedia, ContactStatusBanner, DocumentAttachment, DraftMessage, ForwardHeader,
     GameAttachment, GiveawayAttachment, GiveawayResultsAttachment, HistoryMedia, HistoryMessage,
     HistoryPeerInfo, MessageExtra, PhotoAttachment, PollAttachment, PollOption, ReplyHeader,
-    ServiceAction as UiServiceAction, StickerAttachment, StoryAttachment,
-    TypingAction as HistoryTypingAction, VideoAttachment, VideoStreamAttachment, VoiceAttachment,
-    WidgetAttachment,
+    ReplyLink, ServiceAction as UiServiceAction, StickerAttachment, StoryAttachment,
+    TypingAction as HistoryTypingAction, ViaBotPeer, VideoAttachment, VideoStreamAttachment,
+    VoiceAttachment, WidgetAttachment,
 };
 use tg_app_core::history::sections_model::{
     ContactAttachment, LinkPreviewData, LocationAttachment, RoundVideoAttachment,
@@ -888,7 +889,9 @@ pub fn dialog_item_from_session(
                 Peer::Channel(ch) => ch.is_verified(),
                 Peer::Chat(_) => false,
             };
-            let premium = p.as_user().is_some_and(tg_data::User::is_premium);
+            // `Ui::PeerBadge`: no signs of Premium where it is not sold.
+            let premium =
+                session.premium_possible() && p.as_user().is_some_and(tg_data::User::is_premium);
             let online = special != SpecialRowKind::SavedMessages
                 && p.as_user()
                     .is_some_and(|u| !u.is_self() && u.is_online(now));
@@ -947,9 +950,7 @@ pub fn dialog_item_from_session(
     let mut folders = Vec::new();
     let mut folder_tags = Vec::new();
     for filter in session.filters().list() {
-        if let Some(p) = peer
-            && filter.contains(p, history, false)
-        {
+        if session.filter_contains(filter, peer_id) {
             folders.push(FilterId(filter.id));
             if session.filters().tags_enabled() {
                 folder_tags.push(FolderTagBadge {
@@ -1019,7 +1020,7 @@ pub fn dialog_item_from_session(
             saving: false,
         });
 
-    let data_badges = history.badges_state();
+    let data_badges = session.chat_list_badges_state(peer_id);
     let badges = DialogBadgesState {
         unread_counter: data_badges.unread_counter.max(0),
         unread: data_badges.unread,
@@ -1051,7 +1052,7 @@ pub fn dialog_item_from_session(
         verified,
         premium,
         emoji_status_id: peer
-            .filter(|_| special == SpecialRowKind::None)
+            .filter(|_| special == SpecialRowKind::None && session.premium_possible())
             .and_then(|p| crate::peer_emoji_status::row_emoji_status_id(p, now)),
         online,
         active_call: peer.is_some_and(Peer::has_active_group_call),
@@ -1288,6 +1289,77 @@ pub fn story_reply_header(
     }
 }
 
+/// What the times in the text of `holder` can lead to in the message it answers
+/// (`HistoryItem::generateLocalEntitiesByReply`, `DurationForTimestampLinks`).
+pub(crate) fn answered_media(
+    session: &Session,
+    holder: &Message,
+    target: &Message,
+) -> Option<AnsweredMedia> {
+    if !holder.text().is_some_and(|text| text.text.contains(':')) {
+        return None;
+    }
+    let here = crate::old_part::id_in_view(
+        session,
+        holder.peer_id,
+        target.peer_id,
+        target.full_id().msg,
+    );
+    let secs = match target.media()? {
+        MessageMedia::Document(doc) => {
+            // Voice messages and songs are played by the list they are in.
+            let plays = match doc.kind {
+                DocumentKind::Video => true,
+                DocumentKind::Audio => here.is_some(),
+                DocumentKind::Voice => {
+                    here.is_some() && (target.is_outgoing() || target.ttl_media_seconds().is_none())
+                }
+                _ => false,
+            };
+            let secs = doc.duration.unwrap_or(0.0).max(0.0).round() as u32;
+            (plays && secs > 0).then_some(secs)?
+        }
+        MessageMedia::WebPage(page) if page.kind == "video" => 0,
+        _ => return None,
+    };
+    let mut message = message_to_history_message(session, target);
+    if let Some(id) = here {
+        message.id = id;
+        message.peer_id = from_data_peer(holder.peer_id);
+    }
+    Some(AnsweredMedia {
+        message: Box::new(message),
+        secs,
+    })
+}
+
+/// Where the reply header of `msg` leads when not to a message of its chat
+/// (`Reply::setLinkFrom`).
+fn reply_link(session: &Session, msg: &Message) -> Option<ReplyLink> {
+    let reply = msg.reply_to.as_ref()?;
+    let Some(target) = reply.target_full_msg_id(msg.peer_id) else {
+        if let Some(story) = reply.reply_to_story {
+            return Some(ReplyLink::Story {
+                peer_id: from_data_peer(story.peer),
+                story_id: story.story,
+            });
+        }
+        return reply.reply_from.is_some().then_some(ReplyLink::PrivateChat);
+    };
+    if crate::old_part::id_in_view(session, msg.peer_id, target.peer, target.msg).is_some() {
+        return None;
+    }
+    Some(
+        target
+            .peer
+            .to_channel()
+            .map_or(ReplyLink::PrivateChat, |channel| ReplyLink::OtherChat {
+                channel: channel.0,
+                msg_id: from_data_msg(target.msg).0,
+            }),
+    )
+}
+
 /// Builds `msg`'s reply header for a known `target` state.
 ///
 /// Port of `HistoryView::Reply::update` / `updateName` (`history_view_reply.cpp`): a resolved
@@ -1302,14 +1374,17 @@ pub fn reply_header_for(
     target: ReplyTargetState<'_>,
 ) -> Option<ReplyHeader> {
     let r = msg.reply_to.as_ref()?;
-    let Some(target_id) = r.reply_to_msg_id else {
-        let story = r.reply_to_story?;
-        return Some(story_reply_header(
-            session,
-            msg,
-            story,
-            StoryReplyState::Loading,
-        ));
+    if let (None, Some(story)) = (r.reply_to_msg_id, r.reply_to_story) {
+        let state = StoryReplyState::Loading;
+        return Some(story_reply_header(session, msg, story, state));
+    }
+    // A message of a private chat has no number, only its text and author.
+    let (target_id, target) = match r.reply_to_msg_id {
+        Some(id) => (id, target),
+        None => {
+            r.reply_from.as_ref()?;
+            (DataMsgId(0), ReplyTargetState::Deleted)
+        }
     };
     let quote = r
         .quote_text
@@ -1406,7 +1481,7 @@ pub fn reply_header_for(
                         crate::reply_preview::ReplyTargets::default(),
                     );
                     Some(ReplyHeader {
-                        reply_to_msg_id: from_data_msg(target_id),
+                        reply_to_msg_id: shown_id,
                         author_name: name,
                         author_color_id: color,
                         author_accent: external_sender
@@ -1542,6 +1617,17 @@ pub fn message_to_history_message_with_resolvers(
             .filter(|s| !s.is_empty())
     });
 
+    let via_bot_peer = msg
+        .via_bot_id
+        .and_then(|uid| Some((uid, session.user(uid)?)))
+        .map(|(uid, bot)| ViaBotPeer {
+            id: from_data_peer(DataPeerId::from_user(uid)),
+            is_inline: bot
+                .bot_info
+                .as_ref()
+                .is_some_and(|info| !info.inline_placeholder.is_empty()),
+        });
+
     let poll_extras = match &msg.content {
         MessageContent::Regular {
             media: MessageMedia::Poll(poll),
@@ -1569,6 +1655,8 @@ pub fn message_to_history_message_with_resolvers(
         msg.is_outgoing()
     };
     let extra = MessageExtra {
+        answered: None,
+        reply_link: reply_link(session, msg),
         caption_above: msg.flags.contains(MessageFlags::INVERT_MEDIA),
         service_name: crate::service_texts::card_name(session, msg),
         thread_id: msg
@@ -1585,6 +1673,7 @@ pub fn message_to_history_message_with_resolvers(
         silent: msg.is_silent(),
         effect_id: msg.effect_id.map(|e| e.0),
         via_bot,
+        via_bot_peer,
         send_as_name: None,
         translated_text: None,
         link_preview,
@@ -1616,6 +1705,7 @@ pub fn message_to_history_message_with_resolvers(
         no_forwards: msg.no_forwards() || msg.ttl_media_seconds().is_some(),
         restricted: msg.is_restricted(),
         recent_reactors: crate::inline_reactions::recent_reactors_for(session, msg),
+        grouped_id: msg.grouped_id.filter(|&id| id != 0),
     };
 
     HistoryMessage {
@@ -1852,6 +1942,7 @@ fn convert_message_media(
                     duration_secs,
                     diameter_px: doc.width.unwrap_or(240).max(120),
                     accent_rgb: fallback_rgb,
+                    is_unread: ctx.msg.flags.contains(MessageFlags::MEDIA_IS_UNREAD),
                 }),
                 DocumentKind::Sticker
                 | DocumentKind::AnimatedSticker
@@ -1893,23 +1984,15 @@ fn convert_message_media(
             };
             (Some(hist_media), None, None)
         }
-        MessageMedia::WebPage(wp) if !crate::web_page_view::web_page_is_drawn(wp) => {
-            (None, None, None)
-        }
         MessageMedia::WebPage(wp) => {
+            // The page can be here before the message: an update overtakes an answer.
+            let wp = &*crate::web_page_view::newest(ctx.session, wp);
+            if !crate::web_page_view::web_page_is_drawn(wp) {
+                return (None, None, None);
+            }
             let lp = LinkPreviewData {
-                url: wp.url.clone(),
-                site_name: crate::web_page_view::displayed_site_name(wp),
-                title: crate::web_page_view::displayed_title(wp),
-                description: wp.description.clone().unwrap_or_default(),
-                large_media: wp
-                    .flags
-                    .contains(tg_data::MediaWebPageFlags::FORCE_LARGE_MEDIA)
-                    && !wp
-                        .flags
-                        .contains(tg_data::MediaWebPageFlags::FORCE_SMALL_MEDIA),
                 above_text: ctx.msg.flags.contains(MessageFlags::INVERT_MEDIA),
-                thumb_rgb: Some(avatar_rgb_for_color_index((wp.id.0 % 7) as u8)),
+                ..crate::web_page_view::card(wp)
             };
             (None, Some(lp), None)
         }
@@ -2089,6 +2172,9 @@ fn convert_message_media(
                 )),
                 large_media: true,
                 above_text: false,
+                photo: None,
+                button: None,
+                facts: Default::default(),
             });
             match paid.extended_media.as_slice() {
                 [] => (
@@ -2101,6 +2187,9 @@ fn convert_message_media(
                         thumb_rgb: Some(avatar_rgb_for_color_index(1)),
                         large_media: false,
                         above_text: false,
+                        photo: None,
+                        button: None,
+                        facts: Default::default(),
                     }),
                     Some(format!("⭐ Paid media ({} Stars)", paid.stars_amount)),
                 ),
@@ -2183,6 +2272,9 @@ fn convert_message_media(
                 thumb_rgb: Some(avatar_rgb_for_color_index(3)),
                 large_media: inv.extended_media.is_some(),
                 above_text: false,
+                photo: None,
+                button: None,
+                facts: Default::default(),
             };
             let attached_media = match inv.extended_media.as_deref() {
                 Some(ExtendedMedia::Media(inner)) => convert_message_media(inner, ctx).0,
@@ -2469,6 +2561,21 @@ fn history_service_action(
     }
 }
 
+/// The topic whose settings decide about a notification of `msg` (`HistoryItem::notificationThread`):
+/// in a group with topics what names none is in "General".
+pub(crate) fn notification_topic(session: &Session, msg: &Message) -> Option<DataMsgId> {
+    if !session.peer(msg.peer_id).is_some_and(Peer::is_forum) {
+        return None;
+    }
+    let created = matches!(
+        msg.service_action(),
+        Some(DataServiceAction::TopicCreate { .. })
+    );
+    msg.topic_root_id()
+        .or_else(|| created.then_some(msg.id))
+        .or(Some(tg_data::FORUM_GENERAL_TOPIC_ID))
+}
+
 /// Converts a `tg_data::Message` into an [`IncomingMessageNotification`] for `NotifyBackend`.
 #[must_use]
 pub fn message_to_incoming_notification(
@@ -2573,6 +2680,7 @@ pub fn message_to_incoming_notification(
             ),
         };
 
+    let topic = notification_topic(session, msg);
     let is_self_chat = msg.peer_id == session.self_peer_id();
     let is_broadcast = peer
         .and_then(Peer::as_channel)
@@ -2593,10 +2701,8 @@ pub fn message_to_incoming_notification(
         session_id,
         peer_id,
         peer_kind,
-        topic_root_id: msg
-            .reply_to
-            .as_ref()
-            .and_then(|r| r.top_msg_id)
+        topic_root_id: topic
+            .or_else(|| msg.reply_to.as_ref().and_then(|r| r.top_msg_id))
             .map_or(MsgId(0), from_data_msg),
         monoforum_peer_id: PeerId::ZERO,
         msg_id: from_data_msg(msg.id),
@@ -2605,7 +2711,10 @@ pub fn message_to_incoming_notification(
         sender_id: from_data_peer(sender_data_id),
         sender_name,
         chat_title,
-        topic_title: None,
+        topic_title: topic
+            .and_then(|root| session.forum_topic(msg.peer_id, root))
+            .map(|topic| topic.title.clone())
+            .filter(|title| !title.is_empty()),
         text,
         spoiler_ranges,
         media_kind,
@@ -2667,6 +2776,9 @@ pub fn peer_to_notify_info(session: &Session, peer_id: DataPeerId) -> Option<Not
                 .map(|c| from_data_peer(DataPeerId::from_channel(c))),
             Peer::Chat(_) => None,
         },
+        is_rounded_square: peer
+            .as_channel()
+            .is_some_and(|c| c.is_forum() || c.is_community()),
     })
 }
 
@@ -2731,7 +2843,7 @@ pub fn peer_to_info_profile(
             };
             (
                 u.is_verified(),
-                u.is_premium(),
+                u.is_premium() && session.premium_possible(),
                 (!u.phone.is_empty()).then(|| u.phone.clone()),
                 usernames,
                 bday,
@@ -3315,6 +3427,38 @@ pub fn peer_to_settings_ref(peer: &Peer, now: i32) -> PeerRef {
     }
 }
 
+/// A person or a group that can be chosen in a list of the settings: a group has the number of its
+/// members under its name.
+#[must_use]
+pub fn exception_ref(peer: &Peer, now: i32) -> PeerRef {
+    let mut shown = peer_to_settings_ref(peer, now);
+    let members = match peer {
+        Peer::User(_) => 0,
+        Peer::Chat(chat) => chat.count,
+        Peer::Channel(group) => group.members_count,
+    };
+    if members > 0 {
+        shown.subtitle = tr::lng_chat_status_members(i64::from(members));
+    } else if shown.is_group_or_channel {
+        shown.subtitle = tr::lng_group_status();
+    }
+    shown
+}
+
+/// Somebody in the list of the blocked ones (`BlockedBoxController::createRow`).
+#[must_use]
+pub fn blocked_ref(peer: &Peer, now: i32) -> PeerRef {
+    let mut shown = peer_to_settings_ref(peer, now);
+    shown.subtitle = match peer {
+        Peer::User(user) if !user.phone.is_empty() => tg_lang::countries::format_phone(&user.phone),
+        Peer::User(_) if !shown.username.is_empty() => format!("@{}", shown.username),
+        Peer::User(user) if user.is_bot() => tr::lng_status_bot(),
+        Peer::User(_) => tr::lng_blocked_list_unknown_phone(),
+        _ => tr::lng_group_status(),
+    };
+    shown
+}
+
 /// Builds a `settings::backend::ProfileInfo` for the signed-in self user.
 #[must_use]
 pub fn self_profile_from_session(session: &Session) -> ProfileInfo {
@@ -3596,12 +3740,24 @@ pub fn privacy_key_to_tl(key: PrivacyKey) -> tl_enums::InputPrivacyKey {
         PrivacyKey::Birthday => tl_enums::InputPrivacyKey::Birthday,
         PrivacyKey::GiftsAutoSave => tl_enums::InputPrivacyKey::StarGiftsAutoSave,
         PrivacyKey::SavedMusic => tl_enums::InputPrivacyKey::SavedMusic,
+        PrivacyKey::NoPaidMessages => tl_enums::InputPrivacyKey::NoPaidMessages,
     }
 }
 
 /// Converts a slice of TL `PrivacyRule` values into a `settings::backend::PrivacyRule`.
 #[must_use]
-pub fn privacy_rules_from_tl(rules: &[tl_enums::PrivacyRule]) -> PrivacyRule {
+pub fn privacy_rules_from_tl(rules: &[tl_enums::PrivacyRule], session: &Session) -> PrivacyRule {
+    // The server tells the bare id of a group and of a supergroup alike (`PrivacyRulesFromTL`). One
+    // that is not known here stays: saving the rule must not drop it.
+    let group = |bare: i64| {
+        let chat = tg_data::ChatId::from_tl(bare);
+        let channel = tg_data::ChannelId::from_tl(bare);
+        if !session.chat_loaded(chat) && session.channel_loaded(channel) {
+            DataPeerId::from_channel(channel).0
+        } else {
+            DataPeerId::from_chat(chat).0
+        }
+    };
     let mut out = PrivacyRule {
         option: PrivacyOption::Nobody,
         ..Default::default()
@@ -3634,16 +3790,10 @@ pub fn privacy_rules_from_tl(rules: &[tl_enums::PrivacyRule]) -> PrivacyRule {
                 }
             }
             tl_enums::PrivacyRule::PrivacyValueAllowChatParticipants(c) => {
-                for &cid in &c.chats {
-                    out.always_allow
-                        .push(DataPeerId::from_chat(tg_data::ChatId::from_tl(cid)).0);
-                }
+                out.always_allow.extend(c.chats.iter().map(|id| group(*id)));
             }
             tl_enums::PrivacyRule::PrivacyValueDisallowChatParticipants(c) => {
-                for &cid in &c.chats {
-                    out.never_allow
-                        .push(DataPeerId::from_chat(tg_data::ChatId::from_tl(cid)).0);
-                }
+                out.never_allow.extend(c.chats.iter().map(|id| group(*id)));
             }
             tl_enums::PrivacyRule::PrivacyValueAllowPremium => out.always_premiums = true,
             tl_enums::PrivacyRule::PrivacyValueAllowBots => out.always_miniapps = true,
@@ -3712,13 +3862,13 @@ pub fn privacy_rule_to_tl(
             ),
         );
     }
-    if rule.always_premiums {
+    if rule.always_premiums && rule.option != PrivacyOption::Everybody {
         out.push(tl_enums::InputPrivacyRule::InputPrivacyValueAllowPremium);
     }
-    if rule.always_miniapps {
+    if rule.always_miniapps && rule.option != PrivacyOption::Everybody {
         out.push(tl_enums::InputPrivacyRule::InputPrivacyValueAllowBots);
     }
-    if rule.never_miniapps {
+    if rule.never_miniapps && rule.option != PrivacyOption::Nobody {
         out.push(tl_enums::InputPrivacyRule::InputPrivacyValueDisallowBots);
     }
     match rule.option {
@@ -3764,6 +3914,7 @@ pub fn authorization_from_tl(auth: &tl_types::Authorization) -> ActiveSession {
         active_time,
         accept_calls: !entry.calls_disabled,
         accept_secret_chats: !entry.encrypted_disabled,
+        incomplete: entry.incomplete,
     }
 }
 

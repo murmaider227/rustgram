@@ -76,6 +76,20 @@ pub(crate) fn request_for_rows(
     }
 }
 
+/// The same for what a search in the chat list found.
+pub(crate) fn request_for_search(
+    live: &crate::session::LiveSession,
+    found: &tg_app_core::dialogs::backend::SearchResults,
+) {
+    let peers = found.global_peers.iter().filter_map(|p| p.emoji_status_id);
+    let messages = found.messages.iter().filter_map(|m| m.emoji_status_id);
+    let ids: Vec<u64> = peers.chain(messages).collect();
+    if !ids.is_empty() {
+        crate::custom_emoji_loader::request(live, &ids);
+    }
+    request_for_rows(live, &found.local_chats);
+}
+
 /// Queues the profile header's emoji status for the custom emoji loader.
 pub(crate) fn request_for_profile(
     live: &crate::session::LiveSession,

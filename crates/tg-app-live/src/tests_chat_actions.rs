@@ -1458,3 +1458,19 @@ fn a_mention_that_comes_while_all_are_read_is_counted_after_a_refusal() {
     let count = live.read_session(|s| s.history(data_group()).map(|h| h.unread_mentions_count));
     assert_eq!(count, Some(3), "two from before and the new one");
 }
+
+#[test]
+fn view_as_messages_and_as_topics_does_not_wait_for_the_server() {
+    use tg_app_core::info::backend::InfoBackend;
+    use tg_app_core::session_api::AppSession;
+    let (rpc, mut live) = chat();
+    rpc.hold();
+    for as_messages in [true, false] {
+        while_drawing(|| {
+            InfoBackend::toggle_view_forum_as_messages(&mut live, group(), as_messages)
+                .expect("shown at once");
+        });
+        assert_eq!(live.views_forum_as_messages(group()), as_messages);
+    }
+    rpc.answer();
+}

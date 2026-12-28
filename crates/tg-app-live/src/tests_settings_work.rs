@@ -1110,3 +1110,76 @@ fn a_refused_language_is_not_called_switched_and_its_question_stays() {
     assert!(live.pending_language_prompt().is_some());
     assert_eq!(live.active_language_code(), before, "without its strings");
 }
+
+/// The server tells every group of a rule by its bare number. A supergroup is found under it, or its
+/// row in the list is not marked, and allowing it leaves it among those who are never allowed.
+#[test]
+fn a_supergroup_among_the_exceptions_is_the_one_in_the_list() {
+    use tl_enums::PrivacyRule as Rule;
+    let (rpc, live) = session();
+    let group = DataPeerId::from_channel(tg_data::ChannelId(42));
+    live.write_session(|s| {
+        let mut group = tg_data::Channel::new(tg_data::ChannelId(42));
+        group.set_flags(tg_data::ChannelFlags::MEGAGROUP);
+        group.common.loaded_status = tg_data::LoadedStatus::Normal;
+        s.upsert_channel(group, tg_data::PeerUpdateFlags::empty());
+    });
+    rpc.set_handler(|ctor, _| {
+        (ctor == tl_fns::account::GetPrivacy::CONSTRUCTOR_ID).then(|| {
+            let refused = tl_types::PrivacyValueDisallowChatParticipants {
+                chats: vec![42, 43],
+            };
+            let rules = tl_types::account::PrivacyRules {
+                rules: vec![
+                    Rule::PrivacyValueDisallowChatParticipants(refused),
+                    Rule::PrivacyValueAllowContacts,
+                ],
+                chats: Vec::new(),
+                users: Vec::new(),
+            };
+            tl_enums::account::PrivacyRules::PrivacyRules(rules).to_bytes()
+        })
+    });
+    while_drawing(|| live.privacy_rule(KEY));
+    assert!(live.wait_settings_reads(SOON));
+    let rule = while_drawing(|| live.privacy_rule(KEY));
+    assert!(rule.never_allow.contains(&group.0), "{rule:?}");
+    // One that is not known here is kept, so that saving does not drop it.
+    let unknown = DataPeerId::from_chat(tg_data::ChatId(43));
+    assert!(rule.never_allow.contains(&unknown.0), "{rule:?}");
+}
+
+/// "Premium users" and Mini Apps are exceptions of a rule that is not for everybody (`RulesToTL`).
+#[test]
+fn a_rule_for_everybody_is_sent_without_premium_users() {
+    let (rpc, mut live) = session();
+    for (option, sent_kinds) in [(PrivacyOption::Everybody, 0), (PrivacyOption::Contacts, 2)] {
+        let rule = PrivacyRule {
+            option,
+            always_premiums: true,
+            always_miniapps: true,
+            ..PrivacyRule::default()
+        };
+        let saved = Later::ask_settings(&mut live, SettingsQueue::Privacy, move |b| {
+            b.set_privacy_rule(KEY, rule)
+        });
+        let _ = done(&saved, &live);
+        let sent = rpc.calls::<tl_fns::account::SetPrivacy>();
+        let rules = &sent.last().expect("sent").rules;
+        assert_eq!(rules.len(), 1 + sent_kinds, "{rules:?}");
+    }
+}
+
+/// One group refuses the timer: the chats after it get it all the same.
+#[test]
+fn a_timer_reaches_the_chats_after_one_that_refuses() {
+    let (rpc, mut live) = session();
+    let person = DataPeerId::from_user(DataUserId(PEER_ID as u64)).0;
+    let nobody = DataPeerId::from_chat(tg_data::ChatId(77)).0;
+    let saved = Later::ask_settings(&mut live, SettingsQueue::Privacy, move |b| {
+        b.set_chats_ttl(&[nobody, person], 86_400)
+    });
+    assert!(done(&saved, &live).is_err(), "it is told");
+    let sent = rpc.calls::<tl_fns::messages::SetHistoryTTL>();
+    assert_eq!(sent.len(), 2);
+}

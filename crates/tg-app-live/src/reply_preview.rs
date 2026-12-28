@@ -205,6 +205,13 @@ fn has_spoiler_for_preview(media: &MessageMedia) -> bool {
     }
 }
 
+/// The picture of a page above the message field (`DrawWebPageDataPreview`).
+#[must_use]
+pub fn web_page_image(page: &tg_data::WebPageData) -> Option<OwnedReplyImage> {
+    let media = MessageMedia::WebPage(Box::new(page.clone()));
+    media_image(&media, true).map(|image| image.to_owned_image())
+}
+
 /// `Media::hasReplyPreview` (`Story::hasReplyPreview` for a story's media).
 fn media_has_preview(media: &MessageMedia) -> bool {
     match media {

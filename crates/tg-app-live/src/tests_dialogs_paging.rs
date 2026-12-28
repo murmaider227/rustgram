@@ -20,7 +20,7 @@ use tokio::sync::{broadcast, watch};
 use crate::convert::to_data_peer;
 use crate::session::LiveSession;
 use tg_app_core::dialogs::backend::{DialogListQuery, DialogsBackend};
-use tg_app_core::stand_in::types::FilterId;
+use tg_app_core::stand_in::types::{FilterId, PeerId};
 
 const MAIN_CHATS: usize = 250;
 const ARCHIVED_CHATS: usize = 30;
@@ -896,4 +896,37 @@ fn a_failed_page_is_retried_without_any_chat_list_read() {
     // Read only now that the list is loaded: every chat arrived.
     let (main, _) = list_peers(&live, DialogListQuery::Filter(FilterId::ALL));
     assert_eq!(main.len(), MAIN_CHATS, "every chat arrived");
+}
+
+/// Looking for the next unread channel only looks: the pages of the archive are not loaded for it.
+#[test]
+fn the_next_unread_channel_is_found_without_asking_the_server() {
+    let (_rt, server, live) = start();
+    let all = |_: PeerId| true;
+    assert!(
+        live.first_unread_channel(DialogListQuery::Archive, &all)
+            .is_none()
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(server.get_dialogs_calls(1), 0);
+
+    live.start_chats_list_request(|| {});
+    wait_until("the main list", || {
+        !live.dialogs_preload_running() && live.read_session(|s| s.main_list().loaded())
+    });
+    // Chats 2, 7 and 12 are channels, 1 and 6 groups.
+    live.write_session(|s| {
+        for index in [1, 6, 7, 12] {
+            s.set_history_unread_count(data_peer(index), 3);
+        }
+    });
+    let list = DialogListQuery::Filter(FilterId::ALL);
+    let peer = |index| crate::convert::from_data_peer(data_peer(index));
+    let next = |shown: &dyn Fn(PeerId) -> bool| {
+        let row = live.first_unread_channel(list, shown);
+        row.map(|row| (row.peer_id, row.badges.unread_counter))
+    };
+    assert_eq!(next(&all), Some((peer(7), 3)));
+    assert_eq!(next(&|p| p != peer(7)), Some((peer(12), 3)));
+    assert_eq!(next(&|_| false), None);
 }

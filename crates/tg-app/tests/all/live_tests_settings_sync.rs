@@ -466,6 +466,7 @@ fn global_privacy_default_ttl_and_sensitive_content_sync() {
         disable_sensitive_content_filtering: true,
         sensitive_can_change: true,
         global_ttl_seconds: 604_800,
+        ..gp.clone()
     };
 
     h.fake.clear_recorded();

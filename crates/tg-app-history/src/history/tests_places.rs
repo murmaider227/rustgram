@@ -703,7 +703,7 @@ fn messages_of_a_place_can_be_selected_copied_and_forwarded() {
         assert!(
             actions.iter().any(|a| matches!(
                 a,
-                HistoryAction::ForwardMessages { from_peer, msg_ids }
+                HistoryAction::ForwardMessages { from_peer, msg_ids, .. }
                     if *from_peer == chat() && *msg_ids == [FILE, LINK]
             )),
             "{place:?}: {actions:?}"
@@ -1386,12 +1386,37 @@ fn a_closed_topic_has_no_field_and_takes_nothing() {
             .query_by_role(egui::accesskit::Role::MultilineTextInput)
             .is_none()
     );
+    // "via @bot" writes nothing into the field that is not there.
+    {
+        let Stage { widget, store, .. } = harness.state_mut();
+        widget.compose_mut().append_text("kept");
+        let info = tg_app_core::history::backend::HistoryBackend::peer_info(store, chat());
+        let link = tg_ui::entity_link::EntityLink::InlineBot("gif".to_owned());
+        let info = info.expect("the group");
+        let action = widget.handle_entity_link(MsgId(1), link, chat(), &info, store, 1.0);
+        assert_eq!(action, None);
+        assert_eq!(widget.compose_mut().text, "kept");
+        widget.compose_mut().text.clear();
+    }
     let before = stored(&harness.state().store, Place::Topic).len();
     let Stage { widget, store, .. } = harness.state_mut();
     assert!(!widget.is_field_shown());
     assert!(!widget.send_sticker(tg_chat::DocumentId(1), store, 1.0));
     settle(&mut harness);
     assert_eq!(stored(&harness.state().store, Place::Topic).len(), before);
+}
+
+#[test]
+fn a_tag_that_is_searched_in_the_chat_closes_the_topic_over_it() {
+    // `MainWidget::searchMessages`, `closeFirstSection`.
+    let store = store_with(Place::Topic, contents());
+    let mut harness = open_with(Place::Topic, store, SIZE, false, false);
+    let widget = &mut harness.state_mut().widget;
+    widget.search_on_open(chat(), "#build".to_owned());
+    settle(&mut harness);
+    let widget = &harness.state().widget;
+    assert!(widget.is_chat_search_open());
+    assert_eq!(widget.chat_search().query, "#build");
 }
 
 #[test]

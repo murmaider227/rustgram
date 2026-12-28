@@ -7,7 +7,7 @@
 
 use tg_app_core::core_types::dto::rich_compose::RichThreadDraft;
 use tg_app_core::history::backend::HistoryBackend;
-use tg_app_core::history::sections_model::ThreadKey;
+use tg_app_core::history::sections_model::{DraftPage, ThreadKey};
 use tg_app_core::stand_in::types::PeerId;
 
 /// How often the stored draft of the open chat is looked at.
@@ -42,9 +42,23 @@ impl DraftSync {
         self.shown = shown;
     }
 
-    /// Whether the user changed the field since it was loaded or saved.
+    /// Whether the user changed the field since it was loaded or saved. The page of a link that
+    /// came by itself is no change; one that was chosen is.
     pub(crate) fn is_changed(&self, current: &Option<RichThreadDraft>) -> bool {
-        self.shown != *current
+        match (&self.shown, current) {
+            (Some(shown), Some(current)) => {
+                fn chosen(draft: &RichThreadDraft) -> Option<&DraftPage> {
+                    draft.page.as_ref().filter(|page| page.manual)
+                }
+                shown.text != current.text
+                    || shown.reply_to != current.reply_to
+                    || shown.reply_quote != current.reply_quote
+                    || shown.no_webpage != current.no_webpage
+                    || shown.suggest != current.suggest
+                    || chosen(shown) != chosen(current)
+            }
+            (shown, current) => shown != current,
+        }
     }
 
     /// Whether the field changed without the save timer knowing (a sent, returned or restored text,
@@ -109,6 +123,7 @@ pub(crate) fn take_migrated_draft(peer_id: PeerId, backend: &mut dyn HistoryBack
         let moved = RichThreadDraft {
             text: old.text,
             no_webpage: old.no_webpage,
+            page: old.page,
             ..RichThreadDraft::default()
         };
         backend.save_rich_draft(to, Some(moved));
@@ -117,12 +132,17 @@ pub(crate) fn take_migrated_draft(peer_id: PeerId, backend: &mut dyn HistoryBack
 }
 
 /// Our own save can come back with small differences (a server date, a normalized quote): only the
-/// text and the reply count.
+/// text, the reply and what was chosen for the page count.
 fn same_content(a: &Option<RichThreadDraft>, b: &Option<RichThreadDraft>) -> bool {
+    let page = |d: &RichThreadDraft| {
+        let chosen = d.page.as_ref().filter(|page| page.manual);
+        // Its address can come back written in another way.
+        (d.no_webpage, chosen.map(|page| (page.large, page.above)))
+    };
     let key = |d: &Option<RichThreadDraft>| {
         d.as_ref()
-            .map(|d| (d.text.text.trim().to_owned(), d.reply_to))
-            .filter(|(text, reply)| !text.is_empty() || reply.is_some())
+            .map(|d| (d.text.text.trim().to_owned(), d.reply_to, page(d)))
+            .filter(|(text, reply, _)| !text.is_empty() || reply.is_some())
     };
     key(a) == key(b)
 }
@@ -153,6 +173,31 @@ mod tests {
             None
         );
         assert_eq!(sync.incoming(2000, || draft("phone"), || None), Some(None));
+    }
+
+    #[test]
+    fn a_page_that_came_by_itself_is_not_typed_and_a_chosen_one_is() {
+        let link = |manual, above| {
+            draft("example.org").map(|draft| RichThreadDraft {
+                page: Some(DraftPage {
+                    url: "https://example.org".to_owned(),
+                    large: None,
+                    above,
+                    manual,
+                }),
+                ..draft
+            })
+        };
+        let mut sync = DraftSync::default();
+        sync.loaded(draft("example.org"), draft("example.org"));
+        assert!(!sync.is_changed(&link(false, false)), "nobody typed");
+        assert!(sync.is_changed(&link(true, true)), "someone moved it");
+        // The field is not saved for it, and another device still changes it.
+        assert!(!sync.has_unsaved_change(1000, || link(false, false)));
+        assert_eq!(
+            sync.incoming(1000, || link(false, false), || link(true, true)),
+            Some(link(true, true))
+        );
     }
 
     #[test]

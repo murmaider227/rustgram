@@ -7,6 +7,8 @@
 //! `Telegram/SourceFiles/dialogs/ui/dialogs_suggestions.cpp`,
 //! and the filtered/search sections of `Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp`.
 
+use std::sync::Arc;
+
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, ScrollArea, Sense, Stroke,
     StrokeKind, Ui, Vec2,
@@ -20,8 +22,8 @@ use tg_ui::theme::Colors;
 use tg_ui::unread_badge::{UnreadBadgeKind, paint_unread_badge};
 
 use crate::dialogs::backend::{
-    ChatTypeFilter, DialogsBackend, SearchRequest, SearchResults, SearchTab, SpecialRowKind,
-    TopPeerItem,
+    ChatTypeFilter, DialogsBackend, RecentPeerItem, SearchRequest, SearchResults, SearchTab,
+    SpecialRowKind, TopPeerItem,
 };
 use crate::dialogs::layout::{
     DialogColors, RowPaintState, SEARCHED_BAR_HEIGHT, measure_text_i32, paint_dialog_row,
@@ -193,6 +195,41 @@ pub struct DialogsSearchState {
     /// Maximum global media results requested (grows with "Load more").
     pub media_limit: usize,
     media_results_key: Option<(SearchStripMedia, String, usize)>,
+    /// Version of the data [`Self::media_results`] were read from.
+    media_version: Option<u64>,
+    /// How the search is that the shown results are of; `None`: the backend is asked.
+    pub(crate) shown_state: Option<ListState>,
+    /// People often written to and found before, shown while nothing is typed.
+    suggested: SuggestedPeers,
+}
+
+/// See [`DialogsSearchState::suggested`].
+#[derive(Debug, Clone, Default)]
+struct SuggestedPeers {
+    /// Version of the data and when it was read.
+    read: Option<(u64, f64)>,
+    top: Arc<Vec<TopPeerItem>>,
+    recent: Arc<Vec<RecentPeerItem>>,
+}
+
+impl SuggestedPeers {
+    /// Reads both again when the data changed, and once a second: "last seen" goes on.
+    fn refresh(&mut self, backend: &dyn DialogsBackend, time: f64) {
+        let version = backend.search_version();
+        let fresh = self
+            .read
+            .is_some_and(|(of, at)| of == version && (0.0..1.0).contains(&(time - at)));
+        if fresh {
+            return;
+        }
+        self.read = Some((version, time));
+        self.top = Arc::new(if backend.top_peers_enabled() {
+            backend.top_peers()
+        } else {
+            Vec::new()
+        });
+        self.recent = Arc::new(backend.recent_search_peers());
+    }
 }
 
 impl Default for DialogsSearchState {
@@ -214,6 +251,9 @@ impl Default for DialogsSearchState {
             media_results: GlobalMediaPage::default(),
             media_limit: GLOBAL_MEDIA_PAGE_SIZE,
             media_results_key: None,
+            media_version: None,
+            shown_state: None,
+            suggested: SuggestedPeers::default(),
         }
     }
 }
@@ -545,11 +585,19 @@ impl SearchStripMedia {
 
 /// Loads global media results for the active media tab and `query` through
 /// `InfoBackend::global_media` (`messages.searchGlobal` in live mode), refreshing only when
-/// the tab, query or limit changed. Call once per frame before rendering the search column.
-pub fn sync_global_media(state: &mut DialogsSearchState, query: &str, backend: &dyn InfoBackend) {
+/// the tab, query or limit changed, or what is known changed while the results are not here:
+/// `version` is [`DialogsBackend::search_version`]. Call once per frame before rendering the
+/// search column.
+pub fn sync_global_media(
+    state: &mut DialogsSearchState,
+    query: &str,
+    backend: &dyn InfoBackend,
+    version: u64,
+) {
     read_global_media(
         state,
         query,
+        version,
         |tab, query, limit| backend.global_media(tab, query, limit),
         |tab, query| backend.global_media_state(tab, query),
     );
@@ -558,6 +606,7 @@ pub fn sync_global_media(state: &mut DialogsSearchState, query: &str, backend: &
 fn read_global_media(
     state: &mut DialogsSearchState,
     query: &str,
+    version: u64,
     read: impl Fn(SharedMediaTab, &str, usize) -> GlobalMediaPage,
     list_state: impl Fn(SharedMediaTab, &str) -> ListState,
 ) {
@@ -566,9 +615,13 @@ fn read_global_media(
         return;
     };
     let key = (media, query.trim().to_owned(), state.media_limit);
-    if state.media_results_key.as_ref() == Some(&key) && state.media_state == ListState::Ready {
+    let same_data = state.media_version == Some(version);
+    if state.media_results_key.as_ref() == Some(&key)
+        && (state.media_state == ListState::Ready || same_data)
+    {
         return;
     }
+    state.media_version = Some(version);
     let tab = media.shared_media_tab();
     // The answer can come between the two questions: what was read before it is not the end then.
     let (mut page, media_state) = read_list(
@@ -675,8 +728,14 @@ pub fn show_search_header_tabs(
     );
 
     // Optional Saved Messages / tag filter strip (`dialogs_search_tags.cpp`).
-    let tags = backend.search_tags();
-    if !tags.is_empty() && state.in_peer == Some(backend.saved_messages_peer_id()) {
+    let in_saved =
+        state.in_peer.is_some() && state.in_peer == Some(backend.saved_messages_peer_id());
+    let tags = if in_saved {
+        backend.search_tags()
+    } else {
+        Vec::new()
+    };
+    if !tags.is_empty() {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.add_space(10.0);
@@ -1068,8 +1127,10 @@ pub fn show_search_body(
         }
     }
 
-    let request = state.build_request(query);
-    if let Some(note) = search_note(backend.search_state(&request)) {
+    let search_state = state
+        .shown_state
+        .unwrap_or_else(|| backend.search_state(&state.build_request(query)));
+    if let Some(note) = search_note(search_state) {
         ui.add_space(12.0);
         ui.vertical_centered(|ui| {
             ui.label(
@@ -1166,11 +1227,9 @@ fn show_search_suggestions(
     colors: &DialogColors<'_>,
 ) -> Option<SearchViewAction> {
     let mut action = None;
-    let top_peers = if backend.top_peers_enabled() {
-        backend.top_peers()
-    } else {
-        Vec::new()
-    };
+    let time = ui.input(|i| i.time);
+    state.suggested.refresh(backend, time);
+    let top_peers = Arc::clone(&state.suggested.top);
     if !top_peers.is_empty() {
         let (_, bar_rect) = ui.allocate_space(Vec2::new(width, SEARCHED_BAR_HEIGHT));
         let in_row = (width / TOP_PEER_CELL_WIDTH).floor().max(1.0) as usize;
@@ -1219,7 +1278,7 @@ fn show_search_suggestions(
     }
 
     // Recent search peers section (`RecentsController` in `dialogs_suggestions.cpp`).
-    let recent = backend.recent_search_peers();
+    let recent = Arc::clone(&state.suggested.recent);
     if !recent.is_empty() {
         let (_, bar_rect) = ui.allocate_space(Vec2::new(width, SEARCHED_BAR_HEIGHT));
         let clear_hovered = ui
@@ -1550,7 +1609,7 @@ mod tests {
             page(if reads.get() > 1 { 40 } else { 20 })
         };
         for _ in 0..3 {
-            read_global_media(&mut state, "cats", read, |_, _| ListState::Ready);
+            read_global_media(&mut state, "cats", 1, read, |_, _| ListState::Ready);
         }
         assert_eq!(state.media_results.total_count, 40);
         assert_eq!(state.media_state, ListState::Ready);

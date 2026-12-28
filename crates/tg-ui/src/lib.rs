@@ -15,6 +15,7 @@ pub use tg_text;
 pub use tg_theme;
 
 pub mod anim;
+pub mod animated_emoji;
 pub mod bidi;
 pub mod clipboard;
 pub mod colored;
@@ -31,6 +32,8 @@ pub mod over;
 pub mod painter;
 pub mod peer_color;
 pub mod platform;
+pub mod premium_sold;
+pub mod quote_bar;
 #[cfg(any(test, feature = "soft-raster"))]
 pub mod soft_raster;
 pub mod spoiler_line;

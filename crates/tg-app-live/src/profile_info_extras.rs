@@ -366,6 +366,18 @@ pub(crate) fn peer_profile_balance(
     (info.ton_nanos > 0 || info.stars_balance > 0).then_some(info)
 }
 
+/// Whether the chat with `peer` is one with a person whose full info did not come yet.
+pub(crate) fn person_info_needed(live: &LiveSession, peer: DataPeerId) -> bool {
+    peer.to_user().is_some_and(|user| {
+        read_session(live, |s| {
+            s.user(user).is_some_and(|user| {
+                let known = user.common.loaded_status >= LoadedStatus::Full;
+                !known && !user.is_bot() && !user.is_self() && !user.is_service_user()
+            })
+        })
+    })
+}
+
 /// Loads the full info of `peer_id` into the session (`users.getFullUser`,
 /// `messages.getFullChat` or `channels.getFullChannel`).
 pub(crate) fn load_full_peer(live: &LiveSession, peer_id: PeerId) {

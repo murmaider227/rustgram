@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use egui::accesskit::Role;
 use egui::{
@@ -47,9 +48,9 @@ use crate::history::backend::{
     AvailableMessageEffect, AvailableReactionItem, HistoryBackend, HistoryMessage, VoiceAttachment,
 };
 use crate::history::sections_model::{
-    InlineBotResult, InlineBotResultKind, LinkPreviewData, MESSAGE_EFFECTS, RoundVideoAttachment,
-    SendAsPeer, SlowModeState, animated_effect_lottie_json, animated_reaction_lottie_json,
-    effect_name_and_accent, parse_inline_bot_query,
+    DraftPage, InlineBotResult, InlineBotResultKind, LinkPage, LinkPreviewAnswer, LinkPreviewData,
+    MESSAGE_EFFECTS, RoundVideoAttachment, SendAsPeer, SlowModeState, animated_effect_lottie_json,
+    animated_reaction_lottie_json, effect_name_and_accent, parse_inline_bot_query,
 };
 use crate::history::theme::HistoryColors;
 use tg_app_core::info::later::read_or_wait;
@@ -877,6 +878,7 @@ impl RoundVideoRecorderState {
             duration_secs,
             diameter_px: 220,
             accent_rgb: ([0x38, 0x62, 0x8F], [0x67, 0xB2, 0xE8]),
+            is_unread: false,
         })
     }
 
@@ -1554,41 +1556,70 @@ fn paint_wavy_underline(painter: &Painter, x0: f32, x1: f32, y: f32, color: Colo
 // 4. Link Preview Editing (above compose field, with remove/disable)
 // ---------------------------------------------------------------------------
 
-/// Height of the editable link preview strip above the compose input.
-pub const LINK_PREVIEW_BAR_HEIGHT: f32 = 48.0;
-
 /// Debounce delay in milliseconds before invoking `messages.getWebPagePreview` while typing a URL.
 pub const LINK_PREVIEW_DEBOUNCE_MS: u64 = 400;
 
-/// Stateful link preview detector and editor above the compose input.
+/// The preview of the links in the field (`HistoryView::Controls::WebpageProcessor`): the first link
+/// that has one is shown, a page that is being made is waited for.
 #[derive(Debug, Clone, Default)]
 pub struct LinkPreviewEditorState {
-    /// Currently resolved preview, if any.
+    /// The page that goes with the message, as it will show it.
     pub preview: Option<LinkPreviewData>,
-    /// URL the user explicitly disabled via `×`.
+    /// Set when the preview was removed (`WebPageDraft::removed`). It counts until the text has no
+    /// link any more.
     pub disabled_url: Option<String>,
-    /// Last URL resolved via backend.
-    last_url: Option<String>,
-    /// Pending URL awaiting debounce deadline `(url, ready_at_ms)`.
-    pending_debounce: Option<(String, u64)>,
-    /// The preview is still on its way: it is asked for until it is here.
+    /// The page of [`Self::preview`].
+    page: Option<LinkPage>,
+    /// The links of the text that were looked at.
+    links: Vec<String>,
+    /// The link whose page is shown or waited for (`_link`).
+    link: Option<String>,
+    /// How the page is shown, and whether someone said so (`_draft`).
+    choice: DraftPage,
+    /// Links that were typed just now, and when they are looked at.
+    pending_debounce: Option<(Vec<String>, u64)>,
+    /// The page is still on its way: it is looked for again.
     waits: bool,
+    /// It is being made, and is asked for after so many seconds.
+    being_made: Option<u32>,
 }
 
 impl LinkPreviewEditorState {
     /// Resets state (e.g. after sending or switching peers).
     pub fn clear(&mut self) {
-        self.preview = None;
-        self.disabled_url = None;
-        self.last_url = None;
-        self.pending_debounce = None;
-        self.waits = false;
+        *self = Self::default();
+    }
+
+    /// Takes the page of a draft (`WebpageProcessor::apply`).
+    pub fn apply_draft(&mut self, page: Option<DraftPage>, removed: bool) {
+        self.clear();
+        self.choice = page.filter(|_| !removed).unwrap_or_default();
+        self.disabled_url = removed.then(String::new);
+        if self.choice.manual {
+            self.link = Some(self.choice.url.clone());
+            self.waits = true;
+        }
+    }
+
+    /// The page for the draft of what is in the field.
+    #[must_use]
+    pub fn draft_page(&self) -> Option<DraftPage> {
+        let url = match &self.preview {
+            Some(page) => page.url.clone(),
+            None if self.choice.manual => self.choice.url.clone(),
+            None => return None,
+        };
+        let page = DraftPage {
+            url,
+            ..self.choice.clone()
+        };
+        (!self.is_disabled() && !page.url.is_empty()).then_some(page)
     }
 
     /// Returns `true` if a link preview bar should be displayed above the compose field.
     #[must_use]
     pub const fn is_visible(&self) -> bool {
-        self.preview.is_some()
+        self.preview.is_some() || self.being_made.is_some()
     }
 
     /// Returns `true` if the user explicitly disabled link previews for the current text.
@@ -1605,55 +1636,132 @@ impl LinkPreviewEditorState {
 
     /// Re-enables link previews after a user clicked `×` to remove the preview.
     pub fn re_enable_preview(&mut self) {
+        self.clear();
+    }
+
+    /// The preview is not wanted (`apply({ .removed = true })`).
+    pub fn remove(&mut self) {
+        let link = self.link.take().unwrap_or_default();
+        self.forget_page();
+        self.choice = DraftPage::default();
+        self.pending_debounce = None;
+        self.disabled_url = Some(link);
+    }
+
+    /// The page that is shown, when it is here.
+    #[must_use]
+    pub const fn page(&self) -> Option<&LinkPage> {
+        self.page.as_ref()
+    }
+
+    /// The link whose page is shown or waited for.
+    #[must_use]
+    pub fn link(&self) -> Option<&str> {
+        self.link.as_deref()
+    }
+
+    /// How the page is shown.
+    #[must_use]
+    pub const fn choice(&self) -> &DraftPage {
+        &self.choice
+    }
+
+    /// Shows `page` of `link` the way `choice` says; someone chose it.
+    pub fn choose(&mut self, link: String, page: LinkPage, choice: DraftPage) {
         self.disabled_url = None;
-        self.last_url = None;
         self.pending_debounce = None;
-    }
-
-    /// Extracts the first URL in `text` via `tg-text` and resolves its preview immediately through `backend`.
-    pub fn sync_from_text(&mut self, text: &str, backend: &dyn HistoryBackend) {
-        let detected = extract_first_url(text);
-        self.pending_debounce = None;
-        if detected == self.last_url {
-            self.look_again(backend);
-            return;
-        }
         self.waits = false;
-        self.last_url = detected.clone();
-        let Some(url) = detected else {
-            self.preview = None;
-            self.disabled_url = None;
-            return;
+        self.being_made = None;
+        self.link = Some(link);
+        self.choice = DraftPage {
+            url: page.shown.url.clone(),
+            manual: true,
+            ..choice
         };
-        if self.disabled_url.as_deref() == Some(url.as_str())
-            || self.disabled_url.as_deref() == Some("")
-        {
-            self.disabled_url = Some(url);
-            self.preview = None;
+        self.show_page(page);
+    }
+
+    /// When the page that is being made has to be looked for again.
+    #[must_use]
+    pub fn look_again_in(&self) -> Option<Duration> {
+        self.being_made
+            .map(|secs| Duration::from_secs(u64::from(secs.max(1))))
+    }
+
+    fn show_page(&mut self, page: LinkPage) {
+        self.preview = Some(shown_as(&page, &self.choice));
+        self.page = Some(page);
+    }
+
+    fn forget_page(&mut self) {
+        self.preview = None;
+        self.page = None;
+        self.waits = false;
+        self.being_made = None;
+    }
+
+    /// Looks at the links of `text` immediately through `backend`.
+    pub fn sync_from_text(&mut self, text: &str, backend: &dyn HistoryBackend) {
+        self.sync_from_text_debounced(text, 0, backend);
+        if let Some((_, ready_at)) = self.pending_debounce {
+            self.sync_from_text_debounced(text, ready_at, backend);
+        }
+    }
+
+    /// `WebpageProcessor::checkPreview`: the first link that has a preview, or whose preview is not
+    /// known yet.
+    fn check(&mut self, backend: &dyn HistoryBackend) {
+        let links = if self.choice.manual {
+            self.link.clone().into_iter().collect()
+        } else {
+            self.links_of_draft_first()
+        };
+        self.forget_page();
+        for link in links {
+            match backend.link_page(&link) {
+                LinkPreviewAnswer::None => continue,
+                LinkPreviewAnswer::Asked => self.waits = true,
+                LinkPreviewAnswer::BeingMade { ask_in } => {
+                    self.waits = true;
+                    self.being_made = Some(ask_in);
+                }
+                LinkPreviewAnswer::Page(page) => {
+                    self.link = Some(link);
+                    self.show_page(*page);
+                    return;
+                }
+            }
+            self.link = Some(link);
             return;
         }
-        self.resolve(&url, backend);
-    }
-
-    fn resolve(&mut self, url: &str, backend: &dyn HistoryBackend) {
-        (self.preview, self.waits) = read_or_wait(
-            || backend.resolve_link_preview(url),
-            Option::is_none,
-            || backend.is_link_preview_loading(url),
-        );
-    }
-
-    /// Takes the preview that was not here yet when its link was typed.
-    fn look_again(&mut self, backend: &dyn HistoryBackend) {
-        if self.waits
-            && let Some(url) = self.last_url.clone()
-        {
-            self.resolve(&url, backend);
+        if self.choice.manual {
+            // The page can only be late: what was chosen stays with the draft (`_draft.manual`).
+            return;
         }
+        // None of them has one: what was chosen for a page before is not for the next one.
+        self.link = None;
+        self.choice = DraftPage::default();
+    }
+
+    /// The links in their order; the one the draft came with is first (`CloudLinkCandidate`).
+    fn links_of_draft_first(&self) -> Vec<String> {
+        let mut links = self.links.clone();
+        let bare = |url: &str| {
+            let url = url.trim_end_matches('/');
+            let url = url.strip_prefix("https://").or(url.strip_prefix("http://"));
+            url.unwrap_or_default().to_owned()
+        };
+        let wanted = bare(&self.choice.url);
+        if !wanted.is_empty()
+            && let Some(at) = links.iter().position(|link| bare(link) == wanted)
+        {
+            links[..=at].rotate_right(1);
+        }
+        links
     }
 
     /// Debounced variant of [`Self::sync_from_text`] waiting [`LINK_PREVIEW_DEBOUNCE_MS`] after
-    /// the last URL edit before calling `backend.resolve_link_preview`.
+    /// the last edit of a link before the server is asked.
     ///
     /// Returns `true` if a debounce timer is still pending (caller should request a repaint).
     pub fn sync_from_text_debounced(
@@ -1662,213 +1770,97 @@ impl LinkPreviewEditorState {
         now_ms: u64,
         backend: &dyn HistoryBackend,
     ) -> bool {
-        let detected = extract_first_url(text);
-        let Some(url) = detected else {
-            self.last_url = None;
-            self.preview = None;
-            self.disabled_url = None;
-            self.pending_debounce = None;
-            self.waits = false;
-            return false;
-        };
-        if self.disabled_url.as_deref() == Some(url.as_str())
-            || self.disabled_url.as_deref() == Some("")
-        {
-            self.disabled_url = Some(url.clone());
-            self.last_url = Some(url);
-            self.preview = None;
-            self.pending_debounce = None;
-            self.waits = false;
+        let links = extract_links(text);
+        if links.is_empty() && !(self.choice.manual && !text.trim().is_empty()) {
+            // `checkPreview`: without a link nothing is removed any more.
+            self.clear();
             return false;
         }
-        if self.last_url.as_deref() == Some(url.as_str()) {
-            self.look_again(backend);
+        if self.is_disabled() {
+            self.forget_page();
             self.pending_debounce = None;
+            return false;
+        }
+        if self.choice.manual || links == self.links {
+            self.pending_debounce = None;
+            if self.waits {
+                self.check(backend);
+            }
             return false;
         }
         match &self.pending_debounce {
-            Some((pending_url, ready_at)) if pending_url == &url => {
-                if now_ms >= *ready_at {
-                    self.pending_debounce = None;
-                    self.last_url = Some(url.clone());
-                    self.resolve(&url, backend);
-                    false
-                } else {
-                    true
+            Some((pending, ready_at)) if *pending == links => {
+                if now_ms < *ready_at {
+                    return true;
                 }
+                self.pending_debounce = None;
+                self.links = links;
+                self.check(backend);
+                false
             }
             _ => {
                 // The preview of the link before is not that of this one.
-                self.preview = None;
-                self.waits = false;
-                self.pending_debounce =
-                    Some((url, now_ms.saturating_add(LINK_PREVIEW_DEBOUNCE_MS)));
+                if self.link.as_ref().is_none_or(|link| !links.contains(link)) {
+                    self.forget_page();
+                    self.link = None;
+                }
+                self.links.clear();
+                let ready_at = now_ms.saturating_add(LINK_PREVIEW_DEBOUNCE_MS);
+                self.pending_debounce = Some((links, ready_at));
                 true
             }
         }
     }
+}
 
-    /// Paints the editable link preview strip inside `rect`.
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, colors: &HistoryColors) {
-        let Some(ref mut lp) = self.preview else {
-            return;
-        };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, colors.bar_bg);
-
-        // Left vertical accent line
-        let bar = Rect::from_min_size(
-            Pos2::new(rect.left() + 14.0, rect.top() + 7.0),
-            Vec2::new(2.5, rect.height() - 14.0),
-        );
-        ui.painter()
-            .rect_filled(bar, CornerRadius::same(1), colors.accent);
-
-        let mut text_x = bar.right() + 10.0;
-        if let Some([r, g, b]) = lp.thumb_rgb {
-            let thumb = Rect::from_min_size(Pos2::new(text_x, rect.top() + 8.0), Vec2::splat(32.0));
-            ui.painter()
-                .rect_filled(thumb, CornerRadius::same(4), Color32::from_rgb(r, g, b));
-            text_x = thumb.right() + 8.0;
-        }
-
-        // Right controls: Large/Small toggle, Above/Below toggle, Disable `×`
-        let close_rect = Rect::from_center_size(
-            Pos2::new(rect.right() - 20.0, rect.center().y),
-            Vec2::splat(24.0),
-        );
-        let pos_rect = Rect::from_center_size(
-            Pos2::new(close_rect.left() - 36.0, rect.center().y),
-            Vec2::new(58.0, 22.0),
-        );
-        let size_rect = Rect::from_center_size(
-            Pos2::new(pos_rect.left() - 34.0, rect.center().y),
-            Vec2::new(54.0, 22.0),
-        );
-
-        let max_text_w = (size_rect.left() - text_x - 8.0).max(60.0);
-        let header_galley = ui.painter().layout_no_wrap(
-            format!("{} — {}", lp.site_name, lp.title),
-            FontId::proportional(12.0),
-            colors.active_text_fg,
-        );
-        ui.painter()
-            .with_clip_rect(Rect::from_min_size(
-                Pos2::new(text_x, rect.top() + 6.0),
-                Vec2::new(max_text_w, 17.0),
-            ))
-            .galley(
-                Pos2::new(text_x, rect.top() + 6.0),
-                header_galley,
-                colors.active_text_fg,
-            );
-
-        let desc_galley = ui.painter().layout_no_wrap(
-            lp.description.clone(),
-            FontId::proportional(11.5),
-            colors.sub_text_fg,
-        );
-        ui.painter()
-            .with_clip_rect(Rect::from_min_size(
-                Pos2::new(text_x, rect.top() + 24.0),
-                Vec2::new(max_text_w, 17.0),
-            ))
-            .galley(
-                Pos2::new(text_x, rect.top() + 24.0),
-                desc_galley,
-                colors.sub_text_fg,
-            );
-
-        // Toggle Small / Large preview media
-        let size_resp = ui.interact(size_rect, Id::unique("tg_lp_size"), Sense::click());
-        if size_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        ui.painter()
-            .rect_filled(size_rect, CornerRadius::same(5), colors.bar_bg_over);
-        ui.painter().text(
-            size_rect.center(),
-            Align2::CENTER_CENTER,
-            if lp.large_media { "Large" } else { "Small" },
-            FontId::proportional(11.0),
-            colors.active_text_fg,
-        );
-        if size_resp
-            .on_hover_text("Toggle link preview media size")
-            .clicked()
-        {
-            lp.large_media = !lp.large_media;
-        }
-
-        // Toggle Above / Below text
-        let pos_resp = ui.interact(pos_rect, Id::unique("tg_lp_pos"), Sense::click());
-        if pos_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        ui.painter()
-            .rect_filled(pos_rect, CornerRadius::same(5), colors.bar_bg_over);
-        ui.painter().text(
-            pos_rect.center(),
-            Align2::CENTER_CENTER,
-            if lp.above_text { "Above" } else { "Below" },
-            FontId::proportional(11.0),
-            colors.active_text_fg,
-        );
-        if pos_resp
-            .on_hover_text("Move link preview above or below text")
-            .clicked()
-        {
-            lp.above_text = !lp.above_text;
-        }
-
-        // Remove / Disable preview
-        let close_resp = ui.interact(close_rect, Id::unique("tg_lp_close"), Sense::click());
-        if close_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .circle_filled(close_rect.center(), 12.0, colors.bar_bg_over);
-        }
-        ui.painter().text(
-            close_rect.center(),
-            Align2::CENTER_CENTER,
-            "×",
-            FontId::proportional(15.0),
-            colors.sub_text_fg,
-        );
-        let disable_now = close_resp.on_hover_text("Disable link preview").clicked();
-
-        ui.painter().line_segment(
-            [
-                Pos2::new(rect.left(), rect.bottom()),
-                Pos2::new(rect.right(), rect.bottom()),
-            ],
-            Stroke::new(1.0, colors.divider),
-        );
-
-        if disable_now {
-            let taken = self.preview.take();
-            self.disabled_url = self.last_url.clone().or_else(|| taken.map(|p| p.url));
-        }
+/// `page` the way `choice` says.
+#[must_use]
+pub fn shown_as(page: &LinkPage, choice: &DraftPage) -> LinkPreviewData {
+    let large = choice.large.filter(|_| page.can_resize);
+    LinkPreviewData {
+        large_media: large.unwrap_or(page.shown.large_media),
+        above_text: choice.above,
+        ..page.shown.clone()
     }
 }
 
 /// Extracts the first URL in `text` using `tg-text::parse_entities`.
 #[must_use]
 pub fn extract_first_url(text: &str) -> Option<String> {
-    let parsed = parse_entities(text, TextParseFlags::LINKS);
-    for ent in &parsed.entities {
-        if ent.entity_type() == EntityType::Url {
-            let range = tg_ui::entity_bounds::entity_utf16_range(ent, tg_text::utf16_len(text))?;
-            let start = tg_text::utf16_to_utf8_offset(text, range.start)?;
-            let end = tg_text::utf16_to_utf8_offset(text, range.end)?;
-            let slice = &text[start..end];
-            if slice.contains("://") {
-                return Some(slice.to_owned());
-            }
-            return Some(format!("https://{slice}"));
+    extract_links(text).into_iter().next()
+}
+
+/// The links of `text`, each once (`MessageLinksParser`).
+#[must_use]
+pub fn extract_links(text: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    for (_, link) in link_ranges(text) {
+        if !links.contains(&link) {
+            links.push(link);
         }
     }
-    None
+    links
+}
+
+/// Where the links of `text` are, in bytes, and their addresses.
+#[must_use]
+pub fn link_ranges(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let parsed = parse_entities(text, TextParseFlags::LINKS);
+    let urls = parsed.entities.iter();
+    let urls = urls.filter(|entity| entity.entity_type() == EntityType::Url);
+    urls.filter_map(|entity| {
+        let range = tg_ui::entity_bounds::entity_utf16_range(entity, tg_text::utf16_len(text))?;
+        let start = tg_text::utf16_to_utf8_offset(text, range.start)?;
+        let end = tg_text::utf16_to_utf8_offset(text, range.end)?;
+        let link = &text[start..end];
+        let link = if link.contains("://") {
+            link.to_owned()
+        } else {
+            format!("https://{link}")
+        };
+        Some((start..end, link))
+    })
+    .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2489,7 +2481,12 @@ impl MessageEffectsPickerState {
                         );
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            for eff in catalog {
+                            // `menu_send.cpp`: `premiumPossible || !reaction.premium`.
+                            let possible = tg_ui::premium_sold::premium_sold(ui.ctx()).possible;
+                            for eff in catalog
+                                .iter()
+                                .filter(|eff| possible || !eff.premium_required)
+                            {
                                 let is_sel = self.selected_effect_id == Some(eff.id);
                                 let [r, g, b] = eff.accent_rgb;
                                 let bg = if is_sel {
@@ -2998,9 +2995,13 @@ impl ReactionsPickerState {
 
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Reactions (Quick: {default_reaction} · right-click to set default)"
-                                ))
+                                egui::RichText::new(match default_reaction.starts_with("custom:") {
+                                    // Its number says nothing; the ring below marks it.
+                                    true => "Reactions (right-click to set default)".to_owned(),
+                                    false => format!(
+                                        "Reactions (Quick: {default_reaction} · right-click to set default)"
+                                    ),
+                                })
                                 .size(11.5)
                                 .color(colors.bold_fg),
                             );
@@ -3039,12 +3040,12 @@ impl ReactionsPickerState {
                                         ui.ctx().request_repaint();
                                     }
                                 }
-                                self.emoji_cache.paint_emoji_str(
+                                crate::history::reaction_buttons::paint_reaction_choice(
                                     ui.painter(),
-                                    &ctx,
+                                    &mut self.emoji_cache,
                                     q_em,
                                     cell.shrink(4.0),
-                                    Color32::WHITE,
+                                    colors.text_fg,
                                 );
                                 if resp.secondary_clicked() {
                                     action = Some(ReactionsPickerAction::SetDefault(q_em.clone()));

@@ -2532,16 +2532,27 @@ fn match_settings_exact(path: &str, query_highlight: &Option<String>) -> Option<
         )),
 
         // Privacy & Security
+        "privacy/blocked" | "privacy/blocked/block-user" => Some(settings(
+            SettingsPage::PrivacySecurity,
+            SettingsSection::BlockedUsers,
+            Some(path.to_owned()),
+        )),
+        "privacy/active-websites" | "privacy/active-websites/disconnect-all" => Some(settings(
+            SettingsPage::PrivacySecurity,
+            SettingsSection::ConnectedWebsites,
+            Some(path.to_owned()),
+        )),
+        "privacy/auto-delete" | "privacy/auto-delete/set-custom" | "auto_delete" => Some(settings(
+            SettingsPage::PrivacySecurity,
+            SettingsSection::AutoDelete,
+            Some(path.to_owned()),
+        )),
+        "privacy/passkey" | "privacy/passkey/create" => Some(settings(
+            SettingsPage::PrivacySecurity,
+            SettingsSection::Passkeys,
+            Some(path.to_owned()),
+        )),
         "privacy"
-        | "privacy/blocked"
-        | "privacy/blocked/block-user"
-        | "privacy/active-websites"
-        | "privacy/active-websites/disconnect-all"
-        | "privacy/auto-delete"
-        | "privacy/auto-delete/set-custom"
-        | "auto_delete"
-        | "privacy/passkey"
-        | "privacy/passkey/create"
         | "privacy/phone-number"
         | "privacy/phone-number/never"
         | "privacy/phone-number/always"
@@ -4274,7 +4285,7 @@ mod tests {
         assert!(matches!(
             parse_deep_link("tg://settings/privacy/blocked/unknown-child"),
             Some(DeepLink::Router(RouterDeepLink::Settings {
-                section: SettingsSection::PrivacySecurity,
+                section: SettingsSection::BlockedUsers,
                 ..
             }))
         ));

@@ -66,8 +66,8 @@ pub use pip::{
 };
 pub use player_bar::{AudioPlayerBar, AudioPlayerBarEvent};
 pub use round_float::{
-    FLOAT_WIDGET_OUTER_SIZE, RoundFloatEvent, RoundVideoFloat, single_section_layout,
-    single_section_layout_with_top_inset,
+    FLOAT_WIDGET_OUTER_SIZE, FollowedRound, RoundFloatEvent, RoundVideoFloat,
+    single_section_layout, single_section_layout_with_top_inset,
 };
 pub use style::{VolumeIconLevel, format_duration_secs, format_remaining_secs};
 pub use video_sound::VideoSoundOutput;

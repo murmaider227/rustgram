@@ -164,11 +164,15 @@ pub(crate) fn page_preview(
         thumb_rgb: Some([0x5E, 0x72, 0xE4]),
         large_media: false,
         above_text: false,
+        photo: None,
+        button: None,
+        facts: Default::default(),
     }
 }
 
 pub(crate) fn preview_message(peer: PeerId, id: i32, preview: LinkPreviewData) -> HistoryMessage {
     let mut msg = message(peer, id, 1003, "Noor Ilves", "https://example.org/notes/42");
+    msg.text.entities = vec![EntityInText::new(EntityType::Url, 0, 28)];
     msg.extra.link_preview = Some(preview);
     msg
 }
@@ -180,6 +184,8 @@ pub(crate) struct InnerState {
     pub(crate) list_rect: Rect,
     pub(crate) colors: HistoryColors,
     pub(crate) events: Vec<InnerEvent>,
+    /// The floating circle over the list, as the window paints it.
+    pub(crate) float: Option<tg_app_media::media::RoundVideoFloat>,
 }
 
 /// A history list of `messages` in a group chat, painted like the chat view.
@@ -210,6 +216,7 @@ pub(crate) fn inner_harness(
         list_rect: Rect::from_min_size(Pos2::ZERO, size),
         colors: HistoryColors::from_palette(&Palette::for_mode(ThemeMode::Day)),
         events: Vec::new(),
+        float: None,
     };
     let mut harness = HarnessBuilder::default()
         .with_size(size)
@@ -235,6 +242,10 @@ pub(crate) fn inner_harness(
                     &mut st.store,
                 );
                 st.events.extend(evs);
+                if let Some(float) = &mut st.float {
+                    let now_ms = (ui.input(|i| i.time) * 1000.0) as i64;
+                    let _ = float.show(&ui.ctx().clone(), st.list_rect, now_ms);
+                }
             },
             state,
         );
@@ -252,9 +263,17 @@ pub(crate) struct ChatState {
 
 /// The full chat view of a group holding [`link_messages`].
 pub(crate) fn chat_harness(size: Vec2) -> Harness<'static, ChatState> {
+    chat_harness_with(link_messages(group_peer()), size)
+}
+
+/// The full chat view of a group holding `messages`.
+pub(crate) fn chat_harness_with(
+    messages: Vec<HistoryMessage>,
+    size: Vec2,
+) -> Harness<'static, ChatState> {
     let peer = group_peer();
     let mut store = MockHistoryStore::new();
-    for msg in link_messages(peer) {
+    for msg in messages {
         store.push_message(peer, msg);
     }
     let state = ChatState {

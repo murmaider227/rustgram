@@ -623,7 +623,9 @@ impl LiveActiveWorkspace {
         let palette = self.controller.palette();
         let theme_mode = self.controller.theme_mode();
         if let Some(notify_tray) = self.notify_tray.as_mut() {
-            notify_tray.set_active_peer(self.controller.active_focused_peer());
+            let controller = &self.controller;
+            let chat = controller.active_focused_peer();
+            notify_tray.set_active_chat(chat.zip(controller.active_focused_topic()));
             notify_tray.update_and_render(
                 ctx,
                 &palette,
@@ -823,6 +825,13 @@ impl LiveActiveWorkspace {
                 crate::window::deep_links::DeepLinkOverlayRequest::OpenBusiness => {
                     self.open_business_host();
                     self.business_open = true;
+                }
+                crate::window::deep_links::DeepLinkOverlayRequest::OpenStoryBox { drafts } => {
+                    if drafts {
+                        self.stories_host.open_drafts(false);
+                    } else {
+                        self.stories_host.open_composer();
+                    }
                 }
                 crate::window::deep_links::DeepLinkOverlayRequest::OpenStory {
                     peer_id,

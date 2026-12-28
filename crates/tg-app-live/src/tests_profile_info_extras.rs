@@ -188,7 +188,7 @@ fn make_tl_channel(id: i64, title: &str, username: Option<&str>, subs: i32) -> t
     })
 }
 
-fn make_user_full_with_personal_channel(
+pub(super) fn make_user_full_with_personal_channel(
     user_id: i64,
     channel_id: i64,
     channel_title: &str,

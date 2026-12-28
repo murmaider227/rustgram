@@ -3,6 +3,7 @@
 //! A new test file goes into this folder and gets a `mod` line here. A file directly in `tests/` still works
 //! but is linked into a program of its own; use that only for a test that needs its own process.
 
+mod idle_sessions;
 mod mtproto_conformance;
 mod mtproto_tests;
 mod receive_budget;

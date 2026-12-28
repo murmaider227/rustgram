@@ -158,6 +158,7 @@ impl LiveSession {
                     peer.common_mut().notify.mute_until = until;
                 }
                 s.set_history_muted(peer, muted);
+                s.community_mute_changed(peer, now_unix_i32());
             });
             live.notify_settings_changed();
         };

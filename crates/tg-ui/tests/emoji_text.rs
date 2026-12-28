@@ -8,7 +8,6 @@
 //! Writes `emoji_text_<scale>.png` into `$EMOJI_SNAP_DIR` when that variable is set.
 // These tests render on a GPU through egui_kittest's wgpu backend. The Linux CI runner has no adapter
 // (wgpu setup panics), so they run on Windows only; the Windows CI job and the merge gate cover them.
-#![cfg(windows)]
 
 use egui::{Color32, Pos2, Rect, Vec2};
 use egui_kittest::Harness;
@@ -119,6 +118,7 @@ fn save(img: &image::RgbaImage, name: &str) {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "its pictures are compared on Windows only")]
 fn message_text_draws_the_sheet_emoji_at_tdesktops_size() {
     for scale in SCALES {
         let img = render_message(scale, false);
@@ -149,6 +149,7 @@ fn message_text_draws_the_sheet_emoji_at_tdesktops_size() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "its pictures are compared on Windows only")]
 fn emoji_take_tdesktops_advance_and_select_and_copy_as_codepoints() {
     let ctx = egui::Context::default();
     register_tdesktop_fonts(&ctx);
@@ -184,6 +185,7 @@ fn emoji_take_tdesktops_advance_and_select_and_copy_as_codepoints() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "its pictures are compared on Windows only")]
 fn hidden_spoiler_hides_its_emoji() {
     let img = render_message(1.0, true);
     let (red, _) = find(&img, is_red);
@@ -193,6 +195,7 @@ fn hidden_spoiler_hides_its_emoji() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "its pictures are compared on Windows only")]
 fn compose_field_draws_the_sheet_emoji() {
     for scale in SCALES {
         let img = render(scale, |ui| {

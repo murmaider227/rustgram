@@ -555,7 +555,7 @@ impl PeerQrBoxState {
         );
         ui.painter().circle_filled(av_rect.center(), 22.0, tile_bg);
         EmptyUserpic::for_color_index(self.avatar_color_index, &self.peer_title, colors)
-            .paint_circle(ui.painter(), av_rect);
+            .paint_circle_or_photo(ui.painter(), av_rect, self.peer_id.0);
 
         // Paint QR matrix modules inside `qr_inner_rect`
         let qr_inner = Rect::from_center_size(

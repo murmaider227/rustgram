@@ -3,7 +3,7 @@
 //! Port origin: `Telegram/SourceFiles/settings/sections/settings_information.cpp`
 //! and `Telegram/SourceFiles/boxes/username_box.cpp`.
 
-use egui::{Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Context, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use tg_app_core::media::transfers::Started;
 use tg_app_core::user_error;
 use tg_lang::tr;
@@ -18,17 +18,18 @@ use super::backend::{
     Birthday, MAX_BIO_LEN, ProfilePhotoUpload, SettingsBackend, SettingsQueue, SettingsRead,
     UsernameStatus, validate_username_syntax,
 };
+use super::boxes::{BoxButton, Pressed, SettingsBox, box_error, box_row};
 use super::strings;
 use super::widgets::{
-    SettingsIconKind, paint_tinted_icon, settings_divider, settings_row, settings_row_pad_x,
-    subsection_title,
+    SettingsIconKind, paint_tinted_icon, settings_checkbox_row, settings_divider,
+    settings_divider_text, settings_row, settings_row_pad_x, subsection_title,
 };
 use super::work::{self, CARD, Page, PageWork, Task, asking_button, lock_fields};
 
 const BIO: Task = ("bio", 0);
 const USERNAME_CHECK: Task = ("username check", 0);
 
-/// Active inline edit box inside My Account settings.
+/// The box over My Account settings.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum InfoEditor {
     /// No sub-editor open.
@@ -70,7 +71,7 @@ pub struct InformationState {
     pub bio_draft: String,
     /// Whether `bio_draft` has been initialized from backend.
     pub bio_initialized: bool,
-    /// Active inline editor box.
+    /// The open box.
     pub editor: InfoEditor,
     /// Last bio error, if any.
     pub bio_error: Option<String>,
@@ -78,6 +79,8 @@ pub struct InformationState {
     bio_seen: String,
     /// The last name the server was asked for, and its answer.
     username_checked: Option<(String, UsernameStatus)>,
+    /// The place of a link that is not opened yet.
+    link: Option<String>,
     work: PageWork<Self>,
 }
 
@@ -107,6 +110,33 @@ impl InformationState {
         self.work.forget(CARD);
         self.username_checked = None;
         self.editor = editor;
+    }
+
+    /// Opens what a link `tg://settings/edit/…` leads to.
+    pub fn follow_link(&mut self, place: &str) {
+        self.link = Some(place.to_owned());
+    }
+
+    fn open_name(&mut self, backend: &dyn SettingsBackend) {
+        let profile = backend.profile();
+        self.open(InfoEditor::Name {
+            first_name: profile.first_name,
+            last_name: profile.last_name,
+            error: None,
+        });
+    }
+
+    /// Opens the box of the birthday.
+    pub fn open_birthday(&mut self, backend: &dyn SettingsBackend) {
+        let birthday = backend.profile().birthday;
+        self.open(InfoEditor::Birthday {
+            day: birthday.map_or(1, |b| b.day).to_string(),
+            month: birthday.map_or(1, |b| b.month).to_string(),
+            year: birthday
+                .and_then(|b| b.year)
+                .map_or_else(String::new, |y| y.to_string()),
+            error: None,
+        });
     }
 
     fn clear_error(&mut self) {
@@ -396,7 +426,7 @@ pub fn render_information_section(
             }
             ui.add_space(8.0);
             if RoundButton::new(
-                strings::BIO_RESET_BUTTON,
+                &tr::lng_signin_reset(),
                 RoundButtonStyle::default_light(colors),
             )
             .show(ui)
@@ -419,7 +449,7 @@ pub fn render_information_section(
         });
     }
 
-    settings_divider(ui, Some(strings::BIO_ABOUT_EXAMPLE), colors);
+    settings_divider(ui, Some(&tr::lng_settings_about_bio()), colors);
 
     // Editable account details rows matching `settings_information.cpp` icons.
     subsection_title(ui, &tr::lng_settings_section_info(), colors);
@@ -438,11 +468,7 @@ pub fn render_information_section(
     )
     .clicked()
     {
-        state.open(InfoEditor::Name {
-            first_name: profile.first_name.clone(),
-            last_name: profile.last_name.clone(),
-            error: None,
-        });
+        state.open_name(backend);
     }
 
     let phone_display = if profile.phone_hidden {
@@ -514,20 +540,7 @@ pub fn render_information_section(
     .clicked()
         && missing.is_none()
     {
-        let (day, month, year) = match profile.birthday {
-            Some(b) => (
-                b.day.to_string(),
-                b.month.to_string(),
-                b.year.map(|y| y.to_string()).unwrap_or_default(),
-            ),
-            None => ("1".to_owned(), "1".to_owned(), String::new()),
-        };
-        state.open(InfoEditor::Birthday {
-            day,
-            month,
-            year,
-            error: None,
-        });
+        state.open_birthday(backend);
     }
 
     if settings_row(
@@ -545,8 +558,23 @@ pub fn render_information_section(
         out.open_peer_color = true;
     }
 
-    // Inline editor card when a field is being edited.
-    render_inline_editor(ui, state, backend, colors, &mut out);
+    match state.link.as_deref() {
+        // The birthday comes a moment after the page.
+        Some(place) if place.ends_with("birthday") && missing.is_some() => {}
+        Some(place) if place.ends_with("birthday") => {
+            state.link = None;
+            state.open_birthday(backend);
+        }
+        Some(place) => {
+            let is_name = place.ends_with("-name");
+            state.link = None;
+            if is_name {
+                state.open_name(backend);
+            }
+        }
+        None => {}
+    }
+    show_box(ui.ctx(), state, backend, colors, &mut out);
 
     let username_about = tr::lng_settings_username_about();
     settings_divider(ui, Some(&username_about), colors);
@@ -590,31 +618,37 @@ fn username_error(raw: String) -> String {
     }
 }
 
-/// What a click in the open card does after it was drawn.
-enum CardClick {
+/// What a click in the open box does after it was drawn.
+enum BoxClick {
     Photo {
         path: std::path::PathBuf,
         start: Option<f64>,
         fallback: bool,
     },
-    Close,
+    PhotoColor(u8, Option<String>),
     Name(String, String),
     Username(String),
     Birthday(Option<Birthday>),
 }
 
-fn render_inline_editor(
-    ui: &mut Ui,
+/// The buttons "Save" and "Cancel".
+fn saving_box(id: &'static str, title: String, busy: bool, can_save: bool) -> SettingsBox<'static> {
+    SettingsBox::new(id, title)
+        .button(
+            BoxButton::new(tr::lng_settings_save())
+                .busy(busy)
+                .enabled(can_save),
+        )
+        .button(BoxButton::new(tr::lng_cancel()))
+}
+
+fn show_box(
+    ctx: &Context,
     state: &mut InformationState,
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
     out: &mut InformationOutput,
 ) {
-    if state.editor == InfoEditor::None {
-        return;
-    }
-
-    let mut click = None;
     let busy = state.work.is_busy(CARD);
     let username_status = match &state.editor {
         InfoEditor::Username { input, .. } if !busy => {
@@ -624,394 +658,51 @@ fn render_inline_editor(
         }
         _ => None,
     };
-    ui.add_space(8.0);
-    super::widgets::settings_card(ui, colors, |ui| match &mut state.editor {
-        InfoEditor::None => {}
+    let (pressed, click) = match &mut state.editor {
+        InfoEditor::None => return,
         InfoEditor::Name {
             first_name,
             last_name,
             error,
-        } => {
-            ui.label(
-                egui::RichText::new(strings::EDIT_YOUR_NAME_TITLE)
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.add_space(6.0);
-            ui.scope(|ui| {
-                lock_fields(ui, busy);
-                InputField::single_line(
-                    "info_first_name",
-                    first_name,
-                    &tr::lng_signup_firstname(),
-                    InputFieldStyle::default_input(colors),
-                )
-                .main_field()
-                .show(ui);
-                ui.add_space(6.0);
-                InputField::single_line(
-                    "info_last_name",
-                    last_name,
-                    &tr::lng_signup_lastname(),
-                    InputFieldStyle::default_input(colors),
-                )
-                .show(ui);
-            });
-            if let Some(msg) = error {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(msg.as_str())
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("boxTextFgError")),
-                );
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if asking_button(
-                    ui,
-                    &tr::lng_settings_save(),
-                    RoundButtonStyle::default_active(colors),
-                    busy,
-                    true,
-                    colors,
-                ) {
-                    click = Some(CardClick::Name(first_name.clone(), last_name.clone()));
-                }
-                ui.add_space(8.0);
-                if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    click = Some(CardClick::Close);
-                }
-            });
-        }
+        } => name_box(ctx, first_name, last_name, error.as_deref(), busy, colors),
         InfoEditor::Username { input, error } => {
-            ui.label(
-                egui::RichText::new(tr::lng_username_title())
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.add_space(6.0);
-            let is_err = matches!(
-                username_status,
-                Some(
-                    UsernameStatus::Taken
-                        | UsernameStatus::TooShort
-                        | UsernameStatus::TooLong
-                        | UsernameStatus::InvalidChars
-                )
-            );
-            ui.scope(|ui| {
-                lock_fields(ui, busy);
-                InputField::single_line(
-                    "info_username",
-                    input,
-                    &tr::lng_settings_username_label(),
-                    InputFieldStyle::default_input(colors),
-                )
-                .error(is_err)
-                .main_field()
-                .show(ui);
-            });
-            ui.add_space(4.0);
-            // Nothing is said while the server is asked.
-            let (status_text, status_color) = match username_status.unwrap_or(UsernameStatus::Empty)
-            {
-                UsernameStatus::Empty if username_status.is_none() => {
-                    (String::new(), colors.color("windowSubTextFg"))
-                }
-                UsernameStatus::Empty => (
-                    strings::USERNAME_REMOVE_HINT.to_owned(),
-                    colors.color("windowSubTextFg"),
-                ),
-                UsernameStatus::Current => (
-                    strings::USERNAME_CURRENT_HINT.to_owned(),
-                    colors.color("windowSubTextFg"),
-                ),
-                UsernameStatus::Available => {
-                    (tr::lng_username_available(), colors.color("boxTextFgGood"))
-                }
-                UsernameStatus::Taken => {
-                    (tr::lng_username_occupied(), colors.color("boxTextFgError"))
-                }
-                UsernameStatus::Unknown => (
-                    tg_app_core::user_error::no_answer_text(),
-                    colors.color("windowSubTextFg"),
-                ),
-                UsernameStatus::TooShort => {
-                    (tr::lng_username_too_short(), colors.color("boxTextFgError"))
-                }
-                UsernameStatus::TooLong => (
-                    strings::USERNAME_TOO_LONG.to_owned(),
-                    colors.color("boxTextFgError"),
-                ),
-                UsernameStatus::InvalidChars => (
-                    tr::lng_username_bad_symbols(),
-                    colors.color("boxTextFgError"),
-                ),
-            };
-            ui.label(
-                egui::RichText::new(status_text)
-                    .font(font_id_from_style(st::normal_font))
-                    .color(status_color),
-            );
-            if let Some(msg) = error {
-                ui.label(
-                    egui::RichText::new(msg.as_str())
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("boxTextFgError")),
-                );
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if asking_button(
-                    ui,
-                    &tr::lng_settings_save(),
-                    RoundButtonStyle::default_active(colors),
-                    busy,
-                    !is_err,
-                    colors,
-                ) {
-                    click = Some(CardClick::Username(input.clone()));
-                }
-                ui.add_space(8.0);
-                if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    click = Some(CardClick::Close);
-                }
-            });
+            username_box(ctx, input, error.as_deref(), username_status, busy, colors)
         }
         InfoEditor::Birthday {
             day,
             month,
             year,
             error,
-        } => {
-            ui.label(
-                egui::RichText::new(tr::lng_settings_birthday_title())
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                lock_fields(ui, busy);
-                InputField::single_line(
-                    "bday_day",
-                    day,
-                    strings::BIRTHDAY_DAY_PH,
-                    InputFieldStyle::default_input(colors),
-                )
-                .width(90.0)
-                .show(ui);
-                ui.add_space(8.0);
-                InputField::single_line(
-                    "bday_month",
-                    month,
-                    strings::BIRTHDAY_MONTH_PH,
-                    InputFieldStyle::default_input(colors),
-                )
-                .width(100.0)
-                .show(ui);
-                ui.add_space(8.0);
-                InputField::single_line(
-                    "bday_year",
-                    year,
-                    strings::BIRTHDAY_YEAR_PH,
-                    InputFieldStyle::default_input(colors),
-                )
-                .width(100.0)
-                .show(ui);
-            });
-            if let Some(msg) = error {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(msg.as_str())
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("boxTextFgError")),
-                );
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if asking_button(
-                    ui,
-                    &tr::lng_settings_save(),
-                    RoundButtonStyle::default_active(colors),
-                    busy,
-                    true,
-                    colors,
-                ) {
-                    let parsed_day = day.trim().parse::<u8>().ok();
-                    let parsed_month = month.trim().parse::<u8>().ok();
-                    let parsed_year = if year.trim().is_empty() {
-                        Ok(None)
-                    } else {
-                        year.trim().parse::<u16>().map(Some).map_err(|_| ())
-                    };
-                    match (parsed_day, parsed_month, parsed_year) {
-                        (Some(d), Some(m), Ok(y)) => {
-                            let b = Birthday {
-                                day: d,
-                                month: m,
-                                year: y,
-                            };
-                            click = Some(CardClick::Birthday(Some(b)));
-                        }
-                        _ => *error = Some(strings::BIRTHDAY_INVALID_ERROR.to_owned()),
-                    }
-                }
-                ui.add_space(8.0);
-                if RoundButton::new(
-                    &tr::lng_settings_birthday_reset(),
-                    RoundButtonStyle::attention_box(colors),
-                )
-                .enabled(!busy)
-                .show(ui)
-                .clicked()
-                {
-                    click = Some(CardClick::Birthday(None));
-                }
-                ui.add_space(8.0);
-                if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    click = Some(CardClick::Close);
-                }
-            });
-        }
-        InfoEditor::Photo {
-            color_index,
-            label,
-            file_path,
-            fallback,
-            video_start_ts,
-            error,
-        } => {
-            ui.label(
-                egui::RichText::new(strings::PHOTO_AVATAR_EDITOR_TITLE)
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                for idx in 0u8..7 {
-                    let bg = userpic_colors(idx, colors);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                    ui.painter().circle_filled(r.center(), 13.0, bg.color1);
-                    if *color_index == idx {
-                        ui.painter().circle_stroke(
-                            r.center(),
-                            14.5,
-                            Stroke::new(2.0, colors.color("windowBoldFg")),
-                        );
-                    }
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        *color_index = idx;
-                    }
-                }
-            });
-            ui.add_space(8.0);
-            InputField::single_line(
-                "info_photo_label",
-                label,
-                strings::PHOTO_LABEL_PH,
-                InputFieldStyle::default_input(colors),
-            )
-            .show(ui);
-            ui.add_space(6.0);
-            InputField::single_line(
-                "info_photo_file_path",
-                file_path,
-                "Image or video file path (.jpg, .png, .mp4)",
-                InputFieldStyle::default_input(colors),
-            )
-            .show(ui);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(fallback, "Set as public fallback photo");
-                ui.add_space(12.0);
-                InputField::single_line(
-                    "info_photo_video_ts",
-                    video_start_ts,
-                    "Video frame (sec)",
-                    InputFieldStyle::default_input(colors),
-                )
-                .width(120.0)
-                .show(ui);
-            });
-            if let Some(msg) = error {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(msg.as_str())
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("boxTextFgError")),
-                );
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if RoundButton::new(
-                    strings::PHOTO_APPLY_BUTTON,
-                    RoundButtonStyle::default_active(colors),
-                )
-                .show(ui)
-                .clicked()
-                {
-                    // A file named in the other field is uploaded too.
-                    let is_file = |name: &&str| std::path::Path::new(name).is_file();
-                    let path = Some(file_path.trim()).filter(|path| !path.is_empty());
-                    if let Some(path) = path.or(Some(label.trim()).filter(is_file)) {
-                        click = Some(CardClick::Photo {
-                            path: path.into(),
-                            start: video_start_ts.trim().parse::<f64>().ok(),
-                            fallback: *fallback,
-                        });
-                    } else {
-                        let opt = if label.trim().is_empty() {
-                            None
-                        } else {
-                            Some(label.trim().to_owned())
-                        };
-                        backend.update_profile_photo(*color_index, opt);
-                        out.toast = Some(strings::PHOTO_UPDATED_TOAST.to_owned());
-                        click = Some(CardClick::Close);
-                    }
-                }
-                ui.add_space(8.0);
-                if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    click = Some(CardClick::Close);
-                }
-            });
-        }
-    });
-
+        } => birthday_box(ctx, [day, month, year], error, busy, colors),
+        editor @ InfoEditor::Photo { .. } => photo_box(ctx, editor, busy, colors),
+    };
+    if pressed.closes(1) {
+        state.open(InfoEditor::None);
+        return;
+    }
     match click {
         None => {}
-        Some(CardClick::Close) => state.open(InfoEditor::None),
-        Some(CardClick::Photo {
+        Some(BoxClick::Photo {
             path,
             start,
             fallback,
         }) => state.upload_photo(backend, path, start, fallback),
-        Some(CardClick::Name(first, last)) => {
+        Some(BoxClick::PhotoColor(color, label)) => {
+            backend.update_profile_photo(color, label);
+            out.toast = Some(strings::PHOTO_UPDATED_TOAST.to_owned());
+            state.open(InfoEditor::None);
+        }
+        Some(BoxClick::Name(first, last)) => {
             let done = strings::NAME_UPDATED_TOAST.to_owned();
             state.save(backend, done, move |b| b.update_name(&first, &last));
         }
-        Some(CardClick::Username(name)) => {
+        Some(BoxClick::Username(name)) => {
             let done = strings::USERNAME_SAVED_TOAST.to_owned();
             state.save(backend, done, move |b| {
                 b.update_username(&name).map_err(username_error)
             });
         }
-        Some(CardClick::Birthday(birthday)) => {
+        Some(BoxClick::Birthday(birthday)) => {
             let done = if birthday.is_some() {
                 tr::lng_settings_birthday_saved()
             } else {
@@ -1020,4 +711,279 @@ fn render_inline_editor(
             state.save(backend, done, move |b| b.update_birthday(birthday));
         }
     }
+}
+
+/// `EditNameBox`.
+fn name_box(
+    ctx: &Context,
+    first: &mut String,
+    last: &mut String,
+    error: Option<&str>,
+    busy: bool,
+    colors: &dyn Colors,
+) -> (Pressed, Option<BoxClick>) {
+    let pressed = saving_box("info_name", tr::lng_edit_self_title(), busy, true).show(
+        ctx,
+        colors,
+        |_| {},
+        |ui| {
+            lock_fields(ui, busy);
+            box_row(ui, |ui| {
+                let hint = tr::lng_signup_firstname();
+                let style = InputFieldStyle::default_input(colors);
+                InputField::single_line("info_first_name", first, &hint, style)
+                    .main_field()
+                    .show(ui);
+                ui.add_space(10.0);
+                let hint = tr::lng_signup_lastname();
+                let style = InputFieldStyle::default_input(colors);
+                InputField::single_line("info_last_name", last, &hint, style).show(ui);
+            });
+            box_error(ui, error, colors);
+            ui.add_space(10.0);
+        },
+    );
+    let saves = pressed == Pressed::Button(0);
+    let click = saves.then(|| BoxClick::Name(first.clone(), last.clone()));
+    (pressed, click)
+}
+
+/// `UsernamesBox`.
+fn username_box(
+    ctx: &Context,
+    input: &mut String,
+    error: Option<&str>,
+    status: Option<UsernameStatus>,
+    busy: bool,
+    colors: &dyn Colors,
+) -> (Pressed, Option<BoxClick>) {
+    use UsernameStatus as Is;
+    let is_bad = matches!(
+        status,
+        Some(Is::Taken | Is::TooShort | Is::TooLong | Is::InvalidChars)
+    );
+    // Nothing is said while the server is asked.
+    let text = match status {
+        None | Some(Is::Empty) => tr::lng_username_choose(),
+        Some(Is::Current) => strings::USERNAME_CURRENT_HINT.to_owned(),
+        Some(Is::Available) => tr::lng_username_available(),
+        Some(Is::Taken) => tr::lng_username_occupied(),
+        Some(Is::Unknown) => user_error::no_answer_text(),
+        Some(Is::TooShort) => tr::lng_username_too_short(),
+        Some(Is::TooLong) => strings::USERNAME_TOO_LONG.to_owned(),
+        Some(Is::InvalidChars) => tr::lng_username_bad_symbols(),
+    };
+    let text = if status.is_none() {
+        String::new()
+    } else {
+        text
+    };
+    let color = match status {
+        Some(Is::Available) => colors.color("boxTextFgGood"),
+        _ if is_bad => colors.color("boxTextFgError"),
+        _ => colors.color("windowSubTextFg"),
+    };
+    let pressed = saving_box("info_username", tr::lng_username_title(), busy, !is_bad).show(
+        ctx,
+        colors,
+        |_| {},
+        |ui| {
+            lock_fields(ui, busy);
+            box_row(ui, |ui| {
+                let hint = tr::lng_settings_username_label();
+                let style = InputFieldStyle::default_input(colors);
+                InputField::single_line("info_username", input, &hint, style)
+                    .error(is_bad)
+                    .main_field()
+                    .show(ui);
+                ui.add_space(4.0);
+                let font = font_id_from_style(st::normal_font);
+                ui.label(egui::RichText::new(text).font(font).color(color));
+            });
+            box_error(ui, error, colors);
+            ui.add_space(8.0);
+            let about = tr::lng_username_description2().replace("**", "");
+            let about = format!("{}\n\n{about}", tr::lng_username_description1());
+            settings_divider_text(ui, &about, colors);
+        },
+    );
+    let click = (pressed == Pressed::Button(0)).then(|| BoxClick::Username(input.clone()));
+    (pressed, click)
+}
+
+/// `EditBirthdayBox`: the day, the month and the year, which can be left out.
+fn birthday_box(
+    ctx: &Context,
+    [day, month, year]: [&mut String; 3],
+    error: &mut Option<String>,
+    busy: bool,
+    colors: &dyn Colors,
+) -> (Pressed, Option<BoxClick>) {
+    const NO_YEAR: &str = "—";
+    let pressed = saving_box(
+        "info_birthday",
+        tr::lng_settings_birthday_title(),
+        busy,
+        true,
+    )
+    .left_button(BoxButton::attention(tr::lng_settings_birthday_reset()).enabled(!busy))
+    .show(
+        ctx,
+        colors,
+        |_| {},
+        |ui| {
+            lock_fields(ui, busy);
+            box_row(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let font = font_id_from_style(st::normal_font);
+                    ui.style_mut().override_font_id = Some(font);
+                    let days = (1..=31).map(|day| (day.to_string(), day.to_string()));
+                    choice(ui, "bday_day", 70.0, day, day.clone(), days);
+                    let name = |month: u32| tg_app_core::dates::month_name(month);
+                    let shown = month.trim().parse().ok().filter(|m| (1..=12).contains(m));
+                    let shown = shown.map_or_else(|| month.clone(), name);
+                    let months = (1..=12).map(|month| (month.to_string(), name(month)));
+                    choice(ui, "bday_month", 130.0, month, shown, months);
+                    let shown = if year.trim().is_empty() {
+                        NO_YEAR
+                    } else {
+                        year.as_str()
+                    };
+                    let shown = shown.to_owned();
+                    let this_year = tg_app_core::dates::this_year();
+                    let years = (1900..=this_year).rev();
+                    let years = years.map(|year| (year.to_string(), year.to_string()));
+                    let years = std::iter::once((String::new(), NO_YEAR.to_owned())).chain(years);
+                    choice(ui, "bday_year", 80.0, year, shown, years);
+                });
+            });
+            box_error(ui, error.as_deref(), colors);
+            ui.add_space(16.0);
+        },
+    );
+    let click = match pressed {
+        Pressed::Button(0) => {
+            let year = match year.trim() {
+                "" => Some(None),
+                typed => typed.parse().ok().map(Some),
+            };
+            let chosen = (day.trim().parse().ok(), month.trim().parse().ok(), year);
+            if let (Some(day), Some(month), Some(year)) = chosen {
+                Some(BoxClick::Birthday(Some(Birthday { day, month, year })))
+            } else {
+                *error = Some(strings::BIRTHDAY_INVALID_ERROR.to_owned());
+                None
+            }
+        }
+        // Its left button.
+        Pressed::Button(usize::MAX) => Some(BoxClick::Birthday(None)),
+        _ => None,
+    };
+    (pressed, click)
+}
+
+fn choice(
+    ui: &mut Ui,
+    id: &str,
+    width: f32,
+    value: &mut String,
+    shown: String,
+    all: impl Iterator<Item = (String, String)>,
+) {
+    egui::ComboBox::from_id_salt(id)
+        .width(width)
+        .height(260.0)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            for (key, text) in all {
+                ui.selectable_value(value, key, text);
+            }
+        });
+}
+
+/// The color of the profile and a file for its photo.
+fn photo_box(
+    ctx: &Context,
+    editor: &mut InfoEditor,
+    busy: bool,
+    colors: &dyn Colors,
+) -> (Pressed, Option<BoxClick>) {
+    let InfoEditor::Photo {
+        color_index,
+        label,
+        file_path,
+        fallback,
+        video_start_ts,
+        error,
+    } = editor
+    else {
+        return (Pressed::Nothing, None);
+    };
+    let title = strings::PHOTO_AVATAR_EDITOR_TITLE.to_owned();
+    let pressed = SettingsBox::new("info_photo", title)
+        .button(BoxButton::new(tr::lng_settings_apply()).busy(busy))
+        .button(BoxButton::new(tr::lng_cancel()))
+        .show(
+            ctx,
+            colors,
+            |_| {},
+            |ui| {
+                lock_fields(ui, busy);
+                box_row(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for idx in 0u8..7 {
+                            let bg = userpic_colors(idx, colors);
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                            ui.painter().circle_filled(r.center(), 13.0, bg.color1);
+                            if *color_index == idx {
+                                let stroke = Stroke::new(2.0, colors.color("windowBoldFg"));
+                                ui.painter().circle_stroke(r.center(), 14.5, stroke);
+                            }
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                *color_index = idx;
+                            }
+                        }
+                    });
+                    let field = || InputFieldStyle::default_input(colors);
+                    ui.add_space(8.0);
+                    let hint = strings::PHOTO_LABEL_PH;
+                    InputField::single_line("info_photo_label", label, hint, field()).show(ui);
+                    ui.add_space(6.0);
+                    let hint = strings::PHOTO_FILE_PH;
+                    InputField::single_line("info_photo_file_path", file_path, hint, field())
+                        .show(ui);
+                    ui.add_space(6.0);
+                    let hint = strings::PHOTO_VIDEO_START_PH;
+                    let id = "info_photo_video_ts";
+                    InputField::single_line(id, video_start_ts, hint, field()).show(ui);
+                    ui.add_space(6.0);
+                });
+                let public = tr::lng_edit_privacy_profile_photo_public_set();
+                settings_checkbox_row(ui, fallback, &public, true, colors);
+                box_error(ui, error.as_deref(), colors);
+                ui.add_space(8.0);
+            },
+        );
+    let click = (pressed == Pressed::Button(0)).then(|| {
+        // A file named in the other field is uploaded too.
+        let is_file = |name: &&str| std::path::Path::new(name).is_file();
+        let path = Some(file_path.trim()).filter(|path| !path.is_empty());
+        if let Some(path) = path.or(Some(label.trim()).filter(is_file)) {
+            BoxClick::Photo {
+                path: path.into(),
+                start: video_start_ts.trim().parse::<f64>().ok(),
+                fallback: *fallback,
+            }
+        } else {
+            let label = Some(label.trim().to_owned()).filter(|label| !label.is_empty());
+            BoxClick::PhotoColor(*color_index, label)
+        }
+    });
+    (pressed, click)
 }

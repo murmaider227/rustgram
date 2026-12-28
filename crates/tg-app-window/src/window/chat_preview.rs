@@ -217,17 +217,15 @@ impl ChatPreviewManager {
                         ui.horizontal(|ui| {
                             let (av_rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                av_rect.center(),
-                                17.0,
-                                avatar_color(data.color_index),
-                            );
-                            ui.painter().text(
-                                av_rect.center(),
-                                Align2::CENTER_CENTER,
-                                &data.initials,
-                                font_id_from_style(st::semibold_font),
-                                Color32::WHITE,
+                            tg_ui::userpic::EmptyUserpic::for_color_index(
+                                data.color_index,
+                                &data.title,
+                                &tg_app_info::dialogs::layout::DialogColors::new(palette),
+                            )
+                            .paint_circle_or_photo(
+                                ui.painter(),
+                                av_rect,
+                                data.peer_id.0,
                             );
 
                             ui.vertical(|ui| {

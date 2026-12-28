@@ -20,6 +20,7 @@
 use std::f32::consts::TAU;
 use std::sync::{Arc, Mutex};
 
+use crate::sound_paths;
 use tg_audio::{
     AudioOutputEngine, DEFAULT_FREQUENCY, DeviceManager, MixerCore, SoundTrack, SoundTrackId,
     decode_sound_track,
@@ -167,9 +168,15 @@ impl CallSoundFile {
     }
 }
 
-/// Decodes one embedded call sound, or `None` when the file cannot be decoded.
+/// Decodes one call sound, the file that replaces it or the embedded one, or `None` when the
+/// file cannot be decoded.
 #[must_use]
 pub fn decode_call_sound(file: CallSoundFile) -> Option<SoundTrack> {
+    if let Some(track) = sound_paths::replaced(file.key())
+        .and_then(|bytes| decode_sound_track(bytes, None, file.peak_duration_ms()).ok())
+    {
+        return Some(track);
+    }
     match decode_sound_track(
         file.mp3().to_vec(),
         Some("mp3".to_owned()),
@@ -219,6 +226,8 @@ pub struct CallRingtonePlayer {
     output: Option<AudioOutputEngine>,
     attach_hardware: bool,
     tracks: [Option<SoundTrack>; CallSoundFile::ALL.len()],
+    /// [`sound_paths::version`] the tracks were read at.
+    tracks_version: u64,
     active_loop: Option<ActiveLoop>,
     history: Vec<CallAudioRecord>,
 }
@@ -257,6 +266,7 @@ impl CallRingtonePlayer {
             output,
             attach_hardware,
             tracks: std::array::from_fn(|_| None),
+            tracks_version: 0,
             active_loop: None,
             history: Vec::new(),
         }
@@ -271,6 +281,11 @@ impl CallRingtonePlayer {
     /// The decoded track for `file` (`Instance::ensureSoundLoaded`): tdesktop's file, or the
     /// synthesized fallback when it cannot be decoded.
     pub fn track(&mut self, file: CallSoundFile) -> &SoundTrack {
+        let version = sound_paths::version();
+        if self.tracks_version != version && self.active_loop.is_none() {
+            self.tracks_version = version;
+            self.tracks = std::array::from_fn(|_| None);
+        }
         self.tracks[file.index()]
             .get_or_insert_with(|| decode_call_sound(file).unwrap_or_else(|| file.fallback_track()))
     }

@@ -115,3 +115,91 @@ async fn live_unread_message_notifies_body() {
     insert_and_bridge(&session, &state, incoming(22), true).await;
     assert_eq!(notifications(&state), vec![MsgId(22)]);
 }
+
+fn group() -> DataPeerId {
+    DataPeerId::from_channel(tg_data::ChannelId(500))
+}
+
+/// Does `act` to a session with a group with topics and returns what the bridge tells the
+/// notification system.
+fn told(act: impl FnOnce(&mut Session)) -> Vec<IncomingNotifyEvent> {
+    block_on(async {
+        let session = Arc::new(RwLock::new(Session::new(UserId(SELF_UID))));
+        let state = LiveBridgeState::new();
+        let events = {
+            let mut s = session.write().await;
+            let mut channel = tg_data::Channel::new(tg_data::ChannelId(500));
+            channel.flags |= tg_data::ChannelFlags::MEGAGROUP | tg_data::ChannelFlags::FORUM;
+            s.upsert_channel(channel, PeerUpdateFlags::NAME);
+            s.ensure_history(group());
+            let topic = s.ensure_forum(group()).ensure_topic(DataMsgId(7));
+            topic.unread_count = Some(2);
+            topic.last_known_server_msg_id = DataMsgId(60);
+            let mut rx = s.subscribe();
+            act(&mut s);
+            std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>()
+        };
+        for event in events {
+            handle_change_event(&session, &state, 1, event).await;
+        }
+        state.drain_notify_events()
+    })
+}
+
+#[test]
+fn a_topic_read_or_deleted_elsewhere_is_told() {
+    let till = |read_till_id| IncomingNotifyEvent::TopicRead {
+        session_id: 1,
+        peer_id: from_data_peer(group()),
+        topic_root_id: MsgId(7),
+        read_till_id,
+    };
+    let read = told(|s| {
+        s.mark_topic_inbox_read(group(), DataMsgId(7), DataMsgId(60), None);
+    });
+    assert!(read.contains(&till(MsgId(60))), "{read:?}");
+    let deleted = told(|s| {
+        s.delete_forum_topic(group(), DataMsgId(7), false);
+    });
+    assert!(deleted.contains(&till(MsgId::SHOW_AT_END)), "{deleted:?}");
+}
+
+#[test]
+fn a_group_one_is_taken_out_of_is_told() {
+    let events = told(|s| {
+        let mut channel = s.channel(tg_data::ChannelId(500)).expect("group").clone();
+        channel.flags |= tg_data::ChannelFlags::LEFT;
+        s.upsert_channel(channel, PeerUpdateFlags::CHANNEL_AM_IN);
+    });
+    let gone = IncomingNotifyEvent::HistoryRead {
+        session_id: 1,
+        peer_id: from_data_peer(group()),
+        read_till_id: MsgId::SHOW_AT_END,
+    };
+    assert_eq!(events, [gone]);
+}
+
+#[test]
+fn a_change_of_a_new_message_is_told_and_of_an_old_one_not() {
+    let now = crate::convert::now_unix_i32();
+    for (date, count) in [(now, 1), (now - 4_000, 0)] {
+        let events = told(|s| {
+            let mut msg = incoming(10);
+            msg.date = date;
+            s.insert_message(msg.clone());
+            msg.content = tg_data::Message::new_text(
+                peer(),
+                msg.id,
+                None,
+                date,
+                TextWithEntities::plain("changed".to_owned()),
+            )
+            .content;
+            s.edit_message(msg);
+        });
+        let changed = events.iter().filter(|event| {
+            matches!(event, IncomingNotifyEvent::MessageEdited(now) if now.text == "changed")
+        });
+        assert_eq!(changed.count(), count);
+    }
+}

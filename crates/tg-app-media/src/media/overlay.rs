@@ -993,6 +993,17 @@ impl MediaOverlayWidget {
         target: MediaRef,
         world_now_ms: i64,
     ) -> anyhow::Result<()> {
+        self.open_message_item_at(backend, target, 0, world_now_ms)
+    }
+
+    /// Opens the item of one message; a video starts at `position_ms`.
+    pub fn open_message_item_at(
+        &mut self,
+        backend: &dyn MediaBackend,
+        target: MediaRef,
+        position_ms: i64,
+        world_now_ms: i64,
+    ) -> anyhow::Result<()> {
         let MediaRef {
             peer_id,
             msg_id,
@@ -1019,7 +1030,7 @@ impl MediaOverlayWidget {
         self.last_world_ms = world_now_ms;
         self.controls_fade = ControlsFade::default();
         self.controls_fade.activate(world_now_ms);
-        self.load_current_item(backend, world_now_ms, 0, false)
+        self.load_current_item(backend, world_now_ms, position_ms, false)
     }
 
     /// Re-opens a video returning from PiP with the saved [`PipResumeState`].
@@ -1417,6 +1428,16 @@ impl MediaOverlayWidget {
             .and_then(|shown| shown.date_text(&item.date_text, world_now_ms))
         {
             item.date_text = date_text;
+        }
+        // `OverlayWidget::refreshCaption`: the times in the caption of a video.
+        if item.kind == MediaItemKind::Video
+            && let Ok(last_second) = u32::try_from(item.duration_ms / 1000)
+            && let Some(linked) =
+                tg_text::timestamps::add_timestamp_links(&item.caption, last_second, |_| {
+                    String::new()
+                })
+        {
+            item.caption = linked;
         }
 
         ensure_tdesktop_fonts(ctx);

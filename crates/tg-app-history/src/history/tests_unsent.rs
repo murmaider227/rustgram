@@ -187,6 +187,7 @@ fn refused(text: &str) -> RefusedSend {
         text: TextWithEntities::simple(text),
         reply_to: None,
         reply_quote: None,
+        no_webpage: false,
         suggest: None,
         change_of: None,
         error: Some(rpc(400, "TOPIC_CLOSED")),
@@ -817,4 +818,42 @@ fn of_a_forward_from_both_parts_only_the_refused_one_comes_back() {
     };
     assert_eq!(*msg_ids, [old]);
     assert!(widget.submitted_messages.is_empty());
+}
+
+/// "Do Not Preview" counts for the text under a forward, too (`HistoryWidget::sendTextWithTags`).
+#[test]
+fn a_text_under_a_forward_goes_without_the_preview_that_was_removed() {
+    let (mut backend, peer, _) = backend();
+    let ctx = egui::Context::default();
+    let mut widget = HistoryWidget::new();
+    frame(&mut widget, &mut backend, &ctx, peer, Vec::new());
+    let ids = originals(&widget);
+    widget
+        .compose
+        .start_forward(peer, ids, "2 messages".to_owned());
+    widget.compose.text = "https://example.org/hut".to_owned();
+    frame(&mut widget, &mut backend, &ctx, peer, Vec::new());
+    widget.compose.link_preview.remove();
+    frame(&mut widget, &mut backend, &ctx, peer, enter());
+    let sent = backend.requests.last().expect("the text");
+    assert_eq!(sent.text.text, "https://example.org/hut");
+    assert!(sent.no_webpage);
+}
+
+/// A message the server refused returns to the field without the preview that was removed.
+#[test]
+fn a_refused_message_comes_back_without_its_removed_preview() {
+    let (mut backend, peer, _) = backend();
+    backend.refuse_send = Some(1);
+    let ctx = egui::Context::default();
+    let mut widget = HistoryWidget::new();
+    frame(&mut widget, &mut backend, &ctx, peer, Vec::new());
+    widget.compose.text = "https://example.org/hut".to_owned();
+    frame(&mut widget, &mut backend, &ctx, peer, Vec::new());
+    widget.compose.link_preview.remove();
+    frame(&mut widget, &mut backend, &ctx, peer, enter());
+    assert!(backend.requests[0].no_webpage);
+    assert_eq!(widget.compose.text, "https://example.org/hut", "it is back");
+    frame(&mut widget, &mut backend, &ctx, peer, enter());
+    assert!(backend.requests[1].no_webpage, "and so is the next try");
 }

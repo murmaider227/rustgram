@@ -257,9 +257,17 @@ impl AppNotifyTrayHost {
         &mut self.system
     }
 
-    /// Updates the currently focused active chat peer so notifications for it are suppressed while focused.
-    pub fn set_active_peer(&mut self, peer_id: Option<tg_app_core::stand_in::types::PeerId>) {
-        self.focus.active_peer_id = peer_id;
+    /// Updates the chat whose messages are on the screen, with its topic (`MsgId(0)`: the chat
+    /// itself), so notifications for it are suppressed while focused.
+    pub fn set_active_chat(
+        &mut self,
+        chat: Option<(
+            tg_app_core::stand_in::types::PeerId,
+            tg_app_core::stand_in::types::MsgId,
+        )>,
+    ) {
+        self.focus.active_peer_id = chat.map(|(peer, _)| peer);
+        self.focus.active_topic_root_id = chat.map(|(_, topic)| topic).unwrap_or_default();
     }
 
     /// Returns the active [`NotificationPreferences`] applied to this host.
@@ -325,7 +333,18 @@ impl AppNotifyTrayHost {
         self.tray
             .set_work_mode(work_mode, &prefs_snapshot, now_unix);
         self.tray.set_monochrome(core.tray_icon_monochrome);
+        crate::sound_paths::set(&core.sound_overrides);
         self.close_behavior = core.close_behavior;
+
+        // `System::settingsChanged`: they work at once, also on what is shown.
+        let now_ms = self.elapsed_ms();
+        if !core.desktop_notify {
+            self.system
+                .notify_settings_changed(ChangeType::DesktopEnabled, now_ms);
+        }
+        if self.system.manager_type() != manager::ManagerType::Dummy {
+            self.system.select_manager(now_ms);
+        }
     }
 
     /// Writes what "Disable notifications" of the tray menu changed into `core`
@@ -1492,5 +1511,344 @@ mod tests {
         assert_eq!(backend.sent_replies.len(), 1);
         assert_eq!(backend.sent_replies[0].text, "Thanks, reviewing now!");
         assert_eq!(backend.marked_read.len(), 1);
+    }
+
+    // -------------------------------------------------------------------------
+    // Review: what is gone, read, muted, locked or of another account
+    // -------------------------------------------------------------------------
+
+    /// Two accounts; the settings of a chat may be unknown until the test gives them.
+    #[derive(Default)]
+    struct TwoAccounts {
+        accounts: Vec<u64>,
+        version: u64,
+        waits_for: Option<PeerId>,
+        muted: Option<PeerId>,
+        events: Vec<IncomingNotifyEvent>,
+        opened: Vec<(u64, PeerId, MsgId)>,
+    }
+
+    impl NotifyBackend for TwoAccounts {
+        fn poll_events(&mut self) -> Vec<IncomingNotifyEvent> {
+            std::mem::take(&mut self.events)
+        }
+        fn mark_read(&mut self, _: u64, _: PeerId, _: MsgId, _: MsgId) {}
+        fn send_quick_reply(&mut self, _: u64, _: PeerId, _: MsgId, _: MsgId, _: String) {}
+        fn open_chat(
+            &mut self,
+            session_id: u64,
+            peer_id: PeerId,
+            topic: MsgId,
+            _: MsgId,
+            _: Option<String>,
+        ) {
+            self.opened.push((session_id, peer_id, topic));
+        }
+        fn unread_state(&self) -> UnreadBadgeState {
+            UnreadBadgeState::default()
+        }
+        fn peer_info(&self, _: PeerId) -> Option<crate::notifications::backend::NotifyPeerInfo> {
+            None
+        }
+        fn peer_info_in(
+            &self,
+            session_id: u64,
+            peer_id: PeerId,
+        ) -> Option<crate::notifications::backend::NotifyPeerInfo> {
+            let mut info =
+                MockNotifyBackend::new().peer_info(MockNotifyBackend::PEER_SUPPORT_DESK)?;
+            info.id = peer_id;
+            info.initials = format!("A{session_id}");
+            Some(info)
+        }
+        fn notify_settings_versions(&self) -> Vec<(u64, u64)> {
+            self.accounts.iter().map(|&id| (id, self.version)).collect()
+        }
+        fn sync_notify_settings(&self, _: u64, store: &mut NotifySettingsStore, now_unix: i64) {
+            *store = NotifySettingsStore::default();
+            if let Some(peer) = self.waits_for {
+                store.mark_peer_unknown(peer);
+            }
+            if let Some(peer) = self.muted {
+                let muted = MuteValue::forever();
+                store.update_peer(peer, muted, None, None, None, None, now_unix);
+            }
+        }
+    }
+
+    const FORUM: PeerId = PeerId(-1_000_000_000_500);
+
+    fn arrived(
+        session_id: u64,
+        peer_id: PeerId,
+        topic: i32,
+        id: i32,
+    ) -> IncomingMessageNotification {
+        IncomingMessageNotification {
+            session_id,
+            peer_id,
+            topic_root_id: MsgId(topic),
+            msg_id: MsgId(id),
+            chat_title: "Chat".to_owned(),
+            sender_name: "Anna".to_owned(),
+            text: format!("secret {id}"),
+            ..IncomingMessageNotification::default()
+        }
+    }
+
+    fn event(item: IncomingMessageNotification) -> IncomingNotifyEvent {
+        IncomingNotifyEvent::Notification(Box::new(item))
+    }
+
+    fn shown_ids(sys: &NotificationSystem) -> Vec<i32> {
+        let cards = sys.custom_popups().visible_cards().iter();
+        cards
+            .filter(|card| !card.unlinked)
+            .map(|card| card.content.id.msg_id)
+            .collect()
+    }
+
+    fn reviewed() -> (NotificationSystem, TwoAccounts, WindowFocusState) {
+        let prefs = NotificationPreferences {
+            notifications_count: 5,
+            ..NotificationPreferences::default()
+        };
+        let sys = make_headless_system(prefs, NotifySettingsStore::default());
+        let backend = TwoAccounts {
+            accounts: vec![1, 2],
+            version: 1,
+            ..TwoAccounts::default()
+        };
+        (sys, backend, WindowFocusState::with_defaults(1))
+    }
+
+    const NOW: i64 = 1_700_000_000;
+
+    #[test]
+    fn a_deleted_message_takes_its_notification_from_a_topic_too() {
+        let (mut sys, mut backend, focus) = reviewed();
+        backend.events.push(event(arrived(1, FORUM, 7, 10)));
+        backend.events.push(event(arrived(1, FORUM, 7, 11)));
+        sys.tick(&mut backend, &focus, 1_000, NOW);
+        sys.tick(&mut backend, &focus, 2_000, NOW);
+        assert_eq!(shown_ids(&sys), [10, 11]);
+        backend.events.push(IncomingNotifyEvent::MessageDeleted {
+            session_id: 1,
+            peer_id: FORUM,
+            msg_id: MsgId(10),
+        });
+        sys.tick(&mut backend, &focus, 2_100, NOW);
+        assert_eq!(shown_ids(&sys), [11]);
+    }
+
+    #[test]
+    fn what_waits_for_settings_is_forgotten_when_it_is_read_or_deleted() {
+        let peer = PeerId::from_user(70);
+        let (mut sys, mut backend, focus) = reviewed();
+        backend.waits_for = Some(peer);
+        for id in 10..13 {
+            backend.events.push(event(arrived(1, peer, 0, id)));
+        }
+        sys.tick(&mut backend, &focus, 1_000, NOW);
+        backend.events.push(IncomingNotifyEvent::HistoryRead {
+            session_id: 1,
+            peer_id: peer,
+            read_till_id: MsgId(10),
+        });
+        backend.events.push(IncomingNotifyEvent::MessageDeleted {
+            session_id: 1,
+            peer_id: peer,
+            msg_id: MsgId(11),
+        });
+        sys.tick(&mut backend, &focus, 1_100, NOW);
+        backend.waits_for = None;
+        backend.version = 2;
+        sys.tick(&mut backend, &focus, 1_200, NOW);
+        sys.tick(&mut backend, &focus, 2_200, NOW);
+        assert_eq!(shown_ids(&sys), [12]);
+        assert_eq!(sys.dispatched_notifications()[0].collapsed_count, 1);
+    }
+
+    #[test]
+    fn a_message_read_or_deleted_before_its_time_makes_no_sound() {
+        let peer = PeerId::from_user(70);
+        for gone in [
+            IncomingNotifyEvent::HistoryRead {
+                session_id: 1,
+                peer_id: peer,
+                read_till_id: MsgId(10),
+            },
+            IncomingNotifyEvent::MessageDeleted {
+                session_id: 1,
+                peer_id: peer,
+                msg_id: MsgId(10),
+            },
+        ] {
+            let (mut sys, mut backend, mut focus) = reviewed();
+            // Another device is online: the notification waits for it.
+            focus.other_online_unix = NOW + 60;
+            backend.events.push(event(arrived(1, peer, 0, 10)));
+            sys.tick(&mut backend, &focus, 1_000, NOW);
+            backend.events.push(gone);
+            sys.tick(&mut backend, &focus, 1_100, NOW);
+            sys.tick(&mut backend, &focus, 60_000, NOW + 59);
+            assert!(sys.dispatched_notifications().is_empty());
+            assert!(sys.sound_player().play_history().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_chat_muted_meanwhile_takes_its_notifications_back() {
+        let peer = PeerId::from_user(70);
+        let (mut sys, mut backend, mut focus) = reviewed();
+        backend.events.push(event(arrived(1, peer, 0, 10)));
+        sys.tick(&mut backend, &focus, 1_000, NOW);
+        sys.tick(&mut backend, &focus, 2_000, NOW);
+        assert_eq!(shown_ids(&sys), [10]);
+        focus.other_online_unix = NOW + 60;
+        backend.events.push(event(arrived(1, peer, 0, 11)));
+        backend
+            .events
+            .push(event(arrived(1, PeerId::from_user(71), 0, 12)));
+        sys.tick(&mut backend, &focus, 2_100, NOW);
+        backend.muted = Some(peer);
+        backend.version = 2;
+        sys.tick(&mut backend, &focus, 2_200, NOW);
+        assert_eq!(shown_ids(&sys), Vec::<i32>::new());
+        sys.tick(&mut backend, &focus, 60_000, NOW + 59);
+        assert_eq!(shown_ids(&sys), [12]);
+        assert_eq!(sys.sound_player().play_history().len(), 2);
+    }
+
+    #[test]
+    fn a_locked_program_hides_what_is_shown_already() {
+        let (mut sys, mut backend, mut focus) = reviewed();
+        backend
+            .events
+            .push(event(arrived(1, PeerId::from_user(70), 0, 10)));
+        sys.tick(&mut backend, &focus, 1_000, NOW);
+        sys.tick(&mut backend, &focus, 2_000, NOW);
+        let text = |sys: &NotificationSystem| {
+            let card = &sys.custom_popups().visible_cards()[0];
+            let content = sys.custom_popups().shown_content(card);
+            (
+                content.title.clone(),
+                content.message.clone(),
+                card.unlinked,
+            )
+        };
+        assert_eq!(text(&sys).1, "secret 10");
+        focus.passcode_locked = true;
+        sys.tick(&mut backend, &focus, 2_100, NOW);
+        let (title, message, _) = text(&sys);
+        assert!(!title.contains("Chat"), "{title}");
+        assert_eq!(message, tg_lang::tr::lng_notification_preview());
+        focus.passcode_locked = false;
+        sys.tick(&mut backend, &focus, 2_200, NOW);
+        assert_eq!(text(&sys).1, "secret 10");
+    }
+
+    #[test]
+    fn an_account_that_is_gone_takes_its_notifications_along() {
+        let peer = PeerId::from_user(70);
+        let (mut sys, mut backend, focus) = reviewed();
+        backend.events.push(event(arrived(1, peer, 0, 10)));
+        backend.events.push(event(arrived(2, peer, 0, 11)));
+        sys.tick(&mut backend, &focus, 1_000, NOW);
+        sys.tick(&mut backend, &focus, 2_000, NOW);
+        assert_eq!(shown_ids(&sys), [10, 11]);
+        // Each account has its own picture of the chat.
+        let told = sys.dispatched_notifications().iter();
+        let initials: Vec<_> = told.map(|n| n.initials.as_str()).collect();
+        assert_eq!(initials, ["A1", "A2"]);
+        backend.accounts = vec![1];
+        sys.tick(&mut backend, &focus, 2_100, NOW);
+        assert_eq!(shown_ids(&sys), [10]);
+    }
+
+    #[test]
+    fn an_edited_message_is_told_as_it_is_now() {
+        let peer = PeerId::from_user(70);
+        let (mut sys, mut backend, mut focus) = reviewed();
+        focus.other_online_unix = NOW + 60;
+        backend.events.push(event(arrived(1, peer, 0, 10)));
+        sys.tick(&mut backend, &focus, 1_000, NOW);
+        let mut edited = arrived(1, peer, 0, 10);
+        edited.text = "not that".to_owned();
+        backend
+            .events
+            .push(IncomingNotifyEvent::MessageEdited(Box::new(edited)));
+        sys.tick(&mut backend, &focus, 1_100, NOW);
+        sys.tick(&mut backend, &focus, 60_000, NOW + 59);
+        let told: Vec<_> = sys
+            .dispatched_notifications()
+            .iter()
+            .map(|n| &n.message)
+            .collect();
+        assert_eq!(told, ["not that"]);
+    }
+
+    #[test]
+    fn settings_of_notifications_work_at_once() {
+        let platform = Box::new(std::sync::Arc::new(std::sync::Mutex::new(
+            MockTrayPlatform::default(),
+        )));
+        let (sys, mut backend, focus) = reviewed();
+        backend
+            .events
+            .push(event(arrived(1, PeerId::from_user(70), 0, 10)));
+        let mut host = crate::notifications::AppNotifyTrayHost::with_backend_and_platform(
+            Box::new(MockNotifyBackend::new()),
+            sys,
+            platform,
+            Box::new(|_| {}),
+        );
+        host.system_mut().tick(&mut backend, &focus, 1_000, NOW);
+        host.system_mut().tick(&mut backend, &focus, 2_000, NOW);
+        assert_eq!(shown_ids(host.system()), [10]);
+        let mut core = tg_core::CoreSettings {
+            notifications_corner: tg_core::settings::ScreenCorner::TopLeft,
+            ..tg_core::CoreSettings::default()
+        };
+        host.apply_core_settings(&core);
+        assert_eq!(
+            host.system().custom_popups().corner(),
+            ScreenCorner::TopLeft
+        );
+        assert_eq!(shown_ids(host.system()), [10]);
+        // Nothing more is told while one looks for how to stop it.
+        core.desktop_notify = false;
+        host.apply_core_settings(&core);
+        assert_eq!(shown_ids(host.system()), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn a_click_leads_to_the_topic_and_leaves_the_others_alone() {
+        let (mut sys, mut backend, focus) = reviewed();
+        backend.events.push(event(arrived(1, FORUM, 7, 10)));
+        backend.events.push(event(arrived(1, FORUM, 8, 9)));
+        sys.tick(&mut backend, &focus, 1_000, NOW);
+        sys.tick(&mut backend, &focus, 2_000, NOW);
+        let toast = |action| tg_platform::notifications::ToastActivationEvent {
+            id: NotificationId {
+                context: ContextId {
+                    session_id: 1,
+                    peer_id: FORUM.0,
+                    topic_root_id: 7,
+                    monoforum_peer_id: 0,
+                },
+                msg_id: 10,
+            },
+            action,
+            draft: None,
+            pid: 0,
+            raw_args: String::new(),
+        };
+        use tg_platform::notifications::ToastAction;
+        for action in [ToastAction::MarkAsRead, ToastAction::Open] {
+            sys.handle_toast_activation(toast(action), &mut backend, &focus, 2_100);
+            assert_eq!(shown_ids(&sys), [9]);
+        }
+        assert_eq!(backend.opened, [(1, FORUM, MsgId(7))]);
     }
 }

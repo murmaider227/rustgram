@@ -693,6 +693,19 @@ impl ColorCollectibleAccent {
     }
 }
 
+/// The bot of the own Telegram Business account in one chat (`PeerBarDetails::businessBot`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerBusinessBot {
+    /// The bot.
+    pub bot_id: UserId,
+    /// Where the bot is managed (`businessBotManageUrl`).
+    pub manage_url: Option<String>,
+    /// Whether it may answer in this chat.
+    pub can_reply: bool,
+    /// Whether it was paused in this chat.
+    pub paused: bool,
+}
+
 /// Common fields shared by every peer (`PeerData` base class fields).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerCommon {
@@ -731,6 +744,9 @@ pub struct PeerCommon {
     pub notify: PeerNotifySettings,
     /// Action bar flags.
     pub bar_settings: PeerBarSettings,
+    /// The bot of the own Telegram Business account that answers in this chat
+    /// (`PeerBarDetails::businessBot`).
+    pub business_bot: Option<PeerBusinessBot>,
     /// Block status.
     pub block_status: BlockStatus,
     /// Loaded status.
@@ -816,6 +832,7 @@ impl PeerCommon {
             emoji_status: EmojiStatus::default(),
             notify: PeerNotifySettings::default(),
             bar_settings: PeerBarSettings::UNKNOWN,
+            business_bot: None,
             block_status: BlockStatus::Unknown,
             loaded_status: LoadedStatus::Not,
             messages_ttl: 0,

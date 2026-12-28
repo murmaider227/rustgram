@@ -973,12 +973,16 @@ impl History {
     /// Computes this history's row `BadgesState` (`History::computeBadgesState`
     /// + `History::adjustBadgesStateByFolder`).
     pub fn badges_state(&self) -> BadgesState {
-        let mut state = badges_for_unread(
+        self.adjust_badges_by_folder(badges_for_unread(
             &self.unread_state(),
             CountInBadge::Messages,
             IncludeInBadge::All,
             BadgeSettings::default(),
-        );
+        ))
+    }
+
+    /// In the archive every sign is gray (`History::adjustBadgesStateByFolder`).
+    pub(crate) const fn adjust_badges_by_folder(&self, mut state: BadgesState) -> BadgesState {
         if self.folder_id().is_some() {
             state.mention_muted = true;
             state.reaction_muted = true;

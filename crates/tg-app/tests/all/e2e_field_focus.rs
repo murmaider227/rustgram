@@ -173,6 +173,7 @@ fn what_is_typed_in_the_search_is_not_torn_away() {
     let controller = &mut app.state_mut().controller;
     controller.open_chat_from_notification(
         session_peers::USER_SAM,
+        MsgId(0),
         MsgId::SHOW_AT_UNREAD,
         None,
         None,
@@ -340,6 +341,7 @@ fn a_window_that_is_not_active_takes_no_keyboard() {
     let controller = &mut app.state_mut().controller;
     controller.open_chat_from_notification(
         session_peers::USER_SAM,
+        MsgId(0),
         MsgId::SHOW_AT_UNREAD,
         None,
         None,

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use tg_api::convert::message_from_tl;
 use tg_api::{DcId, InvocationError, RpcClient};
 use tg_data::{
-    Channel, ChannelFlags, ChannelId, MsgRange, PeerId as DataPeerId, SERVER_MAX_MSG_ID, User,
-    UserId as DataUserId,
+    Channel, ChannelFlags, ChannelId, MsgRange, PeerId as DataPeerId, PeerUpdateFlags,
+    SERVER_MAX_MSG_ID, User, UserId as DataUserId,
 };
 use tg_session::{SessionRuntime, SessionRuntimeConfig};
 use tg_tl::{
@@ -23,7 +23,7 @@ use tg_tl::{
 use tokio::sync::{broadcast, watch};
 
 use crate::LiveSession;
-use tg_app_core::history::backend::{HistoryBackend, HistoryLiveUpdate, HistoryMessage};
+use tg_app_core::history::backend::{HistoryBackend, HistoryLiveUpdate, HistoryMessage, ReplyLink};
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 /// Whether the session runtime sends this request by itself, at a moment no test chooses: the
@@ -714,6 +714,17 @@ fn replies_split_by_message_box_and_quotes_follow_tdesktop() {
         )
     );
 
+    // Only the message of the other chat leads out of this one.
+    let link = |id| by_id(&edited, id).extra.reply_link;
+    let elsewhere = ReplyLink::OtherChat {
+        channel: GROUP_ID as u64,
+        msg_id: 80,
+    };
+    assert_eq!(
+        [501, 502, 503, 504].map(link),
+        [None, Some(elsewhere), None, None]
+    );
+
     let common = rpc.calls::<tl_fns::messages::GetMessages>();
     assert_eq!(
         common.len(),
@@ -1097,6 +1108,13 @@ fn story_replies_load_per_owner_and_show_story_or_deleted_story() {
         reply_of(&edited, 602),
         (String::new(), tg_lang::tr::lng_deleted_story(), None)
     );
+    // A click on the reply opens the story.
+    let story_id = 5;
+    let peer_id = peer;
+    assert_eq!(
+        by_id(&edited, 601).extra.reply_link,
+        Some(ReplyLink::Story { peer_id, story_id })
+    );
     let requests = rpc.calls::<tl_fns::stories::GetStoriesByID>();
     assert_eq!(
         requests.len(),
@@ -1170,4 +1188,124 @@ fn deleted_or_edited_cached_target_repaints_its_replies() {
         (String::new(), tg_lang::tr::lng_deleted_message(), None)
     );
     assert_eq!(reply_of(&edited, 1002).1, "edited text");
+}
+
+#[test]
+fn a_reply_to_a_message_of_a_private_chat_shows_its_quote() {
+    let peer = user_peer();
+    let quote = Some(Reply {
+        quote: Some("quoted words"),
+        from_name: Some("Hidden Sender"),
+        ..Reply::default()
+    });
+    let mut answer = tl_message(502, tl_user_peer(PEER_ID), PEER_ID, "re elsewhere", quote);
+    if let tl_enums::Message::Message(inner) = &mut answer
+        && let Some(tl_enums::MessageReplyHeader::MessageReplyHeader(header)) = &mut inner.reply_to
+    {
+        header.reply_to_msg_id = None;
+    }
+    let (_rpc, live) = build_live(DataPeerId(peer.0), vec![answer]);
+    let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    let (author, text, _) = reply_of(&slice.messages, 502);
+    assert_eq!(
+        (author.as_str(), text.as_str()),
+        ("Hidden Sender", "quoted words")
+    );
+    let shown = by_id(&slice.messages, 502);
+    assert_eq!(shown.extra.reply_link, Some(ReplyLink::PrivateChat));
+}
+
+#[test]
+fn a_channel_that_threw_us_out_is_not_opened_by_a_reply() {
+    // `Reply::setLinkFrom`: `channel->isForbidden()`.
+    let peer = user_peer();
+    let hello = tl_message(1, tl_user_peer(PEER_ID), PEER_ID, "hello", None);
+    let (_rpc, live) = build_live(DataPeerId(peer.0), vec![hello]);
+    let known = |raw: u64| live.deep_link_resolve_private_channel(raw);
+    live.write_session(|session| {
+        session.upsert_channel(Channel::new(ChannelId(9_001)), PeerUpdateFlags::empty());
+        let mut open = Channel::new(ChannelId(9_002));
+        open.flags.remove(ChannelFlags::FORBIDDEN);
+        session.upsert_channel(open, PeerUpdateFlags::empty());
+    });
+    assert_eq!(known(9_001), None);
+    assert_eq!(known(9_002), Some(PeerId::from_channel(9_002)));
+    assert_eq!(known(9_003), None);
+}
+
+#[test]
+fn a_time_in_an_answer_knows_the_video_that_is_not_loaded() {
+    let peer = group_peer();
+    let tl_peer = tl_group_peer();
+    let reply = |to| {
+        Some(Reply {
+            to,
+            ..Reply::default()
+        })
+    };
+    let (rpc, mut live) = build_live(
+        DataPeerId(peer.0),
+        vec![
+            tl_message(1001, tl_peer.clone(), PEER_ID, "look at 0:07", reply(50)),
+            tl_message(1002, tl_peer.clone(), PEER_ID, "no time here", reply(50)),
+        ],
+    );
+    rpc.set_handler(move |ctor, _| {
+        (ctor == tl_fns::channels::GetMessages::CONSTRUCTOR_ID).then(|| {
+            let mut video = tl_message(50, tl_peer.clone(), OLD_AUTHOR_ID, "", None);
+            if let tl_enums::Message::Message(inner) = &mut video {
+                inner.media = Some(video_media(90.0));
+            }
+            channel_messages(vec![video], vec![tl_user(OLD_AUTHOR_ID, "Old Author")])
+        })
+    });
+    let slice = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    assert_eq!(by_id(&slice.messages, 1001).extra.answered, None);
+    let edited = wait_for_edits(&mut live, peer, &[1001, 1002]);
+    let answered = by_id(&edited, 1001).extra.answered.as_ref();
+    let answered = answered.expect("the video");
+    assert_eq!((answered.message.id, answered.secs), (MsgId(50), 90));
+    assert_eq!(by_id(&edited, 1002).extra.answered, None);
+    // The click finds it in the session, which does not take it for a loaded page.
+    let id = tg_data::FullMsgId::new(DataPeerId(peer.0), tg_data::MsgId(50));
+    assert!(live.read_session(|session| session.message(id).is_some()));
+    let again = live.load_slice_around(peer, MsgId::SHOW_AT_END, 50, 0);
+    assert!(again.messages.iter().all(|m| m.id != MsgId(50)));
+}
+
+fn video_media(secs: f64) -> tl_enums::MessageMedia {
+    let video = tl_enums::DocumentAttribute::Video(tl_types::DocumentAttributeVideo {
+        round_message: false,
+        supports_streaming: true,
+        nosound: false,
+        duration: secs,
+        w: 320,
+        h: 180,
+        preload_prefix_size: None,
+        video_start_ts: None,
+        video_codec: None,
+    });
+    tl_enums::MessageMedia::Document(tl_types::MessageMediaDocument {
+        nopremium: false,
+        spoiler: false,
+        video: true,
+        round: false,
+        voice: false,
+        document: Some(tl_enums::Document::Document(tl_types::Document {
+            id: 8_050,
+            access_hash: 1,
+            file_reference: vec![1],
+            date: 1,
+            mime_type: "video/mp4".to_owned(),
+            size: 1_000,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 2,
+            attributes: vec![video],
+        })),
+        alt_documents: None,
+        video_cover: None,
+        video_timestamp: None,
+        ttl_seconds: None,
+    })
 }

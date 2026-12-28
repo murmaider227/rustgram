@@ -194,6 +194,9 @@ fn tgb3136_previews() {
         send_state: row.send_state,
         archived: false,
         media_preview: None,
+        verified: false,
+        premium: false,
+        emoji_status_id: None,
     };
     let pinned = PinnedMessageSummary {
         msg_id: MsgId(77),
@@ -323,7 +326,7 @@ fn tgb3138_selected_emoji() {
             overlay,
         );
         if let LottieFrameState::Ready { texture, .. } =
-            rt.lottie_frame_colored(ui.ctx(), MsgId(5), 3138, &json, 0.0, 100, overlay)
+            rt.lottie_frame_colored(ui.ctx(), MsgId(5), 3138, &json, 0.0, 100, overlay, 0)
         {
             ui.painter().image(
                 texture.id(),

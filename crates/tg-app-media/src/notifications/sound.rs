@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::sync::{Arc, Mutex};
 
+use crate::sound_paths;
 use tg_audio::{
     AudioOutputEngine, DEFAULT_FREQUENCY, DeviceManager, DocumentId, LocalCache, LocalSound,
     MixerCore, SoundTrack, decode_sound_track,
@@ -39,6 +40,8 @@ pub struct NotificationSoundPlayer {
     mixer: Arc<Mutex<MixerCore>>,
     output: Option<AudioOutputEngine>,
     default_track: Option<SoundTrack>,
+    /// [`sound_paths::version`] the default track was read at.
+    default_version: u64,
     custom_tracks: BTreeMap<u64, SoundTrack>,
     custom_bytes: BTreeMap<u64, Vec<u8>>,
     local_cache: LocalCache,
@@ -81,6 +84,7 @@ impl NotificationSoundPlayer {
             mixer,
             output,
             default_track: None,
+            default_version: 0,
             custom_tracks: BTreeMap::new(),
             custom_bytes: BTreeMap::new(),
             local_cache: LocalCache::new(),
@@ -104,6 +108,12 @@ impl NotificationSoundPlayer {
         self.custom_tracks.remove(&document_id);
     }
 
+    /// Whether `sound_id` is an uploaded sound whose file is not here.
+    #[must_use]
+    pub fn needs_ringtone(&self, sound_id: u64) -> bool {
+        sound_id != 0 && !self.custom_bytes.contains_key(&sound_id)
+    }
+
     /// Returns raw encoded bytes for `sound_id`, falling back to the default sound
     /// (`System::lookupSoundBytes`).
     #[must_use]
@@ -113,7 +123,7 @@ impl NotificationSoundPlayer {
         {
             return bytes.clone();
         }
-        DEFAULT_SOUND_MP3.to_vec()
+        default_sound_bytes()
     }
 
     /// Prepares a cached local WAV [`LocalSound`] via `tg-audio::LocalCache` for OS notification APIs.
@@ -125,7 +135,7 @@ impl NotificationSoundPlayer {
         };
         let resolved = self.local_cache.sound(
             DocumentId(sound_id),
-            || custom.unwrap_or_else(|| DEFAULT_SOUND_MP3.to_vec()),
+            || custom.unwrap_or_else(default_sound_bytes),
             Some(default_chime_wav),
         );
         if resolved.is_valid() {
@@ -224,17 +234,29 @@ impl NotificationSoundPlayer {
     }
 
     fn ensure_default_track(&mut self) {
-        if self.default_track.is_some() {
+        let version = sound_paths::version();
+        if self.default_track.is_some() && self.default_version == version {
             return;
         }
+        self.default_version = version;
         self.default_track = Some(default_sound_track());
     }
 }
 
-/// Decodes [`DEFAULT_SOUND_MP3`] (`System::ensureSoundCreated`), or the synthesized chime if it
-/// cannot be decoded.
+/// The file that replaces the default sound, else [`DEFAULT_SOUND_MP3`].
+fn default_sound_bytes() -> Vec<u8> {
+    sound_paths::replaced("msg_incoming").unwrap_or_else(|| DEFAULT_SOUND_MP3.to_vec())
+}
+
+/// Decodes the file that replaces the default sound or [`DEFAULT_SOUND_MP3`]
+/// (`System::ensureSoundCreated`), or the synthesized chime if it cannot be decoded.
 #[must_use]
 pub fn default_sound_track() -> SoundTrack {
+    if let Some(track) = sound_paths::replaced("msg_incoming")
+        .and_then(|bytes| decode_sound_track(bytes, None, 0).ok())
+    {
+        return track;
+    }
     match decode_sound_track(DEFAULT_SOUND_MP3.to_vec(), Some("mp3".to_owned()), 0) {
         Ok(track) => track,
         Err(err) => {

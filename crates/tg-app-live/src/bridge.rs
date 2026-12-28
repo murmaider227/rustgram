@@ -396,6 +396,7 @@ fn change_event_chat(event: &ChangeEvent) -> Option<DataPeerId> {
         ChangeEvent::PeerUpdated { .. }
         | ChangeEvent::NameUpdated { .. }
         | ChangeEvent::FiltersChanged
+        | ChangeEvent::WebPageUpdated { .. }
         | ChangeEvent::NotifyDefaultsChanged => None,
     }
 }
@@ -439,6 +440,10 @@ pub struct LiveBridgeState {
     /// Peers whose own notification settings a notification waits for; see
     /// [`crate::notify_sync`].
     pub(crate) notify_peer_requests: Mutex<crate::notify_sync::PeerSettingsRequests>,
+    /// Files of uploaded notification sounds.
+    pub(crate) notify_sounds: Mutex<crate::notify_sounds::NotifySounds>,
+    /// Topics that are not loaded and whose own settings a new notification needs.
+    pub(crate) notify_topic_requests: Mutex<crate::notify_sync::TopicSettingsRequests>,
     /// View versions behind `DialogsBackend::dialogs_version` / `HistoryBackend::chat_version`.
     pub(crate) versions: ViewVersions,
     /// Set when story updates were dropped because the queue was full; the stories lists should
@@ -474,6 +479,8 @@ impl LiveBridgeState {
             generation: AtomicU64::new(0),
             notify_settings_generation: AtomicU64::new(0),
             notify_peer_requests: Mutex::default(),
+            notify_sounds: Mutex::default(),
+            notify_topic_requests: Mutex::default(),
             versions: ViewVersions::default(),
             story_updates_overflowed: AtomicBool::new(false),
             old_shown: Mutex::new(Vec::new()),
@@ -821,6 +828,8 @@ pub struct LiveRuntimeBridge {
     events_task: JoinHandle<()>,
     /// Ends "is typing" actions on time (TGB-3128).
     typing_task: JoinHandle<()>,
+    /// Asks for link previews that did not come in their time.
+    pages_task: JoinHandle<()>,
 }
 
 impl LiveRuntimeBridge {
@@ -843,6 +852,14 @@ impl LiveRuntimeBridge {
                 Arc::clone(&typing),
                 Arc::downgrade(&session_arc),
             ));
+        let page_changed = Arc::new(tokio::sync::Notify::new());
+        let pages_task = runtime
+            .tokio_handle()
+            .spawn(crate::web_page_waits::run_web_page_waits(
+                runtime.rpc().clone(),
+                Arc::downgrade(&session_arc),
+                Arc::clone(&page_changed),
+            ));
         let mut changes_rx = runtime.subscribe_changes();
         let state_changes = Arc::clone(&state);
         let changes_task = runtime.tokio_handle().spawn(async move {
@@ -850,6 +867,9 @@ impl LiveRuntimeBridge {
                 match changes_rx.recv().await {
                     Ok(ev) => {
                         typing.on_change(&session_arc, &ev).await;
+                        if matches!(ev, ChangeEvent::WebPageUpdated { .. }) {
+                            page_changed.notify_one();
+                        }
                         let chat = change_event_chat(&ev);
                         tell_places(&session_arc, &state_changes, &ev).await;
                         handle_change_event(&session_arc, &state_changes, session_id, ev).await;
@@ -860,6 +880,7 @@ impl LiveRuntimeBridge {
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "LiveRuntimeBridge ChangeEvent receiver lagged");
+                        page_changed.notify_one();
                         state_changes.mark_history_deltas_lagged();
                         crate::history_sections::messages_skipped(&session_arc, None);
                         state_changes.bump_notify_settings();
@@ -900,6 +921,13 @@ impl LiveRuntimeBridge {
                                 crate::history_sections::messages_skipped(&session_events, None);
                                 crate::history_sections::lists_skipped(&session_events, None);
                             }
+                            SessionEvent::NotifySettingsUpdated { peer, settings } => {
+                                crate::notify_sync::topic_settings_changed(
+                                    &state_events,
+                                    peer,
+                                    settings,
+                                );
+                            }
                             SessionEvent::UserFullRefreshNeeded { user_id } => {
                                 let own = session_events.read().await.self_peer_id();
                                 let user = DataPeerId::from_user(*user_id);
@@ -932,6 +960,7 @@ impl LiveRuntimeBridge {
             changes_task,
             events_task,
             typing_task,
+            pages_task,
         }
     }
 
@@ -947,6 +976,7 @@ impl Drop for LiveRuntimeBridge {
         self.changes_task.abort();
         self.events_task.abort();
         self.typing_task.abort();
+        self.pages_task.abort();
     }
 }
 
@@ -962,6 +992,12 @@ async fn tell_places(
     } = event
     {
         topic_changed(session, peer_id, root_id).await;
+        return;
+    }
+    if let &ChangeEvent::WebPageUpdated { page_id } = event {
+        crate::web_page_waits::tell_answers(session, state, page_id).await;
+        crate::history_sections::web_page_changed(session, page_id).await;
+        crate::webview::web_page_changed(session);
         return;
     }
     let &ChangeEvent::MessageUpdated { id, flags } = event else {
@@ -1019,6 +1055,10 @@ fn is_about_gift(message: &tg_data::Message) -> bool {
     matches!(**action, StarGift { .. } | StarGiftUnique { .. })
 }
 
+/// A notification waits this long at most, while another device is online or while its settings
+/// are asked for.
+const NOTIFIED_WITHIN_SECS: i32 = 120;
+
 async fn handle_change_event(
     session_lock: &Arc<RwLock<Session>>,
     state: &LiveBridgeState,
@@ -1031,6 +1071,23 @@ async fn handle_change_event(
     {
         state.record_older_found(*peer_id);
     }
+    if let ChangeEvent::PeerUpdated { peer_id, flags } = &event
+        && flags.contains(PeerUpdateFlags::CHANNEL_AM_IN)
+    {
+        let session = session_lock.read().await;
+        let out = session
+            .peer(*peer_id)
+            .and_then(tg_data::Peer::as_channel)
+            .is_some_and(|channel| !channel.am_in());
+        if out && session.history(*peer_id).is_some() {
+            // Left, or taken out of it (`Session::removeChatListEntry`).
+            state.push_notify_event(IncomingNotifyEvent::HistoryRead {
+                session_id,
+                peer_id: from_data_peer(*peer_id),
+                read_till_id: MsgId::SHOW_AT_END,
+            });
+        }
+    }
     match event {
         // Bumped before any later message of the same stream is queued, so the notification
         // system re-syncs its mute view before it evaluates that message (TGB-2969).
@@ -1039,10 +1096,34 @@ async fn handle_change_event(
         {
             state.bump_notify_settings();
         }
-        ChangeEvent::TopicUpdated { flags, .. }
-            if flags.contains(TopicUpdateFlags::NOTIFICATIONS) =>
-        {
-            state.bump_notify_settings();
+        ChangeEvent::TopicUpdated {
+            peer_id,
+            root_id,
+            flags,
+        } => {
+            if flags.contains(TopicUpdateFlags::NOTIFICATIONS) {
+                state.bump_notify_settings();
+            }
+            // `RepliesList::apply(RepliesReadTillUpdate)`, `Forum::applyTopicDeleted`.
+            let read_till = if flags.contains(TopicUpdateFlags::DESTROYED) {
+                Some(MsgId::SHOW_AT_END)
+            } else if flags.contains(TopicUpdateFlags::UNREAD_VIEW) {
+                let session = session_lock.read().await;
+                let topic = session.forum_topic(peer_id, root_id);
+                topic
+                    .map(|topic| from_data_msg(topic.read_inbox_max_id))
+                    .filter(|till| till.0 > 0)
+            } else {
+                None
+            };
+            if let Some(read_till_id) = read_till {
+                state.push_notify_event(IncomingNotifyEvent::TopicRead {
+                    session_id,
+                    peer_id: from_data_peer(peer_id),
+                    topic_root_id: from_data_msg(root_id),
+                    read_till_id,
+                });
+            }
         }
         ChangeEvent::NotifyDefaultsChanged => state.bump_notify_settings(),
         ChangeEvent::MessageUpdated { id, flags } => {
@@ -1075,7 +1156,7 @@ async fn handle_change_event(
                         .message(id)
                         .filter(|msg| show_notification(&session, msg))
                         .map(|msg| {
-                            crate::notify_sync::want_mention_author_settings(&session, msg, state);
+                            crate::notify_sync::want_settings_of(&session, msg, state);
                             message_to_incoming_notification(&session, msg, session_id)
                         })
                 } else {
@@ -1090,6 +1171,17 @@ async fn handle_change_event(
                     | MessageUpdateFlags::NEW_UNREAD_REACTION,
             ) {
                 state.record_message_edited(id.peer, id.msg);
+                if flags.contains(MessageUpdateFlags::EDITED) {
+                    let session = session_lock.read().await;
+                    let waits = |msg: &&tg_data::Message| {
+                        let age = crate::convert::now_unix_i32().saturating_sub(msg.date);
+                        age < NOTIFIED_WITHIN_SECS && show_notification(&session, msg)
+                    };
+                    if let Some(msg) = session.message(id).filter(waits) {
+                        let now = message_to_incoming_notification(&session, msg, session_id);
+                        state.push_notify_event(IncomingNotifyEvent::MessageEdited(Box::new(now)));
+                    }
+                }
             }
         }
         ChangeEvent::HistoryUpdated { peer_id, flags } => {

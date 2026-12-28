@@ -50,10 +50,16 @@ pub fn rich_from_marked(marked: &str) -> RichText {
     rich
 }
 
-/// The title, text and buttons of `kind` for a free (`is_premium == false`) or Premium account
-/// (`session->premiumPossible()` is assumed: the Premium purchase is not blocked).
+/// The title, text and buttons of `kind` for a free (`is_premium == false`) or Premium
+/// account. Without `premium_possible` (`session->premiumPossible()`: Premium is not sold) nothing
+/// is said of it and nothing offered.
 #[must_use]
-pub fn limit_box_content(kind: LimitBoxKind, is_premium: bool) -> LimitBoxContent {
+pub fn limit_box_content(
+    kind: LimitBoxKind,
+    is_premium: bool,
+    premium_possible: bool,
+) -> LimitBoxContent {
+    let offered = !is_premium && premium_possible;
     let limits = PremiumLimits::new(is_premium);
     let (title, first, second, ref_addition) = match kind {
         LimitBoxKind::Channels => {
@@ -67,10 +73,10 @@ pub fn limit_box_content(kind: LimitBoxKind, is_premium: bool) -> LimitBoxConten
                 tr::lng_channels_limit_title(),
                 tr::lng_channels_limit1(current),
                 // The channels box always has a second sentence.
-                Some(if is_premium {
-                    tr::lng_channels_limit2_final()
-                } else {
+                Some(if offered {
                     tr::lng_channels_limit2(premium)
+                } else {
+                    tr::lng_channels_limit2_final()
                 }),
                 "channels",
             )
@@ -85,7 +91,7 @@ pub fn limit_box_content(kind: LimitBoxKind, is_premium: bool) -> LimitBoxConten
             (
                 tr::lng_filter_chats_limit_title(),
                 tr::lng_filter_chats_limit1(current),
-                (!is_premium).then(|| tr::lng_filter_chats_limit2(premium)),
+                offered.then(|| tr::lng_filter_chats_limit2(premium)),
                 "dialog_filters_chats",
             )
         }
@@ -99,7 +105,7 @@ pub fn limit_box_content(kind: LimitBoxKind, is_premium: bool) -> LimitBoxConten
             (
                 tr::lng_filter_shared_limit_title(),
                 tr::lng_filter_shared_limit1(current),
-                (!is_premium).then(|| tr::lng_filter_shared_limit2(premium)),
+                offered.then(|| tr::lng_filter_shared_limit2(premium)),
                 "chatlists_joined",
             )
         }
@@ -113,7 +119,7 @@ pub fn limit_box_content(kind: LimitBoxKind, is_premium: bool) -> LimitBoxConten
             (
                 tr::lng_filter_links_limit_title(),
                 tr::lng_filter_links_limit1(current),
-                (!is_premium).then(|| tr::lng_filter_links_limit2(premium)),
+                offered.then(|| tr::lng_filter_links_limit2(premium)),
                 "chatlist_invites",
             )
         }
@@ -125,6 +131,6 @@ pub fn limit_box_content(kind: LimitBoxKind, is_premium: bool) -> LimitBoxConten
     LimitBoxContent {
         title,
         text: rich_from_marked(&marked),
-        increase_ref: (!is_premium).then(|| format!("double_limits__{ref_addition}")),
+        increase_ref: offered.then(|| format!("double_limits__{ref_addition}")),
     }
 }

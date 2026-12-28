@@ -57,7 +57,7 @@ impl SimilarChannelsSection {
             }
         }
 
-        if result.has_more_for_premium {
+        if result.has_more_for_premium && tg_ui::premium_sold::premium_sold(ui.ctx()).possible {
             ui.add_space(12.0);
             let remaining = result
                 .total_count

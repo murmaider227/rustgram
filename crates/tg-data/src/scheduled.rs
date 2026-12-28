@@ -194,6 +194,10 @@ pub struct ScheduledMessagesStore {
 }
 
 impl ScheduledMessagesStore {
+    pub(crate) fn messages_mut(&mut self) -> impl Iterator<Item = &mut Message> {
+        self.peers.values_mut().flat_map(|list| &mut list.items)
+    }
+
     /// Returns `true` if `messages.getScheduledHistory` for `peer_id` is still within the
     /// 60-second `kRequestTimeLimit` cooldown (`TooEarlyForRequest` in
     /// `data/components/scheduled_messages.cpp:40-42`).
@@ -452,6 +456,10 @@ pub enum ShortcutRenameCollision {
 }
 
 impl ShortcutMessagesStore {
+    pub(crate) fn messages_mut(&mut self) -> impl Iterator<Item = &mut Message> {
+        self.lists.values_mut().flat_map(|list| &mut list.items)
+    }
+
     /// Returns whether `messages.getQuickReplies` has completed at least once.
     #[inline]
     #[must_use]

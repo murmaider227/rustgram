@@ -121,7 +121,6 @@ fn a_playing_voice_bubble_has_no_speed_button() {
     assert!(widget(&ctx, "tg_voice_speed").is_none());
 }
 
-#[cfg(windows)]
 mod shots {
     use egui::{Pos2, Rect, Vec2};
     use egui_kittest::HarnessBuilder;

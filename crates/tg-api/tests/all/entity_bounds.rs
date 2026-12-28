@@ -43,7 +43,7 @@ fn hostile_entities() -> Vec<tl_enums::MessageEntity> {
     ]
 }
 
-fn tl_message(text: &str, entities: Vec<tl_enums::MessageEntity>) -> tl_enums::Message {
+pub(crate) fn tl_message(text: &str, entities: Vec<tl_enums::MessageEntity>) -> tl_enums::Message {
     tl_enums::Message::Message(tl_types::Message {
         out: false,
         mentioned: false,

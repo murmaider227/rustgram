@@ -32,9 +32,10 @@ use tg_ui::widgets::buttons::IconKind;
 use tg_ui::widgets::menu::{MenuItem, PopupMenuState};
 
 use crate::bots::inline_keyboard::{InlineKeyboardActivation, InlineKeyboardState};
+use crate::history::album::{self, AlbumView, Albums};
 use crate::history::backend::{
     HistoryBackend, HistoryMedia, HistoryMessage, HistoryPeerInfo, HistorySlice, Loadable,
-    MessageSummaryEntry, ServiceAction, to_hist_full, to_hist_peer,
+    MessageSummaryEntry, ReplyLink, ServiceAction, to_hist_full, to_hist_peer,
 };
 use crate::history::bubble::{
     InlineKeyboardRenderCtx, MessagePaintEvent, ReactionUserpics, ServiceCardAction,
@@ -58,6 +59,8 @@ use crate::history::text_bridge::{
     entities_to_rich_text, estimate_text_metrics, message_text_style,
 };
 use crate::history::theme::HistoryColors;
+use crate::history::timestamps::TimestampLinks;
+use tg_app_core::core_types::dto::inline_media::VoiceLoadState;
 use tg_app_core::history::places::PageAt;
 use tg_app_core::info::later::{Later, Progress};
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
@@ -123,6 +126,17 @@ const MEDIA_BACKLOG_MAX_PER_FRAME: usize = 16;
 /// it is painted next, which costs what one frame cost before.
 const PAINT_CACHES_KEPT: usize = 128;
 
+/// [`HistoryInnerWidget::index_of`] for a list that is borrowed apart from the widget.
+fn index_among(messages: &[HistoryMessage], id: MsgId) -> Option<usize> {
+    if id.is_regular() {
+        let guess = messages.partition_point(|m| m.id.is_regular() && m.id < id);
+        if messages.get(guess).is_some_and(|m| m.id == id) {
+            return Some(guess);
+        }
+    }
+    messages.iter().position(|m| m.id == id)
+}
+
 /// Whether the audio playlists read this message's media when a slice is applied
 /// (`HistoryMediaRuntime::sync_peer_audio_tracks`): its descriptor has to be there by then.
 fn media_feeds_audio_playlist(msg: &HistoryMessage) -> bool {
@@ -152,6 +166,8 @@ pub enum InnerEvent {
     },
     /// Delete one or more messages.
     Delete(Vec<MsgId>),
+    /// The cross of the upload of this number was clicked: ask, then stop it.
+    StopUpload(u64),
     /// Open `ModerateMessagesBox` for one or more incoming group/channel messages.
     Moderate(Vec<MsgId>),
     /// Toggle emoji reaction on `msg_id`.
@@ -457,6 +473,8 @@ pub struct HistoryInnerWidget {
     offers_to_us: bool,
     /// Ordered loaded messages synchronized 1:1 with `list.items()`.
     messages: Vec<HistoryMessage>,
+    /// The albums among `messages`.
+    albums: Albums,
     /// Pure-logic history list model (`tg-history::HistoryList`).
     list: HistoryList,
     /// Jump-to-message highlight animator (`tg-history::ElementHighlighter`).
@@ -473,6 +491,12 @@ pub struct HistoryInnerWidget {
     scroll_offset_y: f32,
     /// How far the rows are lifted by a pull past the bottom ([`Self::set_bottom_stretch`]).
     bottom_stretch: f32,
+    /// The upload whose cross was clicked.
+    upload_to_stop: Option<u64>,
+    /// Messages on screen whose files were looked at when they came there.
+    files_looked_at: HashSet<MsgId>,
+    /// New messages at the bottom that push the others up (`_itemRevealAnimations`).
+    revealed: item_reveal::RevealedItems,
     /// Pending explicit scroll target (`Some(y)` overrides `ScrollArea` on next frame).
     pending_scroll_y: Option<f32>,
     /// A left-button text drag began in a message and the button is still held
@@ -488,6 +512,8 @@ pub struct HistoryInnerWidget {
     pending_open: Option<PendingOpen>,
     /// The page being loaded is for a jump to this message.
     jump_when_loaded: Option<MsgId>,
+    /// The message of the last jump is not there any more; the chat says so.
+    jump_missed: bool,
     /// Pending message id to center and highlight once laid out.
     pending_jump_msg: Option<MsgId>,
     /// `ShowAtUnreadMsgId`: the next paint scrolls the "Unread messages" bar to the top of the
@@ -514,6 +540,8 @@ pub struct HistoryInnerWidget {
     context_menu: PopupMenuState,
     /// Message id that the context menu was opened for.
     context_menu_msg: Option<MsgId>,
+    /// The picture or file of an album the menu was opened on (`PointState::GroupPart`).
+    context_menu_part: Option<MsgId>,
     /// Screen position where the context menu was opened.
     context_menu_pos: Pos2,
     /// Cached WP-53/WP-61 read-receipt and channel-author metadata for the open context menu.
@@ -571,6 +599,8 @@ pub struct HistoryInnerWidget {
     chat_quick_action: tg_core::settings::DoubleClickQuickAction,
     /// Messages of only 1-3 emoji drawn large without a bubble (`CoreSettings::large_emoji`).
     large_emoji: bool,
+    /// The animations of single emoji the layouts know (`animated_emoji_version`).
+    animated_emoji: u64,
     /// Whether hover corner Quick Reply pill is enabled (`CoreSettings::corner_reply`).
     corner_reply: bool,
     /// Whether hover corner Quick React pill is enabled (`CoreSettings::corner_reaction`).
@@ -624,6 +654,7 @@ impl HistoryInnerWidget {
             offers: HashMap::new(),
             offers_to_us: false,
             messages: Vec::new(),
+            albums: Albums::default(),
             list: HistoryList::new(),
             highlighter: ElementHighlighter::new(),
             layout_cache: HashMap::new(),
@@ -632,12 +663,16 @@ impl HistoryInnerWidget {
             layout_wide: false,
             scroll_offset_y: 0.0,
             bottom_stretch: 0.0,
+            upload_to_stop: None,
+            files_looked_at: HashSet::new(),
+            revealed: item_reveal::RevealedItems::default(),
             pending_scroll_y: None,
             text_drag_active: false,
             drag_scroll_clock: None,
             pending_scroll_to_bottom: true,
             pending_open: None,
             jump_when_loaded: None,
+            jump_missed: false,
             pending_jump_msg: None,
             pending_scroll_to_unread_bar: false,
             last_viewport_h: 600.0,
@@ -657,6 +692,7 @@ impl HistoryInnerWidget {
             voice_state: VoicePlaybackState::default(),
             context_menu: PopupMenuState::new(),
             context_menu_msg: None,
+            context_menu_part: None,
             context_menu_pos: Pos2::ZERO,
             context_menu_engagement: None,
             context_menu_waits: None,
@@ -679,6 +715,7 @@ impl HistoryInnerWidget {
             summary_fingerprints: HashMap::new(),
             chat_quick_action: tg_core::settings::DoubleClickQuickAction::Reply,
             large_emoji: true,
+            animated_emoji: tg_ui::animated_emoji::animated_emoji_version(),
             corner_reply: true,
             corner_reaction: true,
             translate_button: false,
@@ -722,6 +759,7 @@ impl HistoryInnerWidget {
                 self.paint_cache_order.push_back(id);
             } else if let Some(cached) = self.layout_cache.get_mut(&id) {
                 cached.paint = MessagePaintCache::default();
+                self.albums.drop_paint(id);
             }
         }
     }
@@ -732,8 +770,8 @@ impl HistoryInnerWidget {
         &self.painted_msg_ids
     }
 
-    /// Voice playback state, to put a message into a playing state (the snapshot test on Windows).
-    #[cfg(all(test, windows))]
+    /// Voice playback state, to put a message into a playing state (the snapshot test).
+    #[cfg(test)]
     pub(crate) fn voice_state_mut(&mut self) -> &mut VoicePlaybackState {
         &mut self.voice_state
     }
@@ -753,15 +791,7 @@ impl HistoryInnerWidget {
     /// after them, so a binary search finds a loaded server message in `O(log n)`. Whatever it
     /// does not find is looked up by a scan, so the result never depends on that order.
     fn index_of(&self, id: MsgId) -> Option<usize> {
-        if id.is_regular() {
-            let guess = self
-                .messages
-                .partition_point(|m| m.id.is_regular() && m.id < id);
-            if self.messages.get(guess).is_some_and(|m| m.id == id) {
-                return Some(guess);
-            }
-        }
-        self.messages.iter().position(|m| m.id == id)
+        index_among(&self.messages, id)
     }
 
     /// Invalidates cached layout for `msg_id` so the next frame re-measures it.
@@ -771,12 +801,27 @@ impl HistoryInnerWidget {
 
     /// Triggers a brief `ElementHighlighter` pulse on `msg_id`.
     pub fn highlight_message(&mut self, msg_id: MsgId) {
-        let full = to_hist_full(FullMsgId {
+        let target = self.highlight_target(msg_id);
+        self.highlighter.highlight(target, self.last_now_ms);
+    }
+
+    /// What lights up for `msg_id`: a part of an album lights up alone
+    /// (`ElementHighlighter::computeHighlight`).
+    fn highlight_target(&self, msg_id: MsgId) -> HighlightTarget {
+        let leader = self.albums.leader(msg_id);
+        let mut target = HighlightTarget::whole_message(to_hist_full(FullMsgId {
             peer: self.peer_id,
-            msg: msg_id,
-        });
-        self.highlighter
-            .highlight(HighlightTarget::whole_message(full), self.last_now_ms);
+            msg: leader,
+        }));
+        if leader != msg_id
+            && let Some(index) = self
+                .albums
+                .of(msg_id)
+                .and_then(|view| view.ids().iter().position(|&id| id == msg_id))
+        {
+            target.range = tg_history::add_group_item_selection(target.range, index);
+        }
+        target
     }
 
     /// Returns a reference to the view-layer interactive emoji overlay manager.
@@ -888,6 +933,73 @@ impl HistoryInnerWidget {
         self.update_date_and_unread_heights();
     }
 
+    /// Finds the albums again after `messages` changed (`Data::Groups`): the first part of an
+    /// album draws all of it, the others are hidden.
+    fn refresh_albums(&mut self) {
+        let changed = self.albums.refresh(&self.messages);
+        for id in &changed {
+            self.layout_cache.remove(id);
+        }
+        let mut moved = false;
+        for (item, msg) in self.list.items_mut().iter_mut().zip(&self.messages) {
+            let hidden = self.albums.is_hidden(msg.id);
+            if item.attach_meta.is_hidden != hidden {
+                item.attach_meta.is_hidden = hidden;
+                moved = true;
+                if !hidden {
+                    item.height = estimate_initial_height(msg);
+                }
+            }
+        }
+        if moved {
+            // The bar goes to the message that draws the album.
+            self.list.set_unread_bar(self.list.unread_bar_index);
+            self.list.relayout_positions();
+            self.media_watch.dirty = true;
+        }
+    }
+
+    /// The message row `index` shows: the whole album for its first part.
+    fn shown(&self, index: usize) -> Option<&HistoryMessage> {
+        let msg = self.messages.get(index)?;
+        Some(match self.albums.of(msg.id) {
+            Some(view) if view.message.id == msg.id => &view.message,
+            _ => msg,
+        })
+    }
+
+    /// The messages that go with `id` when all of its album is meant (`Session::itemOrItsGroup`).
+    #[must_use]
+    pub fn with_album(&self, id: MsgId) -> Vec<MsgId> {
+        self.albums.ids_with(id)
+    }
+
+    /// Whether every one of `ids` is selected.
+    fn all_selected(&self, ids: &[MsgId]) -> bool {
+        ids.iter().all(|&id| self.is_selected(id))
+    }
+
+    fn is_selected(&self, id: MsgId) -> bool {
+        let full = to_hist_full(FullMsgId {
+            peer: self.peer_id,
+            msg: id,
+        });
+        self.list.selection.selected_items.contains(&full)
+    }
+
+    /// Selects the whole album of `id`, or takes it out of the selection when all of it is there
+    /// (`HistoryInner::changeSelectionAsGroup`).
+    fn toggle_select_with_album(&mut self, id: MsgId) {
+        let ids = self.albums.ids_with(id);
+        let selected = self.all_selected(&ids);
+        for part in ids {
+            if self.is_selected(part) == selected {
+                self.toggle_select_message(part);
+            }
+        }
+        self.selection_anchor = Some(id);
+    }
+
     /// Returns a reference to the inline keyboard loading/pressed state.
     #[must_use]
     pub const fn inline_kb_state(&self) -> &InlineKeyboardState {
@@ -936,6 +1048,26 @@ impl HistoryInnerWidget {
         &mut self.media_runtime
     }
 
+    /// The round video message that plays with sound, see [`HistoryMediaRuntime::floating_round`].
+    pub fn floating_round(
+        &mut self,
+        ctx: &egui::Context,
+        side_px: u32,
+        now_ms: i64,
+    ) -> Option<crate::history::inline_media::FloatingRound> {
+        self.media_runtime.floating_round(ctx, side_px, now_ms)
+    }
+
+    /// See [`HistoryMediaRuntime::pause_floating_round`].
+    pub fn pause_floating_round(&mut self) {
+        self.media_runtime.pause_floating_round();
+    }
+
+    /// See [`HistoryMediaRuntime::close_floating_round`].
+    pub fn close_floating_round(&mut self) {
+        self.media_runtime.close_floating_round();
+    }
+
     /// Applies [`tg_core::settings::CoreSettings`] autoplay, audio, and quick-action preferences.
     pub fn apply_core_settings(&mut self, settings: &tg_core::settings::CoreSettings) {
         self.media_runtime.apply_core_settings(settings);
@@ -967,6 +1099,22 @@ impl HistoryInnerWidget {
             self.list.recount_attachments();
             self.list.relayout_positions();
         }
+    }
+
+    /// Lays messages of one emoji out again after animations came
+    /// (`EmojiPack::refreshAll`, `refreshItems`).
+    fn take_animated_emoji(&mut self) {
+        let version = tg_ui::animated_emoji::animated_emoji_version();
+        if std::mem::replace(&mut self.animated_emoji, version) == version || !self.large_emoji {
+            return;
+        }
+        for msg in &self.messages {
+            if msg.media.is_none() && tg_ui::animated_emoji::single_emoji(&msg.text.text).is_some()
+            {
+                self.layout_cache.remove(&msg.id);
+            }
+        }
+        self.list.relayout_positions();
     }
 
     /// Returns the configured double-click quick action (`HistoryView::CurrentQuickAction`).
@@ -1025,13 +1173,25 @@ impl HistoryInnerWidget {
             .unwrap_or(target_idx);
         let lo = anchor_idx.min(target_idx);
         let hi = anchor_idx.max(target_idx);
-        for msg in &self.messages[lo..=hi] {
-            if msg.is_service() {
+        let mut ids: Vec<MsgId> = self.messages[lo..=hi]
+            .iter()
+            .filter(|msg| !msg.is_service())
+            .map(|msg| msg.id)
+            .collect();
+        // An album at an end of the range is selected with all its parts.
+        for end in [lo, hi] {
+            ids.extend(self.albums.ids_with(self.messages[end].id));
+        }
+        for id in ids {
+            if self
+                .index_of(id)
+                .is_none_or(|i| self.messages[i].is_service())
+            {
                 continue;
             }
             let full = to_hist_full(FullMsgId {
                 peer: self.peer_id,
-                msg: msg.id,
+                msg: id,
             });
             if !self.list.selection.selected_items.contains(&full) {
                 self.list.selection.toggle_item(full);
@@ -1069,10 +1229,9 @@ impl HistoryInnerWidget {
         let (Some(from), Some(to)) = (selection.from, selection.to) else {
             return Vec::new();
         };
-        let lo = from.item_index.min(to.item_index);
-        let hi = from.item_index.max(to.item_index);
+        let (lo, hi) = self.dragged_range(from.item_index, to.item_index);
         self.messages
-            .get(lo..=hi.min(self.messages.len().saturating_sub(1)))
+            .get(lo..=hi)
             .unwrap_or_default()
             .iter()
             .collect()
@@ -1109,23 +1268,22 @@ impl HistoryInnerWidget {
                     }))
                 })
                 .collect();
-            return copy_selection::items_copy(&items);
+            return self.copy_of(&items);
         }
         let (Some(from), Some(to)) = (selection.from, selection.to) else {
             return None;
         };
         if from.item_index != to.item_index {
-            let lo = from.item_index.min(to.item_index);
-            let hi = from.item_index.max(to.item_index);
+            let (lo, hi) = self.dragged_range(from.item_index, to.item_index);
             let items: Vec<&HistoryMessage> = self
                 .messages
-                .get(lo..=hi.min(self.messages.len().saturating_sub(1)))
+                .get(lo..=hi)
                 .unwrap_or_default()
                 .iter()
                 .collect();
-            return copy_selection::items_copy(&items);
+            return self.copy_of(&items);
         }
-        let msg = self.messages.get(from.item_index)?;
+        let msg = self.text_message(from.item_index)?;
         let full = to_hist_full(FullMsgId {
             peer: self.peer_id,
             msg: msg.id,
@@ -1142,11 +1300,68 @@ impl HistoryInnerWidget {
         copy_selection::text_selection_copy(piece)
     }
 
-    /// Where the context menu for `msg_id` opened relative to the selection (`isUponSelected`).
-    fn upon_selected(&self, msg_id: MsgId) -> UponSelected {
+    /// The messages between two ends of a drag, with all parts of the album it ended on.
+    fn dragged_range(&self, from: usize, to: usize) -> (usize, usize) {
+        let lo = self.list.displayed_index(from.min(to));
+        let mut hi = from.max(to);
+        while from != to
+            && self
+                .list
+                .items()
+                .get(hi + 1)
+                .is_some_and(|item| item.attach_meta.is_hidden)
+        {
+            hi += 1;
+        }
+        (lo, hi.min(self.messages.len().saturating_sub(1)))
+    }
+
+    /// The message whose text a selection in row `index` is in. In an album of pictures that is
+    /// the caption under it; every file of a column has its own.
+    fn text_message(&self, index: usize) -> Option<&HistoryMessage> {
+        let msg = self.messages.get(index)?;
+        match self.albums.of(msg.id) {
+            Some(view) if view.mode == GroupedMode::Grid => Some(&view.message),
+            _ => Some(msg),
+        }
+    }
+
+    /// A copy of whole messages; an album that is there with all its parts is one entry
+    /// (`HistoryInner::getSelectedTextParts`).
+    fn copy_of(&self, items: &[&HistoryMessage]) -> Option<SelectionCopy> {
+        let mut entries: Vec<std::borrow::Cow<'_, HistoryMessage>> = Vec::new();
+        for item in items {
+            let whole = self.albums.of(item.id).filter(|view| {
+                view.parts
+                    .iter()
+                    .all(|part| items.iter().any(|m| m.id == part.message.id))
+            });
+            match whole {
+                Some(view) if view.message.id == item.id => {
+                    entries.push(std::borrow::Cow::Owned(view.message_for_copy()));
+                }
+                Some(_) => {}
+                None => entries.push(std::borrow::Cow::Borrowed(item)),
+            }
+        }
+        let entries: Vec<&HistoryMessage> = entries.iter().map(AsRef::as_ref).collect();
+        copy_selection::items_copy(&entries)
+    }
+
+    /// Where the context menu for `msg_id` opened relative to the selection (`isUponSelected`);
+    /// `part` is the picture or file of an album under the pointer.
+    fn upon_selected(&self, msg_id: MsgId, part: Option<MsgId>) -> UponSelected {
         let Some(index) = self.index_of(msg_id) else {
             return UponSelected::No;
         };
+        if self.list.selection.has_selected_items() {
+            let over = part.map_or_else(|| self.albums.ids_with(msg_id), |part| vec![part]);
+            return if over.iter().any(|&id| self.is_selected(id)) {
+                UponSelected::Items
+            } else {
+                UponSelected::Beside
+            };
+        }
         let selection = &self.list.selection;
         let full = to_hist_full(FullMsgId {
             peer: self.peer_id,
@@ -1155,11 +1370,10 @@ impl HistoryInnerWidget {
         let sel = selection.selection_for_item(index, full);
         if sel.is_empty() {
             UponSelected::No
-        } else if selection.has_selected_items()
-            || selection
-                .from
-                .zip(selection.to)
-                .is_some_and(|(a, b)| a.item_index != b.item_index)
+        } else if selection
+            .from
+            .zip(selection.to)
+            .is_some_and(|(a, b)| a.item_index != b.item_index)
         {
             UponSelected::Items
         } else {
@@ -1170,15 +1384,21 @@ impl HistoryInnerWidget {
     /// Returns a [`ReplyQuote`] if `msg_id` currently has a partial drag-selected text range.
     #[must_use]
     pub fn selected_quote_for_msg(&self, msg_id: MsgId) -> Option<ReplyQuote> {
-        let idx = self.messages.iter().position(|m| m.id == msg_id)?;
-        let msg = &self.messages[idx];
+        // The caption of an album of pictures is selected in the row that draws it, whichever part
+        // it belongs to.
+        let row = match self.albums.of(msg_id) {
+            Some(view) if view.mode == GroupedMode::Grid => view.message.id,
+            _ => msg_id,
+        };
+        let idx = self.index_of(row)?;
+        let msg = self.text_message(idx)?;
         if msg.extra.restricted {
             // `Message::selectedQuote`: the server's reason is not the message's text.
             return None;
         }
         let full = to_hist_full(FullMsgId {
             peer: self.peer_id,
-            msg: msg_id,
+            msg: row,
         });
         let sel = self.list.selection.selection_for_item(idx, full);
         if sel.is_empty() || sel.is_full() {
@@ -1348,20 +1568,21 @@ impl HistoryInnerWidget {
             let slice = backend.load_slice_around(self.peer_id, msg_id, 40, 40);
             if slice.messages.is_empty() && !self.messages.is_empty() {
                 // It did not come. Without a message the chat would never load another one.
+                self.jump_missed = true;
                 return;
             }
             self.register_media_descriptors(self.peer_id, &slice.messages, backend);
             self.apply_slice(self.peer_id, slice, peer_kind, false);
         }
-        self.pending_jump_msg = Some(msg_id);
         self.pending_scroll_to_bottom = false;
+        if self.index_of(msg_id).is_none() {
+            self.jump_missed = true;
+            return;
+        }
+        self.pending_jump_msg = Some(self.albums.leader(msg_id));
         self.pending_scroll_to_unread_bar = false;
-        let full = to_hist_full(FullMsgId {
-            peer: self.peer_id,
-            msg: msg_id,
-        });
-        self.highlighter
-            .highlight(HighlightTarget::whole_message(full), now_ms);
+        let target = self.highlight_target(msg_id);
+        self.highlighter.highlight(target, now_ms);
     }
 
     /// Finds the loaded messages whose registered media is still arriving.
@@ -1432,12 +1653,42 @@ impl HistoryInnerWidget {
         )
     }
 
+    /// Gives the player the files of a chat that is not shown here: it goes on through the
+    /// playlist of the chat it plays (`Instance::moveInPlaylist`), whatever is open.
+    fn serve_tracks_elsewhere(&mut self, backend: &dyn HistoryBackend) {
+        self.media_runtime.guard_unloaded_voice();
+        for id in self.media_runtime.take_away_streams() {
+            let peer = PeerId(id.context_id.peer.0);
+            let loader = i32::try_from(id.context_id.msg.0)
+                .ok()
+                .and_then(|msg| backend.open_media_stream(peer, MsgId(msg)));
+            self.media_runtime.provide_away_stream(id, loader);
+        }
+    }
+
+    /// The same for the frames that do not paint this list: no chat is open, or a page covers it.
+    pub fn keep_playing(&mut self, backend: &dyn HistoryBackend) {
+        self.serve_tracks_elsewhere(backend);
+        for id in self.media_runtime.take_stream_actions() {
+            if !self.is_scheduled() {
+                let loader = backend.open_media_stream(self.peer_id, id);
+                self.media_runtime.provide_voice_stream(id, loader);
+            }
+        }
+    }
+
+    /// The messages show again what plays of them after the player came from another list.
+    pub(super) fn show_what_plays(&mut self) {
+        self.media_runtime
+            .sync_peer_audio_tracks(self.peer_id, &self.messages);
+    }
+
     /// Hands the download clicks of the last frame to `backend` (cancel / download on a photo,
     /// the first play of a voice message) and reads the new state back at once, and asks for
     /// the voice message that waits for its file until it is there.
     fn apply_media_downloads(&mut self, ctx: &egui::Context, backend: &dyn HistoryBackend) {
         use crate::history::inline_media::MediaDownloadAction;
-        self.media_runtime.guard_unloaded_voice();
+        self.serve_tracks_elsewhere(backend);
         let asked = self.media_runtime.take_download_actions();
         if self.is_scheduled() {
             // The number names another message of the chat.
@@ -1464,7 +1715,7 @@ impl HistoryInnerWidget {
         let (rechecks, more) = self.media_runtime.take_stream_rechecks();
         for id in rechecks {
             if let Some(desc) = self.media_of(self.peer_id, id, backend)
-                && desc.audio_bytes.is_some()
+                && (desc.audio_bytes.is_some() || desc.voice_load == Some(VoiceLoadState::Cached))
             {
                 self.media_runtime.register_descriptor(id, desc);
                 self.media_watch.dirty = true;
@@ -1479,6 +1730,61 @@ impl HistoryInnerWidget {
                 && desc.audio_bytes.is_some()
             {
                 self.media_runtime.register_descriptor(id, desc);
+            }
+        }
+    }
+
+    /// Reads which files of the messages on screen are downloaded or sent.
+    fn sync_transfers(&mut self, backend: &dyn HistoryBackend) {
+        use crate::history::inline_media::{FileTransfer, MediaDownloadAction};
+        for (id, action) in self.media_runtime.take_download_actions() {
+            let upload = self.media_runtime.transfer(id).and_then(|t| t.upload);
+            match upload.filter(|_| action == MediaDownloadAction::Cancel) {
+                // The chat asks first: the message goes with its file.
+                Some(number) => self.upload_to_stop = Some(number),
+                None => self.media_runtime.queue_download(id, action),
+            }
+        }
+        let mut now: Vec<(MsgId, FileTransfer)> = backend
+            .pending_media_uploads(self.peer_id)
+            .into_iter()
+            .filter(|upload| !upload.failed && !upload.cancelled)
+            .filter_map(|upload| {
+                let transfer = FileTransfer {
+                    done: upload.uploaded_bytes,
+                    total: upload.total_bytes,
+                    upload: Some(upload.upload_id),
+                };
+                Some((upload.msg_id?, transfer))
+            })
+            .collect();
+        if !self.is_scheduled() {
+            // The numbers of scheduled messages name others in the chat. What is on its way is
+            // followed after it left the screen, too: its end is told once.
+            let mut asked = self.painted_msg_ids.clone();
+            asked.extend(self.media_runtime.transferring());
+            asked.sort_unstable();
+            asked.dedup();
+            let downloads = backend.message_downloads(self.peer_id, &asked);
+            now.extend(downloads.into_iter().map(|download| {
+                let transfer = FileTransfer {
+                    done: download.done,
+                    total: download.total,
+                    upload: None,
+                };
+                (download.msg_id, transfer)
+            }));
+        }
+        for id in self.media_runtime.set_transfers(now) {
+            // The file came, or its download was cancelled.
+            self.request_media_descriptor(self.peer_id, id, backend);
+        }
+        // A file that came by itself while its message was not on screen.
+        let shown: HashSet<MsgId> = self.painted_msg_ids.iter().copied().collect();
+        let before = std::mem::replace(&mut self.files_looked_at, shown.clone());
+        for &id in shown.difference(&before) {
+            if self.media_runtime.file_not_here(id) {
+                self.request_media_descriptor(self.peer_id, id, backend);
             }
         }
     }
@@ -1652,6 +1958,7 @@ impl HistoryInnerWidget {
         peer_kind: PeerKind,
         switching: bool,
     ) {
+        self.media_runtime.enter_peer(peer_id);
         let mut later = HashSet::with_capacity(slice.messages.len());
         for msg in &slice.messages {
             if media_feeds_audio_playlist(msg) {
@@ -1670,10 +1977,12 @@ impl HistoryInnerWidget {
             switching,
         );
         self.media_backlog = later;
-        if let Some(msg_id) = self.jump_when_loaded.take()
-            && self.index_of(msg_id).is_some()
-        {
-            self.jump_to_message(msg_id, backend, peer_kind, self.last_now_ms);
+        if let Some(msg_id) = self.jump_when_loaded.take() {
+            if self.index_of(msg_id).is_some() {
+                self.jump_to_message(msg_id, backend, peer_kind, self.last_now_ms);
+            } else {
+                self.jump_missed = true;
+            }
         }
     }
 
@@ -1823,6 +2132,7 @@ impl HistoryInnerWidget {
         self.unread_count = slice.unread_count;
         self.delete_collapse.clear();
         self.layout_cache.clear();
+        self.albums.clear();
         // A backlog belongs to the slice `load_peer` applied; it sets its own after this call.
         self.media_backlog.clear();
         self.media_watch.dirty = true;
@@ -1837,6 +2147,7 @@ impl HistoryInnerWidget {
             self.scroll_offset_y = 0.0;
             self.emoji_interactions.clear();
             self.last_bubble_anchors.clear();
+            self.files_looked_at.clear();
             self.last_inbox_read_sent = MsgId(0);
             self.read_metrics =
                 Some(tg_app_core::core_types::read_metrics::ReadMetricsTracker::new(peer_id));
@@ -1866,6 +2177,7 @@ impl HistoryInnerWidget {
         self.list.loaded_at_top = slice.loaded_at_top;
         self.list.loaded_at_bottom = slice.loaded_at_bottom;
         self.list.set_items(items);
+        self.refresh_albums();
 
         let unread_idx = slice.first_unread_id.and_then(|uid| self.index_of(uid));
         self.list.set_unread_bar(unread_idx);
@@ -1917,6 +2229,16 @@ impl HistoryInnerWidget {
         }
     }
 
+    /// The row above `index` gets another neighbour: its tail and corners change. That is the
+    /// album when its hidden parts are above (`Element::previousDisplayedInBlocks`).
+    fn forget_layout_above(&mut self, index: usize) {
+        if let Some(last) = index.checked_sub(1)
+            && let Some(msg) = self.messages.get(self.list.displayed_index(last))
+        {
+            self.layout_cache.remove(&msg.id);
+        }
+    }
+
     /// Appends a newly sent/received message to the bottom if loaded at bottom.
     pub fn append_message(&mut self, msg: HistoryMessage, peer_kind: PeerKind) {
         if !self.list.loaded_at_bottom && !self.messages.is_empty() {
@@ -1931,11 +2253,12 @@ impl HistoryInnerWidget {
             self.clear_unread_bar();
         }
         self.list.loaded_at_bottom = true;
-        if let Some(prev_last) = self.messages.last() {
-            self.layout_cache.remove(&prev_last.id);
-        }
+        self.forget_layout_above(self.messages.len());
         let is_group = matches!(peer_kind, PeerKind::Group);
         let item = build_list_item(&msg, is_group, self.large_emoji, self.layout_wide);
+        if !self.scrolled_up {
+            self.revealed.add(msg.id);
+        }
         self.messages.push(msg);
         self.list.push_back(item);
         self.update_date_and_unread_heights();
@@ -2010,9 +2333,7 @@ impl HistoryInnerWidget {
             tg_history::ScrollTopState::default()
         };
         let inserted_idx = if goes_last {
-            if let Some(prev_last) = self.messages.last() {
-                self.layout_cache.remove(&prev_last.id);
-            }
+            self.forget_layout_above(self.messages.len());
             let item = build_list_item(&msg, is_group, self.large_emoji, self.layout_wide);
             let idx = self.messages.len();
             self.messages.push(msg);
@@ -2026,9 +2347,7 @@ impl HistoryInnerWidget {
                 .iter()
                 .position(|m| m.id.is_regular() && m.id > msg.id)
                 .unwrap_or(self.messages.len());
-            if idx > 0 {
-                self.layout_cache.remove(&self.messages[idx - 1].id);
-            }
+            self.forget_layout_above(idx);
             if let Some(next_msg) = self.messages.get(idx) {
                 self.layout_cache.remove(&next_msg.id);
             }
@@ -2047,6 +2366,9 @@ impl HistoryInnerWidget {
             self.list.set_unread_bar(prev_unread_bar);
             idx
         };
+        if was_at_bottom && inserted_idx + 1 == self.messages.len() {
+            self.revealed.add(self.messages[inserted_idx].id);
+        }
 
         if is_outgoing || (was_at_bottom && is_unread_incoming) {
             // Matches tdesktop `History::addNewMessage` (`history.cpp:1708`) and
@@ -2194,6 +2516,7 @@ impl HistoryInnerWidget {
                 self.layout_cache.remove(&msg.id);
             }
         }
+        self.refresh_albums();
     }
 
     /// Sets whether the user can see the chat (`MainWindow::markingAsRead`, computed by the window
@@ -2264,6 +2587,7 @@ impl HistoryInnerWidget {
                 ..fresh
             };
         }
+        self.revealed.replace(local_id, sent.id);
         if let Some(anchor) = self.last_bubble_anchors.remove(&local_id) {
             self.last_bubble_anchors.insert(sent.id, anchor);
         }
@@ -2281,6 +2605,7 @@ impl HistoryInnerWidget {
             }
         }
         self.messages[index] = sent;
+        self.refresh_albums();
         self.list.recount_attachments();
         self.list.relayout_positions();
         true
@@ -2296,6 +2621,7 @@ impl HistoryInnerWidget {
         msg.is_sending = true;
         msg.extra.send_failed = true;
         self.layout_cache.remove(&local_id);
+        self.refresh_albums();
         true
     }
 
@@ -2305,6 +2631,7 @@ impl HistoryInnerWidget {
             self.layout_cache.remove(&updated.id);
             self.media_watch.dirty = true;
             self.messages[index] = updated;
+            self.refresh_albums();
         }
     }
 
@@ -2319,6 +2646,7 @@ impl HistoryInnerWidget {
             self.layout_cache.remove(id);
             self.media_backlog.remove(id);
         }
+        self.media_runtime.stop_deleted(msg_ids);
         let is_group = matches!(peer_kind, PeerKind::Group);
         let items: Vec<HistoryListItem> = self
             .messages
@@ -2352,10 +2680,16 @@ impl HistoryInnerWidget {
             .filter_map(|(index, m)| {
                 let item = self.list.items().get(index)?;
                 let below = self.list.visual_item_top(index) as f32 >= view_bottom;
+                // An album that loses a part stays: its bubble only gets another shape.
+                let goes = self
+                    .albums
+                    .ids_with(m.id)
+                    .iter()
+                    .all(|id| msg_ids.contains(id));
                 Some(Removal {
                     top: item.y,
-                    height: item.height,
-                    animated: m.id.is_regular() && !m.is_service() && !below,
+                    height: if goes { item.height } else { 0 },
+                    animated: goes && m.id.is_regular() && !m.is_service() && !below,
                 })
             })
             .collect();
@@ -2366,8 +2700,14 @@ impl HistoryInnerWidget {
             self.delete_collapse
                 .note_scroll_baseline(view_top, self.is_at_history_bottom());
         }
+        // An album that lost a part above the view gets another height without an animation.
+        let anchor = (!self.is_at_history_bottom() && !removals.iter().any(|r| r.animated))
+            .then(|| self.surviving_anchor(|id| !msg_ids.contains(&id)));
         let before = self.list.items_height();
         self.remove_messages(msg_ids, peer_kind);
+        if let Some(anchor) = anchor {
+            self.restore_scroll_state(anchor);
+        }
         let left = before - self.list.items_height();
         self.delete_collapse.flush(&removals, left, now_ms);
         self.list
@@ -2438,7 +2778,7 @@ impl HistoryInnerWidget {
         }
         let vis_bot = (self.effective_scroll_top() + self.last_viewport_h).round() as i32;
         let was_at_bottom = self.is_at_loaded_bottom(vis_bot);
-        let anchor = self.current_scroll_state();
+        let anchor = self.anchor_below_split_album(&older.messages);
 
         let is_group = matches!(peer_kind, PeerKind::Group);
         let older_items: Vec<HistoryListItem> = older
@@ -2470,6 +2810,34 @@ impl HistoryInnerWidget {
         }
     }
 
+    /// [`Self::current_scroll_state`] for a page above the first message. A page can end inside an
+    /// album: its rest, on screen now, is drawn by a message of the page then, so what is below
+    /// the album keeps its place.
+    fn anchor_below_split_album(&self, older: &[HistoryMessage]) -> tg_history::ScrollTopState {
+        let state = self.current_scroll_state();
+        let album = self.messages.first().and_then(|m| m.extra.grouped_id);
+        if album.is_none() || older.last().and_then(|m| m.extra.grouped_id) != album {
+            return state;
+        }
+        let rest = self
+            .messages
+            .iter()
+            .take_while(|m| m.extra.grouped_id == album)
+            .count();
+        let in_album = self
+            .list
+            .find_nearest_item(state.item)
+            .is_some_and(|index| index < rest);
+        match self.list.items().get(rest).filter(|_| in_album) {
+            Some(below) => tg_history::ScrollTopState {
+                item: below.position,
+                shift: self.effective_scroll_top().round() as i32
+                    - (self.list.items_top() + below.y),
+            },
+            None => state,
+        }
+    }
+
     /// Lifts the painted rows by `px` above their place: the list stretched past its bottom
     /// (`Ui::ElasticScroll` real overscroll plus `setContentBottomInset`). `0.0` at rest.
     pub fn set_bottom_stretch(&mut self, px: f32) {
@@ -2498,9 +2866,7 @@ impl HistoryInnerWidget {
             self.list.loaded_at_bottom = newer.loaded_at_bottom;
             return;
         }
-        if let Some(prev_last) = self.messages.last() {
-            self.layout_cache.remove(&prev_last.id);
-        }
+        self.forget_layout_above(self.messages.len());
         let is_group = matches!(peer_kind, PeerKind::Group);
         for msg in newer.messages {
             let item = build_list_item(&msg, is_group, self.large_emoji, self.layout_wide);
@@ -2643,6 +3009,8 @@ impl HistoryInnerWidget {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(midnight));
         self.poll_pending_open(&*backend);
+        self.take_animated_emoji();
+        self.sync_transfers(&*backend);
         self.refresh_loading_media(ui.ctx(), &*backend, now_ms);
         self.assets.reply_previews.poll(ui.ctx(), &*backend, now_ms);
         self.highlighter.tick(now_ms);
@@ -2862,7 +3230,7 @@ impl HistoryInnerWidget {
         }
 
         let mut painted_this_frame = 0usize;
-        let mut open_context_menu_for: Option<(MsgId, Pos2)> = None;
+        let mut open_context_menu_for: Option<(MsgId, Option<MsgId>, Pos2)> = None;
         let mut jump_to_msg: Option<MsgId> = None;
         let search_q = search_filter.trim().to_lowercase();
         let show_selection_checks = self.list.selection.has_selected_items();
@@ -2977,15 +3345,26 @@ impl HistoryInnerWidget {
                         break;
                     }
                     if pinned {
+                        // The bottom moved: the rows of this very frame are placed by it, or it
+                        // would show them where they were and jump in the next one.
                         self.list.relayout_positions();
                         let items_top = ((viewport_h as i32)
                             - self.list.items_height()
                             - content_pad_bottom)
                             .max(0);
                         self.list.set_items_top(items_top);
+                        let max_top = (self.list.total_height() - viewport_h as i32).max(0);
+                        let shift = max_top - vis_top;
+                        vis_top += shift;
+                        vis_bottom += shift;
+                        anchor_shift += shift;
                         self.pending_scroll_to_bottom = true;
                         ui.ctx().request_repaint();
-                        break;
+                        to_measure = self.list.visible_items_top_to_bottom(
+                            (vis_top - overscan).max(0),
+                            vis_bottom + overscan,
+                        );
+                        continue;
                     }
                     // An anchor saved before a resize dropped the layouts wins over this one.
                     if !tg_history::is_message_position_valid(self.list.scroll_top_state.item) {
@@ -3025,6 +3404,34 @@ impl HistoryInnerWidget {
                     ui.allocate_exact_size(Vec2::new(list_rect.width(), total_h), Sense::click());
                 // Rows are placed as if the scroll area already stood at the corrected offset.
                 // A pull past the bottom lifts the rows; the wallpaper and the scroll stay.
+                // New messages stand in their place from the first frame; what was there moves
+                // up from where it was.
+                let mut reveal = item_reveal::Reveal::default();
+                let mut first_new = usize::MAX;
+                if pinned {
+                    let animated = !self.media_runtime.policy.power_saving_active;
+                    let mut heights = Vec::new();
+                    for id in self.revealed.ids() {
+                        if let Some(index) = self.index_of(id) {
+                            heights.push((id, self.list.items()[index].height));
+                            first_new = first_new.min(index);
+                        }
+                    }
+                    reveal = self.revealed.step(animated, now_ms, &heights);
+                } else {
+                    // `revealItemsCallback`: only while the end of the chat is shown.
+                    self.revealed.clear();
+                }
+                if reveal.hidden > 0 {
+                    ui.ctx().request_repaint();
+                }
+                let row_shift = |index: usize| {
+                    if index < first_new {
+                        reveal.hidden as f32
+                    } else {
+                        0.0
+                    }
+                };
                 let paint_top = content_rect.min.y - anchor_shift as f32 - self.bottom_stretch;
                 // Rows are painted in a child that adds nothing to the scrolled content: the
                 // scroll bar is sized from the list height alone (`HistoryInner::height` in
@@ -3041,15 +3448,30 @@ impl HistoryInnerWidget {
                 }
 
                 // Re-query exact visible items after any height updates.
-                let visible_paint = self.list.visible_items_top_to_bottom(vis_top, vis_bottom);
+                let visible_paint = self
+                    .list
+                    .visible_items_top_to_bottom((vis_top - reveal.hidden).max(0), vis_bottom);
                 self.painted_msg_ids.clear();
-                self.painted_msg_ids
-                    .extend(visible_paint.iter().map(|v| self.messages[v.index].id));
+                for v in &visible_paint {
+                    let id = self.messages[v.index].id;
+                    match self.albums.of(id) {
+                        Some(view) => self
+                            .painted_msg_ids
+                            .extend(view.parts.iter().map(|part| part.message.id)),
+                        None => self.painted_msg_ids.push(id),
+                    }
+                }
                 let broadcast = matches!(peer.summary.kind, PeerKind::Channel);
                 self.read_till_shown = visible_paint
                     .iter()
                     .filter_map(|v| {
                         let msg = self.messages.get(v.index)?;
+                        // An album that is shown is read to its last part.
+                        let msg = self
+                            .albums
+                            .of(msg.id)
+                            .and_then(|view| view.parts.last())
+                            .map_or(msg, |part| &part.message);
                         let unread = !msg.outgoing
                             && msg.id.is_regular()
                             && msg.id > self.last_inbox_read_sent;
@@ -3085,12 +3507,34 @@ impl HistoryInnerWidget {
                 let mut invalidated: Vec<MsgId> = Vec::new();
 
                 // Phase 2: Paint visible items only!
+                let last_shown = self
+                    .list
+                    .displayed_index(self.messages.len().saturating_sub(1));
+                let base_opacity = ui.opacity();
                 for v in &visible_paint {
-                    let msg = &self.messages[v.index];
+                    // The parts are painted one by one while the message around them is read:
+                    // the album is out of the list of albums until the row is done.
+                    let mut album = self.albums.take(self.messages[v.index].id);
+                    let (album_message, mut album_parts, album_mode) = match &mut album {
+                        Some(view) => (Some(&view.message), Some(&mut view.parts), Some(view.mode)),
+                        None => (None, None, None),
+                    };
+                    let part_ids: Vec<MsgId> = album_parts.as_ref().map_or_else(Vec::new, |parts| {
+                        parts.iter().map(|part| part.message.id).collect()
+                    });
+                    let msg = album_message.unwrap_or(&self.messages[v.index]);
+                    let mut clicked_part = None;
                     let item = &self.list.items()[v.index];
                     // The message flying from the field is drawn in the flight's layer, which is
                     // moved after the paint (tdesktop skips it here and draws the view itself).
                     let mut flight_ui = None;
+                    if reveal.hidden > 0 {
+                        ui.set_opacity(if v.index < first_new {
+                            base_opacity
+                        } else {
+                            base_opacity * reveal.shown
+                        });
+                    }
                     if let Some(row) = self
                         .send_flight_row
                         .as_mut()
@@ -3130,7 +3574,7 @@ impl HistoryInnerWidget {
                         );
                     }
                     let row_origin =
-                        Pos2::new(content_rect.min.x, paint_top + v.top as f32);
+                        Pos2::new(content_rect.min.x, paint_top + v.top as f32 + row_shift(v.index));
                     let row_rect = Rect::from_min_size(
                         row_origin,
                         Vec2::new(content_rect.width(), item.height as f32),
@@ -3159,6 +3603,14 @@ impl HistoryInnerWidget {
                         msg: msg.id,
                     });
                     let sel = self.list.selection.selection_for_item(v.index, full_id);
+                    // The parts of an album are selected one by one, or by a drag over all of it.
+                    let dragged = self.list.selection.dragged_items().is_some();
+                    let sel = if part_ids.is_empty() || (sel.is_full() && dragged) {
+                        sel
+                    } else {
+                        let parts = album::selection_of(&part_ids, |id| self.is_selected(id));
+                        if parts.is_empty() { sel } else { parts }
+                    };
                     if sel.is_full() {
                         // The date badge and the unread bar above the message stay untinted
                         // (`Message::draw` fills from below them).
@@ -3175,7 +3627,10 @@ impl HistoryInnerWidget {
                     }
 
                     // Jump-to-message full-row highlight overlay (`ElementHighlighter`).
-                    let hl = self.highlighter.state_for(full_id, now_ms);
+                    let mut hl = self.highlighter.state_for(full_id, now_ms);
+                    // One part of an album lights up alone, over its picture or behind its file.
+                    let part_highlight = tg_history::is_sub_group_selection(hl.range)
+                        .then(|| (hl.range, std::mem::take(&mut hl.opacity)));
                     if hl.opacity > 0.01 {
                         let alpha = (hl.opacity * 72.0).round().clamp(0.0, 255.0) as u8;
                         ui.painter().rect_filled(
@@ -3428,7 +3883,20 @@ impl HistoryInnerWidget {
                                 };
                                 let paused_chat_effects =
                                     !self.media_runtime.policy.allows_chat_effects();
-                                let paint_events = paint_message_element_full(
+                                let find = |id| {
+                                    index_among(&self.messages, id).map(|i| &self.messages[i])
+                                };
+                                let captioned = album_parts.as_ref().and_then(|parts| {
+                                    let mut parts = parts.iter().map(|part| &part.message);
+                                    parts.find(|part| !part.text.text.is_empty())
+                                });
+                                paint_cache.set_timestamps(TimestampLinks::of_message(
+                                    msg,
+                                    captioned,
+                                    &self.media_runtime,
+                                    find,
+                                ));
+                                let mut paint_events = paint_message_element_full(
                                     ui,
                                     self.peer_id,
                                     msg,
@@ -3466,8 +3934,94 @@ impl HistoryInnerWidget {
                                         && !msg.is_post
                                         && !peer.summary.is_saved_messages
                                         && self.list.loaded_at_bottom
-                                        && v.index + 1 == self.messages.len(),
+                                        && v.index == last_shown,
                                 );
+                                if let Some(parts) = &mut album_parts {
+                                    let bands_fill = if msg_layout.has_out_layout {
+                                        colors.msg_out_bg_selected
+                                    } else {
+                                        colors.msg_in_bg_selected
+                                    };
+                                    let is_column = album_mode == Some(GroupedMode::Column);
+                                    if is_column {
+                                        for band in album::selection_bands(msg_layout, row_origin, sel) {
+                                            ui.painter().rect_filled(
+                                                band.shrink2(Vec2::new(1.0, 0.0)),
+                                                CornerRadius::ZERO,
+                                                bands_fill,
+                                            );
+                                        }
+                                    }
+                                    let rects = album::part_rects(msg_layout);
+                                    for (index, (part, rect)) in parts.iter_mut().zip(rects).enumerate() {
+                                        let rect = hist_rect_to_egui(rect, row_origin.x, row_origin.y);
+                                        let mut tint = None;
+                                        if !is_column && !sel.is_full() && album::is_part_selected(sel, index) {
+                                            tint = Some(colors.msg_sticker_overlay);
+                                        }
+                                        if let Some((range, opacity)) = part_highlight
+                                            && tg_history::is_group_item_selection(range, index)
+                                        {
+                                            let accent = colors.accent;
+                                            let alpha = (opacity * 72.0).round().clamp(0.0, 255.0) as u8;
+                                            tint = Some(Color32::from_rgba_unmultiplied(
+                                                accent.r(), accent.g(), accent.b(), alpha,
+                                            ));
+                                        }
+                                        if let Some(tint) = tint {
+                                            ui.painter().rect_filled(rect, CornerRadius::ZERO, tint);
+                                        }
+                                        let Some(layout) = part.layout.as_deref().filter(|_| is_column) else {
+                                            continue;
+                                        };
+                                        let part_msg = &part.message;
+                                        let part_full = to_hist_full(FullMsgId {
+                                            peer: self.peer_id,
+                                            msg: part_msg.id,
+                                        });
+                                        part.paint.set_timestamps(TimestampLinks::of_message(
+                                            part_msg,
+                                            None,
+                                            &self.media_runtime,
+                                            find,
+                                        ));
+                                        let part_sel = if album::is_part_selected(sel, index) {
+                                            tg_history::FULL_SELECTION
+                                        } else {
+                                            self.list
+                                                .selection
+                                                .selection_for_item(
+                                                    index_among(&self.messages, part_msg.id).unwrap_or(v.index),
+                                                    part_full,
+                                                )
+                                        };
+                                        paint_events.extend(paint_message_element_full(
+                                            ui,
+                                            self.peer_id,
+                                            part_msg,
+                                            layout,
+                                            row_origin,
+                                            part_sel,
+                                            0.0,
+                                            false,
+                                            colors,
+                                            &mut self.assets,
+                                            &mut self.voice_state,
+                                            &mut self.media_runtime,
+                                            None,
+                                            None,
+                                            paused_chat_effects,
+                                            None,
+                                            &mut part.paint,
+                                            Some(
+                                                self.text_states
+                                                    .get(&part_msg.id)
+                                                    .unwrap_or(&UNTOUCHED_TEXT),
+                                            ),
+                                            false,
+                                        ));
+                                    }
+                                }
                                 if msg.is_post
                                     && matches!(peer.summary.kind, PeerKind::Channel)
                                     && msg_layout.has_bubble
@@ -3505,6 +4059,21 @@ impl HistoryInnerWidget {
                                         MessagePaintEvent::JumpToMessage(tid) => {
                                             jump_to_msg = Some(tid);
                                         }
+                                        MessagePaintEvent::OpenReply(link) => {
+                                            events.push(match link {
+                                                ReplyLink::Story { peer_id, story_id } => {
+                                                    InnerEvent::OpenStory { peer_id, story_id }
+                                                }
+                                                ReplyLink::OtherChat { channel, msg_id } => {
+                                                    InnerEvent::OpenLink(format!(
+                                                        "tg://privatepost?channel={channel}&post={msg_id}"
+                                                    ))
+                                                }
+                                                ReplyLink::PrivateChat => InnerEvent::Copied(
+                                                    tg_lang::tr::lng_reply_from_private_chat(),
+                                                ),
+                                            });
+                                        }
                                         MessagePaintEvent::OpenLink(url) => {
                                             events.push(
                                                 match tg_ui::entity_link::EntityLink::parse(&url) {
@@ -3531,7 +4100,19 @@ impl HistoryInnerWidget {
                                                 msg_id,
                                                 album_index,
                                             } => {
-                                                if let Some(ref lp) = msg.extra.link_preview
+                                                // A tile of an album is a message of its own.
+                                                let part = album_index
+                                                    .and_then(|i| part_ids.get(i).copied());
+                                                if let Some(part) = part
+                                                    && show_selection_checks
+                                                {
+                                                    clicked_part = Some(part);
+                                                } else if let Some(part) = part {
+                                                    events.push(InnerEvent::OpenMedia {
+                                                        msg_id: part,
+                                                        album_index: None,
+                                                    });
+                                                } else if let Some(ref lp) = msg.extra.link_preview
                                                     && let Some(stars_amount) =
                                                         parse_paid_media_stars(lp)
                                                 {
@@ -3552,6 +4133,12 @@ impl HistoryInnerWidget {
                                             }
                                             MediaInteraction::OpenLink(url) => {
                                                 events.push(InnerEvent::OpenLink(url));
+                                            }
+                                            MediaInteraction::SaveAs { msg_id, .. }
+                                                if show_selection_checks
+                                                    && part_ids.contains(&msg_id) =>
+                                            {
+                                                clicked_part = Some(msg_id);
                                             }
                                             MediaInteraction::SaveAs { msg_id, file_name } => {
                                                 events.push(InnerEvent::OpenFile {
@@ -3656,22 +4243,30 @@ impl HistoryInnerWidget {
                                             }
                                             MediaInteraction::ToggleVoicePlay { .. } => {}
                                         },
-                                        MessagePaintEvent::TextDragStart {
-                                            msg_id: _,
-                                            char_index,
-                                        } => {
+                                        MessagePaintEvent::TextDragStart { msg_id, char_index } => {
+                                            // The caption of a file in an album is the text of
+                                            // that part.
+                                            let item_index =
+                                                index_among(&self.messages, msg_id).unwrap_or(v.index);
+                                            let full_id = to_hist_full(FullMsgId {
+                                                peer: self.peer_id,
+                                                msg: msg_id,
+                                            });
                                             self.list.selection.selected_items.clear();
                                             self.text_drag_active = true;
                                             self.list.selection.start_drag(ListSelectionEndpoint {
                                                 item_id: full_id,
-                                                item_index: v.index,
+                                                item_index,
                                                 text: FlatSelectionEndpoint::new(char_index, false),
                                             });
                                         }
-                                        MessagePaintEvent::TextDragUpdate {
-                                            msg_id: _,
-                                            char_index,
-                                        } => {
+                                        MessagePaintEvent::TextDragUpdate { msg_id, char_index } => {
+                                            let item_index =
+                                                index_among(&self.messages, msg_id).unwrap_or(v.index);
+                                            let full_id = to_hist_full(FullMsgId {
+                                                peer: self.peer_id,
+                                                msg: msg_id,
+                                            });
                                             // egui keeps the drag on the message it began in;
                                             // the message under the pointer says whether it
                                             // crossed into others (whole messages then).
@@ -3697,7 +4292,7 @@ impl HistoryInnerWidget {
                                                 })
                                                 .unwrap_or(ListSelectionEndpoint {
                                                     item_id: full_id,
-                                                    item_index: v.index,
+                                                    item_index,
                                                     text: FlatSelectionEndpoint::new(
                                                         char_index, false,
                                                     ),
@@ -3935,6 +4530,7 @@ impl HistoryInnerWidget {
                         }
                     }
 
+                    let (mut clicked_row, mut range_to) = (None, None);
                     // Row-level right-click context menu, double-click quick action & multi-select click.
                     let row_secondary_clicked = row_resp.secondary_clicked()
                         || (ui.rect_contains_pointer(row_rect)
@@ -3943,7 +4539,14 @@ impl HistoryInnerWidget {
                         && !msg.is_service()
                         && let Some(pos) = ui.ctx().pointer_interact_pos()
                     {
-                        open_context_menu_for = Some((msg.id, pos));
+                        let part = match self.layout_cache.get(&msg.id).map(|c| &c.layout) {
+                            Some(CachedItemLayout::Message(layout)) if !part_ids.is_empty() => {
+                                album::part_at(layout, row_origin, pos)
+                            }
+                            _ => None,
+                        };
+                        let part = part.and_then(|index| part_ids.get(index).copied());
+                        open_context_menu_for = Some((msg.id, part, pos));
                     } else if row_resp.double_clicked()
                         && !show_selection_checks
                         && !msg.is_service()
@@ -3974,10 +4577,22 @@ impl HistoryInnerWidget {
                         let shift_held = ui.ctx().input(|i| i.modifiers.shift);
                         if shift_held && (show_selection_checks || self.selection_anchor.is_some())
                         {
-                            self.select_range_to(msg.id);
+                            range_to = Some(msg.id);
                         } else if show_selection_checks || shift_held {
-                            self.toggle_select_message(msg.id);
+                            clicked_row = Some(msg.id);
                         }
+                    }
+                    if let Some(view) = album {
+                        self.albums.put(view.message.id, view);
+                    }
+                    if let Some(id) = clicked_part {
+                        self.toggle_select_message(id);
+                    }
+                    if let Some(id) = range_to {
+                        self.select_range_to(id);
+                    }
+                    if let Some(id) = clicked_row {
+                        self.toggle_select_with_album(id);
                     }
 
                     painted_this_frame += 1;
@@ -3997,6 +4612,7 @@ impl HistoryInnerWidget {
                     }
                 }
 
+                ui.set_opacity(base_opacity);
                 // Phase 3: Sticky userpics (`HistoryList::enumerate_userpics`): groups, and every
                 // chat in the wide layout (`hasFromPhoto`).
                 if show_sender_in_chat || self.layout_wide {
@@ -4007,11 +4623,11 @@ impl HistoryInnerWidget {
                             let avatar_rect = Rect::from_min_size(
                                 Pos2::new(
                                     content_rect.min.x + HISTORY_PHOTO_LEFT as f32,
-                                    paint_top + up.top as f32,
+                                    paint_top + up.top as f32 + row_shift(up.item_index),
                                 ),
                                 Vec2::splat(MSG_PHOTO_SIZE as f32),
                             );
-                            if !tg_ui::userpic_images::paint_userpic_image(
+                            if !tg_ui::userpic_images::paint_userpic_image_in_shape(
                                 ui.painter(),
                                 avatar_rect,
                                 msg.from_id.0,
@@ -4022,7 +4638,7 @@ impl HistoryInnerWidget {
                                     &msg.sender_name,
                                     &ui_colors,
                                 )
-                                .paint_circle(ui.painter(), avatar_rect);
+                                .paint_for_peer(ui.painter(), avatar_rect, msg.from_id.0);
                             }
                         }
                     }
@@ -4145,13 +4761,27 @@ impl HistoryInnerWidget {
         if let Some(tid) = jump_to_msg {
             self.jump_to_message(tid, backend, peer.summary.kind, now_ms);
         }
+        events.extend(self.upload_to_stop.take().map(InnerEvent::StopUpload));
+        if std::mem::take(&mut self.jump_missed) {
+            events.push(InnerEvent::Copied(tg_lang::tr::lng_message_not_found()));
+        }
+
+        // The buttons beside an album forward all of it (`forwardAsGroup`).
+        for event in &mut events {
+            if let InnerEvent::Forward(ids) = event
+                && let &[id] = ids.as_slice()
+            {
+                *ids = self.albums.ids_with(id);
+            }
+        }
 
         // Right-click context menu (`PopupMenuState` from `tg-ui`).
         let ui_colors = colors.ui_colors();
         let menu_style = PopupMenuStyle::default_popup(&ui_colors);
         let now_unix_secs = (now_ms / 1000).max(0);
-        if let Some((mid, pos)) = open_context_menu_for {
+        if let Some((mid, part, pos)) = open_context_menu_for {
             self.context_menu_msg = Some(mid);
+            self.context_menu_part = part;
             self.context_menu_pos = pos;
             let menu_msg = self
                 .index_of(mid)
@@ -4183,22 +4813,61 @@ impl HistoryInnerWidget {
             Some(Progress::Waiting) | None => {}
         }
         if let Some(target_id) = self.context_menu_msg
-            && let Some(target_msg) = self
-                .index_of(target_id)
-                .and_then(|index| self.messages.get(index))
-                .cloned()
+            && let Some(target_msg) = self.menu_message(target_id)
         {
-            let has_quote_sel = self.selected_quote_for_msg(target_id).is_some();
+            // What is done with one picture or file, and whose text the menu is about.
+            let part_id = self
+                .context_menu_part
+                .filter(|&id| self.albums.leader(id) == target_id)
+                .unwrap_or(target_id);
+            let text_id = match self.albums.of(target_id) {
+                Some(view) if view.mode == GroupedMode::Grid || part_id == target_id => {
+                    view.text_owner()
+                }
+                _ => part_id,
+            };
+            let group_ids = self.albums.ids_with(target_id);
+            let has_quote_sel = self.selected_quote_for_msg(text_id).is_some();
             let ref_now_unix = now_unix_secs.max(i64::from(target_msg.date_unix) + 60);
             let mut items = if scheduled {
                 place::scheduled_menu_items(&target_msg, peer)
             } else {
                 build_context_menu_items(&target_msg, peer, has_quote_sel)
             };
+            if group_ids.len() > 1 && self.context_menu_part.is_none() {
+                // The menu of a whole album has nothing about one file.
+                items
+                    .retain(|item| !matches!(item, MenuItem::Action { id, .. } if id == "save_as"));
+            }
             if self.translate_button && !scheduled {
                 add_translate_item(&mut items, &target_msg);
             }
-            copy_selection::apply_upon_selected(&mut items, self.upon_selected(target_id));
+            let upon = self.upon_selected(target_id, self.context_menu_part);
+            let selected: Vec<MsgId> = self.selected_msg_ids();
+            copy_selection::apply_upon_selected(&mut items, upon);
+            if matches!(upon, UponSelected::Items | UponSelected::Beside)
+                && self.list.selection.has_selected_items()
+            {
+                let every = |action: &str| {
+                    selected
+                        .iter()
+                        .filter_map(|&id| self.index_of(id))
+                        .all(|i| {
+                            let of_one = if scheduled {
+                                place::scheduled_menu_items(&self.messages[i], peer)
+                            } else {
+                                build_context_menu_items(&self.messages[i], peer, false)
+                            };
+                            copy_selection::has_action(&of_one, action)
+                        })
+                };
+                copy_selection::menu_of_selected(
+                    &mut items,
+                    upon,
+                    every("forward"),
+                    every("delete"),
+                );
+            }
             let allows_forwarding = backend.peer_allows_forwarding(self.peer_id);
             copy_restriction::drop_restricted_copy_items(
                 &mut items,
@@ -4279,12 +4948,12 @@ impl HistoryInnerWidget {
                     "stop_poll" => events.push(InnerEvent::StopPoll(target_id)),
                     "send_now" => events.push(InnerEvent::SendScheduledNow(target_id)),
                     "reschedule" => events.push(InnerEvent::Reschedule(target_id)),
-                    "reply" => events.push(InnerEvent::Reply(target_id)),
-                    "draw_to_reply" => events.push(InnerEvent::DrawToReply(target_id)),
+                    "reply" => events.push(InnerEvent::Reply(part_id)),
+                    "draw_to_reply" => events.push(InnerEvent::DrawToReply(part_id)),
                     "reply_quote" => {
-                        if let Some(quote) = self.selected_quote_for_msg(target_id) {
+                        if let Some(quote) = self.selected_quote_for_msg(text_id) {
                             events.push(InnerEvent::ReplyWithQuote {
-                                msg_id: target_id,
+                                msg_id: text_id,
                                 quote,
                             });
                         } else {
@@ -4292,7 +4961,7 @@ impl HistoryInnerWidget {
                         }
                     }
                     "open_comments" => events.push(InnerEvent::OpenComments(target_id)),
-                    "edit" => events.push(InnerEvent::Edit(target_id)),
+                    "edit" => events.push(InnerEvent::Edit(text_id)),
                     // `copyContextText`: the whole message; `copySelectedText`: the selection,
                     // and a copy of selected messages ends the selection.
                     "copy_text" | copy_selection::MENU_ID_COPY_SELECTED => {
@@ -4319,38 +4988,44 @@ impl HistoryInnerWidget {
                     "translate" => {
                         if target_msg.extra.translated_text.is_some() {
                             events.push(InnerEvent::Translate {
-                                msg_id: target_id,
+                                msg_id: text_id,
                                 clear: true,
                             });
                         } else {
-                            events.push(InnerEvent::OpenTranslateModal(target_id));
+                            events.push(InnerEvent::OpenTranslateModal(text_id));
                         }
                     }
-                    "forward" => events.push(InnerEvent::Forward(vec![target_id])),
+                    // `forwardAsGroup`, `reportAsGroup`, `deleteAsGroup`: all of an album.
+                    "forward" => events.push(InnerEvent::Forward(group_ids.clone())),
+                    copy_selection::MENU_ID_FORWARD_SELECTED => {
+                        events.push(InnerEvent::Forward(selected.clone()));
+                        self.clear_selection();
+                    }
+                    copy_selection::MENU_ID_DELETE_SELECTED => {
+                        events.push(InnerEvent::Delete(selected.clone()));
+                    }
+                    copy_selection::MENU_ID_CLEAR_SELECTION => self.clear_selection(),
                     "pin" => events.push(InnerEvent::TogglePin {
                         msg_id: target_id,
                         unpin: target_msg.is_pinned,
                     }),
-                    "select" => {
-                        self.toggle_select_message(target_id);
+                    "select" if part_id != target_id || self.context_menu_part.is_some() => {
+                        self.toggle_select_message(part_id);
                     }
+                    "select" => self.toggle_select_with_album(target_id),
                     "save_as" => {
                         let fname = suggested_save_name(&target_msg);
                         events.push(InnerEvent::SaveAs {
-                            msg_id: target_id,
+                            msg_id: part_id,
                             file_name: fname,
                         });
                     }
-                    "save_gif" => events.push(InnerEvent::SaveGif(target_id)),
+                    "save_gif" => events.push(InnerEvent::SaveGif(part_id)),
                     "fave_sticker" => events.push(InnerEvent::FaveSticker(target_id)),
-                    "save_ringtone" => events.push(InnerEvent::SaveRingtone(target_id)),
-                    "report" => events.push(InnerEvent::Report(vec![target_id])),
+                    "save_ringtone" => events.push(InnerEvent::SaveRingtone(part_id)),
+                    "report" => events.push(InnerEvent::Report(group_ids.clone())),
                     "moderate" => {
-                        let target_full = to_hist_full(FullMsgId {
-                            peer: self.peer_id,
-                            msg: target_id,
-                        });
-                        let ids = if self.list.selection.selected_items.contains(&target_full) {
+                        let ids = if upon == UponSelected::Items {
                             let mut selected: Vec<MsgId> = self
                                 .messages
                                 .iter()
@@ -4370,7 +5045,7 @@ impl HistoryInnerWidget {
                             }
                             selected
                         } else {
-                            vec![target_id]
+                            group_ids.clone()
                         };
                         events.push(InnerEvent::Moderate(ids));
                     }
@@ -4385,7 +5060,7 @@ impl HistoryInnerWidget {
                             sender_name,
                         });
                     }
-                    "delete" => events.push(InnerEvent::Delete(vec![target_id])),
+                    "delete" => events.push(InnerEvent::Delete(group_ids.clone())),
                     _ => {}
                 }
             }
@@ -4394,7 +5069,28 @@ impl HistoryInnerWidget {
         events
     }
 
+    /// What the menu of row `id` is about: the message, or the album with the part the menu was
+    /// opened on (`HistoryInner::showContextMenu`, `partItemOrLeader`).
+    fn menu_message(&self, id: MsgId) -> Option<HistoryMessage> {
+        let msg = self.index_of(id).and_then(|index| self.shown(index))?;
+        let Some(view) = self.albums.of(id) else {
+            return Some(msg.clone());
+        };
+        let mut msg = view.message_for_copy();
+        if let Some(part) = self
+            .context_menu_part
+            .and_then(|part| view.parts.iter().find(|p| p.message.id == part))
+        {
+            msg.media = part.message.media.clone();
+            if view.mode == GroupedMode::Column {
+                msg.text = part.message.text.clone();
+            }
+        }
+        Some(msg)
+    }
+
     fn update_date_and_unread_heights(&mut self) {
+        self.refresh_albums();
         let fonts = FontMetrics::default();
         let date_h = date_badge_height(&fonts);
         for (item, msg) in self.list.items_mut().iter_mut().zip(self.messages.iter()) {
@@ -4408,7 +5104,10 @@ impl HistoryInnerWidget {
                 continue;
             }
             // Re-estimate height so date badges and unread bars are accounted for before first paint.
-            let mut est = estimate_initial_height(msg);
+            let mut est = match self.albums.of(msg.id) {
+                Some(view) => estimate_album_height(view),
+                None => estimate_initial_height(msg),
+            };
             if item.attach_state.display_date {
                 est += date_h;
             }
@@ -4439,8 +5138,21 @@ impl HistoryInnerWidget {
         factcheck_extra_h: i32,
         summary_entry: Option<&MessageSummaryEntry>,
     ) -> bool {
-        let msg = &self.messages[index];
+        let own = &self.messages[index];
         let item = &self.list.items()[index];
+        if item.attach_meta.is_hidden {
+            return false;
+        }
+        let album = self.albums.view_mut(own.id);
+        // The whole album is laid out as the message that draws it.
+        let whole;
+        let msg = match &album {
+            Some(view) => {
+                whole = view.message.clone();
+                &whole
+            }
+            None => own,
+        };
         let show_sender_in_chat = matches!(peer.summary.kind, PeerKind::Group);
         let transcribe_h = expanded_transcribe_height(msg, &self.voice_state);
         let expanded_quotes = self
@@ -4461,7 +5173,11 @@ impl HistoryInnerWidget {
             summary_entry,
             expanded_quotes,
             self.large_emoji,
+            album
+                .filter(|view| view.mode == GroupedMode::Column)
+                .map(|view| (view, &self.text_states)),
         );
+        let msg = &self.messages[index];
         let footer = self.footer_height(msg.id);
         let new_h = cached_layout_height(&cached) + footer;
         let changed = self.list.items()[index].height != new_h;
@@ -4606,6 +5322,18 @@ fn has_from_photo(msg: &HistoryMessage, is_group: bool, chat_wide: bool) -> bool
         return false;
     }
     chat_wide || (is_group && !msg.outgoing)
+}
+
+fn estimate_album_height(view: &AlbumView) -> i32 {
+    let files = match view.mode {
+        GroupedMode::Grid => 0,
+        GroupedMode::Column => view
+            .parts
+            .iter()
+            .map(|part| estimate_initial_height(&part.message) - 36)
+            .sum(),
+    };
+    estimate_initial_height(&view.message) + files
 }
 
 fn estimate_initial_height(msg: &HistoryMessage) -> i32 {
@@ -5093,7 +5821,39 @@ fn compute_item_layout_egui(
         summary_entry,
         &[],
         true,
+        None,
     )
+}
+
+/// The layout of a message that is shown alone, outside a list; `None` for a service message.
+pub(super) fn single_message_layout(
+    ui: &Ui,
+    msg: &HistoryMessage,
+    width: f32,
+    colors: &HistoryColors,
+) -> Option<MessageLayout> {
+    let item = build_list_item(msg, false, true, false);
+    let fonts = FontMetrics::default();
+    let layout = compute_item_layout_egui_with_quotes(
+        ui,
+        msg,
+        &item,
+        width as i32,
+        false,
+        false,
+        colors,
+        &fonts,
+        0,
+        0,
+        None,
+        &[],
+        true,
+        None,
+    );
+    match layout {
+        CachedItemLayout::Message(layout) => Some(*layout),
+        CachedItemLayout::Service(_) => None,
+    }
 }
 
 /// The layout of one item; `expanded_quotes` are the message's expanded collapsible quotes.
@@ -5112,6 +5872,7 @@ fn compute_item_layout_egui_with_quotes(
     summary_entry: Option<&MessageSummaryEntry>,
     expanded_quotes: &[usize],
     large_emoji: bool,
+    mut files: Option<(&mut AlbumView, &HashMap<MsgId, MessageTextState>)>,
 ) -> CachedItemLayout {
     let chat_mode = if is_chat_wide {
         ElementChatMode::Wide
@@ -5307,37 +6068,68 @@ fn compute_item_layout_egui_with_quotes(
         .optimal_size
         .width;
     let info_skip_w = tg_history::skip_block_width(info_optimal_w);
-    let lp_extra_h = msg
-        .extra
-        .link_preview
-        .as_ref()
-        .map_or(0, |lp| link_preview_card_height(lp) + 8);
+    // The web page needs its height at the width the bubble gets, like the text.
+    let preview_at = |width: i32| {
+        msg.extra.link_preview.as_ref().map_or((0, 0), |lp| {
+            let (height, wanted) =
+                crate::history::bubble::link_preview_size(ui.painter(), lp, width);
+            (height + 8, wanted.min(max_text_wrap))
+        })
+    };
+    let (lp_extra_h, lp_width) = preview_at(max_text_wrap);
     let has_lp = lp_extra_h > 0;
     let has_body_text = has_rich_body || (!msg.text.is_empty() && large.is_none()) || has_lp;
     let text_max_w = if has_lp {
-        text_max_w.max(240.min(max_text_wrap))
+        text_max_w.max(lp_width)
     } else {
         text_max_w
     };
     let text_real_w = if has_lp {
-        text_real_w.max(240.min(max_text_wrap))
+        text_real_w.max(lp_width)
     } else {
         text_real_w
     };
-    let media = build_media_input(
-        msg,
-        has_header,
-        has_body_text,
-        text_max_w,
-        bottom_info_w,
-        info_optimal_w,
-        transcribe_text_height,
-    )
-    .or_else(|| {
-        large
-            .as_ref()
-            .map(|emoji| large_emoji_media_input(emoji, info_optimal_w))
-    });
+    // The files of an album under each other, measured with their captions at `width`.
+    let column = |files: &(&mut AlbumView, &HashMap<MsgId, MessageTextState>),
+                  width: Option<i32>| {
+        files.0.column_input(has_header, |part, last| {
+            file_part_size(
+                ui,
+                part,
+                last,
+                width,
+                max_text_wrap,
+                bottom_info_w,
+                info_skip_w,
+                &text_pal,
+                colors,
+                files
+                    .1
+                    .get(&part.id)
+                    .map_or(&[][..], |state| &state.expanded_quotes),
+                fonts,
+            )
+        })
+    };
+    let media = files
+        .as_ref()
+        .map(|files| column(files, None))
+        .or_else(|| {
+            build_media_input(
+                msg,
+                has_header,
+                has_body_text,
+                text_max_w,
+                bottom_info_w,
+                info_optimal_w,
+                transcribe_text_height,
+            )
+        })
+        .or_else(|| {
+            large
+                .as_ref()
+                .map(|emoji| large_emoji_media_input(emoji, info_optimal_w))
+        });
 
     // Extra vertical space so bottom-right timestamp never overlaps the final text line or preview card.
     // tdesktop appends a skip block for the date to the last text line (`Ui::Text::String`
@@ -5356,7 +6148,7 @@ fn compute_item_layout_egui_with_quotes(
         };
         last_w + info_skip_w <= row_w
     };
-    let text_block_h = |wrapped_h: i32, time_fits: bool| {
+    let text_block_h = |wrapped_h: i32, time_fits: bool, lp_extra_h: i32| {
         // A fact-check card ends the text block: the time gets a line of its own below it.
         let date_line = if needs_date_line_room
             && (has_rich_body || has_lp || summary_h > 0 || factcheck_extra_h > 0 || !time_fits)
@@ -5370,6 +6162,7 @@ fn compute_item_layout_egui_with_quotes(
     let adjusted_text_h = text_block_h(
         text_wrapped_h,
         !needs_date_line_room || time_fits_last_line(),
+        lp_extra_h,
     );
 
     let inline_keyboard = msg
@@ -5456,16 +6249,24 @@ fn compute_item_layout_egui_with_quotes(
     // and spills below the bubble. Re-measure at the painted width and lay out again; the
     // width does not depend on the text height, so the second pass keeps the same geometry.
     let painted_wrap = layout.text_rect.width;
-    if !has_rich_body && !active_text.is_empty() && painted_wrap > 0 && painted_wrap < max_text_wrap
+    if !has_rich_body
+        && (!active_text.is_empty() || has_lp)
+        && painted_wrap > 0
+        && painted_wrap < max_text_wrap
     {
-        let (_, wrapped_h, _) = measure_message_text(
-            ui,
-            active_text,
-            &text_pal,
-            colors.text_fg,
-            painted_wrap as f32,
-            expanded_quotes,
-        );
+        let wrapped_h = if active_text.is_empty() {
+            0
+        } else {
+            measure_message_text(
+                ui,
+                active_text,
+                &text_pal,
+                colors.text_fg,
+                painted_wrap as f32,
+                expanded_quotes,
+            )
+            .1
+        };
         let time_fits = !needs_date_line_room
             || !time_needs_own_line(active_text)
                 && last_line_fits_time(
@@ -5478,7 +6279,7 @@ fn compute_item_layout_egui_with_quotes(
                     text_max_w,
                     info_skip_w,
                 );
-        let painted_h = text_block_h(wrapped_h, time_fits);
+        let painted_h = text_block_h(wrapped_h, time_fits, preview_at(painted_wrap).0);
         if painted_h != input.text_wrapped_height {
             let input = MessageInput {
                 text_wrapped_height: painted_h,
@@ -5486,8 +6287,83 @@ fn compute_item_layout_egui_with_quotes(
             };
             layout = layout_message(&input, viewport_w, fonts);
         }
+        return CachedItemLayout::Message(Box::new(layout));
+    }
+    if let Some(files) = &mut files {
+        // The captions wrap at the width the bubble really got.
+        let input = MessageInput {
+            media: Some(column(files, Some(layout.media_rect.width))),
+            ..input
+        };
+        layout = layout_message(&input, viewport_w, fonts);
+        files.0.place_parts(&layout, file_head_height);
     }
     CachedItemLayout::Message(Box::new(layout))
+}
+
+/// Height of a file of an album without its caption (`Document::sizeForGrouping`).
+fn file_head_height(msg: &HistoryMessage) -> i32 {
+    let thumbed = matches!(&msg.media, Some(HistoryMedia::Document(d)) if d.thumb_rgb.is_some());
+    let style = if thumbed {
+        tg_history::consts::MSG_FILE_THUMB_LAYOUT_GROUPED
+    } else {
+        tg_history::consts::MSG_FILE_LAYOUT_GROUPED
+    };
+    style.padding.top + style.thumb_size + style.padding.bottom
+}
+
+/// Size of one file of an album with its caption (`Document::sizeForGrouping`,
+/// `Document::widenGroupingMaxWidth`); `width` is the one the album got, `None` before that.
+#[allow(clippy::too_many_arguments)]
+fn file_part_size(
+    ui: &Ui,
+    msg: &HistoryMessage,
+    last: bool,
+    width: Option<i32>,
+    max_text_wrap: i32,
+    bottom_info_w: i32,
+    info_skip_w: i32,
+    palette: &tg_ui::stand_in::TextPalette,
+    colors: &HistoryColors,
+    expanded_quotes: &[usize],
+    fonts: &FontMetrics,
+) -> Size {
+    let own = build_media_input(msg, true, false, 0, bottom_info_w, 0, 0).map_or(0, |media| {
+        media
+            .layout(MSG_MAX_WIDTH, true, false, fonts)
+            .optimal_size
+            .width
+    });
+    let head = file_head_height(msg);
+    if msg.text.is_empty() {
+        return Size::new(width.unwrap_or(own), head);
+    }
+    let wrap = width.map_or(max_text_wrap, |w| {
+        (w - MSG_PADDING.horizontal()).clamp(40, max_text_wrap)
+    });
+    let (single_w, wrapped_h, _) = measure_message_text(
+        ui,
+        &msg.text,
+        palette,
+        colors.text_fg,
+        wrap as f32,
+        expanded_quotes,
+    );
+    let time_fits = !last
+        || !time_needs_own_line(&msg.text)
+            && last_line_fits_time(
+                ui,
+                &msg.text,
+                palette,
+                colors.text_fg,
+                wrap,
+                wrapped_h,
+                single_w,
+                info_skip_w,
+            );
+    let date_line = if time_fits { 0 } else { fonts.normal.height };
+    let wide = own.max((single_w + MSG_PADDING.horizontal()).min(MSG_MAX_WIDTH));
+    Size::new(width.unwrap_or(wide), head + wrapped_h + date_line)
 }
 
 /// Whether the bottom info (time, ticks) fits after the last line of `text` wrapped at `wrap`
@@ -5962,18 +6838,13 @@ fn paint_reaction_strip(
             );
         }
         let image = Rect::from_center_size(cell.center(), Vec2::splat(CONTEXT_STRIP_IMAGE));
-        if !crate::history::reaction_buttons::paint_special_reaction(
-            &ctx,
+        crate::history::reaction_buttons::paint_reaction_choice(
             &painter,
+            assets.emoji(),
             emoji,
             image,
-            Rect::from_center_size(cell.center(), image.size() * 0.5),
             menu_st.item_fg,
-        ) {
-            let _ = assets
-                .emoji()
-                .paint_emoji_str(&painter, &ctx, emoji, image, Color32::WHITE);
-        }
+        );
         if resp.clicked() {
             triggered = Some(format!("{CONTEXT_STRIP_REACTION_PREFIX}{emoji}"));
         }
@@ -6732,6 +7603,8 @@ fn bubble_content_max_width(viewport_w: i32, has_from_photo: bool) -> i32 {
 #[path = "inner_drag_select.rs"]
 mod drag_select;
 
+#[path = "item_reveal.rs"]
+mod item_reveal;
 #[path = "inner_scroll_date.rs"]
 mod scroll_date;
 

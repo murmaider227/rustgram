@@ -5,7 +5,7 @@
 //! `ConfirmSwitchBox` / `NotReadyBox` / `showOfferSwitchBox` in
 //! `Telegram/SourceFiles/lang/lang_cloud_manager.cpp`.
 
-use egui::{Align2, Color32, CornerRadius, CursorIcon, Frame, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, Color32, Context, CornerRadius, CursorIcon, Pos2, Rect, Sense, Ui, Vec2};
 use tg_app_core::user_error;
 use tg_core::CoreSettings;
 use tg_lang::{
@@ -19,6 +19,7 @@ use tg_ui::widgets::checkbox::paint_radio_view;
 use tg_ui::widgets::input_field::InputField;
 
 use super::backend::{LanguagePrompt, SettingsBackend, SettingsQueue};
+use super::boxes::{BoxButton, Pressed, SettingsBox, box_text, confirm_box};
 use super::strings;
 use super::widgets::{
     paint_badge_pill, settings_divider, settings_row_pad_x, settings_toggle_row, subsection_title,
@@ -303,15 +304,14 @@ pub fn render_language_section(
 
     // Render active confirmation / suggested-language card at the top of the Language screen.
     if let Some(prompt) = state.pending_prompt.clone() {
-        render_prompt_card(ui, &prompt, pad_x, state, backend, colors);
-        ui.add_space(6.0);
+        show_prompt_box(ui.ctx(), &prompt, state, backend, colors);
     }
 
     // Translation toggles at the top (matching Telegram Desktop's Language screen).
     subsection_title(ui, strings::LANG_TRANSLATE_MESSAGES, colors);
     settings_toggle_row(
         ui,
-        strings::SHOW_TRANSLATE_BUTTON,
+        &tr::lng_translate_settings_show(),
         Some(strings::SHOW_TRANSLATE_SUBTITLE),
         None,
         &mut core.translate_button_enabled,
@@ -320,7 +320,7 @@ pub fn render_language_section(
     );
     settings_toggle_row(
         ui,
-        strings::TRANSLATE_ENTIRE_CHATS,
+        &tr::lng_translate_settings_chat(),
         None,
         None,
         &mut core.translate_chat_enabled,
@@ -474,7 +474,14 @@ pub fn render_language_section(
         .show(ui);
         let style = RoundButtonStyle::default_light(colors);
         let asks = state.work.is_busy(LINK);
-        if work::asking_button(ui, strings::LANG_OPEN_LINK_BTN, style, asks, true, colors) {
+        if work::asking_button(
+            ui,
+            &tr::lng_polls_option_open_link_title(),
+            style,
+            asks,
+            true,
+            colors,
+        ) {
             let url = state.link_input.trim().to_owned();
             if !url.is_empty() {
                 state.open_link(backend, url);
@@ -627,12 +634,12 @@ fn render_language_row(
     // Context menu for non-official languages (`Rows::showMenu` in `language_box.cpp:560-643`).
     if !is_official {
         resp.context_menu(|ui| {
-            if !lang.lang_code.starts_with('#') && ui.button(strings::LANG_COPY_LINK_BTN).clicked()
+            if !lang.lang_code.starts_with('#') && ui.button(tr::lng_group_invite_copy()).clicked()
             {
                 *copy_link_for = Some(lang.lang_code.clone());
                 ui.close();
             }
-            if !is_active && ui.button(strings::LANG_REMOVE_RECENT_BTN).clicked() {
+            if !is_active && ui.button(tr::lng_stickers_remove_pack_confirm()).clicked() {
                 *remove_recent_id = Some(lang.lang_code.clone());
                 ui.close();
             }
@@ -641,149 +648,74 @@ fn render_language_row(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_prompt_card(
-    ui: &mut Ui,
+/// The question about the language of a link, or what became of the link (`ConfirmSwitchBox`,
+/// `NotReadyBox`).
+fn show_prompt_box(
+    ctx: &Context,
     prompt: &LanguagePrompt,
-    pad_x: f32,
     state: &mut LanguageState,
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
 ) {
-    let switches = state.work.is_busy(SWITCH);
-    ui.horizontal(|ui| {
-        ui.add_space(pad_x);
-        let card_w = (ui.available_width() - pad_x).max(220.0);
-        Frame::NONE
-            .fill(colors.color("windowBgOver"))
-            .stroke(Stroke::new(1.0, colors.color("shadowFg")))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width((card_w - 24.0).max(180.0));
-                match prompt {
-                    LanguagePrompt::ConfirmLinkSwitch {
-                        info,
-                        title,
-                        body,
-                        apply_label,
-                    } => {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(title)
-                                    .font(font_id_from_style(st::semibold_font))
-                                    .color(colors.color("windowBoldFg")),
-                            );
-                            if !info.official {
-                                paint_badge_pill(
-                                    ui,
-                                    "UNOFFICIAL",
-                                    colors.color("windowBgActive"),
-                                    Color32::WHITE,
-                                );
-                            } else if info.beta {
-                                paint_badge_pill(
-                                    ui,
-                                    "BETA",
-                                    colors.color("windowBgActive"),
-                                    Color32::WHITE,
-                                );
-                            }
-                        });
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(body)
-                                .font(font_id_from_style(st::normal_font))
-                                .color(colors.color("windowFg")),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            let style = RoundButtonStyle::default_active(colors);
-                            if work::asking_button(ui, apply_label, style, switches, true, colors) {
-                                state.switch(backend, info.to_language(), true);
-                            }
-                            let cancel_label = tr::lng_cancel();
-                            if RoundButton::new(
-                                &cancel_label,
-                                RoundButtonStyle::default_light(colors),
-                            )
-                            .show(ui)
-                            .clicked()
-                            {
-                                state.dismiss(backend);
-                            }
-                        });
-                    }
-                    LanguagePrompt::NotReady { title, body, .. } => {
-                        ui.label(
-                            egui::RichText::new(title)
-                                .font(font_id_from_style(st::semibold_font))
-                                .color(colors.color("windowBoldFg")),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(body)
-                                .font(font_id_from_style(st::normal_font))
-                                .color(colors.color("windowFg")),
-                        );
-                        ui.add_space(8.0);
-                        let ok_label = tr::lng_box_ok();
-                        if RoundButton::new(&ok_label, RoundButtonStyle::default_light(colors))
-                            .show(ui)
-                            .clicked()
-                        {
-                            state.dismiss(backend);
-                        }
-                    }
-                    LanguagePrompt::AlreadyUsing { message, .. }
-                    | LanguagePrompt::NotFound { message, .. } => {
-                        ui.label(
-                            egui::RichText::new(message)
-                                .font(font_id_from_style(st::normal_font))
-                                .color(colors.color("windowFg")),
-                        );
-                        ui.add_space(8.0);
-                        let ok_label = tr::lng_box_ok();
-                        if RoundButton::new(&ok_label, RoundButtonStyle::default_light(colors))
-                            .show(ui)
-                            .clicked()
-                        {
-                            state.dismiss(backend);
-                        }
-                    }
-                    LanguagePrompt::SuggestedLanguage {
-                        language,
-                        switch_cta,
-                        prompt_text,
-                    } => {
-                        ui.label(
-                            egui::RichText::new(prompt_text)
-                                .font(font_id_from_style(st::normal_font))
-                                .color(colors.color("windowFg")),
-                        );
-                        ui.add_space(8.0);
-                        let cta = if switch_cta.is_empty() {
-                            strings::LANG_SUGGESTED_CHANGE_BTN.to_owned()
-                        } else {
-                            switch_cta.clone()
-                        };
-                        ui.horizontal(|ui| {
-                            let style = RoundButtonStyle::default_active(colors);
-                            if work::asking_button(ui, &cta, style, switches, true, colors) {
-                                state.switch(backend, language.clone(), true);
-                            }
-                            let cancel_label = tr::lng_cancel();
-                            if RoundButton::new(
-                                &cancel_label,
-                                RoundButtonStyle::default_light(colors),
-                            )
-                            .show(ui)
-                            .clicked()
-                            {
-                                state.dismiss(backend);
-                            }
-                        });
-                    }
-                }
-            });
-    });
+    let (title, text, switch) = match prompt {
+        LanguagePrompt::ConfirmLinkSwitch {
+            info,
+            title,
+            body,
+            apply_label,
+        } => {
+            let button = (apply_label.clone(), info.to_language());
+            (title.clone(), body.clone(), Some(button))
+        }
+        LanguagePrompt::NotReady { title, body, .. } => (title.clone(), body.clone(), None),
+        LanguagePrompt::AlreadyUsing { message, .. } | LanguagePrompt::NotFound { message, .. } => {
+            (String::new(), message.clone(), None)
+        }
+        LanguagePrompt::SuggestedLanguage {
+            language,
+            switch_cta,
+            prompt_text,
+        } => {
+            let label = if switch_cta.is_empty() {
+                &tr::lng_auction_change_button()
+            } else {
+                switch_cta
+            };
+            let button = (label.to_owned(), language.clone());
+            (String::new(), prompt_text.clone(), Some(button))
+        }
+    };
+    let Some((label, language)) = switch else {
+        let pressed = SettingsBox::new("language_prompt", title)
+            .narrow()
+            .button(BoxButton::new(tr::lng_box_ok()))
+            .show(
+                ctx,
+                colors,
+                |_| {},
+                |ui| {
+                    ui.add_space(14.0);
+                    box_text(ui, &text, colors);
+                    ui.add_space(8.0);
+                },
+            );
+        if pressed != Pressed::Nothing {
+            state.dismiss(backend);
+        }
+        return;
+    };
+    let button = BoxButton::new(label).busy(state.work.is_busy(SWITCH));
+    match confirm_box(
+        ctx,
+        "language_prompt",
+        &title,
+        &text,
+        button,
+        |_| {},
+        colors,
+    ) {
+        Pressed::Nothing => {}
+        Pressed::Button(0) => state.switch(backend, language, true),
+        _ => state.dismiss(backend),
+    }
 }

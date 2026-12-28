@@ -43,8 +43,8 @@ use tg_app_core::notifications::settings::{
 };
 use tg_app_core::settings::backend::{
     AutoDownloadSettings, AutoDownloadSource, AutoDownloadType, GlobalPrivacySettings,
-    MAX_AUTO_DOWNLOAD_BYTES, NotifyException, NotifyScope, ProfilePhotoUpload, ScopeNotifySettings,
-    SettingsRead,
+    MAX_AUTO_DOWNLOAD_BYTES, NotifyException, NotifyScope, ProfilePhotoUpload, RefusedGifts,
+    ScopeNotifySettings, SettingsRead,
 };
 use tg_app_core::stand_in::settings::WindowPosition as ShellWindowPosition;
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind};
@@ -91,14 +91,6 @@ impl ServerAutoDownloadPresets {
             AutoDownloadPreset::High => &self.high,
         }
     }
-}
-
-/// Auxiliary fields returned by `account.getGlobalPrivacySettings` that are not directly
-/// edited in the Privacy UI, preserved across `account.setGlobalPrivacySettings` saves.
-#[derive(Debug, Clone, Default)]
-pub(super) struct GlobalPrivacyExtra {
-    pub display_gifts_button: bool,
-    pub disallowed_gifts: Option<tl_enums::DisallowedGiftsSettings>,
 }
 
 // ============================================================================
@@ -266,7 +258,11 @@ pub fn upload_profile_photo_live(
         .map(|(n, _)| n.clone())
         .or_else(|| request.fallback.then_some("Fallback photo".to_owned()));
     if let Ok(mut c) = live.cache.lock() {
-        c.photo_label = label;
+        if request.fallback {
+            c.public_photo = true;
+        } else {
+            c.photo_label = label;
+        }
     }
     live.refresh_cached_views();
     live.bridge.state().notify_ui();
@@ -744,7 +740,6 @@ pub fn fetch_global_privacy_live(live: &LiveSession) -> GlobalPrivacySettings {
 /// when all of them came: they are saved together.
 fn load_global_privacy(live: &LiveSession, ticket: ReadTicket) -> Result<(), String> {
     let mut out = GlobalPrivacySettings::default();
-    let mut extra = GlobalPrivacyExtra::default();
     let mut failed = None;
 
     let rpc = live.runtime().rpc().clone();
@@ -779,8 +774,18 @@ fn load_global_privacy(live: &LiveSession, ticket: ReadTicket) -> Result<(), Str
             out.hide_read_time = resp.hide_read_marks;
             out.new_noncontact_peers_require_premium = resp.new_noncontact_peers_require_premium;
             out.noncontact_peers_paid_stars = resp.noncontact_peers_paid_stars;
-            extra.display_gifts_button = resp.display_gifts_button;
-            extra.disallowed_gifts = resp.disallowed_gifts;
+            out.show_gift_button = resp.display_gifts_button;
+            if let Some(tl_enums::DisallowedGiftsSettings::DisallowedGiftsSettings(gifts)) =
+                resp.disallowed_gifts
+            {
+                out.refused_gifts = RefusedGifts {
+                    unlimited: gifts.disallow_unlimited_stargifts,
+                    limited: gifts.disallow_limited_stargifts,
+                    unique: gifts.disallow_unique_stargifts,
+                    premium: gifts.disallow_premium_gifts,
+                    from_channels: gifts.disallow_stargifts_from_channels,
+                };
+            }
         }
         Err(err) => {
             failed = Some(err);
@@ -814,7 +819,6 @@ fn load_global_privacy(live: &LiveSession, ticket: ReadTicket) -> Result<(), Str
     {
         c.global_privacy_loaded = true;
         c.global_privacy = out;
-        c.global_privacy_extra = Some(extra);
     }
     Ok(())
 }
@@ -826,21 +830,11 @@ pub fn save_global_privacy_live(
     settings: GlobalPrivacySettings,
 ) -> Result<(), String> {
     // The settings the server has, not the ones a page was drawn with, are changed.
-    let (was_loaded, prev, extra) = live
+    let (was_loaded, prev) = live
         .cache
         .lock()
-        .map(|c| {
-            (
-                c.global_privacy_loaded,
-                c.global_privacy.clone(),
-                c.global_privacy_extra.clone().unwrap_or_default(),
-            )
-        })
-        .unwrap_or((
-            false,
-            GlobalPrivacySettings::default(),
-            GlobalPrivacyExtra::default(),
-        ));
+        .map(|c| (c.global_privacy_loaded, c.global_privacy.clone()))
+        .unwrap_or((false, GlobalPrivacySettings::default()));
 
     let gp_changed = !was_loaded
         || settings.archive_and_mute_new != prev.archive_and_mute_new
@@ -849,7 +843,9 @@ pub fn save_global_privacy_live(
         || settings.hide_read_time != prev.hide_read_time
         || settings.new_noncontact_peers_require_premium
             != prev.new_noncontact_peers_require_premium
-        || settings.noncontact_peers_paid_stars != prev.noncontact_peers_paid_stars;
+        || settings.noncontact_peers_paid_stars != prev.noncontact_peers_paid_stars
+        || settings.show_gift_button != prev.show_gift_button
+        || settings.refused_gifts != prev.refused_gifts;
 
     let ttl_changed = (!was_loaded && settings.global_ttl_seconds > 0)
         || (was_loaded && settings.global_ttl_seconds != prev.global_ttl_seconds);
@@ -878,19 +874,15 @@ pub fn save_global_privacy_live(
         } else {
             tg_api::account::UnarchiveOnNewMessage::AnyUnmuted
         };
-        let mut disallowed_gifts = tg_api::account::DisallowedGifts {
-            display_gifts_button: extra.display_gifts_button,
-            ..tg_api::account::DisallowedGifts::default()
+        let refused_gifts = settings.refused_gifts;
+        let disallowed_gifts = tg_api::account::DisallowedGifts {
+            display_gifts_button: settings.show_gift_button,
+            unlimited: refused_gifts.unlimited,
+            limited: refused_gifts.limited,
+            unique: refused_gifts.unique,
+            premium: refused_gifts.premium,
+            from_channels: refused_gifts.from_channels,
         };
-        if let Some(tl_enums::DisallowedGiftsSettings::DisallowedGiftsSettings(g)) =
-            &extra.disallowed_gifts
-        {
-            disallowed_gifts.unlimited = g.disallow_unlimited_stargifts;
-            disallowed_gifts.limited = g.disallow_limited_stargifts;
-            disallowed_gifts.unique = g.disallow_unique_stargifts;
-            disallowed_gifts.premium = g.disallow_premium_gifts;
-            disallowed_gifts.from_channels = g.disallow_stargifts_from_channels;
-        }
         let gp_state = tg_api::account::GlobalPrivacyState {
             archive_and_mute_new_noncontact_peers: settings.archive_and_mute_new,
             unarchive_on_new_message,
@@ -919,25 +911,15 @@ pub fn save_global_privacy_live(
                     resp.new_noncontact_peers_require_premium;
                 effective.noncontact_peers_paid_stars = (resp.noncontact_peers_paid_stars > 0)
                     .then_some(resp.noncontact_peers_paid_stars);
-                let dg = resp.disallowed_gifts;
-                let has_dg =
-                    dg.unlimited || dg.limited || dg.unique || dg.premium || dg.from_channels;
-                if let Ok(mut c) = live.cache.lock() {
-                    c.global_privacy_extra = Some(GlobalPrivacyExtra {
-                        display_gifts_button: dg.display_gifts_button,
-                        disallowed_gifts: has_dg.then_some(
-                            tl_enums::DisallowedGiftsSettings::DisallowedGiftsSettings(
-                                tl_types::DisallowedGiftsSettings {
-                                    disallow_unlimited_stargifts: dg.unlimited,
-                                    disallow_limited_stargifts: dg.limited,
-                                    disallow_unique_stargifts: dg.unique,
-                                    disallow_premium_gifts: dg.premium,
-                                    disallow_stargifts_from_channels: dg.from_channels,
-                                },
-                            ),
-                        ),
-                    });
-                }
+                let gifts = resp.disallowed_gifts;
+                effective.show_gift_button = gifts.display_gifts_button;
+                effective.refused_gifts = RefusedGifts {
+                    unlimited: gifts.unlimited,
+                    limited: gifts.limited,
+                    unique: gifts.unique,
+                    premium: gifts.premium,
+                    from_channels: gifts.from_channels,
+                };
             }
             Ok(Err(err)) => {
                 warn!(error = %err, "account.setGlobalPrivacySettings failed");
@@ -1489,17 +1471,22 @@ pub fn sync_notify_settings_store_live(
                 continue;
             };
             let peer_id = from_data_peer(data_pid);
+            let community = peer
+                .as_channel()
+                .filter(|channel| !channel.is_community())
+                .and_then(|channel| channel.linked_community_id)
+                .map(|id| from_data_peer(DataPeerId::from_channel(id)));
             peers.push((
                 peer_id,
                 data_peer_kind(peer),
+                community,
                 data_notify_value(&peer.common().notify),
             ));
             if let Some(forum) = session.forum(data_pid) {
                 for (root_id, topic) in &forum.topics {
+                    // Without settings of its own too: it may have had some before.
                     let value = data_notify_value(&topic.notify);
-                    if value.is_some() {
-                        topics.push((peer_id, MsgId(root_id.0 as i32), value));
-                    }
+                    topics.push((peer_id, MsgId(root_id.0 as i32), value));
                 }
             }
         }
@@ -1509,12 +1496,26 @@ pub fn sync_notify_settings_store_live(
     for (scope, value) in defaults {
         store.apply_default(scope, value);
     }
-    for (peer_id, kind, snapshot) in peer_snapshots {
+    for (peer_id, kind, community, snapshot) in peer_snapshots {
         store.register_peer_kind(peer_id, kind);
+        store.set_peer_community(peer_id, community);
         if awaiting.contains(&to_data_peer(peer_id)) {
             store.mark_peer_unknown(peer_id);
         } else {
             store.apply_peer(peer_id, snapshot, now_unix);
+        }
+    }
+    if let Ok(topics) = live.bridge_state().notify_topic_requests.lock() {
+        // Topics that are not loaded: what the server said, or unknown until it does.
+        for (peer, root) in topics.requests.finished() {
+            let value = topics
+                .answers
+                .get(&(peer, root))
+                .and_then(data_notify_value);
+            store.apply_topic(from_data_peer(peer), MsgId(root.0 as i32), value, now_unix);
+        }
+        for (peer, root) in topics.requests.awaiting() {
+            store.mark_topic_unknown(from_data_peer(peer), MsgId(root.0 as i32));
         }
     }
     for (peer_id, root_id, snapshot) in topic_snapshots {

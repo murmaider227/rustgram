@@ -77,8 +77,6 @@ pub enum StoriesStripAction {
         /// `true` to hide/archive, `false` to restore to main strip.
         hidden: bool,
     },
-    /// Switch between main (`NotHidden`) and archived (`Hidden`) stories strips.
-    SwitchList(StorySourcesList),
     /// Request loading the next page of sources (`stories.getAllStories`).
     LoadMore(StorySourcesList),
     /// Expanded state toggled (`true` = Full, `false` = Small).
@@ -213,6 +211,20 @@ impl StoriesStrip {
         self.context_menu_peer = None;
     }
 
+    /// Shows the hidden stories while the archive is open and the others in the main list;
+    /// another list starts collapsed (`Widget::storiesExplicitCollapse`).
+    pub fn show_list_of(&mut self, archive: bool) {
+        let list = if archive {
+            StorySourcesList::Hidden
+        } else {
+            StorySourcesList::NotHidden
+        };
+        if self.active_list != list {
+            self.set_active_list(list);
+            self.set_expanded_immediate(false);
+        }
+    }
+
     /// Whether the user hid the search field's "Add Story" button (`AddStoryButtonHidden`).
     #[must_use]
     pub const fn add_story_button_hidden(&self) -> bool {
@@ -292,12 +304,17 @@ impl StoriesStrip {
     /// Refreshes strip items from `store` and `backend`.
     pub fn sync_from_store(&mut self, store: &StoriesStore, backend: &dyn StoriesBackend) {
         let uploads = backend.pending_uploads();
-        let content = build_dialog_stories_content(
+        let mut content = build_dialog_stories_content(
             store,
             self.active_list,
             |peer_id| backend.peer_profile(peer_id).short_name,
             &uploads,
         );
+        if self.active_list == StorySourcesList::NotHidden {
+            let own = store.self_peer_id();
+            let can_post = backend.peer_profile(own).is_self;
+            content.place_my_story_first(own, can_post, tg_lang::tr::lng_stories_my_name());
+        }
         self.bar_state.set_content(content);
     }
 
@@ -420,14 +437,15 @@ impl StoriesStrip {
             if self.bar_state.is_expanded() || self.anim_progress > 0.0 {
                 self.set_expanded_immediate(false);
             }
-            if self.add_story_button_visible(store, backend) {
+            if self.active_list == StorySourcesList::NotHidden
+                && self.add_story_button_visible(store, backend)
+            {
                 self.show_add_story_button(ui, slot.field_rect, palette, &mut frame);
             }
             return frame;
         }
         self.step_animation(ui);
         let content = self.bar_state.content().clone();
-        let hidden_count = store.sources(StorySourcesList::Hidden).len();
 
         // A collapse is due once the list scrolled a row past where the strip expanded.
         if self.bar_state.is_expanded()
@@ -540,7 +558,6 @@ impl StoriesStrip {
                     &content,
                     backend,
                     palette,
-                    hidden_count,
                     &mut frame.actions,
                 );
             }
@@ -548,14 +565,7 @@ impl StoriesStrip {
         }
 
         if let Some(menu_peer) = self.context_menu_peer {
-            self.show_context_menu(
-                ui.ctx(),
-                menu_peer,
-                backend,
-                palette,
-                hidden_count,
-                &mut frame.actions,
-            );
+            self.show_context_menu(ui.ctx(), menu_peer, backend, palette, &mut frame.actions);
         }
         frame
     }
@@ -880,7 +890,6 @@ impl StoriesStrip {
         content: &DialogStoriesContent,
         backend: &dyn StoriesBackend,
         palette: &Palette,
-        hidden_count: usize,
         actions: &mut Vec<StoriesStripAction>,
     ) {
         let photo_d = self.metrics.full_photo;
@@ -986,7 +995,9 @@ impl StoriesStrip {
             );
 
             let item_resp = item_resp.on_hover_text(profile.name.clone());
-            if add_clicked {
+            // The place for an own story that is not there yet (`Stories::List::clicks`).
+            let no_story_yet = elem.mine && elem.count == 0 && !elem.uploading;
+            if add_clicked || (no_story_yet && item_resp.clicked()) {
                 actions.push(StoriesStripAction::AddStory);
             } else if item_resp.clicked() {
                 self.context_menu_peer = None;
@@ -1001,94 +1012,6 @@ impl StoriesStrip {
                     .unwrap_or_else(|| cell_rect.center_bottom());
             }
         }
-
-        // Archive chip at the end of the main strip if hidden sources exist.
-        if self.active_list == StorySourcesList::NotHidden && hidden_count > 0 {
-            let idx = content.elements.len();
-            let cell_left =
-                strip_rect.left() + layout.left_full + (idx as f32) * layout.single_full;
-            let cell_rect = Rect::from_min_size(
-                Pos2::new(cell_left, strip_rect.top()),
-                Vec2::new(layout.single_full, strip_rect.height()),
-            );
-            if cell_rect.left() < strip_rect.right() {
-                let center = Pos2::new(cell_rect.center().x, photo_top + photo_r);
-                let resp = ui.interact(
-                    cell_rect.intersect(hit_rect),
-                    ui.make_persistent_id(("stories_strip_archived_chip", self.instance_id)),
-                    Sense::click(),
-                );
-                painter.circle_filled(
-                    center,
-                    photo_r,
-                    if resp.hovered() {
-                        palette.window_bg_over
-                    } else {
-                        palette.input_bg
-                    },
-                );
-                painter.circle_stroke(
-                    center,
-                    photo_r + 2.5,
-                    Stroke::new(1.0, palette.unread_badge_muted_bg),
-                );
-                painter.text(
-                    center,
-                    Align2::CENTER_CENTER,
-                    format!("{hidden_count}"),
-                    FontId::proportional(13.0),
-                    palette.window_sub_text_fg,
-                );
-                painter.text(
-                    Pos2::new(center.x, name_y + 6.0),
-                    Align2::CENTER_CENTER,
-                    "Archived",
-                    FontId::proportional(11.0),
-                    palette.window_sub_text_fg,
-                );
-                if resp.on_hover_text("Show archived stories").clicked() {
-                    self.set_active_list(StorySourcesList::Hidden);
-                    actions.push(StoriesStripAction::SwitchList(StorySourcesList::Hidden));
-                }
-            }
-        }
-
-        // "Main" pill back from the archived list.
-        if self.active_list == StorySourcesList::Hidden {
-            let back_rect = Rect::from_min_size(
-                Pos2::new(strip_rect.right() - 68.0, strip_rect.top() + 4.0),
-                Vec2::new(60.0, 18.0),
-            );
-            let back_resp = ui.interact(
-                back_rect.intersect(hit_rect),
-                ui.make_persistent_id(("stories_strip_back_main", self.instance_id)),
-                Sense::click(),
-            );
-            painter.rect_filled(
-                back_rect,
-                CornerRadius::same(9),
-                if back_resp.hovered() {
-                    palette.window_bg_active
-                } else {
-                    palette.input_bg
-                },
-            );
-            painter.text(
-                back_rect.center(),
-                Align2::CENTER_CENTER,
-                "Main",
-                FontId::proportional(10.5),
-                if back_resp.hovered() {
-                    palette.window_fg_active
-                } else {
-                    palette.window_sub_text_fg
-                },
-            );
-            if back_resp.clicked() {
-                self.set_active_list(StorySourcesList::NotHidden);
-                actions.push(StoriesStripAction::SwitchList(StorySourcesList::NotHidden));
-            }
-        }
     }
 
     fn show_context_menu(
@@ -1097,7 +1020,6 @@ impl StoriesStrip {
         peer_id: PeerId,
         backend: &dyn StoriesBackend,
         palette: &Palette,
-        hidden_count: usize,
         actions: &mut Vec<StoriesStripAction>,
     ) {
         let over = tg_ui::over::Over::menu(ctx, "stories_strip_context_menu");
@@ -1170,21 +1092,6 @@ impl StoriesStrip {
                                     peer_id,
                                     hidden: hide_target,
                                 });
-                                close_menu = true;
-                            }
-                        }
-                        if hidden_count > 0 || self.active_list == StorySourcesList::Hidden {
-                            ui.separator();
-                            let next = self.active_list.other();
-                            let switch_label = match next {
-                                StorySourcesList::Hidden => {
-                                    format!("View archived stories ({hidden_count})")
-                                }
-                                StorySourcesList::NotHidden => "Back to main stories".to_owned(),
-                            };
-                            if ui.button(switch_label).clicked() {
-                                self.set_active_list(next);
-                                actions.push(StoriesStripAction::SwitchList(next));
                                 close_menu = true;
                             }
                         }

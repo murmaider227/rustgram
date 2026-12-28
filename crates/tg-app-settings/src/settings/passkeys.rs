@@ -6,8 +6,8 @@
 //! `Telegram/SourceFiles/webauthn/cable_box.cpp`.
 
 use egui::{
-    Color32, ColorImage, CornerRadius, Frame, Label, Margin, Pos2, Rect, Stroke, TextureHandle,
-    TextureOptions, Ui, Vec2,
+    Color32, ColorImage, Context, CornerRadius, Frame, Label, Margin, Pos2, Rect, Stroke,
+    TextureHandle, TextureOptions, Ui, Vec2,
 };
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
@@ -20,6 +20,7 @@ use crate::intro::qr::render_tdesktop_qr_rgba;
 use super::backend::{
     PasskeyEntry, PasskeyHybridQrStatus, SettingsBackend, SettingsQueue, SettingsRead,
 };
+use super::boxes::{BoxButton, Pressed, SettingsBox, box_error, confirm_box};
 use super::widgets::{
     SettingsIconKind, settings_card, settings_divider, settings_row, subsection_title,
 };
@@ -106,6 +107,7 @@ impl PasskeysState {
     fn open(&mut self, modal: PasskeysModal) {
         self.work.forget(CARD);
         self.work.forget(QR);
+        self.last_error = None;
         self.modal = modal;
     }
 
@@ -332,7 +334,10 @@ pub fn render_passkeys_section(
         );
     }
 
-    if let Some(err) = state.last_error.clone() {
+    // An open box says it itself: the page is behind it.
+    if let Some(err) = state.last_error.clone()
+        && matches!(state.modal, PasskeysModal::None)
+    {
         ui.add_space(6.0);
         Frame::NONE
             .inner_margin(Margin {
@@ -357,16 +362,24 @@ pub fn render_passkeys_section(
     match state.modal.clone() {
         PasskeysModal::None => {}
         PasskeysModal::CreateInfo => {
-            ui.add_space(8.0);
-            render_create_info_card(ui, state, backend, can_register, colors);
+            let pressed = card_box(ui.ctx(), "passkeys_create", colors, |ui| {
+                render_create_info_card(ui, state, backend, can_register, colors);
+            });
+            if pressed == Pressed::Back {
+                state.open(PasskeysModal::None);
+            }
         }
         PasskeysModal::HybridQr { qr_uri } => {
-            ui.add_space(8.0);
-            render_hybrid_qr_card(ui, state, backend, &qr_uri, colors);
+            let pressed = card_box(ui.ctx(), "passkeys_qr", colors, |ui| {
+                render_hybrid_qr_card(ui, state, backend, &qr_uri, colors);
+            });
+            if pressed == Pressed::Back {
+                backend.cancel_passkey_hybrid_qr();
+                state.open(PasskeysModal::None);
+            }
         }
         PasskeysModal::ConfirmDelete { id, name } => {
-            ui.add_space(8.0);
-            render_confirm_delete_card(ui, state, backend, &id, &name, colors);
+            show_delete_box(ui.ctx(), state, backend, &id, &name, colors);
         }
     }
 
@@ -443,6 +456,7 @@ fn render_create_info_card(
             ui.add_space(6.0);
         }
 
+        box_error(ui, state.last_error.as_deref(), colors);
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             let create_label = if can_register {
@@ -683,60 +697,48 @@ fn render_hybrid_qr_card(
     });
 }
 
-fn render_confirm_delete_card(
-    ui: &mut Ui,
+/// A box whose buttons are in its body.
+fn card_box(ctx: &Context, id: &str, colors: &dyn Colors, body: impl FnOnce(&mut Ui)) -> Pressed {
+    SettingsBox::new(id, "").enter_is_for_body().show(
+        ctx,
+        colors,
+        |_| {},
+        |ui| {
+            ui.add_space(18.0);
+            body(ui);
+            ui.add_space(18.0);
+        },
+    )
+}
+
+fn show_delete_box(
+    ctx: &Context,
     state: &mut PasskeysState,
     backend: &mut dyn SettingsBackend,
     id: &str,
     name: &str,
     colors: &dyn Colors,
 ) {
-    settings_card(ui, colors, |ui| {
-        ui.label(
-            egui::RichText::new(tr::lng_settings_passkeys_delete_sure_title())
-                .font(font_id_from_style(st::box_title_font))
-                .color(colors.color("windowBoldFg")),
-        );
-        ui.add_space(4.0);
-        let prompt = if name.trim().is_empty() {
-            tr::lng_settings_passkeys_delete_sure_about()
-        } else {
-            tr::lng_settings_passkeys_delete_sure_about_name(name)
-        };
-        ui.label(
-            egui::RichText::new(format!(
-                "{prompt}\n\n{}",
-                tr::lng_settings_passkeys_delete_sure_about2()
-            ))
-            .font(font_id_from_style(st::normal_font))
-            .color(colors.color("windowSubTextFg")),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let mut danger_style = RoundButtonStyle::default_active(colors);
-            let attention = colors.color("attentionButtonFg");
-            danger_style.text_bg = attention;
-            danger_style.text_bg_over = attention;
-            let deletes = state.work.is_busy(CARD);
-            if work::asking_button(
-                ui,
-                &tr::lng_box_delete(),
-                danger_style,
-                deletes,
-                true,
-                colors,
-            ) {
-                state.delete(backend, id.to_owned(), name.to_owned());
-            }
-            ui.add_space(6.0);
-            if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                .show(ui)
-                .clicked()
-            {
-                state.open(PasskeysModal::None);
-            }
-        });
-    });
+    let prompt = if name.trim().is_empty() {
+        tr::lng_settings_passkeys_delete_sure_about()
+    } else {
+        tr::lng_settings_passkeys_delete_sure_about_name(name)
+    };
+    let more = tr::lng_settings_passkeys_delete_sure_about2();
+    let pressed = confirm_box(
+        ctx,
+        "passkeys_delete",
+        &tr::lng_settings_passkeys_delete_sure_title(),
+        &format!("{prompt}\n\n{more}"),
+        BoxButton::attention(tr::lng_box_delete()).busy(state.work.is_busy(CARD)),
+        |ui| box_error(ui, state.last_error.as_deref(), colors),
+        colors,
+    );
+    match pressed {
+        Pressed::Nothing => {}
+        Pressed::Button(0) => state.delete(backend, id.to_owned(), name.to_owned()),
+        _ => state.open(PasskeysModal::None),
+    }
 }
 
 #[cfg(test)]

@@ -211,6 +211,7 @@ fn push_synthetic_wp51_messages(
                 duration_secs: 42,
                 diameter_px: 176,
                 accent_rgb: ([0x3B, 0x82, 0xC4], [0x1D, 0x4E, 0x89]),
+                is_unread: false,
             })),
             service: None,
             reply: None,

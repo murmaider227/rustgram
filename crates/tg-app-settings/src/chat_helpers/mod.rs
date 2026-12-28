@@ -16,6 +16,7 @@ pub mod gifs_list_widget;
 pub mod gift_box_pack;
 pub mod mock;
 pub mod showcase;
+mod sticker_reads;
 pub mod stickers_list_widget;
 pub mod strings;
 pub mod tabbed_panel;

@@ -87,6 +87,9 @@ pub struct ForumTopicData {
     pub read_outbox_max_id: MsgId,
     /// Unread incoming message count (`None` if unknown).
     pub unread_count: Option<i32>,
+    /// The newest message when the server sent `unread_count`: it holds every message up to it,
+    /// also those whose updates come only later (as `History::counted_till`).
+    pub counted_till: MsgId,
     /// Unread mentions count in this topic.
     pub unread_mentions_count: i32,
     /// Unread reactions count in this topic.
@@ -124,6 +127,7 @@ impl ForumTopicData {
             read_inbox_max_id: MsgId::ZERO,
             read_outbox_max_id: MsgId::ZERO,
             unread_count: None,
+            counted_till: MsgId::ZERO,
             unread_mentions_count: 0,
             unread_reactions_count: 0,
             unread_poll_votes_count: 0,
@@ -146,6 +150,10 @@ impl ForumTopicData {
     /// If `unread_count` is `None` and `max_id >= last_known_server_msg_id`, resets
     /// `unread_count` to `Some(0)` (matching `RepliesList::applyInboxReadUpdate`).
     pub fn apply_inbox_read_till(&mut self, max_id: MsgId, unread_count: Option<i32>) {
+        // An answer from before the topic was read (`RepliesList::setInboxReadTill`).
+        if max_id < self.read_inbox_max_id && self.unread_count.is_some() {
+            return;
+        }
         if max_id > self.read_inbox_max_id {
             self.read_inbox_max_id = max_id;
         }
@@ -182,15 +190,34 @@ impl ForumTopicData {
         }
         if !outgoing
             && msg_id > self.read_inbox_max_id
+            && msg_id > self.counted_till
             && let Some(count) = self.unread_count.as_mut()
         {
             *count = count.saturating_add(1);
         }
     }
 
-    /// Computes this topic's contribution to forum unread counters (`ForumTopic::unreadStateFor`).
+    /// Whether the topic is muted: its own settings, else those of the group, which is muted when
+    /// `parent_muted` (`NotifySettings::isMuted(thread)` in `data/notify/data_notify_settings.cpp`).
+    #[must_use]
+    pub const fn is_muted_in(&self, parent_muted: bool) -> bool {
+        match self.notify.mute_until {
+            Some(_) => self.muted,
+            None => self.muted || parent_muted,
+        }
+    }
+
+    /// Computes this topic's contribution to forum unread counters (`ForumTopic::unreadStateFor`)
+    /// by its own mute state alone.
     #[must_use]
     pub fn unread_state(&self) -> UnreadState {
+        self.unread_state_in(false)
+    }
+
+    /// [`Self::unread_state`] in a group that is muted when `parent_muted`.
+    #[must_use]
+    pub fn unread_state_in(&self, parent_muted: bool) -> UnreadState {
+        let muted = self.is_muted_in(parent_muted);
         let messages = self.unread_count.unwrap_or(0).max(0);
         let has_unread = messages > 0;
         let has_reactions = self.unread_reactions_count > 0;
@@ -198,16 +225,16 @@ impl ForumTopicData {
         let has_polls = self.unread_poll_votes_count > 0;
         UnreadState {
             messages,
-            messages_muted: if self.muted { messages } else { 0 },
+            messages_muted: if muted { messages } else { 0 },
             chats: i32::from(has_unread),
-            chats_muted: i32::from(has_unread && self.muted),
+            chats_muted: i32::from(has_unread && muted),
             marks: 0,
             marks_muted: 0,
             reactions: i32::from(has_reactions),
-            reactions_muted: i32::from(has_reactions && self.muted),
+            reactions_muted: i32::from(has_reactions && muted),
             mentions: i32::from(has_mentions),
             polls: i32::from(has_polls),
-            polls_muted: i32::from(has_polls && self.muted),
+            polls_muted: i32::from(has_polls && muted),
             known: self.unread_count.is_some(),
         }
     }
@@ -232,7 +259,17 @@ pub struct ForumState {
     pub all_loaded: bool,
     /// Server `order_by_create_date` hint from `messages.forumTopics`.
     pub order_by_create_date: bool,
+    /// The first page was asked for, so that the chat list can count the unread topics
+    /// (`Forum::preloadTopics`).
+    pub preload_asked: bool,
+    /// How many topics the server said there are, with the last page.
+    pub total_count: usize,
+    /// How often the topics were loaded again from the first ([`Self::begin_reload`]).
+    reloads: u32,
 }
+
+/// Which page of topics is asked for ([`ForumState::next_page`]).
+pub type ForumPage = (u32, ForumOffsets);
 
 impl ForumState {
     /// Creates a new `ForumState` for `peer_id`.
@@ -248,9 +285,17 @@ impl ForumState {
     pub fn begin_reload(&mut self) {
         self.all_loaded = false;
         self.offset = ForumOffsets::default();
+        self.reloads = self.reloads.wrapping_add(1);
         for &root_id in self.topics.keys() {
             self.stale_root_ids.insert(root_id);
         }
+    }
+
+    /// The page to ask for now. An answer is of use only while this is what it was when it was
+    /// asked for: a reload drops the running request (`Forum::reloadTopics` cancels `_requestId`).
+    #[must_use]
+    pub const fn next_page(&self) -> ForumPage {
+        (self.reloads, self.offset)
     }
 
     /// Returns a loaded topic by `root_id`.
@@ -409,6 +454,21 @@ impl ForumState {
             }
         });
         ids
+    }
+
+    /// The unread topics as the chat list counts them: `chats` are topics, `known` always holds
+    /// (`forum->topicsList()->unreadState()`). The group is muted when `parent_muted`.
+    #[must_use]
+    pub fn list_unread_state(&self, parent_muted: bool) -> UnreadState {
+        let mut total = UnreadState {
+            known: true,
+            ..UnreadState::default()
+        };
+        for topic in self.topics.values() {
+            total += topic.unread_state_in(parent_muted);
+        }
+        total.known = true;
+        total
     }
 
     /// Aggregates [`UnreadState`] across all loaded topics in this forum.

@@ -617,6 +617,11 @@ fn channel_toggles_and_boosts_wire_bytes_and_session_state_updates() {
     f.live
         .toggle_view_forum_as_messages(f.megagroup_pid, true)
         .expect("toggle_view_forum_as_messages");
+    // The window does not wait for this one.
+    assert!(
+        f.live
+            .flush_background_rpcs(std::time::Duration::from_secs(10))
+    );
     let calls = f
         .rpc
         .calls_of::<tl_fns::channels::ToggleViewForumAsMessages>();

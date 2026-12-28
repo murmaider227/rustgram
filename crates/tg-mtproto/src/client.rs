@@ -35,9 +35,11 @@ use crate::config::{ClientConfig, Config, ConfigFields, InitLang};
 use crate::config_loader::{ConfigLoader, ConfigLoaderOptions, ConfigSchedulerHandle};
 use crate::dc_options::{
     DC_SHIFT, DcId, DcOptions, DcType, ShiftedDcId, bare_dc_id, download_dc_id, get_dc_id_shift,
-    is_temporary_dc_id, logout_dc_id, protocol_dc_id, real_id_from_temporary_dc_id, shift_dc_id,
+    is_download_dc_id, is_temporary_dc_id, logout_dc_id, protocol_dc_id,
+    real_id_from_temporary_dc_id, shift_dc_id,
 };
 use crate::error::{InvocationError, MigrateKind, RpcError};
+use crate::idle_sessions::{HasIdleSessions, IdleSessions, SessionUse};
 use crate::keys_destroyer::{KeysDestroyResult, KeysDestroyer};
 use crate::message::{RequestId, next_request_id};
 use crate::session::{ConnectionState, QueuedRequest, SessionHandle, SessionShared, UpdatesMsg};
@@ -143,8 +145,27 @@ struct ClientInner {
     main_dc_id: RwLock<DcId>,
     dcenters: RwLock<BTreeMap<DcId, Dcenter>>,
     sessions: RwLock<BTreeMap<ShiftedDcId, SessionHandle>>,
+    idle_sessions: IdleSessions,
     auth_transfers: SingleFlight<DcId, Result<(), String>>,
     authorized_dcs: RwLock<HashSet<DcId>>,
+}
+
+impl HasIdleSessions for ClientInner {
+    fn idle_sessions(&self) -> &IdleSessions {
+        &self.idle_sessions
+    }
+
+    fn close_session(&self, id: ShiftedDcId) {
+        // The main data center may have changed meanwhile.
+        if id == *self.main_dc_id.read() {
+            return;
+        }
+        let removed = self.sessions.write().remove(&id);
+        if let Some(session) = removed {
+            debug!(dc = id, "closing an idle connection");
+            session.shutdown();
+        }
+    }
 }
 
 /// High-level MTProto client managing sessions across Telegram DCs (`MTP::Instance`).
@@ -201,6 +222,7 @@ impl Client {
             main_dc_id: RwLock::new(main_dc_id),
             dcenters: RwLock::new(BTreeMap::new()),
             sessions: RwLock::new(BTreeMap::new()),
+            idle_sessions: IdleSessions::default(),
             auth_transfers: SingleFlight::new(),
             authorized_dcs: RwLock::new(HashSet::new()),
         });
@@ -558,6 +580,23 @@ impl Client {
         }
     }
 
+    /// Whether the connection `id` is there.
+    #[must_use]
+    pub fn has_session(&self, id: ShiftedDcId) -> bool {
+        self.inner.sessions.read().contains_key(&id)
+    }
+
+    /// Notes a request over the connection `id` when it is one for files: those of the download
+    /// manager, and the plain ones to data centers that are not the main one, over which files
+    /// are loaded too.
+    fn use_session(&self, id: ShiftedDcId) -> Option<SessionUse> {
+        let plain = get_dc_id_shift(id) == 0 && !is_temporary_dc_id(id) && id != self.main_dc_id();
+        (plain || is_download_dc_id(id)).then(|| {
+            let owner: Arc<dyn HasIdleSessions> = self.inner.clone();
+            SessionUse::new(&owner, id)
+        })
+    }
+
     /// Stops and removes a specific shifted DC session (`Instance::killSession`).
     pub fn kill_session(&self, shifted_dc_id: ShiftedDcId) {
         let removed = self.inner.sessions.write().remove(&shifted_dc_id);
@@ -759,7 +798,13 @@ impl Client {
         let mut migration_hops: u32 = 0;
         let mut duplicated_key_retries: u32 = 0;
 
+        let mut in_use = self.use_session(target_dc);
+        let mut used_dc = target_dc;
         loop {
+            if used_dc != target_dc {
+                used_dc = target_dc;
+                in_use = self.use_session(target_dc);
+            }
             let request_id = next_request_id();
             let mut queued = QueuedRequest::new(request_id, body.clone());
             queued.needs_layer = needs_layer;
@@ -942,6 +987,7 @@ impl Client {
                 return Err(InvocationError::Rpc(rpc_err));
             }
 
+            drop(in_use);
             return Ok(reply);
         }
     }

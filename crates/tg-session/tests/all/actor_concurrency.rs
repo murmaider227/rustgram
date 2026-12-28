@@ -3018,3 +3018,176 @@ async fn a_failed_difference_does_not_fail_the_deletion_or_the_edit_before_it() 
         .expect("the server saved it");
     shutdown(rt).await;
 }
+
+/// Groups with topics in the main list: their rows ask for their topics.
+async fn add_topic_groups(rt: &Rt, ids: std::ops::Range<u64>) {
+    let mut session = rt.session().write().await;
+    for id in ids {
+        let mut group = tg_data::Channel::new(tg_data::ChannelId(id));
+        group.flags |= tg_data::ChannelFlags::MEGAGROUP | tg_data::ChannelFlags::FORUM;
+        group.common.loaded_status = tg_data::LoadedStatus::Normal;
+        group.access_hash = id;
+        session.upsert_channel(group, tg_data::PeerUpdateFlags::NAME);
+        let peer = PeerId::from_channel(tg_data::ChannelId(id));
+        session.set_history_folder(peer, None);
+    }
+}
+
+/// The first page of a group whose topic 5 has 3 unread messages.
+fn one_unread_topic() -> tl_enums::messages::ForumTopics {
+    let topic = tl_types::ForumTopic {
+        my: false,
+        closed: false,
+        pinned: false,
+        short: false,
+        hidden: false,
+        title_missing: false,
+        id: 5,
+        date: 1_750_000_000,
+        peer: user_peer(PEER_UID),
+        title: "Topic".to_owned(),
+        icon_color: 0,
+        icon_emoji_id: None,
+        top_message: 9,
+        read_inbox_max_id: 6,
+        read_outbox_max_id: 0,
+        unread_count: 3,
+        unread_mentions_count: 0,
+        unread_reactions_count: 0,
+        unread_poll_votes_count: 0,
+        from_id: user_peer(PEER_UID),
+        notify_settings: tl_enums::PeerNotifySettings::PeerNotifySettings(
+            tl_types::PeerNotifySettings {
+                show_previews: None,
+                silent: None,
+                mute_until: None,
+                ios_sound: None,
+                android_sound: None,
+                other_sound: None,
+                stories_muted: None,
+                stories_hide_sender: None,
+                stories_ios_sound: None,
+                stories_android_sound: None,
+                stories_other_sound: None,
+            },
+        ),
+        draft: None,
+    };
+    tl_enums::messages::ForumTopics::ForumTopics(tl_types::messages::ForumTopics {
+        top_icons: None,
+        order_by_create_date: false,
+        count: 1,
+        topics: vec![tl_enums::ForumTopic::ForumTopic(topic)],
+        messages: Vec::new(),
+        chats: Vec::new(),
+        users: Vec::new(),
+        pts: 1,
+    })
+}
+
+async fn unread_groups(rt: &Rt) -> i32 {
+    rt.session().read().await.main_list().unread_state().chats
+}
+
+#[tokio::test(start_paused = true)]
+async fn topics_the_server_did_not_give_are_asked_for_again() {
+    use tl_fns::messages::{GetForumTopics, GetForumTopicsByID};
+    let (rpc, rt) = start(None).await;
+    rpc.enqueue_err::<GetForumTopics>(420, "FLOOD_WAIT_90");
+    rpc.enqueue_ok::<GetForumTopics>(&one_unread_topic());
+    add_topic_groups(&rt, 800..801).await;
+    let asked = Duration::from_secs(5);
+    wait_until("the first try", asked, async || {
+        rpc.count::<GetForumTopics>() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        rpc.count::<GetForumTopics>(),
+        1,
+        "not before the wait is over"
+    );
+    wait_until("the second try", Duration::from_secs(120), async || {
+        unread_groups(&rt).await == 1
+    })
+    .await;
+
+    // The same for a single topic, when the connection is lost meanwhile.
+    rpc.enqueue_err::<GetForumTopicsByID>(500, "INTERNAL");
+    rpc.enqueue_ok::<GetForumTopicsByID>(&one_unread_topic());
+    let group = PeerId::from_channel(tg_data::ChannelId(800));
+    rt.session().write().await.request_topic(group, MsgId(77));
+    wait_until("both tries", Duration::from_secs(120), async || {
+        rpc.count::<GetForumTopicsByID>() == 2
+    })
+    .await;
+    for request in rpc.requests::<GetForumTopicsByID>() {
+        assert_eq!(request.topics, [77]);
+    }
+    // A group one may not see any more is left alone.
+    rpc.enqueue_err::<GetForumTopics>(400, "CHANNEL_PRIVATE");
+    add_topic_groups(&rt, 801..802).await;
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(rpc.count::<GetForumTopics>(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_group_that_does_not_answer_does_not_hold_the_others() {
+    use tl_fns::messages::GetForumTopics;
+    let (rpc, rt) = start(None).await;
+    rpc.gate::<GetForumTopics>();
+    for _ in 0..6 {
+        rpc.enqueue_ok::<GetForumTopics>(&one_unread_topic());
+    }
+    add_topic_groups(&rt, 800..806).await;
+    let soon = Duration::from_secs(5);
+    wait_until("four at once", soon, async || {
+        rpc.count::<GetForumTopics>() == 4
+    })
+    .await;
+    rpc.open::<GetForumTopics>(1);
+    wait_until("the next one", soon, async || {
+        rpc.count::<GetForumTopics>() == 5
+    })
+    .await;
+    wait_until("its number", soon, async || unread_groups(&rt).await == 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dialog_entries_that_did_not_come_are_asked_for_again() {
+    use tl_fns::messages::GetPeerDialogs;
+    let (rpc, rt) = start(None).await;
+    let empty = tl_enums::messages::PeerDialogs::PeerDialogs(tl_types::messages::PeerDialogs {
+        topics: None,
+        dialogs: Vec::new(),
+        messages: Vec::new(),
+        chats: Vec::new(),
+        users: Vec::new(),
+        state: tl_enums::updates::State::State(tl_state(100, 1_750_000_000, 1)),
+    });
+    rpc.enqueue_ok::<GetPeerDialogs>(&empty);
+    rpc.enqueue_err::<GetPeerDialogs>(420, "FLOOD_WAIT_90");
+    rpc.enqueue_ok::<GetPeerDialogs>(&empty);
+    {
+        let mut session = rt.session().write().await;
+        for id in 1..=150 {
+            let user = synthetic_user(id, "Someone", false);
+            tg_api::convert::apply_tl_user(&mut session, &tl_enums::User::User(user));
+            session.request_dialog_entry(peer(id));
+        }
+    }
+    wait_until("the retry", Duration::from_secs(300), async || {
+        rpc.count::<GetPeerDialogs>() == 3
+    })
+    .await;
+    let asked = rpc.requests::<GetPeerDialogs>();
+    let sizes: Vec<usize> = asked.iter().map(|request| request.peers.len()).collect();
+    assert_eq!(sizes, [100, 50, 50]);
+    assert_eq!(asked[1], asked[2]);
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(
+        rpc.count::<GetPeerDialogs>(),
+        3,
+        "asked once more, not for ever"
+    );
+}

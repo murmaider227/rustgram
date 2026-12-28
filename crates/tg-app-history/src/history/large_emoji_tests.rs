@@ -7,14 +7,14 @@ use super::*;
 fn count(text: &str) -> Option<usize> {
     match large_emoji_text(&TextWithEntities::simple(text))? {
         LargeEmoji::Isolated(found) => Some(found.len()),
-        LargeEmoji::OnlyCustom(_) => None,
+        LargeEmoji::OnlyCustom(_) | LargeEmoji::Animated(_) => None,
     }
 }
 
 fn isolated_emoji(text: &TextWithEntities) -> Option<IsolatedEmoji> {
     match large_emoji_text(text)? {
         LargeEmoji::Isolated(found) => Some(found),
-        LargeEmoji::OnlyCustom(_) => None,
+        LargeEmoji::OnlyCustom(_) | LargeEmoji::Animated(_) => None,
     }
 }
 

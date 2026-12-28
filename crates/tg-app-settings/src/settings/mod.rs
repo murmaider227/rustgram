@@ -9,7 +9,10 @@
 //! `settings_search.cpp`, `settings_premium.cpp`, and `boxes/language_box.cpp`).
 
 pub mod advanced;
+pub mod auto_delete;
 pub use tg_app_core::settings::backend;
+pub mod blocked;
+pub mod boxes;
 pub mod calls;
 pub mod chat;
 pub mod cloud_password;
@@ -26,8 +29,11 @@ pub mod main_page;
 pub mod mock;
 pub mod notifications;
 pub mod notifications_reactions;
+pub mod notifications_type;
 pub mod passkeys;
+pub mod people;
 pub mod privacy;
+pub mod privacy_box;
 pub mod recent_searches;
 pub mod scale;
 pub mod sessions;
@@ -50,8 +56,8 @@ use tg_ui::toast::{ToastAttach, ToastConfig, ToastManager};
 use tg_ui::widgets::buttons::IconKind;
 
 use tg_app_core::core_types::startup_types::{UpdateSnapshot, UpdateState, UpdateUiAction};
-use tg_app_core::core_types::window_types::ColumnLayout;
 use tg_app_core::core_types::window_types::SettingsPage;
+use tg_app_core::core_types::window_types::{ColumnLayout, PaymentsScreen};
 use tg_app_core::stand_in::strings::Strings;
 use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{AuthUser, ConnectionStatus};
@@ -60,7 +66,9 @@ use advanced::{
     AdvancedState, AdvancedSubPanel, propagate_update_preferences, render_advanced_section,
     render_power_saving_panel,
 };
-use backend::SettingsBackend;
+use auto_delete::{AutoDeleteState, render_auto_delete_section};
+use backend::{NotifyScope, SettingsBackend};
+use blocked::{BlockedState, render_blocked_section};
 use calls::{CallsSettingsState, render_calls_section};
 use chat::{ChatSettingsState, render_chat_settings_section};
 use cloud_password::{CloudPasswordWizard, render_cloud_password_section};
@@ -77,6 +85,7 @@ use main_page::render_main_settings_page_with_extras;
 use mock::MockSettingsBackend;
 use notifications::{NotificationsState, render_notifications_section};
 use notifications_reactions::{ReactionsNotifyState, render_notifications_reactions_section};
+use notifications_type::render_notifications_type_section;
 use passkeys::{PasskeysState, render_passkeys_section};
 use privacy::{PrivacyState, render_privacy_section};
 use recent_searches::RecentSettingsSearches;
@@ -106,7 +115,7 @@ pub enum SettingsAction {
     /// Toggle simulated proxy indicator.
     SetProxyEnabled(bool),
     /// Open the Payments / Stars / Gifts / Premium / Affiliate overlay on a specific screen.
-    OpenPayments(tg_app_core::core_types::window_types::PaymentsScreen),
+    OpenPayments(PaymentsScreen),
     /// Open the Telegram Business overlay.
     OpenBusiness,
     /// Open `EditPeerColorBox` for the currently signed-in user.
@@ -119,6 +128,8 @@ pub enum SettingsAction {
     OpenDownloads,
     /// Toggle `"Suggest frequent contacts"` (`contacts.toggleTopPeers` via `DialogsBackend`).
     ToggleTopPeers(bool),
+    /// Open the chat with this person or group.
+    OpenChat(i64),
     /// Request Log Out confirmation box.
     RequestLogout,
     /// A new interface scale was chosen that takes a restart: show tdesktop's "Restart now?"
@@ -136,10 +147,20 @@ pub enum SettingsSection {
     Information,
     /// Notifications and Sounds (`settings_notifications.cpp`).
     Notifications,
+    /// Notifications for private chats (`settings_notifications_type.cpp`).
+    NotificationsPrivate,
+    /// Notifications for groups.
+    NotificationsGroups,
+    /// Notifications for channels.
+    NotificationsChannels,
     /// Notifications for Reactions (`settings_notifications_reactions.cpp`).
     NotificationsReactions,
     /// Privacy and Security (`settings_privacy_security.cpp`).
     PrivacySecurity,
+    /// Blocked users (`settings_blocked_peers.cpp`).
+    BlockedUsers,
+    /// Auto-Delete Messages (`settings_global_ttl.cpp`).
+    AutoDelete,
     /// Active Sessions / Devices (`settings_active_sessions.cpp`).
     ActiveSessions,
     /// Connected Websites (`settings_websites.cpp`).
@@ -176,8 +197,13 @@ impl SettingsSection {
             Self::Main => "Settings",
             Self::Information => "My Account",
             Self::Notifications => "Notifications and Sounds",
+            Self::NotificationsPrivate => "Private chats",
+            Self::NotificationsGroups => "Groups",
+            Self::NotificationsChannels => "Channels",
             Self::NotificationsReactions => "Notifications for reactions",
             Self::PrivacySecurity => "Privacy and Security",
+            Self::BlockedUsers => "Blocked users",
+            Self::AutoDelete => "Auto-Delete Messages",
             Self::ActiveSessions => "Devices",
             Self::ConnectedWebsites => "Connected Websites",
             Self::LocalPasscode => "Local Passcode",
@@ -201,9 +227,14 @@ impl SettingsSection {
             Self::Main => tr::lng_menu_settings(),
             Self::Information => tr::lng_settings_my_account(),
             Self::Notifications => tr::lng_settings_section_notify(),
+            Self::NotificationsPrivate => NotifyScope::PrivateChats.localized_title(),
+            Self::NotificationsGroups => NotifyScope::Groups.localized_title(),
+            Self::NotificationsChannels => NotifyScope::Channels.localized_title(),
             Self::NotificationsReactions => tr::lng_notification_reactions_title(),
             Self::PrivacySecurity => tr::lng_settings_section_privacy(),
-            Self::ActiveSessions => tr::lng_settings_section_devices(),
+            Self::BlockedUsers => tr::lng_settings_blocked_users(),
+            Self::AutoDelete => tr::lng_settings_ttl_title(),
+            Self::ActiveSessions => tr::lng_settings_sessions_title(),
             Self::ConnectedWebsites => tr::lng_settings_connected_title(),
             Self::LocalPasscode => tr::lng_settings_passcode_title(),
             Self::CloudPassword => tr::lng_settings_cloud_password_start_title(),
@@ -216,6 +247,16 @@ impl SettingsSection {
             Self::Language => tr::lng_settings_language(),
             Self::Shortcuts => "Keyboard Shortcuts".to_owned(),
             Self::Experimental => tr::lng_settings_experimental(),
+        }
+    }
+
+    /// The page of the notifications of `scope`.
+    #[must_use]
+    pub const fn of_notifications(scope: NotifyScope) -> Self {
+        match scope {
+            NotifyScope::PrivateChats => Self::NotificationsPrivate,
+            NotifyScope::Groups => Self::NotificationsGroups,
+            NotifyScope::Channels => Self::NotificationsChannels,
         }
     }
 
@@ -276,6 +317,8 @@ pub struct SettingsController {
     pub notifications: NotificationsState,
     pub notifications_reactions: ReactionsNotifyState,
     pub privacy: PrivacyState,
+    pub blocked: BlockedState,
+    pub auto_delete: AutoDeleteState,
     pub sessions: SessionsState,
     pub websites: WebsitesState,
     pub local_passcode: LocalPasscodeState,
@@ -339,6 +382,8 @@ impl SettingsController {
             notifications: NotificationsState::default(),
             notifications_reactions: ReactionsNotifyState::default(),
             privacy: PrivacyState::default(),
+            blocked: BlockedState::default(),
+            auto_delete: AutoDeleteState::default(),
             sessions: SessionsState::default(),
             websites: WebsitesState::default(),
             local_passcode: LocalPasscodeState::default(),
@@ -447,6 +492,27 @@ impl SettingsController {
     /// Applies an optional deep-link control highlight (e.g. `experimental/<id>` from
     /// `tg://settings/experimental/<id>`).
     pub fn set_highlight_control(&mut self, section: SettingsSection, control_id: Option<&str>) {
+        match (section, control_id) {
+            (SettingsSection::PrivacySecurity, Some(id)) => self.privacy.follow_link(id),
+            (SettingsSection::BlockedUsers, Some(id)) if id.ends_with("block-user") => {
+                self.blocked.open_adding();
+            }
+            (SettingsSection::AutoDelete, Some(id)) => self.auto_delete.follow_link(id),
+            (SettingsSection::ConnectedWebsites, Some(id)) if id.ends_with("disconnect-all") => {
+                self.websites.confirm_disconnect_all = true;
+            }
+            (SettingsSection::Folders, Some(id)) if id.ends_with("folders/create") => {
+                self.folders.create();
+            }
+            (SettingsSection::LocalPasscode, Some(id)) => self.local_passcode.follow_link(id),
+            (SettingsSection::ActiveSessions, Some(id)) => {
+                self.sessions.follow_link(id);
+            }
+            (SettingsSection::Information, Some(id)) => {
+                self.information.follow_link(id);
+            }
+            _ => {}
+        }
         if section == SettingsSection::Experimental {
             if let Some(id) = control_id {
                 self.experimental.highlight_option(id);
@@ -473,6 +539,12 @@ impl SettingsController {
             }
             if self.folders.icon_panel_open {
                 self.folders.icon_panel_open = false;
+                return true;
+            }
+        }
+        if self.current_section() == SettingsSection::CloudPassword {
+            let has_password = self.backend.cloud_password_state().has_password;
+            if self.cloud_password.step_back(has_password) {
                 return true;
             }
         }
@@ -585,6 +657,9 @@ impl SettingsController {
         if !is_password_shown {
             self.cloud_password.close();
         }
+        if self.frames_hidden > 1 || self.current_section() != SettingsSection::LocalPasscode {
+            self.local_passcode.left();
+        }
         if self.frames_hidden > 1 {
             self.asked_for = None;
         }
@@ -592,6 +667,8 @@ impl SettingsController {
         let notes = [
             work::take_note(&mut self.information, backend),
             work::take_note(&mut self.privacy, backend),
+            work::take_note(&mut self.blocked, backend),
+            work::take_note(&mut self.auto_delete, backend),
             work::take_note(&mut self.cloud_password, backend),
             work::take_note(&mut self.websites, backend),
             work::take_note(&mut self.notifications, backend),
@@ -646,6 +723,8 @@ impl SettingsController {
                 reads.extend(PrivacyKey::ALL.map(Read::Privacy));
                 reads
             }
+            SettingsSection::BlockedUsers => vec![Read::BlockedUsers],
+            SettingsSection::AutoDelete => vec![Read::GlobalPrivacy],
             SettingsSection::CloudPassword => vec![Read::CloudPassword],
             SettingsSection::Information => vec![Read::OwnProfile],
             SettingsSection::ActiveSessions => vec![Read::ActiveSessions],
@@ -691,6 +770,13 @@ impl SettingsController {
         let mut action: Option<SettingsAction> = None;
         let ctx = ui.ctx().clone();
         self.frames_hidden = 0;
+        if self.current_section() == SettingsSection::CloudPassword
+            && self.cloud_password.is_left_alone(&ctx)
+        {
+            self.cloud_password.close();
+            self.section_stack
+                .retain(|there| *there != SettingsSection::CloudPassword);
+        }
         self.ask_again(&ctx);
 
         // Feed typed text events to secret code detector when no input widget has focus.
@@ -809,10 +895,31 @@ impl SettingsController {
                                         self.backend.as_mut(),
                                         &colors,
                                     );
-                                    if out.open_reactions {
+                                    if let Some(scope) = out.open_scope {
+                                        let page = SettingsSection::of_notifications(scope);
+                                        pending_nav = Some(page);
+                                    } else if out.open_reactions {
                                         pending_nav = Some(SettingsSection::NotificationsReactions);
                                     }
                                     pending_toast = out.toast;
+                                }
+                                SettingsSection::NotificationsPrivate
+                                | SettingsSection::NotificationsGroups
+                                | SettingsSection::NotificationsChannels => {
+                                    let scope = match section {
+                                        SettingsSection::NotificationsGroups => NotifyScope::Groups,
+                                        SettingsSection::NotificationsChannels => {
+                                            NotifyScope::Channels
+                                        }
+                                        _ => NotifyScope::PrivateChats,
+                                    };
+                                    pending_toast = render_notifications_type_section(
+                                        ui,
+                                        scope,
+                                        &mut self.notifications,
+                                        self.backend.as_mut(),
+                                        &colors,
+                                    );
                                 }
                                 SettingsSection::NotificationsReactions => {
                                     pending_toast = render_notifications_reactions_section(
@@ -823,6 +930,8 @@ impl SettingsController {
                                     );
                                 }
                                 SettingsSection::PrivacySecurity => {
+                                    self.privacy.last_seen_warning_seen =
+                                        self.core_settings.last_seen_warning_seen;
                                     let out = render_privacy_section(
                                         ui,
                                         &mut self.privacy,
@@ -830,7 +939,21 @@ impl SettingsController {
                                         self.backend.as_mut(),
                                         &colors,
                                     );
-                                    if out.open_local_passcode {
+                                    self.core_settings.last_seen_warning_seen =
+                                        self.privacy.last_seen_warning_seen;
+                                    if out.open_premium {
+                                        action = Some(SettingsAction::OpenPayments(
+                                            PaymentsScreen::Premium,
+                                        ));
+                                    }
+                                    if out.open_birthday {
+                                        self.information.open_birthday(self.backend.as_ref());
+                                        pending_nav = Some(SettingsSection::Information);
+                                    } else if out.open_blocked {
+                                        pending_nav = Some(SettingsSection::BlockedUsers);
+                                    } else if out.open_auto_delete {
+                                        pending_nav = Some(SettingsSection::AutoDelete);
+                                    } else if out.open_local_passcode {
                                         pending_nav = Some(SettingsSection::LocalPasscode);
                                     } else if out.open_cloud_password {
                                         pending_nav = Some(SettingsSection::CloudPassword);
@@ -845,6 +968,26 @@ impl SettingsController {
                                         action = Some(SettingsAction::ToggleTopPeers(enabled));
                                     }
                                     pending_toast = out.toast;
+                                }
+                                SettingsSection::BlockedUsers => {
+                                    let out = render_blocked_section(
+                                        ui,
+                                        &mut self.blocked,
+                                        self.backend.as_mut(),
+                                        &colors,
+                                    );
+                                    if let Some(peer) = out.open_chat {
+                                        action = Some(SettingsAction::OpenChat(peer));
+                                    }
+                                    pending_toast = out.toast;
+                                }
+                                SettingsSection::AutoDelete => {
+                                    pending_toast = render_auto_delete_section(
+                                        ui,
+                                        &mut self.auto_delete,
+                                        self.backend.as_mut(),
+                                        &colors,
+                                    );
                                 }
                                 SettingsSection::ActiveSessions => {
                                     pending_toast = render_sessions_section(
@@ -1138,6 +1281,8 @@ pub(crate) fn refused(site: &str, done: Result<(), String>) -> Option<String> {
         .map(|err| tg_app_core::user_error::refused_text(site, &err))
 }
 
+#[cfg(test)]
+mod tests_boxes;
 #[cfg(test)]
 mod tests_dead_ends;
 #[cfg(test)]

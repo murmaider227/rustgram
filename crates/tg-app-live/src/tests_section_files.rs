@@ -172,6 +172,32 @@ fn an_album_of_files_goes_into_the_topic_in_order() {
 }
 
 #[test]
+fn an_album_that_is_sent_to_a_topic_is_one_album_before_the_answer() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (rpc, _server, mut live) = chat();
+    uploads(&rpc);
+    live.send_message_extended(
+        group(),
+        SendMessageExtended {
+            text: TextWithEntities::simple("both"),
+            media: Some(document(dir.path(), "a.txt")),
+            more_files: vec![document(dir.path(), "b.txt")],
+            thread_key: Some(topic()),
+            ..SendMessageExtended::default()
+        },
+    )
+    .expect("album");
+    let shown = in_background(|| live.load_topic_messages(group(), MsgId(5)));
+    let groups: Vec<_> = shown
+        .iter()
+        .filter(|m| m.is_sending)
+        .map(|m| m.extra.grouped_id)
+        .collect();
+    assert_eq!(groups.len(), 2);
+    assert!(groups[0].is_some() && groups[0] == groups[1], "{groups:?}");
+}
+
+#[test]
 fn an_edited_photo_is_what_the_server_gets_and_a_large_one_is_made_smaller() {
     let dir = tempfile::tempdir().expect("dir");
     let media = photo(dir.path(), "a.jpg", (640, 480));

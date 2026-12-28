@@ -52,6 +52,7 @@ use super::backend::{
     AutoDownloadSource, AutoDownloadType, ExportFormat, ExportRequest, MAX_AUTO_DOWNLOAD_BYTES,
     ProxyCheckStatus, SettingsBackend, format_bytes,
 };
+use super::boxes::{box_row, panel_box};
 use super::codes::{DebugOptions, SecretCodeAction};
 use super::strings;
 use super::widgets::{
@@ -792,17 +793,21 @@ pub fn render_advanced_section(
     }
 
     if state.panel == AdvancedSubPanel::ProxyEditor {
-        ui.add_space(4.0);
-        render_proxy_editor(
-            ui,
-            state,
-            core,
-            connection_status,
-            backend,
-            colors,
-            &mut out,
-        );
-        ui.add_space(4.0);
+        let ctx = ui.ctx().clone();
+        let closed = panel_box(&ctx, "advanced_proxy", "", colors, |ui| {
+            render_proxy_editor(
+                ui,
+                state,
+                core,
+                connection_status,
+                backend,
+                colors,
+                &mut out,
+            );
+        });
+        if closed {
+            state.panel = AdvancedSubPanel::None;
+        }
     }
 
     let dl_path_label = if core.download_path.is_empty() {
@@ -826,16 +831,20 @@ pub fn render_advanced_section(
         state.editing_download_path = !state.editing_download_path;
     }
     if state.editing_download_path && !core.ask_download_path {
-        ui.add_space(4.0);
-        settings_card(ui, colors, |ui| {
-            InputField::single_line(
-                "settings_download_path",
-                &mut core.download_path,
-                strings::DOWNLOAD_PATH_PH,
-                InputFieldStyle::default_input(colors),
-            )
-            .show(ui);
+        let title = tr::lng_download_path();
+        let closed = panel_box(ui.ctx(), "advanced_download_path", &title, colors, |ui| {
+            box_row(ui, |ui| {
+                InputField::single_line(
+                    "settings_download_path",
+                    &mut core.download_path,
+                    strings::DOWNLOAD_PATH_PH,
+                    InputFieldStyle::default_input(colors),
+                )
+                .main_field()
+                .show(ui);
+            });
         });
+        state.editing_download_path = !closed;
     }
 
     let manage_storage_lbl = tr::lng_settings_manage_local_storage();
@@ -855,9 +864,13 @@ pub fn render_advanced_section(
     }
 
     if state.panel == AdvancedSubPanel::LocalStorage {
-        ui.add_space(4.0);
-        render_local_storage_panel(ui, backend, colors, &mut out);
-        ui.add_space(4.0);
+        let ctx = ui.ctx().clone();
+        let closed = panel_box(&ctx, "advanced_storage", "", colors, |ui| {
+            render_local_storage_panel(ui, backend, colors, &mut out);
+        });
+        if closed {
+            state.panel = AdvancedSubPanel::None;
+        }
     }
 
     if settings_row(
@@ -886,9 +899,13 @@ pub fn render_advanced_section(
     );
 
     if state.panel == AdvancedSubPanel::ExportData {
-        ui.add_space(4.0);
-        render_export_panel(ui, state, backend, colors, &mut out);
-        ui.add_space(4.0);
+        let ctx = ui.ctx().clone();
+        let closed = panel_box(&ctx, "advanced_export", "", colors, |ui| {
+            render_export_panel(ui, state, backend, colors, &mut out);
+        });
+        if closed {
+            state.panel = AdvancedSubPanel::None;
+        }
     }
 
     ui.add_space(CHECKBOXES_SKIP);
@@ -924,10 +941,12 @@ pub fn render_advanced_section(
         if clicked {
             toggle_panel(&mut state.panel, AdvancedSubPanel::AutoDownload(source));
         }
-        if state.panel == AdvancedSubPanel::AutoDownload(source) {
-            ui.add_space(4.0);
-            render_auto_download_editor(ui, source, &mut ad, backend, colors, &mut out);
-            ui.add_space(4.0);
+        if state.panel == AdvancedSubPanel::AutoDownload(source)
+            && panel_box(ui.ctx(), "advanced_auto_download", "", colors, |ui| {
+                render_auto_download_editor(ui, source, &mut ad, backend, colors, &mut out);
+            })
+        {
+            state.panel = AdvancedSubPanel::None;
         }
     }
 
@@ -1238,15 +1257,19 @@ pub fn render_advanced_section(
     }
 
     if state.panel == AdvancedSubPanel::PowerSaving {
-        ui.add_space(4.0);
-        render_power_saving_panel(
-            ui,
-            &mut state.power_saving,
-            &mut state.power_saving_expanded,
-            core,
-            colors,
-        );
-        ui.add_space(4.0);
+        let ctx = ui.ctx().clone();
+        let closed = panel_box(&ctx, "advanced_power", "", colors, |ui| {
+            render_power_saving_panel(
+                ui,
+                &mut state.power_saving,
+                &mut state.power_saving_expanded,
+                core,
+                colors,
+            );
+        });
+        if closed {
+            state.panel = AdvancedSubPanel::None;
+        }
     }
 
     // Read by nobody yet: not shown to a signed-in account.
@@ -1353,36 +1376,41 @@ pub fn render_advanced_section(
     }
 
     if state.panel == AdvancedSubPanel::Dictionaries {
-        ui.add_space(4.0);
-        if !state.live_dictionary_source.is_attached()
-            && let Some(source) = backend.dictionary_cloud_source()
-        {
-            state.live_dictionary_source = DictionarySourceSlot::new(source);
-        }
-        let live = state.live_dictionary_source.clone();
-        let toast = live
-            .with(|source| {
-                render_manage_dictionaries_panel(
-                    ui,
-                    &mut state.dictionaries,
-                    &state.spellcheck_langs,
-                    core,
-                    source,
-                    colors,
-                )
-            })
-            .unwrap_or_else(|| {
-                render_manage_dictionaries_panel(
-                    ui,
-                    &mut state.dictionaries,
-                    &state.spellcheck_langs,
-                    core,
-                    &mut state.dictionary_source,
-                    colors,
-                )
-            });
-        if let Some(msg) = toast {
-            out.toast = Some(msg);
+        let ctx = ui.ctx().clone();
+        let closed = panel_box(&ctx, "advanced_dictionaries", "", colors, |ui| {
+            if !state.live_dictionary_source.is_attached()
+                && let Some(source) = backend.dictionary_cloud_source()
+            {
+                state.live_dictionary_source = DictionarySourceSlot::new(source);
+            }
+            let live = state.live_dictionary_source.clone();
+            let toast = live
+                .with(|source| {
+                    render_manage_dictionaries_panel(
+                        ui,
+                        &mut state.dictionaries,
+                        &state.spellcheck_langs,
+                        core,
+                        source,
+                        colors,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    render_manage_dictionaries_panel(
+                        ui,
+                        &mut state.dictionaries,
+                        &state.spellcheck_langs,
+                        core,
+                        &mut state.dictionary_source,
+                        colors,
+                    )
+                });
+            if let Some(msg) = toast {
+                out.toast = Some(msg);
+            }
+        });
+        if closed {
+            state.panel = AdvancedSubPanel::None;
         }
     }
 
@@ -1449,10 +1477,15 @@ pub fn render_advanced_section(
         }
 
         if state.panel == AdvancedSubPanel::DebugTools {
-            ui.add_space(4.0);
-            render_debug_tools(
-                ui, state, core, global, debug_opts, layout, colors, &mut out,
-            );
+            let ctx = ui.ctx().clone();
+            let closed = panel_box(&ctx, "advanced_debug", "", colors, |ui| {
+                render_debug_tools(
+                    ui, state, core, global, debug_opts, layout, colors, &mut out,
+                );
+            });
+            if closed {
+                state.panel = AdvancedSubPanel::None;
+            }
         }
     }
 

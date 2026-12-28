@@ -98,6 +98,19 @@ pub const fn color_from_rgb(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
+/// The one to three colours the server gave the colour index of `accent`; `None` for the seven
+/// palette colours and a collectible colour, which have one.
+#[must_use]
+pub fn color_set(accent: PeerAccent, dark: bool) -> Option<[Option<Color32>; 3]> {
+    let index = accent.index % COLOR_INDEX_COUNT;
+    if accent.collectible.is_some() || index < SIMPLE_COLOR_INDEX_COUNT {
+        return None;
+    }
+    let data = color_index_data(index)?;
+    let set = if dark { data.dark } else { data.light };
+    set[0].map(|_| set.map(|rgb| rgb.map(color_from_rgb)))
+}
+
 /// The sender name colour for `accent` (`Ui::FromNameFg` for an unselected message).
 ///
 /// A collectible colour gives its accent. An index past the seven palette colours gives the

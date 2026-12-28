@@ -6,6 +6,7 @@
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Vec2};
 
+use tg_ui::entity_link::EntityLink;
 use tg_ui::peer_color::{PeerAccent, peer_accent_name_color, peer_accent_name_color_selected};
 use tg_ui::theme::Colors;
 
@@ -172,7 +173,7 @@ pub fn via_fg(colors: &HistoryColors, outgoing: bool) -> Color32 {
 }
 
 /// Paints `text` elided to `max_width` at `pos` in the name font; returns the painted width.
-fn paint_elided(painter: &Painter, text: &str, pos: Pos2, max_width: f32, fg: Color32) -> f32 {
+fn paint_elided(painter: &Painter, text: &str, pos: Pos2, max_width: f32, fg: Color32) -> Rect {
     let mut job = egui::text::LayoutJob::single_section(
         text.to_owned(),
         egui::TextFormat::simple(name_font(), fg),
@@ -183,16 +184,62 @@ fn paint_elided(painter: &Painter, text: &str, pos: Pos2, max_width: f32, fg: Co
     job.wrap.overflow_character = Some('…');
     let galley = painter.layout_job(job);
     let width = galley.size().x.min(max_width);
+    let rect = Rect::from_min_size(pos, Vec2::new(width, galley.size().y));
     painter.galley(pos, galley, fg);
-    width
+    rect
+}
+
+/// A click on `via @bot` at `rect` (`HistoryMessageVia::link`): the target of the link. With Ctrl
+/// that is the profile of the bot, for a bot without inline mode its chat, else the bot is written
+/// into the field.
+pub fn via_clicked(ui: &egui::Ui, msg: &HistoryMessage, rect: Rect) -> Option<String> {
+    let bot = via_bot_username(msg)?;
+    let response = ui.interact(
+        rect,
+        egui::Id::unique(("tg_via_bot", msg.peer_id.0, msg.id.0)),
+        egui::Sense::click(),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if !response.clicked() {
+        return None;
+    }
+    let peer = msg.extra.via_bot_peer;
+    Some(match peer {
+        Some(peer) if ui.input(|i| i.modifiers.command) => {
+            EntityLink::MentionName(peer.id.bare()).target()
+        }
+        Some(peer) if !peer.is_inline => format!("tg://resolve?domain={bot}"),
+        _ => EntityLink::InlineBot(bot.to_owned()).target(),
+    })
+}
+
+/// Where `@bot` is in the forward header painted as `galley` at `pos`.
+pub fn via_rect_in_header(msg: &HistoryMessage, galley: &egui::Galley, pos: Pos2) -> Option<Rect> {
+    let bot = format!("@{}", via_bot_username(msg)?);
+    let start = galley.text()[..galley.text().rfind(&bot)?].chars().count();
+    tg_ui::bidi::char_range_rects(galley, pos, start, start + bot.chars().count())
+        .into_iter()
+        .reduce(Rect::union)
 }
 
 /// `Message::paintViaBotIdInfo`: the inline bot alone on the header line when the bubble shows
 /// no sender name.
-pub fn paint_via_line(painter: &Painter, msg: &HistoryMessage, line: Rect, fg: Color32) {
-    if let Some(text) = via_text(msg) {
-        paint_elided(painter, &text, line.left_top(), line.width(), fg);
-    }
+pub fn paint_via_line(
+    painter: &Painter,
+    msg: &HistoryMessage,
+    line: Rect,
+    fg: Color32,
+) -> Option<Rect> {
+    let text = via_text(msg)?;
+    Some(paint_elided(
+        painter,
+        &text,
+        line.left_top(),
+        line.width(),
+        fg,
+    ))
 }
 
 fn has_status(msg: &HistoryMessage) -> bool {
@@ -203,7 +250,7 @@ fn has_status(msg: &HistoryMessage) -> bool {
 
 /// Paints the name line into `line` (the bubble's text column at the name row, `trect`).
 /// `via_fg` is the inline bot's colour; `None` hides the bot (a forwarded message names it in
-/// the forward header instead).
+/// the forward header instead). Gives back where the bot was painted.
 pub fn paint_from_name(
     painter: &Painter,
     msg: &HistoryMessage,
@@ -212,7 +259,7 @@ pub fn paint_from_name(
     via_fg: Option<Color32>,
     colors: &HistoryColors,
     time_secs: f64,
-) {
+) -> Option<Rect> {
     let badge = msg.extra.sender_badge.as_ref();
     let badge_w = badge.map_or(0, |b| badge_width(painter, b)) as f32;
     let mut available = line.width();
@@ -291,6 +338,7 @@ pub fn paint_from_name(
     }
 
     // `skipWidth = nameWidth + (status ? icon.width + spacew : 0) + spacew`.
+    let mut via_rect = None;
     if let Some((text, fg)) = via {
         let mut skip = name_w + space_w;
         if has_status(msg) {
@@ -298,19 +346,20 @@ pub fn paint_from_name(
         }
         let via_available = available - skip;
         if via_available > 0.0 {
-            paint_elided(
+            via_rect = Some(paint_elided(
                 painter,
                 &text,
                 Pos2::new(line.left() + skip, line.top()),
                 via_available,
                 fg,
-            );
+            ));
         }
     }
 
     if let Some(badge) = badge {
         paint_badge(painter, badge, line, badge_w, colors);
     }
+    via_rect
 }
 
 /// `kPlayStatusLimit`: the name-line status is a `LimitedLoopsEmoji` that plays this many loops.

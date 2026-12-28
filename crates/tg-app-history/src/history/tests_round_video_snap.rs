@@ -72,6 +72,7 @@ pub(crate) fn round_post(peer: PeerId, id: i32, duration_secs: u32, views: u32) 
             duration_secs,
             diameter_px: 384,
             accent_rgb: ([0xE8, 0x7E, 0xB0], [0x9C, 0x3D, 0x6E]),
+            is_unread: false,
         })),
         service: None,
         reply: None,

@@ -638,14 +638,12 @@ fn a_refused_request_is_not_called_a_success() {
         draft: rule,
         editing_exceptions: None,
     };
-    harness.step();
-    let save = tg_lang::tr::lng_settings_save();
-    harness.get_by_label(&save).scroll_to_me();
     settle(&mut harness);
+    let save = tg_lang::tr::lng_settings_save();
     fake.enqueue_error(SetPrivacy::CONSTRUCTOR_ID, "PRIVACY_TOO_LONG");
     harness.get_by_label(&save).click();
-    // The card stays open and tells the error.
-    step_until(&mut harness, "no error in the card", |h| {
+    // The box stays open and tells the error.
+    step_until(&mut harness, "no error in the box", |h| {
         h.query_by_label("PRIVACY_TOO_LONG").is_some()
     });
     let settings = harness

@@ -207,6 +207,8 @@ impl ViewOnceLayer {
         let Stage::Playing { since, active } = &mut self.stage else {
             return ViewOnceOutcome::Open;
         };
+        // It plays here only, and leaves with this layer.
+        runtime.keep_round_out_of_circle(self.msg_id);
         let (now_active, _, _, _, state) = runtime.audio_item_state(self.msg_id, AudioType::Voice);
         *active |= now_active;
         let (started, ended) = match self.content {

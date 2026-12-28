@@ -141,6 +141,19 @@ pub struct EmojiListWidget {
     mood_groups_from_server: bool,
     settings_requested: bool,
     columns: usize,
+    /// The found or the recent emoji as read last.
+    read: Option<EmojiRead>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+/// See [`EmojiListWidget::read_emoji`].
+#[derive(Debug)]
+struct EmojiRead {
+    version: u64,
+    at: f64,
+    query: String,
+    emoji: Arc<Vec<EmojiRef>>,
 }
 
 /// The seven Unicode sections with their emoji, shared between panels and frames.
@@ -165,6 +178,11 @@ impl Default for EmojiListWidget {
 }
 
 impl EmojiListWidget {
+    #[cfg(test)]
+    pub(super) const fn reads(&self) -> usize {
+        self.reads
+    }
+
     /// Creates a new [`EmojiListWidget`] with static `tg-text` sections pre-indexed.
     #[must_use]
     pub fn new() -> Self {
@@ -177,6 +195,9 @@ impl EmojiListWidget {
             press_hold: None,
             color_picker: None,
             section_cache,
+            read: None,
+            #[cfg(test)]
+            reads: 0,
             active_group: None,
             mood_icons: MoodIconCache::default(),
             mood_groups_polled_at: None,
@@ -400,6 +421,47 @@ impl EmojiListWidget {
         (true, None)
     }
 
+    /// The emoji found for the query, without one the recent ones: read again when something
+    /// changed, after a click or a key, and once a second (`EmojiListWidget::refreshRecent` runs on
+    /// a change).
+    fn read_emoji(&mut self, ui: &Ui, backend: &mut dyn ChatHelpersBackend) -> Arc<Vec<EmojiRef>> {
+        let (time, touched) = ui.input(|i| {
+            let key = |event: &egui::Event| matches!(event, egui::Event::Key { pressed: true, .. });
+            let touched = i.pointer.any_released() || i.events.iter().any(key);
+            (i.time, touched)
+        });
+        let version = backend.stickers_version();
+        let query = self.search_query.trim();
+        if let Some(read) = &self.read
+            && !touched
+            && read.version == version
+            && read.query == query
+            && (0.0..1.0).contains(&(time - read.at))
+        {
+            return Arc::clone(&read.emoji);
+        }
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        let find = |emoji: &str| emoji::find_emoji(emoji, 0).map(|(found, _)| found);
+        let emoji: Vec<EmojiRef> = if query.is_empty() {
+            let recent = backend.recent_emoji();
+            recent.iter().filter_map(|emoji| find(emoji)).collect()
+        } else {
+            let hits = backend.search_emoji(query);
+            hits.iter().filter_map(|hit| find(&hit.emoji)).collect()
+        };
+        let emoji = Arc::new(emoji);
+        self.read = Some(EmojiRead {
+            version,
+            at: time,
+            query: query.to_owned(),
+            emoji: Arc::clone(&emoji),
+        });
+        emoji
+    }
+
     fn collect_visible_emojis(&mut self, backend: &mut dyn ChatHelpersBackend) -> Vec<EmojiRef> {
         if self.search_query.trim().is_empty()
             && let Some(refs) = self.group_emojis()
@@ -541,8 +603,8 @@ impl EmojiListWidget {
                                         event = Some(ev);
                                     }
                                 } else if !self.search_query.trim().is_empty() {
-                                    let hits = backend.search_emoji(self.search_query.trim());
-                                    if hits.is_empty() {
+                                    let refs = self.read_emoji(ui, backend);
+                                    if refs.is_empty() {
                                         ui.add_space(36.0);
                                         ui.vertical_centered(|ui| {
                                             ui.label(
@@ -552,12 +614,6 @@ impl EmojiListWidget {
                                             );
                                         });
                                     } else {
-                                        let refs: Vec<EmojiRef> = hits
-                                            .iter()
-                                            .filter_map(|h| {
-                                                emoji::find_emoji(&h.emoji, 0).map(|(e, _)| e)
-                                            })
-                                            .collect();
                                         let mut global_idx = 0usize;
                                         if let Some(ev) = self.paint_emoji_grid(
                                             ui,
@@ -574,11 +630,7 @@ impl EmojiListWidget {
                                 } else {
                                     let mut global_idx = 0usize;
                                     // Recent section
-                                    let recent_strs = backend.recent_emoji();
-                                    let recent_refs: Vec<EmojiRef> = recent_strs
-                                        .iter()
-                                        .filter_map(|s| emoji::find_emoji(s, 0).map(|(e, _)| e))
-                                        .collect();
+                                    let recent_refs = self.read_emoji(ui, backend);
                                     if !recent_refs.is_empty() {
                                         // The recent section has no title (`EmojiListWidget::paint`
                                         // skips the header of section 0).

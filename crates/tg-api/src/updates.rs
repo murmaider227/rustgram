@@ -36,12 +36,12 @@ use crate::contacts::{
 };
 use crate::convert::{
     apply_tl_chat_full, apply_tl_dialog, apply_tl_message, apply_tl_peer_dialogs_for_folder,
-    apply_tl_users_and_chats, chat_wallpaper_from_tl, dialog_filter_from_tl, dialog_key_from_tl,
-    draft_from_tl, emoji_status_from_tl, entities_from_tl_for_text, input_channel_for,
-    message_from_short_chat_message, message_from_short_message, message_from_tl,
-    message_media_from_tl, message_peer_loaded, peer_id_from_tl, peer_notify_settings_from_tl,
-    reactions_from_tl, short_chat_message_data_loaded, short_message_data_loaded,
-    typing_action_from_tl, user_status_from_tl,
+    apply_tl_users_and_chats, apply_tl_web_page, chat_wallpaper_from_tl, dialog_filter_from_tl,
+    dialog_key_from_tl, draft_from_tl, emoji_status_from_tl, entities_from_tl_for_text,
+    input_channel_for, message_from_short_chat_message, message_from_short_message,
+    message_from_tl, message_media_from_tl, message_peer_loaded, peer_id_from_tl,
+    peer_notify_settings_from_tl, reactions_from_tl, short_chat_message_data_loaded,
+    short_message_data_loaded, typing_action_from_tl, user_status_from_tl,
 };
 use crate::error::ApiError;
 use crate::invoker::Invoker;
@@ -1079,6 +1079,7 @@ impl UpdatesHandler {
                         }
                     }
                 }
+                session.web_page_of_message_changed(promoted_id);
                 session
                     .changes()
                     .message_updated(promoted_id, MessageUpdateFlags::EDITED);
@@ -1373,7 +1374,9 @@ impl UpdatesHandler {
                     // snapshot messages so the UI reloads recent history across the skipped gap
                     // (`api/api_updates.cpp:414`, `history->setNotLoadedAtBottom()`).
                     let peer_id = PeerId::from_channel(channel_id);
-                    session.get().await.invalidate_history_bottom(peer_id);
+                    let session = session.get().await;
+                    session.invalidate_history_bottom(peer_id);
+                    session.reload_topics(peer_id);
                     self.events.push(UpdateEvent::ChannelTooLong {
                         channel_id,
                         pts: self.machine.channel_pts(channel_id),
@@ -1483,6 +1486,11 @@ impl UpdatesHandler {
             return Box::pin(self.process_actions(invoker, session, actions, now_ms)).await;
         }
 
+        // "Update web page anyway": its place in the order says nothing about the page.
+        if let Some(page) = web_page_of(&update) {
+            apply_tl_web_page(session.get().await, page);
+        }
+
         // Common PTS-bearing updates -> UpdatesStateMachine::on_common_update.
         if let Some((pts, pts_count)) = common_pts_of(&update) {
             let actions = self.machine.on_common_update(
@@ -1571,6 +1579,56 @@ impl UpdatesHandler {
         Ok(())
     }
 
+    /// `updateNewMessage`, `updateNewChannelMessage`: the message, and the numbers of its topic in
+    /// a group or a bot with topics.
+    fn apply_new_message(&self, session: &mut Session, message: &tl_enums::Message) {
+        let is_new = self.is_new_message(session, message);
+        let Some(msg) = message_from_tl(message, session.self_user_id()) else {
+            return;
+        };
+        let (peer_id, msg_id, date) = (msg.peer_id, msg.id, msg.date);
+        let outgoing = msg.is_outgoing();
+        // What names no topic is in "General" (`HistoryItem::topicRootId`); the notice about a new
+        // topic is in its own.
+        let created = matches!(
+            msg.service_action(),
+            Some(tg_data::ServiceAction::TopicCreate { .. })
+        );
+        let no_topic = if created {
+            msg_id
+        } else {
+            tg_data::FORUM_GENERAL_TOPIC_ID
+        };
+        let root_id = msg.topic_root_id().unwrap_or(no_topic);
+        let mentions = msg.has_unread_mention();
+        session.apply_sent_or_new_message_typed(msg, is_new);
+        if session.forum(peer_id).is_some()
+            && session.forum_topic(peer_id, root_id).is_none_or(|topic| {
+                is_new
+                    && !outgoing
+                    && topic.unread_count.is_none()
+                    && msg_id > topic.read_inbox_max_id
+            })
+        {
+            // The server knows how many unread messages the topic has.
+            session.request_topic(peer_id, root_id);
+        }
+        if let Some(topic) = session
+            .forum_mut(peer_id)
+            .and_then(|f| f.topic_mut(root_id))
+        {
+            let known = topic.last_known_server_msg_id;
+            topic.apply_new_message(msg_id, date, outgoing);
+            if mentions && msg_id > known {
+                topic.unread_mentions_count += 1;
+            }
+            session.topics_counted(peer_id);
+            session
+                .changes()
+                .topic_updated(peer_id, root_id, TopicUpdateFlags::UNREAD_VIEW);
+        }
+    }
+
     fn apply_confirmed_update(
         &mut self,
         session: &mut Session,
@@ -1585,49 +1643,14 @@ impl UpdatesHandler {
             }
             tl_enums::Update::NewMessage(u) => {
                 crate::saved_side_log::log_server_message(session, &u.message, "update");
-                let is_new = self.is_new_message(session, &u.message);
-                if let Some(msg) = message_from_tl(&u.message, session.self_user_id()) {
-                    session.apply_sent_or_new_message_typed(msg, is_new);
-                }
+                self.apply_new_message(session, &u.message);
             }
             tl_enums::Update::NewChannelMessage(u) => {
-                let is_new = self.is_new_message(session, &u.message);
-                if let Some(msg) = message_from_tl(&u.message, session.self_user_id()) {
-                    let peer_id = msg.peer_id;
-                    let msg_id = msg.id;
-                    let date = msg.date;
-                    let outgoing = msg.is_outgoing();
-                    // What names no topic is in "General" (`HistoryItem::topicRootId`); the notice
-                    // about a new topic is in its own.
-                    let created = matches!(
-                        msg.service_action(),
-                        Some(tg_data::ServiceAction::TopicCreate { .. })
-                    );
-                    let no_topic = if created {
-                        msg_id
-                    } else {
-                        tg_data::FORUM_GENERAL_TOPIC_ID
-                    };
-                    let topic_root = msg.topic_root_id().or(Some(no_topic));
-                    let mentions =
-                        msg.mentions_me() && msg.flags.contains(MessageFlags::MEDIA_IS_UNREAD);
-                    session.apply_sent_or_new_message_typed(msg, is_new);
-                    if let Some(root_id) = topic_root
-                        && let Some(topic) = session
-                            .forum_mut(peer_id)
-                            .and_then(|f| f.topic_mut(root_id))
-                    {
-                        let known = topic.last_known_server_msg_id;
-                        topic.apply_new_message(msg_id, date, outgoing);
-                        if mentions && msg_id > known {
-                            topic.unread_mentions_count += 1;
-                        }
-                        session.changes().topic_updated(
-                            peer_id,
-                            root_id,
-                            TopicUpdateFlags::UNREAD_VIEW,
-                        );
-                    }
+                self.apply_new_message(session, &u.message);
+            }
+            tl_enums::Update::WebPage(_) | tl_enums::Update::ChannelWebPage(_) => {
+                if let Some(page) = web_page_of(&update) {
+                    apply_tl_web_page(session, page);
                 }
             }
             tl_enums::Update::EditMessage(u) => {
@@ -1680,11 +1703,14 @@ impl UpdatesHandler {
             }
             tl_enums::Update::ReadHistoryInbox(u) => {
                 let peer_id = peer_id_from_tl(&u.peer);
-                session.mark_inbox_read(
-                    peer_id,
-                    MsgId(i64::from(u.max_id)),
-                    Some(u.still_unread_count),
-                );
+                let till = MsgId(i64::from(u.max_id));
+                let topic = u.top_msg_id.map(|id| MsgId(i64::from(id)));
+                let read_topic = topic.is_some_and(|root_id| {
+                    session.mark_topic_inbox_read(peer_id, root_id, till, None)
+                });
+                if !read_topic {
+                    session.mark_inbox_read(peer_id, till, Some(u.still_unread_count));
+                }
             }
             tl_enums::Update::ReadHistoryOutbox(u) => {
                 let peer_id = peer_id_from_tl(&u.peer);
@@ -1993,6 +2019,11 @@ impl UpdatesHandler {
                 let peer_id = peer_id_from_tl(&u.peer_id);
                 session.set_peer_blocked(peer_id, u.blocked);
             }
+            tl_enums::Update::PeerSettings(u) => {
+                // Match `mtpc_updatePeerSettings` (`PeerData::setBarSettings`).
+                let peer_id = peer_id_from_tl(&u.peer);
+                crate::convert::apply_tl_peer_settings(session, peer_id, &u.settings);
+            }
             tl_enums::Update::MessageExtendedMedia(u) => {
                 // `MediaInvoice::updateExtendedMedia`: a paid post was unlocked.
                 let peer_id = peer_id_from_tl(&u.peer);
@@ -2266,6 +2297,7 @@ impl UpdatesHandler {
                         {
                             topic.notify = settings;
                             topic.muted = muted;
+                            session.topics_counted(peer_id);
                             session.changes().topic_updated(
                                 peer_id,
                                 root_id,
@@ -2377,7 +2409,7 @@ impl UpdatesHandler {
                     .forum_mut(peer_id)
                     .is_some_and(|f| f.set_topic_pinned(root_id, u.pinned));
                 if !updated && session.peer(peer_id).is_some() {
-                    session.ensure_forum(peer_id).stale_root_ids.insert(root_id);
+                    session.request_topic(peer_id, root_id);
                     self.events
                         .push(UpdateEvent::ForumTopicReloadNeeded { peer_id, root_id });
                 }
@@ -2391,9 +2423,7 @@ impl UpdatesHandler {
                     .forum_mut(peer_id)
                     .is_some_and(|f| f.apply_pinned_order(order.as_deref()));
                 if !applied && session.peer(peer_id).is_some() {
-                    if let Some(forum) = session.forum_mut(peer_id) {
-                        forum.begin_reload();
-                    }
+                    session.reload_topics(peer_id);
                     self.events
                         .push(UpdateEvent::ForumTopicsReloadNeeded { peer_id });
                 }
@@ -3564,6 +3594,15 @@ const fn group_call_update_priority(update: &tl_enums::Update) -> u8 {
         tl_enums::Update::GroupCallChainBlocks(_) => 0,
         tl_enums::Update::GroupCallParticipants(_) => 1,
         _ => 2,
+    }
+}
+
+/// The page an update of its own brings.
+const fn web_page_of(update: &tl_enums::Update) -> Option<&tl_enums::WebPage> {
+    match update {
+        tl_enums::Update::WebPage(u) => Some(&u.webpage),
+        tl_enums::Update::ChannelWebPage(u) => Some(&u.webpage),
+        _ => None,
     }
 }
 

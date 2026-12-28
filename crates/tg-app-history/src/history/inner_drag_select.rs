@@ -77,7 +77,8 @@ impl HistoryInnerWidget {
         let Some(index) = self.list.find_item_index_by_y(content_y) else {
             return;
         };
-        if index == from.item_index {
+        // The caption of a file in an album begins a drag in a part the first one draws.
+        if index == self.list.displayed_index(from.item_index) {
             return;
         }
         let Some(msg) = self.messages.get(index) else {
@@ -101,7 +102,8 @@ impl HistoryInnerWidget {
         let Some((first, last)) = self.list.selection.dragged_items() else {
             return;
         };
-        let last = last.min(self.messages.len().saturating_sub(1));
+        // An album is selected with all its parts (`changeSelectionAsGroup`).
+        let (first, last) = self.dragged_range(first, last);
         let peer = self.peer_id;
         let items: Vec<_> = self
             .messages

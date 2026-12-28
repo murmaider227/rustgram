@@ -389,6 +389,11 @@ pub enum DeepLinkOverlayRequest {
     },
     /// Open the Telegram Business overlay.
     OpenBusiness,
+    /// Open the story composer, or the box with story drafts.
+    OpenStoryBox {
+        /// The drafts, not the composer.
+        drafts: bool,
+    },
     /// Open a peer's story viewer (`t.me/<user>/s/<id>`).
     OpenStory {
         /// Target peer ID.

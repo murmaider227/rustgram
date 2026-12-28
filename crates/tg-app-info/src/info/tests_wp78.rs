@@ -94,3 +94,24 @@ fn video_chat_button_follows_group_call_state() {
             .any(|b| matches!(b, CoverButton::VideoChat { .. }))
     );
 }
+
+#[test]
+fn tags_names_and_links_of_a_description_can_be_clicked() {
+    use crate::info::actions::about_with_links;
+    use tg_ui::text::TextEntityKind;
+
+    let about = "Posts: #news and @studio, site.org or t.me/studio";
+    let links = |kind| -> Vec<String> {
+        let rich = about_with_links(about, kind);
+        let targets = rich.spans.iter().filter_map(|span| match &span.kind {
+            TextEntityKind::Link(target) => Some(target.clone()),
+            _ => None,
+        });
+        targets.collect()
+    };
+    let (tag, name) = ("tg-entity:hashtag/#news", "tg://resolve?domain=studio");
+    let (site, telegram) = ("https://site.org", "https://t.me/studio");
+    assert_eq!(links(InfoPeerKind::Channel), [tag, name, site, telegram]);
+    assert_eq!(links(InfoPeerKind::Supergroup), [tag, name, telegram]);
+    assert_eq!(links(InfoPeerKind::User), [name, telegram]);
+}

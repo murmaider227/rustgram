@@ -111,6 +111,11 @@ impl Store {
         Some(bytes)
     }
 
+    /// Whether a blob is stored under `key`.
+    pub(super) fn has(&self, key: &str) -> bool {
+        self.index.has_blob(key).unwrap_or(false)
+    }
+
     /// Encrypts and stores `bytes`, pruning when the cache may be over a configured limit.
     pub(super) fn write(
         &mut self,

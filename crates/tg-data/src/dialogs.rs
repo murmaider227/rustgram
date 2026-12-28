@@ -902,6 +902,12 @@ impl MainList {
             .upsert(key, sort_key, name_sort_key, name_words, first_letters);
     }
 
+    /// What `key` adds to the numbers of this list; `None` when it is not in it.
+    #[must_use]
+    pub fn entry_unread_state(&self, key: DialogKey) -> Option<UnreadState> {
+        self.entry_unread.get(&key).copied()
+    }
+
     /// Removes a dialog entry and subtracts its unread contribution.
     pub fn remove_entry(&mut self, key: DialogKey) -> bool {
         let removed = self.indexed.remove(key);
@@ -1064,14 +1070,23 @@ impl Folder {
         self.chats_list.unread_state()
     }
 
-    /// Returns the badge state for the archive row.
+    /// Returns the badge state for the archive row (`Folder::chatListBadgesState`): the number of
+    /// chats, always gray.
     pub fn badges_state(&self, settings: BadgeSettings) -> BadgesState {
-        badges_for_unread(
+        let mut result = badges_for_unread(
             &self.unread_state(),
             CountInBadge::Chats,
             IncludeInBadge::All,
             settings,
-        )
+        );
+        result.unread_muted = true;
+        result.mention_muted = true;
+        result.reaction_muted = true;
+        result.poll_muted = true;
+        if result.unread && result.unread_counter == 0 {
+            result.unread_counter = 1;
+        }
+        result
     }
 }
 
@@ -1164,8 +1179,20 @@ impl ChatFilter {
     }
 
     /// Returns `true` if `history` (with its `peer`) matches this filter
-    /// (`ChatFilter::contains` in `data_chat_filters.cpp`).
+    /// (`ChatFilter::contains` in `data_chat_filters.cpp`), by the counters of the history itself.
+    /// For a chat of a session see [`crate::Session::filter_contains`].
     pub fn contains(&self, peer: &Peer, history: &History, ignore_fake_unread: bool) -> bool {
+        self.contains_with(peer, history, ignore_fake_unread, || history.badges_state())
+    }
+
+    /// [`Self::contains`] with the signs of the chat's row (`History::chatListBadgesState`).
+    pub(crate) fn contains_with(
+        &self,
+        peer: &Peer,
+        history: &History,
+        ignore_fake_unread: bool,
+        badges: impl FnOnce() -> BadgesState,
+    ) -> bool {
         let peer_id = history.peer_id;
         if self.never.contains(&peer_id) {
             return false;
@@ -1199,7 +1226,7 @@ impl ChatFilter {
             .flags
             .intersects(ChatFilterFlags::NO_MUTED | ChatFilterFlags::NO_READ)
         {
-            history.badges_state()
+            badges()
         } else {
             BadgesState::default()
         };

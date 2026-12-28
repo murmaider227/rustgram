@@ -16,6 +16,7 @@ use tg_ui::widgets::input_field::InputField;
 use super::backend::{
     CloudPasswordError, CloudPasswordState, SettingsBackend, SettingsQueue, SettingsRead,
 };
+use super::boxes::{BoxButton, Pressed, box_error, confirm_box};
 use super::strings;
 use super::widgets::{
     SettingsIconKind, settings_card, settings_divider, settings_row, subsection_title,
@@ -73,6 +74,8 @@ pub struct CloudPasswordWizard {
     pub skipping: bool,
     /// Validation or backend error message.
     pub error: Option<String>,
+    /// When somebody used the page last.
+    pub used_at: Option<f64>,
     /// What the server is asked for.
     pub work: PageWork<Self>,
 }
@@ -273,6 +276,54 @@ impl CloudPasswordWizard {
         };
     }
 
+    /// One step back in the pages of a new password or a new email; `false` when the page itself is
+    /// left. A code that is waited for stays waited for.
+    pub fn step_back(&mut self, has_password: bool) -> bool {
+        match self.step {
+            CloudPasswordStep::InputPassword => self.reset_drafts(has_password),
+            CloudPasswordStep::Email if self.email_only => self.reset_drafts(has_password),
+            CloudPasswordStep::Hint => self.step = CloudPasswordStep::InputPassword,
+            CloudPasswordStep::Email => {
+                self.work.forget(CARD);
+                self.confirm_skip_email = false;
+                self.step = CloudPasswordStep::Hint;
+            }
+            CloudPasswordStep::DisableConfirm => self.step = CloudPasswordStep::Manage,
+            CloudPasswordStep::Start
+            | CloudPasswordStep::EnterCurrent
+            | CloudPasswordStep::Manage
+            | CloudPasswordStep::EmailConfirm => return false,
+        }
+        self.error = None;
+        true
+    }
+
+    /// Whether nobody did anything on the page for ten minutes: it closes itself then
+    /// (`kAutoCloseTimeout`), and the password is asked for again.
+    pub fn is_left_alone(&mut self, ctx: &egui::Context) -> bool {
+        const AUTO_CLOSE: f64 = 600.0;
+        let (now, is_used) = ctx.input(|i| {
+            let used = i.events.iter().any(|event| {
+                // A pointer that leaves the window is nobody at the computer.
+                !matches!(
+                    event,
+                    egui::Event::PointerGone | egui::Event::WindowFocused(false)
+                )
+            });
+            (i.time, used)
+        });
+        let since = *self.used_at.get_or_insert(now);
+        if is_used {
+            self.used_at = Some(now);
+        }
+        // What was typed after ten minutes comes too late.
+        let left = AUTO_CLOSE - (now - since);
+        if left > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+        left <= 0.0
+    }
+
     /// Clears sensitive draft fields and resets back to Manage or Start.
     pub fn reset_drafts(&mut self, has_password: bool) {
         self.work.forget(CARD);
@@ -357,7 +408,7 @@ pub fn render_cloud_password_section(
                     return;
                 }
                 if RoundButton::new(
-                    strings::CLOUD_PWD_SET_BUTTON,
+                    &tr::lng_settings_cloud_password_password_subtitle(),
                     RoundButtonStyle::default_active(colors),
                 )
                 .show(ui)
@@ -416,8 +467,9 @@ pub fn render_cloud_password_section(
                 }
             });
         }
-        CloudPasswordStep::Manage => {
-            subsection_title(ui, strings::CLOUD_PWD_IS_ON_TITLE, colors);
+        // "Turn off" is asked in a box over the page.
+        CloudPasswordStep::Manage | CloudPasswordStep::DisableConfirm => {
+            subsection_title(ui, &tr::lng_settings_cloud_password_start_title(), colors);
             settings_card(ui, colors, |ui| {
                 let hint_text = if state.hint.is_empty() {
                     strings::CLOUD_PWD_NO_HINT.to_owned()
@@ -502,7 +554,7 @@ pub fn render_cloud_password_section(
 
             if settings_row(
                 ui,
-                strings::CLOUD_PWD_TURN_OFF_ROW,
+                &tr::lng_cloud_password_remove(),
                 None,
                 None,
                 Some(SettingsIconKind::Blocked),
@@ -516,15 +568,12 @@ pub fn render_cloud_password_section(
             }
         }
         CloudPasswordStep::InputPassword => {
-            subsection_title(
-                ui,
-                if wizard.is_changing {
-                    strings::CLOUD_PWD_STEP1_CHANGE
-                } else {
-                    strings::CLOUD_PWD_STEP1_CREATE
-                },
-                colors,
-            );
+            let title = if wizard.is_changing {
+                tr::lng_cloud_password_enter_new()
+            } else {
+                tr::lng_settings_cloud_password_password_subtitle()
+            };
+            subsection_title(ui, &title, colors);
             settings_card(ui, colors, |ui| {
                 InputField::single_line(
                     "cloud_pwd_new",
@@ -569,7 +618,7 @@ pub fn render_cloud_password_section(
             });
         }
         CloudPasswordStep::Hint => {
-            subsection_title(ui, strings::CLOUD_PWD_STEP2_HINT, colors);
+            subsection_title(ui, &tr::lng_settings_cloud_password_hint_subtitle(), colors);
             settings_card(ui, colors, |ui| {
                 ui.label(
                     egui::RichText::new(tr::lng_settings_cloud_password_hint_about())
@@ -601,7 +650,7 @@ pub fn render_cloud_password_section(
                     }
                     ui.add_space(8.0);
                     if RoundButton::new(
-                        strings::CLOUD_PWD_SKIP_BTN,
+                        &tr::lng_create_group_skip(),
                         RoundButtonStyle::default_light(colors),
                     )
                     .show(ui)
@@ -615,7 +664,11 @@ pub fn render_cloud_password_section(
             });
         }
         CloudPasswordStep::Email => {
-            subsection_title(ui, strings::CLOUD_PWD_STEP3_EMAIL, colors);
+            subsection_title(
+                ui,
+                &tr::lng_settings_cloud_password_email_subtitle(),
+                colors,
+            );
             settings_card(ui, colors, |ui| {
                 ui.label(
                     egui::RichText::new(tr::lng_settings_cloud_password_email_about())
@@ -649,7 +702,7 @@ pub fn render_cloud_password_section(
                 ui.horizontal(|ui| {
                     if asking_button(
                         ui,
-                        strings::CLOUD_PWD_SAVE_SEND_CODE,
+                        &tr::lng_settings_cloud_password_save(),
                         RoundButtonStyle::default_active(colors),
                         busy && !wizard.skipping,
                         !busy,
@@ -668,9 +721,9 @@ pub fn render_cloud_password_section(
                     ui.add_space(8.0);
                     if !wizard.email_only {
                         let skip_label = if wizard.confirm_skip_email {
-                            strings::CLOUD_PWD_SKIP_ANYWAY_BTN
+                            &tr::lng_cloud_password_skip_email()
                         } else {
-                            strings::CLOUD_PWD_SKIP_BTN
+                            &tr::lng_create_group_skip()
                         };
                         if asking_button(
                             ui,
@@ -727,7 +780,7 @@ pub fn render_cloud_password_section(
                 ui.horizontal(|ui| {
                     if asking_button(
                         ui,
-                        strings::CLOUD_PWD_CONFIRM_BTN,
+                        &tr::lng_settings_cloud_password_email_confirm(),
                         RoundButtonStyle::default_active(colors),
                         busy,
                         true,
@@ -749,42 +802,29 @@ pub fn render_cloud_password_section(
                 });
             });
         }
-        CloudPasswordStep::DisableConfirm => {
-            subsection_title(ui, strings::CLOUD_PWD_DISABLE_TITLE, colors);
-            settings_card(ui, colors, |ui| {
-                ui.label(
-                    egui::RichText::new(tr::lng_settings_cloud_password_manage_disable_sure())
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("windowFg")),
-                );
-                render_error(ui, &wizard.error, colors);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if asking_button(
-                        ui,
-                        strings::PASSCODE_TURN_OFF_BTN,
-                        RoundButtonStyle::attention_box(colors),
-                        busy,
-                        true,
-                        colors,
-                    ) {
-                        ask = Some(Ask::Disable);
-                    }
-                    ui.add_space(8.0);
-                    if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                        .show(ui)
-                        .clicked()
-                    {
-                        wizard.work.forget(CARD);
-                        wizard.error = None;
-                        wizard.step = CloudPasswordStep::Manage;
-                    }
-                });
-            });
-        }
     }
 
     ui.add_space(16.0);
+    if wizard.step == CloudPasswordStep::DisableConfirm {
+        let pressed = confirm_box(
+            ui.ctx(),
+            "cloud_password_disable",
+            &tr::lng_cloud_password_remove(),
+            &tr::lng_settings_cloud_password_manage_disable_sure(),
+            BoxButton::attention(tr::lng_settings_auto_night_disable()).busy(busy),
+            |ui| box_error(ui, wizard.error.as_deref(), colors),
+            colors,
+        );
+        match pressed {
+            Pressed::Nothing => {}
+            Pressed::Button(0) => ask = Some(Ask::Disable),
+            _ => {
+                wizard.work.forget(CARD);
+                wizard.error = None;
+                wizard.step = CloudPasswordStep::Manage;
+            }
+        }
+    }
     if let Some(ask) = ask {
         wizard.ask(ask, state.has_password, backend);
     }

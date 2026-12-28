@@ -19,16 +19,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tg_api::convert::{
-    apply_tl_chat_full, apply_tl_users_and_chats, input_channel_for, input_peer_for,
-    peer_id_from_tl,
+    apply_tl_chat_full, apply_tl_users_and_chats, apply_tl_web_page, input_channel_for,
+    input_peer_for, peer_id_from_tl,
 };
 use tg_api::{RpcClient, SendOptions};
 use tg_data::{
     DocumentId, FullMsgId as DataFullMsgId, MessageMedia, MsgId as DataMsgId, Peer,
-    PeerId as DataPeerId, ReactionId, Session,
+    PeerId as DataPeerId, ReactionId, Session, WebPageId,
 };
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 use tracing::debug;
@@ -53,9 +53,12 @@ use tg_app_core::history::backend::{
 };
 use tg_app_core::history::pending_sends::ChatAction;
 use tg_app_core::history::sections_model::{
-    LinkPreviewData, SendAsPeer, SlowModeState, ThreadKey, effect_name_and_accent,
+    LinkPreviewAnswer, SendAsPeer, SlowModeState, ThreadKey, effect_name_and_accent,
 };
 use tg_app_core::stand_in::types::{MsgId, PeerId};
+
+/// Reactions a menu shows before its button for more.
+const SHOWN_REACTIONS: usize = 8;
 
 /// Default timeout for compose-extras RPC invocations.
 const COMPOSE_EXTRAS_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -84,7 +87,7 @@ struct ComposeExtrasLiveState {
     slow_mode: HashMap<PeerId, SlowModeState>,
 
     // Link previews (`messages.getWebPagePreview`)
-    link_preview_cache: HashMap<String, Option<LinkPreviewData>>,
+    link_pages: HashMap<String, KnownLink>,
 
     // Translation (`messages.translateText`, `messages.togglePeerTranslations`)
     translated_messages: HashMap<(PeerId, MsgId), (String, String)>,
@@ -112,6 +115,27 @@ struct ComposeExtrasLiveState {
     effect_lottie_cache: HashMap<u64, Option<String>>,
 }
 
+/// What the server said about a typed link (`WebpageResolver::_cache`).
+#[derive(Debug, Clone, Copy)]
+enum KnownLink {
+    /// The session has the page, or it is being made.
+    Page(WebPageId),
+    /// There was no preview then.
+    Nothing(Instant),
+}
+
+#[derive(Default)]
+struct KnownLinkPage {
+    answer: Option<LinkPreviewAnswer>,
+    is_being_made: bool,
+}
+
+/// How long "there is no preview" counts. Telegram Desktop forgets it with the chat.
+const NO_PREVIEW_FOR: Duration = Duration::from_secs(60);
+
+/// Links kept with their pages.
+const KEPT_LINKS: usize = 256;
+
 impl Default for ComposeExtrasLiveState {
     fn default() -> Self {
         Self {
@@ -120,7 +144,7 @@ impl Default for ComposeExtrasLiveState {
             confirmed_send_as: crate::box_work::Confirmed::default(),
             channel_full_loaded: HashSet::new(),
             slow_mode: HashMap::new(),
-            link_preview_cache: HashMap::new(),
+            link_pages: HashMap::new(),
             translated_messages: HashMap::new(),
             peer_translations_disabled: HashMap::new(),
             do_not_translate_languages: vec!["en".to_owned()],
@@ -655,82 +679,135 @@ impl LiveSession {
     // 3. Link Preview (`messages.getWebPagePreview`) & Extended Send
     // =========================================================================
 
-    /// Resolves a link preview via `messages.getWebPagePreview` (cached per URL).
-    pub(crate) fn resolve_link_preview_live(&self, url: &str) -> Option<LinkPreviewData> {
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            return None;
+    /// How far the preview of `url` is (`WebpageResolver::lookup`, `request`). A page that is being
+    /// made is asked for again after its time; `updateWebPage` can bring it before.
+    pub(crate) fn link_page_live(&self, url: &str) -> LinkPreviewAnswer {
+        let link = url.trim();
+        if link.is_empty() {
+            return LinkPreviewAnswer::None;
         }
-        if let Some(cached) =
-            with_compose_extras(self, |st| st.link_preview_cache.get(trimmed).cloned())
-        {
-            return cached;
+        let known = |live: &Self| with_compose_extras(live, |st| st.link_pages.get(link).copied());
+        let before = self.known_link_page(known(self));
+        if let Some(answer) = before.answer {
+            return answer;
         }
-        let link = trimmed.to_owned();
-        self.load_named(link_preview_name(trimmed), move |live| {
-            live.load_link_preview(&link)
+        let asked = link.to_owned();
+        self.load_named(link_preview_name(link), move |live| {
+            live.load_link_preview(&asked)
         });
-        with_compose_extras(self, |st| st.link_preview_cache.get(trimmed).cloned()).flatten()
+        match self.known_link_page(known(self)).answer {
+            Some(answer) => answer,
+            None if before.is_being_made => LinkPreviewAnswer::BeingMade { ask_in: 1 },
+            None => LinkPreviewAnswer::Asked,
+        }
     }
 
-    fn load_link_preview(&self, trimmed: &str) -> Result<(), String> {
+    /// What is known about a link; no answer: the server is to be asked.
+    fn known_link_page(&self, known: Option<KnownLink>) -> KnownLinkPage {
+        let answer = |answer| KnownLinkPage {
+            answer: Some(answer),
+            is_being_made: false,
+        };
+        let id = match known {
+            Some(KnownLink::Page(id)) => id,
+            Some(KnownLink::Nothing(since)) if since.elapsed() < NO_PREVIEW_FOR => {
+                return answer(LinkPreviewAnswer::None);
+            }
+            _ => return KnownLinkPage::default(),
+        };
+        let Some(page) = self.read_session(|session| session.web_page(id).cloned()) else {
+            return KnownLinkPage::default();
+        };
+        if page.is_failed() {
+            return answer(LinkPreviewAnswer::None);
+        }
+        if !page.is_pending() {
+            let page = Box::new(crate::web_page_view::link_page(&page));
+            return answer(LinkPreviewAnswer::Page(page));
+        }
+        let left = i64::from(page.pending_till) - now_unix_i64();
+        KnownLinkPage {
+            answer: u32::try_from(left)
+                .ok()
+                .filter(|left| *left > 0)
+                .map(|ask_in| LinkPreviewAnswer::BeingMade { ask_in }),
+            is_being_made: true,
+        }
+    }
+
+    /// Every "there is no preview" is from long ago.
+    #[cfg(test)]
+    pub(crate) fn age_links_without_page(&self) {
+        with_compose_extras(self, |st| {
+            for known in st.link_pages.values_mut() {
+                if let KnownLink::Nothing(since) = known {
+                    *since = since.checked_sub(NO_PREVIEW_FOR).unwrap_or(*since);
+                }
+            }
+        });
+    }
+
+    /// The picture of a page that is above the message field.
+    pub(crate) fn link_page_picture_live(
+        &self,
+        url: &str,
+    ) -> tg_app_core::info::backend::SharedMediaThumb {
+        let known = with_compose_extras(self, |st| st.link_pages.get(url.trim()).copied());
+        let image = match known {
+            Some(KnownLink::Page(id)) => self.read_session(|session| {
+                let page = session.web_page(id)?;
+                crate::reply_preview::web_page_image(page)
+            }),
+            _ => None,
+        };
+        crate::reply_targets::thumb_of(self, image)
+    }
+
+    fn load_link_preview(&self, link: &str) -> Result<(), String> {
         let req = tl_fns::messages::GetWebPagePreview {
-            message: trimmed.to_owned(),
+            message: link.to_owned(),
             entities: None,
         };
-        let resolved = match invoke_rpc(self, req) {
+        let nothing = || KnownLink::Nothing(Instant::now());
+        let known = match invoke_rpc(self, req) {
             Ok(tl_enums::messages::WebPagePreview::WebPagePreview(preview)) => {
                 write_session(self, |session| {
                     apply_tl_users_and_chats(session, &preview.users, &preview.chats);
-                });
-                match preview.media {
-                    tl_enums::MessageMedia::WebPage(wp_media) => match wp_media.webpage {
-                        tl_enums::WebPage::WebPage(wp) => {
-                            let site_name = wp
-                                .site_name
-                                .clone()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| wp.display_url.clone());
-                            let title = wp
-                                .title
-                                .clone()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| wp.url.clone());
-                            let description = wp.description.clone().unwrap_or_default();
-                            let large_media = wp_media.force_large_media
-                                || (!wp_media.force_small_media && wp.has_large_media);
-                            Some(LinkPreviewData {
-                                url: if wp.url.is_empty() {
-                                    trimmed.to_owned()
-                                } else {
-                                    wp.url
-                                },
-                                site_name,
-                                title,
-                                description,
-                                thumb_rgb: Some(avatar_rgb_for_color_index(
-                                    (wp.id.unsigned_abs() % 7) as u8,
-                                )),
-                                large_media,
-                                above_text: false,
-                            })
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                }
+                    let tl_enums::MessageMedia::WebPage(media) = &preview.media else {
+                        return nothing();
+                    };
+                    apply_tl_web_page(session, &media.webpage);
+                    let id = match &media.webpage {
+                        tl_enums::WebPage::WebPage(page) => page.id,
+                        tl_enums::WebPage::Pending(page) => page.id,
+                        _ => return nothing(),
+                    };
+                    let id = WebPageId::from_tl(id);
+                    let now = now_unix_i64();
+                    let is_late = |page: &tg_data::WebPageData| {
+                        page.is_pending() && i64::from(page.pending_till) <= now
+                    };
+                    // Still being made after its time: the server has nothing for this link.
+                    if session.web_page(id).is_none_or(is_late) {
+                        session.give_up_web_page(id);
+                        return nothing();
+                    }
+                    KnownLink::Page(id)
+                })
             }
             Err(err) => {
                 if may_come_later(&err) {
                     return Err(err);
                 }
-                debug!(url = trimmed, error = %err, "messages.getWebPagePreview failed");
-                None
+                debug!(url = link, error = %err, "messages.getWebPagePreview failed");
+                nothing()
             }
         };
-
         with_compose_extras(self, |st| {
-            st.link_preview_cache.insert(trimmed.to_owned(), resolved);
+            if st.link_pages.len() >= KEPT_LINKS {
+                st.link_pages.clear();
+            }
+            st.link_pages.insert(link.to_owned(), known);
         });
         Ok(())
     }
@@ -1201,6 +1278,17 @@ impl LiveSession {
         outcome.map(drop)
     }
 
+    /// Asks for the custom emoji among the first `reactions`, the ones a menu has room for.
+    fn load_shown_reactions(&self, reactions: &[String]) {
+        let shown = reactions.iter().take(SHOWN_REACTIONS);
+        let ids: Vec<u64> = shown
+            .filter_map(|key| key.strip_prefix("custom:")?.parse().ok())
+            .collect();
+        if !ids.is_empty() {
+            crate::custom_emoji_loader::request(self, &ids);
+        }
+    }
+
     /// Returns the ordered emoji list for the message context-menu reaction strip following
     /// tdesktop's `Data::LookupPossibleReactions` (`data_message_reactions.cpp:180-351`):
     /// user's favorite/default reaction rotated to front, followed by `messages.getTopReactions`,
@@ -1300,6 +1388,7 @@ impl LiveSession {
             let item = ordered.remove(pos);
             ordered.insert(0, item);
         }
+        self.load_shown_reactions(&ordered);
 
         ordered
     }
@@ -1378,7 +1467,9 @@ impl LiveSession {
 
     /// Returns the cached default quick reaction emoji.
     pub(crate) fn default_reaction_live(&self) -> String {
-        with_compose_extras(self, |st| st.default_reaction.clone())
+        let reaction = with_compose_extras(self, |st| st.default_reaction.clone());
+        self.load_shown_reactions(std::slice::from_ref(&reaction));
+        reaction
     }
 
     /// Sets the user's default quick reaction via `messages.setDefaultReaction`.

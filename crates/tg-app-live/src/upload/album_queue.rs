@@ -163,6 +163,7 @@ impl LiveSession {
                                 total_bytes,
                                 failed: false,
                                 cancelled: false,
+                                msg_id: None,
                             },
                             cancel: cancel.clone(),
                         },
@@ -191,6 +192,9 @@ impl LiveSession {
                 shown,
             })
             .collect();
+        for (job, local) in jobs.iter().zip(&locals) {
+            show_upload_in(&state, job.upload_id, local.local_id);
+        }
         let request = AlbumRequest {
             input_peer,
             reply_to,
@@ -261,6 +265,8 @@ impl LiveSession {
         request: AlbumRequest,
     ) -> Result<HistoryMessage, String> {
         let random_ids: Vec<i64> = locals.iter().map(|local| local.random_id).collect();
+        // One bubble while it is sent, too (`ApiWrap::sendFiles`: `album->groupId`).
+        let group_id = (locals.len() > 1).then(|| (locals[0].random_id as u64) | 1);
         let messages: Vec<HistoryMessage> = locals
             .into_iter()
             .map(|local| {
@@ -274,6 +280,7 @@ impl LiveSession {
                     options.schedule_date,
                 );
                 pending.is_sending = true;
+                pending.extra.grouped_id = group_id;
                 pending
             })
             .collect();
@@ -334,6 +341,7 @@ impl LiveSession {
             options.schedule_date,
         );
         pending.is_sending = true;
+        show_upload_in(&send.state, send.upload_id, to_data_msg(pending.id));
         let section = SectionRequest {
             kind: SubmitKind::Media,
             place,

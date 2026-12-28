@@ -21,6 +21,7 @@ use tg_ui::widgets::input_field::InputField;
 
 use crate::boxes::strings;
 use crate::info::backend::{InfoBackend, InfoPeerKind, PeerProfile};
+use tg_app_core::history::sections_model::ForwardOptions;
 use tg_app_core::media::backend::{MediaItemId, MediaRef};
 use tg_app_core::stand_in::types::PeerId;
 
@@ -62,6 +63,8 @@ pub struct ShareBoxState {
     /// Chat picked with a plain click while nothing is selected (`singleChosen`): the caller
     /// opens it with the forward bar instead of sending at once.
     pub chosen_single: Option<PeerId>,
+    /// What the forwarded messages say about their senders ("Change Recipient" keeps it).
+    pub options: ForwardOptions,
 }
 
 impl ShareBoxState {
@@ -80,6 +83,7 @@ impl ShareBoxState {
             folder_tabs: Vec::new(),
             active_folder: 0,
             chosen_single: None,
+            options: ForwardOptions::default(),
         }
     }
 
@@ -146,11 +150,12 @@ impl ShareBoxState {
             }
             _ => self.comment.clone(),
         };
-        match backend.forward_messages(
+        match backend.forward_messages_with(
             self.from_peer,
             &self.selected,
             &self.message_ids,
             text.trim(),
+            self.options,
         ) {
             Ok(n) => {
                 self.error = None;

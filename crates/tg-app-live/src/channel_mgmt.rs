@@ -545,11 +545,10 @@ pub(crate) fn toggle_view_forum_as_messages(
 ) -> Result<(), String> {
     let (cid, channel) = resolve_channel(live, peer_id)?;
     let req = build_toggle_view_forum_as_messages(channel, as_messages);
-    match invoke_rpc_raw(live, req) {
-        Ok(updates) => apply_updates_via_actor(live, updates),
-        Err(err) if is_chat_not_modified_raw(&err) => {}
-        Err(err) => return Err(err.to_string()),
-    }
+    // Shown at once, and a refusal changes nothing (`Session::saveViewAsMessages`).
+    live.queue_background_rpc(req, |error| {
+        tracing::debug!(%error, "channels.toggleViewForumAsMessages failed");
+    });
     write_session(live, |s| {
         if let Some(Peer::Channel(ch)) = s.peer_mut(DataPeerId::from_channel(cid)) {
             ch.flags.set(ChannelFlags::VIEW_AS_MESSAGES, as_messages);

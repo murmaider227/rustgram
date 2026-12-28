@@ -1,4 +1,4 @@
-//! Pull to the next unread channel: the gesture, its indicator and the hint over the bottom bar.
+//! Pull to the next unread channel or topic: the gesture, its indicator and the hint over the bottom bar.
 //!
 //! Port origin:
 //! - `Telegram/SourceFiles/history/history_view_pull_to_next_channel.h`
@@ -21,7 +21,8 @@ use egui::{
     Color32, CornerRadius, Event, FontId, Id, MouseWheelSource, MouseWheelUnit, Pos2, Rect, Sense,
     Shape, Stroke, TouchPhase, Ui, Vec2, WidgetInfo,
 };
-use tg_app_core::stand_in::types::PeerId;
+use tg_app_core::history::sections_model::ForumTopic;
+use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_lang::tr;
 use tg_ui::anim::Transition;
 use tg_ui::fonts::{family_regular, family_semibold};
@@ -79,6 +80,18 @@ pub struct NextUnreadChannelHint {
     pub unread_count: u32,
     /// Avatar palette color index (`0..7`).
     pub color_index: u8,
+}
+
+/// Paints the userpic or the icon of what comes next in a square; the last one is its full size.
+type PaintNext<'a> = &'a mut dyn FnMut(&egui::Painter, Rect);
+
+/// What the indicator says of the place the pull leads to.
+struct NextLook<'a> {
+    /// The name of the next place, or that there is none.
+    name: String,
+    unread_count: u32,
+    /// `None`: nothing is unread, a check mark is shown.
+    paint: Option<PaintNext<'a>>,
 }
 
 /// Exact tdesktop cubic bounce curve (`BounceProgress` in `history_view_pull_to_next_channel.cpp:219-233`).
@@ -405,6 +418,10 @@ pub struct PullToNextChannelWidget {
     reduced_motion: bool,
     /// A fixed state set by [`Self::set_pull_preview`]; input is ignored while it is shown.
     preview: bool,
+    /// See [`Self::wants_next`].
+    looked_up: bool,
+    /// The place the gesture belongs to; another one starts anew.
+    topic: Option<(PeerId, MsgId)>,
 }
 
 impl PullToNextChannelWidget {
@@ -652,11 +669,8 @@ impl PullToNextChannelWidget {
 
     /// Reads this frame's scroll input over `list_rect` and feeds the gesture.
     fn read_input(&mut self, ui: &Ui, list_rect: Rect, now: f64, cx: PullContext) -> bool {
-        let over_list = ui.ctx().input(|i| {
-            i.pointer
-                .latest_pos()
-                .is_some_and(|pos| list_rect.contains(pos))
-        });
+        // Not when a box, a menu or a page is in front of the list.
+        let over_list = ui.rect_contains_pointer(list_rect);
         let mut commit = false;
         let wheel: Vec<(WheelPhase, f32)> = ui.ctx().input(|i| {
             let mut gesture = self.wheel_gesture;
@@ -688,7 +702,7 @@ impl PullToNextChannelWidget {
                             WheelPhase::Momentum
                         }
                     } else if *phase == TouchPhase::Start {
-                        gesture = true;
+                        gesture = over_list;
                         WheelPhase::Begin
                     } else if ended {
                         gesture = false;
@@ -749,14 +763,115 @@ impl PullToNextChannelWidget {
             active: at_bottom,
             has_next: next_channel.is_some_and(|next| next.unread_count > 0),
         };
-        if !self.preview {
-            let mut commit = self.read_input(ui, list_rect, now, cx);
-            commit |= self.advance(now, cx);
-            if commit {
-                self.reset();
-                return next_channel.map(|next| next.peer_id);
-            }
+        if self.topic.is_some() {
+            self.reset();
         }
+        if self.run(ui, list_rect, now, cx) {
+            return next_channel.map(|next| next.peer_id);
+        }
+        let ui_colors = colors.ui_colors();
+        let mut paint = next_channel.map(|next| {
+            let userpic = EmptyUserpic::for_color_index(next.color_index, &next.title, &ui_colors);
+            let id = next.peer_id.0;
+            move |painter: &egui::Painter, rect: Rect| {
+                if rect.width() >= MIN_SIZE_WITH_INITIALS {
+                    userpic.paint_circle_or_photo(painter, rect, id);
+                } else if !tg_ui::userpic_images::paint_userpic_image(painter, rect, id) {
+                    // tdesktop scales the whole userpic; its initials are unreadable this small.
+                    let bg = userpic.bg_colors();
+                    tg_ui::userpic::paint_vertical_gradient_circle(
+                        painter, rect, bg.color1, bg.color2,
+                    );
+                }
+            }
+        });
+        let look = NextLook {
+            name: next_channel.map_or_else(tr::lng_pull_no_unread_channels, |c| c.title.clone()),
+            unread_count: next_channel.map_or(0, |next| next.unread_count),
+            paint: paint.as_mut().map(|paint| paint as PaintNext<'_>),
+        };
+        self.show_indicator(ui, list_rect, look, colors, now);
+        None
+    }
+
+    /// The fingers are down on the list or it is still stretched, and nobody looked yet for what
+    /// comes next. `true` once per gesture: the place it leads to does not change under the
+    /// fingers (`PullToNextChannel::handleOverscroll` sets `_next` when the pull begins).
+    pub fn wants_next(&mut self) -> bool {
+        let pulled = self.is_pulled();
+        let wants = pulled && !self.disabled && !self.looked_up;
+        self.looked_up = pulled && !self.disabled;
+        wants
+    }
+
+    /// The fingers are down on the list, or it is still stretched: what comes next is needed.
+    #[must_use]
+    pub fn is_pulled(&self) -> bool {
+        self.wheel_gesture || self.touch_gesture || self.pull > 0.0 || self.hint_visible
+    }
+
+    /// [`Self::show`] for the topic `place`: the pull leads to the next topic with unread
+    /// messages (`PullToNextChannel::setTopic`). Returns its number.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_topic(
+        &mut self,
+        ui: &mut Ui,
+        list_rect: Rect,
+        (place, active): ((PeerId, MsgId), bool),
+        next: Option<&ForumTopic>,
+        group: &str,
+        paint: PaintNext<'_>,
+        colors: &HistoryColors,
+        reduced_motion: bool,
+    ) -> Option<MsgId> {
+        let now = ui.ctx().input(|i| i.time);
+        if self.topic != Some(place) {
+            if !self.preview {
+                self.reset();
+            }
+            self.topic = Some(place);
+        }
+        self.reduced_motion = reduced_motion;
+        let cx = PullContext {
+            active,
+            has_next: next.is_some(),
+        };
+        if self.run(ui, list_rect, now, cx) {
+            return next.map(|next| next.root_id);
+        }
+        let look = NextLook {
+            name: next.map_or_else(
+                || tr::lng_pull_no_unread_topics(group),
+                |next| next.title.clone(),
+            ),
+            unread_count: next.map_or(0, |next| next.unread_count),
+            paint: next.is_some().then_some(paint),
+        };
+        self.show_indicator(ui, list_rect, look, colors, now);
+        None
+    }
+
+    /// Reads the input of this frame. `true`: the pull is let go and leads to the next place.
+    fn run(&mut self, ui: &Ui, list_rect: Rect, now: f64, cx: PullContext) -> bool {
+        if self.preview {
+            return false;
+        }
+        let mut commit = self.read_input(ui, list_rect, now, cx);
+        commit |= self.advance(now, cx);
+        if commit {
+            self.reset();
+        }
+        commit
+    }
+
+    fn show_indicator(
+        &self,
+        ui: &Ui,
+        list_rect: Rect,
+        look: NextLook<'_>,
+        colors: &HistoryColors,
+        now: f64,
+    ) {
         if self.animating(now) {
             ui.ctx().request_repaint();
         } else if let Some(at) = self.dwell_until {
@@ -765,9 +880,8 @@ impl PullToNextChannelWidget {
         }
         let offset = self.effective(now);
         if offset > st::line_width.0 as f32 {
-            self.paint_indicator(ui, list_rect, offset, next_channel, colors, now);
+            self.paint_indicator(ui, list_rect, offset, look, colors, now);
         }
-        None
     }
 
     /// `PullToNextChannel::Indicator::paintEvent`.
@@ -776,7 +890,7 @@ impl PullToNextChannelWidget {
         ui: &Ui,
         list_rect: Rect,
         offset: f32,
-        next_channel: Option<&NextUnreadChannelHint>,
+        look: NextLook<'_>,
         colors: &HistoryColors,
         now: f64,
     ) {
@@ -849,7 +963,7 @@ impl PullToNextChannelWidget {
             }
         }
 
-        let name = next_channel.map_or_else(tr::lng_pull_no_unread_channels, |c| c.title.clone());
+        let name = look.name;
         if release > 0.0 && !name.is_empty() {
             let avail = (center_width - 4.0 * skip).max(1.0);
             let text_color = fg.gamma_multiply(alpha * release);
@@ -891,27 +1005,12 @@ impl PullToNextChannelWidget {
                 + (-offset.min(card) + padding) * release
                 + bounce_offset;
             let av_rect = Rect::from_min_size(Pos2::new(cx - size / 2.0, top), Vec2::splat(size));
-            if let Some(next) = next_channel {
+            if let Some(paint) = look.paint {
                 let mut faded = painter.clone();
                 faded.set_opacity(alpha);
-                let ui_colors = colors.ui_colors();
-                let userpic =
-                    EmptyUserpic::for_color_index(next.color_index, &next.title, &ui_colors);
-                if size >= MIN_SIZE_WITH_INITIALS {
-                    userpic.paint_circle_or_photo(&faded, av_rect, next.peer_id.0);
-                } else if !tg_ui::userpic_images::paint_userpic_image(
-                    &faded,
-                    av_rect,
-                    next.peer_id.0,
-                ) {
-                    // tdesktop scales the whole userpic; its initials are unreadable this small.
-                    let bg = userpic.bg_colors();
-                    tg_ui::userpic::paint_vertical_gradient_circle(
-                        &faded, av_rect, bg.color1, bg.color2,
-                    );
-                }
-                if release > 0.05 && next.unread_count > 0 {
-                    paint_badge(&faded, av_rect, next.unread_count, release, colors);
+                paint(&faded, av_rect);
+                if release > 0.05 && look.unread_count > 0 {
+                    paint_badge(&faded, av_rect, look.unread_count, release, colors);
                 }
             } else {
                 painter.circle_filled(av_rect.center(), size / 2.0, bg.gamma_multiply(alpha));
@@ -949,8 +1048,11 @@ impl PullToNextChannelWidget {
         let release = Anim::value(self.release, now, flag(self.shown_ready)) as f32;
         let slide = st::history_pull_next_hint_slide.0 as f32;
         let font = FontId::new(14.0, family_regular());
-        let pull_text = tr::lng_pull_next_channel();
-        let release_text = tr::lng_release_next_channel();
+        let (pull_text, release_text) = if self.topic.is_some() {
+            (tr::lng_pull_next_topic(), tr::lng_release_next_topic())
+        } else {
+            (tr::lng_pull_next_channel(), tr::lng_release_next_channel())
+        };
         let label = if release > 0.5 {
             release_text.clone()
         } else {

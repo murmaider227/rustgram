@@ -26,6 +26,16 @@ pub enum EntityLink {
     /// A name mention of a user without a username (`MentionNameClickHandler`): open the user's
     /// profile. Holds the bare user id.
     MentionName(u64),
+    /// `via @bot` over a message (`HistoryMessageVia::link`): write the bot into the field.
+    InlineBot(String),
+    /// A time in the text of a video, a song or a voice message, or of an answer to one
+    /// (`internal:media_timestamp`): play that message from there.
+    MediaTimestamp {
+        /// The message with the media.
+        msg_id: i64,
+        /// Seconds from its start.
+        seconds: u32,
+    },
 }
 
 impl EntityLink {
@@ -42,6 +52,15 @@ impl EntityLink {
         }
     }
 
+    /// `#tag@channel` as the tag and the channel whose posts it is searched in
+    /// (`Data::HashtagWithUsernameFromQuery`); `None` for a tag without one.
+    #[must_use]
+    pub fn split_tag(tag: &str) -> Option<(&str, &str)> {
+        let (tag, username) = tag.trim().split_once('@')?;
+        let named = tag.chars().count() > 1 && !username.is_empty();
+        named.then_some((tag, username))
+    }
+
     /// The click target the text renderers report for this link.
     #[must_use]
     pub fn target(&self) -> String {
@@ -50,6 +69,10 @@ impl EntityLink {
             Self::Cashtag(tag) => ("cashtag", tag.clone()),
             Self::BotCommand(cmd) => ("bot_command", cmd.clone()),
             Self::MentionName(user_id) => ("mention_name", user_id.to_string()),
+            Self::InlineBot(bot) => ("inline_bot", bot.clone()),
+            Self::MediaTimestamp { msg_id, seconds } => {
+                ("media_timestamp", format!("{msg_id}.{seconds}"))
+            }
         };
         format!("{ENTITY_LINK_SCHEME}{kind}/{value}")
     }
@@ -71,6 +94,14 @@ impl EntityLink {
                 .ok()
                 .filter(|id| *id != 0)
                 .map(Self::MentionName),
+            "inline_bot" => Some(Self::InlineBot(value.to_owned())),
+            "media_timestamp" => {
+                let (msg_id, seconds) = value.split_once('.')?;
+                Some(Self::MediaTimestamp {
+                    msg_id: msg_id.parse().ok()?,
+                    seconds: seconds.parse().ok()?,
+                })
+            }
             _ => None,
         }
     }
@@ -92,6 +123,30 @@ fn mention_name_user_id(data: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tag_may_name_its_channel() {
+        let split = EntityLink::split_tag;
+        assert_eq!(split("#news@studio"), Some(("#news", "studio")));
+        assert_eq!(split("$TON@studio "), Some(("$TON", "studio")));
+        for plain in ["#news", "#news@", "#@studio", ""] {
+            assert_eq!(split(plain), None, "{plain}");
+        }
+    }
+
+    #[test]
+    fn links_the_program_makes_itself_round_trip() {
+        for link in [
+            EntityLink::InlineBot("gif".into()),
+            EntityLink::MediaTimestamp {
+                msg_id: 77,
+                seconds: 83,
+            },
+        ] {
+            assert_eq!(EntityLink::parse(&link.target()), Some(link));
+        }
+        assert_eq!(EntityLink::parse("tg-entity:media_timestamp/77"), None);
+    }
 
     #[test]
     fn every_kind_round_trips_through_its_target() {

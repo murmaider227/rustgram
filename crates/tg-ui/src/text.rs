@@ -135,8 +135,10 @@ impl RichText {
                 | EntityType::Cashtag
                 | EntityType::BotCommand
                 | EntityType::BankCard
-                | EntityType::TonAddress
-                | EntityType::MediaTimestamp => TextEntityKind::Link(slice.to_owned()),
+                | EntityType::TonAddress => TextEntityKind::Link(slice.to_owned()),
+                EntityType::MediaTimestamp => {
+                    TextEntityKind::Link(timestamp_target(entity, slice).to_owned())
+                }
                 EntityType::Email => TextEntityKind::Link(format!("mailto:{slice}")),
                 EntityType::Phone => TextEntityKind::Link(format!("tel:{slice}")),
                 EntityType::MentionName => TextEntityKind::Link(entity.data().to_owned()),
@@ -1099,6 +1101,17 @@ fn is_link_entity(kind: EntityType) -> bool {
     )
 }
 
+/// Where a time leads: what was written into the entity when it was made
+/// (`tg_text::timestamps`), else the time itself.
+#[must_use]
+pub fn timestamp_target<'a>(entity: &'a EntityInText, slice: &'a str) -> &'a str {
+    if entity.data().contains(':') {
+        entity.data()
+    } else {
+        slice
+    }
+}
+
 fn link_target_for_entity(entity: &EntityInText, slice: &str) -> String {
     if let Some(target) =
         crate::entity_link::entity_link_target(entity.entity_type(), entity.data(), slice)
@@ -1109,6 +1122,7 @@ fn link_target_for_entity(entity: &EntityInText, slice: &str) -> String {
         EntityType::CustomUrl | EntityType::MentionName => entity.data().to_owned(),
         EntityType::Email => format!("mailto:{slice}"),
         EntityType::Phone => format!("tel:{slice}"),
+        EntityType::MediaTimestamp => timestamp_target(entity, slice).to_owned(),
         _ => slice.to_owned(),
     }
 }

@@ -14,7 +14,7 @@ use super::tests_reply_targets::{
     FakeRpcClient, PEER_ID, build_live, tl_message, tl_user, tl_user_peer, wait_until,
 };
 use crate::LiveSession;
-use crate::convert::from_data_peer;
+use crate::convert::{from_data_peer, to_data_peer};
 use crate::window_waits::{once_loaded, while_drawing};
 use tg_app_core::dialogs::backend::{DialogsBackend, SearchRequest, SearchResults};
 use tg_app_core::history::backend::{BusinessBotBarState, HistoryBackend, ListState};
@@ -270,6 +270,46 @@ fn the_bot_of_a_business_goes_back_after_a_refusal() {
     assert_eq!(told(&mut live).len(), 2);
     let shown = live.business_bot_bar(person());
     assert_eq!(shown.map(|bot| bot.bot_id), Some(bot.bot_id));
+}
+
+/// The bar comes with the full info of the person whose chat was opened, and an update of the
+/// server takes it away.
+#[test]
+fn the_bot_of_a_business_is_shown_in_a_chat_that_was_opened() {
+    use crate::open_chat_prefetch::{OpenChatRequest, start, wait_for_test};
+
+    const BOT: i64 = 77;
+    let (rpc, live) = session();
+    let peer = to_data_peer(person());
+    live.write_session(|s| {
+        let person = s.peer_mut(peer).expect("the person");
+        person.common_mut().loaded_status = tg_data::LoadedStatus::Normal;
+    });
+    rpc.set_handler(|ctor, _| {
+        (ctor == tl_fns::users::GetFullUser::CONSTRUCTOR_ID).then(|| {
+            let mut answer = super::tests_profile_info_extras::make_user_full_with_personal_channel(
+                PEER_ID, 5, "News", "news", 1,
+            );
+            let tl_enums::users::UserFull::UserFull(full) = &mut answer;
+            full.users.push(tl_user(BOT, "Helper"));
+            let tl_enums::UserFull::UserFull(person) = &mut full.full_user;
+            let tl_enums::PeerSettings::PeerSettings(settings) = &mut person.settings;
+            settings.business_bot_id = Some(BOT);
+            settings.business_bot_manage_url = Some("https://t.me/helper".to_owned());
+            settings.business_bot_can_reply = true;
+            answer.to_bytes()
+        })
+    });
+    assert!(live.business_bot_bar(person()).is_none());
+    start(&live, peer);
+    wait_for_test(&live, peer, OpenChatRequest::PersonInfo);
+    assert_eq!(rpc.calls::<tl_fns::users::GetFullUser>().len(), 1);
+    let bot = live.business_bot_bar(person()).expect("the bar");
+    assert_eq!(bot.bot_name, "Helper");
+    assert!(bot.can_reply && !bot.paused);
+    // The chat is opened again: nothing is asked twice.
+    start(&live, peer);
+    assert_eq!(rpc.calls::<tl_fns::users::GetFullUser>().len(), 1);
 }
 
 /// What the first click showed was never on the server: nothing goes back to it.

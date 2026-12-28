@@ -36,6 +36,7 @@ use tg_app_core::core_types::dto::community::{
 };
 use tg_app_core::core_types::dto::managed_bot::BotInfoChange;
 use tg_app_core::core_types::dto::moderate_messages::ModerateMessagesRequest;
+use tg_app_core::core_types::misc::{CommunityDialogGroup, CommunityUnread};
 use tg_app_core::dialogs::backend::DialogsBackend;
 use tg_app_core::info::backend::InfoBackend;
 use tg_app_core::stand_in::types::PeerId;
@@ -457,6 +458,24 @@ fn live_communities_create_list_link_collapse_and_rollback() {
             .iter()
             .any(|g| g.community_id == comm_id && g.collapsed_in_dialogs)
     );
+    // Its row counts chats, not their messages (`History::chatListBadgesState`).
+    let of = |groups: &[_], id| -> CommunityDialogGroup {
+        let mut found = groups
+            .iter()
+            .filter(|g: &&CommunityDialogGroup| g.community_id == id);
+        found.next().expect("the community").clone()
+    };
+    let members = of(&groups, new_cid).member_peer_ids;
+    assert_eq!(members.len(), 1);
+    live.write_session(|s| {
+        s.set_history_unread_count(crate::convert::to_data_peer(members[0]), 40);
+    });
+    let unread = of(&live.community_groups(), new_cid).unread_chats;
+    let one = CommunityUnread {
+        chats: 1,
+        muted: false,
+    };
+    assert_eq!(unread, Some(one));
 
     rpc.enqueue_rpc_err(
         tl_fns::communities::ToggleCommunityCollapsedInDialogs::CONSTRUCTOR_ID,

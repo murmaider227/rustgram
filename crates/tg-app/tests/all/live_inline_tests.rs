@@ -1510,8 +1510,10 @@ mod stories_tests {
 
         let mut strip = StoriesStrip::new();
         strip.sync_from_store(&store, &live);
-        assert_eq!(strip.bar_state().content().elements.len(), 1);
-        assert_eq!(strip.bar_state().content().elements[0].id, bob_peer.raw());
+        // The place for one's own story stands first (`placeMyStoryFirst`).
+        let shown = strip.bar_state().content();
+        let shown: Vec<_> = shown.elements.iter().map(|element| element.id).collect();
+        assert_eq!(shown, [self_peer.raw(), bob_peer.raw()]);
 
         // Page 2 of NotHidden verifies `next = true` + `state = Some("page1_token")`.
         fake.enqueue_ok(
@@ -1661,7 +1663,6 @@ mod stories_tests {
             &mut store,
             &[tl_enums::User::User(bob_tl.clone())],
             &[],
-            false,
         );
 
         store.request_peer_stories(bob_peer);

@@ -670,7 +670,9 @@ pub fn paint_prepared_dialog_row(
         let r = to_egui_rect(origin, pb_r);
         if item.verified {
             paint_verified_badge(painter, r, state.active, state.selected, colors);
-        } else if !paint_row_emoji_status(painter, r, item, state, colors) && item.premium {
+        } else if !paint_row_emoji_status(painter, r, NameSigns::of_row(item), state, colors)
+            && item.premium
+        {
             // Until the status document loads, a Premium peer keeps the star in its place.
             paint_premium_star(painter, r, state.active, state.selected, colors);
         }
@@ -999,12 +1001,13 @@ pub fn paint_global_peer_row(
         name_left += 19.0;
     }
 
-    let badge_w = if peer.verified || peer.premium {
-        18.0
-    } else {
-        0.0
+    let signs = NameSigns {
+        peer_id: peer.peer_id.0,
+        verified: peer.verified,
+        premium: peer.premium,
+        emoji_status_id: peer.emoji_status_id,
     };
-    let name_max_w = (right_edge - name_left - badge_w).max(16.0) as i32;
+    let name_max_w = (right_edge - name_left - signs.width() as f32).max(16.0) as i32;
     let name_font = font_id_from_style(st::semibold_font);
     let elided_title = elide_text(painter, &peer.title, name_max_w, &name_font);
     let actual_w = measure_text_i32(painter, &elided_title, name_font.clone()) as f32;
@@ -1016,30 +1019,12 @@ pub fn paint_global_peer_row(
         name_font,
         name_fg,
     );
-
-    if peer.verified {
-        paint_verified_badge(
-            painter,
-            Rect::from_min_size(
-                Pos2::new(name_left + actual_w + 3.0, rect.top() + 10.0),
-                Vec2::new(16.0, 18.0),
-            ),
-            active,
-            selected,
-            colors,
-        );
-    } else if peer.premium {
-        paint_premium_star(
-            painter,
-            Rect::from_min_size(
-                Pos2::new(name_left + actual_w + 3.0, rect.top() + 10.0),
-                Vec2::new(16.0, 18.0),
-            ),
-            active,
-            selected,
-            colors,
-        );
-    }
+    signs.paint(
+        painter,
+        Pos2::new(name_left + actual_w, rect.top() + 10.0),
+        search_row_state(painter, active, selected),
+        colors,
+    );
 
     let sub_font = font_id_from_style(st::dialogs_text_font);
     let sub_max_w =
@@ -1327,8 +1312,16 @@ pub fn paint_message_search_row(
     }
 
     let name_font = font_id_from_style(st::semibold_font);
-    let name_avail = (right_edge - top_right_w - 8.0 - name_x).max(16.0) as i32;
+    let signs = NameSigns {
+        peer_id: msg.peer_id.0,
+        verified: msg.verified,
+        premium: msg.premium,
+        emoji_status_id: msg.emoji_status_id,
+    };
+    let name_avail =
+        (right_edge - top_right_w - 8.0 - name_x - signs.width() as f32).max(16.0) as i32;
     let elided_name = elide_text(painter, &msg.peer_title, name_avail, &name_font);
+    let name_w = measure_text_i32(painter, &elided_name, name_font.clone()) as f32;
     paint_semibold_text(
         painter,
         Pos2::new(name_x, rect.top() + 19.0),
@@ -1336,6 +1329,12 @@ pub fn paint_message_search_row(
         &elided_name,
         name_font,
         name_fg,
+    );
+    signs.paint(
+        painter,
+        Pos2::new(name_x + name_w, rect.top() + 10.0),
+        search_row_state(painter, active, selected),
+        colors,
     );
 
     // Highlighted snippet on line 2.
@@ -1658,16 +1657,15 @@ pub fn paint_peer_userpic(
     title: &str,
     colors: &DialogColors<'_>,
 ) {
-    if matches!(special, SpecialRowKind::None)
-        && tg_ui::userpic_images::paint_userpic_image(painter, rect, peer_id.0)
-    {
+    if matches!(special, SpecialRowKind::None) {
+        EmptyUserpic::for_color_index(color_index, title, colors)
+            .paint_circle_or_photo(painter, rect, peer_id.0);
         return;
     }
     paint_peer_avatar(painter, rect, special, color_index, title, colors);
 }
 
-/// `Ui::ForumUserpicRadiusMultiplier()`: corner radius of a forum userpic per pixel of its size.
-pub const FORUM_USERPIC_RADIUS_MULTIPLIER: f32 = 0.3;
+pub use tg_ui::userpic_images::FORUM_USERPIC_RADIUS_MULTIPLIER;
 
 /// Paints an avatar for a normal peer or special row (`SavedMessages`, `Replies`, `VerificationCodes`).
 pub fn paint_peer_avatar(
@@ -1928,14 +1926,59 @@ fn paint_verified_badge(
 /// Premium star.
 #[must_use]
 pub fn row_peer_badge_width(item: &DialogItem) -> i32 {
-    if item.verified {
-        18
-    } else if item.emoji_status_id.is_some() {
-        emoji_status::ROW_STATUS_WIDTH
-    } else if item.premium {
-        18
-    } else {
-        0
+    NameSigns::of_row(item).width()
+}
+
+/// The sign after a name in the chat list and in search results (`Ui::PeerBadge`).
+#[derive(Clone, Copy)]
+struct NameSigns {
+    peer_id: i64,
+    verified: bool,
+    premium: bool,
+    emoji_status_id: Option<u64>,
+}
+
+impl NameSigns {
+    const fn of_row(item: &DialogItem) -> Self {
+        Self {
+            peer_id: item.peer_id.0,
+            verified: item.verified,
+            premium: item.premium,
+            emoji_status_id: item.emoji_status_id,
+        }
+    }
+
+    const fn width(self) -> i32 {
+        if self.verified {
+            18
+        } else if self.emoji_status_id.is_some() {
+            emoji_status::ROW_STATUS_WIDTH
+        } else if self.premium {
+            18
+        } else {
+            0
+        }
+    }
+
+    /// Paints the sign of a search result at `at`, 3 px after its name.
+    fn paint(self, painter: &Painter, at: Pos2, state: RowPaintState, colors: &DialogColors<'_>) {
+        let (active, selected) = (state.active, state.selected);
+        let rect = Rect::from_min_size(at + Vec2::new(3.0, 0.0), Vec2::new(16.0, 18.0));
+        if self.verified {
+            paint_verified_badge(painter, rect, active, selected, colors);
+        } else if !paint_row_emoji_status(painter, rect, self, state, colors) && self.premium {
+            paint_premium_star(painter, rect, active, selected, colors);
+        }
+    }
+}
+
+/// The state of a search result, which is only open or under the pointer.
+fn search_row_state(painter: &Painter, active: bool, selected: bool) -> RowPaintState {
+    RowPaintState {
+        active,
+        selected,
+        anim_time_secs: painter.ctx().input(|input| input.time),
+        ..RowPaintState::default()
     }
 }
 
@@ -1944,11 +1987,11 @@ pub fn row_peer_badge_width(item: &DialogItem) -> i32 {
 fn paint_row_emoji_status(
     painter: &Painter,
     r: Rect,
-    item: &DialogItem,
+    signs: NameSigns,
     state: RowPaintState,
     colors: &DialogColors<'_>,
 ) -> bool {
-    let Some(document_id) = item.emoji_status_id else {
+    let Some(document_id) = signs.emoji_status_id else {
         return false;
     };
     let tint = colors.color(if state.active {
@@ -1960,7 +2003,7 @@ fn paint_row_emoji_status(
     });
     emoji_status::paint_status(
         painter,
-        Id::unique(("tg_dialog_row_status", item.peer_id.0)),
+        Id::unique(("tg_dialog_row_status", signs.peer_id)),
         document_id,
         emoji_status::status_rect(r.min),
         tint,

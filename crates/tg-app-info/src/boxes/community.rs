@@ -923,7 +923,7 @@ impl CommunityPendingRequestsBoxState {
                 ui.horizontal(|ui| {
                     let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
                     EmptyUserpic::for_peer(req.peer_id.bare(), &req.peer_title, colors)
-                        .paint_circle(ui.painter(), av_rect);
+                        .paint_circle_or_photo(ui.painter(), av_rect, req.peer_id.0);
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
                         ui.label(
@@ -1128,8 +1128,11 @@ fn community_peer_row(
             Pos2::new(rect.left() + 4.0, rect.center().y - 18.0),
             Vec2::splat(36.0),
         );
-        EmptyUserpic::for_peer(peer.peer_id.bare(), &peer.title, colors)
-            .paint_circle(ui.painter(), av_rect);
+        EmptyUserpic::for_peer(peer.peer_id.bare(), &peer.title, colors).paint_circle_or_photo(
+            ui.painter(),
+            av_rect,
+            peer.peer_id.0,
+        );
 
         let tx = av_rect.right() + 10.0;
         ui.painter().text(

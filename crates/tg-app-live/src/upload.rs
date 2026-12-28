@@ -468,6 +468,16 @@ fn show_upload_step(
     bridge.notify_ui();
 }
 
+/// The message `msg_id` shows the progress of `upload_id`.
+fn show_upload_in(state: &Mutex<UploadLiveState>, upload_id: u64, msg_id: DataMsgId) {
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = guard.active_uploads.get_mut(&upload_id) {
+        entry.status.msg_id = Some(crate::convert::from_data_msg(msg_id));
+    }
+}
+
 /// Ends the tracking of `upload_id`: a success drops it from the uploads bar, a failure stays
 /// there marked failed (or cancelled).
 fn finish_tracked_upload(state: &Mutex<UploadLiveState>, upload_id: u64, error: Option<&str>) {
@@ -2343,6 +2353,7 @@ impl LiveSession {
         let send = self.prepare_media_send(peer_id, media, &options, CancelToken::new())?;
         let data_peer = to_data_peer(peer_id);
         let local_id = self.sends.next_local_id();
+        show_upload_in(&send.state, send.upload_id, local_id);
         let local_full = DataFullMsgId::new(data_peer, local_id);
         let caption = ui_text_to_data_text(&options.caption);
         let reply_to = options.reply_to.map(to_data_msg);
@@ -2526,6 +2537,7 @@ impl LiveSession {
                             total_bytes,
                             failed: false,
                             cancelled: false,
+                            msg_id: None,
                         },
                         cancel: cancel.clone(),
                     },
@@ -2688,6 +2700,7 @@ impl LiveSession {
                             total_bytes,
                             failed: false,
                             cancelled: false,
+                            msg_id: None,
                         },
                         cancel: cancel.clone(),
                     },
@@ -3324,6 +3337,7 @@ pub fn register_test_upload_for(
                     total_bytes,
                     failed: false,
                     cancelled: false,
+                    msg_id: None,
                 },
                 cancel: cancel.clone(),
             },

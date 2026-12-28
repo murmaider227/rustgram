@@ -13,6 +13,7 @@ use tg_text::{EntityType, TextWithEntities};
 use tg_ui::text::{PreparedEntityText, PreparedRichText, note_text_preparation};
 
 use crate::history::text_bridge::entities_to_rich_text;
+use crate::history::timestamps::TimestampLinks;
 
 /// Whether `text` needs the block renderer (`<pre>`, quotes, custom emoji, coloured code);
 /// other texts are one galley of spans.
@@ -74,6 +75,10 @@ pub struct MessagePaintCache {
     body: Option<Box<PreparedBody>>,
     /// `(text, its lowercase form)` for the search tint.
     lowercase: Option<(String, String)>,
+    /// Where the times in the text lead.
+    timestamps: Option<TimestampLinks>,
+    /// The text the times were last looked for in, and with them as links if there are any.
+    timed: Option<Box<(TextWithEntities, Option<TextWithEntities>)>>,
 }
 
 impl MessagePaintCache {
@@ -83,9 +88,32 @@ impl MessagePaintCache {
         self.body.is_some() || self.lowercase.is_some()
     }
 
+    /// Sets where the times in the text lead (`HistoryItem::withLocalEntities`).
+    pub(crate) fn set_timestamps(&mut self, links: Option<TimestampLinks>) {
+        if self.timestamps != links {
+            self.timestamps = links;
+            self.timed = None;
+        }
+    }
+
+    /// The times in the text when they lead into a web page.
+    pub(crate) fn page_times(&self) -> Option<TimestampLinks> {
+        let page = |links: &&TimestampLinks| matches!(links, TimestampLinks::Page { .. });
+        self.timestamps.as_ref().filter(page).cloned()
+    }
+
     /// The body prepared for `text`: the kept one while the text is the same, a new one after
     /// it changed (an edit, a summary shown instead of the message).
     pub(crate) fn body(&mut self, text: &TextWithEntities) -> &mut PreparedBody {
+        let text = if let Some(links) = &self.timestamps {
+            if self.timed.as_ref().is_none_or(|timed| timed.0 != *text) {
+                self.timed = Some(Box::new((text.clone(), links.add_to(text))));
+            }
+            let timed = self.timed.as_ref().and_then(|timed| timed.1.as_ref());
+            timed.unwrap_or(text)
+        } else {
+            text
+        };
         if !self.body.as_ref().is_some_and(|body| body.is_for(text)) {
             self.body = None;
         }

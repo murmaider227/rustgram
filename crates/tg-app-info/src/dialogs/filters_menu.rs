@@ -79,6 +79,12 @@ impl FiltersMenuWidget {
         self.include_muted_in_badges = include;
     }
 
+    /// Whether muted unread chats contribute to folder badge counts.
+    #[must_use]
+    pub const fn includes_muted_in_badges(&self) -> bool {
+        self.include_muted_in_badges
+    }
+
     /// Renders the vertical folders sidebar inside `ui` (`72px` wide).
     pub fn show(
         &mut self,
@@ -368,6 +374,18 @@ pub fn show_horizontal_folder_tabs(
     active_filter: FilterId,
     palette: &Palette,
 ) -> Option<FilterId> {
+    show_folder_tabs_counting(ui, folders, active_filter, true, palette)
+}
+
+/// [`show_horizontal_folder_tabs`] with muted chats in the numbers or not
+/// (`Data::IncludeMutedCounterFoldersValue`).
+pub(crate) fn show_folder_tabs_counting(
+    ui: &mut Ui,
+    folders: &[ChatFolder],
+    active_filter: FilterId,
+    include_muted: bool,
+    palette: &Palette,
+) -> Option<FilterId> {
     ensure_tdesktop_fonts(ui.ctx());
     let colors = DialogColors::new(palette);
     let mut selected_out = None;
@@ -390,7 +408,7 @@ pub fn show_horizontal_folder_tabs(
                 for folder in folders {
                     let active = folder.id == active_filter;
                     let display_title = tabs_folder_title(folder);
-                    let (badge_count, badge_muted) = folder.unread.badge_display(true);
+                    let (badge_count, badge_muted) = folder.unread.badge_display(include_muted);
                     let font = font_id_from_style(st::dialogs_text_font);
                     let title_w = ui
                         .painter()

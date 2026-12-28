@@ -929,6 +929,13 @@ async fn on_reconnect_get_difference_increments_unread_for_incoming_messages() {
     .expect("start");
     rt.wait_ready().await.expect("ready");
 
+    // The chat is known with nothing unread: a chat without a count asks the server for it.
+    {
+        let mut session = rt.session().write().await;
+        let history = session.ensure_history(sender_pid);
+        history.set_folder(None);
+        history.unread_count = Some(0);
+    }
     rt.on_reconnect().await.expect("on_reconnect");
 
     let session = rt.session().read().await;

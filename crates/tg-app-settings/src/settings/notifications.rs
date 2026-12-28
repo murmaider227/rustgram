@@ -1,7 +1,6 @@
 //! Notifications and Sounds settings section (including interactive corner position picker).
 //!
-//! Port origin: `Telegram/SourceFiles/settings/sections/settings_notifications.cpp`
-//! and `Telegram/SourceFiles/settings/sections/settings_notifications_type.cpp`.
+//! Port origin: `Telegram/SourceFiles/settings/sections/settings_notifications.cpp`.
 
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -10,34 +9,33 @@ use tg_core::CoreSettings;
 use tg_core::settings::{NotifyView, ScreenCorner};
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
-use tg_ui::stand_in::{Colors, MediaSliderStyle, RoundButtonStyle};
+use tg_ui::stand_in::{Colors, MediaSliderStyle};
 use tg_ui::tg_style::st;
-use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::sliders::MediaSlider;
 
 use super::backend::{
-    ActiveSession, DEFAULT_RINGTONE_MAX_SIZE, MAX_NOTIFICATIONS_COUNT, NotifyException,
-    NotifyScope, ReactionsNotifyFrom, ScopeNotifySettings, SettingsBackend, SettingsQueue,
-    SettingsRead, format_bytes,
+    ActiveSession, MAX_NOTIFICATIONS_COUNT, NotifyScope, ReactionsNotifyFrom, ScopeNotifySettings,
+    SettingsBackend, SettingsQueue, SettingsRead,
 };
+use super::notifications_type::NotifyBox;
 use super::strings;
 use super::widgets::{
-    SETTINGS_LIST_SKIP, SettingsIconKind, settings_card, settings_checkbox_row,
-    settings_divider_text, settings_row_pad_x, settings_section_divider, settings_split_toggle_row,
-    settings_toggle_row, subsection_title,
+    SETTINGS_LIST_SKIP, SettingsIconKind, settings_checkbox_row, settings_divider_text,
+    settings_row_pad_x, settings_section_divider, settings_split_toggle_row, settings_toggle_row,
+    subsection_title,
 };
-use super::work::{self, Page, PageWork, Task, asking_button};
+use super::work::{self, Page, PageWork, Task};
 
 /// Taking one sound off the account.
-const REMOVE_SOUND: &str = "remove sound";
-const UPLOAD_SOUND: Task = ("upload sound", 0);
+pub(super) const REMOVE_SOUND: &str = "remove sound";
+pub(super) const UPLOAD_SOUND: Task = ("upload sound", 0);
 
 /// Persistent UI state for the Notifications & Sounds section.
 #[derive(Debug, Clone, Default)]
 pub struct NotificationsState {
-    /// Currently expanded per-scope editor (`PrivateChats` / `Groups` / `Channels`).
-    pub editing_scope: Option<NotifyScope>,
-    work: PageWork<Self>,
+    /// The box over the page of one kind of chats.
+    pub modal: NotifyBox,
+    pub(super) work: PageWork<Self>,
 }
 
 impl Page for NotificationsState {
@@ -50,7 +48,7 @@ impl Page for NotificationsState {
 }
 
 impl NotificationsState {
-    fn remove_sound(&mut self, id: i64, backend: &mut dyn SettingsBackend) {
+    pub(super) fn remove_sound(&mut self, id: i64, backend: &mut dyn SettingsBackend) {
         work::ask(
             self,
             backend,
@@ -66,7 +64,12 @@ impl NotificationsState {
         );
     }
 
-    fn upload_sound(&mut self, name: String, bytes: Vec<u8>, backend: &mut dyn SettingsBackend) {
+    pub(super) fn upload_sound(
+        &mut self,
+        name: String,
+        bytes: Vec<u8>,
+        backend: &mut dyn SettingsBackend,
+    ) {
         work::ask(
             self,
             backend,
@@ -94,6 +97,8 @@ fn sound_note(answer: Result<(), String>, done: String) -> String {
 pub struct NotificationsOutput {
     /// Navigate to `Settings -> Notifications -> Reactions` (`settings_notifications_reactions.cpp`).
     pub open_reactions: bool,
+    /// Open the page of one kind of chats (`settings_notifications_type.cpp`).
+    pub open_scope: Option<NotifyScope>,
     /// Optional toast message (e.g. after resetting all notification settings).
     pub toast: Option<String>,
 }
@@ -107,7 +112,6 @@ pub fn render_notifications_section(
     colors: &dyn Colors,
 ) -> NotificationsOutput {
     let mut out = NotificationsOutput::default();
-    let toast = &mut out.toast;
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.add_space(st::settings_privacy_skip.scaled() as f32);
 
@@ -223,11 +227,7 @@ pub fn render_notifications_section(
             backend.set_scope_notifications(scope, scope_cfg);
         }
         if clicked {
-            if state.editing_scope == Some(scope) {
-                state.editing_scope = None;
-            } else {
-                state.editing_scope = Some(scope);
-            }
+            out.open_scope = Some(scope);
         }
     }
 
@@ -262,11 +262,6 @@ pub fn render_notifications_section(
         events_changed = true;
     } else if react_clicked {
         out.open_reactions = true;
-    }
-
-    if let Some(scope) = state.editing_scope {
-        ui.add_space(6.0);
-        render_scope_editor(ui, scope, state, backend, colors, toast);
     }
 
     // 5. Events (`BuildEventNotificationsSection`).
@@ -838,246 +833,6 @@ pub fn scope_sound_choices() -> [(&'static str, String); 2] {
         (SOUND_DEFAULT, tr::lng_ringtones_box_default()),
         (SOUND_NONE, tr::lng_ringtones_box_no_sound()),
     ]
-}
-
-fn render_scope_editor(
-    ui: &mut Ui,
-    scope: NotifyScope,
-    state: &mut NotificationsState,
-    backend: &mut dyn SettingsBackend,
-    colors: &dyn Colors,
-    toast: &mut Option<String>,
-) {
-    let mut cfg = backend.scope_notifications(scope);
-    let contacts = backend.contacts();
-    let mut changed = false;
-
-    let heading = match scope {
-        NotifyScope::PrivateChats => tr::lng_notification_title_private_chats(),
-        NotifyScope::Groups => tr::lng_notification_title_groups(),
-        NotifyScope::Channels => tr::lng_notification_title_channels(),
-    };
-
-    settings_card(ui, colors, |ui| {
-        ui.label(
-            egui::RichText::new(heading)
-                .font(font_id_from_style(st::semibold_font))
-                .color(colors.color("windowBoldFg")),
-        );
-        ui.add_space(6.0);
-        if ui
-            .checkbox(&mut cfg.show_preview, strings::SCOPE_SHOW_PREVIEW)
-            .changed()
-        {
-            changed = true;
-        }
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(format!("{}:", tr::lng_notification_sound()))
-                    .font(font_id_from_style(st::normal_font))
-                    .color(colors.color("windowFg")),
-            );
-            for (value, label) in scope_sound_choices() {
-                let selected = cfg.sound.eq_ignore_ascii_case(value)
-                    || (value == SOUND_DEFAULT && cfg.sound.is_empty());
-                if ui.selectable_label(selected, label).clicked() {
-                    cfg.sound = value.to_owned();
-                    changed = true;
-                }
-            }
-            for tone in backend.saved_ringtones() {
-                let label = tone.display_name();
-                let key = format!("Ringtone {}", tone.id);
-                let is_selected = cfg.sound == label || cfg.sound == key;
-                if ui.selectable_label(is_selected, &label).clicked() {
-                    // By its number: a name is a sound of this computer for the server.
-                    cfg.sound = key;
-                    changed = true;
-                }
-            }
-        });
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(format!(
-                "{} ({}):",
-                tr::lng_notification_exceptions_title(),
-                cfg.exceptions.len()
-            ))
-            .font(font_id_from_style(st::semibold_font))
-            .color(colors.color("windowBoldFg")),
-        );
-        let mut remove_idx = None;
-        let muted_lbl = tr::lng_notification_exceptions_muted();
-        let unmuted_lbl = tr::lng_notification_exceptions_unmuted();
-        let remove_lbl = tr::lng_notification_exceptions_remove();
-        for (idx, exc) in cfg.exceptions.iter().enumerate() {
-            ui.horizontal(|ui| {
-                let status = if exc.muted { &muted_lbl } else { &unmuted_lbl };
-                ui.label(
-                    egui::RichText::new(format!("{} — {status}", exc.peer.name))
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("windowFg")),
-                );
-                if ui.small_button(&remove_lbl).clicked() {
-                    remove_idx = Some(idx);
-                }
-            });
-        }
-        if let Some(idx) = remove_idx {
-            cfg.exceptions.remove(idx);
-            changed = true;
-        }
-        // `lng_notification_exceptions_clear` (`settings_notifications_type.cpp`).
-        if !cfg.exceptions.is_empty() {
-            ui.add_space(4.0);
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new(tr::lng_notification_exceptions_clear())
-                            .font(font_id_from_style(st::normal_font))
-                            .color(colors.color("attentionButtonFg")),
-                    )
-                    .frame(false),
-                )
-                .clicked()
-            {
-                cfg.exceptions.clear();
-                changed = true;
-            }
-        }
-
-        // Quick-add exception from known contacts matching scope.
-        if let Some(candidate) = contacts.into_iter().find(|c| {
-            let matches_scope = match scope {
-                NotifyScope::PrivateChats => !c.is_group_or_channel,
-                NotifyScope::Groups | NotifyScope::Channels => c.is_group_or_channel,
-            };
-            matches_scope && !cfg.exceptions.iter().any(|e| e.peer.id == c.id)
-        }) {
-            ui.add_space(6.0);
-            let add_label = format!(
-                "{}: {}",
-                tr::lng_notification_exceptions_add(),
-                candidate.name
-            );
-            if RoundButton::new(&add_label, RoundButtonStyle::default_light(colors))
-                .show(ui)
-                .clicked()
-            {
-                cfg.exceptions.push(NotifyException {
-                    peer: candidate,
-                    muted: cfg.enabled,
-                    sound: "None".to_owned(),
-                });
-                changed = true;
-                *toast = Some(strings::EXCEPTION_ADDED_TOAST.to_owned());
-            }
-        }
-    });
-
-    if changed && work::missing(backend, SettingsRead::ScopeNotifications(scope)).is_none() {
-        backend.set_scope_notifications(scope, cfg);
-    }
-
-    // `lng_notification_tone` opens `RingtonesBox`: saved cloud tones + upload.
-    ui.add_space(6.0);
-    subsection_title(ui, &tr::lng_notification_tone(), colors);
-    render_ringtones_subsection(ui, state, backend, colors, toast);
-}
-
-fn render_ringtones_subsection(
-    ui: &mut Ui,
-    state: &mut NotificationsState,
-    backend: &mut dyn SettingsBackend,
-    colors: &dyn Colors,
-    toast: &mut Option<String>,
-) {
-    let ringtones = backend.saved_ringtones();
-    settings_card(ui, colors, |ui| {
-        ui.label(
-            egui::RichText::new(tr::lng_ringtones_box_cloud_subtitle())
-                .font(font_id_from_style(st::semibold_font))
-                .color(colors.color("windowBoldFg")),
-        );
-        ui.add_space(4.0);
-
-        if ringtones.is_empty() {
-            ui.label(
-                egui::RichText::new(
-                    work::missing(backend, SettingsRead::Ringtones)
-                        .unwrap_or_else(|| strings::RINGTONES_EMPTY_HINT.to_owned()),
-                )
-                .font(font_id_from_style(st::normal_font))
-                .color(colors.color("windowSubTextFg")),
-            );
-        } else {
-            let delete_lbl = tr::lng_box_delete();
-            for tone in &ringtones {
-                ui.horizontal(|ui| {
-                    let meta = if tone.duration_secs > 0.0 {
-                        format!(
-                            "{}  ·  {:.1}s  ·  {}",
-                            tone.display_name(),
-                            tone.duration_secs,
-                            format_bytes(tone.size)
-                        )
-                    } else {
-                        format!("{}  ·  {}", tone.display_name(), format_bytes(tone.size))
-                    };
-                    ui.label(
-                        egui::RichText::new(meta)
-                            .font(font_id_from_style(st::normal_font))
-                            .color(colors.color("windowFg")),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let asks = state.work.is_busy((REMOVE_SOUND, tone.id));
-                        let button = egui::Button::new(&delete_lbl).small();
-                        if ui.add_enabled(!asks, button).clicked() {
-                            state.remove_sound(tone.id, backend);
-                        }
-                    });
-                });
-            }
-        }
-
-        ui.add_space(8.0);
-        if asking_button(
-            ui,
-            &tr::lng_ringtones_box_upload_button(),
-            RoundButtonStyle::default_light(colors),
-            state.work.is_busy(UPLOAD_SOUND),
-            true,
-            colors,
-        ) && let Some(path) = rfd::FileDialog::new()
-            .set_title(tr::lng_ringtones_box_upload_choose())
-            .add_filter("Audio files", &["mp3", "ogg", "opus", "wav"])
-            .pick_file()
-        {
-            match std::fs::read(&path) {
-                Ok(bytes) if bytes.len() > DEFAULT_RINGTONE_MAX_SIZE => {
-                    let limit = format_bytes(DEFAULT_RINGTONE_MAX_SIZE as i64);
-                    *toast = Some(tr::lng_ringtones_error_max_size(&limit));
-                }
-                Ok(bytes) => {
-                    let file_name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("ringtone.mp3")
-                        .to_owned();
-                    state.upload_sound(file_name, bytes, backend);
-                }
-                Err(err) => *toast = Some(format!("Failed to read ringtone file: {err}")),
-            }
-        }
-
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(tr::lng_ringtones_box_about())
-                .font(egui::FontId::new(11.5, tg_ui::fonts::family_regular()))
-                .color(colors.color("windowSubTextFg")),
-        );
-    });
 }
 
 fn ringtone_mime_for_filename(name: &str) -> &'static str {

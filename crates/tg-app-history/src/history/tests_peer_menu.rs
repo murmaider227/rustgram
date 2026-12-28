@@ -283,6 +283,8 @@ fn user_bot_and_saved_messages() {
     assert_eq!(
         labels(&available_peer_menu_rows(&saved, ctx())),
         [
+            tr::lng_story_post_button(),
+            tr::lng_story_drafts_button(),
             tr::lng_polls_create(),
             tr::lng_chat_theme_wallpaper(),
             tr::lng_profile_clear_history(),
@@ -292,7 +294,7 @@ fn user_bot_and_saved_messages() {
 }
 
 #[test]
-fn forum_has_no_mute_row_and_no_dangling_separator() {
+fn forum_has_no_mute_row_and_starts_with_create_topic() {
     let forum = PeerMenuCaps {
         forum: true,
         can_create_topics: true,
@@ -302,8 +304,37 @@ fn forum_has_no_mute_row_and_no_dangling_separator() {
     assert_eq!(all[0], tr::lng_forum_create_topic());
     assert_eq!(all[1], SEP);
     let shown = labels(&available_peer_menu_rows(&forum, ctx()));
+    assert_eq!(shown, all);
+    // Who may not create topics has no separator at the start either.
+    let reader = PeerMenuCaps {
+        can_create_topics: false,
+        ..forum
+    };
+    let shown = labels(&available_peer_menu_rows(&reader, ctx()));
     assert_eq!(shown[0], tr::lng_manage_group_title());
     assert!(!shown.iter().any(|l| l == SEP));
+    // `Filler::addViewAsTopics`: with one column only.
+    let narrow = PeerMenuContext {
+        one_column: true,
+        ..ctx()
+    };
+    let shown = labels(&available_peer_menu_rows(&reader, narrow));
+    assert_eq!(shown[0], tr::lng_forum_view_as_topics());
+}
+
+#[test]
+fn stories_of_a_channel_and_translation_have_their_rows() {
+    let channel = PeerMenuCaps {
+        can_post_stories: true,
+        can_edit_stories: true,
+        translate_offered: true,
+        ..caps(PeerMenuKind::Broadcast)
+    };
+    let shown = labels(&available_peer_menu_rows(&channel, ctx()));
+    assert!(shown.contains(&tr::lng_stories_archive_button()));
+    assert!(shown.contains(&tr::lng_context_translate()));
+    // The composer posts for the account only.
+    assert!(!shown.contains(&tr::lng_story_post_button()));
 }
 
 fn group_peer_info() -> HistoryPeerInfo {

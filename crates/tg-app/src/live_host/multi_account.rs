@@ -202,11 +202,13 @@ impl NotifyBackend for MultiAccountNotifyBackend {
         draft: Option<String>,
     ) {
         if let Ok(mut guard) = self.state.lock() {
-            let slot_index = guard
-                .slots
-                .values()
-                .find(|s| s.session_id == session_id)
-                .map_or(guard.active_slot, |s| s.slot_index);
+            let mut slots = guard.slots.values();
+            let Some(slot) = slots.find(|s| s.session_id == session_id) else {
+                // Its account is logged out: the chat is not that of another one.
+                return;
+            };
+            let slot_index = slot.slot_index;
+            let msg_id = slot.session.notification_opens_at(peer_id, msg_id);
             guard.pending_opens.push_back(PendingAccountChatOpen {
                 slot_index,
                 session_id,
@@ -249,6 +251,12 @@ impl NotifyBackend for MultiAccountNotifyBackend {
         }
     }
 
+    fn ringtone_bytes(&self, session_id: u64, sound_id: u64) -> Option<Vec<u8>> {
+        let guard = self.state.lock().ok()?;
+        let slot = guard.slots.values().find(|s| s.session_id == session_id)?;
+        slot.session.ringtone_bytes(session_id, sound_id)
+    }
+
     fn unread_state(&self) -> UnreadBadgeState {
         let Ok(guard) = self.state.lock() else {
             return UnreadBadgeState::default();
@@ -283,6 +291,12 @@ impl NotifyBackend for MultiAccountNotifyBackend {
             }
         }
         None
+    }
+
+    fn peer_info_in(&self, session_id: u64, peer_id: PeerId) -> Option<NotifyPeerInfo> {
+        let guard = self.state.lock().ok()?;
+        let slot = guard.slots.values().find(|s| s.session_id == session_id)?;
+        slot.session.peer_info(peer_id)
     }
 
     fn account_name(&self, session_id: u64) -> Option<String> {
@@ -1226,7 +1240,10 @@ impl MultiAccountWorkspaceHost {
             active_palette = entry.workspace.controller().palette();
             active_passcode_locked =
                 entry.workspace.controller().root_screen() == RootScreen::PasscodeLock;
-            active_focused_peer = entry.workspace.controller().active_focused_peer();
+            let controller = entry.workspace.controller();
+            active_focused_peer = controller
+                .active_focused_peer()
+                .zip(controller.active_focused_topic());
             active_session_id = entry.session_id;
 
             if let Some(prefs) = entry.workspace.controller_mut().notification_badge_prefs() {
@@ -1260,7 +1277,7 @@ impl MultiAccountWorkspaceHost {
         let mut tray_switch_slot: Option<i32> = None;
         if let Some(notify_tray) = self.notify_tray.as_mut() {
             notify_tray.set_active_session_id(active_session_id);
-            notify_tray.set_active_peer(active_focused_peer);
+            notify_tray.set_active_chat(active_focused_peer);
             notify_tray.update_and_render(ctx, &active_palette, active_passcode_locked);
             if let Some(slot) = notify_tray
                 .take_account_switch_requests()
@@ -1299,6 +1316,7 @@ impl MultiAccountWorkspaceHost {
                         .controller_mut()
                         .open_chat_from_notification(
                             open.peer_id,
+                            open.topic_root_id,
                             open.msg_id,
                             open.draft,
                             Some(ctx),
@@ -1361,7 +1379,7 @@ impl MultiAccountWorkspaceHost {
             .map(|e| e.workspace.controller().palette())
             .unwrap_or_else(crate::stand_in::theme::Palette::day);
         if let Some(notify_tray) = self.notify_tray.as_mut() {
-            notify_tray.set_active_peer(None);
+            notify_tray.set_active_chat(None);
             notify_tray.update_and_render(ctx, &active_palette, false);
             if let Some(slot) = notify_tray
                 .take_account_switch_requests()
@@ -1387,6 +1405,7 @@ impl MultiAccountWorkspaceHost {
                         .controller_mut()
                         .open_chat_from_notification(
                             open.peer_id,
+                            open.topic_root_id,
                             open.msg_id,
                             open.draft,
                             Some(ctx),

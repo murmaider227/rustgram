@@ -348,14 +348,16 @@ impl HistoryInnerWidget {
     }
 
     /// The first message in view that `stays` holds, as a scroll anchor.
-    fn surviving_anchor(&self, stays: impl Fn(MsgId) -> bool) -> ScrollTopState {
+    pub(super) fn surviving_anchor(&self, stays: impl Fn(MsgId) -> bool) -> ScrollTopState {
         let top = self.effective_scroll_top().round() as i32;
         let items_top = self.list.items_top();
         self.list
             .items()
             .iter()
             .zip(&self.messages)
-            .find(|(item, m)| items_top + item.y + item.height > top && stays(m.id))
+            .find(|(item, m)| {
+                !item.attach_meta.is_hidden && items_top + item.y + item.height > top && stays(m.id)
+            })
             .map_or_else(ScrollTopState::default, |(item, _)| ScrollTopState {
                 item: item.position,
                 shift: top - (items_top + item.y),
@@ -418,7 +420,13 @@ impl HistoryInnerWidget {
             }
             items.push(item);
         }
-        for id in before.keys().filter(|id| !staying.contains(id)) {
+        let gone: Vec<MsgId> = before
+            .keys()
+            .copied()
+            .filter(|id| !staying.contains(id))
+            .collect();
+        self.media_runtime.stop_deleted(&gone);
+        for id in &gone {
             self.layout_cache.remove(id);
             self.last_painted_bubble_rects.remove(id);
             self.media_backlog.remove(id);
@@ -435,6 +443,8 @@ impl HistoryInnerWidget {
             self.context_menu_msg = None;
         }
         self.list.set_items(items);
+        // The hidden parts of an album are no neighbours.
+        self.refresh_albums();
         // A neighbour that came or went changes the name, the tail or the date of a message.
         for item in self.list.items() {
             let id = MsgId(item.id.msg.0 as i32);

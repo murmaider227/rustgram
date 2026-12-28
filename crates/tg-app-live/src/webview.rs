@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tg_api::RpcClient;
-use tg_api::convert::{apply_tl_users_and_chats, input_peer_for, input_user_for};
+use tg_api::convert::{
+    apply_tl_users_and_chats, apply_tl_web_page, input_peer_for, input_user_for,
+};
 use tg_bots::mini_app::{
     MINI_APP_PLATFORM, MiniAppLaunchParams, POPULAR_APP_BOTS_LIMIT, WEBVIEW_PROLONG_TIMEOUT_MS,
     WebViewSource,
@@ -1620,6 +1622,13 @@ fn map_prepared_rpc_error(err: WebViewBackendError) -> WebViewBackendError {
     }
 }
 
+/// A page changed: one that had no Instant View a moment ago is asked for again.
+pub(crate) fn web_page_changed(session: &Arc<RwLock<Session>>) {
+    if let Ok(mut state) = webview_state_for_session(session).lock() {
+        state.iv_page_cache.retain(|_, (_, page)| page.is_some());
+    }
+}
+
 /// The name of a page for [`LiveSession::load_named`].
 fn iv_page_name(url: &str) -> String {
     format!("page {url}")
@@ -1681,6 +1690,7 @@ impl WebViewBackend for LiveSession {
             })?;
         self.wv_write_session(|session| {
             apply_tl_users_and_chats(session, &resp.users, &resp.chats);
+            apply_tl_web_page(session, &resp.webpage);
         });
         let tl_enums::WebPage::WebPage(wp) = resp.webpage else {
             if let Ok(mut guard) = state.lock() {

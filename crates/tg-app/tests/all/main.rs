@@ -38,6 +38,7 @@ mod e2e_sec2a_lock;
 mod e2e_sec2a_snap;
 mod e2e_seca_security;
 mod e2e_settings;
+mod e2e_settings_boxes;
 mod e2e_share_theme_qr_entry;
 mod e2e_snapshots;
 mod e2e_subsection_tabs;

@@ -219,6 +219,12 @@ pub trait RangeLoader: Send + Sync {
 
     /// Stops all pending remote requests (default no-op).
     fn stop(&self) {}
+
+    /// How many bytes are here already (`Loader::loadOffset` of a file that is streamed), `None`
+    /// when the loader does not count them.
+    fn loaded_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Validates a local file size against Telegram's `kMaxFileSize`.
@@ -299,6 +305,10 @@ impl MemoryRangeLoader {
 impl RangeLoader for MemoryRangeLoader {
     fn size(&self) -> u64 {
         self.data.len() as u64
+    }
+
+    fn loaded_bytes(&self) -> Option<u64> {
+        Some(self.size())
     }
 
     fn base_cache_key(&self) -> CacheKey {

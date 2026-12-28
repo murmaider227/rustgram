@@ -437,3 +437,49 @@ fn a_covered_spoiler_shows_no_letters() {
     let job = super::build_caption_layout_job(&caption, 500.0, &revealed);
     assert!(job.sections.iter().all(|s| s.format.color.a() == 255));
 }
+
+#[test]
+fn a_video_starts_at_the_asked_moment_and_a_time_in_its_caption_goes_there() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("clip.mp4");
+    generate_test_mp4(&path, 160, 90, 6, false).expect("mp4");
+    let mut clip = item(1, MediaItemKind::Video);
+    clip.duration_ms = 6_000;
+    clip.caption = TextWithEntities::simple("0:01 and 0:09");
+    let window = Window::new(vec![clip], std::fs::read(&path).expect("mp4"));
+    window.0.open.store(true, Ordering::Release);
+    let mut harness = viewer(&window, 1);
+    let now_ms = harness.state().now_ms;
+    harness
+        .state_mut()
+        .overlay
+        .open_message_item_at(&window, MediaRef::new(7, 1, MediaItemId(1)), 4_000, now_ms)
+        .expect("open");
+    step_until(&mut harness, "the video", |v| !v.overlay.is_loading());
+    harness.step();
+    let position = harness.state().overlay.controls().position_ms;
+    assert!((3_500..5_500).contains(&position), "from 0:04: {position}");
+
+    let mut click = |character: usize| {
+        let overlay = &harness.state().overlay;
+        let pos = overlay.caption_position(character).expect("shown");
+        for pressed in [None, Some(true), Some(false)] {
+            harness.event(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                harness.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            harness.step();
+        }
+        harness.state().overlay.controls().position_ms
+    };
+    let after = click(1);
+    assert!((900..2_500).contains(&after), "at 0:01: {after}");
+    // Past the end is no link.
+    let after = click(11);
+    assert!(after < 2_500, "{after}");
+}

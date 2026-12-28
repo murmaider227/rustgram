@@ -206,13 +206,22 @@ impl EmptyUserpic {
         self.paint_initials(painter, rect);
     }
 
-    /// Paint `peer_id`'s loaded photo as a circle at `rect`, or this empty userpic while the
-    /// peer has no loaded photo (`PeerData::paintUserpic`, `data/data_peer.cpp`).
+    /// Paint `peer_id`'s loaded photo at `rect`, or this empty userpic while the peer has no
+    /// loaded photo (`PeerData::paintUserpic`, `data/data_peer.cpp`): a circle, or a rounded
+    /// square for a group with topics.
     ///
     /// `peer_id` is the full peer id (`PeerId.0`); `0` always paints the empty userpic.
     pub fn paint_circle_or_photo(&self, painter: &Painter, rect: Rect, peer_id: i64) {
-        if !crate::userpic_images::paint_userpic_image(painter, rect, peer_id) {
-            self.paint_circle(painter, rect);
+        if !crate::userpic_images::paint_userpic_image_in_shape(painter, rect, peer_id) {
+            self.paint_for_peer(painter, rect, peer_id);
+        }
+    }
+
+    /// Paint this empty userpic in the shape of `peer_id`, without looking for a photo.
+    pub fn paint_for_peer(&self, painter: &Painter, rect: Rect, peer_id: i64) {
+        match crate::userpic_images::userpic_corner(painter.ctx(), peer_id, rect.width()) {
+            Some(corner) => self.paint_rounded(painter, rect, corner),
+            None => self.paint_circle(painter, rect),
         }
     }
 

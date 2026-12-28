@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
-use egui::ColorImage;
+use egui::{Color32, ColorImage};
 use tg_lottie::{Composition, Size as LottieSize, render_composition};
 use tg_video::{
     FrameData, Size as VideoSize, ThumbnailOptions, extract_thumbnail, extract_thumbnail_from_bytes,
@@ -19,6 +19,26 @@ use tg_video::{
 
 use tg_app_core::stand_in::types::MsgId;
 use tg_app_media::media::inline::InlineDocumentData;
+
+/// `comp` with the yellow of an emoji in the skin tone `tone` (`ColorReplacements`).
+fn in_tone(mut comp: Composition, tone: u8) -> Composition {
+    use tg_lottie::common::{ColorReplacements, SkinModifier};
+    let modifier = match tone {
+        1 => SkinModifier::Color1,
+        2 => SkinModifier::Color2,
+        3 => SkinModifier::Color3,
+        4 => SkinModifier::Color4,
+        5 => SkinModifier::Color5,
+        _ => return comp,
+    };
+    let replacements = ColorReplacements {
+        modifier,
+        tag: tone,
+        ..ColorReplacements::default()
+    };
+    tg_lottie::color::apply_color_replacements(&mut comp, &replacements);
+    comp
+}
 
 /// `(sticker_id, size_bucket_px, step_idx, overlay)` of one rasterised Lottie frame; a
 /// selected sticker's frames are coloured with `overlay` (`Lottie::FrameRequest::colored`).
@@ -32,6 +52,14 @@ pub(super) enum DecodeJob {
         revision: u64,
         bytes: Arc<[u8]>,
         max_side: u32,
+    },
+    /// Decode a static sticker and colour it for a selected message.
+    Tinted {
+        msg_id: MsgId,
+        revision: u64,
+        bytes: Arc<[u8]>,
+        max_side: u32,
+        add: Color32,
     },
     /// Extract the first frame of a video as its thumbnail.
     VideoThumb {
@@ -49,7 +77,12 @@ pub(super) enum DecodeJob {
         side_px: u32,
     },
     /// Parse Lottie JSON.
-    LottieParse { sticker_id: u64, json: Arc<str> },
+    LottieParse {
+        sticker_id: u64,
+        json: Arc<str>,
+        /// Skin tone of an emoji, 0 for none.
+        tone: u8,
+    },
     /// Rasterise one Lottie frame.
     LottieFrame {
         key: LottieFrameKey,
@@ -67,6 +100,12 @@ pub(super) enum DecodeOutput {
         /// Pixels plus `true` when the source was larger than `max_side` (so a bigger display
         /// size later needs a new decode).
         image: Option<(ColorImage, bool)>,
+    },
+    Tinted {
+        msg_id: MsgId,
+        revision: u64,
+        add: Color32,
+        image: Option<ColorImage>,
     },
     VideoThumb {
         msg_id: MsgId,
@@ -102,6 +141,21 @@ pub(super) fn run_job(job: DecodeJob) -> DecodeOutput {
             max_side,
             image: decode_photo_scaled(&bytes, max_side),
         },
+        DecodeJob::Tinted {
+            msg_id,
+            revision,
+            bytes,
+            max_side,
+            add,
+        } => DecodeOutput::Tinted {
+            msg_id,
+            revision,
+            add,
+            image: decode_photo_scaled(&bytes, max_side).map(|(mut image, _)| {
+                tg_ui::colored::colored(&mut image, add);
+                image
+            }),
+        },
         DecodeJob::VideoThumb {
             msg_id,
             revision,
@@ -125,9 +179,15 @@ pub(super) fn run_job(job: DecodeJob) -> DecodeOutput {
                 ColorImage::from_rgba_unmultiplied([side as usize, side as usize], &rgba)
             }),
         },
-        DecodeJob::LottieParse { sticker_id, json } => DecodeOutput::LottieParsed {
+        DecodeJob::LottieParse {
             sticker_id,
-            comp: Composition::from_json(&json).ok().map(Arc::new),
+            json,
+            tone,
+        } => DecodeOutput::LottieParsed {
+            sticker_id,
+            comp: Composition::from_json(&json)
+                .ok()
+                .map(|comp| Arc::new(in_tone(comp, tone))),
         },
         DecodeJob::LottieFrame {
             key,

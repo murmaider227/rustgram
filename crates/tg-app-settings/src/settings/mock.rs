@@ -14,11 +14,11 @@ use super::backend::{
     ACCOUNT_TTL_OPTIONS, ActiveSession, AutoDownloadSettings, Birthday, ChatFolder,
     CloudPasswordError, CloudPasswordState, DEFAULT_RINGTONE_MAX_SIZE, ExportRequest, FolderIcon,
     FolderInviteLink, GlobalPrivacySettings, LocalStorageStats, MAX_BIO_LEN,
-    MAX_FOLDER_LINK_TITLE_LEN, NotificationEventsSettings, NotifyException, NotifyScope,
-    PasskeyEntry, PasskeyHybridQrStatus, PeerRef, PrivacyKey, PrivacyOption, PrivacyRule,
-    ProfileInfo, ProxyCheckStatus, SESSION_TTL_OPTIONS, SavedRingtone, ScopeNotifySettings,
-    SettingsBackend, SettingsJob, SettingsQueue, SettingsRead, StickerSetInfo, SuggestedFolder,
-    UsernameStatus, WebAuthorization, validate_username_syntax,
+    MAX_FOLDER_LINK_TITLE_LEN, MessagePrices, NotificationEventsSettings, NotifyException,
+    NotifyScope, PasskeyEntry, PasskeyHybridQrStatus, PeerRef, PrivacyKey, PrivacyOption,
+    PrivacyRule, ProfileInfo, ProxyCheckStatus, SESSION_TTL_OPTIONS, SavedRingtone,
+    ScopeNotifySettings, SettingsBackend, SettingsJob, SettingsQueue, SettingsRead, StickerSetInfo,
+    SuggestedFolder, UsernameStatus, WebAuthorization, validate_username_syntax,
 };
 
 #[derive(Clone)]
@@ -34,6 +34,9 @@ impl std::fmt::Debug for CableScannerSlot {
 
 /// Mock verification code accepted by [`MockSettingsBackend::confirm_recovery_email`].
 pub const MOCK_EMAIL_CONFIRM_CODE: &str = "123456";
+
+/// The channel among the sample chats.
+const MOCK_CHANNEL: i64 = 3001;
 
 /// How the mock server answers what the pages ask for in the background.
 #[derive(Clone, Default)]
@@ -128,6 +131,12 @@ pub struct MockSettingsBackend {
     /// Reads reported as still loading (TGB-3105), like a live backend before its first answer.
     pending_reads: HashSet<SettingsRead>,
     failed_reads: HashSet<SettingsRead>,
+    /// Whether the account has Telegram Premium.
+    pub premium: bool,
+    /// Whether it has a public photo.
+    pub public_photo: bool,
+    /// The timers given to chats.
+    pub chat_timers: BTreeMap<i64, i32>,
     /// The server a test can slow down or let refuse.
     pub server: MockSettingsServer,
     /// What opened pages asked for again.
@@ -141,6 +150,14 @@ impl Default for MockSettingsBackend {
 }
 
 impl MockSettingsBackend {
+    /// Somebody at `device` typed the right code and no password.
+    #[cfg(test)]
+    pub(crate) fn set_incomplete_login(&mut self, device: &str) {
+        for session in &mut self.sessions {
+            session.incomplete |= session.device_model == device;
+        }
+    }
+
     /// Creates a pre-populated [`MockSettingsBackend`] using strictly fictional sample records.
     #[must_use]
     pub fn new() -> Self {
@@ -195,7 +212,7 @@ impl MockSettingsBackend {
                 is_group_or_channel: true,
             },
             PeerRef {
-                id: 3001,
+                id: MOCK_CHANNEL,
                 name: "Release Bulletin".to_owned(),
                 username: "release_bulletin".to_owned(),
                 subtitle: "1,240 subscribers".to_owned(),
@@ -230,6 +247,10 @@ impl MockSettingsBackend {
                     option: PrivacyOption::Contacts,
                     ..PrivacyRule::default()
                 },
+                PrivacyKey::NoPaidMessages => PrivacyRule {
+                    option: PrivacyOption::Nobody,
+                    ..PrivacyRule::default()
+                },
                 PrivacyKey::GroupsInvite => PrivacyRule {
                     option: PrivacyOption::Contacts,
                     ..PrivacyRule::default()
@@ -259,6 +280,7 @@ impl MockSettingsBackend {
                 active_time: "online".to_owned(),
                 accept_calls: true,
                 accept_secret_chats: true,
+                incomplete: false,
             },
             ActiveSession {
                 hash: 0xA1B2_C3D4_0001,
@@ -272,6 +294,7 @@ impl MockSettingsBackend {
                 active_time: "18 minutes ago".to_owned(),
                 accept_calls: true,
                 accept_secret_chats: true,
+                incomplete: false,
             },
             ActiveSession {
                 hash: 0xA1B2_C3D4_0002,
@@ -285,6 +308,7 @@ impl MockSettingsBackend {
                 active_time: "Yesterday at 19:40".to_owned(),
                 accept_calls: true,
                 accept_secret_chats: false,
+                incomplete: false,
             },
             ActiveSession {
                 hash: 0xA1B2_C3D4_0003,
@@ -298,6 +322,7 @@ impl MockSettingsBackend {
                 active_time: "3 days ago".to_owned(),
                 accept_calls: false,
                 accept_secret_chats: false,
+                incomplete: false,
             },
         ];
 
@@ -662,6 +687,9 @@ impl MockSettingsBackend {
             proxy_checks: Vec::new(),
             pending_reads: HashSet::new(),
             failed_reads: HashSet::new(),
+            premium: true,
+            public_photo: false,
+            chat_timers: BTreeMap::new(),
             server: MockSettingsServer::default(),
             asked_again: Arc::default(),
             web_authorizations: vec![
@@ -928,6 +956,42 @@ impl SettingsBackend for MockSettingsBackend {
 
     fn contacts(&self) -> Vec<PeerRef> {
         self.contacts.clone()
+    }
+
+    fn people_and_groups(&self) -> Vec<PeerRef> {
+        // The channel of the sample cannot be chosen.
+        let list = self.contacts.iter();
+        list.filter(|peer| peer.id != MOCK_CHANNEL)
+            .cloned()
+            .collect()
+    }
+
+    fn am_premium(&self) -> bool {
+        self.premium
+    }
+
+    fn message_prices(&self) -> MessagePrices {
+        MessagePrices {
+            available: true,
+            ..MessagePrices::default()
+        }
+    }
+
+    fn has_public_photo(&self) -> bool {
+        self.public_photo
+    }
+
+    fn remove_public_photo(&mut self) -> Result<(), String> {
+        self.server.refused()?;
+        self.public_photo = false;
+        Ok(())
+    }
+
+    fn set_chats_ttl(&mut self, peers: &[i64], seconds: i32) -> Result<(), String> {
+        self.server.refused()?;
+        self.chat_timers
+            .extend(peers.iter().map(|peer| (*peer, seconds)));
+        Ok(())
     }
 
     fn privacy_rules(&self) -> BTreeMap<PrivacyKey, PrivacyRule> {
@@ -1678,6 +1742,7 @@ impl SettingsBackend for MockSettingsBackend {
     }
 
     fn delete_passkey(&mut self, id: &str) -> Result<(), String> {
+        self.server.refused()?;
         let before = self.passkeys.len();
         self.passkeys.retain(|p| p.id != id);
         if self.passkeys.len() == before {

@@ -287,3 +287,130 @@ fn the_profile_header_paints_the_emoji_status() {
     let with_star = render(star, "tgb2972_profile_star.png");
     assert_eq!(count_in(&with_star, all, GREEN), 0);
 }
+
+/// Photos of peers of which [`FORUM`] has topics.
+struct PhotosWithForum;
+
+const FORUM: PeerId = PeerId::from_channel(9_729_800);
+
+impl UserpicImageSource for PhotosWithForum {
+    fn userpic(&self, peer_id: i64) -> Option<Arc<UserpicImage>> {
+        MagentaPhotos.userpic(peer_id)
+    }
+
+    fn is_rounded_square(&self, peer_id: i64) -> bool {
+        peer_id == FORUM.0
+    }
+}
+
+/// What the search finds looks like the chat list: the emoji status after the name, and a group
+/// with topics as a rounded square.
+#[test]
+fn found_chats_and_messages_have_the_status_and_the_shape_of_their_chat() {
+    use crate::dialogs::backend::{GlobalPeerResult, MessageSearchResult, SpecialRowKind};
+    use crate::dialogs::layout::{paint_global_peer_row, paint_message_search_row};
+    let _render = render_lock();
+    const LOADED: u64 = 9_729_704;
+    assert!(register_custom_emoji_asset(
+        LOADED.to_string(),
+        &green_asset()
+    ));
+    let person = base_row();
+    let peer = |id: PeerId, kind, title: &str, status| GlobalPeerResult {
+        peer_id: id,
+        kind,
+        title: title.to_owned(),
+        username: "found".to_owned(),
+        subtitle: "@found, 1 204 members".to_owned(),
+        color_index: 3,
+        verified: false,
+        premium: false,
+        emoji_status_id: status,
+    };
+    let message = |id: PeerId, kind, title: &str, status| MessageSearchResult {
+        peer_id: id,
+        kind,
+        special: SpecialRowKind::None,
+        peer_title: title.to_owned(),
+        color_index: 3,
+        msg_id: tg_app_core::stand_in::types::MsgId(5),
+        sender_name: Some("Ada".to_owned()),
+        text: "The kettle is on".to_owned(),
+        text_spoilers: Vec::new(),
+        time: MOCK_NOW,
+        send_state: tg_history::DialogSendState::None,
+        archived: false,
+        media_preview: None,
+        verified: false,
+        premium: false,
+        emoji_status_id: status,
+    };
+    let peers = [
+        peer(
+            person.peer_id,
+            DialogPeerKind::User,
+            "Ada Brightwater",
+            Some(LOADED),
+        ),
+        peer(FORUM, DialogPeerKind::Forum, "Weekend Hikers", None),
+    ];
+    let messages = [
+        message(
+            person.peer_id,
+            DialogPeerKind::User,
+            "Ada Brightwater",
+            Some(LOADED),
+        ),
+        message(FORUM, DialogPeerKind::Forum, "Weekend Hikers", None),
+    ];
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(ROW_W, ROW_H * 4.0))
+        .with_context_setup(|ctx| {
+            tg_ui::fonts::register_tdesktop_fonts(ctx);
+            install_userpic_source(ctx, Arc::new(PhotosWithForum));
+        })
+        .renderer(tg_test_support::serialized_wgpu_renderer())
+        .build_ui(move |ui| {
+            let palette = Palette::for_mode(ThemeMode::Day);
+            let colors = DialogColors::new(&palette);
+            let painter = ui.painter().clone();
+            let row = |i: usize| {
+                Rect::from_min_size(Pos2::new(0.0, i as f32 * ROW_H), Vec2::new(ROW_W, ROW_H))
+            };
+            for (i, peer) in peers.iter().enumerate() {
+                paint_global_peer_row(&painter, row(i), peer, false, false, &palette, &colors);
+            }
+            for (i, message) in messages.iter().enumerate() {
+                paint_message_search_row(
+                    &painter,
+                    row(i + 2),
+                    message,
+                    "kettle",
+                    MOCK_NOW,
+                    false,
+                    false,
+                    &palette,
+                    &colors,
+                );
+            }
+        });
+    harness.run_steps(3);
+    let image = harness.render().expect("render rows");
+    save(&image, "search_rows.png");
+
+    let left = st::default_dialog_row.padding.left.0 as f32;
+    let top = st::default_dialog_row.padding.top.0 as f32;
+    let corner = |row: usize| {
+        let at = (left + 6.0, row as f32 * ROW_H + top + 6.0);
+        *image.get_pixel(at.0 as u32, at.1 as u32)
+    };
+    for row in [0, 2] {
+        assert!(
+            count_in(&image, name_line(row), GREEN) >= 300,
+            "the status in row {row}"
+        );
+        assert!(!is_near(&corner(row), MAGENTA), "a person is a circle");
+        assert_eq!(count_in(&image, name_line(row + 1), GREEN), 0);
+        assert!(is_near(&corner(row + 1), MAGENTA), "a rounded square");
+    }
+}

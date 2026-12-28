@@ -33,7 +33,18 @@ pub struct UserpicImage {
 pub trait UserpicImageSource: Send + Sync {
     /// Returns `peer_id`'s loaded userpic, starting its download if needed.
     fn userpic(&self, peer_id: i64) -> Option<Arc<UserpicImage>>;
+
+    /// Whether `peer_id` is a group with topics or a community: its userpic is a rounded square
+    /// (`PeerData::userpicShape`, `Ui::PeerUserpicShape::Forum`).
+    fn is_rounded_square(&self, peer_id: i64) -> bool {
+        let _ = peer_id;
+        false
+    }
 }
+
+/// Corner radius of a rounded square userpic per pixel of its size
+/// (`Ui::ForumUserpicRadiusMultiplier()`).
+pub const FORUM_USERPIC_RADIUS_MULTIPLIER: f32 = 0.3;
 
 #[derive(Clone)]
 struct SourceSlot(Arc<dyn UserpicImageSource>);
@@ -97,7 +108,30 @@ pub fn userpic_image(ctx: &Context, peer_id: i64) -> Option<Arc<UserpicImage>> {
     source.0.userpic(peer_id)
 }
 
-/// Paints `peer_id`'s photo userpic as a circle filling `rect`.
+/// The corner radius of `peer_id`'s userpic of `size` pixels; `None`: it is a circle
+/// (`PeerData::userpicShape`).
+#[must_use]
+pub fn userpic_corner(ctx: &Context, peer_id: i64, size: f32) -> Option<f32> {
+    if peer_id == 0 {
+        return None;
+    }
+    let source = ctx.data(|d| d.get_temp::<SourceSlot>(source_id()))?;
+    source
+        .0
+        .is_rounded_square(peer_id)
+        .then_some(size * FORUM_USERPIC_RADIUS_MULTIPLIER)
+}
+
+/// Paints `peer_id`'s photo userpic filling `rect` in the shape of the peer
+/// (`PeerData::paintUserpic` with `PeerUserpicShape::Auto`). Returns `false` like
+/// [`paint_userpic_image`].
+pub fn paint_userpic_image_in_shape(painter: &Painter, rect: Rect, peer_id: i64) -> bool {
+    let corner = userpic_corner(painter.ctx(), peer_id, rect.width());
+    paint_userpic_image_shaped(painter, rect, peer_id, corner)
+}
+
+/// Paints `peer_id`'s photo userpic as a circle filling `rect`, also when the peer has another
+/// shape (stories, group calls: `forceCircle`).
 ///
 /// The photo is scaled to the exact pixel size of `rect` at the painter's pixels-per-point and
 /// masked there, once per size, so the circle's edge is antialiased on the real pixel grid

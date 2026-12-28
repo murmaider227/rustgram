@@ -5,6 +5,7 @@
 //! `Telegram/SourceFiles/chat_helpers/gifs_list_widget.cpp`, and `layout/layout_mosaic.cpp`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Pos2, Rect, ScrollArea, Sense,
@@ -15,7 +16,7 @@ use tg_emoji::EmojiTextureCache;
 use tg_lang::tr;
 use tg_ui::tg_style::st;
 
-use crate::chat_helpers::backend::{ChatHelpersBackend, GifItem};
+use crate::chat_helpers::backend::{ChatHelpersBackend, GifCategory, GifItem};
 use crate::chat_helpers::emoji_list_widget::{
     EMOJI_FOOTER_HEIGHT, EMOJI_MOOD_GROUPS, MoodIconCache, footer_slot_rect,
     list_rect_below_search, paint_footer_background, paint_footer_icon, paint_footer_selection,
@@ -138,6 +139,10 @@ pub struct GifsListWidget {
     mood_icons: MoodIconCache,
     focused_index: Option<usize>,
     textures: HashMap<DocumentId, GifTextureSlot>,
+    /// What was read last, see [`Self::refresh`].
+    read: Option<Arc<GifsRead>>,
+    #[cfg(test)]
+    reads: usize,
 }
 
 impl std::fmt::Debug for GifsListWidget {
@@ -151,6 +156,17 @@ impl std::fmt::Debug for GifsListWidget {
     }
 }
 
+/// See [`GifsListWidget::refresh`].
+#[derive(Debug)]
+struct GifsRead {
+    version: u64,
+    at: f64,
+    /// The query and the category.
+    shown: (String, String),
+    items: Vec<GifItem>,
+    categories: Vec<GifCategory>,
+}
+
 impl Default for GifsListWidget {
     fn default() -> Self {
         Self::new()
@@ -158,6 +174,11 @@ impl Default for GifsListWidget {
 }
 
 impl GifsListWidget {
+    #[cfg(test)]
+    pub(super) const fn reads(&self) -> usize {
+        self.reads
+    }
+
     /// Creates a new [`GifsListWidget`] starting on the Saved/Recent GIFs category.
     #[must_use]
     pub fn new() -> Self {
@@ -169,7 +190,43 @@ impl GifsListWidget {
             mood_icons: MoodIconCache::default(),
             focused_index: None,
             textures: HashMap::new(),
+            read: None,
+            #[cfg(test)]
+            reads: 0,
         }
+    }
+
+    /// [`Self::current_items`] and the footer, read again when something changed, after a click or
+    /// a key, and once a second (`GifsListWidget::refreshSavedGifs` runs on a change).
+    fn refresh(&mut self, ui: &Ui, backend: &dyn ChatHelpersBackend) -> Arc<GifsRead> {
+        let (time, touched) = ui.input(|i| {
+            let key = |event: &egui::Event| matches!(event, egui::Event::Key { pressed: true, .. });
+            let touched = i.pointer.any_released() || i.events.iter().any(key);
+            (i.time, touched)
+        });
+        let version = backend.stickers_version();
+        let shown = (self.effective_query(), self.active_category_id.clone());
+        if let Some(read) = &self.read
+            && !touched
+            && read.version == version
+            && read.shown == shown
+            && (0.0..1.0).contains(&(time - read.at))
+        {
+            return Arc::clone(read);
+        }
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        let read = Arc::new(GifsRead {
+            version,
+            at: time,
+            shown,
+            items: self.current_items(backend),
+            categories: backend.gif_categories(),
+        });
+        self.read = Some(Arc::clone(&read));
+        read
     }
 
     /// Returns the active GIF search query.
@@ -350,7 +407,8 @@ impl GifsListWidget {
                 self.set_active_group(next);
             }
 
-            let items = self.current_items(backend);
+            let read = self.refresh(ui, backend);
+            let items = &read.items;
 
             // 2. Scrollable mosaic grid.
             let scroll_rect = list_rect_below_search(body_rect, &search);
@@ -394,7 +452,7 @@ impl GifsListWidget {
 
                             let avail_w = ui.available_width().max(120.0);
                             let (tiles, total_h) =
-                                layout_mosaic_rows(&items, avail_w, MOSAIC_TARGET_ROW_HEIGHT);
+                                layout_mosaic_rows(items, avail_w, MOSAIC_TARGET_ROW_HEIGHT);
                             let (grid_rect, _) = ui.allocate_exact_size(
                                 Vec2::new(avail_w, total_h.max(60.0)),
                                 Sense::hover(),
@@ -569,8 +627,8 @@ impl GifsListWidget {
         });
 
         // 3. Bottom category footer.
-        let categories = backend.gif_categories();
-        self.paint_footer(ui, footer_rect, &categories, emoji_cache, palette);
+        let read = self.refresh(ui, backend);
+        self.paint_footer(ui, footer_rect, &read.categories, emoji_cache, palette);
 
         if any_visible {
             ui.ctx()

@@ -21,6 +21,13 @@ use crate::history::sections_model::CopiedRichText;
 /// Context menu id of "Copy Selected Text" / "Copy Selected as Text".
 pub const MENU_ID_COPY_SELECTED: &str = "copy_selected";
 
+/// Context menu ids of "Forward Selected", "Delete Selected" and "Clear Selection".
+pub const MENU_ID_FORWARD_SELECTED: &str = "forward_selected";
+/// See [`MENU_ID_FORWARD_SELECTED`].
+pub const MENU_ID_DELETE_SELECTED: &str = "delete_selected";
+/// See [`MENU_ID_FORWARD_SELECTED`].
+pub const MENU_ID_CLEAR_SELECTION: &str = "clear_selection";
+
 /// `kSelectedCopyReplyPreviewLimit` (`history_item_text.cpp`).
 const REPLY_PREVIEW_LIMIT: usize = 64;
 
@@ -34,6 +41,8 @@ pub enum UponSelected {
     Text,
     /// Over selected messages (`isUponSelected > 1`).
     Items,
+    /// Messages are selected, and the menu opened over another one (`isUponSelected == -2`).
+    Beside,
 }
 
 /// What a copy of the current selection puts on the clipboard.
@@ -231,6 +240,9 @@ pub fn apply_upon_selected(items: &mut Vec<MenuItem>, upon: UponSelected) {
         return;
     }
     items.retain(|item| !matches!(item, MenuItem::Action { id, .. } if id == "copy_text"));
+    if upon == UponSelected::Beside {
+        return;
+    }
     let label = if upon == UponSelected::Items {
         tg_lang::tr::lng_context_copy_selected_items()
     } else {
@@ -243,6 +255,46 @@ pub fn apply_upon_selected(items: &mut Vec<MenuItem>, upon: UponSelected) {
         })
         .map_or(0, |i| i + 1);
     items.insert(after_reply, MenuItem::action(MENU_ID_COPY_SELECTED, label));
+}
+
+/// Whether the menu has the action `name`.
+pub(super) fn has_action(items: &[MenuItem], name: &str) -> bool {
+    let is = |item: &MenuItem| matches!(item, MenuItem::Action { id, .. } if id == name);
+    items.iter().any(is)
+}
+
+/// The menu while messages are selected (`HistoryInner::showContextMenu` with `isUponSelected` 2
+/// and -2): what it does to messages it does to the selected ones, never to the one, or the
+/// album, under the pointer.
+pub(super) fn menu_of_selected(
+    items: &mut Vec<MenuItem>,
+    upon: UponSelected,
+    can_forward: bool,
+    can_delete: bool,
+) {
+    let over = upon == UponSelected::Items;
+    items.retain(|item| match item {
+        MenuItem::Action { id, .. } => match id.as_str() {
+            "reply" | "reply_quote" => true,
+            MENU_ID_COPY_SELECTED | "moderate" => over,
+            "select" => !over,
+            _ => false,
+        },
+        _ => false,
+    });
+    if !over {
+        return;
+    }
+    if can_forward {
+        let label = tg_lang::tr::lng_context_forward_selected();
+        items.push(MenuItem::action(MENU_ID_FORWARD_SELECTED, label));
+    }
+    if can_delete {
+        let label = tg_lang::tr::lng_context_delete_selected();
+        items.push(MenuItem::action(MENU_ID_DELETE_SELECTED, label));
+    }
+    let label = tg_lang::tr::lng_context_clear_selection();
+    items.push(MenuItem::action(MENU_ID_CLEAR_SELECTION, label));
 }
 
 #[cfg(test)]

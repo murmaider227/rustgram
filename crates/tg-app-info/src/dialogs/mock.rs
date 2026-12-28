@@ -1143,6 +1143,7 @@ fn build_global_peers() -> Vec<GlobalPeerResult> {
             color_index: 0,
             verified: true,
             premium: false,
+            emoji_status_id: None,
         },
         GlobalPeerResult {
             peer_id: PeerId::from_channel(90_002),
@@ -1153,6 +1154,7 @@ fn build_global_peers() -> Vec<GlobalPeerResult> {
             color_index: 5,
             verified: true,
             premium: false,
+            emoji_status_id: None,
         },
         GlobalPeerResult {
             peer_id: PeerId::from_user(90_003),
@@ -1163,6 +1165,7 @@ fn build_global_peers() -> Vec<GlobalPeerResult> {
             color_index: 2,
             verified: true,
             premium: false,
+            emoji_status_id: None,
         },
         GlobalPeerResult {
             peer_id: PeerId::from_chat(90_004),
@@ -1173,6 +1176,7 @@ fn build_global_peers() -> Vec<GlobalPeerResult> {
             color_index: 3,
             verified: false,
             premium: false,
+            emoji_status_id: None,
         },
         GlobalPeerResult {
             peer_id: PeerId::from_channel(90_005),
@@ -1183,6 +1187,7 @@ fn build_global_peers() -> Vec<GlobalPeerResult> {
             color_index: 4,
             verified: false,
             premium: false,
+            emoji_status_id: None,
         },
         GlobalPeerResult {
             peer_id: PeerId::from_user(90_006),
@@ -1193,6 +1198,7 @@ fn build_global_peers() -> Vec<GlobalPeerResult> {
             color_index: 6,
             verified: false,
             premium: false,
+            emoji_status_id: None,
         },
     ]
 }
@@ -1215,6 +1221,9 @@ fn build_message_corpus(dialogs: &[DialogItem]) -> Vec<MessageSearchResult> {
                 send_state: d.send_state,
                 archived: d.archived,
                 media_preview: d.media_preview.clone(),
+                verified: false,
+                premium: false,
+                emoji_status_id: None,
             });
         }
     }
@@ -1280,6 +1289,9 @@ fn build_message_corpus(dialogs: &[DialogItem]) -> Vec<MessageSearchResult> {
             send_state: DialogSendState::None,
             archived: false,
             media_preview: None,
+            verified: false,
+            premium: false,
+            emoji_status_id: None,
         });
     }
     out.sort_by(|a, b| {

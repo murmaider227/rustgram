@@ -309,6 +309,13 @@ fn extract_story_updates_from_tl(
     }
 }
 
+/// Gives the store what the session knows of a peer. That somebody without a chat was among the
+/// active stories (`UserDataFlag::StoriesCorrespondent`) is known to the store alone.
+fn set_meta(store: &mut StoriesStore, peer: DataPeerId, mut meta: PeerStoryMeta) {
+    meta.stories_correspondent |= store.peer_meta(peer).stories_correspondent;
+    store.set_peer_meta(peer, meta);
+}
+
 impl LiveSession {
     /// Ensures per-session stories state is initialized.
     ///
@@ -1399,19 +1406,16 @@ impl LiveSession {
         store: &mut StoriesStore,
         users: &[tl_enums::User],
         chats: &[tl_enums::Chat],
-        force_hidden: bool,
     ) {
         if users.is_empty() && chats.is_empty() {
             return;
         }
         let mut peer_ids = Vec::with_capacity(users.len() + chats.len());
-        let mut tl_hidden = HashMap::new();
         for u in users {
             match u {
                 tl_enums::User::User(user) => {
                     let pid = DataPeerId::from_user(tg_data::UserId::from_tl(user.id));
                     peer_ids.push(pid);
-                    tl_hidden.insert(pid, user.stories_hidden || force_hidden);
                 }
                 tl_enums::User::Empty(e) => {
                     peer_ids.push(DataPeerId::from_user(tg_data::UserId::from_tl(e.id)));
@@ -1423,7 +1427,6 @@ impl LiveSession {
                 tl_enums::Chat::Channel(ch) => {
                     let pid = DataPeerId::from_channel(tg_data::ChannelId::from_tl(ch.id));
                     peer_ids.push(pid);
-                    tl_hidden.insert(pid, ch.stories_hidden || force_hidden);
                 }
                 tl_enums::Chat::ChannelForbidden(ch) => {
                     peer_ids.push(DataPeerId::from_channel(tg_data::ChannelId::from_tl(ch.id)));
@@ -1445,16 +1448,9 @@ impl LiveSession {
             apply_tl_users_and_chats(s, users, chats);
             let mut out = Vec::with_capacity(peer_ids.len());
             for pid in peer_ids {
-                if let Some(peer) = s.peer_mut(pid) {
-                    if let Some(&hidden) = tl_hidden.get(&pid) {
-                        match peer {
-                            Peer::User(u) => u.flags.set(UserFlags::STORIES_HIDDEN, hidden),
-                            Peer::Channel(ch) => {
-                                ch.flags.set(ChannelFlags::STORIES_HIDDEN, hidden);
-                            }
-                            Peer::Chat(_) => {}
-                        }
-                    }
+                // `apply_tl_users_and_chats` took the "hidden" sign, and left it as it was for
+                // those the server sent without it (`min`, `stories_hidden_min`).
+                if let Some(peer) = s.peer(pid) {
                     out.push((pid, PeerStoryMeta::from_peer(peer)));
                 }
             }
@@ -1462,7 +1458,7 @@ impl LiveSession {
         });
 
         for (pid, meta) in metas {
-            store.set_peer_meta(pid, meta);
+            set_meta(store, pid, meta);
         }
     }
 
@@ -1474,7 +1470,7 @@ impl LiveSession {
                 .collect()
         });
         for (pid, meta) in metas {
-            store.set_peer_meta(pid, meta);
+            set_meta(store, pid, meta);
         }
     }
 
@@ -1485,7 +1481,7 @@ impl LiveSession {
         now_secs: TimeId,
     ) {
         let (users, chats, story_updates) = extract_story_updates_from_tl(updates);
-        self.apply_users_chats_and_sync_store(store, &users, &chats, false);
+        self.apply_users_chats_and_sync_store(store, &users, &chats);
         for upd in &story_updates {
             store.apply_tl_update(upd, now_secs);
             if let tl_enums::Update::Story(u) = upd {
@@ -1631,7 +1627,6 @@ impl StoriesBackend for LiveSession {
                                         store,
                                         &data.users,
                                         &data.chats,
-                                        hidden,
                                     );
                                 }
                                 store.apply_tl_all_stories(list, &all, now_secs);
@@ -1655,9 +1650,7 @@ impl StoriesBackend for LiveSession {
                             live.apply_users_chats_and_sync_store(
                                 store,
                                 &resp.users,
-                                &resp.chats,
-                                false,
-                            );
+                                &resp.chats);
                             store.apply_tl_peer_stories(
                                 &resp.stories,
                                 ParseSource::DirectRequest,
@@ -1684,9 +1677,7 @@ impl StoriesBackend for LiveSession {
                             live.apply_users_chats_and_sync_store(
                                 store,
                                 &inner.users,
-                                &inner.chats,
-                                false,
-                            );
+                                &inner.chats);
                             let ctx = store.peer_meta(peer_id).ctx;
                             let mut page = stories_page_from_tl(peer_id, ctx, &resp, now_secs);
                             live.keep_new_reactions(store, &mut page.items);
@@ -1795,9 +1786,7 @@ impl StoriesBackend for LiveSession {
                             live.apply_users_chats_and_sync_store(
                                 store,
                                 &inner.users,
-                                &inner.chats,
-                                false,
-                            );
+                                &inner.chats);
                             let parsed = story_views_list_from_tl(&resp, now_secs, |pid| {
                                 store.peer_meta(pid).ctx
                             });
@@ -1852,9 +1841,7 @@ store.fail_views_request();
                             live.apply_users_chats_and_sync_store(
                                 store,
                                 &inner.users,
-                                &inner.chats,
-                                false,
-                            );
+                                &inner.chats);
                             let parsed = story_reactions_list_from_tl(&resp, now_secs, |pid| {
                                 store.peer_meta(pid).ctx
                             });
@@ -1883,7 +1870,7 @@ store.fail_views_request();
                     };
                     self.ask_stories(store, now_secs, None, build_get_stories_views(input_peer, ids.clone()), move |live, store, _, answer| match answer {
                         Ok(tl_enums::stories::StoryViews::StoryViews(resp)) => {
-                            live.apply_users_chats_and_sync_store(store, &resp.users, &[], false);
+                            live.apply_users_chats_and_sync_store(store, &resp.users, &[]);
                             let is_channel = store.peer_meta(peer_id).ctx.is_channel;
                             for (sid, tl_views) in ids.into_iter().zip(resp.views.iter()) {
                                 let full_id = FullStoryId::new(peer_id, sid);
@@ -1923,9 +1910,7 @@ store.fail_views_request();
                             live.apply_users_chats_and_sync_store(
                                 store,
                                 &inner.users,
-                                &inner.chats,
-                                false,
-                            );
+                                &inner.chats);
                             store.apply_tl_album_stories(
                                 peer_id,
                                 album_id,

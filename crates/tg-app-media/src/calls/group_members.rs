@@ -15,8 +15,9 @@ use crate::calls::backend::{GroupCallSnapshot, GroupMemberView};
 use crate::calls::format::format_volume_percent;
 use crate::calls::strings;
 use crate::calls::theme::{
-    CallPalette, paint_audio_blob, paint_avatar, paint_camera_icon, paint_hand_icon,
-    paint_invited_or_calling_icon, paint_mic_icon, paint_screen_share_icon, with_alpha,
+    CallPalette, paint_audio_blob, paint_camera_icon, paint_hand_icon,
+    paint_invited_or_calling_icon, paint_mic_icon, paint_peer_avatar, paint_screen_share_icon,
+    with_alpha,
 };
 use tg_app_core::stand_in::types::PeerId;
 
@@ -417,14 +418,7 @@ impl GroupMembersPanelState {
         }
 
         let scaled_r = base_r * indicator.userpic_scale();
-        paint_avatar(
-            painter,
-            avatar_center,
-            scaled_r,
-            member.peer.avatar_color,
-            &member.peer.initials,
-            13.0,
-        );
+        paint_peer_avatar(painter, avatar_center, scaled_r, &member.peer, 13.0);
 
         // Name + self badge + media badges.
         let text_left = rect.left() + 56.0;

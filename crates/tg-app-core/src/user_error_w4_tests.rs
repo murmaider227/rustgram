@@ -99,7 +99,7 @@ fn limit_errors_open_their_limit_boxes() {
 
 #[test]
 fn limit_box_content_follows_simple_limit_box() {
-    let free = limit_box_content(LimitBoxKind::FilterChats, false);
+    let free = limit_box_content(LimitBoxKind::FilterChats, false, true);
     assert_eq!(free.title, tr::lng_filter_chats_limit_title());
     assert_eq!(
         free.increase_ref.as_deref(),
@@ -109,11 +109,11 @@ fn limit_box_content_follows_simple_limit_box() {
     let free_bold = bold(&free.text);
     assert_eq!(free_bold[..2], ["100".to_owned(), "200".to_owned()]);
 
-    let premium = limit_box_content(LimitBoxKind::FilterChats, true);
+    let premium = limit_box_content(LimitBoxKind::FilterChats, true, true);
     assert_eq!(premium.increase_ref, None, "Premium gets a single OK");
     assert_eq!(bold(&premium.text), vec!["200".to_owned()]);
 
-    let channels = limit_box_content(LimitBoxKind::Channels, true);
+    let channels = limit_box_content(LimitBoxKind::Channels, true, true);
     assert_eq!(
         channels.text.text,
         format!(
@@ -124,14 +124,35 @@ fn limit_box_content_follows_simple_limit_box() {
         .replace("**", "")
     );
     assert_eq!(
-        limit_box_content(LimitBoxKind::FilterLinks, false)
+        limit_box_content(LimitBoxKind::FilterLinks, false, true)
             .increase_ref
             .as_deref(),
         Some("double_limits__chatlist_invites")
     );
     assert_eq!(
-        limit_box_content(LimitBoxKind::ShareableFilters, false).title,
+        limit_box_content(LimitBoxKind::ShareableFilters, false, true).title,
         tr::lng_filter_shared_limit_title()
+    );
+}
+
+/// `SimpleLimitBox` with `!premiumPossible`: the limit of the account and an "OK".
+#[test]
+fn limit_boxes_do_not_name_premium_where_it_is_not_sold() {
+    for (kind, limit) in [
+        (LimitBoxKind::FilterChats, "100"),
+        (LimitBoxKind::ShareableFilters, "2"),
+        (LimitBoxKind::FilterLinks, "3"),
+    ] {
+        let content = limit_box_content(kind, false, false);
+        assert_eq!(content.increase_ref, None);
+        assert_eq!(bold(&content.text), [limit]);
+    }
+    let channels = limit_box_content(LimitBoxKind::Channels, false, false);
+    let last = tr::lng_channels_limit2_final().replace("**", "");
+    assert!(
+        channels.text.text.ends_with(&last),
+        "{}",
+        channels.text.text
     );
 }
 

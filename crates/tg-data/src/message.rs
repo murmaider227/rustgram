@@ -166,6 +166,10 @@ bitflags! {
         const SAFE              = 1 << 3;
         /// Sponsored preview.
         const SPONSORED         = 1 << 4;
+        /// The page can show a large picture (`webPage.has_large_media`).
+        const HAS_LARGE_MEDIA   = 1 << 5;
+        /// The page has an Instant View (`webPage.cached_page`).
+        const HAS_IV            = 1 << 6;
     }
 }
 
@@ -365,13 +369,62 @@ pub struct WebPageData {
     /// `photo` is the cover of `document` (`webPage.video_cover_photo`,
     /// `WebPageData::photoIsVideoCover`).
     pub photo_is_video_cover: bool,
+    /// Length of the page's video in seconds (`webPage.duration`), 0 when not known.
+    pub duration: u32,
     /// Display flags.
     pub flags: MediaWebPageFlags,
+    /// When the server is asked again for a page it is still preparing (`pendingTill`). 0: the
+    /// page is ready, or it was given up (`failed`).
+    pub pending_till: TimeId,
 }
 
 impl WebPageData {
     /// [`Self::kind`] of a page the server is still preparing (`webPagePending`).
     pub const KIND_PENDING: &'static str = "pending";
+
+    /// The flags that are of the page. The others are of the message that shows it.
+    const OWN_FLAGS: MediaWebPageFlags =
+        MediaWebPageFlags::HAS_LARGE_MEDIA.union(MediaWebPageFlags::HAS_IV);
+
+    /// The server gave no page in its time (`WebPageData::failed`).
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.is_pending() && self.pending_till == 0
+    }
+
+    /// Takes over what the server says about the page. How this message shows it stays.
+    pub(crate) fn take_page(&mut self, page: &Self) {
+        let flags = (self.flags - Self::OWN_FLAGS) | (page.flags & Self::OWN_FLAGS);
+        self.clone_from(page);
+        self.flags = flags;
+    }
+
+    /// The page without what one message says about it.
+    pub(crate) fn of_page(&self) -> Self {
+        let mut page = self.clone();
+        page.flags &= Self::OWN_FLAGS;
+        page
+    }
+
+    /// Whether both show the same (the comparison in `WebPageData::applyChanges`). References to
+    /// files change with every answer and are not compared.
+    pub(crate) fn shows_same(&self, other: &Self) -> bool {
+        let photo = |page: &Self| page.photo.as_ref().map(|photo| photo.id);
+        let document = |page: &Self| page.document.as_ref().map(|document| document.id);
+        self.kind == other.kind
+            && self.url == other.url
+            && self.display_url == other.display_url
+            && self.site_name == other.site_name
+            && self.title == other.title
+            && self.description == other.description
+            && self.author == other.author
+            && photo(self) == photo(other)
+            && document(self) == document(other)
+            && self.photo_is_video_cover == other.photo_is_video_cover
+            && self.duration == other.duration
+            && self.pending_till == other.pending_till
+            && (self.flags & Self::OWN_FLAGS) == (other.flags & Self::OWN_FLAGS)
+    }
 
     /// `WebPageData::pendingTill != 0`: the server is still preparing the page, so nothing is
     /// drawn for it (`HistoryView::WebPage::countOptimalSize` returns an empty size).
@@ -2116,6 +2169,9 @@ pub struct Message {
     pub schedule_repeat_period: Option<TimeId>,
     /// Visual message effect ID.
     pub effect_id: Option<EffectId>,
+    /// It is being sent without a link preview (`WebPageDraft::removed`): refused, it returns to the
+    /// field so.
+    pub preview_removed: bool,
     /// Business quick-reply shortcut ID.
     pub shortcut_id: Option<BusinessShortcutId>,
     /// Telegram Stars paid to send this message.
@@ -2167,6 +2223,7 @@ impl Message {
             ttl_period: None,
             schedule_repeat_period: None,
             effect_id: None,
+            preview_removed: false,
             shortcut_id: None,
             paid_message_stars: None,
             reply_markup: None,
@@ -2210,6 +2267,7 @@ impl Message {
             ttl_period: None,
             schedule_repeat_period: None,
             effect_id: None,
+            preview_removed: false,
             shortcut_id: None,
             paid_message_stars: None,
             reply_markup: None,
@@ -2336,6 +2394,14 @@ impl Message {
     #[inline]
     pub const fn mentions_me(&self) -> bool {
         self.flags.contains(MessageFlags::MENTIONS_ME)
+    }
+
+    /// Whether the current user is mentioned and has not seen it (`HistoryItem::isUnreadMention`).
+    #[inline]
+    pub const fn has_unread_mention(&self) -> bool {
+        self.mentions_me()
+            && !self.is_outgoing()
+            && self.flags.contains(MessageFlags::MEDIA_IS_UNREAD)
     }
 
     /// Returns `true` if this message has unread reactions.

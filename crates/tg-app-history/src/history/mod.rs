@@ -8,6 +8,7 @@
 //! `Telegram/SourceFiles/history/view/controls/history_view_compose_controls.cpp`.
 
 pub use tg_app_core::history::backend;
+mod album;
 pub mod bars;
 pub mod birthday_cake;
 pub mod bubble;
@@ -22,14 +23,17 @@ pub mod copy_selection;
 pub mod delete_box;
 mod delete_collapse;
 mod delete_dissolve;
+pub mod draft_options;
 mod draw_reply;
 pub mod edit_caption;
 pub mod emoji_interactions;
 mod entity_clicks;
 pub mod factcheck;
+mod field_bar;
 pub mod inline_media;
 pub mod inner;
 pub mod large_emoji;
+mod link_preview;
 pub mod marking_read;
 pub mod media;
 pub mod message_text_state;
@@ -42,6 +46,7 @@ pub mod paint_cache;
 pub mod peer_menu;
 pub mod photo_frame;
 pub mod pull_to_next_channel;
+mod pull_to_next_topic;
 pub mod quick_action;
 pub mod reaction_buttons;
 mod read_gate;
@@ -57,6 +62,7 @@ pub mod streamed_drafts;
 pub mod suggestion_cards;
 pub mod summary_header;
 pub mod text_bridge;
+mod timestamps;
 pub use tg_app_core::history::theme;
 mod bot_waits;
 mod box_questions;
@@ -97,13 +103,16 @@ mod sections_screenshot;
 mod sections_tests;
 #[cfg(test)]
 mod snap_w7_delete;
-// GPU render snapshots: Windows only (the Linux runner has no adapter).
-#[cfg(all(test, windows))]
+// Compiled everywhere, so that a changed call is seen on every system; its pictures are compared
+// on Windows only (the Linux runner has no adapter).
+#[cfg(test)]
 mod snap_w9_chatui;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_album_tile_media;
+#[cfg(test)]
+mod tests_albums;
 #[cfg(test)]
 mod tests_alpha2_bubble_media;
 #[cfg(test)]
@@ -123,6 +132,8 @@ mod tests_chat_search_snap;
 #[cfg(test)]
 mod tests_dead_ends;
 #[cfg(test)]
+mod tests_draft_options;
+#[cfg(test)]
 mod tests_editors;
 #[cfg(test)]
 mod tests_emoji_status_snap;
@@ -136,6 +147,8 @@ mod tests_hostile_entities;
 mod tests_join;
 #[cfg(test)]
 mod tests_large_emoji_snap;
+#[cfg(test)]
+mod tests_link_preview;
 #[cfg(test)]
 mod tests_lists_review;
 #[cfg(test)]
@@ -169,7 +182,11 @@ mod tests_reaction_flight;
 #[cfg(test)]
 mod tests_reactions_row_snap;
 #[cfg(test)]
+mod tests_reply_links;
+#[cfg(test)]
 mod tests_report_reaction;
+#[cfg(test)]
+mod tests_round_plate;
 #[cfg(test)]
 mod tests_round_video;
 #[cfg(test)]
@@ -183,11 +200,15 @@ mod tests_sec3a;
 #[cfg(test)]
 mod tests_send_box;
 #[cfg(test)]
+mod tests_send_still;
+#[cfg(test)]
 mod tests_service_snap;
 #[cfg(test)]
 mod tests_shortcuts;
 #[cfg(test)]
 mod tests_silent_server;
+#[cfg(test)]
+mod tests_single_emoji;
 #[cfg(test)]
 mod tests_slow_boxes;
 #[cfg(test)]
@@ -205,9 +226,13 @@ mod tests_tgb3012_name_colors;
 #[cfg(test)]
 mod tests_tgb3161_corner_buttons;
 #[cfg(test)]
+mod tests_timestamps;
+#[cfg(test)]
 mod tests_topic_icons;
 #[cfg(test)]
 mod tests_transcribe_failure_snap;
+#[cfg(test)]
+mod tests_transfers;
 #[cfg(test)]
 mod tests_unsent;
 #[cfg(test)]
@@ -376,6 +401,7 @@ struct PendingForwardDraft {
     target_peer: PeerId,
     from_peer: PeerId,
     msg_ids: Vec<MsgId>,
+    options: ForwardOptions,
     summary: String,
 }
 
@@ -406,6 +432,8 @@ pub enum HistoryAction {
         from_peer: PeerId,
         /// The messages.
         msg_ids: Vec<MsgId>,
+        /// What they say about their senders.
+        options: ForwardOptions,
     },
     /// Open the comments of a post in the main window (from a separate chat window).
     OpenSection(HistorySectionKind),
@@ -451,6 +479,17 @@ pub enum HistoryAction {
         /// Optional index inside a grouped album.
         album_index: Option<usize>,
     },
+    /// A click on a time in a text: show the video of this message from there.
+    OpenVideoAt {
+        /// Peer owning the message.
+        peer_id: PeerId,
+        /// Message identifier.
+        msg_id: MsgId,
+        /// Milliseconds from the start.
+        position_ms: i64,
+    },
+    /// A click on `#tag@channel`: search the tag in that channel.
+    SearchTag(String),
     /// User clicked a link or mention/bot command URL in a message.
     OpenLink(String),
     /// User clicked a hidden `messageEntityTextUrl` link or sandboxed widget external link
@@ -660,6 +699,8 @@ pub struct HistoryWidget {
     subsection_tabs: SubsectionTabsWidget,
     self_forwards_tagger: SelfForwardsTaggerState,
     schedule_box: Option<ScheduleBoxState>,
+    /// The options of what is above the field.
+    draft_options: Option<Box<draft_options::DraftOptionsBox>>,
     poll_box: Option<CreatePollBoxState>,
     location_box: Option<LocationPickerBoxState>,
     contact_box: Option<ShareContactBoxState>,
@@ -700,6 +741,15 @@ pub struct HistoryWidget {
     seen_by_modal: Option<read_receipts::SeenByModalWidget>,
     unread_things: unread_things::HistoryUnreadThingsWidget,
     pull_next_channel: pull_to_next_channel::PullToNextChannelWidget,
+    /// See [`Self::set_one_column`].
+    one_column: bool,
+    /// The topic the pull in a topic leads to, looked for when it began.
+    pull_topic: Option<(
+        (PeerId, MsgId),
+        Option<tg_app_core::history::sections_model::ForumTopic>,
+    )>,
+    /// Icons of topics the pull leads to.
+    pull_topic_icons: tg_emoji::EmojiTextureCache,
     next_unread_channel: Option<pull_to_next_channel::NextUnreadChannelHint>,
     poll_voters_modal: Option<PollVotersWidget>,
     /// Whether `HistoryWidget` paints its own top `AudioPlayerBar` (true standalone;
@@ -785,6 +835,8 @@ pub struct HistoryWidget {
     reaction_flight: Option<ReactionFlight>,
     /// The text message flying from the field into the list (`MessageSendingTextFlight`).
     send_flight: Option<send_flight::SendFlight>,
+    /// A search for a chat that is not shown yet ([`Self::search_on_open`]).
+    search_when_open: Option<(PeerId, String)>,
     effects_chat_enabled: bool,
     effects_reactions_enabled: bool,
     effects_emoji_enabled: bool,
@@ -930,6 +982,7 @@ impl HistoryWidget {
             subsection_tabs: SubsectionTabsWidget::new(),
             self_forwards_tagger: SelfForwardsTaggerState::default(),
             schedule_box: None,
+            draft_options: None,
             poll_box: None,
             location_box: None,
             contact_box: None,
@@ -961,6 +1014,9 @@ impl HistoryWidget {
             seen_by_modal: None,
             unread_things: unread_things::HistoryUnreadThingsWidget::new(),
             pull_next_channel: pull_to_next_channel::PullToNextChannelWidget::new(),
+            one_column: false,
+            pull_topic: None,
+            pull_topic_icons: tg_emoji::EmojiTextureCache::new(),
             next_unread_channel: None,
             poll_voters_modal: None,
             render_internal_audio_bar: true,
@@ -1016,6 +1072,7 @@ impl HistoryWidget {
             ask_first_page_at: 0.0,
             reaction_flight: None,
             send_flight: None,
+            search_when_open: None,
             effects_chat_enabled: true,
             effects_reactions_enabled: true,
             effects_emoji_enabled: true,
@@ -1791,13 +1848,14 @@ impl HistoryWidget {
         &mut self,
         target_peer: PeerId,
         from_peer: PeerId,
-        msg_ids: Vec<MsgId>,
+        (msg_ids, options): (Vec<MsgId>, ForwardOptions),
         summary: impl Into<String>,
     ) {
         self.pending_forward_draft = Some(PendingForwardDraft {
             target_peer,
             from_peer,
             msg_ids,
+            options,
             summary: summary.into(),
         });
     }
@@ -2195,6 +2253,30 @@ impl HistoryWidget {
         &mut self.reactions_picker
     }
 
+    /// Whether the window shows one column (`Adaptive::isOneColumn`).
+    pub const fn set_one_column(&mut self, one_column: bool) {
+        self.one_column = one_column;
+    }
+
+    /// "Translate" is in the menu when the bar was taken away from a chat in another language
+    /// (`Filler::addTranslate`).
+    fn offers_translation(&self, backend: &dyn HistoryBackend, peer_id: PeerId) -> bool {
+        self.translate_chats
+            && self.is_premium
+            && !self.translate_bar.translated
+            && backend.peer_translations_disabled(peer_id)
+            && detect_chat_language(self.inner.messages()).is_some_and(|lang| {
+                let known = backend.do_not_translate_languages();
+                !known.iter().any(|skip| skip.eq_ignore_ascii_case(lang))
+            })
+    }
+
+    /// Whether a pull in the open channel began: the window looks once for the next one and gives
+    /// it to [`Self::set_next_unread_channel`].
+    pub fn wants_next_unread_channel(&mut self) -> bool {
+        self.active_section.is_none() && self.pull_next_channel.wants_next()
+    }
+
     /// Updates the candidate next unread broadcast channel for `PullToNextChannel`.
     pub fn set_next_unread_channel(
         &mut self,
@@ -2300,7 +2382,9 @@ impl HistoryWidget {
             self.compose.mode,
             crate::history::compose::ComposeMode::Edit { .. }
                 | crate::history::compose::ComposeMode::Forward { .. }
-        ) || self.compose.is_recording();
+        ) || self.compose.is_recording()
+            // The box is about what is in the field now.
+            || self.draft_options.is_some();
         if busy {
             return;
         }
@@ -2312,7 +2396,8 @@ impl HistoryWidget {
         ) {
             self.load_draft_into_field(draft);
         }
-        if place.is_chat()
+        // A notification of a topic opens the topic.
+        if (place.is_chat() || matches!(place.thread, ThreadKey::Topic { .. }))
             && let Some(typed) = self.draft_sync.take_typed_for(place.thread.peer_id())
         {
             self.compose.append_text(&typed);
@@ -2350,7 +2435,7 @@ impl HistoryWidget {
         &mut self,
         peer_info: &crate::history::backend::HistoryPeerInfo,
         (from_peer, msg_ids, options): (PeerId, Vec<MsgId>, ForwardOptions),
-        (comment, silent): (Option<tg_text::TextWithEntities>, bool),
+        (comment, silent): (Option<Box<SendMessageExtended>>, bool),
         backend: &mut dyn HistoryBackend,
         now_secs: f64,
     ) {
@@ -2373,7 +2458,7 @@ impl HistoryWidget {
                     let msg_ids: Vec<MsgId> = msg_ids.into_iter().chain(parts.flatten()).collect();
                     // These did not go out: the text and the bar over it are back.
                     self.compose
-                        .restore_refused(comment.unwrap_or_default(), None, None);
+                        .restore_request(&comment.map(|c| *c).unwrap_or_default());
                     if matches!(
                         self.compose.mode,
                         crate::history::compose::ComposeMode::Normal
@@ -2403,8 +2488,8 @@ impl HistoryWidget {
                 self.show_sent(message, kind);
             }
         }
-        if let Some(text) = comment {
-            self.send_forward_comment((text, silent), backend, kind, now_secs);
+        if let Some(comment) = comment {
+            self.send_forward_comment(*comment, silent, backend, kind, now_secs);
         }
         // What is still being sent is reported when the server answers.
         if sending || ids.is_empty() {
@@ -2421,14 +2506,17 @@ impl HistoryWidget {
     /// Sends the text typed under a forward; a refused one goes back into the field.
     fn send_forward_comment(
         &mut self,
-        (text, silent): (tg_text::TextWithEntities, bool),
+        comment: SendMessageExtended,
+        silent: bool,
         backend: &mut dyn HistoryBackend,
         kind: PeerKind,
         now_secs: f64,
     ) {
         let place = self.field_place();
         let request = SendMessageExtended {
-            text: text.clone(),
+            text: comment.text.clone(),
+            no_webpage: comment.no_webpage,
+            link_preview: comment.link_preview.clone(),
             clear_draft: true,
             thread_key: place.thread_key(),
             silent,
@@ -2441,7 +2529,7 @@ impl HistoryWidget {
                 self.show_sent(sent, kind);
             }
             Err(err) => {
-                self.compose.restore_refused(text, None, None);
+                self.compose.restore_request(&comment);
                 self.show_send_failure(&err, kind, now_secs);
             }
         }
@@ -2493,7 +2581,15 @@ impl HistoryWidget {
         let quote = backend.quote_of_unsent(peer_id, first.id);
         let reply_quote = quote.or_else(shown_quote);
         let ids: Vec<MsgId> = messages.iter().map(|m| m.id).collect();
-        self.compose.restore_refused(text, reply_to, reply_quote);
+        let no_webpage = backend.unsent_without_preview(peer_id, first.id);
+        self.compose.restore_request(&SendMessageExtended {
+            text,
+            reply_to,
+            reply_quote,
+            no_webpage,
+            link_preview: first.extra.link_preview.clone(),
+            ..SendMessageExtended::default()
+        });
         let _ = backend.delete_messages(peer_id, &ids, false);
         self.list_mut().remove_messages(&ids, kind);
     }
@@ -3102,8 +3198,19 @@ impl HistoryWidget {
                     self.admin_log.show(ui, rect, sp, backend, &colors)
                 }
             };
+            let next_topic = match section {
+                HistorySectionKind::ForumTopicHistory {
+                    peer_id: sp,
+                    topic_root_id,
+                } => self.pull_to_next_topic(ui, (sp, topic_root_id), backend, &colors),
+                _ => None,
+            };
+            let sec_action = sec_action.or(next_topic);
             let field = self.show_place_field(ui, read_only.as_ref(), &look, backend, now_secs);
-            let action = self
+            if matches!(section, HistorySectionKind::ForumTopicHistory { .. }) {
+                self.paint_topic_pull_hint(ui, rect, &colors);
+            }
+            let mut action = self
                 .finish_place(ui, rect, &look, backend, now_secs)
                 .or(field);
             self.end_field();
@@ -3123,6 +3230,11 @@ impl HistoryWidget {
                             .peer_info(jp)
                             .map_or(PeerKind::Group, |p| p.summary.kind);
                         self.inner.jump_to_message(msg_id, backend, kind, now_ms);
+                    }
+                    HistorySectionAction::ViewAsMessages(peer_id) => {
+                        self.active_section = None;
+                        let command = peer_menu::PeerMenuCommand::ViewAsMessages;
+                        action = Some(HistoryAction::PeerMenu { peer_id, command });
                     }
                     HistorySectionAction::Toast(msg) => self.show_toast(msg, now_secs),
                     HistorySectionAction::Refused { sent_to, error } => {
@@ -3175,6 +3287,7 @@ impl HistoryWidget {
                 self.todo_box = None;
                 self.compose_ai_box = None;
                 self.schedule_box = None;
+                self.draft_options = None;
                 self.waiting_for_time = None;
                 self.discard_box = None;
                 self.cancel_edit_box = false;
@@ -3247,6 +3360,7 @@ impl HistoryWidget {
         self.begin_files(ui, rect, Some(FilePlace::chat(peer_id)), backend, now_secs);
         self.give_back_to_field(SendPlace::scheduled(peer_id, None), backend, now_secs);
         self.sync_draft(SendPlace::chat(peer_id), backend, now_ms_u64);
+        self.open_waiting_search();
         self.follow_send_as(peer_id, backend);
         self.restore_forward_bar(peer_id, backend, now_secs);
         self.sync_open_edit(SendPlace::chat(peer_id), backend, ui.ctx(), now_ms_u64);
@@ -3368,6 +3482,9 @@ impl HistoryWidget {
         {
             self.compose
                 .start_forward(draft.from_peer, draft.msg_ids, draft.summary);
+            if let compose::ComposeMode::Forward { options, .. } = &mut self.compose.mode {
+                *options = draft.options;
+            }
         }
 
         let mut action = None;
@@ -3417,7 +3534,16 @@ impl HistoryWidget {
             None
         } else {
             let menu_backend: &dyn HistoryBackend = backend;
-            let menu_rows = || peer_menu::host_peer_menu_rows(menu_backend, &peer_info, info_open);
+            // Asked only while the menu is open.
+            let menu_rows = || {
+                peer_menu::host_peer_menu_rows(
+                    menu_backend,
+                    &peer_info,
+                    info_open,
+                    self.one_column,
+                    self.offers_translation(menu_backend, peer_id),
+                )
+            };
             paint_top_bar_with_menu(
                 ui,
                 top_rect,
@@ -3466,6 +3592,27 @@ impl HistoryWidget {
                                 peer_info.summary.title.clone(),
                                 peer_info.summary.can_send,
                             );
+                        }
+                        // `NewForumTopicBox`: the bar over the list of topics.
+                        Some(peer_menu::PeerMenuCommand::CreateTopic) => {
+                            self.open_section(HistorySectionKind::ForumTopics { peer_id });
+                            self.forum_topics.use_bars_of(peer_id);
+                            self.forum_topics.create_open = true;
+                        }
+                        // `saveViewAsMessages(forum, false)` is asked for by the window.
+                        Some(command @ peer_menu::PeerMenuCommand::ViewAsTopics) => {
+                            self.open_section(HistorySectionKind::ForumTopics { peer_id });
+                            action = Some(HistoryAction::PeerMenu { peer_id, command });
+                        }
+                        // `Filler::addTranslate` -> `saveTranslationDisabled(false)`: the bar
+                        // over the messages comes back.
+                        Some(peer_menu::PeerMenuCommand::Translate) => {
+                            if let Err(err) = backend.toggle_peer_translations(peer_id, false) {
+                                self.show_toast(
+                                    tg_app_core::user_error::toast_error("translations", &err),
+                                    now_secs,
+                                );
+                            }
                         }
                         Some(peer_menu::PeerMenuCommand::ToggleNoForwards) => {
                             self.toggle_peer_no_forwards(backend, peer_id, now_secs);
@@ -3933,6 +4080,7 @@ impl HistoryWidget {
                 if let Some(sa) = tab_act {
                     match sa {
                         HistorySectionAction::OpenSection(next) => self.active_section = Some(next),
+                        HistorySectionAction::ViewAsMessages(_) => {}
                         HistorySectionAction::Toast(msg) => self.show_toast(msg, now_secs),
                         HistorySectionAction::Back
                         | HistorySectionAction::JumpToMessage { .. }
@@ -3988,7 +4136,8 @@ impl HistoryWidget {
         let pending_uploads: Vec<_> = backend
             .pending_media_uploads(peer_id)
             .into_iter()
-            .filter(|u| !u.cancelled)
+            // A message shows the progress of its own file, with the cancel cross.
+            .filter(|u| !u.cancelled && (u.failed || u.msg_id.is_none()))
             .collect();
         let shown_uploads_count = pending_uploads.len().min(3);
         let uploads_h = shown_uploads_count as f32 * UPLOAD_PROGRESS_ROW_HEIGHT;
@@ -5918,6 +6067,9 @@ impl HistoryWidget {
                         backend,
                     ));
                 }
+                InnerEvent::StopUpload(upload_id) => {
+                    self.delete_box = Some(DeleteConfirmBoxState::for_upload(upload_id));
+                }
                 InnerEvent::Moderate(msg_ids) => {
                     let mut raw_ids = Vec::with_capacity(msg_ids.len());
                     let mut participants: Vec<
@@ -6595,6 +6747,9 @@ impl HistoryWidget {
         let mut out_action: Option<HistoryAction> = None;
         // The place whose field is on screen has all boxes that were opened from it.
         let in_chat = self.open_place.is_none();
+        out_action = self
+            .show_draft_options(ui, colors, &*backend, now_secs)
+            .or(out_action);
         if let Some(ref mut box_state) = self.schedule_box
             && let Some(ev) = box_state.show(ui, colors, false)
         {
@@ -6815,6 +6970,9 @@ impl HistoryWidget {
         if let Some(ref mut box_state) = self.delete_box
             && let Some(ev) = box_state.show(ui, colors)
         {
+            if let DeleteConfirmAction::StopUpload(upload_id) = ev {
+                backend.cancel_media_upload(upload_id);
+            }
             if let DeleteConfirmAction::Confirm {
                 msg_ids,
                 revoke_for_everyone,

@@ -21,6 +21,8 @@ impl Session {
         } else if self.ttl_viewed.contains(&full_id) {
             message.apply_ttl_media_viewed(self.ttl_destroy_at.contains_key(&full_id));
         }
+        self.take_known_web_page(&mut message);
+        let page = message.web_page().map(|page| page.id);
         let media = message_media_keys(&message);
         let previous = self.messages.insert(full_id, message);
         self.peer_message_ids
@@ -28,6 +30,8 @@ impl Session {
             .or_default()
             .insert(full_id.msg);
         self.index_media(full_id, media);
+        self.index_web_page(full_id, page);
+        self.spread_web_page_of(full_id);
         previous
     }
 
@@ -42,6 +46,7 @@ impl Session {
             }
         }
         self.unindex_media(full_id);
+        self.index_web_page(full_id, None);
         Some(removed)
     }
 
@@ -78,12 +83,15 @@ impl Session {
     }
 
     /// Reindexes the messages handed out by `message_mut` since the last insert or delete.
-    fn flush_media_dirty(&mut self) {
+    pub(super) fn flush_media_dirty(&mut self) {
         if self.media_dirty.is_empty() {
             return;
         }
         let dirty: Vec<FullMsgId> = self.media_dirty.drain().collect();
         for full_id in dirty {
+            let page = self.messages.get(&full_id).and_then(Message::web_page);
+            let page = page.map(|page| page.id);
+            self.index_web_page(full_id, page);
             match self.messages.get(&full_id).map(message_media_keys) {
                 Some(media) => self.index_media(full_id, media),
                 None => self.unindex_media(full_id),

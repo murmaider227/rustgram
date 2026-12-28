@@ -9,9 +9,10 @@ use tg_data::{
     InvoiceData, LiveLocationData, MediaWebPageFlags, MessageMedia, MessageReactionCount,
     MessageReactionsSummary, MsgId, PaidMediaData, PeerId, PhoneCallDiscardReason, PhotoData,
     PhotoId, PhotoSize, PollAnswer, PollAnswerVoters, PollData, PollId, PollMedia, PollResults,
-    ReactionId, RecentReactor, ServiceAction, StarsAmount, StickerMeta, StoryMediaData,
-    TextWithEntities, TodoCompletionData, TodoItemData, TodoListData, UniqueGiftName, UserId,
-    VenueData, VideoStreamData, WallPaperId, WebDocumentData, WebPageData, WebPageId, WidgetData,
+    ReactionId, RecentReactor, ServiceAction, Session, StarsAmount, StickerMeta, StoryMediaData,
+    TextWithEntities, TimeId, TodoCompletionData, TodoItemData, TodoListData, UniqueGiftName,
+    UserId, VenueData, VideoStreamData, WallPaperId, WebDocumentData, WebPageData, WebPageId,
+    WidgetData,
 };
 use tg_tl::enums as tl_enums;
 use tg_tl::types as tl_types;
@@ -251,12 +252,20 @@ pub fn webpage_from_tl(wp: &tl_enums::WebPage) -> Option<WebPageData> {
             url: p.url.clone().unwrap_or_default(),
             display_url: p.url.clone().unwrap_or_default(),
             kind: WebPageData::KIND_PENDING.to_owned(),
+            pending_till: if p.date > 0 {
+                p.date
+            } else {
+                now_unix().saturating_add(DEFAULT_PENDING_TIMEOUT)
+            },
             ..WebPageData::default()
         }),
         tl_enums::WebPage::WebPage(w) => {
             let mut flags = MediaWebPageFlags::empty();
             if w.has_large_media {
-                flags.insert(MediaWebPageFlags::FORCE_LARGE_MEDIA);
+                flags.insert(MediaWebPageFlags::HAS_LARGE_MEDIA);
+            }
+            if w.cached_page.is_some() {
+                flags.insert(MediaWebPageFlags::HAS_IV);
             }
             Some(WebPageData {
                 id: WebPageId::from_tl(w.id),
@@ -270,9 +279,28 @@ pub fn webpage_from_tl(wp: &tl_enums::WebPage) -> Option<WebPageData> {
                 photo: w.photo.as_ref().and_then(photo_from_tl),
                 document: w.document.as_ref().and_then(document_from_tl),
                 photo_is_video_cover: w.video_cover_photo,
+                duration: w.duration.and_then(|d| d.try_into().ok()).unwrap_or(0),
                 flags,
+                pending_till: 0,
             })
         }
+    }
+}
+
+/// `kDefaultPendingTimeout` of `Session::processWebpage`, in seconds.
+const DEFAULT_PENDING_TIMEOUT: TimeId = 60;
+
+fn now_unix() -> TimeId {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs().try_into().unwrap_or(TimeId::MAX))
+}
+
+/// Takes a page from the server and shows it in every message with it
+/// (`Data::Session::processWebpage`).
+pub fn apply_tl_web_page(session: &mut Session, page: &tl_enums::WebPage) -> bool {
+    match page {
+        tl_enums::WebPage::Empty(empty) => session.give_up_web_page(WebPageId::from_tl(empty.id)),
+        page => webpage_from_tl(page).is_some_and(|page| session.apply_web_page(&page)),
     }
 }
 

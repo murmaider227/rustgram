@@ -1,6 +1,6 @@
 pkgbase = rustgram-bin
 	pkgdesc = Unofficial Telegram desktop client written in Rust (pre-release)
-	pkgver = 0.2.0alpha.13
+	pkgver = 0.2.0alpha.14
 	pkgrel = 1
 	url = https://github.com/murmaider227/rustgram
 	arch = x86_64
@@ -21,7 +21,7 @@ pkgbase = rustgram-bin
 	conflicts = rustgram
 	options = !strip
 	options = !debug
-	source = https://github.com/murmaider227/rustgram/releases/download/v0.2.0-alpha.13/rustgram-0.2.0-alpha.13-linux-x64.tar.gz
-	sha256sums = 76c66b2ea9903220c2d5be810fa0ce978f101f9bc34e490aa9e5f149da1f0a72
+	source = https://github.com/murmaider227/rustgram/releases/download/v0.2.0-alpha.14/rustgram-0.2.0-alpha.14-linux-x64.tar.gz
+	sha256sums = 8b2e1dec3ccaec55ccae602f317f572f11ef9951fd4c984b4c905e8361ba6806
 
 pkgname = rustgram-bin

@@ -802,6 +802,7 @@ fn every_method_that_names_a_message_looks_for_its_group() {
     // Scheduled messages and offers of suggested posts are never in the old group.
     let other_ids = [
         "send_scheduled_now",
+        "send_scheduled_album_now",
         "reschedule_message",
         "suggested_post_for",
         "toggle_suggested_post_approval",

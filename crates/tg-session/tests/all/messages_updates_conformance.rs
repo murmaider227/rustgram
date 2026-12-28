@@ -2936,7 +2936,8 @@ async fn read_state_counters_deletes_and_edits_over_wire() {
         1_700_003_010,
         TextWithEntities::plain("@me hi"),
     );
-    m10.flags.insert(MessageFlags::MENTIONS_ME);
+    m10.flags
+        .insert(MessageFlags::MENTIONS_ME | MessageFlags::MEDIA_IS_UNREAD);
     let m11 = Message::new_text(
         peer_id,
         MsgId(11),
@@ -3334,6 +3335,7 @@ async fn read_state_counters_deletes_and_edits_over_wire() {
     );
     if let tl_enums::Message::Message(ref mut m) = edited_13 {
         m.mentioned = true;
+        m.media_unread = true;
         m.edit_date = Some(1_700_003_050);
     }
     updates

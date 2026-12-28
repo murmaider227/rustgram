@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use tg_app_core::history::backend::MessageDownload;
 use tg_app_core::stand_in::types::{MsgId, PeerId};
 use tg_data::FullMsgId;
 use tg_media::transfer::FileOrigin;
@@ -21,7 +22,7 @@ use crate::convert::{to_data_msg, to_data_peer};
 use crate::media::{TelegramRangeLoader, message_media_to_location};
 use crate::media_cache::{LiveMediaCache, MAX_INLINE_AUTO_DOWNLOAD_BYTES};
 use crate::session::LiveSession;
-use crate::stream_fill::FillingLoader;
+use crate::stream_fill::{CachedLoader, FillingLoader};
 
 fn message(live: &LiveSession, peer_id: PeerId, msg_id: MsgId) -> Option<tg_data::Message> {
     let id = FullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
@@ -73,15 +74,21 @@ pub fn stream(live: &LiveSession, peer_id: PeerId, msg_id: MsgId) -> Option<Arc<
     }
     let size = resolved_size;
     let loader: Arc<dyn RangeLoader> = Arc::new(loader);
+    let cache = cache.clone();
+    if let Some((key, ..)) = LiveMediaCache::download_target(msg.media()?)
+        && cache.has_file(&key)
+    {
+        return Some(Arc::new(CachedLoader::new(loader, cache, key)));
+    }
     // TGB-3115: once the stream has read the whole file it is kept in the media cache, so the
     // message counts as loaded (no size in its status line) and the next play reads the file.
     let Some((key, tag, _)) = LiveMediaCache::download_target(msg.media()?) else {
         return Some(loader);
     };
     if size > MAX_INLINE_AUTO_DOWNLOAD_BYTES {
-        return Some(loader);
+        // Too large for the cache: the parts stay in the streamed store.
+        return Some(Arc::new(FillingLoader::counting(loader)));
     }
-    let cache = cache.clone();
     let bridge = Arc::clone(live.bridge_state());
     Some(Arc::new(FillingLoader::new(
         loader,
@@ -92,8 +99,48 @@ pub fn stream(live: &LiveSession, peer_id: PeerId, msg_id: MsgId) -> Option<Arc<
     )))
 }
 
-/// Cancels the running download of the photo or voice file of `msg_id`.
+/// The downloads of the files of `shown` that run: into the media cache, or on the disk of the
+/// person. A photo tells its state with its picture.
+pub fn running(live: &LiveSession, peer_id: PeerId, shown: &[MsgId]) -> Vec<MessageDownload> {
+    let files = live.transfers.of_messages();
+    let caching = live.media_cache().has_downloads();
+    if files.is_empty() && !caching {
+        return Vec::new();
+    }
+    let mut running = Vec::new();
+    for &msg_id in shown {
+        let home = live.home(peer_id, msg_id);
+        let file = files
+            .iter()
+            .find(|(_, item, ..)| (item.peer_id, item.msg_id) == (home.0.0, home.1.0))
+            .map(|&(.., done, total)| (done, total));
+        let progress = file.or_else(|| {
+            let msg = caching.then(|| message(live, home.0, home.1)).flatten()?;
+            let document = matches!(msg.media()?, tg_data::MessageMedia::Document(_));
+            let (key, ..) = document
+                .then(|| LiveMediaCache::download_target(msg.media()?))
+                .flatten()?;
+            live.media_cache().download_progress(&key)
+        });
+        if let Some((done, total)) = progress {
+            running.push(MessageDownload {
+                msg_id,
+                done,
+                total,
+            });
+        }
+    }
+    running
+}
+
+/// Cancels the running download of the file of `msg_id`.
 pub fn cancel(live: &LiveSession, peer_id: PeerId, msg_id: MsgId) {
+    for (id, item, ..) in live.transfers.of_messages() {
+        if (item.peer_id, item.msg_id) == (peer_id.0, msg_id.0) {
+            live.cancel_transfer_live(id);
+            live.bridge_state().notify_ui();
+        }
+    }
     if let Some(msg) = message(live, peer_id, msg_id)
         && live.media_cache().cancel_media_download_for_message(&msg)
     {

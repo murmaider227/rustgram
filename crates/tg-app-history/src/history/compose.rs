@@ -31,11 +31,12 @@ use crate::history::backend::{
     DraftMessage, HistoryBackend, SendMessageExtended, ThreadDraft, TypingAction,
 };
 use crate::history::compose_extras::{
-    ComposeSpellchecker, InlineBotPanelState, InlineBotQueryHook, LINK_PREVIEW_BAR_HEIGHT,
-    LinkPreviewEditorState, MessageEffectsPickerState, RecordButtonMode, RecordedVoice,
-    RoundVideoRecorderState, SendAsChooserState, VoiceBarAction, VoiceRecorderController,
-    paint_slow_mode_badge, paint_voice_recording_bar,
+    ComposeSpellchecker, InlineBotPanelState, InlineBotQueryHook, LinkPreviewEditorState,
+    MessageEffectsPickerState, RecordButtonMode, RecordedVoice, RoundVideoRecorderState,
+    SendAsChooserState, VoiceBarAction, VoiceRecorderController, paint_slow_mode_badge,
+    paint_voice_recording_bar,
 };
+use crate::history::field_bar::{BarPicture, field_bar_height};
 use crate::history::file_places::section_field_id;
 use crate::history::rich_compose::{
     ComposeHistoryShortcut, FormatStripAction, MentionAutocompleteState,
@@ -43,7 +44,8 @@ use crate::history::rich_compose::{
     insert_mention_candidate, paint_active_format_strip,
 };
 use crate::history::sections_model::{
-    CopiedRichText, ForwardOptions, InlineBotResult, ReplyQuote, RoundVideoAttachment, SendAsPeer,
+    CopiedRichText, DraftPage, ForwardOptions, InlineBotResult, ReplyQuote, RoundVideoAttachment,
+    SendAsPeer,
 };
 use crate::history::send_flight::SendingFieldText;
 use crate::history::text_bridge::parse_compose_markdown;
@@ -61,9 +63,6 @@ pub const SAVE_DRAFT_ANYWAY_TIMEOUT_MS: u64 = 5_000;
 pub const SAVE_CLOUD_DRAFT_IDLE_TIMEOUT_MS: u64 = 14_000;
 /// Minimum interval between outbound typing actions (`kSendMyTypingInterval = 5000ms`, `api_send_progress.cpp:23`).
 pub const SEND_MY_TYPING_INTERVAL_MS: u64 = 5_000;
-
-/// Height of the reply/edit/forward preview strip above the compose field.
-pub const PREVIEW_BAR_HEIGHT: f32 = 46.0;
 /// Base height of a single-line compose input row (`historySendSize`).
 pub const COMPOSE_MIN_HEIGHT: f32 = 46.0;
 /// From the row to the field above and below it (`historySendPadding`).
@@ -280,8 +279,8 @@ pub enum ComposeEvent {
         msg_ids: Vec<MsgId>,
         /// Hide sender / hide media captions flags.
         options: ForwardOptions,
-        /// Optional extra comment message.
-        comment: Option<TextWithEntities>,
+        /// The text under them, with what was chosen for its link.
+        comment: Option<Box<SendMessageExtended>>,
         /// Without sound: the forwards and the text under them.
         silent: bool,
     },
@@ -325,6 +324,10 @@ pub enum ComposeEvent {
     SaveThreadDraft(Option<ThreadDraft>),
     /// Debounced per-thread rich draft save triggered (preserves `tg-text` entities).
     SaveRichDraft(Option<RichThreadDraft>),
+    /// The bar above the field was pressed: the box with its options (`editDraftOptions`).
+    OpenDraftOptions,
+    /// The bar is about this message: show it in the chat (`jumpToReply`).
+    ShowInChat(MsgId),
     /// `Up` arrow pressed in empty compose field -> edit last outgoing message.
     EditLastOutgoing,
     /// `Ctrl+Up` (`-1`) or `Ctrl+Down` (`+1`) pressed -> navigate reply target message.
@@ -435,6 +438,8 @@ pub struct ComposeControls {
     pub spellchecker: ComposeSpellchecker,
     /// Link preview detector & editor above the compose field.
     pub link_preview: LinkPreviewEditorState,
+    /// The picture of its page in the bar.
+    pub(super) bar_picture: BarPicture,
     /// Inline bot `@bot query` results panel state & hook.
     pub inline_bot: InlineBotPanelState,
     /// Send-As peer chooser popup state.
@@ -540,6 +545,7 @@ impl Default for ComposeControls {
             record_mode: RecordButtonMode::Voice,
             spellchecker: ComposeSpellchecker::new(),
             link_preview: LinkPreviewEditorState::default(),
+            bar_picture: BarPicture::default(),
             inline_bot: InlineBotPanelState::new(),
             send_as: SendAsChooserState::default(),
             effects: MessageEffectsPickerState::default(),
@@ -615,7 +621,7 @@ impl ComposeControls {
     }
 
     /// The id of a control: fields of other places and windows can be on screen with this one.
-    fn id(&self, name: &'static str) -> Id {
+    pub(super) fn id(&self, name: &'static str) -> Id {
         match self.place {
             None => Id::unique(name),
             Some(place) => Id::unique((name, place)),
@@ -770,6 +776,8 @@ impl ComposeControls {
                 text: self.field_text(),
                 mode: self.mode.clone(),
             });
+            // An edit does not change the page of its message. The one of the draft waits.
+            self.link_preview.clear();
         }
         self.saving_edit = None;
         self.text = current_text.text.clone();
@@ -846,6 +854,10 @@ impl ComposeControls {
     /// Puts back what the field held before Edit mode (`HistoryWidget::cancelEdit`).
     fn restore_before_edit(&mut self) {
         if let Some(before) = self.before_edit.take() {
+            let draft = before.draft.as_ref();
+            let page = draft.and_then(|draft| draft.page.clone());
+            let removed = draft.is_some_and(|draft| draft.no_webpage);
+            self.link_preview.apply_draft(page, removed);
             self.text.clone_from(&before.text.text);
             self.rich_edit.set_text_with_entities(before.text);
             self.mode = before.mode;
@@ -875,8 +887,29 @@ impl ComposeControls {
             reply_to,
             reply_quote,
             no_webpage: self.link_preview.is_disabled(),
+            page: self.link_preview.draft_page(),
             suggest: None,
         }));
+    }
+
+    /// [`Self::restore_refused`] with what was chosen for the link: a preview that was removed is
+    /// not sent with the next try (`ApiWrap::sendMessage`, `draft.webpage`).
+    pub fn restore_request(&mut self, refused: &SendMessageExtended) {
+        if !self.text.trim().is_empty() || !matches!(self.mode, ComposeMode::Normal) {
+            return;
+        }
+        self.restore_refused(
+            refused.text.clone(),
+            refused.reply_to,
+            refused.reply_quote.clone(),
+        );
+        let page = refused.link_preview.as_ref().map(|page| DraftPage {
+            url: page.url.clone(),
+            large: Some(page.large_media),
+            above: page.above_text,
+            manual: false,
+        });
+        self.link_preview.apply_draft(page, refused.no_webpage);
     }
 
     /// Gives a refused message of this place back, with its offer; `false` when the field is used.
@@ -884,11 +917,13 @@ impl ComposeControls {
         if !self.is_free() {
             return false;
         }
-        self.restore_refused(
-            refused.text.clone(),
-            refused.reply_to,
-            refused.reply_quote.clone(),
-        );
+        self.restore_request(&SendMessageExtended {
+            text: refused.text.clone(),
+            reply_to: refused.reply_to,
+            reply_quote: refused.reply_quote.clone(),
+            no_webpage: refused.no_webpage,
+            ..SendMessageExtended::default()
+        });
         self.suggest.clone_from(&refused.suggest);
         true
     }
@@ -909,6 +944,20 @@ impl ComposeControls {
         let end = self.rich_edit.text.chars().count();
         self.rich_edit
             .paste_rich(&TextWithEntities::simple(snippet), Some((end, end)));
+        self.text = self.rich_edit.text.clone();
+        self.draft_scheduler.mark_edited(now_ms);
+        self.focus_requested = true;
+    }
+
+    /// Writes `@bot ` into the field in place of its text, for a query to that bot
+    /// (`HistoryWidget::insertBotCommand` with a name).
+    pub fn write_inline_bot(&mut self, bot: &str, now_ms: u64) {
+        self.sync_external_text_mutation();
+        let end = self.rich_edit.text.chars().count();
+        self.rich_edit.paste_rich(
+            &TextWithEntities::simple(format!("@{bot} ")),
+            Some((0, end)),
+        );
         self.text = self.rich_edit.text.clone();
         self.draft_scheduler.mark_edited(now_ms);
         self.focus_requested = true;
@@ -948,7 +997,9 @@ impl ComposeControls {
         self.voice_recorder.cancel();
         self.round_video_recorder.cancel();
         self.recording_voice = false;
-        self.link_preview.clear();
+        let page = draft.as_ref().and_then(|d| d.page.clone());
+        let removed = draft.as_ref().is_some_and(|d| d.no_webpage);
+        self.link_preview.apply_draft(page, removed);
         self.inline_bot.clear();
         self.mention_autocomplete.clear();
         self.quick_reply_autocomplete.clear();
@@ -962,9 +1013,6 @@ impl ComposeControls {
             Some(d) => {
                 self.text = d.text.text.clone();
                 self.rich_edit.set_text_with_entities(d.text);
-                if d.no_webpage {
-                    self.link_preview.disabled_url = Some(String::new());
-                }
                 self.mode = match d.reply_to {
                     Some(msg_id) => ComposeMode::Reply {
                         msg_id,
@@ -1043,6 +1091,7 @@ impl ComposeControls {
                 reply_to,
                 reply_quote,
                 no_webpage: self.link_preview.is_disabled(),
+                page: self.link_preview.draft_page(),
                 suggest: self.suggest.clone(),
             })
         }
@@ -1132,13 +1181,8 @@ impl ComposeControls {
         if !can_send {
             return COMPOSE_MIN_HEIGHT;
         }
-        let preview_h = if matches!(self.mode, ComposeMode::Normal) {
-            0.0
-        } else {
-            PREVIEW_BAR_HEIGHT
-        };
-        let link_h = if self.link_preview.is_visible() {
-            LINK_PREVIEW_BAR_HEIGHT
+        let preview_h = if self.has_field_bar() {
+            field_bar_height()
         } else {
             0.0
         };
@@ -1148,7 +1192,7 @@ impl ComposeControls {
         let field_h = (lines as f32 * FIELD_LINE_HEIGHT
             + 2.0 * (FIELD_PADDING + FIELD_TEXT_MARGIN))
             .clamp(COMPOSE_MIN_HEIGHT, COMPOSE_MAX_HEIGHT);
-        preview_h + link_h + fmt_h + field_h
+        preview_h + fmt_h + field_h
     }
 
     /// Legacy compose rendering entry point (backwards-compatible with callers without backend refs).
@@ -1351,12 +1395,16 @@ impl ComposeControls {
         // Sync link preview (debounced), inline bot results, & `@mention` autocomplete with current text.
         let self_user_id = backend.map_or(1000, |be| be.self_peer().0.bare());
         if let Some(be) = backend {
-            if self
-                .link_preview
-                .sync_from_text_debounced(&self.text, now_ms, be)
+            if !matches!(self.mode, ComposeMode::Edit { .. })
+                && self
+                    .link_preview
+                    .sync_from_text_debounced(&self.text, now_ms, be)
             {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            if let Some(later) = self.link_preview.look_again_in() {
+                ui.ctx().request_repaint_after(later);
             }
             if !use_rich_inline {
                 self.inline_bot.sync_from_text(&self.text, be);
@@ -1431,24 +1479,14 @@ impl ComposeControls {
 
         let mut field_top = rect.top();
 
-        // 1. Optional editable Link Preview bar above compose field.
-        if self.link_preview.is_visible() {
-            let lp_rect = Rect::from_min_size(
+        // 1. The bar above the field: a link, an edited, an answered or forwarded messages.
+        if self.has_field_bar() {
+            let bar_rect = Rect::from_min_size(
                 Pos2::new(rect.left(), field_top),
-                Vec2::new(rect.width(), LINK_PREVIEW_BAR_HEIGHT),
+                Vec2::new(rect.width(), field_bar_height()),
             );
-            self.link_preview.show(ui, lp_rect, colors);
-            field_top = lp_rect.bottom();
-        }
-
-        // 2. Optional Reply / Reply-with-Quote / Edit / Forward (with options) bar.
-        if !matches!(self.mode, ComposeMode::Normal) {
-            let preview_rect = Rect::from_min_size(
-                Pos2::new(rect.left(), field_top),
-                Vec2::new(rect.width(), PREVIEW_BAR_HEIGHT),
-            );
-            self.paint_preview_bar(ui, preview_rect, colors);
-            field_top = preview_rect.bottom();
+            self.show_field_bar(ui, bar_rect, colors, backend, &mut events);
+            field_top = bar_rect.bottom();
         }
 
         // 2b. Optional inline formatting & custom-emoji strip.
@@ -2306,7 +2344,7 @@ impl ComposeControls {
                     if self.link_preview.is_disabled() {
                         self.link_preview.re_enable_preview();
                     } else {
-                        self.link_preview.disabled_url = Some(String::new());
+                        self.link_preview.remove();
                     }
                 }
                 ComposeShortcut::RecordVoice | ComposeShortcut::RecordRound
@@ -2383,13 +2421,14 @@ impl ComposeControls {
                     options,
                     ..
                 } => {
-                    let comment = (!ext_req.text.text.is_empty()).then(|| ext_req.text.clone());
+                    let silent = ext_req.silent;
+                    let comment = (!ext_req.text.text.is_empty()).then(|| Box::new(ext_req));
                     events.push(ComposeEvent::SubmitForwardWithOptions {
                         from_peer,
                         msg_ids,
                         options,
                         comment,
-                        silent: ext_req.silent,
+                        silent,
                     });
                 }
             }
@@ -2775,207 +2814,6 @@ impl ComposeControls {
             self.send_menu_open = false;
         }
         trigger_silent
-    }
-
-    fn paint_preview_bar(&mut self, ui: &mut Ui, rect: Rect, colors: &HistoryColors) {
-        let (title, subtitle, icon, is_forward) = match &self.mode {
-            ComposeMode::Reply {
-                author,
-                preview,
-                quote,
-                ..
-            } => {
-                if let Some(q) = quote {
-                    (
-                        format!("Reply to quote from {author}"),
-                        format!("“{}”", q.text),
-                        IconKind::Back,
-                        false,
-                    )
-                } else {
-                    (
-                        format!("Reply to {author}"),
-                        preview.clone(),
-                        IconKind::Back,
-                        false,
-                    )
-                }
-            }
-            ComposeMode::Edit {
-                original_preview, ..
-            } => (
-                "Edit Message".to_owned(),
-                original_preview.clone(),
-                IconKind::Edit,
-                false,
-            ),
-            ComposeMode::Forward { summary, .. } => (
-                "Forward Messages".to_owned(),
-                summary.clone(),
-                IconKind::ChevronRight,
-                true,
-            ),
-            ComposeMode::Normal => return,
-        };
-
-        // Left icon
-        let icon_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + 24.0, rect.center().y),
-            Vec2::splat(18.0),
-        );
-        paint_icon(ui.painter(), icon_rect, icon, colors.accent);
-
-        // Vertical accent bar
-        let bar_rect = Rect::from_min_size(
-            Pos2::new(rect.left() + 44.0, rect.top() + 8.0),
-            Vec2::new(2.5, rect.height() - 16.0),
-        );
-        ui.painter()
-            .rect_filled(bar_rect, CornerRadius::same(1), colors.accent);
-
-        let close_rect = Rect::from_center_size(
-            Pos2::new(rect.right() - 22.0, rect.center().y),
-            Vec2::splat(26.0),
-        );
-
-        // Interactive Forward options pills: "Hide Sender" & "Hide Captions"
-        let mut right_limit = close_rect.left() - 6.0;
-        if is_forward
-            && let ComposeMode::Forward {
-                ref mut options, ..
-            } = self.mode
-        {
-            let cap_rect = Rect::from_center_size(
-                Pos2::new(right_limit - 46.0, rect.center().y),
-                Vec2::new(88.0, 22.0),
-            );
-            let cap_resp = ui.interact(cap_rect, Id::unique("tg_fwd_hide_cap"), Sense::click());
-            cap_resp.widget_info(|| {
-                WidgetInfo::selected(
-                    Role::Button,
-                    true,
-                    options.drop_media_captions,
-                    "Hide Captions",
-                )
-            });
-            if cap_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            ui.painter().rect_filled(
-                cap_rect,
-                CornerRadius::same(6),
-                if options.drop_media_captions {
-                    colors.accent
-                } else {
-                    colors.bar_bg_over
-                },
-            );
-            ui.painter().text(
-                cap_rect.center(),
-                Align2::CENTER_CENTER,
-                "Hide Captions",
-                FontId::proportional(10.5),
-                if options.drop_media_captions {
-                    Color32::WHITE
-                } else {
-                    colors.active_text_fg
-                },
-            );
-            if cap_resp.clicked() {
-                options.drop_media_captions = !options.drop_media_captions;
-            }
-            right_limit = cap_rect.left() - 6.0;
-
-            let snd_rect = Rect::from_center_size(
-                Pos2::new(right_limit - 42.0, rect.center().y),
-                Vec2::new(80.0, 22.0),
-            );
-            let snd_resp = ui.interact(snd_rect, Id::unique("tg_fwd_hide_snd"), Sense::click());
-            snd_resp.widget_info(|| {
-                WidgetInfo::selected(Role::Button, true, options.drop_author, "Hide Sender")
-            });
-            if snd_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            ui.painter().rect_filled(
-                snd_rect,
-                CornerRadius::same(6),
-                if options.drop_author {
-                    colors.accent
-                } else {
-                    colors.bar_bg_over
-                },
-            );
-            ui.painter().text(
-                snd_rect.center(),
-                Align2::CENTER_CENTER,
-                "Hide Sender",
-                FontId::proportional(10.5),
-                if options.drop_author {
-                    Color32::WHITE
-                } else {
-                    colors.active_text_fg
-                },
-            );
-            if snd_resp.clicked() {
-                options.drop_author = !options.drop_author;
-            }
-            right_limit = snd_rect.left() - 8.0;
-        }
-
-        // Title + snippet
-        let text_x = bar_rect.right() + 10.0;
-        let max_w = (right_limit - text_x).max(60.0);
-        ui.painter().text(
-            Pos2::new(text_x, rect.top() + 6.0),
-            Align2::LEFT_TOP,
-            title,
-            FontId::proportional(12.5),
-            colors.active_text_fg,
-        );
-        let snippet_galley =
-            ui.painter()
-                .layout_no_wrap(subtitle, FontId::proportional(12.5), colors.sub_text_fg);
-        ui.painter()
-            .with_clip_rect(Rect::from_min_size(
-                Pos2::new(text_x, rect.top() + 23.0),
-                Vec2::new(max_w, 18.0),
-            ))
-            .galley(
-                Pos2::new(text_x, rect.top() + 23.0),
-                snippet_galley,
-                colors.sub_text_fg,
-            );
-
-        // Cancel button (`×`)
-        let close_resp = ui.interact(
-            close_rect,
-            self.id("tg_compose_preview_cancel"),
-            Sense::click(),
-        );
-        close_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Cancel compose mode"));
-        if close_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .circle_filled(close_rect.center(), 13.0, colors.bar_bg_over);
-        }
-        paint_icon(
-            ui.painter(),
-            close_rect.shrink(6.0),
-            IconKind::Close,
-            colors.sub_text_fg,
-        );
-        if close_resp.on_hover_text("Cancel").clicked() {
-            self.cancel_mode();
-        }
-
-        ui.painter().line_segment(
-            [
-                Pos2::new(rect.left(), rect.bottom()),
-                Pos2::new(rect.right(), rect.bottom()),
-            ],
-            Stroke::new(1.0, colors.divider),
-        );
     }
 }
 

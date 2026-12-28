@@ -4,11 +4,12 @@
 //! Port origin: `Telegram/SourceFiles/info/profile/info_profile_actions.cpp`
 //! and `Telegram/SourceFiles/info/profile/info_profile_values.cpp`.
 
-use egui::{Align2, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Align2, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Sense, Ui, Vec2};
 use tg_lang::tr;
 use tg_ui::fonts::{family_regular, font_id_from_style};
 use tg_ui::icons::paint_style_icon;
 use tg_ui::stand_in::Colors;
+use tg_ui::text::{RichText, TextEntityKind};
 use tg_ui::tg_style::{Icon, st};
 use tg_ui::theme::{ColorsResolver, resolve_color_ref};
 use tg_ui::widgets::labels::divider_bar;
@@ -49,6 +50,8 @@ pub enum ProfileAction {
     OpenPeerGifts,
     /// Open the Saved Profile Music sub-section (`info/saved/info_saved_music`).
     OpenSavedMusic,
+    /// A click on a link, a name or a tag in the description.
+    OpenLink(String),
     /// The covered phone number was clicked (`PhoneWithSpoilerValue`): show it.
     ShowPhone,
     /// Open the Profile QR Card modal (`PeerQrBox`).
@@ -252,7 +255,10 @@ impl ProfileActionsView {
                         tr::lng_info_about_label()
                     }
                 };
-                info_multiline_row(ui, &peer.bio, &caption, colors);
+                let about = about_with_links(&peer.bio, peer.kind);
+                if let Some(url) = about_row(ui, &about, &caption, colors) {
+                    action = Some(ProfileAction::OpenLink(url));
+                }
             }
 
             if let Some(primary) = peer.primary_username() {
@@ -776,6 +782,90 @@ fn main_button(ui: &mut Ui, label: &str, colors: &dyn Colors) -> bool {
         colors.color("lightButtonFg"),
     );
     resp.clicked()
+}
+
+/// `AboutWithEntities` (`info_profile_values.cpp`): names and links can be clicked, tags in the
+/// description of a group, a channel or a bot. In a group and about a person only links into
+/// Telegram count (`StripExternalLinks`).
+pub(crate) fn about_with_links(about: &str, kind: InfoPeerKind) -> RichText {
+    use tg_text::TextParseFlags;
+    let is_person = matches!(kind, InfoPeerKind::User | InfoPeerKind::SavedMessages);
+    let mut flags = TextParseFlags::LINKS | TextParseFlags::MENTIONS;
+    if !is_person {
+        flags |= TextParseFlags::HASHTAGS;
+    }
+    let mut rich = RichText::from_text_with_entities(&tg_text::parse_entities(about, flags));
+    let only_telegram = is_person || matches!(kind, InfoPeerKind::Group | InfoPeerKind::Supergroup);
+    rich.spans.retain_mut(|span| {
+        let TextEntityKind::Link(target) = &mut span.kind else {
+            return true;
+        };
+        if let Some(name) = target.strip_prefix('@') {
+            *target = format!("tg://resolve?domain={name}");
+            return true;
+        }
+        let is_page = !target.starts_with(tg_ui::entity_link::ENTITY_LINK_SCHEME)
+            && !target.starts_with("mailto:");
+        if is_page && !target.contains("://") {
+            *target = format!("https://{target}");
+        }
+        !is_page || !only_telegram || leads_into_telegram(target)
+    });
+    rich
+}
+
+/// A `t.me` address, or one the program opens itself.
+fn leads_into_telegram(url: &str) -> bool {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.to_ascii_lowercase();
+    scheme.eq_ignore_ascii_case("tg")
+        || ["t.me", "telegram.me", "telegram.dog"]
+            .iter()
+            .any(|own| host == *own || host.strip_suffix(own).is_some_and(|h| h.ends_with('.')))
+}
+
+/// A text of several lines over its caption; gives back the link that was clicked.
+fn about_row(ui: &mut Ui, value: &RichText, caption: &str, colors: &dyn Colors) -> Option<String> {
+    let width = ui.available_width().max(180.0);
+    let text_w = (width - LABELED_PAD_LEFT - LABELED_PAD_RIGHT).max(100.0);
+    let top = ui.available_rect_before_wrap().min;
+    let text_x = top.x + LABELED_PAD_LEFT;
+    let place = Rect::from_min_size(
+        Pos2::new(text_x, top.y + LABELED_PAD_TOP),
+        Vec2::new(text_w, LABELED_LINE_HEIGHT),
+    );
+    let style = tg_ui::style::TextStyle::default_style();
+    let palette = tg_ui::style::TextPalette::default_palette(colors);
+    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(place));
+    let shown = tg_ui::text::render_rich_text(
+        &mut text_ui,
+        Id::unique("tg_info_about"),
+        value,
+        &style,
+        &palette,
+        colors.color("windowFg"),
+        text_w,
+    );
+    let text_h = shown.rect.height().max(LABELED_LINE_HEIGHT);
+    let total_h =
+        LABELED_PAD_TOP + text_h + LABELED_LABEL_SKIP + LABELED_LINE_HEIGHT + LABELED_PAD_BOTTOM;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::hover());
+    resp.widget_info(|| {
+        let name = format!("{caption}: {}", value.text);
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, name)
+    });
+    ui.painter().text(
+        Pos2::new(
+            text_x,
+            rect.min.y + LABELED_PAD_TOP + text_h + LABELED_LABEL_SKIP,
+        ),
+        Align2::LEFT_TOP,
+        caption,
+        font_id_from_style(st::normal_font),
+        colors.color("windowSubTextFg"),
+    );
+    shown.clicked_link
 }
 
 pub(super) fn info_multiline_row(ui: &mut Ui, value: &str, caption: &str, colors: &dyn Colors) {

@@ -14,6 +14,7 @@ pub mod markdown;
 pub mod message_field;
 pub mod parse;
 pub mod tags;
+pub mod timestamps;
 pub mod url;
 pub mod utf16;
 pub mod utilities;

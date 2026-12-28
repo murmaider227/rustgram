@@ -19,10 +19,7 @@ use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, Id, JoinError};
 use tracing::warn;
 
-use super::{
-    SessionAccess, SessionActor, SessionEvent, fatal_auth_error,
-    increment_unread_for_new_incoming_messages, tl_fns, unauthorized_logout,
-};
+use super::{SessionActor, SessionEvent, fatal_auth_error, tl_fns, unauthorized_logout};
 use crate::error::{Result, SessionError};
 
 /// A request of the updates path on its way.

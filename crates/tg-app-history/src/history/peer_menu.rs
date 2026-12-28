@@ -49,6 +49,9 @@ pub enum PeerMenuCommand {
     ViewInfo,
     /// "View as topics" (`showForum`).
     ViewAsTopics,
+    /// The messages of a group with topics in one list (`Filler::addViewAsMessages`), offered over
+    /// the list of its topics.
+    ViewAsMessages,
     /// "Manage group" / "Manage channel" / "Manage bot" (`showEditPeerBox`).
     Manage,
     /// "Post story" (`Media::Stories::PostStory`).
@@ -392,19 +395,10 @@ pub fn history_peer_menu_rows(caps: &PeerMenuCaps, ctx: PeerMenuContext) -> Vec<
 }
 
 /// Whether Rustgram has the box or section a row opens. Rows without one are left out rather
-/// than shown dead: "Create topic" (`NewForumTopicBox`), "View as topics", "Post story",
-/// "Story drafts", "Stories archive" and "Translate".
+/// than shown dead: the story composer posts for the account itself only, not for a channel.
 #[must_use]
-pub const fn peer_menu_command_available(command: PeerMenuCommand) -> bool {
-    !matches!(
-        command,
-        PeerMenuCommand::CreateTopic
-            | PeerMenuCommand::ViewAsTopics
-            | PeerMenuCommand::PostStory
-            | PeerMenuCommand::StoryDrafts
-            | PeerMenuCommand::StoryArchive
-            | PeerMenuCommand::Translate
-    )
+pub const fn peer_menu_command_available(command: PeerMenuCommand, kind: PeerMenuKind) -> bool {
+    !matches!(command, PeerMenuCommand::PostStory) || matches!(kind, PeerMenuKind::SavedMessages)
 }
 
 /// [`history_peer_menu_rows`] without the rows [`peer_menu_command_available`] rejects, and
@@ -416,7 +410,8 @@ pub fn available_peer_menu_rows(caps: &PeerMenuCaps, ctx: PeerMenuContext) -> Ve
         match &row {
             EntryMenuRow::Item(item) => {
                 let available = !item.submenu.is_empty()
-                    || peer_menu_command(&item.id, caps).is_some_and(peer_menu_command_available);
+                    || peer_menu_command(&item.id, caps)
+                        .is_some_and(|command| peer_menu_command_available(command, caps.kind));
                 if available {
                     out.push(row);
                 }
@@ -447,15 +442,18 @@ pub fn host_peer_menu_rows(
     backend: &dyn HistoryBackend,
     peer: &HistoryPeerInfo,
     info_in_third_column: bool,
+    one_column: bool,
+    translate_offered: bool,
 ) -> Vec<EntryMenuRow> {
-    let caps = backend
+    let mut caps = backend
         .peer_menu_caps(peer.summary.id)
         .unwrap_or_else(|| PeerMenuCaps::from_peer_info(peer));
+    caps.translate_offered |= translate_offered;
     available_peer_menu_rows(
         &caps,
         PeerMenuContext {
             info_in_third_column,
-            one_column: false,
+            one_column,
             now: unix_now(),
         },
     )

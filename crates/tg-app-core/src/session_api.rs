@@ -287,6 +287,18 @@ pub trait AppSession:
     /// Returns `true` when `peer_id` is a forum supergroup with topics enabled.
     fn is_forum_peer(&self, peer_id: PeerId) -> bool;
 
+    /// The person wants to see the messages of this group with topics, not the list of its topics
+    /// (`PeerData::viewForumAsMessages`). It counts in one column only.
+    fn views_forum_as_messages(&self, peer_id: PeerId) -> bool {
+        let _ = peer_id;
+        false
+    }
+
+    /// Whether the account has Premium or can buy it (`Main::Session::premiumPossible`).
+    fn premium_possible(&self) -> bool {
+        true
+    }
+
     /// Resolves a message `(peer_id, msg_id)` and optional album item index to a [`MediaItemId`].
     fn resolve_media_item_id(
         &self,

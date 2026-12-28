@@ -7,7 +7,7 @@
 //! reaches them through the session change stream.
 
 use super::Session;
-use crate::changes::{ChangeEvent, PeerUpdateFlags};
+use crate::changes::{ChangeEvent, PeerUpdateFlags, TopicUpdateFlags};
 use crate::id::{PeerId, TimeId};
 use crate::peer::{Peer, PeerNotifySettings};
 
@@ -116,12 +116,13 @@ impl Session {
         let Some(peer) = self.peers.get(&peer_id) else {
             return false;
         };
-        if let Some(until) = peer.common().notify.mute_until {
-            return until > now;
-        }
-        self.notify_default(DefaultNotifyScope::for_peer(peer))
-            .and_then(|d| d.mute_until)
-            .is_some_and(|until| until > now)
+        self.muted_until(peer).is_some_and(|until| until > now)
+    }
+
+    /// The community `peer` belongs to (`CommunityFallback`).
+    fn community_of(peer: &Peer) -> Option<PeerId> {
+        let channel = peer.as_channel().filter(|c| !c.is_community())?;
+        channel.linked_community_id.map(PeerId::from_channel)
     }
 
     /// Whether `peer_id`'s own notification settings were received from the server or set
@@ -151,6 +152,87 @@ impl Session {
         if changed && was_muted == muted {
             self.changes
                 .peer_updated(peer_id, PeerUpdateFlags::NOTIFICATIONS);
+        }
+        if changed {
+            self.community_mute_changed(peer_id, now);
+        }
+    }
+
+    /// The chats of the community `peer_id` follow its setting
+    /// (`NotifySettings::communityParentMuteUpdated`). Nothing happens for another peer.
+    pub fn community_mute_changed(&mut self, peer_id: PeerId, now: TimeId) {
+        if let Some(Peer::Channel(channel)) = self.peers.get(&peer_id)
+            && channel.is_community()
+        {
+            let members: Vec<PeerId> = self
+                .histories
+                .keys()
+                .copied()
+                .filter(|member| {
+                    let peer = self.peers.get(member);
+                    peer.and_then(Self::community_of) == Some(peer_id)
+                })
+                .collect();
+            for member in members {
+                let muted = self.is_peer_notify_muted(member, now);
+                self.set_history_muted(member, muted);
+            }
+        }
+    }
+
+    /// Until when `peer_id` is muted: its own setting, that of its community, that of its kind
+    /// of chat.
+    fn muted_until(&self, peer: &Peer) -> Option<TimeId> {
+        let own = |peer: &Peer| peer.common().notify.mute_until;
+        let community = Self::community_of(peer).and_then(|id| self.peers.get(&id));
+        own(peer).or_else(|| community.and_then(own)).or_else(|| {
+            self.notify_default(DefaultNotifyScope::for_peer(peer))?
+                .mute_until
+        })
+    }
+
+    /// Whether the time of some mute is over at `now` ([`Self::unmute_finished`]).
+    #[must_use]
+    pub fn has_finished_mutes(&self, now: TimeId) -> bool {
+        let over = |until: Option<TimeId>| until.is_some_and(|until| until <= now);
+        self.histories
+            .iter()
+            .filter(|(_, history)| history.muted)
+            .filter_map(|(peer, _)| self.peers.get(peer))
+            .any(|peer| over(self.muted_until(peer)))
+            || self.forums.values().any(|forum| {
+                let mut topics = forum.topics.values();
+                topics.any(|topic| topic.muted && over(topic.notify.mute_until))
+            })
+    }
+
+    /// Chats and topics that were muted for a time are not any more
+    /// (`NotifySettings::unmuteByFinished`).
+    pub fn unmute_finished(&mut self, now: TimeId) {
+        let muted: Vec<PeerId> = self
+            .histories
+            .iter()
+            .filter(|(_, history)| history.muted)
+            .map(|(&peer, _)| peer)
+            .collect();
+        for peer in muted {
+            if !self.is_peer_notify_muted(peer, now) {
+                self.set_history_muted(peer, false);
+            }
+        }
+        let mut groups = Vec::new();
+        for (&peer, forum) in &mut self.forums {
+            for (&root, topic) in &mut forum.topics {
+                if topic.muted && topic.notify.mute_until.is_some_and(|until| until <= now) {
+                    topic.muted = false;
+                    self.changes
+                        .topic_updated(peer, root, TopicUpdateFlags::NOTIFICATIONS);
+                    groups.push(peer);
+                }
+            }
+        }
+        for peer in groups {
+            self.topics_counted(peer);
         }
     }
 }

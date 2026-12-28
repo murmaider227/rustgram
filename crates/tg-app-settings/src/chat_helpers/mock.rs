@@ -212,6 +212,8 @@ impl InlineGifQueryHook for MockInlineGifHook {
 
 /// Complete offline mock backend for `chat_helpers` UI, screenshots, and unit tests.
 pub struct MockChatHelpersBackend {
+    /// What [`ChatHelpersBackend::stickers_version`] says; `None`: another number each time.
+    pub stickers_version: Option<u64>,
     recent_emoji: RecentEmojiStore,
     emoji_variants: EmojiVariants,
     emoji_keywords: EmojiKeywords,
@@ -850,6 +852,7 @@ impl MockChatHelpersBackend {
         recent_hashtags.increment("rust");
 
         Self {
+            stickers_version: None,
             recent_emoji,
             emoji_variants: EmojiVariants::new(),
             emoji_keywords,
@@ -962,6 +965,11 @@ impl MockChatHelpersBackend {
 }
 
 impl ChatHelpersBackend for MockChatHelpersBackend {
+    fn stickers_version(&self) -> u64 {
+        self.stickers_version
+            .unwrap_or_else(tg_app_core::history::backend::unversioned_backend_version)
+    }
+
     fn recent_emoji(&mut self) -> Vec<String> {
         self.recent_emoji
             .visible_recent(false, true)

@@ -44,7 +44,7 @@ use crate::media::{
     photo_to_location,
 };
 use tg_app_core::core_types::dto::inline_media::{
-    InlineMediaDescriptor, PhotoLoadState, VoiceLoadState,
+    FileLoadState, InlineMediaDescriptor, PhotoLoadState, VoiceLoadState,
 };
 use tg_app_core::core_types::misc::InlineDocumentData;
 use tg_app_core::info::backend::SharedMediaThumb;
@@ -321,6 +321,22 @@ fn new_store(index: MediaCacheIndex, root_dir: PathBuf, is_persistent: bool) -> 
     (id, store)
 }
 
+/// A round video that is longer than a few parts starts from a stream, not when all of it is there.
+const fn plays_from_stream(doc: &DocumentData) -> bool {
+    doc.size > 1 << 20
+}
+
+/// Whether the file of a video or a GIF is in the cache, or can get there.
+const fn file_load_state(doc: &DocumentData, cached: bool) -> FileLoadState {
+    if cached {
+        FileLoadState::Loaded
+    } else if doc.size.unsigned_abs() > MAX_INLINE_AUTO_DOWNLOAD_BYTES {
+        FileLoadState::StreamOnly
+    } else {
+        FileLoadState::NotLoaded
+    }
+}
+
 impl LiveMediaCache {
     fn from_index(
         index: MediaCacheIndex,
@@ -553,6 +569,33 @@ impl LiveMediaCache {
         }
     }
 
+    /// The file of `key`, for a thread that may wait for the disk.
+    pub(crate) fn read_file(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.read_blocking(key)
+    }
+
+    /// Whether the cache has the file of `key`; the file itself is not read.
+    pub(crate) fn has_file(&self, key: &str) -> bool {
+        {
+            let mut shared = self.lock();
+            if shared.memory_hit(key).is_some() {
+                return true;
+            }
+            if shared.misses.contains(key) {
+                return false;
+            }
+        }
+        let owned = key.to_owned();
+        let has = self
+            .actor
+            .call(Priority::Read, move |store| store.has(&owned))
+            .unwrap_or(false);
+        if !has {
+            self.lock().note_miss(key);
+        }
+        has
+    }
+
     /// Reads cached bytes for `key`, updating its LRU `last_accessed` timestamp.
     #[must_use]
     pub fn get_blob(&self, key: &str) -> Option<Vec<u8>> {
@@ -647,6 +690,18 @@ impl LiveMediaCache {
     #[must_use]
     pub fn is_in_flight(&self, key: &str) -> bool {
         self.lock().in_flight.contains_key(key)
+    }
+
+    /// Whether anything is being downloaded into the cache.
+    pub(crate) fn has_downloads(&self) -> bool {
+        !self.lock().in_flight.is_empty()
+    }
+
+    /// Bytes of `key` that are here and bytes of all of it, while it is downloaded.
+    pub(crate) fn download_progress(&self, key: &str) -> Option<(u64, u64)> {
+        let shared = self.lock();
+        let flight = shared.in_flight.get(key)?;
+        Some((flight.bytes_loaded, flight.total_bytes))
     }
 
     /// Returns real [`LocalStorageStats`] computed from [`MediaCacheIndex`].
@@ -1103,6 +1158,21 @@ impl LiveMediaCache {
                 let key = document_cache_key(resolved.dc_id, doc.id.0);
                 Some((key, MediaCacheTag::Voice, resolved))
             }
+            MessageMedia::Document(doc)
+                if matches!(
+                    doc.kind,
+                    DocumentKind::Audio | DocumentKind::Gif | DocumentKind::Video
+                ) =>
+            {
+                let resolved = document_to_location(doc);
+                let key = document_cache_key(resolved.dc_id, doc.id.0);
+                let tag = if doc.kind == DocumentKind::Audio {
+                    MediaCacheTag::Audio
+                } else {
+                    MediaCacheTag::Video
+                };
+                Some((key, tag, resolved))
+            }
             MessageMedia::WebPage(wp) => wp.photo.as_ref().map(photo),
             MessageMedia::Game(game) if game.document.is_none() => game.photo.as_ref().map(photo),
             MessageMedia::PaidMedia(paid) => {
@@ -1475,6 +1545,7 @@ impl LiveMediaCache {
                         self.populate_doc_thumb(doc, &mut desc, refresh, rpc, handle, bridge);
                     }
                 }
+                desc.file_load = Some(file_load_state(doc, desc.video_data.is_some()));
                 Some(desc)
             }
             DocumentKind::Video => {
@@ -1484,13 +1555,10 @@ impl LiveMediaCache {
                     desc.video_data = Some(InlineDocumentData::Bytes(video_bytes));
                 }
                 self.populate_doc_thumb(doc, &mut desc, refresh, rpc, handle, bridge);
-                if desc.video_data.is_some() || desc.photo_load.is_some() || desc.has_spoiler {
-                    Some(desc)
-                } else {
-                    None
-                }
+                desc.file_load = Some(file_load_state(doc, desc.video_data.is_some()));
+                Some(desc)
             }
-            DocumentKind::RoundVideo if !autoload => {
+            DocumentKind::RoundVideo if !autoload || plays_from_stream(doc) => {
                 // TGB-2997: a video message is not downloaded when it enters the list unless it
                 // autoplays; only the cache is read, a click downloads it (`download_target`).
                 let resolved = document_to_location(doc);
@@ -1508,6 +1576,9 @@ impl LiveMediaCache {
                         } else {
                             VoiceLoadState::NotLoaded
                         });
+                        if autoload {
+                            desc.file_load = Some(FileLoadState::StreamOnly);
+                        }
                         self.populate_doc_thumb(doc, &mut desc, refresh, rpc, handle, bridge);
                     }
                 }
@@ -1569,10 +1640,18 @@ impl LiveMediaCache {
                 let resolved = document_to_location(doc);
                 let ext = resolved.ext_hint.clone();
                 let key = document_cache_key(resolved.dc_id, doc.id.0);
-                if let Some(bytes) = self.get_blob(&key) {
-                    desc.audio_bytes = Some(bytes);
-                    desc.audio_ext = ext;
-                }
+                // A chat can hold hundreds of songs: only what is played is read, by the thread
+                // that decodes it.
+                desc.audio_ext = ext;
+                let cached = self.has_file(&key);
+                desc.file_load = Some(file_load_state(doc, cached));
+                desc.voice_load = Some(if cached {
+                    VoiceLoadState::Cached
+                } else if self.is_in_flight(&key) {
+                    VoiceLoadState::Loading
+                } else {
+                    VoiceLoadState::NotLoaded
+                });
                 self.populate_doc_thumb(doc, &mut desc, refresh, rpc, handle, bridge);
                 Some(desc)
             }

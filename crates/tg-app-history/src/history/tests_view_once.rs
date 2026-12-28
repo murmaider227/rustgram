@@ -204,6 +204,9 @@ fn a_round_video_is_viewed_with_its_first_frame() {
         f.play(50);
     }
     assert_eq!(f.calls(), [("viewed", MSG)]);
+    let ctx = f.ctx.clone();
+    let floating = f.widget.media_runtime_mut().floating_round(&ctx, 100, 0);
+    assert!(floating.is_none(), "it is seen here once, and nowhere else");
     let (widget, store) = (&mut f.widget, &mut f.store);
     widget.finish_view_once(store);
     assert_eq!(f.calls(), [("viewed", MSG), ("expired", MSG)]);

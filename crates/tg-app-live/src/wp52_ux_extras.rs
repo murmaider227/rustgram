@@ -34,6 +34,9 @@ pub fn fetch_faq_suggestions(live: &LiveSession, faq_url: &str) -> Result<Vec<Fa
     })?;
 
     let tl_enums::messages::WebPage::WebPage(resp) = res;
+    live.write_session(|session| {
+        tg_api::convert::apply_tl_web_page(session, &resp.webpage);
+    });
     let tl_enums::WebPage::WebPage(wp) = resp.webpage else {
         return Ok(Vec::new());
     };

@@ -56,6 +56,8 @@ pub mod session_folders {
 pub struct PendingChatOpen {
     /// Target chat peer ID.
     pub peer_id: PeerId,
+    /// The topic of a group with topics, `MsgId(0)` for the chat itself.
+    pub topic_root_id: MsgId,
     /// Target message ID to scroll/jump to (`MsgId::SHOW_AT_END` for bottom).
     pub msg_id: MsgId,
     /// Optional inline reply draft text carried from a native toast.

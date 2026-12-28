@@ -31,6 +31,7 @@ use crate::chat_helpers::emoji_list_widget::{
 };
 use crate::chat_helpers::gift_box_pack::{GiftBoxPack, GiftBoxPackKind};
 use crate::chat_helpers::paint_helper_icon;
+use crate::chat_helpers::sticker_reads::StickerReads;
 use tg_app_core::history::backend::ListState;
 use tg_app_core::info::later::read_list;
 use tg_app_core::stand_in::theme::Palette;
@@ -531,6 +532,8 @@ pub struct StickersListWidget {
     mood_icons: MoodIconCache,
     confirm_remove_set: Option<StickerSetId>,
     settings_requested: bool,
+    /// The lists as read last.
+    reads: StickerReads,
 }
 
 impl StickersListWidget {
@@ -937,9 +940,14 @@ impl StickersListWidget {
             Pos2::new(full_rect.right(), footer_rect.top()),
         );
 
-        let my_sections = backend.sticker_sections();
-        let featured_sections = backend.featured_sticker_sections();
         let time_secs = ui.input(|i| i.time);
+        // A click or a key may have changed the lists through the panel itself.
+        if ui.input(|i| i.pointer.any_released() || i.events.iter().any(is_key_press)) {
+            self.reads.forget();
+        }
+        self.reads.refresh(backend, time_secs);
+        let my_sections = Arc::clone(&self.reads.my);
+        let featured_sections = Arc::clone(&self.reads.featured);
         let mut any_animated_visible = false;
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
@@ -977,16 +985,13 @@ impl StickersListWidget {
                                     let query_trimmed = self.effective_query();
                                     self.sync_remote_search(&query_trimmed, backend);
 
-                                    let hits = merge_search_hits(
-                                        backend.search_stickers(&query_trimmed),
+                                    let found = self.reads.found(
+                                        backend,
+                                        &query_trimmed,
                                         &self.remote_search_stickers,
+                                        &self.remote_emoji_sets,
                                     );
-
-                                    let emoji_pack_sections: Vec<tg_chat::stickers::StickerPanelSection> =
-                                        self.remote_emoji_sets
-                                            .iter()
-                                            .filter_map(|&sid| backend.sticker_set_section(sid))
-                                            .collect();
+                                    let (hits, emoji_pack_sections) = &*found;
 
                                     if let Some(ref err) = self.remote_search_error.clone() {
                                         ui.add_space(6.0);
@@ -1039,7 +1044,7 @@ impl StickersListWidget {
                                         if !hits.is_empty() {
                                             if let Some(ev) = self.paint_sticker_grid(
                                                 ui,
-                                                &hits,
+                                                hits,
                                                 &mut g_idx,
                                                 time_secs,
                                                 &mut any_animated_visible,
@@ -1097,7 +1102,7 @@ impl StickersListWidget {
                                                     ))
                                                     .color(palette.window_sub_text_fg),
                                             );
-                                            for sec in &emoji_pack_sections {
+                                            for sec in emoji_pack_sections {
                                                 let _ = self.paint_section_header(
                                                     ui,
                                                     sec.id,
@@ -1125,7 +1130,7 @@ impl StickersListWidget {
                                 } else {
                                     self.clear_remote_search_state();
                                     let mut g_idx = 0usize;
-                                    for sec in &my_sections {
+                                    for sec in my_sections.iter() {
                                         let hdr_r = self.paint_section_header(
                                             ui,
                                             sec.id,
@@ -1285,7 +1290,7 @@ impl StickersListWidget {
         });
 
         // 3. Bottom pack icon footer (`StickersListFooter`).
-        let icons = backend.sticker_tab_icons(&my_sections, 24);
+        let icons = self.reads.icons(backend);
         self.paint_footer(ui, footer_rect, &icons, time_secs, backend, palette);
 
         if any_animated_visible {
@@ -1916,10 +1921,17 @@ pub(crate) fn paint_clock_icon(painter: &egui::Painter, center: Pos2, radius: f3
 
 /// Local sticker search hits followed by the remote ones not already found, in order. A set
 /// replaces the `Vec::contains` scan, which was quadratic in the number of hits (TGB-2922).
-fn merge_search_hits<T: Copy + Eq + std::hash::Hash>(mut local: Vec<T>, remote: &[T]) -> Vec<T> {
+pub(super) fn merge_search_hits<T: Copy + Eq + std::hash::Hash>(
+    mut local: Vec<T>,
+    remote: &[T],
+) -> Vec<T> {
     let mut seen: std::collections::HashSet<T> = local.iter().copied().collect();
     local.extend(remote.iter().copied().filter(|id| seen.insert(*id)));
     local
+}
+
+fn is_key_press(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { pressed: true, .. })
 }
 
 #[cfg(test)]
@@ -1930,6 +1942,69 @@ mod tests {
     use crate::chat_helpers::tabbed_selector::SelectorTab;
     use tg_app_core::stand_in::theme::ThemeMode;
     use tg_emoji::EmojiTextureCache;
+
+    #[test]
+    fn an_unchanged_panel_reads_the_lists_once_a_second() {
+        let ctx = egui::Context::default();
+        let mut widget = StickersListWidget::new();
+        let mut backend = MockChatHelpersBackend::new();
+        backend.stickers_version = Some(5);
+        let palette = Palette::for_mode(ThemeMode::Day);
+        let frame =
+            |widget: &mut StickersListWidget, backend: &mut MockChatHelpersBackend, time: f64| {
+                run_frame(&ctx, time, |ctx| {
+                    egui::Area::new(egui::Id::unique("panel")).show(ctx, |ui| {
+                        ui.set_min_size(Vec2::new(345.0, 400.0));
+                        let _ = widget.show(ui, backend, &palette);
+                    });
+                });
+            };
+        for i in 0..30 {
+            frame(&mut widget, &mut backend, f64::from(i) * 0.016);
+        }
+        assert_eq!(widget.reads.reads, 1);
+        backend.stickers_version = Some(6);
+        frame(&mut widget, &mut backend, 0.5);
+        assert_eq!(widget.reads.reads, 2, "something changed");
+        frame(&mut widget, &mut backend, 1.6);
+        assert_eq!(widget.reads.reads, 3, "a second passed");
+    }
+
+    /// The panels of emoji and GIFs do the same as the one of stickers.
+    #[test]
+    fn unchanged_emoji_and_gif_panels_read_their_lists_once_a_second() {
+        use crate::chat_helpers::emoji_list_widget::EmojiListWidget;
+        use crate::chat_helpers::gifs_list_widget::GifsListWidget;
+        let ctx = egui::Context::default();
+        let (mut emoji, mut gifs) = (EmojiListWidget::new(), GifsListWidget::new());
+        let mut backend = MockChatHelpersBackend::new();
+        let mut cache = EmojiTextureCache::new();
+        backend.stickers_version = Some(5);
+        let palette = Palette::for_mode(ThemeMode::Day);
+        let mut frame = |backend: &mut MockChatHelpersBackend, time: f64, query: &str| {
+            emoji.set_search_query(query);
+            gifs.set_search_query(query);
+            run_frame(&ctx, time, |ctx| {
+                egui::Area::new(egui::Id::unique("panel")).show(ctx, |ui| {
+                    ui.set_min_size(Vec2::new(345.0, 400.0));
+                    let _ = emoji.show(ui, backend, &mut cache, &palette);
+                });
+                egui::Area::new(egui::Id::unique("other")).show(ctx, |ui| {
+                    ui.set_min_size(Vec2::new(345.0, 400.0));
+                    let _ = gifs.show(ui, backend, &mut EmojiTextureCache::new(), &palette);
+                });
+            });
+            (emoji.reads(), gifs.reads())
+        };
+        for i in 0..30 {
+            assert_eq!(frame(&mut backend, f64::from(i) * 0.016, ""), (1, 1));
+        }
+        assert_eq!(frame(&mut backend, 0.5, "cat"), (2, 2), "another query");
+        assert_eq!(frame(&mut backend, 0.6, "cat"), (2, 2));
+        backend.stickers_version = Some(6);
+        assert_eq!(frame(&mut backend, 0.7, "cat"), (3, 3), "something changed");
+        assert_eq!(frame(&mut backend, 1.8, "cat"), (4, 4), "a second passed");
+    }
 
     fn run_frame(ctx: &egui::Context, time: f64, mut paint: impl FnMut(&egui::Context)) {
         let input = egui::RawInput {

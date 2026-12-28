@@ -43,7 +43,8 @@ pub(super) fn show_autocomplete(
         emoji_cache,
         palette,
     )?;
-    chosen(action, history, backend, now_secs)
+    let possible = tg_ui::premium_sold::premium_sold(ctx).possible;
+    chosen(action, history, backend, now_secs, possible)
 }
 
 /// The keys that are for the suggestions, before the field gets them: Enter chooses and does not
@@ -71,7 +72,8 @@ pub(super) fn suggestion_keys(
             i.consume_key(Modifiers::NONE, key);
         }
     });
-    chosen(action?, history, backend, ctx.input(|i| i.time))
+    let possible = tg_ui::premium_sold::premium_sold(ctx).possible;
+    chosen(action?, history, backend, ctx.input(|i| i.time), possible)
 }
 
 fn chosen(
@@ -79,6 +81,7 @@ fn chosen(
     history: &mut HistoryWidget,
     backend: &mut dyn HistoryBackend,
     now_secs: f64,
+    premium_possible: bool,
 ) -> Option<String> {
     match action {
         AutocompleteAction::ReplaceText(ins) => {
@@ -95,6 +98,8 @@ fn chosen(
         AutocompleteAction::SendSticker(document_id) => {
             history.send_suggested_sticker(document_id, backend, now_secs);
         }
+        // `StickerToast`: where Premium is not sold nothing says that it is needed.
+        AutocompleteAction::PremiumRequired(_) if !premium_possible => {}
         AutocompleteAction::PremiumRequired(_) => {
             return Some("Telegram Premium is required for this sticker".to_owned());
         }

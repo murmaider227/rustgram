@@ -10,7 +10,7 @@ use tg_ui::fonts::ensure_tdesktop_fonts;
 use crate::calls::backend::{ActiveCallSnapshot, GroupCallSnapshot};
 use crate::calls::format::format_duration_text;
 use crate::calls::theme::{
-    CALL_BAR_HEIGHT, CallPalette, paint_avatar, paint_horizontal_gradient, paint_mic_icon,
+    CALL_BAR_HEIGHT, CallPalette, paint_horizontal_gradient, paint_mic_icon, paint_peer_avatar,
     paint_phone_icon, paint_signal_bars, with_alpha,
 };
 
@@ -276,12 +276,11 @@ impl CallsTopBar {
         // Overlapping speaker avatars (`groupCallTopBarUserpics`: size 28, shift 8).
         let mut x = mute_rect.right() + 14.0;
         for member in group.members.iter().take(3) {
-            paint_avatar(
+            paint_peer_avatar(
                 &painter,
                 Pos2::new(x, rect.center().y),
                 12.0,
-                member.peer.avatar_color,
-                &member.peer.initials,
+                &member.peer,
                 9.5,
             );
             x += 18.0;

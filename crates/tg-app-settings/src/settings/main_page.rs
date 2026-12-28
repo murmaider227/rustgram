@@ -709,69 +709,11 @@ pub fn render_main_settings_page_with_extras(
 
     section_break(ui, colors);
 
-    // 5. Premium section (`BuildPremiumSection`): Premium, Stars, TON, Business, Send a Gift.
-    if settings_row(
-        ui,
-        &tr::lng_premium_summary_title(),
-        None,
-        None,
-        Some(SettingsIconKind::Premium),
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
-        out.open_payments = Some(tg_app_core::core_types::window_types::PaymentsScreen::Premium);
+    // 5. Premium section: left out where Premium is not sold.
+    if tg_ui::premium_sold::premium_sold(ui.ctx()).possible {
+        premium_section(ui, colors, &mut out);
+        section_break(ui, colors);
     }
-    if settings_row(
-        ui,
-        &tr::lng_settings_credits(),
-        None,
-        None,
-        Some(SettingsIconKind::Stars),
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
-        out.open_payments = Some(tg_app_core::core_types::window_types::PaymentsScreen::Stars);
-    }
-
-    // Built-in TON Wallet entry (tdesktop's `main/currency` row, gated by `WalletAppConfig`).
-    crate::wallet::AppWalletHost::render_settings_entry(ui, colors);
-
-    if settings_row(
-        ui,
-        &tr::lng_business_title(),
-        None,
-        None,
-        Some(SettingsIconKind::Business),
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
-        out.open_business = true;
-    }
-    if settings_row(
-        ui,
-        strings::SEND_A_GIFT_TITLE,
-        None,
-        None,
-        Some(SettingsIconKind::Gift),
-        false,
-        false,
-        colors,
-    )
-    .clicked()
-    {
-        out.open_payments = Some(tg_app_core::core_types::window_types::PaymentsScreen::StarGifts);
-    }
-
-    section_break(ui, colors);
 
     // 6. Help section (`BuildHelpSection`): FAQ, Features, Ask. The keys legend button of the FAQ
     // row is left out: its box is not ported.
@@ -840,5 +782,71 @@ fn format_cover_phone(raw: &str) -> String {
         formatted
     } else {
         format!("+{formatted}")
+    }
+}
+
+/// `BuildPremiumSection`: Premium, Stars, TON, Business, Send a Gift.
+fn premium_section(ui: &mut Ui, colors: &dyn Colors, out: &mut MainPageOutput) {
+    let sold = tg_ui::premium_sold::premium_sold(ui.ctx());
+    if settings_row(
+        ui,
+        &tr::lng_premium_summary_title(),
+        None,
+        None,
+        Some(SettingsIconKind::Premium),
+        false,
+        false,
+        colors,
+    )
+    .clicked()
+    {
+        out.open_payments = Some(tg_app_core::core_types::window_types::PaymentsScreen::Premium);
+    }
+    if settings_row(
+        ui,
+        &tr::lng_settings_credits(),
+        None,
+        None,
+        Some(SettingsIconKind::Stars),
+        false,
+        false,
+        colors,
+    )
+    .clicked()
+    {
+        out.open_payments = Some(tg_app_core::core_types::window_types::PaymentsScreen::Stars);
+    }
+
+    // Built-in TON Wallet entry (tdesktop's `main/currency` row, gated by `WalletAppConfig`).
+    crate::wallet::AppWalletHost::render_settings_entry(ui, colors);
+
+    if settings_row(
+        ui,
+        &tr::lng_business_title(),
+        None,
+        None,
+        Some(SettingsIconKind::Business),
+        false,
+        false,
+        colors,
+    )
+    .clicked()
+    {
+        out.open_business = true;
+    }
+    if sold.can_buy
+        && settings_row(
+            ui,
+            strings::SEND_A_GIFT_TITLE,
+            None,
+            None,
+            Some(SettingsIconKind::Gift),
+            false,
+            false,
+            colors,
+        )
+        .clicked()
+    {
+        out.open_payments = Some(tg_app_core::core_types::window_types::PaymentsScreen::StarGifts);
     }
 }

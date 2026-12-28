@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use tg_app_core::core_types::misc::InlineDocumentData;
 use tg_audio::AudioType;
 use tg_video::{MemoryRangeLoader, PART_SIZE, RangeLoader};
 
@@ -179,4 +180,121 @@ fn a_backend_that_cannot_stream_downloads_the_round_video_first() {
         Some(ROUND),
         "and plays when it is there"
     );
+}
+
+fn wait_for<T>(what: &str, mut ask: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(found) = ask() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+/// The list was painted with the message, and is not painted now.
+fn now_ms_covered(rt: &mut HistoryMediaRuntime, ctx: &egui::Context) {
+    let covered = rt.floating_round(ctx, 100, 1_030).expect("plays");
+    assert!(!covered.on_screen, "the circle comes");
+}
+
+#[test]
+fn a_round_video_that_leaves_the_screen_goes_on_in_the_floating_circle() {
+    let mut rt = HistoryMediaRuntime::new(false);
+    rt.register_descriptor(
+        ROUND,
+        InlineMediaDescriptor {
+            video_data: Some(InlineDocumentData::Bytes(round_file())),
+            audio_bytes: Some(round_file()),
+            audio_ext: Some("mp4".to_owned()),
+            ..InlineMediaDescriptor::default()
+        },
+    );
+    rt.sync_peer_audio_tracks(PEER, &[]);
+    let ctx = egui::Context::default();
+    assert!(rt.floating_round(&ctx, 100, 0).is_none(), "nothing plays");
+    rt.click_round_video(PEER, ROUND, "Ivo Marten", 8, 1_000);
+    let frame = |rt: &mut HistoryMediaRuntime, now_ms: i64, on_screen: bool| {
+        rt.begin_frame(now_ms);
+        if on_screen {
+            let _ = rt.round_clip_frame(&ctx, ROUND, 240, true, now_ms);
+        }
+        rt.finish_frame(now_ms);
+        rt.advance_audio_ms(20);
+        rt.floating_round(&ctx, 100, now_ms)
+    };
+    let mut now_ms = 1_000;
+    let mut next = || {
+        now_ms += 20;
+        now_ms
+    };
+    let shown = frame(&mut rt, next(), true).expect("plays");
+    assert!(
+        shown.on_screen && shown.texture.is_none(),
+        "not decoded twice"
+    );
+
+    // A page covers the list, or the chat is closed: nothing paints it any more.
+    now_ms_covered(&mut rt, &ctx);
+
+    // Scrolled away: the sound goes on and the circle has its picture.
+    let away = wait_for("a picture for the circle", || {
+        frame(&mut rt, next(), false).filter(|r| r.texture.is_some() && r.progress > 0.05)
+    });
+    assert_eq!(
+        (away.peer_id, away.msg_id, away.on_screen),
+        (PEER, ROUND, false)
+    );
+    assert!(!away.paused);
+    // Another chat is open: its messages have other numbers, and the circle stays.
+    rt.sync_peer_audio_tracks(PeerId(78), &[]);
+    assert!(frame(&mut rt, next(), true).is_some_and(|r| !r.on_screen));
+
+    rt.pause_floating_round();
+    let paused = wait_for("the pause", || {
+        frame(&mut rt, next(), false).filter(|r| r.paused)
+    });
+    let later = frame(&mut rt, next(), false).expect("still there");
+    assert!((later.progress - paused.progress).abs() < 0.02);
+    rt.close_floating_round();
+    assert!(frame(&mut rt, next(), false).is_none());
+    assert!(!rt.is_round_video_unmuted(ROUND));
+}
+
+#[test]
+fn a_long_round_video_autoplays_from_a_stream_when_it_is_on_screen() {
+    let mut rt = HistoryMediaRuntime::new(false);
+    rt.register_descriptor(
+        ROUND,
+        InlineMediaDescriptor {
+            file_load: Some(tg_app_core::core_types::dto::inline_media::FileLoadState::StreamOnly),
+            ..not_downloaded()
+        },
+    );
+    assert!(
+        rt.take_download_actions().is_empty(),
+        "not before it is shown"
+    );
+    assert!(rt.round_autoplays_from_stream(ROUND));
+    let ctx = egui::Context::default();
+    let rv = crate::history::sections_model::RoundVideoAttachment {
+        duration_secs: 8,
+        diameter_px: 240,
+        accent_rgb: ([1, 2, 3], [4, 5, 6]),
+        is_unread: true,
+    };
+    let colors = HistoryColors::from_palette(&tg_app_core::stand_in::theme::Palette::day());
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(240.0));
+        let _ =
+            paint_round_video_inline(ui, PEER, ROUND, "Ivo Marten", &rv, rect, &colors, &mut rt);
+    });
+    out.textures_delta.clear();
+    assert_eq!(
+        rt.take_download_actions(),
+        vec![(ROUND, MediaDownloadAction::Stream)]
+    );
+    assert_eq!(rt.round_video_phase(ROUND), RoundVideoPhase::SilentLoop);
+    assert!(!rt.is_round_video_unmuted(ROUND));
 }

@@ -813,10 +813,9 @@ impl UpdatesHandler {
             } => {
                 // The view reloads the end of the chat at once; the `pts` and what arrived
                 // meanwhile wait for the range request, if one is needed.
-                session
-                    .get()
-                    .await
-                    .invalidate_history_bottom(PeerId::from_channel(channel_id));
+                let session = session.get().await;
+                session.invalidate_history_bottom(PeerId::from_channel(channel_id));
+                session.reload_topics(PeerId::from_channel(channel_id));
                 self.events.push(UpdateEvent::ChannelTooLong {
                     channel_id,
                     pts: pts.or_else(|| self.machine.channel_pts(channel_id)),

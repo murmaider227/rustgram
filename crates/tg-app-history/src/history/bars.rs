@@ -417,13 +417,13 @@ pub fn paint_top_bar_with_menu(
         );
         if peer.summary.is_saved_messages {
             EmptyUserpic::paint_saved_messages(ui.painter(), photo, &ui_colors);
-        } else if !tg_ui::userpic_images::paint_userpic_image(
+        } else if !tg_ui::userpic_images::paint_userpic_image_in_shape(
             ui.painter(),
             photo,
             peer.summary.id.0,
         ) {
             EmptyUserpic::for_peer(peer.summary.id.bare(), &peer.summary.title, &ui_colors)
-                .paint_circle(ui.painter(), photo);
+                .paint_for_peer(ui.painter(), photo, peer.summary.id.0);
         }
         let resp = ui.interact(avatar_rect, base_id.with("userpic"), Sense::click());
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Chat info"));

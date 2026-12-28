@@ -190,3 +190,87 @@ fn terminating_a_session_returns_at_once_and_drops_it_when_the_server_confirms()
     assert_eq!(rpc.calls::<tl_fns::auth::ResetAuthorizations>().len(), 1);
     assert_eq!(live.active_sessions().len(), 1, "this session stays");
 }
+
+/// Gifts that are not taken, people who write for nothing and the timer of chosen chats.
+#[test]
+fn what_the_boxes_of_the_privacy_page_save_reaches_the_server() {
+    use tg_app_core::settings::backend::{PrivacyKey, PrivacyOption, PrivacyRule};
+
+    let (rpc, mut live) = slow_server();
+    let global = |gifts: Option<tl_enums::DisallowedGiftsSettings>, button: bool| {
+        tl_enums::GlobalPrivacySettings::GlobalPrivacySettings(tl_types::GlobalPrivacySettings {
+            archive_and_mute_new_noncontact_peers: false,
+            keep_archived_unmuted: false,
+            keep_archived_folders: false,
+            hide_read_marks: false,
+            new_noncontact_peers_require_premium: false,
+            display_gifts_button: button,
+            noncontact_peers_paid_stars: None,
+            disallowed_gifts: gifts,
+        })
+        .to_bytes()
+    };
+    rpc.set_handler(move |ctor, body| match ctor {
+        c if c == tl_fns::account::GetGlobalPrivacySettings::CONSTRUCTOR_ID => {
+            Some(global(None, false))
+        }
+        c if c == tl_fns::account::SetGlobalPrivacySettings::CONSTRUCTOR_ID => {
+            // The answer of the server is what was sent.
+            Some(body[4..].to_vec())
+        }
+        c if c == tl_fns::account::SetPrivacy::CONSTRUCTOR_ID => Some(
+            tl_enums::account::PrivacyRules::PrivacyRules(tl_types::account::PrivacyRules {
+                rules: Vec::new(),
+                chats: Vec::new(),
+                users: Vec::new(),
+            })
+            .to_bytes(),
+        ),
+        _ => None,
+    });
+    let _ = live.global_privacy();
+    assert!(live.wait_settings_reads(Duration::from_secs(10)));
+    let mut settings = live.global_privacy();
+    settings.show_gift_button = true;
+    settings.refused_gifts.unique = true;
+    let person = PEER_ID;
+    crate::window_waits::in_background(|| {
+        live.set_global_privacy(settings.clone())?;
+        let free = PrivacyRule {
+            option: PrivacyOption::Nobody,
+            always_allow: vec![person],
+            ..PrivacyRule::default()
+        };
+        live.set_privacy_rule(PrivacyKey::NoPaidMessages, free)
+    })
+    .expect("saved");
+    assert_eq!(live.global_privacy(), settings);
+    let sent = rpc.calls::<tl_fns::account::SetGlobalPrivacySettings>();
+    let tl_enums::GlobalPrivacySettings::GlobalPrivacySettings(sent) = &sent[0].settings;
+    assert!(sent.display_gifts_button);
+    let Some(tl_enums::DisallowedGiftsSettings::DisallowedGiftsSettings(gifts)) =
+        &sent.disallowed_gifts
+    else {
+        panic!("no gifts were sent");
+    };
+    assert!(gifts.disallow_unique_stargifts && !gifts.disallow_limited_stargifts);
+    let sent = rpc.calls::<tl_fns::account::SetPrivacy>();
+    assert!(matches!(
+        sent[0].key,
+        tl_enums::InputPrivacyKey::NoPaidMessages
+    ));
+    let has_person = sent[0].rules.iter().any(|rule| {
+        matches!(rule, tl_enums::InputPrivacyRule::InputPrivacyValueAllowUsers(allow)
+            if allow.users.len() == 1)
+    });
+    assert!(has_person, "{:?}", sent[0].rules);
+
+    // The timer goes to each of the chosen chats.
+    let _ = crate::window_waits::in_background(|| live.set_chats_ttl(&[person], 86_400));
+    assert!(live.wait_box_work(Duration::from_secs(10)));
+    let sent = rpc.calls::<tl_fns::messages::SetHistoryTTL>();
+    assert_eq!(
+        sent.iter().map(|call| call.period).collect::<Vec<_>>(),
+        [86_400]
+    );
+}

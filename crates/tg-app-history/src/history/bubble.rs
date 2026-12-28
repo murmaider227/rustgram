@@ -17,6 +17,7 @@ use tg_history::consts::{
 use tg_history::{
     BubbleCornerRounding, BubbleRounding, MessageLayout, ServiceLayout, TextSelection,
 };
+use tg_ui::quote_bar::{Outlines, paint_quote_bar};
 use tg_ui::text::{
     RichTextOptions, SyntaxHighlightPalette, render_prepared_rich_text_selected,
     render_prepared_text_with_entities,
@@ -51,6 +52,8 @@ pub enum MessagePaintEvent {
     JumpToMessage(MsgId),
     /// Clicked a hyperlink / mention / hashtag inside rich text.
     OpenLink(String),
+    /// Clicked a reply to a story or to a message of another chat.
+    OpenReply(tg_app_core::history::backend::ReplyLink),
     /// Clicked a hidden hyperlink (`messageEntityTextUrl` / `EntityType::CustomUrl`) that
     /// requires scheme validation and confirmation before opening externally.
     OpenHiddenLink(String),
@@ -141,13 +144,50 @@ pub enum ServiceCardAction {
     Suggestion(crate::history::suggestion_cards::SuggestionCardAction),
 }
 
-/// Returns `true` when `lp` represents an Invoice or Payment Receipt card.
+/// Whether a click on an entity asks first (`HiddenUrlClickHandler`): the text shows another thing
+/// than the address. A time in the text leads to a moment of a message, or to a web page.
+fn asks_before_opening(kind: tg_text::EntityType, target: &str) -> bool {
+    match kind {
+        tg_text::EntityType::CustomUrl => true,
+        tg_text::EntityType::MediaTimestamp => {
+            tg_ui::entity_link::EntityLink::parse(target).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// `previewOfHiddenUrl` of `WebPage::countOptimalSize`: the text of `msg` does not name the address
+/// of its page, or the address looks like another one.
+fn preview_hides_address(msg: &HistoryMessage, page: &LinkPreviewData) -> bool {
+    fn simplify(url: &str) -> String {
+        let url = url.to_lowercase();
+        let url = url.strip_suffix('/').unwrap_or(&url);
+        let bare = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"));
+        bare.unwrap_or(url).to_owned()
+    }
+    if page.facts.opens_inside {
+        return false;
+    }
+    if tg_text::url::is_suspicious(&page.url) {
+        return true;
+    }
+    let address = simplify(&page.url);
+    !msg.text.entities.iter().any(|entity| {
+        entity.entity_type() == tg_text::EntityType::Url
+            && msg
+                .text
+                .slice_entity(entity)
+                .is_some_and(|link| simplify(link) == address)
+    })
+}
+
+/// Returns `true` when `lp` represents an Invoice or Payment Receipt card. Only the address says
+/// so, which the app writes itself: a web page chooses its name.
 #[must_use]
 pub fn is_invoice_link_preview(lp: &LinkPreviewData) -> bool {
-    matches!(
-        lp.site_name.as_str(),
-        "Invoice" | "Test Invoice" | "Payment Receipt"
-    ) || lp.url.starts_with("tg://invoice")
+    lp.url.starts_with("tg://invoice")
         || lp.url.starts_with("msg:")
         || lp.url.starts_with("receipt:")
 }
@@ -162,15 +202,6 @@ pub fn parse_paid_media_stars(lp: &LinkPreviewData) -> Option<i64> {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(1);
         return Some(stars.max(1));
-    }
-    if lp.site_name == "Paid Media" {
-        let digits: String = lp
-            .title
-            .chars()
-            .skip_while(|c| !c.is_ascii_digit())
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        return Some(digits.parse::<i64>().unwrap_or(1).max(1));
     }
     None
 }
@@ -191,10 +222,11 @@ pub struct LinkPreviewRows {
 }
 
 const LINK_PREVIEW_PAD_TOP: i32 = 5;
-const LINK_PREVIEW_PAD_BOTTOM: i32 = 5;
-const LINK_PREVIEW_SITE_NAME_H: i32 = 15;
-const LINK_PREVIEW_TITLE_H: i32 = 17;
-const LINK_PREVIEW_DESCRIPTION_H: i32 = 16;
+const LINK_PREVIEW_PAD_BOTTOM: i32 = 7;
+/// `UnitedLineHeight()`: every line of a web page has the same height.
+const LINK_PREVIEW_LINE_H: i32 = crate::history::link_preview::LINE as i32;
+const CARD_SITE_NAME_H: i32 = 15;
+const CARD_TITLE_H: i32 = 17;
 
 /// Lays out the text lines of `lp`'s preview block (see [`LinkPreviewRows`]).
 ///
@@ -205,24 +237,22 @@ pub fn link_preview_card_rows(lp: &LinkPreviewData) -> LinkPreviewRows {
     if is_invoice_link_preview(lp) || parse_paid_media_stars(lp).is_some() {
         return LinkPreviewRows {
             site_name: Some(LINK_PREVIEW_PAD_TOP),
-            title: Some(LINK_PREVIEW_PAD_TOP + LINK_PREVIEW_SITE_NAME_H),
-            description: Some(
-                LINK_PREVIEW_PAD_TOP + LINK_PREVIEW_SITE_NAME_H + LINK_PREVIEW_TITLE_H,
-            ),
+            title: Some(LINK_PREVIEW_PAD_TOP + CARD_SITE_NAME_H),
+            description: Some(LINK_PREVIEW_PAD_TOP + CARD_SITE_NAME_H + CARD_TITLE_H),
             height: 84,
         };
     }
     let mut y = LINK_PREVIEW_PAD_TOP;
-    let mut line = |present: bool, h: i32| {
+    let mut line = |present: bool| {
         present.then(|| {
             let top = y;
-            y += h;
+            y += LINK_PREVIEW_LINE_H;
             top
         })
     };
-    let site_name = line(!lp.site_name.is_empty(), LINK_PREVIEW_SITE_NAME_H);
-    let title = line(!lp.title.is_empty(), LINK_PREVIEW_TITLE_H);
-    let description = line(!lp.description.is_empty(), LINK_PREVIEW_DESCRIPTION_H);
+    let site_name = line(!lp.site_name.is_empty());
+    let title = line(!lp.title.is_empty());
+    let description = line(!lp.description.is_empty());
     LinkPreviewRows {
         site_name,
         title,
@@ -231,10 +261,33 @@ pub fn link_preview_card_rows(lp: &LinkPreviewData) -> LinkPreviewRows {
     }
 }
 
-/// Returns the layout height in logical pixels reserved for a bubble's `link_preview` card.
+/// Height of a bubble's `link_preview` card with one line of each text and without the picture:
+/// an estimate until the bubble is measured ([`link_preview_size`]).
 #[must_use]
 pub fn link_preview_card_height(lp: &LinkPreviewData) -> i32 {
     link_preview_card_rows(lp).height
+}
+
+/// Whether the card is about a payment: it has a layout and a button of its own.
+fn is_payment_card(lp: &LinkPreviewData) -> bool {
+    is_invoice_link_preview(lp) || parse_paid_media_stars(lp).is_some()
+}
+
+/// Height of the card of `lp` in `width` pixels, and the width it would like to have.
+pub(super) fn link_preview_size(
+    painter: &egui::Painter,
+    lp: &LinkPreviewData,
+    width: i32,
+) -> (i32, i32) {
+    if is_payment_card(lp) {
+        return (link_preview_card_rows(lp).height, 240);
+    }
+    let white = crate::history::link_preview::PreviewColors {
+        accent: Color32::WHITE,
+        text: Color32::WHITE,
+    };
+    let layout = crate::history::link_preview::layout(painter, lp, width as f32, white);
+    (layout.size.y as i32, layout.optimal_width as i32)
 }
 
 /// Optional bot inline-keyboard rendering context passed into [`paint_message_element_with_bots`].
@@ -732,7 +785,7 @@ fn paint_message_element_internal(
     colors: &HistoryColors,
     assets: &mut MediaAssetCache,
     voice_state: &mut VoicePlaybackState,
-    runtime: Option<&mut HistoryMediaRuntime>,
+    mut runtime: Option<&mut HistoryMediaRuntime>,
     inline_kb: Option<InlineKeyboardRenderCtx<'_>>,
     summary: Option<&MessageSummaryEntry>,
     paused_chat_effects: bool,
@@ -797,7 +850,7 @@ fn paint_message_element_internal(
             .forward
             .is_none()
             .then(|| crate::history::name_line::via_fg(colors, layout.has_out_layout));
-        if show_sender_name {
+        let via_rect = if show_sender_name {
             let name_fg =
                 crate::history::name_line::sender_name_fg(msg, colors, &ui_colors, is_selected);
             crate::history::name_line::paint_from_name(
@@ -808,10 +861,15 @@ fn paint_message_element_internal(
                 via_fg,
                 colors,
                 ui.ctx().input(|i| i.time),
-            );
-        } else if let Some(fg) = via_fg {
-            crate::history::name_line::paint_via_line(ui.painter(), msg, line, fg);
-        }
+            )
+        } else {
+            via_fg.and_then(|fg| {
+                crate::history::name_line::paint_via_line(ui.painter(), msg, line, fg)
+            })
+        };
+        let clicked =
+            via_rect.and_then(|rect| crate::history::name_line::via_clicked(ui, msg, rect));
+        events.extend(clicked.map(MessagePaintEvent::OpenLink));
         header_y += layout.header_heights.from_name_or_via as f32;
     }
 
@@ -825,13 +883,14 @@ fn paint_message_element_internal(
             colors.msg_in_reply_bar
         };
         let label = crate::history::name_line::forwarded_header_text(msg, fwd);
-        ui.painter().text(
-            Pos2::new(inner_left, header_y),
-            Align2::LEFT_TOP,
-            label,
-            FontId::proportional(12.5),
-            fwd_color,
-        );
+        let pos = Pos2::new(inner_left, header_y);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label, FontId::proportional(12.5), fwd_color);
+        let clicked = crate::history::name_line::via_rect_in_header(msg, &galley, pos)
+            .and_then(|rect| crate::history::name_line::via_clicked(ui, msg, rect));
+        events.extend(clicked.map(MessagePaintEvent::OpenLink));
+        ui.painter().galley(pos, galley, fwd_color);
         header_y += layout.header_heights.forwarded as f32;
     }
 
@@ -844,113 +903,39 @@ fn paint_message_element_internal(
             Pos2::new(inner_left, header_y + 2.0),
             Vec2::new(inner_w, reply_h),
         );
-        let bar_color = if layout.has_out_layout {
-            colors.msg_out_reply_bar
+        // `Reply::paint`: the colours of the author (`coloredReplyCache`), or of the bubble in an
+        // own message and while nobody is known.
+        let accent = reply
+            .author_accent
+            .unwrap_or_else(|| tg_ui::peer_color::PeerAccent::for_peer_id(reply.author_color_id));
+        let known = !reply.author_name.is_empty();
+        let (name_fg, bar, background) = if layout.has_out_layout {
+            let bar = colors.msg_out_reply_bar;
+            (bar, bar, colors.msg_out_reply_bg)
+        } else if reply.author_name.is_empty() {
+            let bar = colors.msg_in_reply_bar;
+            (bar, bar, colors.msg_in_reply_bg)
         } else {
-            colors.msg_in_reply_bar
-        };
-        let bg_color = if layout.has_out_layout {
-            colors.msg_out_reply_bg
-        } else {
-            colors.msg_in_reply_bg
-        };
-
-        ui.painter()
-            .rect_filled(reply_rect, CornerRadius::same(4), bg_color);
-        let accent_bar = Rect::from_min_size(reply_rect.min, Vec2::new(3.0, reply_rect.height()));
-        ui.painter()
-            .rect_filled(accent_bar, CornerRadius::same(2), bar_color);
-
-        // `Reply::paint`: the 32x32 media preview, then name and text `previewSkip` further
-        // right.
-        let mut text_x = reply_rect.left() + HISTORY_REPLY_PADDING.left as f32;
-        if paint_reply_thumb(ui, assets, peer_id, msg.id, reply, reply_rect).is_some() {
-            text_x += reply_preview_skip() as f32;
-        }
-
-        let name_col = if layout.has_out_layout {
-            bar_color
-        } else {
-            crate::history::name_line::reply_author_name_fg(reply, colors, &ui_colors, is_selected)
-        };
-        // history_view_reply.cpp: name in `msgNameStyle` (semibold 13px), one elided line of
-        // `defaultTextStyle` (13px) in the bubble's text colour below it.
-        let text_max_w =
-            (reply_rect.right() - text_x - HISTORY_REPLY_PADDING.right as f32).max(40.0);
-        let name_top = reply_rect.top() + HISTORY_REPLY_PADDING.top as f32;
-        if reply.author_name.is_empty() {
-            // `Reply::paint` without `_displaying`: the "Loading..." / "Deleted message" state in
-            // `msgDateFont` and the reply bar colour, half a line below the top padding.
-            let state_font = FontId::proportional(13.0);
-            let state = elided_line(ui, &reply.preview_text, state_font, bar_color, text_max_w);
-            let state_top = name_top + state.size().y / 2.0;
-            ui.painter()
-                .galley(Pos2::new(text_x, state_top), state, bar_color);
-        } else {
-            let name = elided_line(
-                ui,
-                &reply.author_name,
-                FontId::new(13.0, tg_ui::fonts::family_semibold()),
-                name_col,
-                text_max_w,
+            let accent = crate::history::name_line::reply_author_name_fg(
+                reply,
+                colors,
+                &ui_colors,
+                is_selected,
             );
-            let name_h = name.size().y.max(18.0);
-            ui.painter()
-                .galley(Pos2::new(text_x, name_top), name, name_col);
-            // The media part of the text ("Photo") takes the name colour
-            // (`replyTextPalette.linkFg`), the rest the bubble's text colour.
-            let (snippet_text, colored_len, spoilers) = if let Some(ref quote) = reply.quote_text {
-                (format!("“{quote}”"), 0, &[][..])
-            } else {
-                (
-                    reply.preview_text.clone(),
-                    reply.preview_colored_len,
-                    reply.preview_spoilers.as_slice(),
-                )
-            };
-            let snippet = reply_text_line(
-                ui,
-                &snippet_text,
-                colored_len,
-                spoilers,
-                FontId::proportional(13.0),
-                name_col,
-                colors.text_fg,
-                text_max_w,
-            );
-            let snippet_pos = Pos2::new(text_x, name_top + name_h);
-            ui.painter()
-                .galley(snippet_pos, snippet.galley, colors.text_fg);
-            if !snippet.spoilers.is_empty() {
-                // `replyTextPalette.spoilerFg`: the message's date colour, as in its text.
-                let rects: Vec<Rect> = snippet
-                    .spoilers
-                    .iter()
-                    .map(|r| r.translate(snippet_pos.to_vec2()))
-                    .collect();
-                tg_ui::effects::paint_text_spoiler(
-                    ui.ctx(),
-                    ui.painter(),
-                    &rects,
-                    snippet_pos,
-                    selected_text_palette(colors, layout.has_out_layout, is_selected).spoiler_fg,
-                    1.0,
-                );
-            }
-        }
-
-        let reply_resp = ui.interact(
-            reply_rect,
-            Id::unique(("tg_reply_hdr", msg.id.0)),
-            Sense::click(),
-        );
-        if reply_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        // A reply to a story has no message to jump to.
-        if reply_resp.clicked() && reply.reply_to_msg_id.0 != 0 {
-            events.push(MessagePaintEvent::JumpToMessage(reply.reply_to_msg_id));
-        }
+            let bar = accent.gamma_multiply(REPLY_BAR_OPACITY);
+            (accent, bar, accent.gamma_multiply(REPLY_BG_OPACITY))
+        };
+        let look = ReplyLook {
+            bar,
+            outlines: author_outlines(accent, known, layout.has_out_layout, bar, colors),
+            background,
+            name: name_fg,
+            text: colors.text_fg,
+            spoiler: selected_text_palette(colors, layout.has_out_layout, is_selected).spoiler_fg,
+        };
+        events.extend(paint_reply_block(
+            ui, assets, peer_id, msg, reply, reply_rect, look,
+        ));
     }
 
     // 3. Media attachment (photo, album, video, document, voice, Lottie sticker, poll).
@@ -1024,7 +1009,7 @@ fn paint_message_element_internal(
             } else {
                 None
             }
-        } else if let Some(rt) = runtime {
+        } else if let Some(rt) = runtime.as_deref_mut() {
             paint_history_media_with_runtime(
                 ui,
                 peer_id,
@@ -1119,6 +1104,17 @@ fn paint_message_element_internal(
         }
     }
 
+    // 3a. What a message without a bubble answers, or where it is from.
+    let beside = matches!(
+        msg.media,
+        Some(HistoryMedia::RoundVideo(_) | HistoryMedia::Sticker(_))
+    ) || (msg.media.is_none() && layout.unwrapped);
+    if !layout.has_bubble && beside && !layout.media_rect.is_empty() {
+        events.extend(paint_side_plate(
+            ui, assets, peer_id, msg, layout, origin, colors,
+        ));
+    }
+
     // 3b. A message of only 1-3 emoji (`LargeEmoji::draw`) or of only custom emoji
     // (`CustomEmoji::draw`): large emoji without a bubble.
     let large_emoji = (msg.media.is_none() && layout.unwrapped && !layout.media_rect.is_empty())
@@ -1141,6 +1137,17 @@ fn paint_message_element_internal(
                 colors.text_fg,
             );
         }
+        Some(crate::history::large_emoji::LargeEmoji::Animated(sticker)) => {
+            if let Some(rt) = runtime.as_deref_mut() {
+                rt.paint_emoji_sticker(
+                    ui,
+                    msg.id,
+                    sticker,
+                    hist_rect_to_egui(layout.unwrapped_content_rect, origin.x, origin.y),
+                    is_selected.then_some(colors.msg_sticker_overlay),
+                );
+            }
+        }
         Some(crate::history::large_emoji::LargeEmoji::OnlyCustom(lines)) => {
             crate::history::large_emoji::paint_only_custom(
                 ui.ctx(),
@@ -1155,6 +1162,23 @@ fn paint_message_element_internal(
         }
         None => {}
     }
+
+    // Room of the web page: over the text when the sender put it there (`invert_media`).
+    let preview_h = msg
+        .extra
+        .link_preview
+        .as_ref()
+        .filter(|_| layout.has_bubble)
+        .map_or(0.0, |lp| {
+            link_preview_size(ui.painter(), lp, inner_w as i32).0 as f32
+        });
+    let preview_above = preview_h > 0.0
+        && !msg.text.is_empty()
+        && msg
+            .extra
+            .link_preview
+            .as_ref()
+            .is_some_and(|lp| lp.above_text && !is_payment_card(lp));
 
     // 4. Rich document message blocks + formulas OR standard formatted message body.
     if let Some(ref rich_payload) = msg.extra.rich_message
@@ -1184,7 +1208,10 @@ fn paint_message_element_internal(
             events.push(MessagePaintEvent::OpenLink(url));
         }
     } else if !msg.text.is_empty() && !layout.text_rect.is_empty() {
-        let full_text_rect = hist_rect_to_egui(layout.text_rect, origin.x, origin.y);
+        let mut full_text_rect = hist_rect_to_egui(layout.text_rect, origin.x, origin.y);
+        if preview_above {
+            full_text_rect.min.y += preview_h + 8.0;
+        }
         let summary_h = crate::history::summary_header::summary_reserved_height(
             msg.extra.summary_from_language.as_deref(),
             summary,
@@ -1258,6 +1285,7 @@ fn paint_message_element_internal(
         let body_wrap = text_rect.width().max(40.0);
         let spoiler_reveal = text_state.map(|s| s.spoiler_reveal(ui.input(|i| i.time)));
         let mut spoilers_clicked = false;
+        let page_times = paint_cache.page_times();
         match paint_cache.body(active_text) {
             PreparedBody::Blocks(prepared) => {
                 // The list keeps the selection (`HistoryInner::_selectedTextSelection`) in
@@ -1298,7 +1326,7 @@ fn paint_message_element_internal(
                         None,
                     );
                     if let Some(link) = resp.clicked_link {
-                        let is_hidden = link.kind == tg_text::EntityType::CustomUrl;
+                        let is_hidden = asks_before_opening(link.kind, &link.target);
                         clicked_link = Some((link.target, is_hidden));
                     }
                     spoilers_clicked = resp.spoiler_toggled;
@@ -1383,9 +1411,13 @@ fn paint_message_element_internal(
                     spoilers_clicked = resp.spoiler_toggled;
                 });
                 if let Some(url) = clicked_link {
-                    let is_hidden = active_text.entities.iter().any(|e| {
-                        e.entity_type() == tg_text::EntityType::CustomUrl && e.data() == url
-                    });
+                    let is_hidden = active_text
+                        .entities
+                        .iter()
+                        .any(|e| e.data() == url && asks_before_opening(e.entity_type(), &url))
+                        || page_times
+                            .as_ref()
+                            .is_some_and(|times| times.leads_to_page(&url));
                     if is_hidden {
                         events.push(MessagePaintEvent::OpenHiddenLink(url));
                     } else {
@@ -1431,26 +1463,32 @@ fn paint_message_element_internal(
     if layout.has_bubble
         && let Some(ref lp) = msg.extra.link_preview
     {
-        let card_h = link_preview_card_height(lp) as f32;
+        let card_h = preview_h;
         let date_room = if msg.reactions.is_empty() { 20.0 } else { 4.0 };
-        let card_top = if !layout.text_rect.is_empty() {
+        let card_top = if preview_above {
+            hist_rect_to_egui(layout.text_rect, origin.x, origin.y).top() + 2.0
+        } else if !layout.text_rect.is_empty() {
             let text_rect = hist_rect_to_egui(layout.text_rect, origin.x, origin.y);
             (text_rect.bottom() - date_room - card_h).max(text_rect.top())
         } else {
             (bubble_rect.bottom() - 24.0 - card_h).max(bubble_rect.top() + 8.0)
         };
-        let card_rect = Rect::from_min_size(
-            Pos2::new(inner_left, card_top),
-            Vec2::new(inner_w.max(180.0), card_h),
-        );
+        let card_rect =
+            Rect::from_min_size(Pos2::new(inner_left, card_top), Vec2::new(inner_w, card_h));
+        let sender_accent = (!layout.has_out_layout).then(|| {
+            crate::history::name_line::sender_name_fg(msg, colors, &ui_colors, is_selected)
+        });
         if let Some(ev) = paint_link_preview_card(
             ui,
             peer_id,
-            msg.id,
+            msg,
             lp,
             card_rect,
             layout.has_out_layout,
+            sender_accent,
             colors,
+            assets,
+            runtime,
         ) {
             events.push(ev);
         }
@@ -1664,15 +1702,293 @@ fn paint_message_element_internal(
     events
 }
 
+/// The bar of a reply or a web page in the colours of `accent` (`computeColorIndexValues`): its
+/// own two or three, or as many shades of `bar` in an own message (`SimpleColorIndexValues`).
+fn author_outlines(
+    accent: tg_ui::peer_color::PeerAccent,
+    known: bool,
+    outgoing: bool,
+    bar: Color32,
+    colors: &HistoryColors,
+) -> Outlines {
+    let own = tg_ui::peer_color::color_set(accent, colors.is_night)
+        .filter(|set| known && set[1].is_some());
+    match own {
+        Some(set) if !outgoing => set,
+        Some([_, _, None]) => [Some(bar), Some(bar.gamma_multiply(0.5)), None],
+        Some(_) => [
+            Some(bar),
+            Some(bar.gamma_multiply(0.3)),
+            Some(bar.gamma_multiply(0.6)),
+        ],
+        None => [Some(bar), None, None],
+    }
+}
+
+/// Colours of a reply header.
+#[derive(Clone, Copy)]
+struct ReplyLook {
+    bar: Color32,
+    /// The bar in the colours of the author, one to three.
+    outlines: Outlines,
+    background: Color32,
+    name: Color32,
+    text: Color32,
+    spoiler: Color32,
+}
+
+/// The reply header (`Reply::paint`) in `reply_rect`; a click goes to the message.
+fn paint_reply_block(
+    ui: &mut Ui,
+    assets: &mut MediaAssetCache,
+    peer_id: PeerId,
+    holder: &HistoryMessage,
+    reply: &tg_app_core::history::backend::ReplyHeader,
+    reply_rect: Rect,
+    look: ReplyLook,
+) -> Option<MessagePaintEvent> {
+    let holder_id = holder.id;
+    ui.painter()
+        .rect_filled(reply_rect, CornerRadius::same(4), look.background);
+    let accent_bar = Rect::from_min_size(reply_rect.min, Vec2::new(3.0, reply_rect.height()));
+    paint_quote_bar(
+        ui.painter(),
+        accent_bar,
+        CornerRadius::same(2),
+        look.outlines,
+    );
+
+    // `Reply::paint`: the 32x32 media preview, then name and text `previewSkip` further
+    // right.
+    let mut text_x = reply_rect.left() + HISTORY_REPLY_PADDING.left as f32;
+    if paint_reply_thumb(ui, assets, peer_id, holder_id, reply, reply_rect).is_some() {
+        text_x += reply_preview_skip() as f32;
+    }
+
+    // history_view_reply.cpp: name in `msgNameStyle` (semibold 13px), one elided line of
+    // `defaultTextStyle` (13px) in the bubble's text colour below it.
+    let text_max_w = (reply_rect.right() - text_x - HISTORY_REPLY_PADDING.right as f32).max(40.0);
+    let name_top = reply_rect.top() + HISTORY_REPLY_PADDING.top as f32;
+    if reply.author_name.is_empty() {
+        // `Reply::paint` without `_displaying`: the "Loading..." / "Deleted message" state in
+        // `msgDateFont` and the reply bar colour, half a line below the top padding.
+        let state_font = FontId::proportional(13.0);
+        let state = elided_line(ui, &reply.preview_text, state_font, look.bar, text_max_w);
+        let state_top = name_top + state.size().y / 2.0;
+        ui.painter()
+            .galley(Pos2::new(text_x, state_top), state, look.bar);
+    } else {
+        let name = elided_line(
+            ui,
+            &reply.author_name,
+            FontId::new(13.0, tg_ui::fonts::family_semibold()),
+            look.name,
+            text_max_w,
+        );
+        let name_h = name.size().y.max(18.0);
+        ui.painter()
+            .galley(Pos2::new(text_x, name_top), name, look.name);
+        // The media part of the text ("Photo") takes the name colour
+        // (`replyTextPalette.linkFg`), the rest the bubble's text colour.
+        let (snippet_text, colored_len, spoilers) = if let Some(ref quote) = reply.quote_text {
+            (format!("“{quote}”"), 0, &[][..])
+        } else {
+            (
+                reply.preview_text.clone(),
+                reply.preview_colored_len,
+                reply.preview_spoilers.as_slice(),
+            )
+        };
+        let snippet = reply_text_line(
+            ui,
+            &snippet_text,
+            colored_len,
+            spoilers,
+            FontId::proportional(13.0),
+            look.name,
+            look.text,
+            text_max_w,
+        );
+        let snippet_pos = Pos2::new(text_x, name_top + name_h);
+        ui.painter().galley(snippet_pos, snippet.galley, look.text);
+        if !snippet.spoilers.is_empty() {
+            // `replyTextPalette.spoilerFg`: the message's date colour, as in its text.
+            let rects: Vec<Rect> = snippet
+                .spoilers
+                .iter()
+                .map(|r| r.translate(snippet_pos.to_vec2()))
+                .collect();
+            tg_ui::effects::paint_text_spoiler(
+                ui.ctx(),
+                ui.painter(),
+                &rects,
+                snippet_pos,
+                look.spoiler,
+                1.0,
+            );
+        }
+    }
+
+    // `Reply::update`: nothing known, or nothing left, is no link.
+    let link = holder.extra.reply_link;
+    if reply.author_name.is_empty() || (link.is_none() && reply.reply_to_msg_id.0 == 0) {
+        return None;
+    }
+    let reply_resp = ui.interact(
+        reply_rect,
+        Id::unique(("tg_reply_hdr", holder_id.0)),
+        Sense::click(),
+    );
+    if reply_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    reply_resp.clicked().then(|| {
+        link.map_or(
+            MessagePaintEvent::JumpToMessage(reply.reply_to_msg_id),
+            MessagePaintEvent::OpenReply,
+        )
+    })
+}
+
+/// `kDefaultOutline1Opacity` and `kDefaultBgOpacity` of a reply in the colour of its author.
+const REPLY_BAR_OPACITY: f32 = 0.9;
+const REPLY_BG_OPACITY: f32 = 0.12;
+
+/// Lines of the forward header beside a round video or a sticker (`kMaxGifForwardedBarLines`).
+const PLATE_FORWARD_LINES: usize = 4;
+
+/// Reply, forward and "via @bot" of a message without a bubble: a plate beside its round video or
+/// sticker (`Gif::draw` with `unwrapped`, `UnwrappedMedia::drawSurrounding`).
+fn paint_side_plate(
+    ui: &mut Ui,
+    assets: &mut MediaAssetCache,
+    peer_id: PeerId,
+    msg: &HistoryMessage,
+    layout: &MessageLayout,
+    origin: Pos2,
+    colors: &HistoryColors,
+) -> Option<MessagePaintEvent> {
+    let has_via = msg.forward.is_none() && msg.extra.via_bot.is_some();
+    if msg.reply.is_none() && msg.forward.is_none() && !has_via {
+        return None;
+    }
+    let pad = tg_history::consts::MSG_REPLY_PADDING;
+    let content = if layout.unwrapped_content_rect.is_empty() {
+        let media = layout.media_rect;
+        let side = media.width.min(media.height);
+        tg_history::Rect::new(media.x, media.y, side, side)
+    } else {
+        layout.unwrapped_content_rect
+    };
+    let content = hist_rect_to_egui(content, origin.x, origin.y);
+    let row_right = origin.x + layout.current_size.width as f32;
+    let room = if layout.has_right_layout {
+        content.left() - origin.x
+    } else {
+        row_right - content.right()
+    };
+    let max_w = room - 2.0 * pad.left as f32 - MSG_PADDING.left as f32;
+    if max_w < 60.0 {
+        return None;
+    }
+    let inner_max = max_w - pad.horizontal() as f32;
+    let font = FontId::new(13.0, tg_ui::fonts::family_semibold());
+    let head = match (&msg.forward, &msg.extra.via_bot) {
+        (Some(forward), _) => Some(crate::history::name_line::forwarded_header_text(
+            msg, forward,
+        )),
+        (None, Some(bot)) => Some(tg_lang::tr::lng_inline_bot_via(&format!("@{bot}"))),
+        (None, None) => None,
+    };
+    let head = head.map(|text| {
+        let mut job =
+            egui::text::LayoutJob::simple(text, font.clone(), colors.service_fg, inner_max);
+        job.wrap.max_rows = PLATE_FORWARD_LINES;
+        ui.painter().layout_job(job)
+    });
+    // `Reply::countSize`: the reply is as wide as its longer line needs.
+    let reply_w = msg.reply.as_ref().map_or(0.0, |reply| {
+        let name =
+            ui.painter()
+                .layout_no_wrap(reply.author_name.clone(), font.clone(), colors.service_fg);
+        let text = ui.painter().layout_no_wrap(
+            reply
+                .quote_text
+                .as_ref()
+                .unwrap_or(&reply.preview_text)
+                .replace('\n', " "),
+            FontId::proportional(13.0),
+            colors.service_fg,
+        );
+        let thumb = if reply.preview_thumb_rgb.is_some() {
+            reply_preview_skip() as f32
+        } else {
+            0.0
+        };
+        name.size().x.max(text.size().x) + thumb + HISTORY_REPLY_PADDING.horizontal() as f32
+    });
+    let head_size = head.as_ref().map_or(Vec2::ZERO, |galley| galley.size());
+    let width = (head_size.x.max(reply_w) + pad.horizontal() as f32).clamp(60.0, max_w);
+    let reply_h = if msg.reply.is_some() { 40.0 } else { 0.0 };
+    let between = if head.is_some() && msg.reply.is_some() {
+        pad.top as f32
+    } else {
+        0.0
+    };
+    let height = pad.vertical() as f32 + head_size.y + between + reply_h;
+    let left = if layout.has_right_layout {
+        content.left() - pad.left as f32 - width
+    } else {
+        content.right() + pad.left as f32
+    };
+    let plate = Rect::from_min_size(Pos2::new(left, content.top()), Vec2::new(width, height));
+    ui.painter()
+        .rect_filled(plate, CornerRadius::same(6), colors.service_bg);
+    let mut at = plate.min + Vec2::new(pad.left as f32, pad.top as f32);
+    if let Some(galley) = head {
+        let clicked = crate::history::name_line::via_rect_in_header(msg, &galley, at)
+            .and_then(|rect| crate::history::name_line::via_clicked(ui, msg, rect));
+        ui.painter().galley(at, galley, colors.service_fg);
+        if let Some(target) = clicked {
+            return Some(MessagePaintEvent::OpenLink(target));
+        }
+        at.y += head_size.y + between;
+    }
+    let reply = msg.reply.as_ref()?;
+    let rect = Rect::from_min_size(
+        at,
+        Vec2::new(plate.right() - pad.right as f32 - at.x, reply_h),
+    );
+    let look = ReplyLook {
+        bar: colors.service_fg,
+        outlines: [Some(colors.service_fg), None, None],
+        background: Color32::TRANSPARENT,
+        name: colors.service_fg,
+        text: colors.service_fg,
+        spoiler: colors.service_fg,
+    };
+    paint_reply_block(ui, assets, peer_id, msg, reply, rect, look)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_link_preview_card(
     ui: &mut Ui,
     peer_id: PeerId,
-    msg_id: MsgId,
+    msg: &HistoryMessage,
     lp: &LinkPreviewData,
     rect: Rect,
     outgoing: bool,
+    sender_accent: Option<Color32>,
     colors: &HistoryColors,
+    assets: &mut MediaAssetCache,
+    runtime: Option<&mut HistoryMediaRuntime>,
 ) -> Option<MessagePaintEvent> {
+    if !is_payment_card(lp) {
+        // `view->contentColorIndex()`: the colour of who wrote it, the bar's colour in own ones.
+        let accent = sender_accent.unwrap_or(colors.msg_out_reply_bar);
+        return paint_web_page(ui, msg, lp, rect, outgoing, accent, colors, assets, runtime);
+    }
+    let msg_id = msg.id;
     let is_invoice = is_invoice_link_preview(lp);
     let paid_stars = parse_paid_media_stars(lp);
     let accent = if paid_stars.is_some() {
@@ -1839,20 +2155,83 @@ fn paint_link_preview_card(
         return None;
     }
 
-    if !lp.url.is_empty() {
-        let card_resp = ui.interact(
-            rect,
-            Id::unique(("tg_link_preview_card", msg_id.0)),
-            Sense::click(),
-        );
-        if card_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if card_resp.clicked() {
-            return Some(MessagePaintEvent::OpenLink(lp.url.clone()));
-        }
-    }
     None
+}
+
+/// The block of a web page (`WebPage::draw`): a click anywhere opens the page, which is what its
+/// button does too (`_openl`; the server says whether it has an Instant View).
+#[allow(clippy::too_many_arguments)]
+fn paint_web_page(
+    ui: &mut Ui,
+    msg: &HistoryMessage,
+    lp: &LinkPreviewData,
+    rect: Rect,
+    outgoing: bool,
+    accent: Color32,
+    colors: &HistoryColors,
+    assets: &mut MediaAssetCache,
+    runtime: Option<&mut HistoryMediaRuntime>,
+) -> Option<MessagePaintEvent> {
+    let msg_id = msg.id;
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, CornerRadius::same(5), accent.gamma_multiply(0.1));
+    let bar = Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height()));
+    let bar_corners = CornerRadius {
+        nw: 5,
+        sw: 5,
+        ne: 0,
+        se: 0,
+    };
+    let outlines = author_outlines(
+        crate::history::name_line::sender_accent(msg),
+        true,
+        outgoing,
+        accent,
+        colors,
+    );
+    paint_quote_bar(&painter, bar, bar_corners, outlines);
+
+    let block_colors = crate::history::link_preview::PreviewColors {
+        accent,
+        text: colors.text_fg,
+    };
+    let block = crate::history::link_preview::layout(&painter, lp, rect.width(), block_colors);
+    if let (Some(place), Some(photo)) = (block.photo, &lp.photo) {
+        let place = place.translate(rect.min.to_vec2());
+        crate::history::media::paint_preview_photo(
+            ui,
+            msg_id,
+            photo,
+            place,
+            block.small_photo,
+            lp.thumb_rgb.unwrap_or([0x7F, 0x9A, 0xB4]),
+            assets,
+            runtime,
+        );
+    }
+    crate::history::link_preview::paint_texts(&painter, block, rect, accent);
+
+    if lp.url.is_empty() {
+        return None;
+    }
+    let resp = ui.interact(
+        rect,
+        Id::unique(("tg_link_preview_card", msg_id.0)),
+        Sense::click(),
+    );
+    resp.widget_info(|| {
+        let name = lp.button.as_ref().unwrap_or(&lp.title);
+        egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+    });
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let open = if preview_hides_address(msg, lp) {
+        MessagePaintEvent::OpenHiddenLink
+    } else {
+        MessagePaintEvent::OpenLink
+    };
+    resp.clicked().then(|| open(lp.url.clone()))
 }
 
 enum ReactionRowAction {

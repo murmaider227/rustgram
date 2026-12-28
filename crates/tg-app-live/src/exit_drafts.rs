@@ -47,6 +47,7 @@ pub(crate) fn draft_of(session: &Session, message: &Message) -> Option<RichThrea
                 offset_utf16: r.quote_offset.unwrap_or(0),
             })
         }),
+        no_webpage: message.preview_removed,
         ..RichThreadDraft::default()
     })
 }

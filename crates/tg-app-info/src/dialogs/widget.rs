@@ -19,7 +19,7 @@ use crate::dialogs::backend::{
     ChatFolder, DialogListQuery, DialogsBackend, SearchRequest, SearchResults,
 };
 use crate::dialogs::filters_menu::{
-    FiltersMenuAction, FiltersMenuWidget, show_horizontal_folder_tabs,
+    FiltersMenuAction, FiltersMenuWidget, show_folder_tabs_counting,
 };
 use crate::dialogs::inner::{DialogsInnerWidget, InnerAction};
 use crate::dialogs::layout::{DialogColors, paint_semibold_text};
@@ -35,6 +35,7 @@ use crate::dialogs::suggestions::{
     KEY_BIRTHDAY_CONTACTS_TODAY, PromoDataSnapshot, PromoSuggestion, PromoSuggestionsState,
     SuggestionAction, render_top_bar_suggestion,
 };
+use tg_app_core::history::backend::ListState;
 use tg_app_core::stand_in::strings::Strings;
 use tg_app_core::stand_in::theme::Palette;
 use tg_app_core::stand_in::types::{FilterId, MsgId, PeerId};
@@ -211,6 +212,7 @@ struct SearchCache {
     request: SearchRequest,
     version: u64,
     results: Arc<SearchResults>,
+    state: ListState,
 }
 
 /// Complete stateful dialogs widget (`Dialogs::Widget`) integrating search, folders, archive,
@@ -269,6 +271,8 @@ pub struct DialogsSearchRow {
     pub list_scroll_y: f32,
     /// The chat list's largest scroll offset (`0` when all chats fit).
     pub list_scroll_max: f32,
+    /// The archive is open: `field_rect` is the free part of its bar.
+    pub archive: bool,
 }
 
 /// `dialogsMenuToggle` width / height.
@@ -339,13 +343,17 @@ impl DialogsPanel {
             && cache.version == version
             && cache.request == request
         {
+            self.search_state.shown_state = Some(cache.state);
             return Arc::clone(&cache.results);
         }
         let results = Arc::new(backend.search_dialogs(&request));
         self.search_reads += 1;
+        let state = backend.search_state(&request);
+        self.search_state.shown_state = Some(state);
         self.search_cache = Some(SearchCache {
             request,
             version,
+            state,
             results: Arc::clone(&results),
         });
         results
@@ -704,6 +712,15 @@ impl DialogsPanel {
         (key != DialogsShortcut::ActivateSelected || chosen).then_some(key)
     }
 
+    /// Searches `query` in all chats (`Dialogs::Widget::searchMessages`).
+    pub fn search_for(&mut self, query: String) {
+        self.search_query = query;
+        self.search_active = true;
+        self.search_state.in_archive = false;
+        self.search_state.keyboard_index = None;
+        self.request_search_focus = true;
+    }
+
     /// With no chat open what is typed is searched for (`Dialogs::Widget::redirectKeyToSearch`,
     /// `redirectImeToSearch`). Call while nobody has the keyboard, before the list is drawn.
     pub fn type_into_search(&self, ctx: &egui::Context) {
@@ -790,8 +807,15 @@ impl DialogsPanel {
             action = Some(a);
         }
 
+        let in_archive = self.opened_archive && !self.search_active;
+        // Between the title of the archive and its search button.
+        let archive_bar = Rect::from_min_max(
+            ui.cursor().min + Vec2::new(54.0, 10.0),
+            ui.cursor().min + Vec2::new(ui.available_width() - 44.0, 44.0),
+        );
+
         // 1. Top bar: Archive subsection header OR compact rail controls OR hamburger + search input.
-        if self.opened_archive && !self.search_active {
+        if in_archive {
             if self.show_archive_top_bar(ui, compact_small_column, palette) {
                 self.opened_archive = false;
             }
@@ -809,19 +833,29 @@ impl DialogsPanel {
         ) {
             action = Some(a);
         }
+        let field_rect = if in_archive {
+            Some(archive_bar)
+        } else {
+            self.search_field_rect
+        };
         if !compact_small_column
             && !self.search_active
-            && !self.opened_archive
-            && let Some(field_rect) = self.search_field_rect
+            && in_archive == self.opened_archive
+            && let Some(field_rect) = field_rect
         {
             search_row(
                 ui,
                 &DialogsSearchRow {
                     field_rect,
-                    field_bg: colors.color("filterInputInactiveBg"),
+                    field_bg: if in_archive {
+                        colors.window_bg()
+                    } else {
+                        colors.color("filterInputInactiveBg")
+                    },
                     column_rect: full_rect,
                     list_scroll_y: self.inner.scroll_offset_y(),
                     list_scroll_max: self.inner.scroll_max_y(),
+                    archive: in_archive,
                 },
             );
         }
@@ -834,8 +868,13 @@ impl DialogsPanel {
         {
             let folders = self.shown_folders(ui, &*backend);
             if folders.len() > 1
-                && let Some(fid) =
-                    show_horizontal_folder_tabs(ui, &folders, self.active_filter, palette)
+                && let Some(fid) = show_folder_tabs_counting(
+                    ui,
+                    &folders,
+                    self.active_filter,
+                    self.filters_sidebar.includes_muted_in_badges(),
+                    palette,
+                )
             {
                 if self.active_filter == fid {
                     self.inner.scroll_to_top();

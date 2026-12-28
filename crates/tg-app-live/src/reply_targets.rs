@@ -31,8 +31,8 @@ use tracing::debug;
 
 use crate::bridge::LiveBridgeState;
 use crate::convert::{
-    ReplyTargetState, StoryReplyState, reply_header_for, story_reply_header, to_data_msg,
-    to_data_peer,
+    ReplyTargetState, StoryReplyState, answered_media, reply_header_for, story_reply_header,
+    to_data_msg, to_data_peer,
 };
 use crate::session::LiveSession;
 
@@ -163,6 +163,7 @@ pub fn attach_reply_targets(live: &LiveSession, messages: &mut [HistoryMessage])
                     if let Some(found) = session.message(id) {
                         hm.reply =
                             reply_header_for(session, holder, ReplyTargetState::Found(found));
+                        hm.extra.answered = answered_media(session, holder, found);
                         continue;
                     }
                     Target::Message(id)
@@ -184,7 +185,10 @@ pub fn attach_reply_targets(live: &LiveSession, messages: &mut [HistoryMessage])
             hm.reply = match target {
                 Target::Message(_) => {
                     let state = match entry {
-                        Some(TargetEntry::Loaded(found)) => ReplyTargetState::Found(found),
+                        Some(TargetEntry::Loaded(found)) => {
+                            hm.extra.answered = answered_media(session, holder, found);
+                            ReplyTargetState::Found(found)
+                        }
                         Some(TargetEntry::Deleted | TargetEntry::Story { .. }) => {
                             ReplyTargetState::Deleted
                         }
@@ -279,10 +283,15 @@ fn keep_for_texts(
         let (Target::Message(id), Some(entry)) = (target, entry) else {
             continue;
         };
+        // A click on a time in an answer plays the message from the session, too.
         let told_of = store.dependents.get(target).is_some_and(|holders| {
             holders.iter().any(|holder| {
-                let action = session.message(*holder).and_then(Message::service_action);
-                action.is_some_and(crate::service_texts::is_about_a_message)
+                session.message(*holder).is_some_and(|holder| {
+                    let action = holder.service_action();
+                    action.is_some_and(crate::service_texts::is_about_a_message)
+                        || matches!(entry, TargetEntry::Loaded(found)
+                            if answered_media(session, holder, found).is_some())
+                })
             })
         });
         if !told_of {
@@ -307,8 +316,7 @@ pub(crate) fn reply_preview_thumb(
     peer_id: tg_app_core::stand_in::types::PeerId,
     msg_id: tg_app_core::stand_in::types::MsgId,
 ) -> tg_app_core::info::backend::SharedMediaThumb {
-    use crate::reply_preview::{OwnedReplyImage, ReplyTargets, reply_image_to_load};
-    use tg_app_core::info::backend::SharedMediaThumb;
+    use crate::reply_preview::{ReplyTargets, reply_image_to_load};
     let holder_id = FullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
     let store = store_for(live.bridge_state());
     let image = live.read_session(|session| {
@@ -332,6 +340,16 @@ pub(crate) fn reply_preview_thumb(
                 });
         reply_image_to_load(holder, ReplyTargets { message, story })
     });
+    thumb_of(live, image)
+}
+
+/// The small picture of `image`, asked for when it is not here yet.
+pub(crate) fn thumb_of(
+    live: &LiveSession,
+    image: Option<crate::reply_preview::OwnedReplyImage>,
+) -> tg_app_core::info::backend::SharedMediaThumb {
+    use crate::reply_preview::OwnedReplyImage;
+    use tg_app_core::info::backend::SharedMediaThumb;
     let cache = live.media_cache();
     let (rpc, handle, bridge) = (
         live.runtime().rpc(),

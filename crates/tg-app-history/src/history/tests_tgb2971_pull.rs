@@ -31,6 +31,8 @@ struct PullState {
     palette: Palette,
     /// Every "open the next unread channel" the widget asked for.
     opened: Vec<PeerId>,
+    /// Drawn in front of the chat.
+    over: Option<fn(&egui::Context)>,
 }
 
 type PullHarness = egui_kittest::Harness<'static, PullState>;
@@ -51,6 +53,7 @@ fn open_channel() -> PullHarness {
         store: MockHistoryStore::new(),
         palette: Palette::day(),
         opened: Vec::new(),
+        over: None,
     };
     let mut harness = HarnessBuilder::default()
         .with_size(SIZE)
@@ -80,6 +83,9 @@ fn open_channel() -> PullHarness {
                             st.opened.push(peer);
                         }
                     });
+                if let Some(over) = st.over {
+                    over(ui.ctx());
+                }
             },
             state,
         );
@@ -267,4 +273,61 @@ fn pull_indicator_snapshots() {
         save(&mut harness, &format!("held_{pull_px}"));
         assert_eq!(harness.state().opened, Vec::<PeerId>::new());
     }
+}
+
+fn next(id: u64, title: &str) -> NextUnreadChannelHint {
+    NextUnreadChannelHint {
+        peer_id: PeerId::from_channel(id),
+        title: title.to_owned(),
+        unread_count: 1,
+        color_index: 1,
+    }
+}
+
+/// The window looks for the next channel once in a gesture, however long it is.
+#[test]
+fn the_next_channel_is_asked_for_once_when_the_pull_begins() {
+    let mut harness = open_channel();
+    let asked = |harness: &mut PullHarness| harness.state_mut().widget.wants_next_unread_channel();
+    assert!(!asked(&mut harness), "nobody pulls");
+    scroll(&mut harness, TouchPhase::Start, 0.0);
+    assert!(asked(&mut harness));
+    for _ in 0..30 {
+        scroll(&mut harness, TouchPhase::Move, 20.0);
+        assert!(!asked(&mut harness), "it does not change under the fingers");
+    }
+    scroll(&mut harness, TouchPhase::End, 0.0);
+    frames(&mut harness, 120);
+    assert!(!asked(&mut harness));
+    harness
+        .state_mut()
+        .widget
+        .set_next_unread_channel(Some(next(3005, "Other")));
+    scroll(&mut harness, TouchPhase::Start, 0.0);
+    assert!(asked(&mut harness), "the next gesture looks anew");
+}
+
+/// A box over the chat is scrolled, not the chat.
+#[test]
+fn a_pull_over_a_box_leaves_the_channel_alone() {
+    let mut harness = open_channel();
+    let show_box = |ctx: &egui::Context| {
+        egui::Area::new(egui::Id::unique("a box"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(100.0, 40.0))
+            .show(ctx, |ui| {
+                ui.allocate_response(Vec2::new(700.0, 560.0), egui::Sense::click_and_drag())
+            });
+    };
+    harness.state_mut().over = Some(show_box);
+    frames(&mut harness, 3);
+    scroll(&mut harness, TouchPhase::Start, 0.0);
+    for _ in 0..30 {
+        scroll(&mut harness, TouchPhase::Move, 20.0);
+    }
+    frames(&mut harness, 20);
+    assert_eq!(stretch(&mut harness), 0.0);
+    scroll(&mut harness, TouchPhase::End, 0.0);
+    frames(&mut harness, 20);
+    assert!(harness.state().opened.is_empty());
 }

@@ -69,13 +69,34 @@ pub fn run_peer_menu_command(
             actions.push(MainWidgetAction::ChooseChatTheme(peer_id));
             None
         }
+        // `Filler::addPostStory`, `addStoryDrafts`.
+        PeerMenuCommand::PostStory => {
+            actions.push(MainWidgetAction::OpenStoryBox { drafts: false });
+            None
+        }
+        PeerMenuCommand::StoryDrafts => {
+            actions.push(MainWidgetAction::OpenStoryBox { drafts: true });
+            None
+        }
+        // `Filler::addStoryArchive`: the main widget shows it in the info column.
+        PeerMenuCommand::StoryArchive => {
+            session.show_peer_info(peer_id, SectionShow::forward());
+            None
+        }
+        // `Window::saveViewAsMessages`; the chat shows it already.
+        PeerMenuCommand::ViewAsTopics | PeerMenuCommand::ViewAsMessages => {
+            use tg_app_core::info::backend::InfoBackend;
+            let messages = command == PeerMenuCommand::ViewAsMessages;
+            InfoBackend::toggle_view_forum_as_messages(session_backend, peer_id, messages)
+                .err()
+                .map(|err| {
+                    let text = tg_app_core::user_error::toast_error("view of topics", &err);
+                    InfoWrapEvent::Toast(text)
+                })
+        }
         PeerMenuCommand::Unmute
         | PeerMenuCommand::MuteForever
         | PeerMenuCommand::CreateTopic
-        | PeerMenuCommand::ViewAsTopics
-        | PeerMenuCommand::PostStory
-        | PeerMenuCommand::StoryDrafts
-        | PeerMenuCommand::StoryArchive
         | PeerMenuCommand::CreatePoll
         | PeerMenuCommand::CreateTodoList
         | PeerMenuCommand::ToggleNoForwards

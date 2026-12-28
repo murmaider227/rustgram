@@ -497,6 +497,20 @@ impl MediaCacheIndex {
         Ok(updated)
     }
 
+    /// Whether there is an entry for `key`; its file is not opened.
+    pub fn has_blob(&self, key: &str) -> Result<bool> {
+        let db_key = encode_hex(&keyed_entry_id(&self.key, key));
+        let found = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM media_cache WHERE key = ?1",
+                params![db_key],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     fn read_blob(&self, key: &str, touch: bool) -> Result<Option<Vec<u8>>> {
         let entry_id = keyed_entry_id(&self.key, key);
         let db_key = encode_hex(&entry_id);

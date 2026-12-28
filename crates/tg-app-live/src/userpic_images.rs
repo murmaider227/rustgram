@@ -91,6 +91,8 @@ pub struct LiveUserpicSource {
     media_cache: LiveMediaCache,
     /// Decoded userpics by full peer id: `(photo_id, image)`; `None` image = undecodable bytes.
     decoded: Mutex<HashMap<i64, DecodedUserpic>>,
+    /// Shapes as last seen: the shape does not flicker while the session is being written.
+    rounded: Mutex<HashMap<i64, bool>>,
 }
 
 impl LiveUserpicSource {
@@ -102,6 +104,7 @@ impl LiveUserpicSource {
             bridge: Arc::downgrade(live.bridge_state()),
             media_cache: live.media_cache().clone(),
             decoded: Mutex::new(HashMap::new()),
+            rounded: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -144,6 +147,28 @@ impl UserpicImageSource for LiveUserpicSource {
         }
         image
     }
+
+    fn is_rounded_square(&self, peer_id: i64) -> bool {
+        let data_peer = to_data_peer(PeerId(peer_id));
+        if data_peer.to_channel().is_none() {
+            return false;
+        }
+        let known = self.runtime.upgrade().and_then(|runtime| {
+            let session = runtime.session().try_read().ok()?;
+            let channel = session.peer(data_peer)?.as_channel()?;
+            Some(channel.is_forum() || channel.is_community())
+        });
+        let Ok(mut rounded) = self.rounded.lock() else {
+            return known.unwrap_or(false);
+        };
+        match known {
+            Some(shape) => {
+                rounded.insert(peer_id, shape);
+                shape
+            }
+            None => rounded.get(&peer_id).copied().unwrap_or(false),
+        }
+    }
 }
 
 /// Installs `live`'s userpic source on `ctx` so every widget that paints a peer userpic shows
@@ -156,6 +181,15 @@ pub fn install_live_userpics(ctx: &egui::Context, live: &LiveSession) {
 /// called every frame so an account switch rebinds it).
 pub fn ensure_live_userpics(ctx: &egui::Context, live: &LiveSession) {
     crate::sticker_set_thumbs::ensure_live_sticker_thumbs(ctx, live);
+    // While the session is being written the last answer holds.
+    if let Ok(session) = live.runtime().session().try_read() {
+        let sold = tg_ui::premium_sold::PremiumSold {
+            possible: session.premium_possible(),
+            can_buy: session.premium_can_buy(),
+        };
+        drop(session);
+        tg_ui::premium_sold::set_premium_sold(ctx, sold);
+    }
     let key = Arc::as_ptr(live.bridge_state()) as usize;
     let id = egui::Id::unique("tg_app_live_userpic_source_key");
     if ctx.data(|d| d.get_temp::<usize>(id)) != Some(key) {

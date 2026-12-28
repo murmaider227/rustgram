@@ -19,6 +19,7 @@ pub mod email;
 pub mod fake_invoker;
 mod fake_langpack;
 pub mod language_link;
+mod login_work;
 pub mod passkey_rpc;
 pub mod password;
 pub mod phone;
@@ -28,6 +29,8 @@ pub mod start;
 pub mod style;
 #[cfg(test)]
 mod tests_language_link;
+#[cfg(test)]
+mod tests_login_work;
 
 #[cfg(test)]
 mod screenshots;
@@ -49,6 +52,7 @@ use tokio::sync::broadcast;
 use crate::intro::code::{CodeDeliveryKind, CodeStepAction, CodeStepState};
 use crate::intro::email::{EmailStepAction, EmailStepState};
 use crate::intro::fake_invoker::FakeRpcClient;
+use crate::intro::login_work::{Answer, LoginRequest};
 use crate::intro::password::{
     PasswordModal, PasswordStepAction, PasswordStepState, format_reset_confirm_wait,
 };
@@ -538,6 +542,7 @@ pub struct IntroWidget {
     nearest_dc_fetched: bool,
     nearest_dc_rx: Option<std::sync::mpsc::Receiver<InvokeResult<tl_types::NearestDc>>>,
     language_link: language_link::LanguageLinkTasks,
+    work: login_work::LoginQueue,
 }
 
 impl std::fmt::Debug for IntroWidget {
@@ -653,6 +658,7 @@ impl IntroWidget {
             nearest_dc_fetched: false,
             nearest_dc_rx: None,
             language_link: language_link::LanguageLinkTasks::default(),
+            work: login_work::LoginQueue::default(),
         }
     }
 
@@ -736,31 +742,17 @@ impl IntroWidget {
     pub fn start_passkey_hybrid_login(&mut self, now: Instant) -> Result<String, ApiError> {
         self.error.clear();
         self.cancel_passkey_hybrid_login();
-        let (login_data, _initial_dc) = if let Some((ref cached, cached_at, dc)) =
-            self.passkey_login_cache
-            && now.duration_since(cached_at)
-                < std::time::Duration::from_millis(u64::from(cached.timeout_ms))
-        {
-            (cached.clone(), dc)
-        } else {
-            self.passkey_login_cache = None;
-            let fetched = self.runtime.block_on(passkey_rpc::init_passkey_login_async(
-                &*self.invoker.0,
-                &self.credentials,
-            ));
-            match fetched {
-                Ok((data, dc)) => {
-                    self.passkey_login_cache = Some((data.clone(), now, dc));
-                    (data, dc)
-                }
-                Err(err) => {
-                    self.handle_api_error(&err, now);
-                    return Err(err);
-                }
-            }
-        };
+        let known = self.known_passkey_options(now);
+        self.ask(LoginRequest::OtherDevice(known), now)?;
+        Ok(self.qr.hybrid_qr_uri.clone().unwrap_or_default())
+    }
 
-        let ceremony = match self.passkey_provider.start_cable_login(&login_data) {
+    /// Shows the QR code for a passkey of another device and looks for the device.
+    fn begin_other_device(
+        &mut self,
+        login_data: &tg_platform::webauthn::LoginData,
+    ) -> Result<(), ApiError> {
+        let ceremony = match self.passkey_provider.start_cable_login(login_data) {
             Ok(c) => c,
             Err(err) => {
                 self.error = err.to_string();
@@ -913,9 +905,9 @@ impl IntroWidget {
             }
         }
 
-        self.qr.hybrid_qr_uri = Some(uri.clone());
+        self.qr.hybrid_qr_uri = Some(uri);
         self.qr.hybrid_qr_status = self.passkey_hybrid_login_status();
-        Ok(uri)
+        Ok(())
     }
 
     /// Replaces the active caBLEv2 tunnel connector (primarily for tests using
@@ -966,113 +958,53 @@ impl IntroWidget {
     /// Returns `Ok(true)` if the ceremony finished authorization (or entered 2FA), `Ok(false)` if
     /// still in progress or idle, or `Err` if the tunnel or RPC failed.
     pub fn poll_passkey_hybrid_login(&mut self, now: Instant) -> Result<bool, ApiError> {
+        match self.other_device_agreed()? {
+            Some(request) => self.ask(request, now).map(|_| true),
+            None => Ok(false),
+        }
+    }
+
+    /// What the other device sent, once it did.
+    fn other_device_agreed(&mut self) -> Result<Option<LoginRequest>, ApiError> {
         let ready = self
             .passkey_hybrid_login_result
             .lock()
             .ok()
             .and_then(|mut g| g.take());
-        let Some(outcome) = ready else {
-            return Ok(false);
-        };
-        let assertion = match outcome {
-            Ok(assertion) => assertion,
-            Err(msg) => {
-                self.error = msg.clone();
-                if let Ok(mut st) = self.passkey_cable_status.lock() {
-                    *st = tg_app_core::settings::backend::PasskeyHybridQrStatus::Error(msg);
-                }
-                self.qr.hybrid_qr_status = self.passkey_hybrid_login_status();
-                return Err(ApiError::ServerError(self.error.clone()));
+        match ready {
+            None => Ok(None),
+            Some(Ok(assertion)) => {
+                let options = self.passkey_login_cache.as_ref();
+                let dc = options.map_or(self.invoker.0.main_dc_id(), |&(_, _, dc)| dc);
+                let assertion = Box::new(assertion);
+                Ok(Some(LoginRequest::OtherDeviceAgreed(dc, assertion)))
             }
-        };
-
-        let initial_dc = self
-            .passkey_login_cache
-            .as_ref()
-            .map_or(self.invoker.0.main_dc_id(), |&(_, _, dc)| dc);
-        let finish = self
-            .runtime
-            .block_on(passkey_rpc::finish_passkey_login_async(
-                &*self.invoker.0,
-                initial_dc,
-                None,
-                &assertion,
-            ));
-        match finish {
-            Ok(tl_enums::auth::Authorization::Authorization(auth)) => {
-                let tl_enums::User::User(user) = auth.user else {
-                    self.error = "PASSKEY_USER_EMPTY".to_owned();
-                    if let Ok(mut st) = self.passkey_cable_status.lock() {
-                        *st = tg_app_core::settings::backend::PasskeyHybridQrStatus::Error(
-                            self.error.clone(),
-                        );
-                    }
-                    self.qr.hybrid_qr_status = self.passkey_hybrid_login_status();
-                    return Err(ApiError::ServerError(self.error.clone()));
-                };
-                self.passkey_login_cache = None;
-                self.passkey_auth = Some(PasskeyAuthState::Authorized(Box::new(user)));
-                if let Ok(mut g) = self.active_passkey_cable.lock() {
-                    *g = None;
-                }
-                if let Ok(mut st) = self.passkey_cable_status.lock() {
-                    *st = tg_app_core::settings::backend::PasskeyHybridQrStatus::Completed;
-                }
-                self.qr.hybrid_qr_uri = None;
-                self.qr.hybrid_qr_status = self.passkey_hybrid_login_status();
-                Ok(true)
-            }
-            Ok(tl_enums::auth::Authorization::SignUpRequired(_)) => {
-                self.passkey_login_cache = None;
-                self.error = "PASSKEY_SIGNUP_REQUIRED".to_owned();
-                if let Ok(mut st) = self.passkey_cable_status.lock() {
-                    *st = tg_app_core::settings::backend::PasskeyHybridQrStatus::Error(
-                        self.error.clone(),
-                    );
-                }
-                self.qr.hybrid_qr_status = self.passkey_hybrid_login_status();
-                Err(ApiError::ServerError(self.error.clone()))
-            }
-            Err(ApiError::Login(LoginErrorKind::SessionPasswordNeeded)) => {
-                self.passkey_login_cache = None;
-                let pw_res = self.runtime.block_on(self.invoker.0.account_get_password());
-                match pw_res {
-                    Ok(pw) => {
-                        let state = tg_api::login::CloudPasswordState::from_account_password(&pw);
-                        self.password.reset();
-                        self.passkey_auth = Some(PasskeyAuthState::PasswordCheck(Box::new(state)));
-                        if let Ok(mut st) = self.passkey_cable_status.lock() {
-                            *st = tg_app_core::settings::backend::PasskeyHybridQrStatus::Completed;
-                        }
-                        self.qr.hybrid_qr_uri = None;
-                        self.qr.hybrid_qr_status = self.passkey_hybrid_login_status();
-                        Ok(true)
-                    }
-                    Err(inv_err) => {
-                        let api_err = ApiError::Invocation(inv_err);
-                        self.handle_api_error(&api_err, now);
-                        if let Ok(mut st) = self.passkey_cable_status.lock() {
-                            *st = tg_app_core::settings::backend::PasskeyHybridQrStatus::Error(
-                                self.error.clone(),
-                            );
-                        }
-                        self.qr.hybrid_qr_status = self.passkey_hybrid_login_status();
-                        Err(api_err)
-                    }
-                }
-            }
-            Err(err) => {
-                self.passkey_login_cache = None;
-                self.handle_api_error(&err, now);
-                if let Ok(mut st) = self.passkey_cable_status.lock() {
-                    *st = tg_app_core::settings::backend::PasskeyHybridQrStatus::Error(
-                        self.error.clone(),
-                    );
-                }
-                self.qr.hybrid_qr_status = self.passkey_hybrid_login_status();
-                Err(err)
+            Some(Err(msg)) => {
+                self.error.clone_from(&msg);
+                self.other_device_answered(false);
+                Err(ApiError::ServerError(msg))
             }
         }
+    }
+
+    /// The login with the other device is over, or failed with [`Self::error`].
+    fn other_device_answered(&mut self, done: bool) {
+        use tg_app_core::settings::backend::PasskeyHybridQrStatus;
+
+        if done {
+            if let Ok(mut cable) = self.active_passkey_cable.lock() {
+                *cable = None;
+            }
+            self.qr.hybrid_qr_uri = None;
+        }
+        if let Ok(mut status) = self.passkey_cable_status.lock() {
+            *status = if done {
+                PasskeyHybridQrStatus::Completed
+            } else {
+                PasskeyHybridQrStatus::Error(self.error.clone())
+            };
+        }
+        self.qr.hybrid_qr_status = self.passkey_hybrid_login_status();
     }
 
     /// Cancels any active passkey hybrid QR login ceremony and stops the BLE scanner.
@@ -1118,92 +1050,15 @@ impl IntroWidget {
 
     /// Executes passkey sign-in (`auth.initPasskeyLogin` -> WebAuthn assertion -> `auth.finishPasskeyLogin`).
     pub fn login_with_passkey(&mut self, now: Instant) -> Result<(), ApiError> {
-        self.error.clear();
-        let (login_data, initial_dc) = if let Some((ref cached, cached_at, dc)) =
-            self.passkey_login_cache
-            && now.duration_since(cached_at)
-                < std::time::Duration::from_millis(u64::from(cached.timeout_ms))
-        {
-            (cached.clone(), dc)
-        } else {
-            self.passkey_login_cache = None;
-            let fetched = self.runtime.block_on(passkey_rpc::init_passkey_login_async(
-                &*self.invoker.0,
-                &self.credentials,
-            ));
-            match fetched {
-                Ok((data, dc)) => {
-                    self.passkey_login_cache = Some((data.clone(), now, dc));
-                    (data, dc)
-                }
-                Err(err) => {
-                    self.handle_api_error(&err, now);
-                    return Err(err);
-                }
-            }
-        };
+        let request = self.passkey_request(now);
+        self.ask(request, now).map(drop)
+    }
 
-        let assertion = match self
-            .passkey_provider
-            .get_assertion(self.passkey_window_hwnd, &login_data)
-        {
-            Ok(res) => res,
-            Err(tg_platform::webauthn::WebAuthnErrorKind::Cancelled) => return Ok(()),
-            Err(tg_platform::webauthn::WebAuthnErrorKind::UnsignedBuild) => {
-                self.error = tr::lng_settings_passkeys_unsigned_error();
-                return Err(ApiError::ServerError(self.error.clone()));
-            }
-            Err(err) => {
-                self.error = err.to_string();
-                return Err(ApiError::ServerError(self.error.clone()));
-            }
-        };
-
-        let finish = self
-            .runtime
-            .block_on(passkey_rpc::finish_passkey_login_async(
-                &*self.invoker.0,
-                initial_dc,
-                None,
-                &assertion,
-            ));
-        match finish {
-            Ok(tl_enums::auth::Authorization::Authorization(auth)) => {
-                let tl_enums::User::User(user) = auth.user else {
-                    self.error = "PASSKEY_USER_EMPTY".to_owned();
-                    return Err(ApiError::ServerError(self.error.clone()));
-                };
-                self.passkey_login_cache = None;
-                self.passkey_auth = Some(PasskeyAuthState::Authorized(Box::new(user)));
-                Ok(())
-            }
-            Ok(tl_enums::auth::Authorization::SignUpRequired(_)) => {
-                self.passkey_login_cache = None;
-                self.error = "PASSKEY_SIGNUP_REQUIRED".to_owned();
-                Err(ApiError::ServerError(self.error.clone()))
-            }
-            Err(ApiError::Login(LoginErrorKind::SessionPasswordNeeded)) => {
-                self.passkey_login_cache = None;
-                let pw_res = self.runtime.block_on(self.invoker.0.account_get_password());
-                match pw_res {
-                    Ok(pw) => {
-                        let state = tg_api::login::CloudPasswordState::from_account_password(&pw);
-                        self.password.reset();
-                        self.passkey_auth = Some(PasskeyAuthState::PasswordCheck(Box::new(state)));
-                        Ok(())
-                    }
-                    Err(inv_err) => {
-                        let api_err = ApiError::Invocation(inv_err);
-                        self.handle_api_error(&api_err, now);
-                        Err(api_err)
-                    }
-                }
-            }
-            Err(err) => {
-                self.passkey_login_cache = None;
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
+    fn passkey_request(&mut self, now: Instant) -> LoginRequest {
+        LoginRequest::Passkey {
+            options: self.known_passkey_options(now),
+            provider: Arc::clone(&self.passkey_provider),
+            window: self.passkey_window_hwnd,
         }
     }
 
@@ -1227,6 +1082,7 @@ impl IntroWidget {
 
     /// Resets the intro wizard back to the welcome screen (e.g. after logout).
     pub fn reset(&mut self) {
+        self.work = login_work::LoginQueue::default();
         self.login = LoginStateMachine::new(self.credentials.clone(), "US");
         self.stack_kinds.clear();
         self.slide_animation = None;
@@ -1251,6 +1107,16 @@ impl IntroWidget {
         let leaving = self.current_step();
         let now = tg_app_core::clock::now();
 
+        self.drop_login_work(now);
+
+        // The password after a passkey lies over the step the passkey was chosen in.
+        if matches!(self.passkey_auth, Some(PasskeyAuthState::PasswordCheck(_))) {
+            self.passkey_auth = None;
+            self.password.reset();
+            self.error.clear();
+            return true;
+        }
+
         // Cancel in-flight phone code on the server when stepping back from Code or EmailSetup,
         // without calling `LoginStateMachine::cancel_code` (which would clear `step_stack`).
         match self.login.step() {
@@ -1259,14 +1125,14 @@ impl IntroWidget {
                     phone_number: state.phone.clone(),
                     phone_code_hash: state.phone_hash.clone(),
                 };
-                let _ = self.runtime.block_on(self.invoker.auth_cancel_code(req));
+                self.cancel_code(req);
             }
             LoginStep::EmailSetup { phone, phone_hash } => {
                 let req = tl_fns::auth::CancelCode {
                     phone_number: phone.clone(),
                     phone_code_hash: phone_hash.clone(),
                 };
-                let _ = self.runtime.block_on(self.invoker.auth_cancel_code(req));
+                self.cancel_code(req);
             }
             _ => {}
         }
@@ -1356,7 +1222,7 @@ impl IntroWidget {
         };
         self.nearest_dc_rx = None;
         if let Ok(nearest) = res {
-            if self.login.apply_nearest_dc(&nearest) {
+            if self.work.is_free() && self.login.apply_nearest_dc(&nearest) {
                 self.invoker.set_main_dc_id(nearest.nearest_dc);
             }
             self.phone.apply_suggested_country(&nearest.country);
@@ -1365,24 +1231,7 @@ impl IntroWidget {
 
     /// Transitions from Start (or Phone) -> QR login (`StartWidget::submit` -> `goNext<QrWidget>`).
     pub fn start_qr_flow(&mut self, now: Instant) -> Result<(), ApiError> {
-        let prev = self.current_step();
-        self.qr.reset();
-        let now_unix = current_unix_time();
-        let res = self
-            .runtime
-            .block_on(
-                self.login
-                    .start_qr_login(&self.invoker, now_unix, Vec::new()),
-            )
-            .map(|_| ());
-        self.sync_after_transition(prev, Animate::Forward, now);
-        match res {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
-        }
+        self.ask(LoginRequest::StartQr, now).map(drop)
     }
 
     /// Navigates between QR and Phone steps (`QrWidget::submit` / `PhoneWidget::setupQrLogin`).
@@ -1391,6 +1240,7 @@ impl IntroWidget {
             self.go_back();
             return;
         }
+        self.drop_login_work(tg_app_core::clock::now());
         let prev = self.current_step();
         self.login.enter_phone_input();
         self.error.clear();
@@ -1409,262 +1259,97 @@ impl IntroWidget {
         }
     }
 
+    /// [`Self::switch_to_qr`] for the window, which does not wait.
+    fn open_qr(&mut self, now: Instant, ctx: &egui::Context) {
+        if self.stack_kinds.last() == Some(&IntroStep::Qr) {
+            self.go_back();
+            if self.qr.is_refresh_due(now) {
+                self.qr.next_refresh_at = None;
+                self.send(LoginRequest::RefreshQr, now, ctx);
+            }
+        } else {
+            self.send(LoginRequest::StartQr, now, ctx);
+        }
+    }
+
     /// Submits a phone number through `LoginStateMachine::submit_phone`.
     pub fn submit_phone(&mut self, phone: &str, now: Instant) -> Result<(), ApiError> {
-        self.error.clear();
-        let prev = self.current_step();
-        let res = self
-            .runtime
-            .block_on(self.login.submit_phone(&self.invoker, phone));
-        match res {
-            Ok(_) => {
-                self.sync_after_transition(prev, Animate::Forward, now);
-                Ok(())
-            }
-            Err(err) => {
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
-        }
+        self.ask(LoginRequest::Phone(phone.to_owned()), now)
+            .map(drop)
     }
 
     /// Submits a verification code in `CodeInput` or `EmailVerify`.
     pub fn submit_code(&mut self, code: &str, now: Instant) -> Result<(), ApiError> {
-        self.error.clear();
-        let prev = self.current_step();
-        let res = self
-            .runtime
-            .block_on(self.login.submit_code(&self.invoker, code));
-        match res {
-            Ok(_) => {
-                self.sync_after_transition(prev, Animate::Forward, now);
-                Ok(())
-            }
-            Err(err) => {
-                if self.current_step() != prev {
-                    self.sync_after_transition(prev, Animate::Back, now);
-                }
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
-        }
+        self.ask(LoginRequest::Code(code.to_owned()), now).map(drop)
     }
 
     /// Resends verification code via SMS (`CodeWidget::noTelegramCode`).
     pub fn resend_code(&mut self, now: Instant) -> Result<(), ApiError> {
-        self.error.clear();
-        let res = self.runtime.block_on(self.login.resend_code(&self.invoker));
-        match res {
-            Ok(_) => {
-                if let LoginStep::CodeInput(state) = self.login.step() {
-                    self.code.prepare(state.code_length, now);
-                }
-                Ok(())
-            }
-            Err(err) => {
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
-        }
+        self.ask(LoginRequest::Resend, now).map(drop)
     }
 
     /// Advances the 1-second phone-call countdown timer (`CodeWidget::sendCall`).
     pub fn tick_call_countdown(&mut self, now: Instant) -> Result<CallStatus, ApiError> {
-        let res = self
-            .runtime
-            .block_on(self.login.tick_call_countdown(&self.invoker));
-        if let Err(ref err) = res {
-            self.handle_api_error(err, now);
+        match self.ask(LoginRequest::CallTimer, now)? {
+            Answer::Call(status) => Ok(status),
+            _ => Ok(CallStatus::Disabled),
         }
-        res
     }
 
     /// Submits the 2FA cloud password via `LoginStateMachine::submit_password` (`tg-crypto::srp`).
     pub fn submit_password(&mut self, password: &str, now: Instant) -> Result<(), ApiError> {
-        self.error.clear();
-        if let Some(PasskeyAuthState::PasswordCheck(mut pwd_state)) = self.passkey_auth.take() {
-            let Some(algo) = pwd_state.current_algo.clone() else {
-                let err = ApiError::Login(LoginErrorKind::OutdatedClient);
-                self.handle_api_error(&err, now);
-                return Err(err);
-            };
-            let hash = tg_crypto::srp::compute_hash(&algo, password.as_bytes());
-            let check = tg_crypto::srp::compute_check_with_hash(
-                &algo,
-                &pwd_state.srp_b,
-                pwd_state.srp_id,
-                &hash,
-            )
-            .map_err(ApiError::from)?;
-            pwd_state.srp_id = 0;
-            let tl_check = tl_enums::InputCheckPasswordSRP::InputCheckPasswordSRP(
-                tl_types::InputCheckPasswordSRP {
-                    srp_id: check.srp_id,
-                    a: check.a.to_vec(),
-                    m1: check.m1.to_vec(),
-                },
-            );
-            let res = self.runtime.block_on(
-                self.invoker
-                    .0
-                    .auth_check_password(tl_fns::auth::CheckPassword { password: tl_check }),
-            );
-            match res {
-                Ok(tl_enums::auth::Authorization::Authorization(auth)) => {
-                    if let tl_enums::User::User(user) = auth.user {
-                        self.passkey_auth = Some(PasskeyAuthState::Authorized(Box::new(user)));
-                        return Ok(());
-                    }
-                    self.passkey_auth = Some(PasskeyAuthState::PasswordCheck(pwd_state));
-                    return Err(ApiError::ServerError("PASSKEY_USER_EMPTY".to_owned()));
-                }
-                Ok(tl_enums::auth::Authorization::SignUpRequired(_)) => {
-                    return Err(ApiError::ServerError("PASSKEY_SIGNUP_REQUIRED".to_owned()));
-                }
-                Err(InvocationError::Rpc(rpc)) => {
-                    self.passkey_auth = Some(PasskeyAuthState::PasswordCheck(pwd_state));
-                    let err = ApiError::Login(tg_api::error::map_login_error(&rpc));
-                    self.handle_api_error(&err, now);
-                    return Err(err);
-                }
-                Err(other) => {
-                    self.passkey_auth = Some(PasskeyAuthState::PasswordCheck(pwd_state));
-                    let err = ApiError::Invocation(other);
-                    self.handle_api_error(&err, now);
-                    return Err(err);
-                }
-            }
-        }
-        let prev = self.current_step();
-        let res = self
-            .runtime
-            .block_on(self.login.submit_password(&self.invoker, password, now));
-        match res {
-            Ok(_) => {
-                self.sync_after_transition(prev, Animate::Forward, now);
-                Ok(())
-            }
-            Err(err) => {
-                if self.current_step() != prev {
-                    self.sync_after_transition(prev, Animate::Back, now);
-                }
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
+        let request = self.password_request(password);
+        self.ask(request, now).map(drop)
+    }
+
+    fn password_request(&self, password: &str) -> LoginRequest {
+        let password = password.to_owned();
+        match &self.passkey_auth {
+            Some(PasskeyAuthState::PasswordCheck(_)) => LoginRequest::PasskeyPassword(password),
+            _ => LoginRequest::Password(password),
         }
     }
 
     /// Initiates 2FA password recovery email (`PasswordCheckWidget::toRecover`).
     pub fn request_password_recovery(&mut self, now: Instant) -> Result<String, ApiError> {
-        self.error.clear();
-        let res = self
-            .runtime
-            .block_on(self.login.request_password_recovery(&self.invoker));
-        if let Err(ref err) = res {
-            self.handle_api_error(err, now);
-        } else {
-            self.password.request_focus = true;
+        match self.ask(LoginRequest::AskRecovery, now)? {
+            Answer::Letter(address) => Ok(address),
+            _ => Ok(String::new()),
         }
-        res
     }
 
     /// Verifies the 2FA email recovery code and immediately finalizes recovery when valid.
     pub fn submit_recovery_code(&mut self, code: &str, now: Instant) -> Result<(), ApiError> {
-        self.error.clear();
-        let prev = self.current_step();
-        let checked = self
-            .runtime
-            .block_on(self.login.check_recovery_code(&self.invoker, code));
-        match checked {
-            Ok(_) => self.complete_password_recovery(now),
-            Err(err) => {
-                if self.current_step() != prev {
-                    self.sync_after_transition(prev, Animate::Back, now);
-                }
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
-        }
+        self.ask(LoginRequest::RecoveryCode(code.to_owned()), now)
+            .map(drop)
     }
 
     /// Completes 2FA password recovery via `auth.recoverPassword`.
     pub fn complete_password_recovery(&mut self, now: Instant) -> Result<(), ApiError> {
-        let prev = self.current_step();
-        let res = self
-            .runtime
-            .block_on(self.login.complete_password_recovery(&self.invoker));
-        match res {
-            Ok(_) => {
-                self.sync_after_transition(prev, Animate::Forward, now);
-                Ok(())
-            }
-            Err(err) => {
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
-        }
+        self.ask(LoginRequest::CompleteRecovery, now).map(drop)
     }
 
     /// Resets the account after forgetting the 2FA password (`Intro::Widget::resetAccount`).
     pub fn reset_account(&mut self, now: Instant) -> Result<(), ApiError> {
-        self.error.clear();
-        let prev = self.current_step();
-        let phone_for_msg = match self.login.step() {
-            LoginStep::PasswordCheck { phone, .. } => self.phone.format_phone_display(phone),
-            _ => String::new(),
-        };
-        let res = self
-            .runtime
-            .block_on(self.login.reset_account(&self.invoker));
-        match res {
-            Ok(_) => {
-                self.sync_after_transition(prev, Animate::Forward, now);
-                Ok(())
-            }
-            Err(ApiError::Login(LoginErrorKind::TwoFaConfirmWait { seconds })) => {
-                let msg = format_reset_confirm_wait(&phone_for_msg, seconds);
-                self.password.modal = Some(PasswordModal::ResetNotice(msg));
-                Err(ApiError::Login(LoginErrorKind::TwoFaConfirmWait {
-                    seconds,
-                }))
-            }
-            Err(ApiError::Login(LoginErrorKind::TwoFaRecentConfirm)) => {
-                self.password.modal =
-                    Some(PasswordModal::ResetNotice(tr::lng_signin_reset_cancelled()));
-                Err(ApiError::Login(LoginErrorKind::TwoFaRecentConfirm))
-            }
-            Err(err) => {
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
-        }
+        self.ask(LoginRequest::ResetAccount, now).map(drop)
     }
 
     /// Submits a login email address in `LoginStep::EmailSetup`.
     pub fn submit_email_setup(&mut self, email: &str, now: Instant) -> Result<(), ApiError> {
-        self.error.clear();
-        let prev = self.current_step();
-        let res = self
-            .runtime
-            .block_on(self.login.submit_email_setup(&self.invoker, email));
-        match res {
-            Ok(_) => {
-                self.sync_after_transition(prev, Animate::Forward, now);
-                Ok(())
-            }
-            Err(err) => {
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
-        }
+        self.ask(LoginRequest::Email(email.to_owned()), now)
+            .map(drop)
     }
 
     /// Marks Terms of Service accepted and submits SignUp.
     pub fn accept_terms_and_submit_signup(&mut self, now: Instant) -> Result<(), ApiError> {
+        let request = self.signup_after_terms();
+        self.ask(request, now).map(drop)
+    }
+
+    fn signup_after_terms(&mut self) -> LoginRequest {
         let _ = self.login.accept_terms();
         let first = self.signup.first_name.clone();
-        let last = self.signup.last_name.clone();
-        self.submit_signup(&first, &last, now)
+        LoginRequest::SignUp(first, self.signup.last_name.clone())
     }
 
     /// Submits `auth.signUp` with `(first_name, last_name)`.
@@ -1674,83 +1359,32 @@ impl IntroWidget {
         last_name: &str,
         now: Instant,
     ) -> Result<(), ApiError> {
-        self.error.clear();
-        let prev = self.current_step();
-        let res = self.runtime.block_on(self.login.submit_sign_up(
-            &self.invoker,
-            first_name,
-            last_name,
-        ));
-        match res {
-            Ok(_) => {
-                self.sync_after_transition(prev, Animate::Forward, now);
-                Ok(())
-            }
-            Err(err) => {
-                if self.current_step() != prev {
-                    self.sync_after_transition(prev, Animate::Back, now);
-                }
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
-        }
+        let request = LoginRequest::SignUp(first_name.to_owned(), last_name.to_owned());
+        self.ask(request, now).map(drop)
     }
 
     /// Refreshes the QR login token (`LoginStateMachine::refresh_qr_token`).
     pub fn refresh_qr_token(&mut self, now: Instant) -> Result<(), ApiError> {
-        let prev = self.current_step();
-        let now_unix = current_unix_time();
-        let res = self
-            .runtime
-            .block_on(self.login.refresh_qr_token(&self.invoker, now_unix));
-        match res {
-            Ok(_) => {
-                if let LoginStep::QrLogin(qr) = self.login.step() {
-                    self.qr.schedule_refresh(qr.refresh_after_secs, now);
-                } else {
-                    self.sync_after_transition(prev, Animate::Forward, now);
-                }
-                Ok(())
-            }
-            Err(err) => {
-                self.handle_api_error(&err, now);
-                Err(err)
-            }
-        }
+        self.ask(LoginRequest::RefreshQr, now).map(drop)
     }
 
     /// Polls any queued live `Updates` (e.g. `Update::LoginToken`) while on `LoginStep::QrLogin`.
     pub fn poll_qr_updates(&mut self, now: Instant) {
+        if let Some(updates) = self.scanned_updates() {
+            let _ = self.ask(LoginRequest::QrUpdates(updates), now);
+        }
+    }
+
+    /// The updates that came while the QR code is shown.
+    fn scanned_updates(&mut self) -> Option<Vec<tl_enums::Updates>> {
         let mut batch = Vec::new();
         if let Some(rx) = &mut self.updates_rx {
             while let Ok(upd) = rx.try_recv() {
                 batch.push(upd);
             }
         }
-        if batch.is_empty() || !matches!(self.login.step(), LoginStep::QrLogin(_)) {
-            return;
-        }
-        let now_unix = current_unix_time();
-        for upd in batch {
-            let prev = self.current_step();
-            match self
-                .runtime
-                .block_on(self.login.on_qr_updates(&self.invoker, &upd, now_unix))
-            {
-                Ok(true) => {
-                    if let LoginStep::QrLogin(qr) = self.login.step() {
-                        self.qr.schedule_refresh(qr.refresh_after_secs, now);
-                    } else {
-                        self.sync_after_transition(prev, Animate::Forward, now);
-                        break;
-                    }
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    self.handle_api_error(&err, now);
-                }
-            }
-        }
+        let is_shown = matches!(self.login.step(), LoginStep::QrLogin(_));
+        (is_shown && !batch.is_empty()).then_some(batch)
     }
 
     /// Renders the active intro step and processes user interactions.
@@ -1768,7 +1402,10 @@ impl IntroWidget {
 
         let mut emitted = None;
         let now = tg_app_core::clock::now();
-        self.poll_qr_updates(now);
+        self.poll_login_work(now, ui.ctx());
+        if let Some(updates) = self.scanned_updates() {
+            self.send(LoginRequest::QrUpdates(updates), now, ui.ctx());
+        }
 
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, palette.window_bg);
@@ -1833,6 +1470,12 @@ impl IntroWidget {
             Frame::NONE
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
+                    if self.is_waiting() {
+                        let size = Vec2::splat(18.0);
+                        let place = egui::Rect::from_center_size(top_bar_rect.center(), size);
+                        let color = palette.window_active_text_fg;
+                        ui.place(place, egui::Spinner::new().size(18.0).color(color));
+                    }
                     ui.horizontal(|ui| {
                         if can_back {
                             let back_btn = ui.add(
@@ -1926,6 +1569,7 @@ impl IntroWidget {
     }
 
     fn render_active_step(&mut self, ui: &mut Ui, width: f32, now: Instant, palette: &Palette) {
+        let ctx = ui.ctx().clone();
         if let Some(PasskeyAuthState::PasswordCheck(password_state)) = &self.passkey_auth {
             let password_state = password_state.clone();
             let err = self.error.clone();
@@ -1938,7 +1582,8 @@ impl IntroWidget {
                 now,
                 palette,
             ) {
-                let _ = self.submit_password(&pwd, now);
+                let request = self.password_request(&pwd);
+                self.send(request, now, &ctx);
             }
             return;
         }
@@ -1947,7 +1592,7 @@ impl IntroWidget {
                 if let Some(act) = self.start.show(ui, width, palette) {
                     match act {
                         StartStepAction::StartMessaging => {
-                            let _ = self.start_qr_flow(now);
+                            self.send(LoginRequest::StartQr, now, &ctx);
                         }
                         StartStepAction::ToggleLanguage => {
                             self.click_language_link(Some(ui.ctx()));
@@ -1956,7 +1601,11 @@ impl IntroWidget {
                 }
             }
             LoginStep::QrLogin(qr_state) => {
-                let _ = self.poll_passkey_hybrid_login(now);
+                if self.work.is_free()
+                    && let Ok(Some(request)) = self.other_device_agreed()
+                {
+                    self.send(request, now, &ctx);
+                }
                 self.qr.hybrid_qr_status = self.passkey_hybrid_login_status();
                 let err = self.error.clone();
                 if let Some(act) = self.qr.show(
@@ -1970,17 +1619,20 @@ impl IntroWidget {
                 ) {
                     match act {
                         QrStepAction::RefreshToken => {
-                            let _ = self.refresh_qr_token(now);
+                            self.send(LoginRequest::RefreshQr, now, &ctx);
                         }
                         QrStepAction::SwitchToPhone => {
                             self.cancel_passkey_hybrid_login();
                             self.switch_to_phone();
                         }
                         QrStepAction::LoginWithPasskey => {
-                            let _ = self.login_with_passkey(now);
+                            let request = self.passkey_request(now);
+                            self.send(request, now, &ctx);
                         }
                         QrStepAction::LoginWithPasskeyHybridQr => {
-                            let _ = self.start_passkey_hybrid_login(now);
+                            self.cancel_passkey_hybrid_login();
+                            let known = self.known_passkey_options(now);
+                            self.send(LoginRequest::OtherDevice(known), now, &ctx);
                         }
                         QrStepAction::CancelPasskeyHybridQr => {
                             self.cancel_passkey_hybrid_login();
@@ -1993,10 +1645,10 @@ impl IntroWidget {
                 if let Some(act) = self.phone.show(ui, width, &err, now, palette) {
                     match act {
                         PhoneStepAction::Submit(phone) => {
-                            let _ = self.submit_phone(&phone, now);
+                            self.send(LoginRequest::Phone(phone), now, &ctx);
                         }
                         PhoneStepAction::SwitchToQr => {
-                            self.switch_to_qr(now);
+                            self.open_qr(now, &ctx);
                         }
                     }
                 }
@@ -2006,7 +1658,7 @@ impl IntroWidget {
                 if let Some(EmailStepAction::Submit(email)) =
                     self.email.show(ui, width, &err, now, palette)
                 {
-                    let _ = self.submit_email_setup(&email, now);
+                    self.send(LoginRequest::Email(email), now, &ctx);
                 }
             }
             LoginStep::EmailVerify {
@@ -2031,7 +1683,7 @@ impl IntroWidget {
                     now,
                     palette,
                 ) {
-                    let _ = self.submit_code(&code, now);
+                    self.send(LoginRequest::Code(code), now, &ctx);
                 }
             }
             LoginStep::CodeInput(code_state) => {
@@ -2053,13 +1705,13 @@ impl IntroWidget {
                 ) {
                     match act {
                         CodeStepAction::SubmitCode(code) => {
-                            let _ = self.submit_code(&code, now);
+                            self.send(LoginRequest::Code(code), now, &ctx);
                         }
                         CodeStepAction::ResendViaSms => {
-                            let _ = self.resend_code(now);
+                            self.send(LoginRequest::Resend, now, &ctx);
                         }
                         CodeStepAction::TickCallTimer => {
-                            let _ = self.tick_call_countdown(now);
+                            self.send(LoginRequest::CallTimer, now, &ctx);
                         }
                         CodeStepAction::OpenFragment(url) => {
                             self.code.info_note = Some(url);
@@ -2079,19 +1731,20 @@ impl IntroWidget {
                 {
                     match act {
                         PasswordStepAction::SubmitPassword(pwd) => {
-                            let _ = self.submit_password(&pwd, now);
+                            let request = self.password_request(&pwd);
+                            self.send(request, now, &ctx);
                         }
                         PasswordStepAction::RequestRecovery => {
-                            let _ = self.request_password_recovery(now);
+                            self.send(LoginRequest::AskRecovery, now, &ctx);
                         }
                         PasswordStepAction::SubmitRecoveryCode(code) => {
-                            let _ = self.submit_recovery_code(&code, now);
+                            self.send(LoginRequest::RecoveryCode(code), now, &ctx);
                         }
                         PasswordStepAction::CompleteRecovery => {
-                            let _ = self.complete_password_recovery(now);
+                            self.send(LoginRequest::CompleteRecovery, now, &ctx);
                         }
                         PasswordStepAction::ConfirmAccountReset => {
-                            let _ = self.reset_account(now);
+                            self.send(LoginRequest::ResetAccount, now, &ctx);
                         }
                     }
                 }
@@ -2113,13 +1766,15 @@ impl IntroWidget {
                 ) {
                     match act {
                         SignupStepAction::AcceptTerms => {
-                            let _ = self.accept_terms_and_submit_signup(now);
+                            let request = self.signup_after_terms();
+                            self.send(request, now, &ctx);
                         }
                         SignupStepAction::Submit {
                             first_name,
                             last_name,
                         } => {
-                            let _ = self.submit_signup(&first_name, &last_name, now);
+                            let request = LoginRequest::SignUp(first_name, last_name);
+                            self.send(request, now, &ctx);
                         }
                     }
                 }
@@ -2158,7 +1813,11 @@ impl IntroWidget {
                 self.email.reset();
             }
             LoginStep::QrLogin(qr) => {
-                self.qr.schedule_refresh(qr.refresh_after_secs, now);
+                // A code that expired meanwhile is asked for again at once.
+                // One that is still good gets no second life.
+                if animate == Animate::Forward || self.qr.next_refresh_at.is_none() {
+                    self.qr.schedule_refresh(qr.refresh_after_secs, now);
+                }
             }
             LoginStep::PhoneInput => {
                 self.phone.focus_phone = true;

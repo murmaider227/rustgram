@@ -119,12 +119,7 @@ impl HistoryWidget {
         let peer_id = place.thread.peer_id();
         let text = req.text.text.clone();
         let requested_effect_id = req.effect_id;
-        let refused = (
-            req.text.clone(),
-            req.reply_to,
-            req.reply_quote.clone(),
-            req.suggest.clone(),
-        );
+        let refused = req.clone();
         let waiting = self.not_ready(&*backend);
         let sent = match &waiting {
             Some(why) => Err(why.clone()),
@@ -133,9 +128,8 @@ impl HistoryWidget {
         let sent = match sent {
             Ok(sent) => sent,
             Err(err) => {
-                let (text, reply_to, reply_quote, suggest) = refused;
-                self.compose.restore_refused(text, reply_to, reply_quote);
-                self.compose.suggest = suggest;
+                self.compose.restore_request(&refused);
+                self.compose.suggest = refused.suggest;
                 match waiting {
                     Some(note) => self.show_toast(note, now_secs),
                     None => {
@@ -710,7 +704,15 @@ impl HistoryWidget {
                 } => self.submit_forward(
                     peer_info,
                     (from_peer, msg_ids, ForwardOptions::default()),
-                    (comment, self.compose.silent_mode),
+                    (
+                        comment.map(|text| {
+                            Box::new(SendMessageExtended {
+                                text,
+                                ..SendMessageExtended::default()
+                            })
+                        }),
+                        self.compose.silent_mode,
+                    ),
                     backend,
                     now_secs,
                 ),
@@ -784,6 +786,10 @@ impl HistoryWidget {
                 ComposeEvent::OpenShareContact => {
                     self.contact_box = Some(ShareContactBoxState::new(backend.contacts()));
                 }
+                ComposeEvent::OpenDraftOptions => self.open_draft_options(peer_id, &*backend),
+                ComposeEvent::ShowInChat(msg_id) => {
+                    self.show_message_in_list(msg_id, &*backend, (now_secs * 1000.0) as i64);
+                }
                 ComposeEvent::OpenScheduleBox => {
                     self.ask_time(Outgoing::Field, peer_info, &*backend);
                 }
@@ -798,21 +804,15 @@ impl HistoryWidget {
                         .open_suggest_box(&offer, is_admin, now_unix);
                 }
                 ComposeEvent::SendWhenOnline(req) => {
-                    let refused = (
-                        req.text.clone(),
-                        req.reply_to,
-                        req.reply_quote.clone(),
-                        req.suggest.clone(),
-                    );
+                    let refused = req.clone();
                     match backend.send_message_extended(peer_id, in_place(place, req)) {
                         Ok(_) => {
                             self.forget_sent_draft(backend);
                             self.show_toast("Scheduled to send when online", now_secs);
                         }
                         Err(err) => {
-                            let (text, reply_to, reply_quote, suggest) = refused;
-                            self.compose.restore_refused(text, reply_to, reply_quote);
-                            self.compose.suggest = suggest;
+                            self.compose.restore_request(&refused);
+                            self.compose.suggest = refused.suggest;
                             self.show_send_failure(&err, peer_info.summary.kind, now_secs);
                         }
                     }

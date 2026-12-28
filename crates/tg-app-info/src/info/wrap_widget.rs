@@ -322,6 +322,8 @@ pub enum InfoWrapEvent {
     },
     /// Open Profile QR Card modal (`PeerQrBox`).
     OpenPeerQr(PeerId),
+    /// A click on a link, a name or a tag in the description.
+    OpenLink(String),
     /// Open Emoji Userpic Builder modal (`info/userpic/*`).
     OpenEmojiUserpic(PeerId),
     /// Open Per-Chat Allowed Reactions modal (`EditPeerReactionsBox`).
@@ -1992,6 +1994,7 @@ impl InfoWrapWidget {
                 self.saved_music_search.clear();
                 self.push_section(InfoSection::SavedMusic { peer_id: peer.id });
             }
+            ProfileAction::OpenLink(url) => events.push(InfoWrapEvent::OpenLink(url)),
             ProfileAction::ShowPhone => {}
             ProfileAction::OpenQrCode => events.push(InfoWrapEvent::OpenPeerQr(peer.id)),
             ProfileAction::OpenEmojiUserpic => {

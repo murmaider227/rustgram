@@ -7,6 +7,7 @@
 //! and `common_groups/info_common_groups_widget.cpp`).
 
 pub mod actions;
+use tg_app_core::history::sections_model::ForwardOptions;
 pub use tg_app_core::info::backend;
 pub mod balance_pill;
 pub mod birthday_effect;
@@ -420,6 +421,16 @@ impl InfoBackend for SinglePeerFallback {
         c: &str,
     ) -> Result<usize, String> {
         self.inner.forward_messages(from, t, m, c)
+    }
+    fn forward_messages_with(
+        &mut self,
+        from: Option<PeerId>,
+        t: &[PeerId],
+        m: &[i32],
+        c: &str,
+        options: ForwardOptions,
+    ) -> Result<usize, String> {
+        self.inner.forward_messages_with(from, t, m, c, options)
     }
     fn delete_messages(&mut self, id: PeerId, m: &[i32], rev: bool) -> Result<usize, String> {
         self.inner.delete_messages(id, m, rev)

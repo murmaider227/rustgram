@@ -1,6 +1,7 @@
 //! `tg-app-live`: Layer-1 live MTProto/RPC session backend crate (depends ONLY on `tg-app-core`).
 
 pub mod admin;
+mod animated_emoji;
 mod answer_order;
 pub mod app_config;
 mod article_drafts;
@@ -60,6 +61,7 @@ pub mod media_download;
 mod message_actions;
 mod money;
 pub mod music_send;
+mod notify_sounds;
 mod notify_sync;
 mod old_part;
 mod open_at_unread;
@@ -121,6 +123,7 @@ mod view_reports;
 pub mod wallet;
 mod web_download;
 pub mod web_page_view;
+mod web_page_waits;
 pub mod web_proxy_carrier;
 pub mod web_thumb;
 pub mod webview;
@@ -134,6 +137,8 @@ pub mod wp52_ux_extras;
 mod tests_account_conformance;
 #[cfg(test)]
 mod tests_alpha2_photo_size;
+#[cfg(test)]
+mod tests_animated_emoji;
 #[cfg(test)]
 mod tests_background_sends;
 #[cfg(test)]
@@ -306,6 +311,8 @@ mod tests_unread_badges;
 mod tests_upload;
 #[cfg(test)]
 mod tests_wallet_mtproto;
+#[cfg(test)]
+mod tests_web_pages;
 #[cfg(test)]
 mod tests_wp52_ux_extras;
 #[cfg(test)]

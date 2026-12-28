@@ -4036,3 +4036,146 @@ async fn history_parse_zero_anchor_and_error_handling_conformance() {
     .await
     .expect("test timeout");
 }
+
+/// A message of topic `topic` from user 200 in `chat`, as the server sends it.
+fn message_in_topic(chat: tl_enums::Peer, id: i32, topic: i32) -> tl_enums::Message {
+    let mut message = tl_message(
+        chat,
+        Some(tl_peer_user(200)),
+        id,
+        1_700_000_051,
+        "in a topic",
+    );
+    if let tl_enums::Message::Message(ref mut m) = message {
+        m.reply_to = Some(tl_enums::MessageReplyHeader::MessageReplyHeader(
+            tl_types::MessageReplyHeader {
+                reply_to_scheduled: false,
+                forum_topic: true,
+                quote: false,
+                reply_to_ephemeral: false,
+                reply_to_msg_id: Some(topic),
+                reply_to_peer_id: None,
+                reply_from: None,
+                reply_media: None,
+                reply_to_top_id: Some(topic),
+                quote_text: None,
+                quote_entities: None,
+                quote_offset: None,
+                todo_item_id: None,
+                poll_option: None,
+                quote_rich: None,
+            },
+        ));
+    }
+    message
+}
+
+/// A handler whose state is known (`pts` 10, also of channel 500) and a way to give it updates.
+async fn handler_at_ten(session: &mut Session) -> (UpdatesHandler, impl RpcClient + Clone + use<>) {
+    let server = ScriptedServer::new(|_, rpc| match rpc.ctor {
+        tl_fns::updates::GetState::CONSTRUCTOR_ID => {
+            ServerAction::ok(&tl_enums::updates::State::State(tl_types::updates::State {
+                pts: 10,
+                qts: 0,
+                date: 1_700_000_000,
+                seq: 1,
+                unread_count: 0,
+            }))
+        }
+        other => panic!("unexpected ctor: 0x{other:08x}"),
+    });
+    let (_client, rpc) = build_client_and_rpc(&server);
+    let mut updates = UpdatesHandler::new();
+    updates
+        .initialize(&rpc, session, 1_700_000_000_000)
+        .await
+        .unwrap();
+    updates.init_channel_pts(tg_data::ChannelId(500), 10);
+    (updates, rpc)
+}
+
+fn one_update(update: tl_enums::Update) -> tl_enums::Updates {
+    tl_enums::Updates::UpdateShort(tl_types::UpdateShort {
+        update,
+        date: 1_700_000_051,
+    })
+}
+
+#[tokio::test]
+async fn a_message_the_topics_answer_counted_already_is_not_counted_again() {
+    let mut session = seed_session();
+    let chat = PeerId::from_channel(tg_data::ChannelId(500));
+    let (mut updates, rpc) = handler_at_ten(&mut session).await;
+    // The answer came before the update of its newest message, 51.
+    let topic = session.ensure_forum(chat).ensure_topic(MsgId(10));
+    topic.unread_count = Some(4);
+    topic.counted_till = MsgId(51);
+    for (id, pts, count) in [(51, 11, 4), (52, 12, 5)] {
+        let update = tl_enums::Update::NewChannelMessage(tl_types::UpdateNewChannelMessage {
+            message: message_in_topic(tl_peer_channel(500), id, 10),
+            pts,
+            pts_count: 1,
+        });
+        let now_ms = 1_700_000_051_000;
+        let handled = updates.handle_updates(&rpc, &mut session, one_update(update), None, now_ms);
+        tokio::time::timeout(TEST_TIMEOUT, handled)
+            .await
+            .expect("test timeout")
+            .unwrap();
+        let topic = session.forum_topic(chat, MsgId(10)).unwrap();
+        assert_eq!(topic.unread_count, Some(count), "after {id}");
+    }
+}
+
+#[tokio::test]
+async fn a_bot_with_topics_counts_its_new_messages_and_what_is_read() {
+    let mut session = seed_session();
+    let chat = PeerId::from_user(UserId(400));
+    {
+        let bot = session.user_mut(UserId(400)).unwrap();
+        bot.flags |= tg_data::UserFlags::FORUM;
+        assert!(session.peer(chat).unwrap().is_forum());
+        let history = session.ensure_history(chat);
+        history.folder = Some(None);
+        history.in_chat_list = true;
+        for id in [10, 20] {
+            let topic = session.ensure_forum(chat).ensure_topic(MsgId(id));
+            topic.unread_count = Some(0);
+        }
+    }
+    let (mut updates, rpc) = handler_at_ten(&mut session).await;
+    let new = |id, topic, pts| {
+        tl_enums::Update::NewMessage(tl_types::UpdateNewMessage {
+            message: message_in_topic(tl_peer_user(400), id, topic),
+            pts,
+            pts_count: 1,
+        })
+    };
+    let read = |top_msg_id, max_id, pts| {
+        tl_enums::Update::ReadHistoryInbox(tl_types::UpdateReadHistoryInbox {
+            folder_id: None,
+            peer: tl_peer_user(400),
+            top_msg_id,
+            max_id,
+            still_unread_count: 0,
+            pts,
+            pts_count: 1,
+        })
+    };
+    let steps = [
+        (new(51, 10, 11), 1),
+        (new(52, 20, 12), 2),
+        // One topic is read on the phone, then the whole chat.
+        (read(Some(10), 51, 13), 1),
+        (read(None, 52, 14), 0),
+    ];
+    for (update, shown) in steps {
+        let now_ms = 1_700_000_051_000;
+        let handled = updates.handle_updates(&rpc, &mut session, one_update(update), None, now_ms);
+        tokio::time::timeout(TEST_TIMEOUT, handled)
+            .await
+            .expect("test timeout")
+            .unwrap();
+        assert_eq!(session.chat_list_badges_state(chat).unread_counter, shown);
+    }
+}

@@ -335,7 +335,7 @@ pub fn format_qr_login_url(token: &[u8]) -> String {
 }
 
 /// Stateful login coordinator implementing tdesktop's `intro/` flows and step navigation stack.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LoginStateMachine {
     credentials: ApiCredentials,
     step: LoginStep,

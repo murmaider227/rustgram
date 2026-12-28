@@ -28,8 +28,8 @@ use tg_api::{
     SendProgressManager, SendProgressUpdate, TypingPeerInfo, UpdateEvent, UpdatesHandler, on_heap,
 };
 use tg_data::{
-    ChangeEvent, ChannelId, DialogKey, FolderId, FullMsgId, Message, MessageFlags,
-    MessageUpdateFlags, MsgId, Peer, PeerId, PersistedUpdatesState, Session, TimeId, UserId,
+    ChangeEvent, ChannelId, DialogKey, FolderId, FullMsgId, Message, MessageFlags, MsgId, Peer,
+    PeerId, PersistedUpdatesState, Session, TimeId, UserId,
 };
 use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tokio::runtime::Handle;
@@ -68,18 +68,16 @@ pub fn default_worker_threads() -> usize {
 }
 
 /// Runs `$body` with `$access` bound to a [`SharedSession`] over the actor's session (the write
-/// lock is taken only for in-memory steps and released around every network request), then
-/// counts unread for newly added incoming messages under the same guard.
+/// lock is taken only for in-memory steps and released around every network request).
 macro_rules! with_shared_session {
     ($self:ident, $access:ident => $body:expr) => {{
         let mut $access = SharedSession::new(&$self.session);
-        let mut change_rx = $access.get().await.subscribe();
-        let out = $body;
-        increment_unread_for_new_incoming_messages($access.get().await, &mut change_rx);
-        out
+        $body
     }};
 }
 
+mod forum_topics;
+mod retries;
 mod sync;
 
 use sync::{RunningUpdatesRequest, SyncReply, SyncWaiter};
@@ -690,6 +688,8 @@ impl<C: RpcClient + Clone + 'static> SessionRuntime<C> {
             refresh_self_after_startup: false,
             self_refresh: None,
             dialog_entries: None,
+            dialog_entry_retries: retries::Retries::default(),
+            topics: forum_topics::TopicRequests::default(),
             folder_peers: crate::folder_peers::FolderPeerWatch::default(),
             dialogs_pages: HashMap::new(),
             dialogs_refetch: false,
@@ -1613,6 +1613,10 @@ struct SessionActor<C: RpcClient> {
     /// In-flight `messages.getPeerDialogs` for histories whose folder is unknown
     /// ([`Self::start_dialog_entries_request`]).
     dialog_entries: Option<DialogEntriesFuture>,
+    /// Chats whose dialog entry did not come.
+    dialog_entry_retries: retries::Retries,
+    /// Requests for the topics the chat list counts ([`forum_topics`]).
+    topics: forum_topics::TopicRequests,
     /// Chats that folders changed during the session include (TGB-2898).
     folder_peers: crate::folder_peers::FolderPeerWatch,
     /// Folders with a dialogs page on its way, and the `LoadDialogsPage` callers waiting for
@@ -1809,16 +1813,13 @@ enum MutationDone {
     },
 }
 
-type DialogEntriesFuture = Pin<
-    Box<
-        dyn Future<
-                Output = std::result::Result<
-                    Vec<tl_types::messages::PeerDialogs>,
-                    tg_api::InvocationError,
-                >,
-            > + Send,
-    >,
->;
+/// The answers about chats, by the chats of each request.
+type DialogEntries = Vec<(
+    Vec<PeerId>,
+    std::result::Result<tl_types::messages::PeerDialogs, tg_api::InvocationError>,
+)>;
+
+type DialogEntriesFuture = Pin<Box<dyn Future<Output = DialogEntries> + Send>>;
 
 type SelfRefreshFuture = Pin<
     Box<
@@ -1845,6 +1846,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             if self.dialog_entries.is_none() {
                 on_heap(|| self.start_dialog_entries_request()).await;
             }
+            on_heap(|| self.start_topics_request()).await;
             let next_updates_deadline = self.updates.next_deadline().map(|deadline_ms| {
                 tokio::time::Instant::from_std(self.started_at + Duration::from_millis(deadline_ms))
             });
@@ -1980,6 +1982,11 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
                 entries = poll_optional(&mut self.dialog_entries), if self.dialog_entries.is_some() => {
                     self.dialog_entries = None;
                     on_heap(|| self.apply_dialog_entries(entries)).await;
+                }
+                topics = self.topics.running.join_next(), if !self.topics.running.is_empty() => {
+                    if let Some(topics) = topics {
+                        on_heap(|| self.apply_topics(topics)).await;
+                    }
                 }
             }
         }
@@ -3410,6 +3417,11 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         self.last_tick_wall_secs = now_wall;
         self.last_tick_mono_ms = now_ms;
 
+        // Mutes for a time (`NotifySettings::unmuteByFinished`).
+        if self.session.read().await.has_finished_mutes(now_wall) {
+            self.session.write().await.unmute_finished(now_wall);
+        }
+
         // 1. Advance updates gap / short-poll / backoff timers.
         let res = with_shared_session!(self, access => self
             .updates
@@ -3543,6 +3555,13 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
     /// It also asks for the chats that folders changed during the session include
     /// ([`crate::folder_peers`]).
     async fn start_dialog_entries_request(&mut self) {
+        let due = self.dialog_entry_retries.take_due();
+        if !due.is_empty() {
+            let mut session = self.session.write().await;
+            for peer in due {
+                session.retry_dialog_entry(peer);
+            }
+        }
         let folder_peers_due = {
             let session = self.session.read().await;
             self.folder_peers.collect(&session);
@@ -3553,7 +3572,7 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             }
             folder_peers_due
         };
-        let peers: Vec<tl_enums::InputDialogPeer> = {
+        let peers: Vec<(PeerId, tl_enums::InputDialogPeer)> = {
             let mut session = self.session.write().await;
             let mut pending = session.take_dialog_entry_requests();
             if folder_peers_due {
@@ -3565,10 +3584,11 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
             }
             pending
                 .into_iter()
-                .map(|pid| input_peer_for(&session, pid))
-                .filter(|peer| !matches!(peer, tl_enums::InputPeer::Empty))
-                .map(|peer| {
-                    tl_enums::InputDialogPeer::InputDialogPeer(tl_types::InputDialogPeer { peer })
+                .map(|pid| (pid, input_peer_for(&session, pid)))
+                .filter(|(_, peer)| !matches!(peer, tl_enums::InputPeer::Empty))
+                .map(|(pid, peer)| {
+                    let peer = tl_types::InputDialogPeer { peer };
+                    (pid, tl_enums::InputDialogPeer::InputDialogPeer(peer))
                 })
                 .collect()
         };
@@ -3579,32 +3599,31 @@ impl<C: RpcClient + Clone + 'static> SessionActor<C> {
         self.dialog_entries = Some(Box::pin(async move {
             let mut out = Vec::new();
             for chunk in peers.chunks(tg_api::LOAD_EXCEPTIONS_PER_REQUEST) {
-                out.push(
-                    rpc.messages_get_peer_dialogs(tl_fns::messages::GetPeerDialogs {
-                        peers: chunk.to_vec(),
-                    })
-                    .await?,
-                );
+                let request = tl_fns::messages::GetPeerDialogs {
+                    peers: chunk.iter().map(|(_, peer)| peer.clone()).collect(),
+                };
+                let answer = rpc.messages_get_peer_dialogs(request).await;
+                out.push((chunk.iter().map(|&(pid, _)| pid).collect(), answer));
             }
-            Ok(out)
+            out
         }));
     }
 
-    async fn apply_dialog_entries(
-        &mut self,
-        res: Option<
-            std::result::Result<Vec<tl_types::messages::PeerDialogs>, tg_api::InvocationError>,
-        >,
-    ) {
-        let responses = match res {
-            Some(Ok(responses)) => responses,
-            Some(Err(err)) => {
-                debug!(error = %err, "messages.getPeerDialogs for new chats failed");
-                return;
+    async fn apply_dialog_entries(&mut self, answers: Option<DialogEntries>) {
+        for (peers, answer) in answers.unwrap_or_default() {
+            let resp = match answer {
+                Ok(resp) => resp,
+                Err(err) => {
+                    debug!(error = %err, "messages.getPeerDialogs for new chats failed");
+                    for peer in peers {
+                        self.dialog_entry_retries.failed(peer, &err);
+                    }
+                    continue;
+                }
+            };
+            for peer in peers {
+                self.dialog_entry_retries.answered(peer);
             }
-            None => return,
-        };
-        for resp in responses {
             self.dialogs
                 .register_peers_from_tl(&resp.users, &resp.chats);
             let now_unix = now_unix_secs();
@@ -4052,60 +4071,5 @@ pub fn format_message_preview(msg: &Message) -> String {
             raw.chars().take(64).collect()
         }
         tg_data::MessageContent::Empty => "<empty>".to_owned(),
-    }
-}
-
-/// Initializes per-history `unread_count` for newly added incoming regular messages when the
-/// history's `unread_count` was not yet known (`None`) prior to receiving live updates.
-///
-/// Matches `History::addNewMessage` (`history/history.cpp:1717-1723`): when `unread_count` is
-/// already `Some(n)`, [`tg_data::Session::insert_message`] has already incremented it once per
-/// new unread incoming message, so incrementing again here would double-count (`0 -> 2` for one
-/// message).
-fn increment_unread_for_new_incoming_messages(
-    session: &mut Session,
-    change_rx: &mut broadcast::Receiver<ChangeEvent>,
-) {
-    let mut new_ids: Vec<FullMsgId> = Vec::new();
-    while let Ok(ev) = change_rx.try_recv() {
-        if let ChangeEvent::MessageUpdated { id, flags } = ev
-            && flags.contains(MessageUpdateFlags::NEW_ADDED)
-        {
-            new_ids.push(id);
-        }
-    }
-    if new_ids.is_empty() {
-        return;
-    }
-    let mut uninitialized_peers = std::collections::HashSet::new();
-    for id in &new_ids {
-        if session
-            .history(id.peer)
-            .is_some_and(|h| h.unread_count.is_none())
-        {
-            uninitialized_peers.insert(id.peer);
-        }
-    }
-    if uninitialized_peers.is_empty() {
-        return;
-    }
-    for id in new_ids {
-        if !uninitialized_peers.contains(&id.peer) {
-            continue;
-        }
-        let should_increment = session
-            .message(id)
-            .is_some_and(|msg| (!msg.is_outgoing() || msg.is_post()) && msg.is_regular())
-            && session
-                .history(id.peer)
-                .is_some_and(|h| id.msg > h.inbox_read_till_id());
-        if should_increment {
-            let next = session
-                .history(id.peer)
-                .and_then(|h| h.unread_count)
-                .unwrap_or(0)
-                .saturating_add(1);
-            session.set_history_unread_count(id.peer, next);
-        }
     }
 }

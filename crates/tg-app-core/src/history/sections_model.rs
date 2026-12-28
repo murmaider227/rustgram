@@ -1175,6 +1175,8 @@ pub struct RoundVideoAttachment {
     pub diameter_px: i32,
     /// Procedural gradient colors for the circular video preview frame.
     pub accent_rgb: ([u8; 3], [u8; 3]),
+    /// Nobody watched it here yet (`HistoryItem::hasUnreadMediaFlag`).
+    pub is_unread: bool,
 }
 
 /// Link preview card displayed above the compose field and inside bubbles.
@@ -1194,6 +1196,80 @@ pub struct LinkPreviewData {
     pub large_media: bool,
     /// True to display link preview above the message text (`invert_media`).
     pub above_text: bool,
+    /// The picture of the page, or of its video.
+    pub photo: Option<PreviewPhoto>,
+    /// What the button says ("INSTANT VIEW", "VIEW CHANNEL"), when there is one.
+    pub button: Option<String>,
+    /// What the server says about the page itself.
+    pub facts: PageFacts,
+}
+
+/// How far the preview of a typed link is (`WebpageResolver`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkPreviewAnswer {
+    /// The server is asked for it.
+    Asked,
+    /// The page is being made (`WebPageData::pendingTill`). It comes by itself, or is asked for
+    /// after this time when someone looks again.
+    BeingMade {
+        /// Seconds.
+        ask_in: u32,
+    },
+    /// The link has no preview.
+    None,
+    /// Here it is.
+    Page(Box<LinkPage>),
+}
+
+/// The page of a typed link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkPage {
+    /// The page as a message shows it when nobody chose anything.
+    pub shown: LinkPreviewData,
+    /// First line of the bar above the field (`TitleAndDescriptionFromWebPage`).
+    pub bar_title: String,
+    /// Second line of it.
+    pub bar_text: String,
+    /// Its picture can be small and large (`WebPageData::hasLargeMedia`).
+    pub can_resize: bool,
+    /// The picture is of a video.
+    pub is_video: bool,
+}
+
+/// The page a draft goes with, and how it is shown (`Data::WebPageDraft`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct DraftPage {
+    /// Address of the page.
+    pub url: String,
+    /// The picture was made large (`true`) or small.
+    pub large: Option<bool>,
+    /// It is above the text.
+    pub above: bool,
+    /// Someone chose the page or its look. It stays when the links of the text change.
+    pub manual: bool,
+}
+
+/// What a click on a link preview, or on a time beside it, has to know about the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PageFacts {
+    /// It opens in the app without a question (an Instant View, a bot's Mini App), whether the
+    /// text of the message names its address or not.
+    pub opens_inside: bool,
+    /// The page is a video (`WebPageType::Video`); its length in seconds, 0 when not known.
+    pub video_secs: Option<u32>,
+}
+
+/// The picture of a link preview (`WebPageData::photo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewPhoto {
+    /// Width in pixels.
+    pub width: i32,
+    /// Height in pixels.
+    pub height: i32,
+    /// Its small picture (`photoStrippedSize`).
+    pub stripped_thumb: Option<Vec<u8>>,
+    /// Length of the video it stands for.
+    pub video_secs: Option<u32>,
 }
 
 /// Display kind for an inline bot query result.

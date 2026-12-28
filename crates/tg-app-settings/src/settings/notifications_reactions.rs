@@ -5,17 +5,15 @@
 
 use egui::Ui;
 use tg_lang::tr;
-use tg_ui::fonts::font_id_from_style;
-use tg_ui::stand_in::{Colors, RoundButtonStyle};
-use tg_ui::tg_style::st;
-use tg_ui::widgets::buttons::RoundButton;
+use tg_ui::stand_in::Colors;
 
 use super::backend::{
     NotificationEventsSettings, ReactionsNotifyFrom, SettingsBackend, SettingsRead,
 };
+use super::boxes::{BoxButton, Pressed, SettingsBox, box_text};
 use super::widgets::{
-    SettingsIconKind, settings_card, settings_divider, settings_radio_row,
-    settings_split_toggle_row, settings_toggle_row, subsection_title,
+    SettingsIconKind, settings_divider, settings_radio_row, settings_split_toggle_row,
+    settings_toggle_row, subsection_title,
 };
 
 /// Which reactions notification category is currently open in the audience picker (`ShowFromBox`).
@@ -173,54 +171,39 @@ pub fn render_notifications_reactions_section(
         }
     }
 
-    // Inline `ShowFromBox` card when choosing Everyone vs Contacts.
+    // `ShowFromBox`: everybody or only contacts.
     if let Some(target) = state.editing_target {
-        ui.add_space(6.0);
-        settings_card(ui, colors, |ui| {
-            ui.label(
-                egui::RichText::new(tr::lng_notification_reactions_from())
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.label(
-                egui::RichText::new(target.localized_label())
-                    .font(font_id_from_style(st::normal_font))
-                    .color(colors.color("windowSubTextFg")),
-            );
-            ui.add_space(4.0);
-            settings_radio_row(
-                ui,
-                &mut state.draft_from,
-                ReactionsNotifyFrom::All,
-                &tr::lng_notification_reactions_from_all(),
-                true,
+        let pressed = SettingsBox::new("reactions_from", tr::lng_notification_reactions_from())
+            .narrow()
+            .button(BoxButton::new(tr::lng_box_ok()))
+            .button(BoxButton::new(tr::lng_cancel()))
+            .show(
+                ui.ctx(),
                 colors,
+                |_| {},
+                |ui| {
+                    box_text(ui, &target.localized_label(), colors);
+                    ui.add_space(8.0);
+                    for (from, label) in [
+                        (
+                            ReactionsNotifyFrom::All,
+                            tr::lng_notification_reactions_from_all(),
+                        ),
+                        (
+                            ReactionsNotifyFrom::Contacts,
+                            tr::lng_notification_reactions_from_contacts(),
+                        ),
+                    ] {
+                        settings_radio_row(ui, &mut state.draft_from, from, &label, true, colors);
+                    }
+                    ui.add_space(8.0);
+                },
             );
-            settings_radio_row(
-                ui,
-                &mut state.draft_from,
-                ReactionsNotifyFrom::Contacts,
-                &tr::lng_notification_reactions_from_contacts(),
-                true,
-                colors,
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if RoundButton::new(&tr::lng_box_ok(), RoundButtonStyle::default_active(colors))
-                    .show(ui)
-                    .clicked()
-                    && state.apply_picker(&mut events)
-                {
-                    changed = true;
-                }
-                if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    state.close_picker();
-                }
-            });
-        });
+        match pressed {
+            Pressed::Nothing => {}
+            Pressed::Button(0) => changed |= state.apply_picker(&mut events),
+            _ => state.close_picker(),
+        }
     }
 
     settings_divider(ui, None, colors);

@@ -220,6 +220,12 @@ pub fn month_of_year(year: i32, month: u32) -> String {
     with_current(|lang| keys::month_of_year_full(lang, month_index(month), year))
 }
 
+/// The year it is now, where the program runs.
+#[must_use]
+pub fn this_year() -> i32 {
+    local_date(now_unix()).year
+}
+
 fn month_index(month: u32) -> u8 {
     u8::try_from(month).unwrap_or(0)
 }

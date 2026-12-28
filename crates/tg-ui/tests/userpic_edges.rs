@@ -8,7 +8,6 @@
 //! Writes `userpics_<scale>.png` into `$AVATAR_SNAP_DIR` when that variable is set.
 // These tests render on a GPU through egui_kittest's wgpu backend. The Linux CI runner has no adapter
 // (wgpu setup panics), so they run on Windows only; the Windows CI job and the merge gate cover them.
-#![cfg(windows)]
 
 use std::sync::Arc;
 
@@ -134,6 +133,7 @@ fn save(name: &str, img: &image::RgbaImage) {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "its pictures are compared on Windows only")]
 fn empty_userpic_circle_edge_is_a_smooth_ramp() {
     let rendered = SCALES.map(|scale| {
         let img = render(scale, |painter, rect| {
@@ -148,6 +148,7 @@ fn empty_userpic_circle_edge_is_a_smooth_ramp() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "its pictures are compared on Windows only")]
 fn photo_userpic_circle_edge_is_a_smooth_ramp() {
     let rendered = SCALES.map(|scale| {
         let img = render(scale, |painter, rect| {

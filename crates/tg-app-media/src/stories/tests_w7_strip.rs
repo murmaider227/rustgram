@@ -520,3 +520,29 @@ fn click_tooltip_close_button_hides_it_for_good() {
         "the click belongs to the ×, not the chat under it"
     );
 }
+
+#[test]
+fn the_archive_shows_the_hidden_stories_and_the_main_list_the_others() {
+    let (mut store, backend) = mock_store();
+    let mut strip = StoriesStrip::new();
+    strip.sync_from_store(&store, &backend);
+    let others = strip.bar_state().content().elements.clone();
+    assert!(others[0].mine, "the own story stands first");
+    let hidden = others.last().expect("stories of others").id;
+    store.toggle_hidden(tg_data::PeerId(hidden as i64), true);
+
+    strip.set_expanded_immediate(true);
+    strip.show_list_of(true);
+    assert!(!strip.is_expanded(), "another list starts collapsed");
+    strip.sync_from_store(&store, &backend);
+    let ids = |strip: &StoriesStrip| -> Vec<u64> {
+        let elements = &strip.bar_state().content().elements;
+        elements.iter().map(|e| e.id).collect()
+    };
+    let in_archive = ids(&strip);
+    assert!(in_archive.contains(&hidden));
+    assert!(!in_archive.contains(&others[0].id));
+    strip.show_list_of(false);
+    strip.sync_from_store(&store, &backend);
+    assert!(!ids(&strip).contains(&hidden));
+}

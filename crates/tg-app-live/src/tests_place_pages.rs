@@ -1162,6 +1162,7 @@ fn send_kind(
                 duration_secs: 2,
                 diameter_px: 220,
                 accent_rgb: ([0; 3], [0; 3]),
+                is_unread: false,
             };
             let request = model::SendMessageExtended {
                 round_video_path: path.to_str().map(str::to_owned),
@@ -1485,4 +1486,67 @@ fn an_article_is_sent_as_who_was_chosen_for_the_chat() {
     let as_whom = sends().pop().and_then(|r| r.send_as);
     let name = as_whom.as_ref().map(name_of);
     assert_eq!(name, Some(format!("channel {BROADCAST_ID}")));
+}
+
+/// Two topics with unread messages, the group in the main list and in a folder.
+fn group_with_two_unread_topics(live: &LiveSession) {
+    let mut other = half_read_topic();
+    other.root_id = to_data_msg(MsgId(6));
+    make_forum(live, vec![half_read_topic(), other]);
+    live.write_session(|s| {
+        let peer = DataPeerId(group().0);
+        s.set_history_folder(peer, None);
+        s.ensure_history(peer).unread_count = Some(0);
+        s.set_filter(tg_data::ChatFilter {
+            id: 2,
+            flags: tg_data::ChatFilterFlags::GROUPS,
+            ..tg_data::ChatFilter::default()
+        });
+        s.topics_counted(peer);
+    });
+}
+
+fn unread_topics(live: &LiveSession) -> i32 {
+    live.read_session(|s| {
+        let badges = s.chat_list_badges_state(DataPeerId(group().0));
+        badges.unread_counter
+    })
+}
+
+fn topics_read(rpc: &FakeRpcClient) -> Vec<(i32, i32)> {
+    let calls = rpc.calls::<tl_fns::messages::ReadDiscussion>();
+    let mut read: Vec<_> = calls.iter().map(|r| (r.msg_id, r.read_max_id)).collect();
+    read.sort_unstable();
+    read
+}
+
+#[test]
+fn marking_a_group_with_topics_as_read_reads_its_topics() {
+    use tg_app_core::dialogs::backend::DialogsBackend;
+    use tg_app_core::stand_in::types::FilterId;
+    let ways: [fn(&mut LiveSession); 3] = [
+        |live| live.mark_dialog_read(group()),
+        |live| live.mark_folder_read(FilterId(2)),
+        |live| live.mark_folder_read(FilterId::ALL),
+    ];
+    for way in ways {
+        let (rpc, mut live) = live();
+        rpc.set_handler(|_, _| Some(true.to_bytes()));
+        group_with_two_unread_topics(&live);
+        assert_eq!(unread_topics(&live), 2);
+        way(&mut live);
+        assert_eq!(unread_topics(&live), 0);
+        assert!(wait_until(|| topics_read(&rpc) == [(TOP, 400), (6, 400)]));
+    }
+}
+
+#[test]
+fn mark_as_read_in_a_notification_reads_its_topic_only() {
+    use tg_app_core::notifications::backend::NotifyBackend;
+    let (rpc, mut live) = live();
+    rpc.set_handler(|_, _| Some(true.to_bytes()));
+    group_with_two_unread_topics(&live);
+    NotifyBackend::mark_read(&mut live, 1, group(), MsgId(TOP), MsgId(400));
+    assert_eq!(unread_topics(&live), 1);
+    assert!(wait_until(|| topics_read(&rpc) == [(TOP, 400)]));
 }

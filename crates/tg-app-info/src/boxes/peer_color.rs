@@ -443,7 +443,7 @@ impl EditPeerColorBoxState {
                     &self.peer_title,
                     colors,
                 )
-                .paint_circle(ui.painter(), av_rect);
+                .paint_circle_or_photo(ui.painter(), av_rect, self.peer_id.0);
                 let fg = if self.profile_color_index.is_some() {
                     Color32::WHITE
                 } else {

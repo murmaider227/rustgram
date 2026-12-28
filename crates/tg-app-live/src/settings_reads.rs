@@ -22,7 +22,7 @@ use tg_api::convert::apply_tl_users_and_chats;
 use tg_tl::{enums as tl_enums, functions as tl_fns};
 use tracing::debug;
 
-use crate::convert::{authorization_from_tl, now_unix_i32, peer_to_settings_ref};
+use crate::convert::{authorization_from_tl, blocked_ref, now_unix_i32};
 use crate::list_loads::retry_after;
 use crate::session::LiveSession;
 use tg_app_core::core_types::drawing_thread;
@@ -369,8 +369,10 @@ impl LiveSession {
             apply_tl_users_and_chats(s, &full.users, &full.chats);
             tg_api::convert::apply_tl_user_full(s, &full.full_user);
         });
+        let tl_enums::UserFull::UserFull(own) = &full.full_user;
         if let Ok(mut c) = self.cache.lock() {
             c.own_profile_loaded = true;
+            c.public_photo = own.fallback_photo.is_some();
         }
         Ok(())
     }
@@ -392,28 +394,37 @@ impl LiveSession {
 
     /// `contacts.getBlocked` (`Api::BlockedPeers::reload`).
     pub(crate) fn load_blocked_users(&self, ticket: ReadTicket) -> Result<(), String> {
-        let req = tl_fns::contacts::GetBlocked {
-            my_stories_from: false,
-            offset: 0,
-            limit: 100,
-        };
+        const PART: i32 = 100;
         let now = now_unix_i32();
-        let (blocked, users, chats) = match self.invoke_rpc(req)? {
-            tl_enums::contacts::Blocked::Blocked(b) => (b.blocked, b.users, b.chats),
-            tl_enums::contacts::Blocked::Slice(b) => (b.blocked, b.users, b.chats),
-        };
-        let list: Vec<PeerRef> = self.write_session(|s| {
-            apply_tl_users_and_chats(s, &users, &chats);
-            blocked
-                .iter()
-                .filter_map(|pb| {
-                    let tl_enums::PeerBlocked::PeerBlocked(inner) = pb;
-                    let pid = tg_api::convert::peer_id_from_tl(&inner.peer_id);
-                    s.set_peer_blocked(pid, true);
-                    s.peer(pid).map(|p| peer_to_settings_ref(p, now))
-                })
-                .collect()
-        });
+        let mut list: Vec<PeerRef> = Vec::new();
+        let mut offset = 0;
+        loop {
+            let req = tl_fns::contacts::GetBlocked {
+                my_stories_from: false,
+                offset,
+                limit: PART,
+            };
+            let (blocked, users, chats, total) = match self.invoke_rpc(req)? {
+                tl_enums::contacts::Blocked::Blocked(b) => (b.blocked, b.users, b.chats, 0),
+                tl_enums::contacts::Blocked::Slice(b) => (b.blocked, b.users, b.chats, b.count),
+            };
+            offset += i32::try_from(blocked.len()).unwrap_or(PART);
+            let is_last = blocked.is_empty() || offset >= total;
+            self.write_session(|s| {
+                apply_tl_users_and_chats(s, &users, &chats);
+                for tl_enums::PeerBlocked::PeerBlocked(inner) in &blocked {
+                    let id = tg_api::convert::peer_id_from_tl(&inner.peer_id);
+                    s.set_peer_blocked(id, true);
+                    // Somebody blocked between two parts moves the others.
+                    if let Some(peer) = s.peer(id).filter(|_| list.iter().all(|p| p.id != id.0)) {
+                        list.push(blocked_ref(peer, now));
+                    }
+                }
+            });
+            if is_last {
+                break;
+            }
+        }
         if let Ok(mut c) = self.cache.lock()
             && c.settings_reads.is_current(ticket)
         {

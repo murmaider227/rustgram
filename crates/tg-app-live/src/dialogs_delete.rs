@@ -44,9 +44,6 @@ pub(crate) fn can_delete_chat_for_everyone(live: &LiveSession, peer_id: PeerId) 
 pub(crate) fn folders_including_peer(live: &LiveSession, peer_id: PeerId) -> Vec<FilterId> {
     let data_peer = to_data_peer(peer_id);
     live.read_session(|s| {
-        let (Some(peer), Some(history)) = (s.peer(data_peer), s.history(data_peer)) else {
-            return Vec::new();
-        };
         let ignored =
             ChatFilterFlags::NO_READ | ChatFilterFlags::NO_ARCHIVED | ChatFilterFlags::NO_MUTED;
         s.filters()
@@ -55,7 +52,7 @@ pub(crate) fn folders_including_peer(live: &LiveSession, peer_id: PeerId) -> Vec
             .filter(|f| {
                 f.always.contains(&data_peer)
                     && (f.always.len() > 1 || !(f.flags - ignored).is_empty())
-                    && f.contains(peer, history, false)
+                    && s.filter_contains(f, data_peer)
             })
             .map(|f| FilterId(f.id))
             .collect()

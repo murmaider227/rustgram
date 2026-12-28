@@ -953,6 +953,7 @@ fn sync_unread_count_to_session(
                 UnreadThingsKind::Reactions => topic.unread_reactions_count = clamped,
                 UnreadThingsKind::PollVotes => topic.unread_poll_votes_count = clamped,
             }
+            session.topics_counted(data_peer);
         }
         return;
     }
@@ -994,6 +995,7 @@ fn sync_unread_count_to_session(
             history.unread_poll_votes_count = clamped;
         }
     }
+    session.sync_dialog_lists(data_peer);
 }
 
 /// Returns locally tracked unread mentions, reactions, and poll-votes counts for `scope`.

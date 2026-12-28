@@ -1119,8 +1119,7 @@ impl AppStoriesHost {
                 StoriesStripAction::DismissFailedUpload(peer_id) => {
                     self.backend.dismiss_failed_uploads(peer_id);
                 }
-                StoriesStripAction::SwitchList(_)
-                | StoriesStripAction::ExpandedChanged(_)
+                StoriesStripAction::ExpandedChanged(_)
                 | StoriesStripAction::SetAddStoryButtonHidden(_)
                 | StoriesStripAction::SetClickTooltipHidden(_) => {}
             }

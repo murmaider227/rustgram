@@ -292,7 +292,7 @@ impl CommunityRequestsSection {
                 ui.add_space(16.0);
                 let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                 EmptyUserpic::for_peer(req.peer_id.bare(), &req.peer_title, colors)
-                    .paint_circle(ui.painter(), av_rect);
+                    .paint_circle_or_photo(ui.painter(), av_rect, req.peer_id.0);
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
                     ui.label(

@@ -7,6 +7,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{Color32, Id, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+use tg_app_core::calls::backend::CallPeerInfo;
 use tg_emoji::EmojiTextureCache;
 use tg_ui::icons::paint_style_icon;
 use tg_ui::tg_style::{Icon, st};
@@ -404,6 +405,39 @@ pub fn paint_avatar(
         center,
         egui::Align2::CENTER_CENTER,
         initials,
+        egui::FontId::proportional(font_size),
+        Color32::WHITE,
+    );
+}
+
+/// [`paint_avatar`] in the shape of `peer`: a rounded square for a group with topics
+/// (`PeerData::paintUserpic`).
+pub fn paint_peer_avatar(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    peer: &CallPeerInfo,
+    font_size: f32,
+) {
+    let size = radius * 2.0;
+    let corner = tg_ui::userpic_images::userpic_corner(painter.ctx(), peer.id.0, size);
+    let Some(corner) = corner else {
+        paint_avatar(
+            painter,
+            center,
+            radius,
+            peer.avatar_color,
+            &peer.initials,
+            font_size,
+        );
+        return;
+    };
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    painter.rect_filled(rect, corner, peer.avatar_color);
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        &peer.initials,
         egui::FontId::proportional(font_size),
         Color32::WHITE,
     );

@@ -12,6 +12,7 @@ use tg_ui::tg_style::st;
 use tg_ui::widgets::buttons::RoundButton;
 use tg_ui::widgets::sliders::MediaSlider;
 
+use super::boxes::panel_box;
 use super::strings;
 use super::widgets::{
     SettingsIconKind, settings_card, settings_divider, settings_radio_row, settings_row,
@@ -114,13 +115,19 @@ pub fn render_calls_section(
         toggle_picker(&mut state.open_picker, DevicePickerTarget::Playback);
     }
     if state.open_picker == Some(DevicePickerTarget::Playback) {
-        render_audio_device_picker(
-            ui,
-            &state.playback_devices,
-            &mut core.playback_device_id,
-            "",
-            colors,
-        );
+        let title = tr::lng_settings_call_section_output();
+        let closed = panel_box(ui.ctx(), "calls_device", &title, colors, |ui| {
+            render_audio_device_picker(
+                ui,
+                &state.playback_devices,
+                &mut core.playback_device_id,
+                "",
+                colors,
+            );
+        });
+        if closed {
+            state.open_picker = None;
+        }
     }
 
     settings_divider(ui, None, colors);
@@ -145,13 +152,19 @@ pub fn render_calls_section(
         toggle_picker(&mut state.open_picker, DevicePickerTarget::Capture);
     }
     if state.open_picker == Some(DevicePickerTarget::Capture) {
-        render_audio_device_picker(
-            ui,
-            &state.capture_devices,
-            &mut core.capture_device_id,
-            "",
-            colors,
-        );
+        let title = tr::lng_settings_call_section_input();
+        let closed = panel_box(ui.ctx(), "calls_device", &title, colors, |ui| {
+            render_audio_device_picker(
+                ui,
+                &state.capture_devices,
+                &mut core.capture_device_id,
+                "",
+                colors,
+            );
+        });
+        if closed {
+            state.open_picker = None;
+        }
     }
 
     ui.add_space(4.0);
@@ -206,7 +219,7 @@ pub fn render_calls_section(
         );
         if settings_row(
             ui,
-            strings::CALLS_OUTPUT_DEVICE,
+            &tr::lng_settings_call_output_device(),
             None,
             Some(&call_out),
             None,
@@ -219,13 +232,19 @@ pub fn render_calls_section(
             toggle_picker(&mut state.open_picker, DevicePickerTarget::CallPlayback);
         }
         if state.open_picker == Some(DevicePickerTarget::CallPlayback) {
-            render_audio_device_picker(
-                ui,
-                &state.playback_devices,
-                &mut core.call_playback_device_id,
-                DEFAULT_DEVICE_ID,
-                colors,
-            );
+            let title = tr::lng_settings_call_section_output();
+            let closed = panel_box(ui.ctx(), "calls_device", &title, colors, |ui| {
+                render_audio_device_picker(
+                    ui,
+                    &state.playback_devices,
+                    &mut core.call_playback_device_id,
+                    DEFAULT_DEVICE_ID,
+                    colors,
+                );
+            });
+            if closed {
+                state.open_picker = None;
+            }
         }
 
         let call_in = CallsSettingsState::device_display_name(
@@ -234,7 +253,7 @@ pub fn render_calls_section(
         );
         if settings_row(
             ui,
-            strings::CALLS_INPUT_DEVICE,
+            &tr::lng_settings_call_input_device(),
             None,
             Some(&call_in),
             None,
@@ -247,13 +266,19 @@ pub fn render_calls_section(
             toggle_picker(&mut state.open_picker, DevicePickerTarget::CallCapture);
         }
         if state.open_picker == Some(DevicePickerTarget::CallCapture) {
-            render_audio_device_picker(
-                ui,
-                &state.capture_devices,
-                &mut core.call_capture_device_id,
-                DEFAULT_DEVICE_ID,
-                colors,
-            );
+            let title = tr::lng_settings_call_section_input();
+            let closed = panel_box(ui.ctx(), "calls_device", &title, colors, |ui| {
+                render_audio_device_picker(
+                    ui,
+                    &state.capture_devices,
+                    &mut core.call_capture_device_id,
+                    DEFAULT_DEVICE_ID,
+                    colors,
+                );
+            });
+            if closed {
+                state.open_picker = None;
+            }
         }
     }
 
@@ -315,24 +340,30 @@ pub fn render_calls_section(
         toggle_picker(&mut state.open_picker, DevicePickerTarget::Camera);
     }
     if state.open_picker == Some(DevicePickerTarget::Camera) {
-        ui.add_space(4.0);
-        settings_card(ui, colors, |ui| {
-            let cur = if core.camera_device_id.is_empty() {
-                DEFAULT_DEVICE_ID.to_owned()
-            } else {
-                core.camera_device_id.clone()
-            };
-            for (idx, (id, name)) in state.camera_devices.iter().enumerate() {
-                let mut selected_idx = state
-                    .camera_devices
-                    .iter()
-                    .position(|(cid, _)| cid == &cur)
-                    .unwrap_or(0);
-                if settings_radio_row(ui, &mut selected_idx, idx, name, true, colors).changed() {
-                    core.camera_device_id = id.clone();
+        let title = strings::CALLS_VIDEO_INPUT;
+        let closed = panel_box(ui.ctx(), "calls_device", title, colors, |ui| {
+            settings_card(ui, colors, |ui| {
+                let cur = if core.camera_device_id.is_empty() {
+                    DEFAULT_DEVICE_ID.to_owned()
+                } else {
+                    core.camera_device_id.clone()
+                };
+                for (idx, (id, name)) in state.camera_devices.iter().enumerate() {
+                    let mut selected_idx = state
+                        .camera_devices
+                        .iter()
+                        .position(|(cid, _)| cid == &cur)
+                        .unwrap_or(0);
+                    if settings_radio_row(ui, &mut selected_idx, idx, name, true, colors).changed()
+                    {
+                        core.camera_device_id = id.clone();
+                    }
                 }
-            }
+            });
         });
+        if closed {
+            state.open_picker = None;
+        }
     }
 
     if signed_in {
@@ -345,7 +376,7 @@ pub fn render_calls_section(
     subsection_title(ui, strings::CALLS_GROUP_CALLS_TITLE, colors);
     settings_toggle_row(
         ui,
-        strings::CALLS_NOISE_SUPPRESSION,
+        &tr::lng_group_call_noise_suppression(),
         Some(strings::CALLS_NOISE_SUBTITLE),
         None,
         &mut core.group_call_noise_suppression,

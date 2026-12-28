@@ -38,6 +38,8 @@ struct VersionedBackend {
     list_reads: Cell<u64>,
     rows_converted: Cell<u64>,
     search_runs: Cell<u64>,
+    /// No chat is in the archive.
+    empty_archive: bool,
 }
 
 impl VersionedBackend {
@@ -48,6 +50,7 @@ impl VersionedBackend {
             list_reads: Cell::new(0),
             rows_converted: Cell::new(0),
             search_runs: Cell::new(0),
+            empty_archive: false,
         }
     }
 
@@ -108,7 +111,9 @@ impl DialogsBackend for VersionedBackend {
     }
 
     fn archive_summary(&self) -> Option<ArchiveSummary> {
-        self.store.archive_summary()
+        (!self.empty_archive)
+            .then(|| self.store.archive_summary())
+            .flatten()
     }
 
     fn archive_collapsed(&self) -> bool {
@@ -828,4 +833,60 @@ fn search_view_searches_only_when_the_query_or_the_backend_changed() {
     panel.search_query.push('b');
     frame(&mut panel, &mut backend);
     assert_eq!(backend.search_runs.get(), runs + 2, "a new query searches");
+}
+
+/// Hidden stories stand in the archive only: without archived chats its row is still the way there
+/// (`Folder::shouldBeInChatList`).
+#[test]
+fn hidden_stories_keep_the_row_of_an_empty_archive() {
+    use crate::dialogs::list_cache::HiddenStories;
+    let mut backend = VersionedBackend::new(20);
+    backend.empty_archive = true;
+    let mut harness = ListHarness::new();
+    let mut shown = |total, unread| {
+        harness.widget.hidden_stories = HiddenStories { total, unread };
+        let (_, mut output) = harness.run(&mut backend, FRAME_DT, Vec::new());
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                texts.push(text.galley.text().to_owned());
+            }
+        }
+        texts
+    };
+    let title = tg_lang::tr::lng_archived_name();
+    assert!(!shown(0, 0).contains(&title));
+    let texts = shown(2, 0);
+    assert!(texts.contains(&title), "{texts:?}");
+    assert!(texts.contains(&tg_lang::tr::lng_contacts_stories_status(2)));
+    assert!(shown(2, 1).contains(&tg_lang::tr::lng_contacts_stories_status_new(1)));
+}
+
+/// The row of a community counts its chats, also those that are not in the loaded part of the list
+/// (`History::chatListBadgesState`), not the messages of the loaded ones.
+#[test]
+fn the_row_of_a_community_counts_its_unread_chats() {
+    use crate::dialogs::community::synthesize_community_dialog_item;
+    use tg_app_core::core_types::misc::{CommunityDialogGroup, CommunityUnread};
+    let store = MockDialogsStore::with_total_dialogs(20);
+    let rows = store.dialog_slice(ALL_CHATS, 0, 20).entries;
+    let mut group = CommunityDialogGroup {
+        community_id: PeerId::from_channel(77),
+        title: "Community".to_owned(),
+        collapsed_in_dialogs: true,
+        pinned: false,
+        member_peer_ids: rows.iter().map(|row| row.peer_id).collect(),
+        color_index: 0,
+        unread_chats: Some(CommunityUnread {
+            chats: 3,
+            muted: true,
+        }),
+    };
+    let members: Vec<&DialogItem> = rows.iter().collect();
+    let badges = synthesize_community_dialog_item(&group, &members).badges;
+    assert_eq!((badges.unread_counter, badges.unread_muted), (3, true));
+    group.unread_chats = Some(CommunityUnread::default());
+    let badges = synthesize_community_dialog_item(&group, &members).badges;
+    assert!(!badges.unread);
 }

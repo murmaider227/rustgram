@@ -112,13 +112,20 @@ pub fn generate_userpic(peer: Option<&NotifyPeerInfo>, size: u32) -> RgbaImage {
     let fg = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
 
     let mut img = RgbaImage::transparent(dim, dim);
-    draw_filled_circle(
-        &mut img,
-        dim as f32 * 0.5,
-        dim as f32 * 0.5,
-        dim as f32 * 0.48,
-        bg,
-    );
+    if info.is_rounded_square {
+        let pixels = [bg.r, bg.g, bg.b, bg.a];
+        let corner = forum_corner(dim);
+        let square = tg_ui::userpic_images::prepare_rounded(1, 1, &pixels, dim as usize, corner);
+        img = straight_alpha(square, dim);
+    } else {
+        draw_filled_circle(
+            &mut img,
+            dim as f32 * 0.5,
+            dim as f32 * 0.5,
+            dim as f32 * 0.48,
+            bg,
+        );
+    }
 
     if info.is_self {
         // Simple geometric bookmark silhouette for Saved Messages.
@@ -142,10 +149,34 @@ pub fn generate_userpic(peer: Option<&NotifyPeerInfo>, size: u32) -> RgbaImage {
 /// (not premultiplied) RGBA for the PNG.
 #[must_use]
 pub fn userpic_from_photo(photo: &tg_ui::userpic_images::UserpicImage, size: u32) -> RgbaImage {
-    let dim = size.max(16);
-    let side = dim as usize;
-    let mut pixels =
+    let side = size.max(16) as usize;
+    let pixels =
         tg_ui::userpic_images::prepare_circle(photo.width, photo.height, &photo.rgba, side);
+    straight_alpha(pixels, size.max(16))
+}
+
+/// [`userpic_from_photo`] of a group with topics (`GenerateUserpicImage` with `peer->isForum()`).
+#[must_use]
+pub fn forum_userpic_from_photo(
+    photo: &tg_ui::userpic_images::UserpicImage,
+    size: u32,
+) -> RgbaImage {
+    let dim = size.max(16);
+    let pixels = tg_ui::userpic_images::prepare_rounded(
+        photo.width,
+        photo.height,
+        &photo.rgba,
+        dim as usize,
+        forum_corner(dim),
+    );
+    straight_alpha(pixels, dim)
+}
+
+fn forum_corner(size: u32) -> usize {
+    (size as f32 * tg_ui::userpic_images::FORUM_USERPIC_RADIUS_MULTIPLIER).round() as usize
+}
+
+fn straight_alpha(mut pixels: Vec<u8>, dim: u32) -> RgbaImage {
     for px in pixels.as_chunks_mut::<4>().0 {
         let alpha = u32::from(px[3]);
         if alpha > 0 && alpha < 255 {
@@ -279,7 +310,11 @@ impl CachedUserpics {
         let path = self.cache_dir.join(filename);
 
         let image = if let Some(photo) = photo {
-            userpic_from_photo(photo, NOTIFY_USERPIC_SIZE)
+            if peer.is_some_and(|peer| peer.is_rounded_square) {
+                forum_userpic_from_photo(photo, NOTIFY_USERPIC_SIZE)
+            } else {
+                userpic_from_photo(photo, NOTIFY_USERPIC_SIZE)
+            }
         } else if key.first != 0 || key.second != 0 {
             generate_userpic(peer, NOTIFY_USERPIC_SIZE)
         } else {

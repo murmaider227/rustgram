@@ -28,6 +28,7 @@ use tg_app::media::overlay::{MediaOverlayWidget, default_save_directory};
 use tg_app::settings::chat::{ChatSettingsState, render_chat_settings_section};
 use tg_app::settings::mock::MockSettingsBackend;
 use tg_app::settings::notifications::{NotificationsState, render_notifications_section};
+use tg_app::settings::notifications_type::render_notifications_type_section;
 use tg_app::settings::theme_bridge::LiveThemeColors;
 use tg_app::stand_in::mock_session::session_peers;
 use tg_app::stand_in::types::FilterId;
@@ -376,8 +377,25 @@ fn wp76_notifications_calls_section_and_per_type_tone() {
         "toggle turns off calls on this device"
     );
 
-    harness.state_mut().state.editing_scope = Some(NotifyScope::PrivateChats);
-    step_frames(&mut harness, 3);
+    // The tone and the exceptions of private chats have a page of their own.
+    let NotifState { state, backend, .. } = {
+        let shown = harness.state_mut();
+        NotifState {
+            state: std::mem::take(&mut shown.state),
+            core: CoreSettings::new(),
+            backend: std::mem::take(&mut shown.backend),
+            colors: DayPalette::new(),
+        }
+    };
+    let mut harness = build_widget_harness(
+        (state, backend, DayPalette::new()),
+        Vec2::new(420.0, 2400.0),
+        |ui, (state, backend, colors)| {
+            let scope = NotifyScope::PrivateChats;
+            let _ = render_notifications_type_section(ui, scope, state, backend, colors);
+        },
+    );
+    step_frames(&mut harness, 5);
     assert!(
         harness
             .query_by_label_contains(&tr::lng_notification_tone())
@@ -386,10 +404,13 @@ fn wp76_notifications_calls_section_and_per_type_tone() {
     let clear = tr::lng_notification_exceptions_clear();
     harness.get_by_label(&clear).click();
     step_frames(&mut harness, 3);
+    let sure = tr::lng_notification_exceptions_clear_button();
+    harness.get_by_label(&sure).click();
+    step_frames(&mut harness, 3);
     assert!(
         harness
             .state()
-            .backend
+            .1
             .scope_notifications(NotifyScope::PrivateChats)
             .exceptions
             .is_empty()

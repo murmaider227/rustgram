@@ -8,7 +8,7 @@ use bitflags::bitflags;
 use tokio::sync::broadcast;
 
 use crate::dialogs::DialogKey;
-use crate::id::{FullMsgId, MsgId, PeerId, UserId};
+use crate::id::{FullMsgId, MsgId, PeerId, UserId, WebPageId};
 use crate::rights::ChatAdminRights;
 
 /// Default capacity of the `Changes` broadcast channel.
@@ -332,6 +332,12 @@ pub enum ChangeEvent {
         peer_id: PeerId,
         /// Changed field flags.
         flags: HistoryUpdateFlags,
+    },
+    /// A page is ready, given up, or began to wait (`Session::webPageUpdates`). The messages with
+    /// it are told of on their own; this is for what else shows it.
+    WebPageUpdated {
+        /// The page.
+        page_id: WebPageId,
     },
     /// Message added, edited, or destroyed.
     MessageUpdated {

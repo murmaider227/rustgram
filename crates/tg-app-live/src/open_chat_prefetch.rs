@@ -27,6 +27,9 @@ const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 pub(crate) enum OpenChatRequest {
     /// `users.getFullUser` for a bot chat (`LiveSession::ensure_bot_full_loaded`).
     BotInfo,
+    /// `users.getFullUser` for a person: the bar of a Business bot and the one about a stranger
+    /// (`ApiWrap::requestFullPeer`).
+    PersonInfo,
     /// `messages.search` with `inputMessagesFilterPinned` (the pinned bar).
     Pinned,
     /// `channels.getParticipants(channelParticipantsAdmins)` for a supergroup: the admin and
@@ -127,6 +130,9 @@ pub(crate) fn start(live: &LiveSession, peer: DataPeerId) {
     if live.bot_full_info_needed(peer) {
         list.push(OpenChatRequest::BotInfo);
     }
+    if crate::profile_info_extras::person_info_needed(live, peer) {
+        list.push(OpenChatRequest::PersonInfo);
+    }
     if !crate::search_and_info::pinned_loaded(live, peer) {
         list.push(OpenChatRequest::Pinned);
     }
@@ -153,6 +159,10 @@ pub(crate) fn start(live: &LiveSession, peer: DataPeerId) {
             .spawn(move || {
                 match req {
                     OpenChatRequest::BotInfo => session.load_bot_full_info_now(peer),
+                    OpenChatRequest::PersonInfo => crate::profile_info_extras::load_full_peer(
+                        &session,
+                        crate::convert::from_data_peer(peer),
+                    ),
                     OpenChatRequest::Pinned => {
                         crate::search_and_info::load_pinned_now(&session, peer)
                     }

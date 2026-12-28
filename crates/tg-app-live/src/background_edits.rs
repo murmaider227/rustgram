@@ -8,9 +8,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tg_data::{FullMsgId as DataFullMsgId, MessageContent};
-use tg_text::TextWithEntities;
-use tg_tl::{enums as tl_enums, functions as tl_fns};
+use tg_data::{
+    FullMsgId as DataFullMsgId, MediaWebPageFlags, Message, MessageContent, MessageFlags,
+    MessageMedia,
+};
+use tg_text::{EntityType, TextParseFlags, TextWithEntities, parse_entities};
+use tg_tl::{enums as tl_enums, functions as tl_fns, types as tl_types};
 use tokio::sync::watch;
 
 use tg_app_core::history::backend::HistoryMessage;
@@ -19,8 +22,8 @@ use tg_app_core::stand_in::types::{MsgId, PeerId};
 
 use crate::answer_order::{Turn, Turns};
 use crate::convert::{
-    from_data_msg, message_to_history_message, now_unix_i32, to_data_msg, to_data_peer,
-    ui_text_to_data_text, ui_text_to_tl_entities,
+    data_text_to_ui_text, from_data_msg, message_to_history_message, now_unix_i32, to_data_msg,
+    to_data_peer, ui_text_to_data_text, ui_text_to_tl_entities,
 };
 use crate::rich_message::ArticleContent;
 use crate::session::{LiveSession, updates_contain_edit_for};
@@ -32,8 +35,8 @@ pub(crate) enum Edit {
     Caption(TextWithEntities),
     /// The new time of a scheduled message.
     Reschedule(i32),
-    /// "Send now" of a scheduled message.
-    SendNow,
+    /// "Send now" of a scheduled message, or of all parts of a scheduled album.
+    SendNow(Vec<MsgId>),
     Article(Box<ArticleEdit>),
 }
 
@@ -44,7 +47,7 @@ impl Edit {
             Self::Article(_) => SubmitKind::Article,
             Self::Caption(_) => SubmitKind::Caption,
             Self::Reschedule(_) => SubmitKind::Reschedule,
-            Self::SendNow => SubmitKind::SendNow,
+            Self::SendNow(_) => SubmitKind::SendNow,
         }
     }
 }
@@ -139,7 +142,7 @@ impl Submits {
                     Edit::Text(_) => return None,
                     Edit::Caption(text) => format!("New caption “{}”", text.text.trim()),
                     Edit::Reschedule(_) => "New time of a scheduled message".to_owned(),
-                    Edit::SendNow => "“Send now” of a scheduled message".to_owned(),
+                    Edit::SendNow(_) => "“Send now” of a scheduled message".to_owned(),
                     Edit::Article(edit) => {
                         format!("Changes of the Article “{}”", edit.new.summary().trim())
                     }
@@ -244,6 +247,57 @@ impl Submits {
     }
 }
 
+/// The addresses in `text`, written out or behind words.
+fn links_of(text: &TextWithEntities) -> Vec<String> {
+    let parsed = parse_entities(&text.text, TextParseFlags::LINKS);
+    let written = parsed.entities.iter().filter_map(|entity| {
+        let is_link = entity.entity_type() == EntityType::Url;
+        let end = entity.offset() + entity.length();
+        let from = usize::try_from(entity.offset()).ok().filter(|_| is_link)?;
+        let from = tg_text::utf16_to_utf8_offset(&text.text, from)?;
+        let to = tg_text::utf16_to_utf8_offset(&text.text, usize::try_from(end).ok()?)?;
+        Some(text.text[from..to].to_owned())
+    });
+    let hidden = text.entities.iter();
+    let hidden = hidden.filter(|entity| entity.entity_type() == EntityType::CustomUrl);
+    written
+        .chain(hidden.map(|entity| entity.data().to_owned()))
+        .collect()
+}
+
+/// An edit of the words leaves the link preview of `message` as its sender chose it
+/// (`WebPageDraft::FromItem`): `no_webpage`, `invert_media` and the page with its size.
+fn page_of_edit(
+    message: &Message,
+    text: &TextWithEntities,
+) -> (bool, bool, Option<tl_types::InputMediaWebPage>) {
+    let old = message.text().map(data_text_to_ui_text);
+    let old = old.as_ref().map(links_of).unwrap_or_default();
+    let MessageContent::Regular { media, .. } = &message.content else {
+        return Default::default();
+    };
+    match media {
+        // There was a link and no preview.
+        MessageMedia::Empty => (!old.is_empty(), false, None),
+        MessageMedia::WebPage(page) => {
+            let above = message.flags.contains(MessageFlags::INVERT_MEDIA);
+            let large = page.flags.contains(MediaWebPageFlags::FORCE_LARGE_MEDIA);
+            let small = page.flags.contains(MediaWebPageFlags::FORCE_SMALL_MEDIA);
+            let is_chosen = large || small || page.flags.contains(MediaWebPageFlags::MANUAL);
+            // A new link has a page of its own.
+            let is_same = !page.url.is_empty() && old == links_of(text);
+            let page = (is_chosen && is_same).then(|| tl_types::InputMediaWebPage {
+                force_large_media: large,
+                force_small_media: small,
+                optional: true,
+                url: page.url.clone(),
+            });
+            (false, above, page)
+        }
+        _ => Default::default(),
+    }
+}
+
 impl LiveSession {
     /// The answer to an edit of `home` names it `shown`, as the view did when it asked.
     pub(crate) fn answer_as(&self, home: ShownId, shown: ShownId) {
@@ -276,13 +330,16 @@ impl LiveSession {
             return Err("Peer not found in session.".to_owned());
         };
         let entities = self.read_session(|s| ui_text_to_tl_entities(text, s));
+        let id = DataFullMsgId::new(to_data_peer(peer_id), to_data_msg(msg_id));
+        let page = self.read_session(|s| s.message(id).map(|m| page_of_edit(m, text)));
+        let (no_webpage, invert_media, media) = page.unwrap_or_default();
         Ok(tl_fns::messages::EditMessage {
-            no_webpage: false,
-            invert_media: false,
+            no_webpage,
+            invert_media,
             peer,
             id: msg_id.0,
             message: Some(text.text.clone()),
-            media: None,
+            media: media.map(tl_enums::InputMedia::WebPage),
             reply_markup: None,
             entities: (!entities.is_empty()).then_some(entities),
             schedule_date: None,
@@ -444,6 +501,11 @@ impl LiveSession {
     ) -> bool {
         let free = self.submits.begin_scheduled_work(peer_id, msg_id);
         if free {
+            if let Edit::SendNow(ids) = &edit {
+                for id in ids {
+                    self.submits.begin_scheduled_work(peer_id, *id);
+                }
+            }
             ask(self, edit);
             self.bridge_state().mark_views_changed();
             self.bridge_state().notify_ui();
@@ -490,6 +552,11 @@ impl LiveSession {
         if matches!(kind, SubmitKind::Reschedule | SubmitKind::SendNow) {
             self.submits.end_scheduled_work(peer_id, msg_id);
         }
+        if let Edit::SendNow(ids) = &edit {
+            for id in ids {
+                self.submits.end_scheduled_work(peer_id, *id);
+            }
+        }
         let mut sent = Vec::new();
         let (message, error) = match (edit, result.unwrap_or(Ok(None))) {
             (Edit::Text(text) | Edit::Caption(text), Ok(updates)) => (
@@ -502,7 +569,7 @@ impl LiveSession {
                 }
                 (self.show_rescheduled(peer_id, msg_id, date), None)
             }
-            (Edit::SendNow, Ok(updates)) => {
+            (Edit::SendNow(ids), Ok(updates)) => {
                 if let Some(updates) = &updates {
                     self.apply_updates_side_caches(updates);
                     sent = crate::session::extract_message_ids_from_updates(updates)
@@ -510,7 +577,7 @@ impl LiveSession {
                         .map(from_data_msg)
                         .collect();
                 }
-                self.forget_scheduled(peer_id, &[msg_id]);
+                self.forget_scheduled(peer_id, &ids);
                 (None, None)
             }
             (Edit::Article(edit), Ok(updates)) => {

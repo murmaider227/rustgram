@@ -49,7 +49,7 @@ use tg_app_core::core_types::dto::moderate_messages::{
     ModerateMessagesRequest, ModerateMessagesResult,
 };
 use tg_app_core::core_types::dto::welcome_messages::WelcomeMessageItem;
-use tg_app_core::core_types::misc::CommunityDialogGroup;
+use tg_app_core::core_types::misc::{CommunityDialogGroup, CommunityUnread};
 use tg_app_core::stand_in::types::PeerId;
 
 /// Default RPC timeout for WP-27 requests.
@@ -422,7 +422,7 @@ pub(crate) fn community_listing(live: &LiveSession, peer_id: PeerId) -> Option<C
 
 /// Builds [`CommunityDialogGroup`] descriptors from cached communities for dialogs grouping.
 pub(crate) fn community_dialog_groups(live: &LiveSession) -> Vec<CommunityDialogGroup> {
-    with_cache(live, |c| {
+    let mut groups = with_cache(live, |c| {
         c.details
             .values()
             .map(|d| CommunityDialogGroup {
@@ -437,9 +437,27 @@ pub(crate) fn community_dialog_groups(live: &LiveSession) -> Vec<CommunityDialog
                     .map(|p| p.peer_id)
                     .collect(),
                 color_index: d.color_index,
+                unread_chats: None,
             })
-            .collect()
-    })
+            .collect::<Vec<_>>()
+    });
+    live.read_session(|s| {
+        for group in &mut groups {
+            let members = group.member_peer_ids.iter();
+            let unread = members
+                .map(|&peer| s.chat_list_unread_state(to_data_peer(peer)))
+                .fold(tg_data::UnreadState::default(), |all, one| all + one);
+            let (chats, muted) = (
+                unread.chats + unread.marks,
+                unread.chats_muted + unread.marks_muted,
+            );
+            group.unread_chats = Some(CommunityUnread {
+                chats,
+                muted: chats > 0 && chats == muted,
+            });
+        }
+    });
+    groups
 }
 
 /// Calls `communities.create` and extracts the created `Chat::Community` peer ID.

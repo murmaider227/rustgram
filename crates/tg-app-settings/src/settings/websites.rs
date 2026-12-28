@@ -4,21 +4,25 @@
 //! Port origin: `Telegram/SourceFiles/settings/sections/settings_websites.h` and
 //! `Telegram/SourceFiles/settings/sections/settings_websites.cpp`.
 
-use egui::{Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{
+    Align2, Context, CornerRadius, CursorIcon, Pos2, Rect, Role, Sense, Ui, Vec2, WidgetInfo,
+};
 use tg_app_core::user_error;
 use tg_lang::tr;
 use tg_ui::fonts::font_id_from_style;
-use tg_ui::stand_in::{Colors, RoundButtonStyle};
+use tg_ui::stand_in::Colors;
 use tg_ui::tg_style::st;
-use tg_ui::widgets::buttons::RoundButton;
+use tg_ui::userpic::EmptyUserpic;
 
 use super::backend::{SettingsBackend, SettingsQueue, SettingsRead, WebAuthorization};
+use super::boxes::{BoxButton, Pressed, SettingsBox, confirm_box};
+use super::sessions::{info_cover, info_rows};
 use super::strings;
 use super::widgets::{
-    settings_card, settings_checkbox_row, settings_divider, settings_row, settings_row_pad_x,
-    subsection_title,
+    SETTINGS_LIST_SKIP, SettingsIconKind, settings_checkbox_row, settings_divider_text,
+    settings_row, settings_row_pad_x, subsection_title,
 };
-use super::work::{self, Page, PageWork, Task, asking_button};
+use super::work::{self, Page, PageWork, Task};
 
 const DISCONNECT_ALL: Task = ("disconnect all", 0);
 
@@ -29,11 +33,11 @@ const fn disconnect_one(hash: u64) -> Task {
 /// Persistent UI state for the Connected Websites settings section.
 #[derive(Debug, Clone, Default)]
 pub struct WebsitesState {
-    /// Currently inspected website authorization hash (inline detail card).
+    /// Currently inspected website authorization hash (its box is open).
     pub selected_hash: Option<u64>,
     /// Pending single-website disconnect confirmation `(hash, block_bot_checked)`.
     pub confirm_disconnect_one: Option<(u64, bool)>,
-    /// Whether the "Disconnect all websites" confirmation card is visible.
+    /// Whether the "Disconnect all websites" question is shown.
     pub confirm_disconnect_all: bool,
     work: PageWork<Self>,
 }
@@ -117,13 +121,11 @@ pub fn render_websites_section(
 
     let mut websites = backend.web_authorizations();
     websites.sort_by_key(|a| std::cmp::Reverse(a.date_active));
-    let mut disconnect_all = false;
-    let mut disconnect = None;
-
     if websites.is_empty() {
         state.selected_hash = None;
         state.confirm_disconnect_one = None;
-        state.confirm_disconnect_all = false;
+        // A link can ask before the list is there.
+        state.confirm_disconnect_all &= work::missing(backend, SettingsRead::Websites).is_some();
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             ui.add_space(pad_x);
@@ -140,207 +142,153 @@ pub fn render_websites_section(
         return work::take_note(state, backend);
     }
 
-    // 1. Disconnect all websites button + explanatory divider.
-    let disconnect_all_lbl = tr::lng_settings_disconnect_all();
-    let logged_in_desc = tr::lng_settings_logged_in_description();
-    if settings_row(
-        ui,
-        &disconnect_all_lbl,
-        Some(&logged_in_desc),
-        None,
-        None,
-        true,
-        false,
-        colors,
-    )
-    .clicked()
-    {
+    // 1. Disconnect all websites.
+    let disconnect_all = tr::lng_settings_disconnect_all();
+    let icon = Some(SettingsIconKind::Blocked);
+    ui.add_space(SETTINGS_LIST_SKIP);
+    if settings_row(ui, &disconnect_all, None, None, icon, true, false, colors).clicked() {
         state.confirm_disconnect_all = true;
-        state.confirm_disconnect_one = None;
     }
+    ui.add_space(SETTINGS_LIST_SKIP);
+    settings_divider_text(ui, &tr::lng_settings_logged_in_description(), colors);
 
-    if state.confirm_disconnect_all {
-        ui.add_space(6.0);
-        settings_card(ui, colors, |ui| {
-            ui.label(
-                egui::RichText::new(tr::lng_settings_disconnect_all_title())
-                    .font(font_id_from_style(st::box_title_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(tr::lng_settings_disconnect_all_sure())
-                    .font(font_id_from_style(st::normal_font))
-                    .color(colors.color("windowFg")),
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if asking_button(
-                    ui,
-                    &tr::lng_settings_disconnect(),
-                    RoundButtonStyle::attention_box(colors),
-                    state.work.is_busy(DISCONNECT_ALL),
-                    true,
-                    colors,
-                ) {
-                    disconnect_all = true;
-                }
-                ui.add_space(8.0);
-                if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    state.work.forget(DISCONNECT_ALL);
-                    state.confirm_disconnect_all = false;
-                }
-            });
-        });
-    }
-
-    settings_divider(ui, None, colors);
-
-    // 2. Logged-in websites list (`lng_settings_logged_in_title`).
+    // 2. The websites.
     subsection_title(ui, &tr::lng_settings_logged_in_title(), colors);
-
     for site in &websites {
         let (row_clicked, disconnect_clicked) = render_website_row(ui, site, colors);
         if disconnect_clicked {
             state.confirm_disconnect_one = Some((site.hash, false));
-            state.confirm_disconnect_all = false;
         } else if row_clicked {
-            if state.selected_hash == Some(site.hash) {
-                state.selected_hash = None;
-            } else {
-                state.selected_hash = Some(site.hash);
-            }
-        }
-
-        // Inline InfoBox (`InfoBox` in `settings_websites.cpp:109-181`).
-        if state.selected_hash == Some(site.hash) {
-            ui.add_space(4.0);
-            settings_card(ui, colors, |ui| {
-                ui.label(
-                    egui::RichText::new(&site.bot_name)
-                        .font(font_id_from_style(st::box_title_font))
-                        .color(colors.color("windowBoldFg")),
-                );
-                ui.label(
-                    egui::RichText::new(&site.domain)
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("windowActiveTextFg")),
-                );
-                ui.add_space(6.0);
-                render_info_kv(
-                    ui,
-                    &tr::lng_sessions_browser(),
-                    &site.browser_and_platform(),
-                    colors,
-                );
-                render_info_kv(ui, &tr::lng_sessions_ip(), &site.ip, colors);
-                if !site.region.is_empty() {
-                    render_info_kv(ui, &tr::lng_sessions_location(), &site.region, colors);
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if RoundButton::new(
-                        &tr::lng_settings_disconnect(),
-                        RoundButtonStyle::attention_box(colors),
-                    )
-                    .show(ui)
-                    .clicked()
-                    {
-                        state.confirm_disconnect_one = Some((site.hash, false));
-                    }
-                    ui.add_space(8.0);
-                    if RoundButton::new(
-                        &tr::lng_about_done(),
-                        RoundButtonStyle::default_light(colors),
-                    )
-                    .show(ui)
-                    .clicked()
-                    {
-                        state.selected_hash = None;
-                    }
-                });
-            });
-            ui.add_space(4.0);
-        }
-
-        // Single-website disconnect confirmation with optional "Block {bot}" checkbox.
-        if let Some((confirm_hash, mut block_bot)) = state.confirm_disconnect_one
-            && confirm_hash == site.hash
-        {
-            ui.add_space(4.0);
-            settings_card(ui, colors, |ui| {
-                ui.label(
-                    egui::RichText::new(tr::lng_settings_disconnect_title())
-                        .font(font_id_from_style(st::box_title_font))
-                        .color(colors.color("windowBoldFg")),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(tr::lng_settings_disconnect_sure(&site.domain))
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("windowFg")),
-                );
-                if !site.bot_name.is_empty() {
-                    ui.add_space(4.0);
-                    let block_label = tr::lng_settings_disconnect_block(&site.bot_name);
-                    settings_checkbox_row(ui, &mut block_bot, &block_label, true, colors);
-                    state.confirm_disconnect_one = Some((confirm_hash, block_bot));
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if asking_button(
-                        ui,
-                        &tr::lng_settings_disconnect(),
-                        RoundButtonStyle::attention_box(colors),
-                        state.work.is_busy(disconnect_one(site.hash)),
-                        true,
-                        colors,
-                    ) {
-                        disconnect = Some((site.clone(), block_bot));
-                    }
-                    ui.add_space(8.0);
-                    if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                        .show(ui)
-                        .clicked()
-                    {
-                        state.work.forget(disconnect_one(site.hash));
-                        state.confirm_disconnect_one = None;
-                    }
-                });
-            });
-            ui.add_space(4.0);
+            state.selected_hash = Some(site.hash);
         }
     }
-
     ui.add_space(16.0);
-    if disconnect_all {
-        state.disconnect_all(backend);
-    }
-    if let Some((site, block_bot)) = disconnect {
-        state.disconnect(&site, block_bot, backend);
-    }
+    show_boxes(ui.ctx(), state, &websites, backend, colors);
     work::take_note(state, backend)
 }
 
-fn render_info_kv(ui: &mut Ui, label: &str, value: &str, colors: &dyn Colors) {
-    if value.is_empty() {
-        return;
+fn show_boxes(
+    ctx: &Context,
+    state: &mut WebsitesState,
+    websites: &[WebAuthorization],
+    backend: &mut dyn SettingsBackend,
+    colors: &dyn Colors,
+) {
+    let find = |hash| websites.iter().find(|site| site.hash == hash);
+    // A website that is not there any more has no box.
+    state.selected_hash = state.selected_hash.filter(|hash| find(*hash).is_some());
+    let one = state.confirm_disconnect_one;
+    state.confirm_disconnect_one = one.filter(|(hash, _)| find(*hash).is_some());
+
+    if let Some(site) = state.selected_hash.and_then(find) {
+        match website_box(ctx, site, colors) {
+            Pressed::Nothing => {}
+            // Its left button.
+            Pressed::Button(usize::MAX) => state.confirm_disconnect_one = Some((site.hash, false)),
+            _ => state.selected_hash = None,
+        }
     }
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(format!("{label}:"))
-                .font(font_id_from_style(st::semibold_font))
-                .color(colors.color("windowSubTextFg")),
+    if let Some((hash, block)) = &mut state.confirm_disconnect_one
+        && let Some(site) = find(*hash)
+    {
+        let busy = state.work.is_busy(disconnect_one(site.hash));
+        let pressed = confirm_box(
+            ctx,
+            "websites_end_one",
+            &tr::lng_settings_disconnect_title(),
+            &tr::lng_settings_disconnect_sure(&site.domain),
+            BoxButton::attention(tr::lng_settings_disconnect()).busy(busy),
+            |ui| {
+                if !site.bot_name.is_empty() {
+                    ui.add_space(SETTINGS_LIST_SKIP);
+                    let label = tr::lng_settings_disconnect_block(&site.bot_name);
+                    settings_checkbox_row(ui, block, &label, !busy, colors);
+                }
+            },
+            colors,
         );
-        ui.label(
-            egui::RichText::new(value)
-                .font(font_id_from_style(st::normal_font))
-                .color(colors.color("windowFg")),
+        let block = *block;
+        match pressed {
+            Pressed::Nothing => {}
+            Pressed::Button(0) => state.disconnect(site, block, backend),
+            _ => {
+                state.work.forget(disconnect_one(site.hash));
+                state.confirm_disconnect_one = None;
+            }
+        }
+    }
+    if state.confirm_disconnect_all {
+        let busy = state.work.is_busy(DISCONNECT_ALL);
+        let pressed = confirm_box(
+            ctx,
+            "websites_end_all",
+            &tr::lng_settings_disconnect_all_title(),
+            &tr::lng_settings_disconnect_all_sure(),
+            BoxButton::attention(tr::lng_settings_disconnect()).busy(busy),
+            |_| {},
+            colors,
         );
-    });
+        match pressed {
+            Pressed::Nothing => {}
+            Pressed::Button(0) => state.disconnect_all(backend),
+            _ => {
+                state.work.forget(DISCONNECT_ALL);
+                state.confirm_disconnect_all = false;
+            }
+        }
+    }
+}
+
+/// `InfoBox`.
+fn website_box(ctx: &Context, site: &WebAuthorization, colors: &dyn Colors) -> Pressed {
+    SettingsBox::new("websites_info", "")
+        .button(BoxButton::new(tr::lng_about_done()))
+        .left_button(BoxButton::attention(tr::lng_settings_disconnect()))
+        .show(
+            ctx,
+            colors,
+            |_| {},
+            |ui| {
+                let picture = |ui: &Ui, rect: Rect| paint_bot(ui, rect, site, colors);
+                info_cover(ui, picture, &site.bot_name, &site.domain, colors);
+                let browser = site.browser_and_platform();
+                let rows = [
+                    (
+                        tr::lng_sessions_browser(),
+                        &browser,
+                        SettingsIconKind::Sessions,
+                    ),
+                    (tr::lng_sessions_ip(), &site.ip, SettingsIconKind::IpAddress),
+                    (
+                        tr::lng_sessions_location(),
+                        &site.region,
+                        SettingsIconKind::Network,
+                    ),
+                ];
+                info_rows(ui, &rows, colors);
+                if !site.region.is_empty() {
+                    settings_divider_text(ui, &tr::lng_sessions_location_about(), colors);
+                }
+            },
+        )
+}
+
+/// The photo of the bot of a website as a square with round corners
+/// (`PeerUserpicShape::Forum`).
+fn paint_bot(ui: &Ui, rect: Rect, site: &WebAuthorization, colors: &dyn Colors) {
+    let name = if site.bot_name.is_empty() {
+        &site.domain
+    } else {
+        &site.bot_name
+    };
+    let bare = tg_app_core::stand_in::types::PeerId(site.bot_id).bare();
+    let radius = rect.width() * 0.3;
+    EmptyUserpic::for_peer(bare, name, colors).paint_rounded_or_photo(
+        ui.painter(),
+        rect,
+        radius,
+        site.bot_id,
+    );
 }
 
 fn render_website_row(ui: &mut Ui, site: &WebAuthorization, colors: &dyn Colors) -> (bool, bool) {
@@ -349,6 +297,7 @@ fn render_website_row(ui: &mut Ui, site: &WebAuthorization, colors: &dyn Colors)
     let height = 66.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
 
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &site.bot_name));
     let btn_w = 88.0;
     let btn_rect = Rect::from_min_size(
         Pos2::new(rect.right() - pad_x - btn_w, rect.center().y - 13.0),
@@ -366,32 +315,11 @@ fn render_website_row(ui: &mut Ui, site: &WebAuthorization, colors: &dyn Colors)
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    // Rounded-square bot badge (`PeerUserpicShape::Forum`).
     let badge_rect = Rect::from_min_size(
         Pos2::new(rect.left() + pad_x, rect.center().y - 19.0),
         Vec2::splat(38.0),
     );
-    ui.painter().rect_filled(
-        badge_rect,
-        CornerRadius::same(10),
-        colors.color("settingsIconBg5"),
-    );
-    let monogram = site
-        .bot_name
-        .chars()
-        .next()
-        .or_else(|| site.domain.chars().next())
-        .unwrap_or('W')
-        .to_uppercase()
-        .to_string();
-    ui.painter().text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        monogram,
-        font_id_from_style(st::semibold_font),
-        Color32::WHITE,
-    );
-
+    paint_bot(ui, badge_rect, site, colors);
     let text_x = badge_rect.right() + 12.0;
     ui.painter().text(
         Pos2::new(text_x, rect.top() + 16.0),

@@ -269,6 +269,8 @@ pub enum DeleteConfirmAction {
         /// True to delete for all participants.
         revoke_for_everyone: bool,
     },
+    /// "Yes": the file of this upload is not sent.
+    StopUpload(u64),
     /// User cancelled.
     Cancelled,
 }
@@ -283,9 +285,26 @@ pub struct DeleteConfirmBoxState {
     /// Whether the revoke checkbox is checked (checked by default, as `revokeByDefault` is
     /// until "Remember this choice" stores otherwise).
     pub revoke_for_everyone: bool,
+    /// The box asks about an upload and not about messages.
+    upload: Option<u64>,
 }
 
 impl DeleteConfirmBoxState {
+    /// "Cancel uploading?" (`SessionController::cancelUploadLayer`): the message goes with its
+    /// file. It is sent on until the answer.
+    #[must_use]
+    pub fn for_upload(upload_id: u64) -> Self {
+        Self {
+            msg_ids: Vec::new(),
+            texts: DeleteBoxTexts {
+                text: tg_lang::tr::lng_selected_cancel_sure_this(),
+                checkbox: None,
+            },
+            revoke_for_everyone: false,
+            upload: Some(upload_id),
+        }
+    }
+
     /// Opens the box for `msg_ids` in `chat`; `items` has one entry per id when all are loaded.
     #[must_use]
     pub fn new(
@@ -303,6 +322,7 @@ impl DeleteConfirmBoxState {
             msg_ids,
             texts,
             revoke_for_everyone,
+            upload: None,
         }
     }
 
@@ -397,6 +417,9 @@ impl DeleteConfirmBoxState {
     }
 
     fn confirm(&self) -> DeleteConfirmAction {
+        if let Some(upload_id) = self.upload {
+            return DeleteConfirmAction::StopUpload(upload_id);
+        }
         DeleteConfirmAction::Confirm {
             msg_ids: self.msg_ids.clone(),
             revoke_for_everyone: self.texts.checkbox.is_some() && self.revoke_for_everyone,
@@ -495,8 +518,11 @@ impl DeleteConfirmBoxState {
         let mut action = None;
         let mut right = rect.right() - btn_r;
         let btn_top = rect.top() + content_h + btn_t;
-        let delete = tg_lang::tr::lng_box_delete();
-        let cancel = tg_lang::tr::lng_cancel();
+        let (delete, cancel) = if self.upload.is_some() {
+            (tg_lang::tr::lng_box_yes(), tg_lang::tr::lng_box_no())
+        } else {
+            (tg_lang::tr::lng_box_delete(), tg_lang::tr::lng_cancel())
+        };
         for (label, is_delete) in [(delete, true), (cancel, false)] {
             let galley = painter.layout_no_wrap(
                 label.clone(),

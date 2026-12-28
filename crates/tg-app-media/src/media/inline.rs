@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use egui::{ColorImage, Context, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions, Vec2};
 use tg_video::{ClipMode, ClipReader, FrameData, Size, StreamedClip, VideoFrame};
 
 use crate::media::backend::MediaItemId;
@@ -144,6 +144,8 @@ struct InlineClipEntry {
     last_error: Option<String>,
     /// Set by [`InlinePlayback::seek_item`] so a paused clip uploads the frame at the new spot.
     texture_stale: bool,
+    /// Laid over the frames (`Images::Colored`): the sticker of a selected message.
+    overlay: Option<Color32>,
 }
 
 impl InlineClipEntry {
@@ -158,6 +160,7 @@ impl InlineClipEntry {
             paused_at_ms: 0,
             last_touched_ms: now_ms,
             last_error: None,
+            overlay: None,
             texture_stale: false,
         }
     }
@@ -275,6 +278,16 @@ impl InlinePlayback {
             .map(ClipSource::frame_real_time_ms)
     }
 
+    /// Colours the frames of `id` with `overlay` from the next one on (`Images::Colored`).
+    pub fn set_item_overlay(&mut self, id: MediaItemId, overlay: Option<Color32>) {
+        if let Some(entry) = self.entries.get_mut(&id)
+            && entry.overlay != overlay
+        {
+            entry.overlay = overlay;
+            entry.texture_stale = true;
+        }
+    }
+
     /// Returns `true` if `id` is currently tracked and paused.
     #[must_use]
     pub fn is_item_paused(&self, id: MediaItemId) -> bool {
@@ -358,10 +371,13 @@ impl InlinePlayback {
                     Ok(Some(frame)) => {
                         entry.size = Vec2::new(frame.width as f32, frame.height as f32);
                         if let FrameData::Rgba(bytes) = &frame.data {
-                            let img = ColorImage::from_rgba_unmultiplied(
+                            let mut img = ColorImage::from_rgba_unmultiplied(
                                 [frame.width as usize, frame.height as usize],
                                 bytes,
                             );
+                            if let Some(add) = entry.overlay {
+                                tg_ui::colored::colored(&mut img, add);
+                            }
                             if let Some(tex) = &mut entry.texture {
                                 tex.set(img, TextureOptions::LINEAR);
                             } else {
@@ -499,6 +515,7 @@ mod tests {
                 paused_at_ms: 0,
                 last_touched_ms: start_ms,
                 last_error: None,
+                overlay: None,
                 texture_stale: false,
             },
         );

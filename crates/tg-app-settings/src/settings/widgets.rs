@@ -487,15 +487,24 @@ fn top_bar_icon_button(
 pub fn subsection_title(ui: &mut Ui, title: &str, colors: &dyn Colors) {
     let pad = st::default_subsection_title_padding;
     ui.add_space(pad.top.scaled() as f32);
-    ui.horizontal(|ui| {
-        ui.add_space(pad.left.scaled() as f32);
-        ui.label(
-            egui::RichText::new(title)
-                .font(font_id_from_style(st::default_subsection_title.style.font))
-                .color(resolve_color_ref(
-                    st::default_subsection_title.text_fg,
-                    colors,
-                )),
+    let sides = egui::Margin {
+        left: pad.left.scaled() as i8,
+        right: pad.right.scaled() as i8,
+        ..egui::Margin::ZERO
+    };
+    // A long title goes on in the next line.
+    egui::Frame::NONE.inner_margin(sides).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(title)
+                    .font(font_id_from_style(st::default_subsection_title.style.font))
+                    .color(resolve_color_ref(
+                        st::default_subsection_title.text_fg,
+                        colors,
+                    )),
+            )
+            .wrap(),
         );
     });
     ui.add_space(pad.bottom.scaled() as f32);
@@ -1151,6 +1160,10 @@ pub fn settings_radio_row<T: PartialEq + Copy>(
 /// Renders a rounded card box (e.g. for current session, preview bubbles, or info banners).
 pub fn settings_card(ui: &mut Ui, colors: &dyn Colors, add_contents: impl FnOnce(&mut Ui)) {
     let pad_x = settings_row_pad_x();
+    if super::boxes::is_in_box(ui.ctx()) {
+        super::boxes::box_row(ui, add_contents);
+        return;
+    }
     let radius = st::box_radius.scaled().clamp(4, 16) as u8;
     let outer_w = (ui.available_width() - pad_x * 2.0).max(160.0);
     let inner_w = (outer_w - 24.0).max(120.0);

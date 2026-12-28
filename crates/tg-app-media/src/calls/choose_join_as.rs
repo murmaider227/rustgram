@@ -8,7 +8,7 @@ use egui::{
 use tg_lang::tr;
 
 use crate::calls::backend::JoinAsCandidate;
-use crate::calls::theme::{CallPalette, paint_avatar, paint_check_icon};
+use crate::calls::theme::{CallPalette, paint_check_icon, paint_peer_avatar};
 use tg_app_core::stand_in::types::PeerId;
 
 /// Context in which the Join-As selector is opened (`ChooseJoinAsProcess::Context`).
@@ -217,14 +217,7 @@ fn show_candidate_row(
     }
 
     let avatar_center = Pos2::new(rect.left() + 26.0, rect.center().y);
-    paint_avatar(
-        painter,
-        avatar_center,
-        19.0,
-        cand.peer.avatar_color,
-        &cand.peer.initials,
-        13.0,
-    );
+    paint_peer_avatar(painter, avatar_center, 19.0, &cand.peer, 13.0);
 
     // Selected radio checkmark badge (`peerListSetRowChecked`).
     if selected {

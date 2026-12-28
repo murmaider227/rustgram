@@ -74,6 +74,19 @@ pub fn apply_tl_forum_topic(
     tl_topic: &tl_enums::ForumTopic,
     now: TimeId,
 ) -> Option<MsgId> {
+    let applied = apply_topic(session, peer_id, tl_topic, now);
+    session.topics_counted(peer_id);
+    applied
+}
+
+/// [`apply_tl_forum_topic`] for one of many: the caller tells the lists once that the topics are
+/// counted, which looks at all of them.
+fn apply_topic(
+    session: &mut Session,
+    peer_id: PeerId,
+    tl_topic: &tl_enums::ForumTopic,
+    now: TimeId,
+) -> Option<MsgId> {
     let is_bot = session
         .peer(peer_id)
         .and_then(Peer::as_user)
@@ -132,6 +145,7 @@ pub fn apply_tl_forum_topic(
                 if t.top_message > 0 {
                     let top_id = MsgId(i64::from(t.top_message));
                     topic.top_message_id = Some(top_id);
+                    topic.counted_till = topic.counted_till.max(top_id);
                     if top_id > topic.last_known_server_msg_id {
                         topic.last_known_server_msg_id = top_id;
                     }
@@ -269,7 +283,7 @@ pub fn apply_tl_forum_topics_response(
     let mut applied = Vec::new();
     let mut deleted = Vec::new();
     for raw_topic in &resp.topics {
-        match apply_tl_forum_topic(session, peer_id, raw_topic, now) {
+        match apply_topic(session, peer_id, raw_topic, now) {
             Some(root_id) => {
                 applied.push(root_id);
                 // Match `Forum::applyReceivedTopics` (`data_forum.cpp:371-377`):
@@ -296,6 +310,7 @@ pub fn apply_tl_forum_topics_response(
             }
         }
     }
+    session.topics_counted(peer_id);
     (applied, deleted, next_offset)
 }
 
@@ -361,6 +376,7 @@ pub fn apply_forum_topics_page(
     if query.is_none() {
         let forum = session.ensure_forum(peer_id);
         forum.offset = next_offset;
+        forum.total_count = usize::try_from(resp.count).unwrap_or(0);
         if all_loaded {
             forum.all_loaded = true;
         }

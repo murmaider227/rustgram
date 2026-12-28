@@ -3428,6 +3428,10 @@ impl LiveSession {
 const OWN_LISTS: PeerId = PeerId(0);
 
 impl ChatHelpersBackend for LiveSession {
+    fn stickers_version(&self) -> u64 {
+        self.bridge_state().dialogs_version()
+    }
+
     fn recent_emoji(&mut self) -> Vec<String> {
         if let Ok(shared) = self.chat_helpers.shared_variants.lock()
             && *shared != self.chat_helpers.emoji_variants
@@ -3508,13 +3512,14 @@ impl ChatHelpersBackend for LiveSession {
 
     fn sticker_sections(&self) -> Vec<StickerPanelSection> {
         self.start_panel_refresh(PanelRefresh::MyStickers);
+        let premium_possible = self.read_session(Session::premium_possible);
         self.ch_state()
             .inner
             .lock()
             .map(|g| {
                 g.store.build_my_sections(PanelBuildOptions {
                     is_masks: false,
-                    premium_possible: true,
+                    premium_possible,
                     unlimited_recent: false,
                     exclude_set_id: None,
                     megagroup_set: None,
@@ -3525,13 +3530,14 @@ impl ChatHelpersBackend for LiveSession {
 
     fn featured_sticker_sections(&self) -> Vec<StickerPanelSection> {
         self.start_panel_refresh(PanelRefresh::Featured);
+        let premium_possible = self.read_session(Session::premium_possible);
         self.ch_state()
             .inner
             .lock()
             .map(|g| {
                 g.store.build_featured_sections(PanelBuildOptions {
                     is_masks: false,
-                    premium_possible: true,
+                    premium_possible,
                     unlimited_recent: false,
                     exclude_set_id: None,
                     megagroup_set: None,

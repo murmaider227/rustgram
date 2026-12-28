@@ -850,6 +850,9 @@ impl MockSectionsData {
             thumb_rgb: Some(rgb),
             large_media: false,
             above_text: false,
+            photo: None,
+            button: None,
+            facts: Default::default(),
         })
     }
 

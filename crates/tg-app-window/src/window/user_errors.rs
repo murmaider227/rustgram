@@ -20,8 +20,8 @@ pub fn inform_box(title: Option<String>, text: String) -> ModalBox {
 
 /// The limit box `kind` for a free or Premium account.
 #[must_use]
-pub fn limit_box(kind: LimitBoxKind, is_premium: bool) -> ModalBox {
-    let content = limit_box_content(kind, is_premium);
+pub fn limit_box(kind: LimitBoxKind, is_premium: bool, premium_possible: bool) -> ModalBox {
+    let content = limit_box_content(kind, is_premium, premium_possible);
     ModalBox::PremiumLimit {
         title: content.title,
         body: content.text,
@@ -77,7 +77,9 @@ impl WindowController {
                 let is_premium = tg_app_core::chat_helpers::backend::ChatHelpersBackend::is_premium(
                     &*self.session_backend,
                 );
-                self.layer_stack.show_box(limit_box(kind, is_premium));
+                let possible = self.session_backend.premium_possible();
+                self.layer_stack
+                    .show_box(limit_box(kind, is_premium, possible));
             }
             UserFacingError::PremiumScreen { referral } => {
                 self.pending_overlay_requests.push(premium_screen(referral));

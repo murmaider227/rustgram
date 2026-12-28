@@ -660,6 +660,25 @@ impl NotifySettingsStore {
         self.peers.insert(peer_id.0, PeerNotifySettings::unknown());
     }
 
+    /// Marks a topic's settings unknown: they are being asked for.
+    pub fn mark_topic_unknown(&mut self, peer_id: PeerId, topic_root_id: MsgId) {
+        self.topics
+            .insert((peer_id.0, topic_root_id.0), PeerNotifySettings::unknown());
+    }
+
+    /// The uploaded sounds some chat, topic or kind of chat has.
+    #[must_use]
+    pub fn ringtones(&self) -> BTreeSet<u64> {
+        self.defaults
+            .iter()
+            .chain(self.peers.values())
+            .chain(self.topics.values())
+            .filter_map(PeerNotifySettings::sound)
+            .map(|sound| sound.id)
+            .filter(|&id| id != 0)
+            .collect()
+    }
+
     /// Returns whether `peer_id`'s mute state is unknown (`muteUnknown(peer)`).
     #[must_use]
     pub fn mute_unknown(&self, peer_id: PeerId) -> bool {
@@ -1227,6 +1246,17 @@ pub struct AccountUnreadEntry {
 }
 
 impl AccountUnreadEntry {
+    /// The account's part of the number on the tray and the taskbar, where mentions add nothing
+    /// (`Data::Session::unreadBadge`). The list of accounts has [`Self::compute_badge`].
+    #[must_use]
+    pub fn app_badge(self) -> UnreadBadgeResult {
+        let (all, messages) = (self.include_muted_counter, self.count_unread_messages);
+        UnreadBadgeResult {
+            count: compute_unread_badge(self.state, all, messages),
+            muted: compute_unread_badge_muted(self.state, all, messages),
+        }
+    }
+
     /// Computes the individual account's unread badge using its own counting preferences.
     #[must_use]
     pub fn compute_badge(self) -> UnreadBadgeResult {
@@ -1257,7 +1287,7 @@ pub fn aggregate_account_badges_per_account(
     let mut total_count = 0u32;
     let mut any_unmuted = false;
     for entry in accounts {
-        let badge = entry.compute_badge();
+        let badge = entry.app_badge();
         total_count = total_count.saturating_add(badge.count);
         if badge.count > 0 && !badge.muted {
             any_unmuted = true;

@@ -1,56 +1,57 @@
-//! Privacy and Security settings section, `EditPrivacyBox`, Blocked Users, and Account TTL.
+//! Privacy and Security settings section, with the boxes of the account's self-destruction and of
+//! the saved payment info. The boxes of the rules are in [`super::privacy_box`].
 //!
-//! Port origin: `Telegram/SourceFiles/settings/sections/settings_privacy_security.cpp`,
-//! `Telegram/SourceFiles/boxes/edit_privacy_box.cpp`,
-//! `Telegram/SourceFiles/settings/sections/settings_blocked_peers.cpp`,
-//! `Telegram/SourceFiles/settings/sections/settings_global_ttl.cpp`, and
+//! Port origin: `Telegram/SourceFiles/settings/sections/settings_privacy_security.cpp` and
 //! `Telegram/SourceFiles/boxes/self_destruction_box.cpp`.
 
-use egui::{CornerRadius, Stroke, Ui};
+use egui::{Context, Ui};
 use tg_lang::tr;
-use tg_ui::fonts::font_id_from_style;
-use tg_ui::stand_in::{Colors, RoundButtonStyle};
+use tg_ui::stand_in::Colors;
 use tg_ui::tg_style::st;
-use tg_ui::widgets::buttons::RoundButton;
 
 use super::backend::{
-    ACCOUNT_TTL_OPTIONS, GLOBAL_TTL_OPTIONS_SECS, GlobalPrivacySettings, PeerRef, PrivacyKey,
-    PrivacyOption, PrivacyRule, SettingsBackend, SettingsQueue, SettingsRead,
+    ACCOUNT_TTL_OPTIONS, GlobalPrivacySettings, PrivacyKey, PrivacyOption, PrivacyRule,
+    SettingsBackend, SettingsQueue, SettingsRead,
 };
+use super::boxes::{self, BoxButton, Pressed, SettingsBox};
+use super::people::PeoplePicker;
+use super::privacy_box::{self, RuleExtras, WhoWrites};
 use super::refused;
 use super::strings;
 use super::widgets::{
-    SETTINGS_LIST_SKIP, SettingsIconKind, settings_card, settings_checkbox_row, settings_divider,
+    SETTINGS_LIST_SKIP, SettingsIconKind, settings_checkbox_row, settings_divider,
     settings_divider_text, settings_radio_row, settings_row, settings_section_divider,
     settings_toggle_row, subsection_title,
 };
-use super::work::{self, CARD, Page, PageWork, Task, asking_button, lock_fields};
+use super::work::{self, CARD, Page, PageWork, Task};
 
-/// Blocking or unblocking one person.
-const BLOCK: &str = "block";
-
-/// Active sub-editor box inside Privacy & Security.
+/// The box over the page "Privacy and Security".
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PrivacyEditor {
-    /// No sub-editor open.
+    /// No box.
     #[default]
     None,
     /// Editing a specific [`PrivacyKey`] (`EditPrivacyBox`).
     EditRule {
         key: PrivacyKey,
         draft: PrivacyRule,
+        /// The list of exceptions that is chosen in a box over this one.
         editing_exceptions: Option<ExceptionKind>,
     },
-    /// Viewing and managing blocked users.
-    BlockedUsers,
+    /// Who may write (`EditMessagesPrivacyBox`).
+    Messages {
+        who: WhoWrites,
+        /// The price of a message in Stars.
+        stars: i64,
+    },
     /// Selecting account self-destruction TTL (`SelfDestructionBox`).
     AccountTtl { selected_days: i32 },
-    /// Selecting global auto-delete timer (`settings_global_ttl.cpp`).
-    GlobalTtl { selected_secs: i32 },
     /// Clearing saved payment & shipping info (`ClearPaymentInfoBox`).
     ClearPaymentInfo {
         clear_shipping: bool,
         clear_credentials: bool,
+        /// The second question is shown.
+        sure: bool,
     },
 }
 
@@ -63,21 +64,43 @@ pub enum ExceptionKind {
     NeverAllow,
 }
 
+/// A box under the open one.
+#[derive(Debug, Clone)]
+pub(super) struct UnderBox {
+    editor: PrivacyEditor,
+    rule_before: Option<(PrivacyKey, PrivacyRule)>,
+    extras: RuleExtras,
+}
+
 /// Persistent UI state for the Privacy and Security section.
 #[derive(Debug, Clone)]
 pub struct PrivacyState {
-    /// Active inline modal/card editor.
+    /// The open box.
     pub editor: PrivacyEditor,
     /// Current state of `"Suggest frequent contacts"` (`contacts.toggleTopPeers`).
     pub top_peers_enabled: bool,
-    /// Why the open card was not saved.
+    /// Why the open box was not saved.
     pub error: Option<String>,
-    /// The rule of the open card as the account had it when it was opened.
-    rule_before: Option<(PrivacyKey, PrivacyRule)>,
+    /// The warning about hiding one's last seen time was read (`Core::Settings`).
+    pub last_seen_warning_seen: bool,
+    /// The rule of the open box as the account had it when it was opened.
+    pub(super) rule_before: Option<(PrivacyKey, PrivacyRule)>,
+    /// What the open box changes besides its rule.
+    pub(super) extras: RuleExtras,
+    /// The list of people over the open box.
+    pub(super) picker: Option<PeoplePicker>,
+    /// The boxes under the open one.
+    pub(super) under: Vec<UnderBox>,
+    /// The question of [`Self::last_seen_warning_seen`] is shown.
+    pub(super) asks_last_seen: bool,
+    /// The row of the open box a link leads to, and since when it is shown.
+    pub(super) mark: Option<(String, f64)>,
+    /// The place of a link that is not opened yet.
+    link: Option<String>,
     /// Switches as they were clicked, until the server answered, each with a number.
     clicked: Vec<(i64, GlobalSwitch)>,
     last_click: i64,
-    work: PageWork<Self>,
+    pub(super) work: PageWork<Self>,
 }
 
 impl Default for PrivacyState {
@@ -86,7 +109,14 @@ impl Default for PrivacyState {
             editor: PrivacyEditor::None,
             top_peers_enabled: true,
             error: None,
+            last_seen_warning_seen: true,
             rule_before: None,
+            extras: RuleExtras::default(),
+            picker: None,
+            under: Vec::new(),
+            asks_last_seen: false,
+            mark: None,
+            link: None,
             clicked: Vec::new(),
             last_click: 0,
             work: PageWork::default(),
@@ -99,22 +129,14 @@ impl Default for PrivacyState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GlobalSwitch {
     ArchiveAndMuteNew(bool),
-    HideReadTime(bool),
-    RequirePremium(bool),
-    PaidStars(i64),
     Sensitive(bool),
-    AutoDelete(i32),
 }
 
 impl GlobalSwitch {
     const fn apply(self, settings: &mut GlobalPrivacySettings) {
         match self {
             Self::ArchiveAndMuteNew(on) => settings.archive_and_mute_new = on,
-            Self::HideReadTime(on) => settings.hide_read_time = on,
-            Self::RequirePremium(on) => settings.new_noncontact_peers_require_premium = on,
-            Self::PaidStars(stars) => settings.noncontact_peers_paid_stars = Some(stars),
             Self::Sensitive(on) => settings.disable_sensitive_content_filtering = on,
-            Self::AutoDelete(seconds) => settings.global_ttl_seconds = seconds,
         }
     }
 
@@ -137,10 +159,19 @@ impl Page for PrivacyState {
 }
 
 impl PrivacyState {
-    /// Shows another card, or none. What the one before saves goes on.
-    fn open(&mut self, editor: PrivacyEditor) {
+    /// Shows another box, or none. What the one before saves goes on.
+    pub(super) fn open(&mut self, editor: PrivacyEditor) {
+        self.under.clear();
+        self.show_box(editor);
+    }
+
+    fn show_box(&mut self, editor: PrivacyEditor) {
         self.work.forget(CARD);
         self.error = None;
+        self.extras = RuleExtras::default();
+        self.picker = None;
+        self.asks_last_seen = false;
+        self.mark = None;
         self.rule_before = match &editor {
             PrivacyEditor::EditRule { key, draft, .. } => Some((*key, draft.clone())),
             _ => None,
@@ -148,9 +179,142 @@ impl PrivacyState {
         self.editor = editor;
     }
 
+    /// Shows the rule of `key` over the open box.
+    pub(super) fn open_over(&mut self, key: PrivacyKey, backend: &dyn SettingsBackend) {
+        let under = UnderBox {
+            editor: std::mem::take(&mut self.editor),
+            rule_before: self.rule_before.take(),
+            extras: std::mem::take(&mut self.extras),
+        };
+        let mut boxes = std::mem::take(&mut self.under);
+        boxes.push(under);
+        self.open_rule(key, backend);
+        self.under = boxes;
+    }
+
+    /// Closes the open box; the one under it is shown again as it was.
+    pub(super) fn close(&mut self) {
+        let under = self.under.pop();
+        self.show_box(PrivacyEditor::None);
+        if let Some(under) = under {
+            self.swap_box(under);
+        }
+    }
+
+    /// Puts another box in the place of the open one, which is returned.
+    pub(super) fn swap_box(&mut self, other: UnderBox) -> UnderBox {
+        UnderBox {
+            editor: std::mem::replace(&mut self.editor, other.editor),
+            rule_before: std::mem::replace(&mut self.rule_before, other.rule_before),
+            extras: std::mem::replace(&mut self.extras, other.extras),
+        }
+    }
+
+    /// Opens the list of exceptions over the box of a rule.
+    pub(super) fn pick_exceptions(&mut self, kind: ExceptionKind) {
+        self.picker = None;
+        if let PrivacyEditor::EditRule {
+            editing_exceptions, ..
+        } = &mut self.editor
+        {
+            *editing_exceptions = Some(kind);
+        }
+    }
+
+    /// Opens what a link `tg://settings/privacy/…` leads to, once it is known.
+    pub fn follow_link(&mut self, path: &str) {
+        let path = path.strip_prefix("privacy/").unwrap_or(path);
+        self.link = Some(path.to_owned());
+    }
+
+    fn open_link(&mut self, ctx: &Context, backend: &dyn SettingsBackend, out: &mut PrivacyOutput) {
+        let Some(link) = self.link.clone() else {
+            return;
+        };
+        let (mut place, mut row) = link.split_once('/').unwrap_or((&link, ""));
+        let mut over = None;
+        if let ("calls", Some(rest)) = (place, row.strip_prefix("p2p")) {
+            over = Some(PrivacyKey::CallsPeer2Peer);
+            row = rest.trim_start_matches('/');
+        } else if place == "phone_privacy" {
+            place = "phone-number";
+        }
+        let mut reads = Vec::new();
+        let key = match place {
+            "phone-number" => Some(PrivacyKey::PhoneNumber),
+            "last-seen" => Some(PrivacyKey::LastSeen),
+            "profile-photos" => Some(PrivacyKey::ProfilePhoto),
+            "bio" => Some(PrivacyKey::About),
+            "gifts" => Some(PrivacyKey::GiftsAutoSave),
+            "birthday" => Some(PrivacyKey::Birthday),
+            "saved-music" => Some(PrivacyKey::SavedMusic),
+            "forwards" => Some(PrivacyKey::Forwards),
+            "calls" => Some(PrivacyKey::Calls),
+            "voice" => Some(PrivacyKey::VoiceMessages),
+            "invites" => Some(PrivacyKey::GroupsInvite),
+            _ => None,
+        };
+        reads.extend(key.into_iter().chain(over).map(SettingsRead::Privacy));
+        match place {
+            "messages" => reads.push(SettingsRead::GlobalPrivacy),
+            "self-destruct" => reads.push(SettingsRead::AccountTtl),
+            _ => {}
+        }
+        // The getters ask for what is not known.
+        let _ = (
+            backend.privacy_rules(),
+            backend.global_privacy(),
+            backend.account_ttl_days(),
+        );
+        let is_known = |read| work::missing(backend, read).is_none();
+        if !reads.into_iter().all(is_known) {
+            return;
+        }
+        self.link = None;
+        match (key, place, row) {
+            (Some(PrivacyKey::Birthday), _, "add") => out.open_birthday = true,
+            (Some(key), ..) => {
+                self.open_rule(key, backend);
+                if let Some(over) = over {
+                    self.open_over(over, backend);
+                }
+            }
+            (None, "messages", _) => self.open_messages(backend),
+            (None, "self-destruct", _) => self.open_account_ttl(backend),
+            (None, "data-settings", "clear-payment-info") => self.open_payment_info(),
+            _ => {}
+        }
+        if self.editor != PrivacyEditor::None && !row.is_empty() {
+            self.mark = Some((row.to_owned(), ctx.input(|i| i.time)));
+        }
+    }
+
+    fn open_account_ttl(&mut self, backend: &dyn SettingsBackend) {
+        // `SelfDestructionBox::gotCurrent`: the nearest of the choices.
+        let days = backend.account_ttl_days();
+        let near = ACCOUNT_TTL_OPTIONS.into_iter();
+        let selected_days = near.min_by_key(|there| (there - days).abs());
+        self.open(PrivacyEditor::AccountTtl {
+            selected_days: selected_days.unwrap_or(days),
+        });
+    }
+
+    fn open_payment_info(&mut self) {
+        self.open(PrivacyEditor::ClearPaymentInfo {
+            clear_shipping: true,
+            clear_credentials: true,
+            sure: false,
+        });
+    }
+
     /// A rule nobody touched in its card follows the account.
+    /// While its list of exceptions is open it stays: the list is of the rule as it was then.
     fn follow_rule(&mut self, now: &PrivacyRule) {
-        if let PrivacyEditor::EditRule { draft, .. } = &mut self.editor
+        if let PrivacyEditor::EditRule {
+            draft,
+            editing_exceptions: None,
+            ..
+        } = &mut self.editor
             && let Some((_, before)) = &mut self.rule_before
             && draft == before
             && before != now
@@ -160,30 +324,93 @@ impl PrivacyState {
         }
     }
 
-    /// Saves what was changed in the card of `key`: on top of what the account has by then, so that
+    /// Saves what was changed in the box of `key`: on top of what the account has by then, so that
     /// an exception made meanwhile stays.
-    fn save_rule(
+    pub(super) fn save_rule(
         &mut self,
         key: PrivacyKey,
         after: PrivacyRule,
         backend: &mut dyn SettingsBackend,
     ) {
-        let done = format!("{} updated", key.localized_title());
         let before = self.rule_before.clone().filter(|(of, _)| *of == key);
-        self.save_card(backend, done, move |backend| {
+        let mut extras = self.extras.clone();
+        extras.keep_shown(key, &after);
+        self.save_card(backend, move |backend| {
             let rule = match before {
                 Some((_, before)) => backend.privacy_rule(key).with_change(&before, &after),
                 None => after,
             };
-            backend.set_privacy_rule(key, rule)
+            backend.set_privacy_rule(key, rule)?;
+            extras.save(backend)
         });
     }
 
-    /// Saves what the open card shows.
+    /// Saves who may write and for how many Stars.
+    pub(super) fn save_messages(
+        &mut self,
+        who: WhoWrites,
+        stars: i64,
+        backend: &mut dyn SettingsBackend,
+    ) {
+        self.save_card(backend, move |backend| {
+            let mut settings = backend.global_privacy();
+            settings.new_noncontact_peers_require_premium = who == WhoWrites::Premium;
+            let price = if who == WhoWrites::Paid { stars } else { 0 };
+            settings.noncontact_peers_paid_stars = Some(price);
+            backend.set_global_privacy(settings)
+        });
+    }
+
+    /// Opens the list of people who write without a fee.
+    pub(super) fn open_free_list(&mut self, rule: PrivacyRule) {
+        self.error = None;
+        self.picker = Some(PeoplePicker::new(rule.always_allow.clone(), None));
+        self.rule_before = Some((PrivacyKey::NoPaidMessages, rule));
+    }
+
+    pub(super) fn close_free_list(&mut self) {
+        self.work.forget(CARD);
+        self.error = None;
+        self.picker = None;
+    }
+
+    pub(super) fn save_free_list(&mut self, chosen: Vec<i64>, backend: &mut dyn SettingsBackend) {
+        const KEY: PrivacyKey = PrivacyKey::NoPaidMessages;
+        let before = self.rule_before.clone().map(|(_, rule)| rule);
+        let before = before.unwrap_or_default();
+        // A rule for everybody has no list.
+        let option = match before.option {
+            PrivacyOption::Everybody => PrivacyOption::Nobody,
+            option => option,
+        };
+        let after = PrivacyRule {
+            option,
+            always_allow: chosen,
+            ..before.clone()
+        };
+        self.error = None;
+        work::save(
+            self,
+            backend,
+            SettingsQueue::Privacy,
+            CARD,
+            move |backend| {
+                let rule = backend.privacy_rule(KEY).with_change(&before, &after);
+                backend.set_privacy_rule(KEY, rule)
+            },
+            |state, (), is_open| {
+                if is_open {
+                    state.close_free_list();
+                }
+                None
+            },
+        );
+    }
+
+    /// Saves what the open box shows. Telegram Desktop tells nothing: the row shows the new value.
     fn save_card(
         &mut self,
         backend: &mut dyn SettingsBackend,
-        done: String,
         ask: impl FnOnce(&mut dyn SettingsBackend) -> Result<(), String> + Send + 'static,
     ) {
         self.error = None;
@@ -195,9 +422,9 @@ impl PrivacyState {
             ask,
             |state, (), is_open| {
                 if is_open {
-                    state.open(PrivacyEditor::None);
+                    state.close();
                 }
-                Some(done)
+                None
             },
         );
     }
@@ -217,32 +444,6 @@ impl PrivacyState {
             move |_, answer, _| refused("account.setGlobalPrivacySettings", answer),
         );
     }
-
-    /// Blocks or unblocks someone; until the answer their button does nothing.
-    fn block(&mut self, peer: &PeerRef, block: bool, backend: &mut dyn SettingsBackend) {
-        let id = peer.id;
-        let (site, done) = if block {
-            let verb = tr::lng_blocked_list_confirm_ok();
-            ("contacts.block", format!("{verb}: {}", peer.name))
-        } else {
-            let verb = tr::lng_blocked_list_unblock();
-            ("contacts.unblock", format!("{verb}: {}", peer.name))
-        };
-        work::ask(
-            self,
-            backend,
-            SettingsQueue::Person(id),
-            (BLOCK, id),
-            move |backend| {
-                if block {
-                    backend.block_peer(id)
-                } else {
-                    backend.unblock_peer(id)
-                }
-            },
-            move |_, answer, _| refused(site, answer).or(Some(done)),
-        );
-    }
 }
 
 /// Navigation/event outputs from [`render_privacy_section`].
@@ -258,6 +459,14 @@ pub struct PrivacyOutput {
     pub open_active_sessions: bool,
     /// Open Connected Websites section (`settings_websites.cpp`).
     pub open_connected_websites: bool,
+    /// Open the page of the blocked people (`settings_blocked_peers.cpp`).
+    pub open_blocked: bool,
+    /// Open "Auto-Delete Messages" (`settings_global_ttl.cpp`).
+    pub open_auto_delete: bool,
+    /// Open Telegram Premium.
+    pub open_premium: bool,
+    /// Open the box of the own birthday.
+    pub open_birthday: bool,
     /// Emitted when the user toggles `"Suggest frequent contacts"` (`contacts.toggleTopPeers`).
     pub toggled_top_peers: Option<bool>,
     /// Optional toast feedback.
@@ -331,7 +540,7 @@ fn privacy_row_title(key: PrivacyKey) -> String {
         PrivacyKey::Forwards => tr::lng_settings_forwards_privacy(),
         PrivacyKey::Calls => tr::lng_settings_calls(),
         PrivacyKey::VoiceMessages => tr::lng_settings_voices_privacy(),
-        PrivacyKey::Birthday => strings::BIRTHDAY_PRIVACY_TITLE.to_owned(),
+        PrivacyKey::Birthday => tr::lng_settings_birthday_privacy(),
         PrivacyKey::GiftsAutoSave => tr::lng_settings_gifts_privacy(),
         PrivacyKey::About => tr::lng_settings_bio_privacy(),
         PrivacyKey::SavedMusic => tr::lng_settings_saved_music_privacy(),
@@ -340,16 +549,24 @@ fn privacy_row_title(key: PrivacyKey) -> String {
     }
 }
 
-/// Row value label: localized option ("Everybody", "My contacts", "Nobody") plus the
-/// exception counts tdesktop appends (`"Everybody (-2, +1)"`).
-fn privacy_row_summary(rule: &PrivacyRule, key: PrivacyKey) -> String {
-    let base = rule.option.localized_label_for(key);
+/// The value of the row of `key` (`PrivacyBase`, `PrivacyString`): `"Everybody (-2, +1)"`.
+pub(super) fn row_summary(key: PrivacyKey, backend: &dyn SettingsBackend) -> String {
+    use super::backend::PrivacyOption::{Contacts, Everybody, Nobody};
+    let rule = backend.privacy_rule(key);
+    let base = match rule.option {
+        Everybody if rule.never_miniapps => tr::lng_edit_privacy_no_miniapps(),
+        Contacts if rule.always_premiums => tr::lng_edit_privacy_contacts_and_premium(),
+        Contacts if rule.always_miniapps => tr::lng_edit_privacy_contacts_and_miniapps(),
+        Nobody if rule.always_premiums => tr::lng_edit_privacy_premium(),
+        Nobody if rule.always_miniapps => tr::lng_edit_privacy_miniapps(),
+        option => option.localized_label_for(key),
+    };
     let mut parts = Vec::new();
-    if !rule.never_allow.is_empty() {
-        parts.push(format!("-{}", rule.never_allow.len()));
-    }
-    if !rule.always_allow.is_empty() {
-        parts.push(format!("+{}", rule.always_allow.len()));
+    for (sign, peers) in [('-', &rule.never_allow), ('+', &rule.always_allow)] {
+        let count = backend.count_users(peers);
+        if count > 0 {
+            parts.push(format!("{sign}{count}"));
+        }
     }
     if parts.is_empty() {
         base
@@ -429,9 +646,7 @@ pub fn render_privacy_section(
     .clicked()
         && global_missing.is_none()
     {
-        state.open(PrivacyEditor::GlobalTtl {
-            selected_secs: global_priv.global_ttl_seconds,
-        });
+        out.open_auto_delete = true;
     }
 
     let passcode_label = if has_local_passcode {
@@ -501,7 +716,7 @@ pub fn render_privacy_section(
     )
     .clicked()
     {
-        state.open(PrivacyEditor::BlockedUsers);
+        out.open_blocked = true;
     }
 
     let websites_count = backend.web_authorizations().len();
@@ -523,7 +738,9 @@ pub fn render_privacy_section(
         }
     }
 
-    let sessions_count = backend.active_sessions().len();
+    // `Authorizations::total`: without those that have no password.
+    let sessions = backend.active_sessions();
+    let sessions_count = sessions.iter().filter(|s| !s.incomplete).count();
     let sessions_label = if backend.settings_read_failed(SettingsRead::ActiveSessions) {
         strings::READ_FAILED.to_owned()
     } else if sessions_count == 0 {
@@ -546,15 +763,6 @@ pub fn render_privacy_section(
         out.open_active_sessions = true;
     }
 
-    // Render active editor immediately under Security if it's a Security editor.
-    if matches!(
-        state.editor,
-        PrivacyEditor::BlockedUsers | PrivacyEditor::GlobalTtl { .. }
-    ) {
-        ui.add_space(6.0);
-        render_privacy_editor(ui, state, backend, colors, &mut out);
-    }
-
     ui.add_space(SETTINGS_LIST_SKIP);
     settings_divider_text(ui, &tr::lng_settings_sessions_about(), colors);
 
@@ -571,51 +779,37 @@ pub fn render_privacy_section(
     } else {
         tr::lng_edit_privacy_everyone()
     };
+    let mut opened = None;
     for row in PRIVACY_ROWS {
-        let (key_title, summary, key) = match row {
+        let (title, summary, is_known) = match row {
             PrivacyRow::Key(key) => {
-                let rule = rules.get(&key).cloned().unwrap_or_default();
                 // A rule the server has not told is not shown, and cannot be changed.
                 let missing = work::missing(backend, SettingsRead::Privacy(key));
-                let known = missing.is_none().then_some(key);
-                let summary = missing.unwrap_or_else(|| privacy_row_summary(&rule, key));
-                (privacy_row_title(key), summary, known)
+                let is_known = missing.is_none();
+                let summary = missing.unwrap_or_else(|| row_summary(key, backend));
+                (privacy_row_title(key), summary, is_known)
             }
             PrivacyRow::Messages => (
                 tr::lng_settings_messages_privacy(),
                 messages_label.clone(),
-                None,
+                global_missing.is_none(),
             ),
         };
-        let clicked = settings_row(
-            ui,
-            &key_title,
-            None,
-            Some(&summary),
-            None,
-            false,
-            false,
-            colors,
-        )
-        .clicked();
-        let is_open = |editor: &PrivacyEditor| matches!(editor, PrivacyEditor::EditRule { key: of, .. } if Some(*of) == key);
-        if let (true, Some(rule)) = (is_open(&state.editor), key.and_then(|key| rules.get(&key))) {
-            state.follow_rule(rule);
-        }
-        // The card that is being saved shows what is not saved yet: a click does not take it away.
-        let is_saved_now = is_open(&state.editor) && state.work.is_busy(CARD);
-        if let (true, Some(key)) = (clicked && !is_saved_now, key) {
-            state.open(PrivacyEditor::EditRule {
-                key,
-                draft: rules.get(&key).cloned().unwrap_or_default(),
-                editing_exceptions: None,
-            });
+        let clicked =
+            settings_row(ui, &title, None, Some(&summary), None, false, false, colors).clicked();
+        if clicked && is_known {
+            opened = Some(row);
         }
     }
-
-    if matches!(state.editor, PrivacyEditor::EditRule { .. }) {
-        ui.add_space(6.0);
-        render_privacy_editor(ui, state, backend, colors, &mut out);
+    if let PrivacyEditor::EditRule { key, .. } = &state.editor
+        && let Some(rule) = rules.get(key)
+    {
+        state.follow_rule(rule);
+    }
+    match opened {
+        Some(PrivacyRow::Key(key)) => state.open_rule(key, backend),
+        Some(PrivacyRow::Messages) => state.open_messages(backend),
+        None => {}
     }
 
     ui.add_space(st::settings_privacy_security_padding.scaled() as f32);
@@ -623,7 +817,7 @@ pub fn render_privacy_section(
     ui.add_space(SETTINGS_LIST_SKIP);
 
     // 3. New Chats / Archive & Sensitive Content.
-    subsection_title(ui, strings::NEW_CHATS_UNKNOWN_TITLE, colors);
+    subsection_title(ui, &tr::lng_settings_new_unknown(), colors);
     // Until the server has told the state of these switches, they do nothing.
     let global_known = global_missing.is_none();
     if let Some(text) = &global_missing {
@@ -632,8 +826,8 @@ pub fn render_privacy_section(
     let mut switched = None;
     if settings_toggle_row(
         ui,
-        strings::ARCHIVE_AND_MUTE_TITLE,
-        Some(strings::ARCHIVE_AND_MUTE_SUBTITLE),
+        &tr::lng_settings_auto_archive(),
+        Some(&tr::lng_settings_auto_archive_about()),
         None,
         &mut global_priv.archive_and_mute_new,
         global_known,
@@ -643,50 +837,6 @@ pub fn render_privacy_section(
             global_priv.archive_and_mute_new,
         ));
     }
-    if settings_toggle_row(
-        ui,
-        strings::HIDE_READ_TIME_TITLE,
-        Some(strings::HIDE_READ_TIME_SUBTITLE),
-        None,
-        &mut global_priv.hide_read_time,
-        global_known,
-        colors,
-    ) {
-        switched = Some(GlobalSwitch::HideReadTime(global_priv.hide_read_time));
-    }
-    if settings_toggle_row(
-        ui,
-        "Require Premium for new non-contact chats",
-        Some("Only contacts and Telegram Premium users can start new private chats with you."),
-        None,
-        &mut global_priv.new_noncontact_peers_require_premium,
-        global_known,
-        colors,
-    ) {
-        switched = Some(GlobalSwitch::RequirePremium(
-            global_priv.new_noncontact_peers_require_premium,
-        ));
-    }
-    let mut paid_enabled = global_priv.noncontact_peers_paid_stars.unwrap_or(0) > 0;
-    let paid_subtitle = match global_priv.noncontact_peers_paid_stars {
-        Some(stars) if stars > 0 => {
-            format!("Charging {stars} Stars per message from non-contacts.")
-        }
-        _ => "Require Telegram Stars for messages from users who are not your contacts.".to_owned(),
-    };
-    if settings_toggle_row(
-        ui,
-        "Charge Stars for messages from non-contacts",
-        Some(&paid_subtitle),
-        None,
-        &mut paid_enabled,
-        global_known,
-        colors,
-    ) {
-        let stars = if paid_enabled { 10 } else { 0 };
-        switched = Some(GlobalSwitch::PaidStars(stars));
-    }
-
     settings_divider(ui, None, colors);
 
     subsection_title(ui, &tr::lng_settings_sensitive_title(), colors);
@@ -751,7 +901,7 @@ pub fn render_privacy_section(
     let self_destruct_desc = tr::lng_self_destruct_description();
     if settings_row(
         ui,
-        strings::IF_AWAY_FOR_TITLE,
+        &tr::lng_settings_destroy_if(),
         Some(&self_destruct_desc),
         Some(&account_ttl_str),
         None,
@@ -762,9 +912,7 @@ pub fn render_privacy_section(
     .clicked()
         && !account_ttl_loading
     {
-        state.open(PrivacyEditor::AccountTtl {
-            selected_days: account_ttl,
-        });
+        state.open_account_ttl(backend);
     }
 
     let clear_payment_lbl = tr::lng_settings_clear_payment_info();
@@ -780,473 +928,116 @@ pub fn render_privacy_section(
     )
     .clicked()
     {
-        state.open(PrivacyEditor::ClearPaymentInfo {
-            clear_shipping: true,
-            clear_credentials: true,
-        });
+        state.open_payment_info();
     }
 
-    if matches!(
-        state.editor,
-        PrivacyEditor::AccountTtl { .. } | PrivacyEditor::ClearPaymentInfo { .. }
-    ) {
-        ui.add_space(6.0);
-        render_privacy_editor(ui, state, backend, colors, &mut out);
-    }
+    let ctx = ui.ctx().clone();
+    state.open_link(&ctx, backend, &mut out);
+    privacy_box::show(&ctx, state, backend, colors, &mut out);
+    show_other_box(&ctx, state, backend, colors, &mut out);
 
     ui.add_space(16.0);
     out.toast = out.toast.or_else(|| work::take_note(state, backend));
     out
 }
 
-/// What a click in the open card does after it was drawn.
-enum CardClick {
-    Close,
-    Rule(PrivacyKey, PrivacyRule),
-    AutoDelete(i32),
-    Block(PeerRef, bool),
-}
-
-fn render_card_error(ui: &mut Ui, error: Option<&str>, colors: &dyn Colors) {
-    if let Some(text) = error {
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(text)
-                .font(font_id_from_style(st::normal_font))
-                .color(colors.color("boxTextFgError")),
-        );
-    }
-}
-
-fn render_privacy_editor(
-    ui: &mut Ui,
+/// The boxes that are about no rule.
+fn show_other_box(
+    ctx: &Context,
     state: &mut PrivacyState,
     backend: &mut dyn SettingsBackend,
     colors: &dyn Colors,
     out: &mut PrivacyOutput,
 ) {
-    let mut click = None;
-    let contacts = backend.contacts();
-    let busy = state.work.is_busy(CARD);
-    let error = state.error.clone();
-
-    settings_card(ui, colors, |ui| match &mut state.editor {
-        PrivacyEditor::None => {}
-        PrivacyEditor::EditRule {
-            key,
-            draft,
-            editing_exceptions,
-        } => {
-            ui.label(
-                egui::RichText::new(key.localized_title())
-                    .font(font_id_from_style(st::box_title_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(key.localized_question())
-                    .font(font_id_from_style(st::semibold_font))
-                    .color(colors.color("windowActiveTextFg")),
-            );
-            ui.add_space(4.0);
-
-            ui.scope(|ui| {
-                lock_fields(ui, busy);
-                // Forwarded Messages live preview card matching `ForwardsPrivacyController::setupAboveWidget`.
-                if *key == PrivacyKey::Forwards {
-                    let sender_line = match draft.option {
-                        PrivacyOption::Everybody => strings::FORWARDS_PREVIEW_EVERYBODY,
-                        PrivacyOption::Contacts => strings::FORWARDS_PREVIEW_CONTACTS,
-                        PrivacyOption::Nobody => strings::FORWARDS_PREVIEW_NOBODY,
-                    };
-                    egui::Frame::NONE
-                        .fill(colors.color("msgOutBg"))
-                        .stroke(Stroke::new(1.0, colors.color("shadowFg")))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(sender_line)
-                                    .font(font_id_from_style(st::semibold_font))
-                                    .color(colors.color("windowActiveTextFg")),
-                            );
-                            ui.label(
-                                egui::RichText::new(strings::FORWARDS_PREVIEW_SAMPLE)
-                                    .font(font_id_from_style(st::normal_font))
-                                    .color(colors.color("windowFg")),
-                            );
-                        });
-                    ui.add_space(6.0);
-                }
-
-                settings_radio_row(
-                    ui,
-                    &mut draft.option,
-                    PrivacyOption::Everybody,
-                    &PrivacyOption::Everybody.localized_label_for(*key),
-                    true,
-                    colors,
-                );
-                settings_radio_row(
-                    ui,
-                    &mut draft.option,
-                    PrivacyOption::Contacts,
-                    &PrivacyOption::Contacts.localized_label_for(*key),
-                    true,
-                    colors,
-                );
-                if key.allows_nobody() {
-                    settings_radio_row(
-                        ui,
-                        &mut draft.option,
-                        PrivacyOption::Nobody,
-                        &PrivacyOption::Nobody.localized_label_for(*key),
-                        true,
-                        colors,
-                    );
-                }
-
-                // Exceptions rows (`Always Allow` / `Never Allow`).
-                if key.supports_exceptions() {
-                    ui.add_space(6.0);
-                    if draft.option != PrivacyOption::Everybody {
-                        let count_str = if draft.always_allow.is_empty() {
-                            tr::lng_edit_privacy_exceptions_add()
-                        } else {
-                            tr::lng_edit_privacy_exceptions_count(draft.always_allow.len() as i64)
-                        };
-                        let always_lbl = tr::lng_edit_privacy_groups_always_empty();
-                        if settings_row(
-                            ui,
-                            &always_lbl,
-                            None,
-                            Some(&count_str),
-                            None,
-                            false,
-                            true,
-                            colors,
-                        )
-                        .clicked()
-                        {
-                            *editing_exceptions =
-                                if *editing_exceptions == Some(ExceptionKind::AlwaysAllow) {
-                                    None
-                                } else {
-                                    Some(ExceptionKind::AlwaysAllow)
-                                };
-                        }
-                    }
-                    if draft.option != PrivacyOption::Nobody {
-                        let count_str = if draft.never_allow.is_empty() {
-                            tr::lng_edit_privacy_exceptions_add()
-                        } else {
-                            tr::lng_edit_privacy_exceptions_count(draft.never_allow.len() as i64)
-                        };
-                        let never_lbl = tr::lng_edit_privacy_groups_never_empty();
-                        if settings_row(
-                            ui,
-                            &never_lbl,
-                            None,
-                            Some(&count_str),
-                            None,
-                            false,
-                            true,
-                            colors,
-                        )
-                        .clicked()
-                        {
-                            *editing_exceptions =
-                                if *editing_exceptions == Some(ExceptionKind::NeverAllow) {
-                                    None
-                                } else {
-                                    Some(ExceptionKind::NeverAllow)
-                                };
-                        }
-                    }
-
-                    if let Some(exc_kind) = *editing_exceptions {
-                        ui.add_space(6.0);
-                        let heading = match exc_kind {
-                            ExceptionKind::AlwaysAllow => strings::SELECT_ALWAYS_ALLOW,
-                            ExceptionKind::NeverAllow => strings::SELECT_NEVER_ALLOW,
-                        };
-                        ui.label(
-                            egui::RichText::new(heading)
-                                .font(font_id_from_style(st::semibold_font))
-                                .color(colors.color("windowBoldFg")),
-                        );
-                        for peer in contacts.iter().filter(|c| !c.is_group_or_channel) {
-                            let target_list = match exc_kind {
-                                ExceptionKind::AlwaysAllow => &mut draft.always_allow,
-                                ExceptionKind::NeverAllow => &mut draft.never_allow,
-                            };
-                            let mut present = target_list.contains(&peer.id);
-                            if ui
-                                .checkbox(
-                                    &mut present,
-                                    format!("{} (@{})", peer.name, peer.username),
-                                )
-                                .changed()
-                            {
-                                if present {
-                                    target_list.push(peer.id);
-                                    // Remove from opposing exception list.
-                                    let opposite = match exc_kind {
-                                        ExceptionKind::AlwaysAllow => &mut draft.never_allow,
-                                        ExceptionKind::NeverAllow => &mut draft.always_allow,
-                                    };
-                                    opposite.retain(|&id| id != peer.id);
-                                } else {
-                                    target_list.retain(|&id| id != peer.id);
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(key.localized_description())
-                    .font(font_id_from_style(st::normal_font))
-                    .color(colors.color("windowSubTextFg")),
-            );
-            render_card_error(ui, error.as_deref(), colors);
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if asking_button(
-                    ui,
-                    &tr::lng_settings_save(),
-                    RoundButtonStyle::default_active(colors),
-                    busy,
-                    true,
-                    colors,
-                ) {
-                    click = Some(CardClick::Rule(*key, draft.clone()));
-                }
-                ui.add_space(8.0);
-                if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    click = Some(CardClick::Close);
-                }
-            });
-        }
-        PrivacyEditor::BlockedUsers => {
-            ui.label(
-                egui::RichText::new(tr::lng_blocked_list_title())
-                    .font(font_id_from_style(st::box_title_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.add_space(6.0);
-            let blocked = backend.blocked_users();
-            let missing = work::missing(backend, SettingsRead::BlockedUsers);
-            let blocked_known = missing.is_none();
-            if blocked.is_empty() {
-                ui.label(
-                    egui::RichText::new(missing.unwrap_or_else(tr::lng_blocked_list_empty_title))
-                        .font(font_id_from_style(st::normal_font))
-                        .color(colors.color("windowSubTextFg")),
-                );
-            } else {
-                let unblock_lbl = tr::lng_blocked_list_unblock();
-                for peer in &blocked {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{} (@{})", peer.name, peer.username))
-                                .font(font_id_from_style(st::normal_font))
-                                .color(colors.color("windowFg")),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let asks = state.work.is_busy((BLOCK, peer.id));
-                            let button = egui::Button::new(&unblock_lbl).small();
-                            if ui.add_enabled(!asks, button).clicked() {
-                                click = Some(CardClick::Block(peer.clone(), false));
-                            }
-                        });
-                    });
-                }
-            }
-
-            // Quick-block from unblocked user contacts.
-            let unblocked: Vec<_> = contacts
-                .iter()
-                .filter(|c| blocked_known && !c.is_group_or_channel)
-                .filter(|c| !blocked.iter().any(|b| b.id == c.id))
-                .collect();
-            if !unblocked.is_empty() {
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(strings::BLOCK_A_CONTACT)
-                        .font(font_id_from_style(st::semibold_font))
-                        .color(colors.color("windowSubTextFg")),
-                );
-                let block_verb = tr::lng_blocked_list_confirm_ok();
-                ui.horizontal_wrapped(|ui| {
-                    for peer in unblocked {
-                        let asks = state.work.is_busy((BLOCK, peer.id));
-                        let label = format!("{block_verb} {}", peer.name);
-                        if ui
-                            .add_enabled(!asks, egui::Button::new(label).small())
-                            .clicked()
-                        {
-                            click = Some(CardClick::Block(peer.clone(), true));
-                        }
-                    }
-                });
-            }
-
-            ui.add_space(10.0);
-            if RoundButton::new(&tr::lng_close(), RoundButtonStyle::default_light(colors))
-                .show(ui)
-                .clicked()
-            {
-                click = Some(CardClick::Close);
-            }
-        }
+    match &mut state.editor {
         PrivacyEditor::AccountTtl { selected_days } => {
-            ui.label(
-                egui::RichText::new(tr::lng_self_destruct_title())
-                    .font(font_id_from_style(st::box_title_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.add_space(6.0);
-            for &days in &ACCOUNT_TTL_OPTIONS {
-                settings_radio_row(
-                    ui,
-                    selected_days,
-                    days,
-                    &format_ttl_days(days),
-                    true,
-                    colors,
-                );
+            let title = tr::lng_self_destruct_title();
+            let about = tr::lng_self_destruct_description();
+            let options = &ACCOUNT_TTL_OPTIONS;
+            let id = "privacy_account_ttl";
+            match days_box(ctx, id, &title, &about, options, selected_days, colors) {
+                Pressed::Nothing => return,
+                Pressed::Button(0) => {
+                    let days = *selected_days;
+                    backend.set_account_ttl_days(days);
+                    out.toast = Some(format!("{title}: {}", format_ttl_days(days)));
+                }
+                _ => {}
             }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if RoundButton::new(
-                    &tr::lng_settings_save(),
-                    RoundButtonStyle::default_active(colors),
-                )
-                .show(ui)
-                .clicked()
-                {
-                    backend.set_account_ttl_days(*selected_days);
-                    out.toast = Some(format!(
-                        "{}: {}",
-                        tr::lng_self_destruct_title(),
-                        format_ttl_days(*selected_days)
-                    ));
-                    click = Some(CardClick::Close);
-                }
-                ui.add_space(8.0);
-                if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    click = Some(CardClick::Close);
-                }
-            });
-        }
-        PrivacyEditor::GlobalTtl { selected_secs } => {
-            ui.label(
-                egui::RichText::new(strings::AUTO_DELETE_NEW_CHATS_TITLE)
-                    .font(font_id_from_style(st::box_title_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.add_space(6.0);
-            for &secs in &GLOBAL_TTL_OPTIONS_SECS {
-                settings_radio_row(
-                    ui,
-                    selected_secs,
-                    secs,
-                    &format_global_ttl(secs),
-                    !busy,
-                    colors,
-                );
-            }
-            render_card_error(ui, error.as_deref(), colors);
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if asking_button(
-                    ui,
-                    &tr::lng_settings_save(),
-                    RoundButtonStyle::default_active(colors),
-                    busy,
-                    true,
-                    colors,
-                ) {
-                    click = Some(CardClick::AutoDelete(*selected_secs));
-                }
-                ui.add_space(8.0);
-                if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    click = Some(CardClick::Close);
-                }
-            });
+            state.close();
         }
         PrivacyEditor::ClearPaymentInfo {
             clear_shipping,
             clear_credentials,
+            sure,
         } => {
-            ui.label(
-                egui::RichText::new(tr::lng_settings_clear_payment_info())
-                    .font(font_id_from_style(st::box_title_font))
-                    .color(colors.color("windowBoldFg")),
-            );
-            ui.add_space(6.0);
-            settings_checkbox_row(
-                ui,
-                clear_shipping,
-                strings::PAYMENT_SHIPPING_INFO,
-                true,
+            // `ClearPaymentInfoBoxBuilder`: what to clear, then whether to.
+            let any = *clear_shipping || *clear_credentials;
+            let text = if *sure {
+                tr::lng_clear_payment_info_confirm()
+            } else {
+                tr::lng_clear_payment_info_sure()
+            };
+            let is_first = !*sure;
+            let pressed = boxes::confirm_box(
+                ctx,
+                "privacy_payment_info",
+                &tr::lng_clear_payment_info_title(),
+                &text,
+                BoxButton::attention(tr::lng_clear_payment_info_clear()).enabled(any),
+                |ui| {
+                    if is_first {
+                        ui.add_space(st::box_row_padding.left.scaled() as f32);
+                        let shipping = tr::lng_clear_payment_info_shipping();
+                        settings_checkbox_row(ui, clear_shipping, &shipping, true, colors);
+                        ui.add_space(st::box_row_padding.left.scaled() as f32);
+                        let payment = tr::lng_clear_payment_info_payment();
+                        settings_checkbox_row(ui, clear_credentials, &payment, true, colors);
+                    }
+                },
                 colors,
             );
-            settings_checkbox_row(
-                ui,
-                clear_credentials,
-                strings::PAYMENT_CREDENTIALS_INFO,
-                true,
-                colors,
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let any_selected = *clear_shipping || *clear_credentials;
-                if RoundButton::new(
-                    strings::PAYMENT_CLEAR_BUTTON,
-                    RoundButtonStyle::attention_box(colors),
-                )
-                .enabled(any_selected)
-                .show(ui)
-                .clicked()
-                {
+            match pressed {
+                Pressed::Nothing => {}
+                Pressed::Button(0) if is_first => *sure = true,
+                Pressed::Button(0) => {
                     backend.clear_payment_info(*clear_shipping, *clear_credentials);
-                    out.toast = Some(strings::PAYMENT_CLEARED_TOAST.to_owned());
-                    click = Some(CardClick::Close);
+                    state.close();
                 }
-                ui.add_space(8.0);
-                if RoundButton::new(&tr::lng_cancel(), RoundButtonStyle::default_light(colors))
-                    .show(ui)
-                    .clicked()
-                {
-                    click = Some(CardClick::Close);
-                }
-            });
+                // One step back: to the first question.
+                Pressed::Back if !is_first => *sure = false,
+                _ => state.close(),
+            }
         }
-    });
-
-    match click {
-        None => {}
-        Some(CardClick::Close) => state.open(PrivacyEditor::None),
-        Some(CardClick::Rule(key, rule)) => state.save_rule(key, rule, backend),
-        Some(CardClick::AutoDelete(seconds)) => {
-            let title = strings::AUTO_DELETE_MESSAGES_TITLE;
-            let done = format!("{title}: {}", format_global_ttl(seconds));
-            let switch = GlobalSwitch::AutoDelete(seconds);
-            state.save_card(backend, done, move |b| switch.save(b));
-        }
-        Some(CardClick::Block(peer, block)) => state.block(&peer, block, backend),
+        _ => {}
     }
+}
+
+/// `SelfDestructionBox`: a period out of `options`, saved with the first button.
+pub(super) fn days_box(
+    ctx: &Context,
+    id: &str,
+    title: &str,
+    about: &str,
+    options: &[i32],
+    selected: &mut i32,
+    colors: &dyn Colors,
+) -> Pressed {
+    SettingsBox::new(id, title)
+        .narrow()
+        .button(BoxButton::new(tr::lng_settings_save()))
+        .button(BoxButton::new(tr::lng_cancel()))
+        .show(
+            ctx,
+            colors,
+            |_| {},
+            |ui| {
+                boxes::box_text(ui, about, colors);
+                ui.add_space(st::box_medium_skip.scaled() as f32);
+                for &days in options {
+                    settings_radio_row(ui, selected, days, &format_ttl_days(days), true, colors);
+                }
+                ui.add_space(SETTINGS_LIST_SKIP);
+            },
+        )
 }

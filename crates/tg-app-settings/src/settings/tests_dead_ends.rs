@@ -68,7 +68,8 @@ fn default_for_calls_is_the_default_device_not_the_one_above() {
         inactive: false,
     }];
     settings.calls.open_picker = Some(super::calls::DevicePickerTarget::CallCapture);
-    h.step();
+    // The box is measured before it is shown.
+    h.run_steps(3);
     let label = tr::lng_settings_call_device_default();
     h.get_by_role_and_label(egui::accesskit::Role::RadioButton, &label)
         .click();

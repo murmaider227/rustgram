@@ -8,9 +8,9 @@ use tg_data::{
     BotVerifyDetails, CallId, CallsStatus, Channel, ChannelFlags, ChannelId, ChannelLocation, Chat,
     ChatAdminRights, ChatBannedRights, ChatFlags, ChatId, ChatRestrictionsInfo, ChatWallPaper,
     ChatWallPaperFile, CollectibleId, ColorCollectibleAccent, ContactStatus, DialogKey, DocumentId,
-    EmojiStatus, LastseenStatus, LoadedStatus, MsgId, PeerBarSettings, PeerCommon, PeerId,
-    PeerNotifySettings, PeerUpdateFlags, PhotoId, ProfileTab, ReactionId, Session, StarsRating,
-    UnavailableReason, User, UserFlags, UserId, UserStatusInput, Username,
+    EmojiStatus, LastseenStatus, LoadedStatus, MsgId, PeerBarSettings, PeerBusinessBot, PeerCommon,
+    PeerId, PeerNotifySettings, PeerUpdateFlags, PhotoId, ProfileTab, ReactionId, Session,
+    StarsRating, UnavailableReason, User, UserFlags, UserId, UserStatusInput, Username,
 };
 use tg_tl::{enums as tl_enums, types as tl_types};
 
@@ -582,6 +582,33 @@ fn bot_verification_from_tl(v: &tl_enums::BotVerification) -> BotVerifyDetails {
     }
 }
 
+fn peer_business_bot_from_tl(settings: &tl_enums::PeerSettings) -> Option<PeerBusinessBot> {
+    let tl_enums::PeerSettings::PeerSettings(s) = settings;
+    Some(PeerBusinessBot {
+        bot_id: UserId::from_tl(s.business_bot_id?),
+        manage_url: s.business_bot_manage_url.clone(),
+        can_reply: s.business_bot_can_reply,
+        paused: s.business_bot_paused,
+    })
+}
+
+/// What the bar above a chat shows (`PeerData::setBarSettings`).
+pub fn apply_tl_peer_settings(
+    session: &mut Session,
+    peer_id: PeerId,
+    settings: &tl_enums::PeerSettings,
+) {
+    let Some(peer) = session.peer_mut(peer_id) else {
+        return;
+    };
+    let common = peer.common_mut();
+    common.bar_settings = peer_bar_settings_from_tl(settings);
+    common.business_bot = peer_business_bot_from_tl(settings);
+    session
+        .changes()
+        .peer_updated(peer_id, PeerUpdateFlags::BAR_SETTINGS);
+}
+
 fn peer_bar_settings_from_tl(settings: &tl_enums::PeerSettings) -> PeerBarSettings {
     let tl_enums::PeerSettings::PeerSettings(s) = settings;
     let mut out = PeerBarSettings::empty();
@@ -1044,6 +1071,7 @@ pub fn apply_tl_user_full(session: &mut Session, tl_full: &tl_enums::UserFull) -
 
     let notify = peer_notify_settings_from_tl(&f.notify_settings);
     user.common.bar_settings = peer_bar_settings_from_tl(&f.settings);
+    user.common.business_bot = peer_business_bot_from_tl(&f.settings);
     user.common.messages_ttl = f.ttl_period.unwrap_or(0);
     user.common.theme_token = chat_theme_token_from_tl(f.theme.as_ref());
     user.common.wallpaper = f

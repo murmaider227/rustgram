@@ -206,6 +206,8 @@ pub struct NotifyPeerInfo {
     pub is_blocked: bool,
     /// Optional linked community channel ID.
     pub community_id: Option<PeerId>,
+    /// `true` for a group with topics or a community: the userpic is a rounded square.
+    pub is_rounded_square: bool,
 }
 
 /// Incoming events emitted by a [`NotifyBackend`] for [`crate::notifications::NotificationSystem`].
@@ -242,6 +244,8 @@ pub enum IncomingNotifyEvent {
         /// Deleted message ID.
         msg_id: MsgId,
     },
+    /// A new message was changed: what is told of it later is what it says now.
+    MessageEdited(Box<IncomingMessageNotification>),
 }
 
 /// Backend contract powering notification events, unread badges, mark-read, and quick-reply actions.
@@ -284,6 +288,12 @@ pub trait NotifyBackend: Send {
     /// Looks up peer avatar/title metadata for `peer_id`.
     fn peer_info(&self, peer_id: PeerId) -> Option<NotifyPeerInfo>;
 
+    /// [`Self::peer_info`] as account `session_id` knows the peer.
+    fn peer_info_in(&self, session_id: u64, peer_id: PeerId) -> Option<NotifyPeerInfo> {
+        let _ = session_id;
+        self.peer_info(peer_id)
+    }
+
     /// Returns the account label appended to titles when multiple accounts are signed in.
     fn account_name(&self, session_id: u64) -> Option<String> {
         let _ = session_id;
@@ -313,5 +323,12 @@ pub trait NotifyBackend: Send {
         now_unix: i64,
     ) {
         let _ = (session_id, store, now_unix);
+    }
+
+    /// The file of the uploaded sound `sound_id` of account `session_id`; `None` while it is not
+    /// here (`System::lookupSoundBytes`).
+    fn ringtone_bytes(&self, session_id: u64, sound_id: u64) -> Option<Vec<u8>> {
+        let _ = (session_id, sound_id);
+        None
     }
 }

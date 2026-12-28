@@ -1,7 +1,7 @@
 //! Lists to their end: topics, chats in Saved Messages, direct messages of a channel and shared
 //! media, against a server that cuts its pages by date and number as Telegram does.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -386,7 +386,8 @@ fn the_search_finds_topics_whose_page_is_not_here() {
 /// `updatePinnedForumTopics` with a topic that is not here, or without the order.
 #[test]
 fn pins_of_topics_that_are_not_here_load_the_list_again() {
-    for order in [Some(vec![5, 61]), None] {
+    // The order of the update is the one of the server's list, whichever of them comes first.
+    for order in [Some(vec![61, 5]), None] {
         let (rpc, live, server) = forum(topics(60));
         first_page(&live);
         for topic in server.topics.lock().unwrap().iter_mut() {
@@ -404,6 +405,50 @@ fn pins_of_topics_that_are_not_here_load_the_list_again() {
         to_the_end(&live, TOPICS());
         assert_eq!(shown_topics(&live).len(), 60);
     }
+}
+
+/// A page that was asked for before the topics are loaded again is older than the reload: it is not
+/// taken (`Forum::reloadTopics` cancels the running request).
+#[test]
+fn a_page_from_before_the_topics_are_loaded_again_is_not_taken() {
+    let (rpc, live, server) = forum(topics(60));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+    let (answers, asks, gates) = (server.clone(), Arc::clone(&asked), Arc::clone(&open));
+    rpc.set_handler(move |ctor, bytes| {
+        let answer = answers.answer(ctor, bytes);
+        if ctor == tl_fns::messages::GetForumTopics::CONSTRUCTOR_ID
+            && let Some(gate) = gates.get(asks.fetch_add(1, Ordering::SeqCst))
+        {
+            assert!(wait_until(|| gate.load(Ordering::SeqCst)));
+        }
+        answer
+    });
+    let known = || {
+        let session = live.runtime().session().blocking_read();
+        let forum = session.forum(DataPeerId(group().0));
+        forum.map_or((0, 0), |f| (f.next_page().0, f.topics.len()))
+    };
+
+    let _ = shown_topics(&live);
+    assert!(wait_until(|| asked.load(Ordering::SeqCst) == 1));
+    for topic in server.topics.lock().unwrap().iter_mut() {
+        topic.pinned = topic.id == 5 || topic.id == 61;
+    }
+    rpc.push_updates(tl_enums::Updates::UpdateShort(tl_types::UpdateShort {
+        update: tl_enums::Update::PinnedForumTopics(tl_types::UpdatePinnedForumTopics {
+            peer: tl_group(),
+            order: None,
+        }),
+        date: DATE,
+    }));
+    assert!(wait_until(|| known().0 == 1), "loaded again");
+    assert!(wait_until(|| asked.load(Ordering::SeqCst) == 2));
+    // The old answer comes first.
+    open[0].store(true, Ordering::SeqCst);
+    assert!(wait_until(|| known().1 > 0));
+    open[1].store(true, Ordering::SeqCst);
+    assert!(wait_until(|| first_page(&live)[..2] == [61, 5]));
 }
 
 fn own() -> PeerId {

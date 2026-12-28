@@ -710,6 +710,7 @@ impl MediaShowcaseScreenshotApp {
                     duration_secs: 12,
                     diameter_px: 200,
                     accent_rgb: ([0x35, 0x84, 0xE4], [0x1C, 0x71, 0xD8]),
+                    is_unread: false,
                 })),
                 service: None,
                 reply: None,

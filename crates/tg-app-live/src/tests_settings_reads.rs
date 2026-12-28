@@ -147,6 +147,44 @@ fn blocking_someone_while_the_list_loads_reloads_it() {
     );
 }
 
+/// The page of the blocked people searches in all of them, so all of them are read.
+#[test]
+fn all_blocked_people_are_read_and_not_only_the_first_hundred() {
+    use tg_tl::Deserializable;
+
+    let (rpc, live) = slow_server();
+    rpc.set_handler(move |ctor, body| {
+        if ctor != tl_fns::contacts::GetBlocked::CONSTRUCTOR_ID {
+            return None;
+        }
+        let request = tl_fns::contacts::GetBlocked::from_bytes(body).expect("request");
+        assert!(!request.my_stories_from);
+        let first = i64::from(request.offset);
+        let ids = 5001 + first..5001 + (first + i64::from(request.limit)).min(230);
+        let blocked = ids.clone().map(|user_id| {
+            tl_enums::PeerBlocked::PeerBlocked(tl_types::PeerBlocked {
+                peer_id: tl_enums::Peer::User(tl_types::PeerUser { user_id }),
+                date: 1,
+            })
+        });
+        let answer = tl_types::contacts::BlockedSlice {
+            count: 230,
+            blocked: blocked.collect(),
+            chats: Vec::new(),
+            users: ids
+                .map(|id| super::tests_reply_targets::tl_user(id, &format!("Person {id}")))
+                .collect(),
+        };
+        Some(tl_enums::contacts::Blocked::Slice(answer).to_bytes())
+    });
+    let _ = live.blocked_users();
+    assert!(live.wait_settings_reads(Duration::from_secs(10)));
+    let people = live.blocked_users();
+    assert_eq!(people.len(), 230);
+    assert_eq!(people[229].name, "Person 5230");
+    assert_eq!(rpc.calls::<tl_fns::contacts::GetBlocked>().len(), 3);
+}
+
 /// 100 people and then 20 in the answers about who does not see our stories.
 #[test]
 fn the_list_stories_are_hidden_from_is_the_one_of_the_server() {

@@ -437,6 +437,9 @@ fn a_message_with_a_link_preview_goes_out_in_the_background_and_in_order() {
                     thumb_rgb: None,
                     large_media: true,
                     above_text: true,
+                    photo: None,
+                    button: None,
+                    facts: Default::default(),
                 }),
                 clear_draft: true,
                 ..SendMessageExtended::default()

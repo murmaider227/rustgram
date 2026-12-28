@@ -15,6 +15,7 @@ pub mod config_loader;
 pub mod dc_options;
 pub mod error;
 pub mod file_loader;
+pub mod idle_sessions;
 pub mod keys_destroyer;
 pub mod message;
 mod qdatastream;

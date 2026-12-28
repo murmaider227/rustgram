@@ -33,6 +33,23 @@ pub enum RoundFloatEvent {
     Dismissed(FullMsgId),
     /// User double-clicked the floating player to jump to the original round video message.
     JumpToMessage(FullMsgId),
+    /// A click: the player of the chat, which plays the sound, pauses or goes on.
+    TogglePause(FullMsgId),
+}
+
+/// A picture for the circle from the player of the chat ([`RoundVideoFloat::follow`]).
+#[derive(Clone)]
+pub struct FollowedRound {
+    /// The message.
+    pub item: FullMsgId,
+    /// Its picture now, already round; the circle waits for the first one.
+    pub texture: Option<TextureHandle>,
+    /// How much was played.
+    pub progress: f32,
+    /// The sound is paused.
+    pub paused: bool,
+    /// The message is on screen: the circle hides.
+    pub on_screen: bool,
 }
 
 /// Floating circular round-video player (`Media::Player::Float` + `FloatController`).
@@ -42,6 +59,8 @@ pub struct RoundVideoFloat {
     texture: Option<TextureHandle>,
     paused: bool,
     active_item: Option<FullMsgId>,
+    /// The chat plays the message and gives its pictures: how much was played.
+    followed: Option<f32>,
     clock_start_ms: Option<i64>,
     paused_at_ms: i64,
     drag_origin_pos: Point,
@@ -62,6 +81,7 @@ impl RoundVideoFloat {
             texture: None,
             paused: false,
             active_item: None,
+            followed: None,
             clock_start_ms: None,
             paused_at_ms: 0,
             drag_origin_pos: Point::default(),
@@ -121,6 +141,25 @@ impl RoundVideoFloat {
         Ok(())
     }
 
+    /// Shows what the chat plays with sound, `None` when nothing does (`checkCurrent`). The circle
+    /// decodes nothing itself.
+    pub fn follow(&mut self, round: Option<FollowedRound>) {
+        let Some(round) = round else {
+            if self.followed.is_some() {
+                self.detach();
+            }
+            return;
+        };
+        self.reader = None;
+        self.active_item = Some(round.item);
+        self.followed = Some(round.progress);
+        self.paused = round.paused;
+        self.texture = round.texture;
+        self.controller.set_current_round_video(Some(round.item));
+        self.controller
+            .update_visibility(self.texture.is_some(), round.on_screen);
+    }
+
     /// Updates whether the original chat bubble is currently visible in the history viewport.
     pub fn set_history_item_visible(&mut self, visible_in_history: bool) {
         let ready = self.reader.is_some();
@@ -132,6 +171,7 @@ impl RoundVideoFloat {
         self.reader = None;
         self.texture = None;
         self.active_item = None;
+        self.followed = None;
         self.controller.detach();
     }
 
@@ -161,6 +201,7 @@ impl RoundVideoFloat {
             self.reader = None;
             self.texture = None;
             self.active_item = None;
+            self.followed = None;
         }
         Some(outcome)
     }
@@ -212,6 +253,7 @@ impl RoundVideoFloat {
         let progress = self.reader.as_ref().map_or(0.0, |r| {
             (r.frame_real_time_ms() as f32 / duration_ms as f32).clamp(0.0, 1.0)
         });
+        let progress = self.followed.unwrap_or(progress);
 
         let opacity = cur.opacity as f32;
         let area_pos = Pos2::new(
@@ -286,7 +328,10 @@ impl RoundVideoFloat {
                 {
                     event = Some(RoundFloatEvent::JumpToMessage(item));
                 } else if response.clicked() {
-                    self.toggle_pause(now_ms);
+                    match (self.followed, self.active_item) {
+                        (Some(_), Some(item)) => event = Some(RoundFloatEvent::TogglePause(item)),
+                        _ => self.toggle_pause(now_ms),
+                    }
                 }
 
                 if response.drag_started() {

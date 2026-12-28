@@ -161,6 +161,19 @@ fn capture_owner3_topbar_snapshots() {
     settle_layout(&mut h);
     save(&mut h, "tgb3183_group_menu");
 
+    // The menus with the rows of stories and of topics.
+    for (name, peer) in [
+        ("saved_messages_menu", session_peers::SELF),
+        ("topics_menu", session_peers::GROUP_CORE),
+    ] {
+        let mut h = build_wgpu_harness(AppTestState::main_workspace(), SIZE);
+        settle_layout(&mut h);
+        open_chat(&mut h, peer);
+        open_chat_menu(&mut h);
+        settle_layout(&mut h);
+        save(&mut h, name);
+    }
+
     // TGB-3184: a click on the chat title.
     let mut h = build_wgpu_harness(AppTestState::main_workspace(), SIZE);
     settle_layout(&mut h);

@@ -496,6 +496,8 @@ struct PendingNotification {
 #[derive(Debug, Clone)]
 struct PendingAlert {
     when_ms: i64,
+    /// The message it is for (`System::Alert::key`).
+    msg_id: MsgId,
     sound_id: u64,
     volume_pct: u8,
 }
@@ -706,10 +708,24 @@ impl NotificationSystem {
     /// Re-syncs every account store whose settings version moved. A new account starts with
     /// unknown defaults, so its notifications wait until the defaults are loaded. Returns `true`
     /// if any store changed.
-    pub fn sync_account_stores(&mut self, backend: &dyn NotifyBackend, now_unix: i64) -> bool {
+    pub fn sync_account_stores(
+        &mut self,
+        backend: &dyn NotifyBackend,
+        now_ms: i64,
+        now_unix: i64,
+    ) -> bool {
         let versions = backend.notify_settings_versions();
-        self.account_stores
-            .retain(|session_id, _| versions.iter().any(|(id, _)| id == session_id));
+        let gone: Vec<u64> = self
+            .account_stores
+            .keys()
+            .copied()
+            .filter(|session_id| versions.iter().all(|(id, _)| id != session_id))
+            .collect();
+        for session_id in gone {
+            // Logged out (`Session::~Session`): a click would lead into another account.
+            self.account_stores.remove(&session_id);
+            self.clear_from_session(session_id, now_ms);
+        }
         let mut synced = false;
         for (session_id, version) in versions {
             let entry = self.account_stores.entry(session_id);
@@ -1097,6 +1113,7 @@ impl NotificationSystem {
                             .or_default()
                             .push(PendingAlert {
                                 when_ms,
+                                msg_id: notif.msg_id,
                                 sound_id: sound.id,
                                 volume_pct: vol,
                             });
@@ -1141,10 +1158,17 @@ impl NotificationSystem {
             let _ = account.store.unmute_by_finished(now_unix);
         }
 
+        let locked = focus.passcode_locked || focus.screen_locked;
+        self.custom_popups.set_locked(locked, now_ms);
+
         // 2. Drain incoming backend events, then bring each account's mute view up to date
         // before judging them: a mute change that arrived before a message is always seen.
         let events = backend.poll_events();
-        let settings_synced = self.sync_account_stores(&*backend, now_unix);
+        let muted_before = self.muted_threads(now_unix);
+        let settings_synced = self.sync_account_stores(&*backend, now_ms, now_unix);
+        if settings_synced {
+            self.clear_newly_muted(&muted_before, now_ms, now_unix);
+        }
         if settings_synced && !self.setting_waiters.is_empty() {
             self.check_delayed(focus, now_ms, now_unix);
         }
@@ -1181,6 +1205,7 @@ impl NotificationSystem {
                 } => {
                     self.clear_from_item(session_id, peer_id, MsgId(0), msg_id, now_ms);
                 }
+                IncomingNotifyEvent::MessageEdited(now) => self.message_edited(&now),
             }
         }
 
@@ -1198,7 +1223,7 @@ impl NotificationSystem {
         let suppression = self.suppression.query(now_ms);
 
         // 5. Process due audio / flash alerts with per-peer 500ms rate limiting (`MINIMAL_ALERT_DELAY_MS`).
-        self.process_due_alerts(focus, suppression, now_ms);
+        self.process_due_alerts(focus, suppression, &*backend, now_ms);
 
         // 6. Flush due grouped/forwarded batch if its 1s wait window elapsed.
         if let Some(ref grouped) = self.pending_grouped
@@ -1257,11 +1282,7 @@ impl NotificationSystem {
                         MsgId(id.msg_id),
                         draft.clone(),
                     );
-                    self.clear_from_history(
-                        id.context.session_id,
-                        PeerId(id.context.peer_id),
-                        now_ms,
-                    );
+                    self.clear_opened(id.context, now_ms);
                 }
                 PopupAction::Reply { id, text } => {
                     backend.send_quick_reply(
@@ -1286,12 +1307,7 @@ impl NotificationSystem {
                         MsgId(id.context.topic_root_id),
                         MsgId(id.msg_id),
                     );
-                    self.clear_read_from_history(
-                        id.context.session_id,
-                        PeerId(id.context.peer_id),
-                        MsgId(id.msg_id),
-                        now_ms,
-                    );
+                    self.clear_marked_read(id.context, MsgId(id.msg_id), now_ms);
                 }
                 PopupAction::Dismiss(id) => {
                     self.clear_from_item(
@@ -1348,6 +1364,77 @@ impl NotificationSystem {
         }
     }
 
+    /// What waits is told as the message is now (tdesktop keeps the message, not its text).
+    fn message_edited(&mut self, now: &IncomingMessageNotification) {
+        let waiting = self.pending_by_thread.values_mut().flatten();
+        let waiting = waiting.map(|pending| &mut pending.item);
+        let waiting = waiting.chain(&mut self.setting_waiters);
+        let grouped = self.pending_grouped.iter_mut().map(|g| &mut g.last_item);
+        for item in waiting.chain(grouped) {
+            if item.session_id == now.session_id
+                && item.peer_id == now.peer_id
+                && item.msg_id == now.msg_id
+                && item.notification_type == now.notification_type
+            {
+                item.clone_from(now);
+            }
+        }
+    }
+
+    /// The chats and topics with something to tell or told that are muted.
+    fn muted_threads(&self, now_unix: i64) -> BTreeSet<ThreadKey> {
+        let threads = self
+            .pending_by_thread
+            .keys()
+            .chain(self.pending_alerts.keys());
+        let threads = threads.chain(self.shown_incoming.keys());
+        threads
+            .filter(|thread| {
+                let peer = PeerId(thread.peer_id);
+                let topic = MsgId(thread.topic_root_id);
+                let store = self.store_for(thread.session_id);
+                !store.topic_mute_unknown(peer, topic)
+                    && store.is_topic_muted(peer, topic, now_unix)
+            })
+            .copied()
+            .collect()
+    }
+
+    /// What was told of a chat goes when it is muted, here or on another device
+    /// (`NotifySettings::updateLocal`, `System::clearIncomingFromHistory`).
+    fn clear_newly_muted(&mut self, before: &BTreeSet<ThreadKey>, now_ms: i64, now_unix: i64) {
+        for thread in self.muted_threads(now_unix).difference(before) {
+            let peer = PeerId(thread.peer_id);
+            let topic = MsgId(thread.topic_root_id);
+            if topic.0 == 0 {
+                self.clear_from_history(thread.session_id, peer, now_ms);
+            } else {
+                self.clear_from_topic(thread.session_id, peer, topic, now_ms);
+            }
+        }
+    }
+
+    /// Drops the sounds that are not due yet of messages that are gone
+    /// (`System::clearReadIncoming`).
+    fn forget_alerts(&mut self, gone: impl Fn(&ThreadKey, MsgId) -> bool) {
+        for (thread, alerts) in &mut self.pending_alerts {
+            alerts.retain(|alert| !gone(thread, alert.msg_id));
+        }
+        self.pending_alerts.retain(|_, alerts| !alerts.is_empty());
+    }
+
+    /// Drops what waits for settings or for the rest of its group and is `gone`.
+    fn forget_waiting(&mut self, gone: impl Fn(&IncomingMessageNotification) -> bool) {
+        self.setting_waiters.retain(|n| !gone(n));
+        if self
+            .pending_grouped
+            .as_ref()
+            .is_some_and(|g| gone(&g.last_item))
+        {
+            self.pending_grouped = None;
+        }
+    }
+
     /// Clears a single notification from pending queues and displayed popups/toasts.
     pub fn clear_from_item(
         &mut self,
@@ -1365,23 +1452,39 @@ impl NotificationSystem {
             });
         }
         self.pending_by_thread.retain(|_, q| !q.is_empty());
+        self.forget_waiting(|n| {
+            n.session_id == session_id && n.peer_id == peer_id && n.msg_id == msg_id
+        });
+        self.forget_alerts(|thread, id| {
+            thread.session_id == session_id && thread.peer_id == peer_id.0 && id == msg_id
+        });
 
-        let ctx = ContextId {
+        // The server does not say of which topic a deleted message was.
+        let mut contexts = vec![ContextId {
             session_id,
             peer_id: peer_id.0,
             topic_root_id: topic_root_id.0,
             monoforum_peer_id: 0,
-        };
-        if let Some(ref native) = self.native_backend {
-            native.clear_item(ctx, msg_id.0);
+        }];
+        for (thread, shown) in &mut self.shown_incoming {
+            if thread.session_id == session_id
+                && thread.peer_id == peer_id.0
+                && shown.remove(&msg_id.0)
+            {
+                contexts.push(thread.to_context_id());
+            }
         }
-        self.custom_popups.clear_item(
-            NotificationId {
-                context: ctx,
+        self.shown_incoming.retain(|_, shown| !shown.is_empty());
+        for context in contexts {
+            if let Some(ref native) = self.native_backend {
+                native.clear_item(context, msg_id.0);
+            }
+            let id = NotificationId {
+                context,
                 msg_id: msg_id.0,
-            },
-            now_ms,
-        );
+            };
+            self.custom_popups.clear_item(id, now_ms);
+        }
     }
 
     /// Clears all pending and shown incoming notifications in `(session_id, peer_id)` with
@@ -1404,13 +1507,15 @@ impl NotificationSystem {
         }
         self.pending_by_thread.retain(|_, q| !q.is_empty());
 
-        if let Some(ref grouped) = self.pending_grouped
-            && grouped.thread.session_id == session_id
-            && grouped.thread.peer_id == peer_id.0
-            && grouped.last_item.msg_id <= read_till_id
-        {
-            self.pending_grouped = None;
-        }
+        self.forget_alerts(|thread, id| {
+            thread.session_id == session_id && thread.peer_id == peer_id.0 && id <= read_till_id
+        });
+        self.forget_waiting(|n| {
+            n.session_id == session_id
+                && n.peer_id == peer_id
+                && !n.outgoing
+                && n.msg_id <= read_till_id
+        });
 
         let mut to_hide = Vec::new();
         for (thread, shown) in &mut self.shown_incoming {
@@ -1466,6 +1571,19 @@ impl NotificationSystem {
             }
         }
         self.pending_by_thread.retain(|_, q| !q.is_empty());
+        self.forget_alerts(|thread, id| {
+            thread.session_id == session_id
+                && thread.peer_id == peer_id.0
+                && thread.topic_root_id == topic_root_id.0
+                && id <= read_till_id
+        });
+        self.forget_waiting(|n| {
+            n.session_id == session_id
+                && n.peer_id == peer_id
+                && n.topic_root_id == topic_root_id
+                && !n.outgoing
+                && n.msg_id <= read_till_id
+        });
 
         let mut to_hide = Vec::new();
         for (thread, shown) in &mut self.shown_incoming {
@@ -1517,13 +1635,7 @@ impl NotificationSystem {
         self.pending_by_thread.retain(|t, _| !matches(t));
         self.pending_alerts.retain(|t, _| !matches(t));
         self.shown_incoming.retain(|t, _| !matches(t));
-        if self
-            .pending_grouped
-            .as_ref()
-            .is_some_and(|g| matches(&g.thread))
-        {
-            self.pending_grouped = None;
-        }
+        self.forget_waiting(|n| matches(&ThreadKey::from_notification(n)));
         if let Some(ref native) = self.native_backend {
             native.clear_topic(session_id, peer_id.0, topic_root_id.0);
         }
@@ -1607,7 +1719,7 @@ impl NotificationSystem {
         self.custom_popups.clear_all(now_ms);
     }
 
-    fn handle_toast_activation(
+    pub(super) fn handle_toast_activation(
         &mut self,
         event: ToastActivationEvent,
         backend: &mut dyn NotifyBackend,
@@ -1626,7 +1738,7 @@ impl NotificationSystem {
         match event.action {
             ToastAction::Open => {
                 backend.open_chat(session_id, peer_id, topic_root_id, msg_id, event.draft);
-                self.clear_from_history(session_id, peer_id, now_ms);
+                self.clear_opened(event.id.context, now_ms);
             }
             ToastAction::Reply(reply_text) => {
                 backend.send_quick_reply(session_id, peer_id, topic_root_id, msg_id, reply_text);
@@ -1634,8 +1746,28 @@ impl NotificationSystem {
             }
             ToastAction::MarkAsRead => {
                 backend.mark_read(session_id, peer_id, topic_root_id, msg_id);
-                self.clear_read_from_history(session_id, peer_id, msg_id, now_ms);
+                self.clear_marked_read(event.id.context, msg_id, now_ms);
             }
+        }
+    }
+
+    /// What was told of the chat or topic that is opened now (`Manager::openNotificationMessage`).
+    fn clear_opened(&mut self, context: ContextId, now_ms: i64) {
+        let (session_id, peer) = (context.session_id, PeerId(context.peer_id));
+        if context.topic_root_id == 0 {
+            self.clear_from_history(session_id, peer, now_ms);
+        } else {
+            self.clear_from_topic(session_id, peer, MsgId(context.topic_root_id), now_ms);
+        }
+    }
+
+    fn clear_marked_read(&mut self, context: ContextId, till: MsgId, now_ms: i64) {
+        let (session_id, peer) = (context.session_id, PeerId(context.peer_id));
+        if context.topic_root_id == 0 {
+            self.clear_read_from_history(session_id, peer, till, now_ms);
+        } else {
+            let topic = MsgId(context.topic_root_id);
+            self.clear_read_from_topic(session_id, peer, topic, till, now_ms);
         }
     }
 
@@ -1643,9 +1775,10 @@ impl NotificationSystem {
         &mut self,
         focus: &WindowFocusState,
         suppression: NotificationSuppressionState,
+        backend: &dyn NotifyBackend,
         now_ms: i64,
     ) {
-        let mut chosen_alert: Option<PendingAlert> = None;
+        let mut chosen_alert: Option<(u64, PendingAlert)> = None;
 
         for (&thread, alerts) in &mut self.pending_alerts {
             alerts.sort_by_key(|a| a.when_ms);
@@ -1663,12 +1796,12 @@ impl NotificationSystem {
 
             if !rate_limited {
                 self.last_alert_ms_by_thread.insert(thread, now_ms);
-                chosen_alert = Some(first);
+                chosen_alert = Some((thread.session_id, first));
             }
         }
         self.pending_alerts.retain(|_, a| !a.is_empty());
 
-        if let Some(alert) = chosen_alert {
+        if let Some((session_id, alert)) = chosen_alert {
             if self.prefs.flash_bounce_notify
                 && !suppression.should_skip_flash_bounce(self.prefs.skip_in_focus_assist)
             {
@@ -1678,6 +1811,12 @@ impl NotificationSystem {
                 && !suppression
                     .should_skip_sound(self.prefs.skip_in_focus_assist, focus.screen_locked)
             {
+                if self.sound_player.needs_ringtone(alert.sound_id)
+                    && let Some(bytes) = backend.ringtone_bytes(session_id, alert.sound_id)
+                {
+                    self.sound_player
+                        .register_custom_ringtone(alert.sound_id, bytes);
+                }
                 let _ = self.sound_player.play(alert.sound_id, alert.volume_pct);
             }
         }
@@ -1833,7 +1972,7 @@ impl NotificationSystem {
         now_ms: i64,
     ) -> RenderedNotification {
         let options = self.display_options(item, focus);
-        let peer_info = backend.peer_info(item.peer_id);
+        let peer_info = backend.peer_info_in(item.session_id, item.peer_id);
 
         let is_reaction = item.notification_type == ItemNotificationType::Reaction;
         let is_poll_vote = item.notification_type == ItemNotificationType::PollVote;

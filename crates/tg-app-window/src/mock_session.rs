@@ -138,10 +138,10 @@ use tg_app_settings::chat_helpers::mock::MockChatHelpersBackend;
 use tg_app_settings::settings::backend::{
     ActiveSession, AutoDownloadSettings, Birthday as SettingsBirthday,
     ChatFolder as SettingsChatFolder, CloudPasswordError, CloudPasswordState, ExportRequest,
-    FolderIcon, GlobalPrivacySettings, LocalStorageStats, NotificationEventsSettings, NotifyScope,
-    PeerRef, PrivacyKey, PrivacyRule, ProfileInfo, ProxyCheckStatus, SavedRingtone,
-    ScopeNotifySettings, SettingsBackend, StickerSetInfo, SuggestedFolder, UsernameStatus,
-    WebAuthorization,
+    FolderIcon, GlobalPrivacySettings, LocalStorageStats, MessagePrices,
+    NotificationEventsSettings, NotifyScope, PeerRef, PrivacyKey, PrivacyRule, ProfileInfo,
+    ProxyCheckStatus, SavedRingtone, ScopeNotifySettings, SettingsBackend, StickerSetInfo,
+    SuggestedFolder, UsernameStatus, WebAuthorization,
 };
 use tg_app_settings::settings::mock::MockSettingsBackend;
 
@@ -822,6 +822,7 @@ impl MockSessionState {
                 color_index: 4,
                 verified: true,
                 premium: false,
+                emoji_status_id: None,
             },
             GlobalPeerResult {
                 peer_id: session_peers::BOT_CATALOG,
@@ -832,6 +833,7 @@ impl MockSessionState {
                 color_index: 5,
                 verified: true,
                 premium: false,
+                emoji_status_id: None,
             },
             GlobalPeerResult {
                 peer_id: session_peers::GROUP_CORE,
@@ -842,6 +844,7 @@ impl MockSessionState {
                 color_index: 0,
                 verified: false,
                 premium: false,
+                emoji_status_id: None,
             },
         ];
 
@@ -2466,6 +2469,10 @@ impl DialogsBackend for SharedSessionHandle {
         self.state.version()
     }
 
+    fn search_version(&self) -> u64 {
+        self.state.version()
+    }
+
     fn dialog_slice(&self, list: DialogListQuery, offset: usize, limit: usize) -> DialogSlice {
         let Ok(st) = self.state.lock() else {
             return DialogSlice {
@@ -3056,6 +3063,9 @@ impl DialogsBackend for SharedSessionHandle {
                             },
                             archived: peer.archived,
                             media_preview: dialog_media_preview(Some(m)),
+                            verified: false,
+                            premium: false,
+                            emoji_status_id: None,
                         });
                     }
                 }
@@ -4292,6 +4302,7 @@ impl HistoryBackend for SharedSessionHandle {
             is_sending: false,
             is_pinned: false,
             extra: MessageExtra {
+                reply_link: None,
                 service_name: None,
                 caption_above: false,
                 thread_id: match thread_key {
@@ -4333,6 +4344,9 @@ impl HistoryBackend for SharedSessionHandle {
                 no_forwards: false,
                 restricted: false,
                 recent_reactors: Vec::new(),
+                grouped_id: None,
+                answered: None,
+                via_bot_peer: None,
             },
         };
 
@@ -8031,6 +8045,18 @@ impl InfoBackend for SharedSessionHandle {
         Ok(delivered)
     }
 
+    fn forward_messages_with(
+        &mut self,
+        from_peer: Option<PeerId>,
+        target_peers: &[PeerId],
+        message_ids: &[i32],
+        comment: &str,
+        _options: ForwardOptions,
+    ) -> Result<usize, String> {
+        // The sample chats get a line of text without a name in either case.
+        InfoBackend::forward_messages(self, from_peer, target_peers, message_ids, comment)
+    }
+
     fn delete_messages(
         &mut self,
         peer_id: PeerId,
@@ -9570,6 +9596,23 @@ impl InfoBackend for MockSession {
             comment,
         )
     }
+    fn forward_messages_with(
+        &mut self,
+        from_peer: Option<PeerId>,
+        target_peers: &[PeerId],
+        message_ids: &[i32],
+        comment: &str,
+        options: ForwardOptions,
+    ) -> Result<usize, String> {
+        InfoBackend::forward_messages_with(
+            &mut self.handle,
+            from_peer,
+            target_peers,
+            message_ids,
+            comment,
+            options,
+        )
+    }
     fn delete_messages(
         &mut self,
         peer_id: PeerId,
@@ -10242,6 +10285,48 @@ impl InfoBackend for MockSession {
 // =============================================================================
 
 impl SettingsBackend for SharedSessionHandle {
+    fn people_and_groups(&self) -> Vec<PeerRef> {
+        let state = self.state.lock();
+        state.map_or_else(
+            |_| Vec::new(),
+            |st| {
+                let own = st.user.id;
+                let peers = st.peers.iter();
+                let peers = peers.filter(|p| !p.kind.is_channel() && p.id != own);
+                let peers = peers.filter(|p| p.kind != InfoPeerKind::SavedMessages);
+                peers.map(PeerRecord::to_peer_ref).collect()
+            },
+        )
+    }
+
+    fn am_premium(&self) -> bool {
+        let state = self.state.lock();
+        state.is_ok_and(|st| st.settings_store.am_premium())
+    }
+
+    fn message_prices(&self) -> MessagePrices {
+        let state = self.state.lock();
+        state.map_or_else(
+            |_| MessagePrices::default(),
+            |st| st.settings_store.message_prices(),
+        )
+    }
+
+    fn has_public_photo(&self) -> bool {
+        let state = self.state.lock();
+        state.is_ok_and(|st| st.settings_store.has_public_photo())
+    }
+
+    fn remove_public_photo(&mut self) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        state.settings_store.remove_public_photo()
+    }
+
+    fn set_chats_ttl(&mut self, peers: &[i64], seconds: i32) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        state.settings_store.set_chats_ttl(peers, seconds)
+    }
+
     fn profile(&self) -> ProfileInfo {
         self.state
             .lock()
@@ -10913,6 +10998,24 @@ impl SettingsBackend for SharedSessionHandle {
 }
 
 impl SettingsBackend for MockSession {
+    fn people_and_groups(&self) -> Vec<PeerRef> {
+        self.handle.people_and_groups()
+    }
+    fn am_premium(&self) -> bool {
+        self.handle.am_premium()
+    }
+    fn message_prices(&self) -> MessagePrices {
+        self.handle.message_prices()
+    }
+    fn has_public_photo(&self) -> bool {
+        self.handle.has_public_photo()
+    }
+    fn remove_public_photo(&mut self) -> Result<(), String> {
+        self.handle.remove_public_photo()
+    }
+    fn set_chats_ttl(&mut self, peers: &[i64], seconds: i32) -> Result<(), String> {
+        self.handle.set_chats_ttl(peers, seconds)
+    }
     fn profile(&self) -> ProfileInfo {
         self.handle.profile()
     }
@@ -11268,6 +11371,7 @@ impl MediaBackend for SharedSessionHandle {
         if let Ok(mut st) = self.state.lock() {
             st.pending_chat_opens.push(PendingChatOpen {
                 peer_id: PeerId(peer_id),
+                topic_root_id: MsgId(0),
                 msg_id: MsgId(msg_id),
                 draft: None,
             });
@@ -11634,7 +11738,7 @@ impl NotifyBackend for SharedSessionHandle {
         &mut self,
         _session_id: u64,
         peer_id: PeerId,
-        _topic_root_id: MsgId,
+        topic_root_id: MsgId,
         msg_id: MsgId,
         draft: Option<String>,
     ) {
@@ -11652,6 +11756,7 @@ impl NotifyBackend for SharedSessionHandle {
             }
             st.pending_chat_opens.push(PendingChatOpen {
                 peer_id,
+                topic_root_id,
                 msg_id,
                 draft,
             });
@@ -11698,6 +11803,7 @@ impl NotifyBackend for SharedSessionHandle {
             is_replies_chat: false,
             is_blocked: p.is_blocked,
             community_id: p.linked_discussion_peer,
+            is_rounded_square: false,
         })
     }
 }

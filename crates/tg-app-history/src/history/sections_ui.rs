@@ -39,6 +39,7 @@ use crate::history::sections_model::{
     unpack_subsection_tabs_state,
 };
 use crate::history::theme::HistoryColors;
+use tg_app_core::history::sections_model::ScheduleTarget;
 use tg_app_core::stand_in::types::{MsgId, PeerId, PeerKind, PeerSummary};
 
 /// Reference "now" timestamp used by section schedule dialogs when no live wall clock is injected.
@@ -141,6 +142,8 @@ pub enum HistorySectionAction {
         /// Target message id.
         msg_id: MsgId,
     },
+    /// Show the messages of the forum in one list from now on.
+    ViewAsMessages(PeerId),
     /// Show a status toast notification.
     Toast(String),
     /// A message was not sent, or not changed: say why.
@@ -237,7 +240,7 @@ pub(super) fn list_end(
 }
 
 /// The order of topics: pinned ones stay as they come, others by their last message.
-fn by_place(a: &ForumTopic, b: &ForumTopic) -> std::cmp::Ordering {
+pub(super) fn by_place(a: &ForumTopic, b: &ForumTopic) -> std::cmp::Ordering {
     let by_date = || b.last_date_unix.cmp(&a.last_date_unix);
     match (a.is_pinned, b.is_pinned) {
         (true, true) => std::cmp::Ordering::Equal,
@@ -290,6 +293,21 @@ pub struct ScheduledSectionWidget {
     pub schedule_box: Option<ScheduleBoxState>,
     /// The chat that box is for.
     box_of: Option<(PeerId, Option<MsgId>)>,
+}
+
+/// Moves all parts of an album to the new time (`Api::RescheduleMessage` for each id); one
+/// message is an album of one.
+fn reschedule_album(
+    backend: &mut dyn HistoryBackend,
+    peer_id: PeerId,
+    ids: &[MsgId],
+    target: ScheduleTarget,
+) -> Result<HistoryMessage, String> {
+    let mut answer = Err("Scheduled message not found.".to_owned());
+    for &id in ids {
+        answer = Ok(backend.reschedule_message(peer_id, id, target)?);
+    }
+    answer
 }
 
 /// Height of the field at a width.
@@ -384,7 +402,12 @@ impl ScheduledSectionWidget {
                 ScheduleBoxAction::Confirmed {
                     mode: ScheduleBoxMode::Reschedule(msg_id),
                     target,
-                } => match backend.reschedule_message(peer_id, msg_id, target) {
+                } => match reschedule_album(
+                    backend,
+                    peer_id,
+                    &list.inner().with_album(msg_id),
+                    target,
+                ) {
                     Ok(message) if message.is_sending => {}
                     Ok(_) => {
                         action = Some(HistorySectionAction::Toast(
@@ -941,12 +964,25 @@ impl ForumTopicsWidget {
             let all = backend.list_total(ServerList::Topics(peer_id));
             format!("{} topics · Forum", all.unwrap_or(topics.len()))
         };
+        // `Filler::addCreateTopic`, `addViewAsMessages`.
+        let may_create = backend
+            .peer_menu_caps(peer_id)
+            .is_none_or(|caps| caps.can_create_topics);
+        if !may_create {
+            self.create_open = false;
+        }
+        let as_messages = tg_lang::tr::lng_forum_view_as_messages();
+        let search = ("Search", self.search_open);
+        let mut buttons = vec![search, (as_messages.as_str(), false)];
+        if may_create {
+            buttons.push(("+ Topic", self.create_open));
+        }
         let right_action = paint_section_top_bar_with_actions(
             ui,
             top_rect,
             &peer_title,
             &subtitle,
-            &[("Search", self.search_open), ("+ Topic", self.create_open)],
+            &buttons,
             colors,
         );
         match right_action {
@@ -957,7 +993,8 @@ impl ForumTopicsWidget {
                     self.search_query.clear();
                 }
             }
-            Some(2) => self.create_open = !self.create_open,
+            Some(2) => action = Some(HistorySectionAction::ViewAsMessages(peer_id)),
+            Some(3) => self.create_open = !self.create_open,
             _ => {}
         }
 

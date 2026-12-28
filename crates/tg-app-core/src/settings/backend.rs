@@ -29,8 +29,8 @@ pub const ACCOUNT_TTL_OPTIONS: [i32; 6] = [30, 90, 180, 365, 548, 720];
 pub const SESSION_TTL_OPTIONS: [i32; 5] = [7, 30, 90, 180, 365];
 /// Auto-lock preset timeouts in seconds (`AutoLockBox::kOptions`: 1m, 5m, 1h, 5h).
 pub const AUTO_LOCK_PRESETS_SECS: [i32; 4] = [60, 300, 3600, 18000];
-/// Global auto-delete message TTL options in seconds (Off, 1d, 1w, 1m).
-pub const GLOBAL_TTL_OPTIONS_SECS: [i32; 4] = [0, 86_400, 604_800, 2_592_000];
+/// Global auto-delete message TTL options in seconds (Off, 1d, 1w, 31d as `RebuildButtons`).
+pub const GLOBAL_TTL_OPTIONS_SECS: [i32; 4] = [0, 86_400, 604_800, 2_678_400];
 /// Default maximum custom ringtone file size in bytes (`ringtone_size_max` = 100 KiB).
 pub const DEFAULT_RINGTONE_MAX_SIZE: usize = 100 * 1024;
 /// Default maximum custom ringtone duration in seconds (`ringtone_duration_max` = 5s).
@@ -209,11 +209,13 @@ pub enum PrivacyKey {
     GiftsAutoSave,
     /// Who can see my saved profile music.
     SavedMusic,
+    /// Who writes without paying: only the list `always_allow` counts.
+    NoPaidMessages,
 }
 
 impl PrivacyKey {
     /// Canonical ordering of privacy keys shown in Privacy & Security settings.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::PhoneNumber,
         Self::AddedByPhone,
         Self::LastSeen,
@@ -227,6 +229,7 @@ impl PrivacyKey {
         Self::Birthday,
         Self::GiftsAutoSave,
         Self::SavedMusic,
+        Self::NoPaidMessages,
     ];
 
     /// Primary display title in the Privacy & Security list.
@@ -246,6 +249,7 @@ impl PrivacyKey {
             Self::Birthday => "Date of Birth",
             Self::GiftsAutoSave => "Gifts",
             Self::SavedMusic => "Saved Music",
+            Self::NoPaidMessages => "Remove Fee",
         }
     }
 
@@ -266,6 +270,7 @@ impl PrivacyKey {
             Self::Birthday => "Who can see my date of birth?",
             Self::GiftsAutoSave => "Who can display gifts on my profile?",
             Self::SavedMusic => "Who can see my saved music?",
+            Self::NoPaidMessages => "Who writes to me without a fee?",
         }
     }
 
@@ -318,6 +323,7 @@ impl PrivacyKey {
                 "Control which received gifts appear automatically on your profile."
             }
             Self::SavedMusic => "Choose who can see saved audio tracks pinned to your profile.",
+            Self::NoPaidMessages => "These people are not charged for messages to you.",
         }
     }
     /// Localized display title from `tg_lang::tr::*`.
@@ -337,6 +343,7 @@ impl PrivacyKey {
             Self::Birthday => tr::lng_settings_birthday_privacy(),
             Self::GiftsAutoSave => tr::lng_edit_privacy_gifts_title(),
             Self::SavedMusic => tr::lng_edit_privacy_saved_music_title(),
+            Self::NoPaidMessages => tr::lng_messages_privacy_remove_fee(),
         }
     }
 
@@ -355,6 +362,7 @@ impl PrivacyKey {
             Self::Birthday => tr::lng_edit_privacy_birthday_header(),
             Self::GiftsAutoSave => tr::lng_edit_privacy_gifts_header(),
             Self::SavedMusic => tr::lng_edit_privacy_saved_music_header(),
+            Self::NoPaidMessages => tr::lng_messages_privacy_exceptions(),
             Self::ProfilePhoto | Self::VoiceMessages => self.question().to_owned(),
         }
     }
@@ -404,9 +412,13 @@ impl PrivacyOption {
     #[must_use]
     pub fn localized_label_for(self, key: PrivacyKey) -> String {
         match (key, self) {
-            (PrivacyKey::CallsPeer2Peer, Self::Everybody) => "Always".to_owned(),
-            (PrivacyKey::CallsPeer2Peer, Self::Contacts) => tr::lng_edit_privacy_contacts(),
-            (PrivacyKey::CallsPeer2Peer, Self::Nobody) => tr::lng_local_storage_limit_never(),
+            (PrivacyKey::CallsPeer2Peer, Self::Everybody) => {
+                tr::lng_edit_privacy_calls_p2p_everyone()
+            }
+            (PrivacyKey::CallsPeer2Peer, Self::Contacts) => {
+                tr::lng_edit_privacy_calls_p2p_contacts()
+            }
+            (PrivacyKey::CallsPeer2Peer, Self::Nobody) => tr::lng_edit_privacy_calls_p2p_nobody(),
             (_, Self::Everybody) => tr::lng_edit_privacy_everyone(),
             (_, Self::Contacts) => tr::lng_edit_privacy_contacts(),
             (_, Self::Nobody) => tr::lng_edit_privacy_nobody(),
@@ -640,6 +652,8 @@ pub struct ActiveSession {
     pub accept_calls: bool,
     /// Whether this session accepts new secret chats.
     pub accept_secret_chats: bool,
+    /// The code was right and the two-step password did not come (`Entry::incomplete`).
+    pub incomplete: bool,
 }
 
 impl ActiveSession {
@@ -1631,6 +1645,43 @@ pub struct SuggestedFolder {
     pub description: String,
 }
 
+/// The kinds of gifts an account does not take (`Api::DisallowedGiftTypes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RefusedGifts {
+    pub limited: bool,
+    pub unlimited: bool,
+    pub unique: bool,
+    pub from_channels: bool,
+    pub premium: bool,
+}
+
+/// What a message to the account can cost (`Main::AppConfig`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MessagePrices {
+    /// `paidMessagesAvailable`.
+    pub available: bool,
+    /// Who may write can be chosen without Telegram Premium (`newRequirePremiumFree`).
+    pub free_for_all: bool,
+    /// The highest price in Stars (`paidMessageStarsMax`).
+    pub max: i64,
+    /// What the account gets, in thousandths (`paidMessageCommission`).
+    pub commission_permille: i32,
+    /// What a Star is worth (`starsWithdrawRate`), in US cents.
+    pub cents_per_star: f64,
+}
+
+impl Default for MessagePrices {
+    fn default() -> Self {
+        Self {
+            available: false,
+            free_for_all: false,
+            max: 10_000,
+            commission_permille: 850,
+            cents_per_star: 1.3,
+        }
+    }
+}
+
 /// Global server-side privacy and content toggles (`Api::GlobalPrivacy`,
 /// `Api::SelfDestruct`, and `Api::SensitiveContent`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1653,6 +1704,10 @@ pub struct GlobalPrivacySettings {
     pub sensitive_can_change: bool,
     /// Global auto-delete timer for new chats in seconds (`0` = disabled).
     pub global_ttl_seconds: i32,
+    /// Show the gift icon in the field of private chats (`DisallowedGiftType::SendHide`).
+    pub show_gift_button: bool,
+    /// The kinds of gifts that are not taken.
+    pub refused_gifts: RefusedGifts,
 }
 
 impl Default for GlobalPrivacySettings {
@@ -1667,6 +1722,8 @@ impl Default for GlobalPrivacySettings {
             disable_sensitive_content_filtering: false,
             sensitive_can_change: true,
             global_ttl_seconds: 0,
+            show_gift_button: false,
+            refused_gifts: RefusedGifts::default(),
         }
     }
 }
@@ -2030,6 +2087,41 @@ pub trait SettingsBackend: Send {
 
     /// Returns known contacts/peers available for privacy exceptions, blocking, and folders.
     fn contacts(&self) -> Vec<PeerRef>;
+
+    /// People and groups that can be chosen, in the order of the chat list; contacts without a chat
+    /// come last (`ChatsListBoxController`). No channels.
+    fn people_and_groups(&self) -> Vec<PeerRef> {
+        self.contacts()
+    }
+    /// Those of `ids` who are known, whether there is a chat with them or not.
+    fn people(&self, ids: &[i64]) -> Vec<PeerRef> {
+        let known = self.contacts().into_iter();
+        known.filter(|peer| ids.contains(&peer.id)).collect()
+    }
+    /// How many people `peers` are: a group counts with its members (`ExceptionUsersCount`).
+    fn count_users(&self, peers: &[i64]) -> usize {
+        peers.len()
+    }
+    /// Whether the account has Telegram Premium.
+    fn am_premium(&self) -> bool {
+        false
+    }
+    /// What a message to the account can cost.
+    fn message_prices(&self) -> MessagePrices {
+        MessagePrices::default()
+    }
+    /// Whether people who do not see the profile photo see another one.
+    fn has_public_photo(&self) -> bool {
+        false
+    }
+    /// Takes that other photo away.
+    fn remove_public_photo(&mut self) -> Result<(), String> {
+        Err("The public photo is not supported by this backend.".to_owned())
+    }
+    /// Gives chats that are there already the timer of new ones (`messages.setHistoryTTL`).
+    fn set_chats_ttl(&mut self, _peers: &[i64], _seconds: i32) -> Result<(), String> {
+        Err("Timers of chats are not supported by this backend.".to_owned())
+    }
 
     /// Returns all privacy rules keyed by [`PrivacyKey`].
     fn privacy_rules(&self) -> BTreeMap<PrivacyKey, PrivacyRule>;

@@ -11,6 +11,7 @@
 use super::*;
 use crate::history::sections_model::RoundVideoAttachment;
 use crate::history::video_message_seek::VideoMessageSeek;
+use crate::history::voice_view::{MEDIA_UNREAD_SIZE, MEDIA_UNREAD_SKIP, MEDIA_UNREAD_TOP};
 use tg_ui::tg_style::st;
 
 /// `st::historyVideoMessageMuteSize`.
@@ -24,7 +25,7 @@ const CENTER_BUTTON_SIZE: f32 = 44.0;
 /// `kUseNonBlurredThreshold` (history_view_gif.cpp): smaller thumbnails are shown blurred.
 const NON_BLURRED_THRESHOLD: u32 = 240;
 /// Largest clip / audio clock difference tolerated before the clip is re-seeked to the audio.
-const RESYNC_DRIFT_MS: i64 = 300;
+pub(super) const RESYNC_DRIFT_MS: i64 = 300;
 
 /// Playback phase of one round video message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +116,13 @@ impl HistoryMediaRuntime {
             self.ensure_voice_registered(peer_id, msg_id, sender_name, duration_secs, true);
         tracing::debug!(msg = msg_id.0, "round video click: start with sound");
         self.unmuted_round_msg = Some(msg_id);
+        self.round_play = Some(round_float::RoundPlay {
+            peer_id,
+            msg_id,
+            audio_id,
+            duration_secs,
+            data: None,
+        });
         self.round_sound_seen_active = false;
         self.round_seek_positions.remove(&msg_id);
         self.inline.seek_item(item, 0, now_ms);
@@ -176,8 +184,14 @@ impl HistoryMediaRuntime {
         now_ms: i64,
     ) -> Option<InlineFrameState> {
         self.mark_visible(msg_id);
-        let data = match self.descriptors.get(&msg_id)?.video_data.clone() {
-            Some(data) => data,
+        let opened = self
+            .inline
+            .item_position_ms(media_item_id_for_msg(msg_id))
+            .is_some();
+        let data = match &self.descriptors.get(&msg_id)?.video_data {
+            // The open decoder has the file: it is not copied for every frame.
+            Some(_) if opened => InlineDocumentData::Bytes(Vec::new()),
+            Some(data) => data.clone(),
             None => self.round_stream_data(msg_id)?,
         };
         let allowed = force_play || self.policy.allows_inline(InlinePlaybackKind::RoundVideo);
@@ -277,6 +291,11 @@ pub fn paint_round_video_inline(
     let target_px = ((side * ctx.pixels_per_point()).round() as u32).clamp(64, 720);
 
     runtime.sync_round_video(msg_id, rv.duration_secs, now_ms);
+    // A long one that autoplays does so from a stream (`Gif::autoplayEnabled` with
+    // `canBeStreamed`): only the parts it shows are loaded, and only once it is on screen.
+    if runtime.round_autoplays_from_stream(msg_id) {
+        let _ = runtime.stream_round(msg_id);
+    }
     let phase = runtime.round_video_phase(msg_id);
     let sound = matches!(
         phase,
@@ -483,7 +502,12 @@ pub fn paint_round_video_inline(
         FontId::proportional(13.0),
         colors.service_fg,
     );
-    let pill_size = galley.size() + 2.0 * DATE_IMG_PADDING;
+    let unread_room = if rv.is_unread {
+        MEDIA_UNREAD_SKIP + MEDIA_UNREAD_SIZE
+    } else {
+        0.0
+    };
+    let pill_size = galley.size() + 2.0 * DATE_IMG_PADDING + Vec2::new(unread_room, 0.0);
     let pill = Rect::from_min_size(
         Pos2::new(
             circle.left() + DATE_IMG_DELTA,
@@ -496,6 +520,16 @@ pub fn paint_round_video_inline(
         CornerRadius::same((pill_size.y / 2.0).round() as u8),
         colors.service_bg,
     );
+    if rv.is_unread {
+        // The dot of a message nobody watched here (`mediaUnread` in `Gif::draw`).
+        let size = MEDIA_UNREAD_SIZE;
+        let dot = Pos2::new(
+            pill.right() - DATE_IMG_PADDING.x - size / 2.0,
+            pill.top() + DATE_IMG_PADDING.y + MEDIA_UNREAD_TOP + size / 2.0,
+        );
+        ui.painter()
+            .circle_filled(dot, size / 2.0, colors.service_fg);
+    }
     ui.painter()
         .galley(pill.min + DATE_IMG_PADDING, galley, colors.service_fg);
 

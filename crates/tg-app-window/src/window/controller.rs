@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{Ui, ViewportCommand};
+use tg_ui::entity_link::EntityLink;
 use tg_ui::theme::ThemeManager;
 
 use crate::mock_session::{MockSession, SharedSessionHandle, session_peers};
@@ -40,6 +41,7 @@ use tg_app_core::stand_in::theme::{Palette, ThemeMode};
 use tg_app_core::stand_in::types::{AuthUser, FilterId, MsgId, PeerId};
 use tg_app_history::history::backend::{HistoryBackend, HistoryMedia};
 use tg_app_history::history::delete_box::{DeleteConfirmAction, DeleteConfirmBoxState};
+use tg_app_history::history::sections_ui::HistorySectionKind;
 use tg_app_info::boxes::about::AboutBoxState;
 use tg_app_info::boxes::add_contact::AddContactBoxState;
 use tg_app_info::boxes::confirm::ConfirmTag;
@@ -114,6 +116,11 @@ pub enum WebViewHostRequest {
 /// Something with a link that waits for the server.
 #[derive(Debug, Clone)]
 enum WaitingLink {
+    /// `#tag@channel`: the tag is searched in the chat with that name.
+    SearchTag {
+        tag: String,
+        username: String,
+    },
     Open {
         url: String,
         is_hidden: bool,
@@ -517,6 +524,14 @@ impl WindowController {
         let requests = self.take_deep_link_overlay_requests();
         for req in requests {
             match req {
+                // `Settings::ShowPremium`: a note where Premium is not sold.
+                DeepLinkOverlayRequest::OpenPayments {
+                    screen: tg_app_info::payments::PaymentsScreen::Premium,
+                    ..
+                } if !tg_ui::premium_sold::premium_sold(ctx).possible => {
+                    let note = tg_lang::tr::lng_premium_unavailable().replace("**", "");
+                    self.layer_stack.show_toast(note);
+                }
                 DeepLinkOverlayRequest::OpenPayments { screen, slug } => {
                     if let Err(err) =
                         tg_app_info::payments::AppPaymentsHost::dispatch_overlay_request(
@@ -532,6 +547,8 @@ impl WindowController {
                 DeepLinkOverlayRequest::OpenBusiness => {
                     tg_app_history::business::AppBusinessHost::open_overlay(ctx);
                 }
+                // The stories host of the app opens it.
+                DeepLinkOverlayRequest::OpenStoryBox { .. } => {}
                 DeepLinkOverlayRequest::OpenStory { .. } => {
                     self.layer_stack
                         .show_toast("Story viewer opened from link.");
@@ -726,6 +743,20 @@ impl WindowController {
             return None;
         }
         Some(session.active_peer())
+    }
+
+    /// The part of [`Self::active_focused_peer`] on the screen: `None` when the messages of the
+    /// chat are not shown, as in the list of its topics, else its topic, `MsgId(0)` without one.
+    pub fn active_focused_topic(&self) -> Option<MsgId> {
+        let peer = self.active_focused_peer()?;
+        let section = self.main_widget.history().active_section();
+        match section.filter(|section| section.peer_id() == peer) {
+            None | Some(HistorySectionKind::Main(_)) => Some(MsgId(0)),
+            Some(HistorySectionKind::ForumTopicHistory { topic_root_id, .. }) => {
+                Some(topic_root_id)
+            }
+            Some(_) => None,
+        }
     }
 
     /// Drains any outbound [`WebViewHostRequest`]s queued during the last frame.
@@ -1300,6 +1331,16 @@ impl WindowController {
         if self.is_passcode_locked() {
             return;
         }
+        // A tag in a text outside a chat. The address of a text link is what its author wrote,
+        // never one of our own.
+        if !is_hidden
+            && !telegram_only
+            && let Some(EntityLink::Hashtag(tag) | EntityLink::Cashtag(tag)) =
+                EntityLink::parse(url)
+        {
+            self.search_tag(tag, None);
+            return;
+        }
         self.open_when_answered(WaitingLink::Open {
             url: url.to_owned(),
             is_hidden,
@@ -1315,6 +1356,9 @@ impl WindowController {
         let question = match &link {
             WaitingLink::Open { url, .. } => crate::window::deep_links::question_of_link(url),
             WaitingLink::Join { hash, .. } => Some(LinkQuestion::Join(hash.clone())),
+            WaitingLink::SearchTag { username, .. } => {
+                Some(LinkQuestion::Username(username.clone(), None))
+            }
         };
         if self.session.is_some()
             && let Some(question) = question
@@ -1331,7 +1375,48 @@ impl WindowController {
                 telegram_only,
             } => self.open_answered_link(&url, is_hidden, force_confirm, telegram_only),
             WaitingLink::Join { hash, is_group } => self.join_answered(&hash, is_group, true),
+            WaitingLink::SearchTag { tag, username } => {
+                match self
+                    .session_backend
+                    .resolve_username_remote(&username, None)
+                {
+                    Ok(peer_id) => self.search_tag_in(tag, peer_id),
+                    Err(err) => {
+                        let text = tg_app_core::user_error::toast_error("tag search", &err);
+                        self.layer_stack.show_toast(text);
+                    }
+                }
+            }
         }
+    }
+
+    /// `SearchByHashtag`, `MainWidget::searchMessages`: `#tag@channel` is searched in that
+    /// channel, another tag in the group or channel it was clicked in, else in all chats.
+    fn search_tag(&mut self, tag: String, clicked_in: Option<PeerId>) {
+        if self.is_passcode_locked() {
+            return;
+        }
+        if let Some((tag, username)) = EntityLink::split_tag(&tag) {
+            let (tag, username) = (tag.to_owned(), username.to_owned());
+            self.open_when_answered(WaitingLink::SearchTag { tag, username });
+            return;
+        }
+        if let Some(peer_id) = clicked_in.filter(|peer| {
+            !peer.is_zero() && peer.kind() != tg_app_core::stand_in::types::PeerKind::User
+        }) {
+            self.search_tag_in(tag, peer_id);
+            return;
+        }
+        self.main_widget.dialogs_mut().search_for(format!("{tag} "));
+    }
+
+    fn search_tag_in(&mut self, tag: String, peer_id: PeerId) {
+        if self.chat_on_screen() != peer_id
+            && let Some(session) = self.session.as_mut()
+        {
+            session.show_peer_history(peer_id, SectionShow::forward(), MsgId::SHOW_AT_UNREAD);
+        }
+        self.main_widget.history_mut().search_on_open(peer_id, tag);
     }
 
     fn chat_on_screen(&self) -> PeerId {
@@ -1356,7 +1441,7 @@ impl WindowController {
                 }
                 // The person went to another chat meanwhile: that one stays on screen.
                 WaitingLink::Join { hash, is_group } => self.join_answered(&hash, is_group, false),
-                WaitingLink::Open { .. } => {}
+                WaitingLink::Open { .. } | WaitingLink::SearchTag { .. } => {}
             }
         }
         for (url, since) in std::mem::take(&mut self.waiting_pages) {
@@ -1456,6 +1541,41 @@ impl WindowController {
                 self.show_user_error(tg_app_core::user_error::import_chat_invite(&err, is_group));
             }
         }
+    }
+
+    /// Gives the floating circle what the chat plays with sound and does not show.
+    fn follow_round_video(
+        &mut self,
+        ctx: &egui::Context,
+        window: egui::Rect,
+        locked: bool,
+        now_ms: i64,
+    ) {
+        let side = (tg_app_media::media::FLOAT_WIDGET_OUTER_SIZE as f32 * ctx.pixels_per_point())
+            .round() as u32;
+        let list = self.main_widget.history_mut().list_mut();
+        list.keep_playing(&*self.session_backend);
+        let round = list.floating_round(ctx, side, now_ms).filter(|_| !locked);
+        if round.as_ref().is_some_and(|r| !r.on_screen && !r.paused) {
+            ctx.request_repaint();
+        }
+        // Under the bars at the top of the chat.
+        let (width, height) = (window.width() as i32, window.height() as i32);
+        let top = tg_app_history::history::HISTORY_TOP_BAR_HEIGHT as i32 + 36;
+        let sections =
+            tg_app_media::media::single_section_layout_with_top_inset(width, height, top);
+        self.round_float.set_layout(width, height, sections);
+        self.round_float
+            .follow(round.map(|round| tg_app_media::media::FollowedRound {
+                item: tg_audio::FullMsgId::new(
+                    tg_audio::PeerId(round.peer_id.0),
+                    tg_audio::MsgId(i64::from(round.msg_id.0)),
+                ),
+                texture: round.texture,
+                progress: round.progress,
+                paused: round.paused,
+                on_screen: round.on_screen,
+            }));
     }
 
     /// Opens `url` as an Instant View when it has one, else in the browser. The server says which;
@@ -1735,6 +1855,17 @@ impl WindowController {
         msg_id: MsgId,
         album_index: Option<usize>,
     ) {
+        self.open_history_media_at(peer_id, msg_id, album_index, 0);
+    }
+
+    /// As [`Self::open_history_media`]; a video starts at `position_ms`.
+    fn open_history_media_at(
+        &mut self,
+        peer_id: PeerId,
+        msg_id: MsgId,
+        album_index: Option<usize>,
+        position_ms: i64,
+    ) {
         let slice = self
             .session_backend
             .load_slice_around(peer_id, msg_id, 0, 0);
@@ -1763,9 +1894,10 @@ impl WindowController {
         };
         let now_ms = self.elapsed_ms();
         let (peer_id, msg_id) = self.session_backend.message_home(peer_id, msg_id);
-        if let Err(err) = self.media_overlay.open_message_item(
+        if let Err(err) = self.media_overlay.open_message_item_at(
             &*self.session_backend,
             MediaRef::new(peer_id.0, msg_id.0, item_id),
+            position_ms,
             now_ms,
         ) {
             self.show_user_error(tg_app_core::user_error::open_media(&format!("{err:#}")));
@@ -2027,6 +2159,7 @@ impl WindowController {
         let Some(from_peer) = share.from_peer else {
             return;
         };
+        let options = share.options;
         let msg_ids: Vec<MsgId> = share.message_ids.iter().copied().map(MsgId).collect();
         let count = msg_ids.len();
         self.box_host.pop(ctx, &self.theme_manager);
@@ -2037,12 +2170,13 @@ impl WindowController {
             tg_app_core::history::backend::HistoryBackend::self_peer(&*self.session_backend).0;
         if target == self_peer && from_peer != self_peer {
             let ids: Vec<i32> = msg_ids.iter().map(|id| id.0).collect();
-            match InfoBackend::forward_messages(
+            match InfoBackend::forward_messages_with(
                 &mut *self.session_backend,
                 Some(from_peer),
                 &[target],
                 &ids,
                 "",
+                options,
             ) {
                 Ok(_) => {
                     let chat = tg_lang::tr::lng_saved_messages();
@@ -2065,9 +2199,12 @@ impl WindowController {
         } else {
             format!("{count} messages from {source}")
         };
-        self.main_widget
-            .history_mut()
-            .set_pending_forward_draft(target, from_peer, msg_ids, summary);
+        self.main_widget.history_mut().set_pending_forward_draft(
+            target,
+            from_peer,
+            (msg_ids, options),
+            summary,
+        );
         if let Some(session) = self.session.as_mut() {
             session.show_peer_history(target, SectionShow::clear_stack(), MsgId::SHOW_AT_UNREAD);
         }
@@ -2211,6 +2348,7 @@ impl WindowController {
     pub fn open_chat_from_notification(
         &mut self,
         peer_id: PeerId,
+        topic_root_id: MsgId,
         msg_id: MsgId,
         draft: Option<String>,
         ctx: Option<&egui::Context>,
@@ -2218,9 +2356,17 @@ impl WindowController {
         if self.root_screen != RootScreen::Main {
             return;
         }
-        Backend::mark_read(&mut *self.session_backend, peer_id);
         if let Some(session) = self.session.as_mut() {
             session.show_peer_history(peer_id, SectionShow::clear_stack(), msg_id);
+        }
+        let history = self.main_widget.history_mut();
+        if topic_root_id.0 != 0 && self.session_backend.is_forum_peer(peer_id) {
+            history.open_section(HistorySectionKind::ForumTopicHistory {
+                peer_id,
+                topic_root_id,
+            });
+        } else {
+            history.close_section();
         }
         if let Some(draft_text) = draft {
             self.main_widget
@@ -2240,7 +2386,8 @@ impl WindowController {
     pub fn poll_notification_opens(&mut self, ctx: Option<&egui::Context>) {
         let opens = self.session_backend.take_pending_chat_opens();
         for open in opens {
-            self.open_chat_from_notification(open.peer_id, open.msg_id, open.draft, ctx);
+            let to = (open.peer_id, open.topic_root_id);
+            self.open_chat_from_notification(to.0, to.1, open.msg_id, open.draft, ctx);
         }
     }
 
@@ -2694,11 +2841,20 @@ impl WindowController {
         }
 
         // Floating round-video player (`Media::Player::Float`).
+        self.follow_round_video(&ctx, screen_rect, locked, now_ms);
         if self.round_float.is_visible()
             && let Some(ev) = self.round_float.show(&ctx, screen_rect, now_ms)
         {
             match ev {
-                RoundFloatEvent::Dismissed(_) => self.round_float.detach(),
+                RoundFloatEvent::Dismissed(_) => {
+                    self.round_float.detach();
+                    let history = self.main_widget.history_mut();
+                    history.list_mut().close_floating_round();
+                }
+                RoundFloatEvent::TogglePause(_) => {
+                    let history = self.main_widget.history_mut();
+                    history.list_mut().pause_floating_round();
+                }
                 RoundFloatEvent::JumpToMessage(full_id) => {
                     if let Some(session) = self.session.as_mut() {
                         let mid = MsgId(
@@ -3091,6 +3247,13 @@ impl WindowController {
                 self.layer_stack
                     .show_box(ModalBox::ConfirmScaleRestart { scale });
             }
+            MainWidgetAction::OpenVideoAt {
+                peer_id,
+                msg_id,
+                position_ms,
+            } => {
+                self.open_history_media_at(peer_id, msg_id, None, position_ms);
+            }
             MainWidgetAction::OpenHistoryMedia {
                 peer_id,
                 msg_id,
@@ -3102,6 +3265,7 @@ impl WindowController {
             // `inputStickerSetID`); a failed lookup is "Sticker set not found." (TGB-3126).
             MainWidgetAction::OpenStickerSet(set) => self.open_set_of_sticker(ctx, set),
             MainWidgetAction::OpenLink(url) => self.open_link(&url),
+            MainWidgetAction::SearchTag(tag) => self.search_tag(tag, None),
             MainWidgetAction::OpenFile {
                 peer_id,
                 msg_id,
@@ -3211,6 +3375,10 @@ impl WindowController {
                     &self.theme_manager,
                 );
             }
+            MainWidgetAction::OpenStoryBox { drafts } => {
+                self.pending_overlay_requests
+                    .push(DeepLinkOverlayRequest::OpenStoryBox { drafts });
+            }
             MainWidgetAction::OpenStory { peer_id, story_id } => {
                 self.pending_overlay_requests
                     .push(DeepLinkOverlayRequest::OpenStory {
@@ -3266,14 +3434,17 @@ impl WindowController {
                 self.layer_stack.show_toast(msg);
             }
             MainWidgetAction::UserError(error) => self.show_user_error(error),
-            MainWidgetAction::OpenForwardBox { from_peer, msg_ids } => {
+            MainWidgetAction::OpenForwardBox {
+                from_peer,
+                msg_ids,
+                options,
+            } => {
                 let ids = msg_ids.iter().map(|id| id.0).collect();
                 let tabs = self.forward_folder_tabs();
-                self.box_host.push(
-                    ctx,
-                    BoxKind::Share(ShareBoxState::for_forward(from_peer, ids, tabs)),
-                    &self.theme_manager,
-                );
+                let mut share = ShareBoxState::for_forward(from_peer, ids, tabs);
+                share.options = options;
+                self.box_host
+                    .push(ctx, BoxKind::Share(share), &self.theme_manager);
             }
             MainWidgetAction::OpenInNewWindow(peer_id) => {
                 let title = self
@@ -3662,6 +3833,7 @@ impl WindowController {
                 self.box_host
                     .push(ctx, BoxKind::TermsOfService(terms), &self.theme_manager);
             }
+            InfoWrapEvent::OpenLink(url) => self.open_link(&url),
             InfoWrapEvent::OpenPeerQr(pid) => {
                 if let Some(peer) = self.session_backend.person_profile(pid) {
                     self.box_host.push(
@@ -4335,7 +4507,6 @@ impl WindowController {
         match ev {
             OverlayEvent::Closed => {}
             OverlayEvent::OpenLink { target, hidden } => {
-                use tg_ui::entity_link::EntityLink;
                 // The address of a text link is what its author wrote, never one of our own.
                 match EntityLink::parse(&target).filter(|_| !hidden) {
                     None => {
@@ -4352,8 +4523,10 @@ impl WindowController {
                         }
                     }
                     Some(EntityLink::Hashtag(tag) | EntityLink::Cashtag(tag)) => {
+                        let of_media = self.media_overlay.gallery().current();
+                        let peer_id = of_media.map(|item| PeerId(item.peer_id));
                         self.media_overlay.close();
-                        self.main_widget.history_mut().search_in_chat(&tag);
+                        self.search_tag(tag, peer_id);
                     }
                     Some(EntityLink::MentionName(user_id)) => {
                         self.media_overlay.close();
@@ -4363,6 +4536,8 @@ impl WindowController {
                             session.show_person(user, own, SectionShow::forward());
                         }
                     }
+                    // Not in a caption: the viewer seeks by itself, and nothing names a bot.
+                    Some(EntityLink::InlineBot(_) | EntityLink::MediaTimestamp { .. }) => {}
                     // As a click in the chat: the command goes into the chat of the media.
                     Some(EntityLink::BotCommand(command)) => {
                         let peer_id = self.media_overlay.gallery().current().map(|i| i.peer_id);
@@ -4775,6 +4950,9 @@ pub use theme_apply::follow_platform_dark_mode;
 #[path = "tests_saved_look.rs"]
 mod saved_look_tests;
 #[cfg(test)]
+#[path = "controller_tests_tags.rs"]
+mod tests_tags;
+#[cfg(test)]
 #[path = "controller_tests_w8.rs"]
 #[cfg(test)]
 mod tests_w8;
@@ -4896,6 +5074,50 @@ mod tests {
         ctrl2.logout_to_intro();
         assert_eq!(ctrl2.root_screen(), RootScreen::Intro);
         assert!(ctrl2.session().is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_notification_opens_the_topic_and_reads_nothing() {
+        let mut ctrl = make_signed_in_controller();
+        let backend = ctrl.session_backend();
+        let rows = Backend::dialogs(backend, tg_app_core::stand_in::types::FilterId::ALL, "");
+        let unread = |ctrl: &WindowController, peer: PeerId| {
+            let rows = Backend::dialogs(
+                ctrl.session_backend(),
+                tg_app_core::stand_in::types::FilterId::ALL,
+                "",
+            );
+            let row = rows.into_iter().find(|row| row.peer.id == peer);
+            row.map(|row| row.unread_count)
+        };
+        let chat = rows
+            .iter()
+            .find(|row| row.unread_count > 0)
+            .expect("unread");
+        let (chat, count) = (chat.peer.id, chat.unread_count);
+        ctrl.open_chat_from_notification(chat, MsgId(0), MsgId::SHOW_AT_UNREAD, None, None);
+        assert_eq!(unread(&ctrl, chat), Some(count), "nothing was seen yet");
+        assert_eq!(ctrl.active_focused_topic(), Some(MsgId(0)));
+
+        let mut ids = rows.iter().map(|row| row.peer.id);
+        let forum = ids
+            .find(|&id| backend_is_forum(&ctrl, id))
+            .expect("a forum");
+        ctrl.open_chat_from_notification(forum, MsgId(7), MsgId::SHOW_AT_UNREAD, None, None);
+        assert_eq!(ctrl.active_focused_topic(), Some(MsgId(7)));
+        let topic = HistorySectionKind::ForumTopicHistory {
+            peer_id: forum,
+            topic_root_id: MsgId(7),
+        };
+        let history = ctrl.main_widget.history_mut();
+        assert_eq!(history.active_section(), Some(topic));
+        // In the list of topics no message is on the screen: its notifications are told.
+        history.open_section(HistorySectionKind::ForumTopics { peer_id: forum });
+        assert_eq!(ctrl.active_focused_topic(), None);
+    }
+
+    fn backend_is_forum(ctrl: &WindowController, peer: PeerId) -> bool {
+        ctrl.session_backend().is_forum_peer(peer)
     }
 
     #[test]

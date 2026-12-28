@@ -12,7 +12,7 @@ use crate::calls::strings;
 use crate::calls::theme::{
     CallPalette, GROUP_CALL_MEMBERS_MARGIN_X, GROUP_CALL_NARROW_MEMBERS_WIDTH,
     GROUP_CALL_NARROW_VIDEO_HEIGHT, GROUP_CALL_VIDEO_LARGE_SKIP, GROUP_CALL_VIDEO_SMALL_SKIP,
-    GROUP_CALL_WIDTH, lerp_color, paint_avatar, paint_back_icon, paint_mic_icon,
+    GROUP_CALL_WIDTH, lerp_color, paint_back_icon, paint_mic_icon, paint_peer_avatar,
     paint_screen_share_icon, with_alpha,
 };
 
@@ -716,12 +716,11 @@ fn paint_video_tile(
             with_alpha(member.peer.avatar_color, 0.24),
         );
         let avatar_r = (rect.height().min(rect.width()) * 0.20).clamp(24.0, 44.0);
-        paint_avatar(
+        paint_peer_avatar(
             painter,
             Pos2::new(rect.center().x, rect.center().y - 8.0),
             avatar_r,
-            member.peer.avatar_color,
-            &member.peer.initials,
+            &member.peer,
             avatar_r * 0.72,
         );
         painter.text(

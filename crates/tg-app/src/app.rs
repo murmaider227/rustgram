@@ -601,8 +601,11 @@ impl DemoShell {
             self.stories.close_for_passcode_lock();
         }
 
-        self.notify_tray
-            .set_active_peer(self.controller.active_focused_peer());
+        self.notify_tray.set_active_chat(
+            self.controller
+                .active_focused_peer()
+                .zip(self.controller.active_focused_topic()),
+        );
         self.notify_tray.update_and_render(
             ctx,
             &self.controller.palette(),

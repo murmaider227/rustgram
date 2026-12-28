@@ -59,8 +59,9 @@ pub fn entities_to_rich_text(source: &TextWithEntities) -> RichText {
                 TextEntityKind::Link(format!("tg://resolve?domain={handle}"))
             }
             EntityType::MentionName => TextEntityKind::Link(entity.data().to_owned()),
-            EntityType::TonAddress | EntityType::MediaTimestamp => {
-                TextEntityKind::Link(slice.to_owned())
+            EntityType::TonAddress => TextEntityKind::Link(slice.to_owned()),
+            EntityType::MediaTimestamp => {
+                TextEntityKind::Link(tg_ui::text::timestamp_target(entity, slice).to_owned())
             }
             EntityType::Email => TextEntityKind::Link(format!("mailto:{slice}")),
             EntityType::Phone => TextEntityKind::Link(format!("tel:{slice}")),

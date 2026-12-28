@@ -62,7 +62,7 @@ const BLUR_SIDE: u32 = 40;
 const TILES_KEPT: usize = 60;
 
 /// The colours of the box in the theme of the window.
-struct BoxColors(HistoryColors);
+pub(super) struct BoxColors(pub(super) HistoryColors);
 
 impl Colors for BoxColors {
     fn get(&self, name: &str) -> Option<Color32> {

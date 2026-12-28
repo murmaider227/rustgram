@@ -245,6 +245,9 @@ fn parity_search(rows: &[DialogItem]) -> SearchResults {
             send_state: TICKS[usize::from(peer.special != SpecialRowKind::SavedMessages)], // after-only
             archived: false,
             media_preview: None,
+            verified: false,
+            premium: false,
+            emoji_status_id: None,
         }
     };
     SearchResults {

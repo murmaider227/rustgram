@@ -369,6 +369,18 @@ pub struct CommunityDialogGroup {
     pub member_peer_ids: Vec<PeerId>,
     /// Deterministic avatar palette color index (`0..7`).
     pub color_index: u8,
+    /// The unread chats among them, with those that are not in the loaded part of the list
+    /// (`History::chatListBadgesState` of a community); `None`: counted from the shown rows.
+    pub unread_chats: Option<CommunityUnread>,
+}
+
+/// See [`CommunityDialogGroup::unread_chats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CommunityUnread {
+    /// Chats with unread messages, or marked as unread.
+    pub chats: i32,
+    /// All of them are muted.
+    pub muted: bool,
 }
 
 /// Priority order matching `Dialogs::TopBarSuggestions::Priority` (`suggestion.h:43-53`).

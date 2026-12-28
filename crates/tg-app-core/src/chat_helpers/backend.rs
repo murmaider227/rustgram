@@ -270,6 +270,13 @@ pub trait InlineGifQueryHook {
 /// Data and mutation interface consumed by [`crate::chat_helpers::TabbedPanel`],
 /// [`crate::chat_helpers::TabbedSelector`], and [`crate::chat_helpers::FieldAutocompleteView`].
 pub trait ChatHelpersBackend {
+    /// Version of the sticker lists: it changes whenever [`Self::sticker_sections`],
+    /// [`Self::featured_sticker_sections`] or [`Self::search_stickers`] may answer otherwise. The
+    /// default never repeats a value, so the panel reads them in every frame.
+    fn stickers_version(&self) -> u64 {
+        crate::history::backend::unversioned_backend_version()
+    }
+
     // --- Emoji ---
 
     /// Returns recently used emoji strings in descending usage order.

@@ -1669,8 +1669,10 @@ impl StoryViewerOverlay {
                             }
                             close_menu = true;
                         }
-                        if self.controller.allow_stealth_mode(store, true)
-                            && ui.button("Stealth Mode...").clicked()
+                        if self.controller.allow_stealth_mode(
+                            store,
+                            tg_ui::premium_sold::premium_sold(ui.ctx()).possible,
+                        ) && ui.button("Stealth Mode...").clicked()
                         {
                             self.modal = Some(StoryModalBox::StealthMode {
                                 pending_open_peer: None,

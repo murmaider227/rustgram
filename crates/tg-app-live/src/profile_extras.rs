@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use tg_api::RpcClient;
-use tg_api::convert::{apply_tl_users_and_chats, input_peer_for, input_user_for};
+use tg_api::convert::{
+    apply_tl_peer_settings, apply_tl_users_and_chats, input_peer_for, input_user_for,
+};
 use tg_data::{Peer, PeerId as DataPeerId, Session};
 use tg_payments::star_gifts::{
     GIFTS_PER_PAGE, PeerGiftsFilter, SavedStarGift, build_get_saved_star_gifts_filtered,
@@ -32,7 +34,7 @@ use tg_payments::star_gifts::{
 use tg_tl::{RemoteCall, enums as tl_enums, functions as tl_fns, types as tl_types};
 
 use crate::bridge::LiveBridgeState;
-use crate::convert::{peer_display_title, to_data_peer};
+use crate::convert::{from_data_peer, peer_display_title, to_data_peer};
 use crate::media::{block_on_runtime, with_rpc_timeout};
 use crate::preview_text::peer_real_name;
 use crate::session::LiveSession;
@@ -57,7 +59,6 @@ const EXTRAS_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 struct ProfileExtrasLiveState {
     reactions: HashMap<PeerId, PeerReactionsConfig>,
     verifications: HashMap<(PeerId, PeerId), PeerVerificationStatus>,
-    business_bots: HashMap<PeerId, BusinessBotBarState>,
     /// What the server has while a click is on its way.
     confirmed_bots: crate::box_work::Confirmed<Option<BusinessBotBarState>>,
     main_profile_tabs: HashMap<PeerId, ProfileMainTab>,
@@ -1042,22 +1043,28 @@ pub fn set_peer_custom_verification(
 // 8. Chat Business-Bot Pause / Resume / Disable Bar
 // =============================================================================
 
-/// Updates cached Business-bot bar state for `peer_id` (e.g. after `messages.getPeerSettings`).
+/// Puts `state` in place of the Business bot of the chat with `peer_id`.
 pub fn set_business_bot_bar_state(
     live: &LiveSession,
     peer_id: PeerId,
     state: Option<BusinessBotBarState>,
 ) {
-    with_extras_state(live, |st| {
-        if let Some(s) = state {
-            st.business_bots.insert(peer_id, s);
-        } else {
-            st.business_bots.remove(&peer_id);
+    let bot = state.and_then(|state| {
+        Some(tg_data::PeerBusinessBot {
+            bot_id: to_data_peer(state.bot_id).to_user()?,
+            manage_url: state.manage_url,
+            can_reply: state.can_reply,
+            paused: state.paused,
+        })
+    });
+    write_session(live, |s| {
+        if let Some(peer) = s.peer_mut(to_data_peer(peer_id)) {
+            peer.common_mut().business_bot = bot;
         }
     });
 }
 
-/// Fetches `messages.getPeerSettings` for `peer_id` and populates the Business-bot bar cache.
+/// Asks what the bar above the chat with `peer_id` shows (`messages.getPeerSettings`).
 pub fn refresh_business_bot_bar(
     live: &LiveSession,
     peer_id: PeerId,
@@ -1069,36 +1076,42 @@ pub fn refresh_business_bot_bar(
     let tl_enums::messages::PeerSettings::PeerSettings(inner) = res;
     write_session(live, |s| {
         apply_tl_users_and_chats(s, &inner.users, &inner.chats);
+        apply_tl_peer_settings(s, to_data_peer(peer_id), &inner.settings);
     });
-    let tl_enums::PeerSettings::PeerSettings(ps) = inner.settings;
-    let bar = ps.business_bot_id.map(|raw_bot_id| {
-        let bot_data_peer = DataPeerId::from_user(tg_data::UserId::from_tl(raw_bot_id));
-        let (bot_name, bot_username) = read_session(live, |s| {
-            let name = peer_display_title(s, bot_data_peer);
-            let uname = s
-                .peer(bot_data_peer)
-                .and_then(Peer::as_user)
-                .map(|u| u.usernames.username())
-                .filter(|u| !u.is_empty())
-                .map(str::to_owned);
-            (name, uname)
-        });
-        BusinessBotBarState {
-            bot_id: PeerId::from_user(raw_bot_id as u64),
-            bot_name,
-            bot_username,
-            manage_url: ps.business_bot_manage_url,
-            can_reply: ps.business_bot_can_reply,
-            paused: ps.business_bot_paused,
-        }
-    });
-    set_business_bot_bar_state(live, peer_id, bar.clone());
-    Ok(bar)
+    Ok(business_bot_bar(live, peer_id))
 }
 
-/// Returns the cached Business-bot bar state for `peer_id`, if any.
+/// The Business bot that answers in the chat with `peer_id`, if any.
 pub fn business_bot_bar(live: &LiveSession, peer_id: PeerId) -> Option<BusinessBotBarState> {
-    with_extras_state(live, |st| st.business_bots.get(&peer_id).cloned())
+    read_session(live, |s| {
+        let bot = s
+            .peer(to_data_peer(peer_id))?
+            .common()
+            .business_bot
+            .clone()?;
+        let bot_peer = DataPeerId::from_user(bot.bot_id);
+        let username = s.peer(bot_peer).and_then(Peer::as_user);
+        let username = username.map(|user| user.usernames.username());
+        Some(BusinessBotBarState {
+            bot_id: from_data_peer(bot_peer),
+            bot_name: peer_display_title(s, bot_peer),
+            bot_username: username.filter(|name| !name.is_empty()).map(str::to_owned),
+            manage_url: bot.manage_url,
+            can_reply: bot.can_reply,
+            paused: bot.paused,
+        })
+    })
+}
+
+/// Shows the Business bot of a chat as paused or not.
+fn show_business_bot_paused(live: &LiveSession, peer_id: PeerId, paused: bool) {
+    write_session(live, |s| {
+        let peer = s.peer_mut(to_data_peer(peer_id));
+        if let Some(bot) = peer.and_then(|peer| peer.common_mut().business_bot.as_mut()) {
+            bot.paused = paused;
+            bot.can_reply = !paused;
+        }
+    });
 }
 
 /// Pauses or resumes the connected Business bot in `peer_id` via `account.toggleConnectedBotPaused`.
@@ -1108,11 +1121,7 @@ pub fn toggle_business_bot_paused(
     paused: bool,
 ) -> Result<(), String> {
     send_business_bot_paused(live, peer_id, paused)?;
-    with_extras_state(live, |st| {
-        if let Some(bot) = st.business_bots.get_mut(&peer_id) {
-            bot.paused = paused;
-        }
-    });
+    show_business_bot_paused(live, peer_id, paused);
     live.bridge_state().notify_ui();
     Ok(())
 }
@@ -1136,15 +1145,13 @@ fn send_business_bot_paused(
 /// put back to what the server has, with a note, when it did not agree, unless something else was
 /// clicked since.
 pub(crate) fn change_business_bot(live: &LiveSession, peer_id: PeerId, paused: Option<bool>) {
-    let clicked = with_extras_state(live, |st| {
-        let before = st.business_bots.get(&peer_id).cloned();
-        match (paused, st.business_bots.get_mut(&peer_id)) {
-            (Some(paused), Some(bot)) => bot.paused = paused,
-            _ => drop(st.business_bots.remove(&peer_id)),
-        }
-        st.confirmed_bots.clicked(peer_id, before);
-        st.business_bots.get(&peer_id).cloned()
-    });
+    let before = business_bot_bar(live, peer_id);
+    match paused {
+        Some(paused) => show_business_bot_paused(live, peer_id, paused),
+        None => set_business_bot_bar_state(live, peer_id, None),
+    }
+    let clicked = business_bot_bar(live, peer_id);
+    with_extras_state(live, |st| st.confirmed_bots.clicked(peer_id, before));
     live.bridge_state().notify_ui();
     live.do_later(peer_id, ChatAction::BusinessBot, move |live| {
         let answer = match paused {
@@ -1152,11 +1159,10 @@ pub(crate) fn change_business_bot(live: &LiveSession, peer_id: PeerId, paused: O
             None => send_business_bot_disabled(live, peer_id),
         };
         let took = answer.is_ok().then_some(clicked);
-        with_extras_state(live, |st| {
-            if let Some(Some(before)) = st.confirmed_bots.answered(peer_id, took) {
-                st.business_bots.insert(peer_id, before);
-            }
-        });
+        let back = with_extras_state(live, |st| st.confirmed_bots.answered(peer_id, took));
+        if let Some(Some(before)) = back {
+            set_business_bot_bar_state(live, peer_id, Some(before));
+        }
         answer
     });
 }
@@ -1164,9 +1170,7 @@ pub(crate) fn change_business_bot(live: &LiveSession, peer_id: PeerId, paused: O
 /// Disconnects the Business bot from `peer_id` via `account.disablePeerConnectedBot`.
 pub fn disable_business_bot(live: &LiveSession, peer_id: PeerId) -> Result<(), String> {
     send_business_bot_disabled(live, peer_id)?;
-    with_extras_state(live, |st| {
-        st.business_bots.remove(&peer_id);
-    });
+    set_business_bot_bar_state(live, peer_id, None);
     live.bridge_state().notify_ui();
     Ok(())
 }
