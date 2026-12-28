@@ -585,6 +585,8 @@ impl LocalPasscodeState {
     pub fn set_windows_hello_verifier(&mut self, verifier: Arc<dyn WindowsHelloVerifier>) {
         self.windows_hello_verifier = Some(verifier);
         self.windows_hello_availability = None;
+        // What the one before is still asked does not count for this one.
+        self.hello_check = None;
     }
 
     /// Updates the native Win32 HWND used to parent Windows Hello consent dialogs.

@@ -903,6 +903,45 @@ fn opened_by_the_system() -> Settings {
     h
 }
 
+/// The system answers late, when another verifier is asked already: its "no" is not taken for the
+/// answer of that one.
+#[test]
+fn a_late_answer_of_the_verifier_before_does_not_count() {
+    use tg_platform::windows_hello as hello;
+    struct Slow(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+    impl hello::WindowsHelloVerifier for Slow {
+        fn check_availability(&self) -> tg_platform::Result<hello::WindowsHelloAvailability> {
+            let _ = self.0.lock().expect("not poisoned").recv();
+            Ok(hello::WindowsHelloAvailability::DeviceNotPresent)
+        }
+        fn request_verification(
+            &self,
+            _: isize,
+            _: &str,
+        ) -> tg_platform::Result<hello::WindowsHelloResult> {
+            unreachable!("it is not there")
+        }
+    }
+    let mut h = settings(SettingsSection::LocalPasscode, MockSettingsBackend::new());
+    let (answer, waits) = std::sync::mpsc::channel();
+    let ctrl = &mut h.state_mut().ctrl;
+    ctrl.sync_local_passcode_from_tdata(true, Some(std::sync::Arc::new(|typed| typed == "1234")));
+    ctrl.core_settings.system_unlock_enabled = true;
+    let page = &mut ctrl.local_passcode;
+    page.set_windows_hello_verifier(std::sync::Arc::new(Slow(std::sync::Mutex::new(waits))));
+    h.run_steps(2);
+    let fake = hello::FakeWindowsHelloVerifier::available_verified();
+    let page = &mut h.state_mut().ctrl.local_passcode;
+    page.set_windows_hello_verifier(std::sync::Arc::new(fake));
+    answer.send(()).expect("it is asked");
+    let started = std::time::Instant::now();
+    while !has(&h, &tr::lng_settings_use_winhello()) {
+        assert!(started.elapsed().as_secs() < 10, "it is not offered");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(1);
+    }
+}
+
 /// Types a new passcode twice on the page "Change passcode" and saves it.
 fn change_passcode(h: &mut Settings, new: &str) {
     click(h, &tr::lng_passcode_change());

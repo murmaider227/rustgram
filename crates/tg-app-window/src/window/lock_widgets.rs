@@ -147,6 +147,9 @@ impl PasscodeLockWidget {
     /// Injects the [`WindowsHelloVerifier`] used when the user triggers Windows Hello unlock.
     pub fn set_windows_hello_verifier(&mut self, verifier: Option<Arc<dyn WindowsHelloVerifier>>) {
         self.windows_hello_verifier = verifier;
+        // What the one before said, or is still asked, does not count for this one.
+        self.system_unlock = None;
+        self.system_unlock_check = None;
     }
 
     /// Starts a Windows Hello prompt (`UserConsentVerifier`) on a worker thread.
