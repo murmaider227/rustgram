@@ -374,7 +374,9 @@ fn the_page_of_a_second_login_is_locked_when_nobody_is_there() {
         mgr.complete_login(0, &user).expect("login");
         mgr.set_local_passcode_with_kdf(None, b"2468", KDF)
             .expect("a passcode");
-        mgr.core_settings_mut().auto_lock = 60;
+        // A frame asks the system how long nobody was here: a build server is always alone. Only
+        // the two times given below may lock.
+        mgr.core_settings_mut().auto_lock = 0;
     });
     let verifier = make_passcode_verifier(&run.manager);
     for slot in [0, 1] {
@@ -393,10 +395,17 @@ fn the_page_of_a_second_login_is_locked_when_nobody_is_there() {
     let LivePhase::Intro(intro) = &mut app.phase else {
         panic!("the page is open");
     };
+    let auto_lock = |intro: &LiveIntroPhase, seconds| {
+        with_manager(&intro.manager, |mgr| {
+            mgr.core_settings_mut().auto_lock = seconds;
+        });
+    };
     let now = crate::clock::now();
+    auto_lock(intro, 60);
     intro.lock_when_idle(Some(Duration::from_secs(59)), now, &ctx);
     assert!(!intro.is_locked());
     intro.lock_when_idle(Some(Duration::from_secs(61)), now, &ctx);
+    auto_lock(intro, 0);
     assert!(app.is_passcode_locked());
     frame(&mut app, &ctx);
     assert!(app.is_passcode_locked());
